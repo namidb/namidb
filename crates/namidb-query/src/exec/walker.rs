@@ -1130,12 +1130,27 @@ fn execute_operator<'a>(
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
                 let mut out = Vec::new();
                 let mut meter = crate::exec::memory::GrowthMeter::new();
+                // 3.6: drop the bindings nothing above reads before copying
+                // the row onto every element (liveness, `unwind_keep`).
+                let keep = if crate::exec::pipeline::row_pipeline_enabled() {
+                    routing.unwind_keep(plan)
+                } else {
+                    None
+                };
+                if keep.is_some() {
+                    namidb_storage::row_route::record_row(
+                        namidb_storage::row_route::RowRoute::UnwindPruned,
+                    );
+                }
                 // `UNWIND xs AS x` where nothing after reads `xs`: take the
                 // list out of the row rather than copy it onto every
                 // element's row (quadratic in the list's length).
                 let consumed = match &list.kind {
                     crate::parser::ExpressionKind::Variable(ident)
-                        if routing.unwind_consumes(&ident.name) =>
+                        if keep.map_or_else(
+                            || routing.unwind_consumes(&ident.name),
+                            |keep| !keep.contains(&ident.name),
+                        ) =>
                     {
                         Some(ident.name.as_str())
                     }
@@ -1151,6 +1166,9 @@ fn execute_operator<'a>(
                         Some(v) => v,
                         None => evaluate(list, &row, params)?,
                     };
+                    if let Some(keep) = keep {
+                        row.bindings.retain(|name, _| keep.contains(name));
+                    }
                     match v {
                         RuntimeValue::List(items) => {
                             // The list's buffer stays allocated until the
@@ -14110,10 +14128,35 @@ fn execute_factor_operator<'a>(
                 let mut out = Vec::new();
                 // Same working-memory meter as the flat Unwind arm (#203).
                 let mut meter = crate::exec::memory::GrowthMeter::new();
-                for row in input_rows {
+                // Same liveness pruning as the flat Unwind arm (3.6).
+                let keep = if crate::exec::pipeline::row_pipeline_enabled() {
+                    routing.unwind_keep(plan)
+                } else {
+                    None
+                };
+                if keep.is_some() {
+                    namidb_storage::row_route::record_row(
+                        namidb_storage::row_route::RowRoute::UnwindPruned,
+                    );
+                }
+                let consumed = match (&list.kind, keep) {
+                    (crate::parser::ExpressionKind::Variable(ident), Some(keep))
+                        if !keep.contains(&ident.name) =>
+                    {
+                        Some(ident.name.as_str())
+                    }
+                    _ => None,
+                };
+                for mut row in input_rows {
                     // Same cancellation probes as the flat Unwind arm.
                     crate::exec::limits::check_deadline()?;
-                    let v = evaluate(list, &row, params)?;
+                    let v = match consumed.and_then(|name| row.bindings.remove(name)) {
+                        Some(v) => v,
+                        None => evaluate(list, &row, params)?,
+                    };
+                    if let Some(keep) = keep {
+                        row.bindings.retain(|name, _| keep.contains(name));
+                    }
                     match v {
                         RuntimeValue::List(items) => {
                             // The list's buffer stays allocated until the
@@ -15631,6 +15674,15 @@ pub(crate) struct PlanRouting {
     /// instead of copying it onto every element's row: a 20,000-item list
     /// would otherwise be copied 20,000 times.
     dead_unwind_sources: BTreeSet<String>,
+    // 3.6 r
+    /// Per UNWIND node (keyed by its address in the analysed plan): the
+    /// bindings anything above it reads. The UNWIND drops every other binding
+    /// before copying its row onto each element, so a list (or node) that
+    /// nothing downstream reads is not copied once per element. Absent when
+    /// the UNWIND sits under an operator that needs the whole row (DISTINCT,
+    /// joins, Expand, subqueries, writes) or under a root that returns
+    /// whatever its rows bind.
+    unwind_keep: HashMap<usize, BTreeSet<String>>,
 }
 
 impl PlanRouting {
@@ -15649,7 +15701,17 @@ impl PlanRouting {
             row_label_aliases,
             transactional_property_reads: plan_requires_transactional_property_reads(plan),
             dead_unwind_sources: collect_dead_unwind_sources(plan),
+            unwind_keep: collect_unwind_keep(plan),
         }
+    }
+
+    /// The bindings the UNWIND node `plan` must keep (see `unwind_keep`).
+    fn unwind_keep(&self, plan: &LogicalPlan) -> Option<&BTreeSet<String>> {
+        if self.unwind_keep.is_empty() {
+            return None;
+        }
+        self.unwind_keep
+            .get(&(plan as *const LogicalPlan as usize))
     }
 
     /// Whether the UNWIND over the bare variable `name` is its last reader
@@ -16174,6 +16236,149 @@ fn collect_dead_unwind_sources(plan: &LogicalPlan) -> BTreeSet<String> {
         .filter(|(name, uses)| *uses == 1 && !read_elsewhere.contains(name))
         .map(|(name, _)| name)
         .collect()
+}
+
+/// Whether the statement rooted at `plan` returns only what its final
+/// projection names: rows reach the client only through a RETURN projection,
+/// an aggregate or a write's discarded result; any other root hands back
+/// whatever its rows bind.
+fn plan_result_names_its_columns(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Project {
+            discard_input_bindings: true,
+            ..
+        }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::DiscardResult { .. } => true,
+        LogicalPlan::TopN { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Filter { input, .. } => plan_result_names_its_columns(input),
+        LogicalPlan::Union { left, right, .. } => {
+            plan_result_names_its_columns(left) && plan_result_names_its_columns(right)
+        }
+        _ => false,
+    }
+}
+
+/// See `PlanRouting::unwind_keep`. A top-down liveness pass: `live` is the
+/// set of bindings read above the current operator (`None` = everything).
+/// Only order- and multiplicity-preserving operators that read named
+/// bindings propagate a set; every other operator hands its children `None`,
+/// so the analysis is conservative by construction.
+fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
+    fn read(expr: &Expression, live: &mut Option<BTreeSet<String>>) {
+        let Some(set) = live else {
+            return;
+        };
+        let mut names = Vec::new();
+        if crate::exec::expr::collect_free_names(expr, &mut names) {
+            set.extend(names.into_iter().map(str::to_string));
+        } else {
+            *live = None;
+        }
+    }
+    fn aggregate_reads(agg: &AggregateExpr, live: &mut Option<BTreeSet<String>>) {
+        match agg {
+            AggregateExpr::Count { arg, .. } => {
+                if let Some(arg) = arg {
+                    read(arg, live);
+                }
+            }
+            AggregateExpr::Sum { arg, .. }
+            | AggregateExpr::Avg { arg, .. }
+            | AggregateExpr::Min { arg }
+            | AggregateExpr::Max { arg }
+            | AggregateExpr::Collect { arg, .. }
+            | AggregateExpr::Stdev { arg, .. } => read(arg, live),
+            AggregateExpr::Percentile {
+                arg, percentile, ..
+            } => {
+                read(arg, live);
+                read(percentile, live);
+            }
+        }
+    }
+    fn walk(
+        plan: &LogicalPlan,
+        live: Option<BTreeSet<String>>,
+        out: &mut HashMap<usize, BTreeSet<String>>,
+    ) {
+        match plan {
+            LogicalPlan::Project {
+                input,
+                items,
+                distinct,
+                discard_input_bindings,
+            } => {
+                // DISTINCT over the whole row compares every input binding.
+                let mut child = if *distinct && !*discard_input_bindings {
+                    None
+                } else if *discard_input_bindings {
+                    Some(BTreeSet::new())
+                } else {
+                    live
+                };
+                for item in items {
+                    read(&item.expression, &mut child);
+                }
+                walk(input, child, out);
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggregations,
+            } => {
+                let mut child = Some(BTreeSet::new());
+                for (expr, _) in group_by {
+                    read(expr, &mut child);
+                }
+                for (_, agg) in aggregations {
+                    aggregate_reads(agg, &mut child);
+                }
+                walk(input, child, out);
+            }
+            LogicalPlan::Filter { input, predicate } => {
+                let mut child = live;
+                read(predicate, &mut child);
+                walk(input, child, out);
+            }
+            LogicalPlan::TopN { input, keys, .. } => {
+                let mut child = live;
+                for key in keys {
+                    read(&key.expression, &mut child);
+                }
+                walk(input, child, out);
+            }
+            LogicalPlan::Unwind { input, list, alias } => {
+                if let Some(keep) = &live {
+                    out.insert(plan as *const LogicalPlan as usize, keep.clone());
+                }
+                let mut child = live.map(|mut set| {
+                    set.remove(alias);
+                    set
+                });
+                read(list, &mut child);
+                walk(input, child, out);
+            }
+            LogicalPlan::Union {
+                left,
+                right,
+                all: true,
+            } => {
+                walk(left, live.clone(), out);
+                walk(right, live, out);
+            }
+            other => {
+                for child in other.children() {
+                    walk(child, None, out);
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    let root = plan_result_names_its_columns(plan).then(BTreeSet::new);
+    walk(plan, root, &mut out);
+    out
 }
 
 fn visit_set_op(s: &crate::plan::logical::SetOp, out: &mut BTreeSet<String>) {
