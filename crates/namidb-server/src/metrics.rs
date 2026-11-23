@@ -1473,6 +1473,34 @@ fn render_storage_tier(out: &mut String) {
         "namidb_range_cache_nvme_degraded {}",
         u8::from(namidb_storage::range_cache::shared_range_cache_degraded())
     );
+    use namidb_storage::range_cache::{object_store_read_totals, ObjectReadKind};
+    let reads = [
+        ("body", object_store_read_totals(ObjectReadKind::Body)),
+        ("range", object_store_read_totals(ObjectReadKind::Range)),
+    ];
+    let _ = writeln!(
+        out,
+        "# HELP namidb_object_store_read_bytes_total Object-store read payload bytes: whole SST \
+         bodies (RAM SST cache only) and pinned ranges (range cache misses)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_object_store_read_bytes_total counter");
+    for (path, (_, bytes)) in reads {
+        let _ = writeln!(
+            out,
+            "namidb_object_store_read_bytes_total{{path=\"{path}\"}} {bytes}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_object_store_reads_total Object-store reads by what they fetched."
+    );
+    let _ = writeln!(out, "# TYPE namidb_object_store_reads_total counter");
+    for (path, (requests, _)) in reads {
+        let _ = writeln!(
+            out,
+            "namidb_object_store_reads_total{{path=\"{path}\"}} {requests}"
+        );
+    }
 }
 
 /// RAII guard returned by [`Metrics::track_in_flight`]; decrements the

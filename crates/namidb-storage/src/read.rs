@@ -12661,6 +12661,10 @@ impl<'mt> Snapshot<'mt> {
         let path = Path::from(absolute);
         let res = self.store.get(&path).await?;
         let body = res.bytes().await?;
+        crate::range_cache::record_object_store_read(
+            crate::range_cache::ObjectReadKind::Body,
+            body.len(),
+        );
         if let Some(cache) = &self.cache {
             cache.insert(absolute.to_string(), body.clone());
         }

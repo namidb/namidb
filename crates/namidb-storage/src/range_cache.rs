@@ -1588,6 +1588,7 @@ impl ImmutableRangeCache {
                                         .remote_bytes
                                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                                 }
+                                record_object_store_read(ObjectReadKind::Range, bytes.len());
                                 Ok(bytes)
                             },
                         )
@@ -2754,6 +2755,7 @@ impl PinnedObjectRangeSource {
         self.counters
             .remote_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        record_object_store_read(ObjectReadKind::Range, bytes.len());
         Ok(bytes)
     }
 
@@ -3044,6 +3046,39 @@ fn local_etag_pin_forced() -> bool {
         let value = value.trim();
         value == "1" || value.eq_ignore_ascii_case("true")
     })
+}
+
+/// What an object-store read fetched, for [`object_store_read_totals`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectReadKind {
+    /// A whole SST body, read into the RAM SST cache; never on the range
+    /// cache or its device.
+    Body,
+    /// A pinned byte range (range-cache misses and direct ranged reads).
+    Range,
+}
+
+static OBJECT_READ_TOTALS: [[AtomicU64; 2]; 2] = [
+    [AtomicU64::new(0), AtomicU64::new(0)],
+    [AtomicU64::new(0), AtomicU64::new(0)],
+];
+
+/// Count one completed object-store read of `bytes` payload bytes.
+pub fn record_object_store_read(kind: ObjectReadKind, bytes: usize) {
+    let totals = &OBJECT_READ_TOTALS[kind as usize];
+    totals[0].fetch_add(1, Ordering::Relaxed);
+    totals[1].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// Process-wide (requests, payload bytes) of object-store reads of `kind`:
+/// how much of the object-store traffic the range cache (and its device)
+/// can see at all.
+pub fn object_store_read_totals(kind: ObjectReadKind) -> (u64, u64) {
+    let totals = &OBJECT_READ_TOTALS[kind as usize];
+    (
+        totals[0].load(Ordering::Relaxed),
+        totals[1].load(Ordering::Relaxed),
+    )
 }
 
 static SHARED_RANGE_CACHE: tokio::sync::OnceCell<Option<ImmutableRangeCache>> =
@@ -4915,6 +4950,24 @@ mod tests {
             }
             reopened.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ranged_object_reads_are_counted_by_kind() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let location = ObjectPath::from("objects/counted");
+        store
+            .put(&location, PutPayload::from(Bytes::from(vec![1u8; 100_000])))
+            .await
+            .unwrap();
+        let meta = store.head(&location).await.unwrap();
+        let (requests, bytes) = object_store_read_totals(ObjectReadKind::Range);
+        let source = PinnedObjectRangeSource::from_meta_with_cache(store, meta, None).unwrap();
+        source.read_range(10..50_010).await.unwrap();
+        let (after_requests, after_bytes) = object_store_read_totals(ObjectReadKind::Range);
+        // Other tests read concurrently: at least this read is counted.
+        assert!(after_requests > requests);
+        assert!(after_bytes >= bytes + 50_000);
     }
 
     #[test]
