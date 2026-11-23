@@ -1128,6 +1128,175 @@ impl ManifestStore {
         ))
     }
 
+    /// [`Self::load_current`] in two dependent round trips instead of a LIST
+    /// of the pointer family, a forward HEAD and two GETs. For the first load
+    /// of an open (a writer's or a reader's); every later load, and every
+    /// reload after a lost CAS, keeps the LIST route.
+    ///
+    /// 1. GET the advisory `current.json`, which names a pointer version `v`.
+    /// 2. In parallel: HEAD `p<v+1>`, GET `p<v>` and GET the manifest body the
+    ///    advisory names.
+    ///
+    /// When `p<v+1>` does not exist and `p<v>` names the same body, `v` is
+    /// current: the janitor keeps every pointer at or above the version the
+    /// advisory names and the family contiguous up to current, and a HEAD of
+    /// a specific key is read-after-write consistent on every supported store
+    /// (S3, GCS, Azure, R2, MinIO, local, memory). An advisory one or more
+    /// versions behind (its PUT is deferred after commits) is followed by the
+    /// forward probe. Anything else (no advisory, an unreadable one, a pointer
+    /// it names that does not exist, as in a legacy namespace whose
+    /// `current.json` is the only pointer) falls back to [`Self::load_current`].
+    /// `NAMIDB_POINTER_RESOLVE=list` always takes the LIST route (3.5
+    /// behaviour).
+    pub async fn load_current_fast(&self) -> Result<LoadedManifest> {
+        Ok(self.load_current_fast_reported().await?.0)
+    }
+
+    /// [`Self::load_current_fast`] that also reports where the time went.
+    pub async fn load_current_fast_reported(&self) -> Result<(LoadedManifest, LoadReport)> {
+        if !fast_pointer_resolve_enabled() {
+            return self.load_current_reported().await;
+        }
+        let started = std::time::Instant::now();
+        match self.try_load_from_advisory(started).await? {
+            Some(found) => Ok(found),
+            None => {
+                record_pointer_resolve(PointerResolveRoute::Fallback);
+                let (loaded, mut report) = self.load_current_reported().await?;
+                report.route = PointerResolveRoute::Fallback;
+                report.resolve = started.elapsed().saturating_sub(report.body + report.parse);
+                Ok((loaded, report))
+            }
+        }
+    }
+
+    /// The advisory route of [`Self::load_current_fast`]; `Ok(None)` means
+    /// "use the LIST route". Only transient store errors on the advisory
+    /// route's own requests are returned as errors.
+    async fn try_load_from_advisory(
+        &self,
+        started: std::time::Instant,
+    ) -> Result<Option<(LoadedManifest, LoadReport)>> {
+        let advisory = match self.store.get(&self.paths.current_pointer()).await {
+            Ok(res) => res.bytes().await?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(Error::ObjectStore(e)),
+        };
+        let Ok(named) = serde_json::from_slice::<ManifestPointer>(&advisory) else {
+            return Ok(None);
+        };
+        let next_path = self.paths.pointer_version(named.version.saturating_add(1));
+        let pointer_path = self.paths.pointer_version(named.version);
+        let body_path = Path::from(named.manifest_path.clone());
+        let next = async {
+            match self.store.head(&next_path).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(e) => Err(Error::ObjectStore(e)),
+            }
+        };
+        let pointer = async {
+            match self.store.get(&pointer_path).await {
+                Ok(res) => {
+                    let etag = res.meta.e_tag.clone();
+                    let version = res.meta.version.clone();
+                    Ok(Some((res.bytes().await?, etag, version)))
+                }
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(Error::ObjectStore(e)),
+            }
+        };
+        let body = async {
+            let body_started = std::time::Instant::now();
+            // A body below the retention horizon may be gone while its pointer
+            // stays (a lagging advisory); that only matters when `v` is
+            // current, and the current body is never reclaimed.
+            let body = match self.store.get(&body_path).await {
+                Ok(res) => Some(res.bytes().await),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(e) => Some(Err(e)),
+            };
+            (body, body_started.elapsed())
+        };
+        let (next, pointer, (body, body_elapsed)) = futures::join!(next, pointer, body);
+        let next_exists = next?;
+        let Some((pointer_bytes, pointer_etag, pointer_version)) = pointer? else {
+            // No pointer at the version the advisory names: a legacy
+            // namespace (current.json is its pointer) or a reclaimed family.
+            return Ok(None);
+        };
+        let Ok(pointer) = serde_json::from_slice::<ManifestPointer>(&pointer_bytes) else {
+            return Ok(None);
+        };
+        if pointer.version != named.version {
+            return Ok(None);
+        }
+        if next_exists {
+            // The advisory lags (its PUT was deferred, or is in flight): walk
+            // forward from it, then read the pointer and body it ends at.
+            let n = self
+                .probe_pointer_forward(named.version.saturating_add(1))
+                .await?;
+            let res = self.store.get(&self.paths.pointer_version(n)).await?;
+            let pointer_etag = res.meta.e_tag.clone();
+            let pointer_version = res.meta.version.clone();
+            let pointer: ManifestPointer = serde_json::from_slice(&res.bytes().await?)?;
+            let resolve = started.elapsed();
+            let body_started = std::time::Instant::now();
+            let manifest_path = Path::from(pointer.manifest_path.clone());
+            let manifest_body = self.store.get(&manifest_path).await?.bytes().await?;
+            let body = body_started.elapsed();
+            let parse_started = std::time::Instant::now();
+            let loaded = decode_loaded_manifest(
+                &manifest_path,
+                &manifest_body,
+                pointer,
+                pointer_etag,
+                pointer_version,
+            )?;
+            record_pointer_resolve(PointerResolveRoute::AdvisoryForward);
+            return Ok(Some((
+                loaded,
+                LoadReport {
+                    route: PointerResolveRoute::AdvisoryForward,
+                    resolve,
+                    body,
+                    parse: parse_started.elapsed(),
+                },
+            )));
+        }
+        if pointer.manifest_path != named.manifest_path {
+            // The advisory and the pointer disagree on the body; never guess.
+            return Ok(None);
+        }
+        let resolve = started.elapsed();
+        let manifest_body = match body {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => return Err(Error::ObjectStore(e)),
+            // The current pointer names a missing body: let the LIST route
+            // report it the way it always has.
+            None => return Ok(None),
+        };
+        let parse_started = std::time::Instant::now();
+        let loaded = decode_loaded_manifest(
+            &body_path,
+            &manifest_body,
+            pointer,
+            pointer_etag,
+            pointer_version,
+        )?;
+        record_pointer_resolve(PointerResolveRoute::Advisory);
+        Ok(Some((
+            loaded,
+            LoadReport {
+                route: PointerResolveRoute::Advisory,
+                resolve,
+                body: body_elapsed,
+                parse: parse_started.elapsed(),
+            },
+        )))
+    }
+
     /// Resolve the current [`ManifestPointer`] and the e-tag/version of the
     /// pointer object it was read from (RFC-029).
     ///
@@ -2155,6 +2324,13 @@ fn decode_loaded_manifest(
 fn claim_defers_advisory() -> bool {
     !std::env::var("NAMIDB_CLAIM_ADVISORY")
         .is_ok_and(|value| value.trim().eq_ignore_ascii_case("inline"))
+}
+
+/// `NAMIDB_POINTER_RESOLVE=list` keeps the first load of an open on the LIST
+/// route (3.5 behaviour); anything else (default `advisory`) uses
+/// [`ManifestStore::load_current_fast`].
+fn fast_pointer_resolve_enabled() -> bool {
+    !std::env::var("NAMIDB_POINTER_RESOLVE").is_ok_and(|value| value.trim().eq_ignore_ascii_case("list"))
 }
 
 /// How a load found the current manifest pointer.

@@ -608,7 +608,9 @@ impl WriterSession {
         let started = std::time::Instant::now();
         let mut report = OpenReport::default();
         let mut recovered_early = None;
-        let ((current, fence), listed) = match manifest_store.load_current_reported().await {
+        // The first load of an open resolves the pointer from the advisory
+        // (two round trips); reloads after a lost claim CAS keep the LIST.
+        let ((current, fence), listed) = match manifest_store.load_current_fast_reported().await {
             Ok((loaded, load)) => {
                 report.record_load(&load);
                 // The claim (a manifest commit) and the memtable recovery
