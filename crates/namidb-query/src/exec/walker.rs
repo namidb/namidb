@@ -8896,6 +8896,80 @@ fn speculate_column_read(
     }
 }
 
+/// A future with the wall time spent inside its `poll` summed (and the
+/// longest single poll kept) when `timed`; a plain pass-through otherwise.
+/// Boxed, so it is `Unpin` and its numbers stay readable after a race.
+struct PollTimer<F> {
+    inner: std::pin::Pin<Box<F>>,
+    timed: bool,
+    total: std::time::Duration,
+    longest: std::time::Duration,
+    polls: u64,
+}
+
+impl<F: std::future::Future> PollTimer<F> {
+    fn new(inner: F, timed: bool) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            timed,
+            total: std::time::Duration::ZERO,
+            longest: std::time::Duration::ZERO,
+            polls: 0,
+        }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for PollTimer<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        if !self.timed {
+            return self.inner.as_mut().poll(cx);
+        }
+        let start = std::time::Instant::now();
+        let output = self.inner.as_mut().poll(cx);
+        let spent = start.elapsed();
+        self.total += spent;
+        self.longest = self.longest.max(spent);
+        self.polls += 1;
+        output
+    }
+}
+
+/// The `namidb::search_timing` line of one speculative race: the wall time,
+/// and each racer's time inside `poll`, longest poll and poll count. A
+/// column read whose longest poll is far above a few milliseconds holds the
+/// thread while the seek's fetches wait; a seek whose poll time is close to
+/// the column read's slowdown costs it its own CPU.
+fn log_speculative_race<A, B>(
+    label: &str,
+    outcome: &str,
+    started: std::time::Instant,
+    seek: &PollTimer<A>,
+    column: &PollTimer<B>,
+) {
+    if !seek.timed {
+        return;
+    }
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    tracing::debug!(
+        target: "namidb::search_timing",
+        label,
+        outcome,
+        wall_ms = ms(started.elapsed()),
+        seek_poll_ms = ms(seek.total),
+        seek_max_poll_ms = ms(seek.longest),
+        seek_polls = seek.polls,
+        column_poll_ms = ms(column.total),
+        column_max_poll_ms = ms(column.longest),
+        column_polls = column.polls,
+        "speculative filter membership race"
+    );
+}
+
 /// A filter's membership resolved whole: through a property index when an
 /// equality/IN conjunct is served by one, otherwise from the filter's
 /// columns. The flag is `true` when the columns answered.
@@ -8923,10 +8997,18 @@ async fn seek_or_column_membership(
             compute_filter_membership(snapshot, label, alias, properties, filter, params).await?;
         return Ok((membership, true));
     }
-    let seek = seek_filter_membership(snapshot, label, alias, properties, filter, params);
-    let column = compute_filter_membership(snapshot, label, alias, properties, filter, params);
-    tokio::pin!(seek);
-    tokio::pin!(column);
+    // With the `namidb::search_timing` debug target on, each racer's time
+    // inside `poll` is measured: both share this statement's thread, so the
+    // split shows which one holds it while the other's I/O is ready.
+    let timed = tracing::enabled!(target: "namidb::search_timing", tracing::Level::DEBUG);
+    let mut seek = PollTimer::new(
+        seek_filter_membership(snapshot, label, alias, properties, filter, params),
+        timed,
+    );
+    let mut column = PollTimer::new(
+        compute_filter_membership(snapshot, label, alias, properties, filter, params),
+        timed,
+    );
     let started = std::time::Instant::now();
     let mut column_done = None;
     let mut column_ran = None;
@@ -8941,14 +9023,16 @@ async fn seek_or_column_membership(
                         u64::try_from(wasted.as_nanos()).unwrap_or(u64::MAX),
                         Relaxed,
                     );
+                    log_speculative_race(label, "dropped", started, &seek, &column);
                     return Ok((Some(membership), false));
                 }
                 MEMBERSHIP_SPECULATIVE_USED.fetch_add(1, Relaxed);
                 let membership = match column_done {
                     Some(done) => done,
-                    None => column.await,
-                }?;
-                return Ok((membership, true));
+                    None => (&mut column).await,
+                };
+                log_speculative_race(label, "used", started, &seek, &column);
+                return Ok((membership?, true));
             }
             read = &mut column, if column_done.is_none() => {
                 column_ran = Some(started.elapsed());
