@@ -4576,11 +4576,34 @@ async fn bm25_ranked_flat_scan(
     for (index, term) in fixed.iter().enumerate() {
         scored_terms.insert(term.clone(), bm25_idf(n_docs, df[index]));
     }
+    let mut expanded_max_df = 0usize;
     for selected in expanded_df {
         for (term, term_df) in selected {
+            expanded_max_df = expanded_max_df.max(term_df);
             scored_terms
                 .entry(term)
                 .or_insert_with(|| bm25_idf(n_docs, term_df));
+        }
+    }
+
+    // An unbounded search without phrases or a filter matches every document
+    // that holds any scored term (BM25 IDF is positive, so each such
+    // document scores above zero): at least the largest document frequency.
+    // Past the cap that is the same 413 pass two would end with.
+    let early_limit =
+        k.is_none() && namidb_storage::search_query_telemetry::early_result_limit_enabled();
+    if early_limit && filter.is_none() && parsed.phrases.is_empty() {
+        let max_df = df.iter().copied().max().unwrap_or(0).max(expanded_max_df);
+        if max_df > maximum_unbounded_hits {
+            namidb_storage::search_query_telemetry::record_early_limit(
+                namidb_storage::search_query_telemetry::EarlyLimitRoute::ScanDocumentFrequency,
+            );
+            return Err(namidb_storage::Error::SearchResultLimitExceeded {
+                index_kind: "full-text",
+                estimated_bytes: estimated_text_result_bytes(max_df),
+                limit_bytes: search_max_result_bytes(),
+            }
+            .into());
         }
     }
 
@@ -4651,6 +4674,19 @@ async fn bm25_ranked_flat_scan(
             }
             if score > 0.0 {
                 ranked.push((id, score));
+                // Each document is visited once, so an unbounded search
+                // knows it is past the cap at its first extra hit.
+                if early_limit && ranked.len() > maximum_unbounded_hits {
+                    namidb_storage::search_query_telemetry::record_early_limit(
+                        namidb_storage::search_query_telemetry::EarlyLimitRoute::ScanOverflow,
+                    );
+                    return Err(namidb_storage::Error::SearchResultLimitExceeded {
+                        index_kind: "full-text",
+                        estimated_bytes: estimated_text_result_bytes(ranked.len()),
+                        limit_bytes: search_max_result_bytes(),
+                    }
+                    .into());
+                }
                 if ranked.len() >= prune_at {
                     sort_bm25_hits(&mut ranked);
                     ranked.truncate(rank_limit);

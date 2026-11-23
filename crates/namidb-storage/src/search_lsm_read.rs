@@ -2388,6 +2388,7 @@ pub(super) async fn text_search(
         Err(error) => return Err(error),
     };
     if !merging {
+        unbounded_union_within_cap(&expanded, &global, k, &canonical_groups)?;
         return search_text_generation(
             &generation,
             index_name,
@@ -2405,6 +2406,9 @@ pub(super) async fn text_search(
         );
         return Ok(ActiveSearch::Unavailable);
     };
+    // The merged statistics count the snapshot's live corpus exactly, the
+    // unflushed documents included.
+    unbounded_union_within_cap(&expanded, &merge.global, k, &canonical_groups)?;
     // Every shadowed document the index holds may rank inside the top-k it
     // returns; fetch past them so dropping them leaves k exact hits.
     let fetch = k.map(|k| k.saturating_add(shadowed.live.len()));
@@ -2460,6 +2464,53 @@ pub(super) async fn text_search(
     Ok(ActiveSearch::Ready(hits))
 }
 
+/// Refuse an unbounded search whose result provably exceeds the
+/// materialised-result cap, before any posting is decoded.
+///
+/// BM25 IDF is positive for every term (`ln(1 + (N - df + 0.5)/(df + 0.5))`
+/// with `df <= N`), so every posting scores above zero and the match set of a
+/// query without phrases and without native filter groups is the union of
+/// its terms' postings: at least `max(df)` documents. `global` holds the
+/// snapshot's exact live document frequencies, so `max(df) > cap` means the
+/// search would return the same 413 after ranking the whole union.
+/// Phrases and filter groups only shrink the match set and are never
+/// refused here; the scorer's [`crate::sst::text::v4::TextResultBound`]
+/// catches those as soon as the cap is crossed.
+#[cfg(feature = "text-index")]
+fn unbounded_union_within_cap(
+    expanded: &crate::text::TextQuery,
+    global: &crate::sst::text::v4::TextV4GlobalStats,
+    k: Option<usize>,
+    canonical_groups: &[(String, Vec<SearchFilterValue>)],
+) -> Result<()> {
+    if k.is_some()
+        || !expanded.phrases.is_empty()
+        || !canonical_groups.is_empty()
+        || !crate::search_query_telemetry::early_result_limit_enabled()
+    {
+        return Ok(());
+    }
+    let result_cap = crate::search_workspace::search_max_text_result_hits();
+    let max_df = expanded
+        .base_terms()
+        .into_iter()
+        .filter_map(|term| global.document_frequency.get(term).copied())
+        .max()
+        .unwrap_or(0);
+    let max_df = usize::try_from(max_df).unwrap_or(usize::MAX);
+    if max_df <= result_cap {
+        return Ok(());
+    }
+    crate::search_query_telemetry::record_early_limit(
+        crate::search_query_telemetry::EarlyLimitRoute::IndexDocumentFrequency,
+    );
+    Err(Error::SearchResultLimitExceeded {
+        index_kind: "full-text",
+        estimated_bytes: crate::search_workspace::estimated_text_result_bytes(max_df),
+        limit_bytes: crate::search_workspace::search_max_result_bytes(),
+    })
+}
+
 /// The ranked search of the generation itself under `global` statistics.
 #[cfg(feature = "text-index")]
 async fn search_text_generation(
@@ -2492,8 +2543,15 @@ async fn search_text_generation(
         .authoritative_single_base(&[])
         .and_then(|base| base.v4().map(|reader| (base, reader)))
     {
+        // An unbounded search on the authoritative base: the base's hits are
+        // the answer, so the scorer may stop at the first hit past the cap.
+        let bound = if k.is_none() && crate::search_query_telemetry::early_result_limit_enabled() {
+            crate::sst::text::v4::TextResultBound::AllUpTo(result_cap)
+        } else {
+            crate::sst::text::v4::TextResultBound::TopK(retained)
+        };
         let result = match base_reader
-            .search_query_base_block_max_exact(expanded, global, retained, canonical_groups)
+            .search_query_base_block_max_bounded(expanded, global, bound, canonical_groups)
             .await
         {
             Ok(result) => result,
