@@ -4373,8 +4373,8 @@ fn hydrate_mode_for(
 /// always was).
 ///
 /// * `All`: every property, by batched point lookups (3.5.4).
-/// * `Unused`: the binding is never read, so only existence is proved, from
-///   the label sidecars when they can prove it.
+/// * `Unused`: the binding is never read, so only its liveness under
+///   `label` is proved, from the label sidecars when they can prove it.
 /// * `Structural` / `Props`: id, labels and the named properties; by point
 ///   lookups for few hits, else by one scan of the label that decodes only
 ///   the named columns (the scan reconciles unflushed and overlapping
@@ -4402,9 +4402,12 @@ async fn hydrate_ranked(
             return Ok(out);
         }
         HydrateMode::Unused => {
+            // The point reader is label-scoped: a hit is live when its node
+            // still carries the searched label.
+            let label_scope = [label.to_string()];
             for chunk in ids.chunks(EXIST_BATCH) {
                 crate::exec::limits::check_deadline()?;
-                match snapshot.try_batch_nodes_exist(chunk).await? {
+                match snapshot.try_batch_nodes_have_labels(&label_scope, chunk).await? {
                     Some(exists) => {
                         for (id, exists) in chunk.iter().zip(exists) {
                             out.push(exists.then(|| NodeValue {
