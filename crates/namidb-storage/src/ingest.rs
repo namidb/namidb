@@ -656,9 +656,11 @@ impl WriterSession {
             }
             Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
                 report.bootstrapped = true;
+                // One writer id for the bootstrap body and the fence, so the
+                // session's later commits continue the bootstrap's lineage.
                 let writer_id = Uuid::now_v7();
                 let loaded = manifest_store.bootstrap(writer_id).await?;
-                let fence = WriterFence::new(loaded.manifest.epoch);
+                let fence = WriterFence::with_writer_id(loaded.manifest.epoch, writer_id);
                 let list_started = std::time::Instant::now();
                 let listed = wal_store.list_segments().await?;
                 report.wal_list = list_started.elapsed();

@@ -1553,9 +1553,27 @@ impl ManifestStore {
     pub async fn claim_writer_reported(
         &self,
         mine: Option<Epoch>,
-        mut loaded: Option<LoadedManifest>,
+        loaded: Option<LoadedManifest>,
     ) -> Result<(LoadedManifest, WriterFence, ClaimReport)> {
         let mut report = ClaimReport::default();
+        self.claim_writer_as(mine, loaded, Uuid::now_v7(), &mut report)
+            .await
+            .map(|(claimed, fence)| (claimed, fence, report))
+    }
+
+    /// The claim loop behind [`Self::claim_writer_reported`], committing as
+    /// `writer_id`. The id is fixed for the whole claim: the claim manifest,
+    /// the returned fence and every later commit of the session carry it, so
+    /// the lineage a claim starts survives the session's first commit, and a
+    /// claim whose pointer create landed although its response was lost
+    /// recognises its own version on the reload.
+    pub async fn claim_writer_as(
+        &self,
+        mine: Option<Epoch>,
+        mut loaded: Option<LoadedManifest>,
+        writer_id: Uuid,
+        report: &mut ClaimReport,
+    ) -> Result<(LoadedManifest, WriterFence)> {
         // A genuine concurrent claim resolves quickly: the winner advances
         // the pointer, so a reloaded base sees a higher version within a
         // couple of rounds and we make progress. A CAS loss where the
@@ -1593,9 +1611,10 @@ impl ManifestStore {
                     });
                 }
             }
-            let mut new_manifest = base.manifest.next_version(Uuid::now_v7());
-            new_manifest.epoch = base.manifest.epoch.next();
-            let fence = WriterFence::new(new_manifest.epoch);
+            let fence = WriterFence::with_writer_id(base.manifest.epoch.next(), writer_id);
+            let mut new_manifest = base.manifest.next_version(fence.writer_id);
+            new_manifest.epoch = fence.epoch;
+            let claim_version = new_manifest.version;
             // We claim the epoch with `fence.epoch == new_manifest.epoch`, so
             // the alive check inside `commit` happens against the *base*
             // epoch which is one less — that always passes.
@@ -1605,10 +1624,27 @@ impl ManifestStore {
             };
             report.rounds += 1;
             match self
-                .commit_claim(&pretend, &base, new_manifest, &mut report)
+                .commit_claim(&pretend, &base, new_manifest, report)
                 .await
             {
-                Ok(loaded) => return Ok((loaded, fence, report)),
+                Ok(loaded) => return Ok((loaded, fence)),
+                // The pointer create reports a competitor (`AlreadyExists`,
+                // surfacing as a fence at the claimed epoch) also when the
+                // pointer is ours: an earlier attempt landed but its response
+                // was lost. Only this claim can have committed this writer id
+                // at this epoch and version, so adopt it; a peer's claim at
+                // the same epoch stays a fence.
+                Err(Error::Fenced { current, .. }) if current == fence.epoch.as_u64() => {
+                    match self.own_claim_landed(&fence, claim_version).await? {
+                        Some(claimed) => return Ok((claimed, fence)),
+                        None => {
+                            return Err(Error::Fenced {
+                                mine: base.manifest.epoch.as_u64(),
+                                current,
+                            })
+                        }
+                    }
+                }
                 Err(Error::ManifestCommitCas { .. }) => {
                     // Reload and retry while we keep making progress (the
                     // pointer version advances). If it stalls at the same
@@ -1635,6 +1671,20 @@ impl ManifestStore {
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// The current manifest when it is the claim `fence` attempted at
+    /// `version` (same writer id and epoch), i.e. that claim landed.
+    async fn own_claim_landed(
+        &self,
+        fence: &WriterFence,
+        version: u64,
+    ) -> Result<Option<LoadedManifest>> {
+        let current = self.load_current().await?;
+        let ours = current.manifest.version == version
+            && current.manifest.epoch == fence.epoch
+            && current.manifest.writer_id == fence.writer_id;
+        Ok(ours.then_some(current))
     }
 
     /// [`Self::commit`] for a claim, timing its body PUT, pointer create and
