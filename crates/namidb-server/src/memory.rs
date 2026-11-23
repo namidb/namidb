@@ -426,6 +426,9 @@ impl MemoryGovernor {
     ) -> Result<(), MemoryPressure> {
         let deadline = self.effective_deadline(Some(deadline));
         let wait_for_pool = !self.admission_wait.is_zero();
+        // Counts this read as queued (`namidb_storage::load`) from its first
+        // wait on; a read with headroom at the first check never counts.
+        let mut queued: Option<namidb_storage::load::QueuedRead> = None;
         loop {
             let resident = match self.observe_resident() {
                 Some(initial) => self.reclaim_off_worker(initial).await,
@@ -445,6 +448,7 @@ impl MemoryGovernor {
                 self.note_rejection(&pressure);
                 return Err(pressure);
             }
+            queued.get_or_insert_with(namidb_storage::load::QueuedRead::enter);
             tokio::time::sleep_until(deadline.min(now + ADMISSION_POLL)).await;
         }
     }

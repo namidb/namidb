@@ -26,6 +26,7 @@ pub mod flush;
 pub mod format;
 pub mod ingest;
 pub mod janitor;
+pub mod load;
 pub mod local;
 pub mod manifest;
 pub mod mem_estimate;

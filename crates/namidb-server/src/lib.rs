@@ -1454,6 +1454,9 @@ pub async fn run_with_memory_limits(
         // shared shutdown receiver still terminates it cleanly.
         drop(Arc::clone(&memory).spawn_watchdog(shutdown_rx.clone()));
     }
+    // Process CPU sampling for load-aware reads (`NAMIDB_LOAD_AWARE=0` starts
+    // nothing). Detached like the watchdog; shutdown stops it.
+    drop(namidb_storage::load::spawn_cpu_sampler(shutdown_rx.clone()));
 
     // Multi-tenant mode: create a registry and build the multi-tenant router.
     // The registry lazily creates WriterSessions per namespace on first access.
@@ -2794,6 +2797,8 @@ pub struct ReadAdmission {
     _namespace: Option<tokio::sync::OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::SemaphorePermit<'static>>,
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
+    /// Counts this read in [`namidb_storage::load`] while it executes.
+    _load: namidb_storage::load::AdmittedRead,
 }
 
 /// Admit one read: bounded wait on the namespace's own gate (when one is
@@ -2868,18 +2873,32 @@ async fn acquire_read_slots(
     namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
     deadline: tokio::time::Instant,
 ) -> Result<ReadAdmission, &'static str> {
+    // A read counts as queued (`namidb_storage::load`) only while it
+    // actually waits: a gate with a free permit hands it over at once.
     let namespace = match namespace_gate {
         None => None,
-        Some(gate) => match tokio::time::timeout_at(deadline, gate.clone().acquire_owned()).await {
-            Ok(permit) => Some(permit.expect("namespace query gate is never closed")),
-            Err(_) => return Err(PER_NAMESPACE_QUERIES_ENV),
+        Some(gate) => match gate.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let _queued = namidb_storage::load::QueuedRead::enter();
+                match tokio::time::timeout_at(deadline, gate.clone().acquire_owned()).await {
+                    Ok(permit) => Some(permit.expect("namespace query gate is never closed")),
+                    Err(_) => return Err(PER_NAMESPACE_QUERIES_ENV),
+                }
+            }
         },
     };
     let admission = match read_admission_gate() {
         None => None,
-        Some(gate) => match tokio::time::timeout_at(deadline, gate.acquire()).await {
-            Ok(permit) => Some(permit.expect("read admission gate is never closed")),
-            Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+        Some(gate) => match gate.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let _queued = namidb_storage::load::QueuedRead::enter();
+                match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                    Ok(permit) => Some(permit.expect("read admission gate is never closed")),
+                    Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                }
+            }
         },
     };
     let scan = acquire_scan_permit(plan).await;
@@ -2887,6 +2906,7 @@ async fn acquire_read_slots(
         _namespace: namespace,
         _admission: admission,
         _scan: scan,
+        _load: namidb_storage::load::AdmittedRead::enter(),
     })
 }
 
@@ -2945,7 +2965,13 @@ pub(crate) async fn acquire_scan_permit(
         return None;
     }
     // The semaphore is never closed, so acquire cannot fail.
-    gate.acquire().await.ok()
+    match gate.try_acquire() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            let _queued = namidb_storage::load::QueuedRead::enter();
+            gate.acquire().await.ok()
+        }
+    }
 }
 
 /// Serve `EXPLAIN [RAW] [VERBOSE] <query>`: render the plan instead of

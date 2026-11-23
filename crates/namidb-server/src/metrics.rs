@@ -1342,8 +1342,59 @@ impl Metrics {
             out,
             "namidb_search_workspace_reservations_total{{outcome=\"rejected\"}} {workspace_rejected}"
         );
+        // 3.6 w0
+        render_load(&mut out);
         out
     }
+}
+
+/// Load-signal gauges from [`namidb_storage::load`].
+fn render_load(out: &mut String) {
+    use std::fmt::Write as _;
+    let load = namidb_storage::load::snapshot();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_admitted Reads holding a read admission (executing)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_admitted gauge");
+    let _ = writeln!(out, "namidb_reads_admitted {}", load.admitted_reads);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_queued Reads waiting for admission (a concurrency slot, the scan \
+         gate or memory headroom)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_queued gauge");
+    let _ = writeln!(out, "namidb_reads_queued {}", load.queued_reads);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cpu_busy_ratio Smoothed process CPU use as a fraction of the CPUs it may \
+         use; absent while unknown."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cpu_busy_ratio gauge");
+    if let Some(ratio) = load.cpu_busy_ratio {
+        let _ = writeln!(out, "namidb_cpu_busy_ratio {ratio}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_load_pressure Load level a newly admitted read sees (1 for the current \
+         level); always idle with NAMIDB_LOAD_AWARE=0."
+    );
+    let _ = writeln!(out, "# TYPE namidb_load_pressure gauge");
+    for level in namidb_storage::load::Pressure::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_load_pressure{{level=\"{}\"}} {}",
+            level.as_str(),
+            u8::from(load.pressure == level)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_load_aware_enabled Whether load-aware read decisions are on \
+         (NAMIDB_LOAD_AWARE)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_load_aware_enabled gauge");
+    let _ = writeln!(out, "namidb_load_aware_enabled {}", u8::from(load.enabled));
 }
 
 /// RAII guard returned by [`Metrics::track_in_flight`]; decrements the
