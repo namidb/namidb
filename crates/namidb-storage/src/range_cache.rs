@@ -2646,18 +2646,34 @@ impl PinnedObjectRangeSource {
                 cache_store_token(&self.store)
             );
             let path = self.meta.location.to_string();
-            for (slot, block) in values.iter_mut().zip(&unique) {
-                if block.is_empty() || block.end - block.start > MAX_BLOCK_READ_BYTES {
-                    continue;
-                }
-                // A local cache failure is only a miss here.
-                if let Ok(Some(bytes)) = cache.get(&path, &token, block.clone()).await {
-                    if bytes.len() as u64 == block.end - block.start {
-                        self.counters
-                            .logical_requests
-                            .fetch_add(1, Ordering::Relaxed);
-                        *slot = Some(bytes);
+            // On a hybrid cache a lookup of a device-sized block that is not
+            // in RAM is a device read; several run at once instead of one
+            // after another. Order is kept, so results are the same.
+            let (path, token) = (&path, &token);
+            // Owned ranges: a closure over `&Range` trips the higher-ranked
+            // `Send` check of the `async_trait` callers.
+            let found: Vec<Option<Bytes>> = stream::iter(unique.iter().cloned())
+                .map(|block: Range<u64>| async move {
+                    if block.is_empty() || block.end - block.start > MAX_BLOCK_READ_BYTES {
+                        return None;
                     }
+                    // A local cache failure is only a miss here.
+                    match cache.get(path, token, block.clone()).await {
+                        Ok(Some(bytes)) if bytes.len() as u64 == block.end - block.start => {
+                            Some(bytes)
+                        }
+                        _ => None,
+                    }
+                })
+                .buffered(coalesced_probe_concurrency())
+                .collect()
+                .await;
+            for (slot, bytes) in values.iter_mut().zip(found) {
+                if bytes.is_some() {
+                    self.counters
+                        .logical_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                    *slot = bytes;
                 }
             }
         }
@@ -2776,6 +2792,25 @@ impl PinnedObjectRangeSource {
         Ok(bytes)
     }
 }
+
+/// Cached-block lookups [`PinnedObjectRangeSource::read_blocks_coalesced`]
+/// keeps in flight (`NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY`, default 16; `1`
+/// is the 3.5.4 one-at-a-time probe). Sampled once.
+fn coalesced_probe_concurrency() -> usize {
+    static CONCURRENCY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CONCURRENCY.get_or_init(|| {
+        match optional_usize_env("NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY") {
+            Ok(Some(value)) => value.clamp(1, 256),
+            Ok(None) => DEFAULT_COALESCED_PROBE_CONCURRENCY,
+            Err(error) => {
+                tracing::warn!(%error, "ignoring malformed NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY");
+                DEFAULT_COALESCED_PROBE_CONCURRENCY
+            }
+        }
+    })
+}
+
+const DEFAULT_COALESCED_PROBE_CONCURRENCY: usize = 16;
 
 async fn resolved_shared_range_cache(
     meta: &ObjectMeta,
@@ -4950,6 +4985,48 @@ mod tests {
             }
             reopened.close().await.unwrap();
         }
+    }
+
+    /// Device-sized blocks evicted from RAM are found on the device by the
+    /// concurrent probe, in any input order and with repeats, without a GET.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn coalesced_reads_probe_device_blocks_concurrently_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = ImmutableRangeCache::open(hybrid_config(directory.path()))
+            .await
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let location = ObjectPath::from("objects/probe");
+        let body = Bytes::from((0..2 * 1024 * 1024u32).map(|v| (v % 229) as u8).collect::<Vec<_>>());
+        store
+            .put(&location, PutPayload::from(body.clone()))
+            .await
+            .unwrap();
+        let meta = store.head(&location).await.unwrap();
+        let source =
+            PinnedObjectRangeSource::from_meta_with_cache(store, meta, Some(cache.clone())).unwrap();
+        // 24 KiB blocks: above the 16 KiB device floor of the test config.
+        let mut blocks: Vec<Range<u64>> = (0..40u64)
+            .map(|i| i * 40_000..i * 40_000 + 24 * 1024)
+            .collect();
+        source.read_ranges_as(&blocks, ReadGranularity::Block).await.unwrap();
+        // Wait until the flusher has written every block to the device.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while cache.disk_write_bytes() < 40 * 24 * 1024 {
+            assert!(std::time::Instant::now() < deadline, "blocks never reached the device");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cache.clear_memory();
+        blocks.reverse();
+        blocks.push(blocks[3].clone());
+        let before = source.stats().remote_requests;
+        let read = source.read_blocks_coalesced(&blocks).await.unwrap();
+        for (range, bytes) in blocks.iter().zip(&read) {
+            assert_eq!(bytes, &body.slice(range.start as usize..range.end as usize));
+        }
+        assert_eq!(source.stats().remote_requests, before, "every block from the device");
+        assert!(cache.stats().disk_hits >= 40);
+        cache.close().await.unwrap();
     }
 
     #[tokio::test]
