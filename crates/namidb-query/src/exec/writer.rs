@@ -437,11 +437,13 @@ fn execute_write_inner_mode<'a>(
                 body,
             } => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
+                let scope = foreach_scope(body);
+                let scope = scope.as_deref();
                 // FOREACH is side-effect only: the input rows pass through
                 // unchanged so any following clause keeps the same cardinality.
                 if retain_output {
                     for row in &rows {
-                        execute_foreach_row(variable, list, body, row, writer, params, outcome)
+                        execute_foreach_row(variable, list, body, scope, row, writer, params, outcome)
                             .await?;
                     }
                     Ok(rows)
@@ -450,7 +452,7 @@ fn execute_write_inner_mode<'a>(
                     // time. This releases wide UNWIND bindings (notably
                     // embeddings) as soon as their side effects complete.
                     for row in rows {
-                        execute_foreach_row(variable, list, body, &row, writer, params, outcome)
+                        execute_foreach_row(variable, list, body, scope, &row, writer, params, outcome)
                             .await?;
                     }
                     Ok(Vec::new())
@@ -1965,15 +1967,17 @@ fn exec_foreach_body_mode<'a>(
                 body,
             } => {
                 let rows = exec_foreach_body(input, writer, params, outcome, seed).await?;
+                let scope = foreach_scope(body);
+                let scope = scope.as_deref();
                 if retain_output {
                     for row in &rows {
-                        execute_foreach_row(variable, list, body, row, writer, params, outcome)
+                        execute_foreach_row(variable, list, body, scope, row, writer, params, outcome)
                             .await?;
                     }
                     Ok(rows)
                 } else {
                     for row in rows {
-                        execute_foreach_row(variable, list, body, &row, writer, params, outcome)
+                        execute_foreach_row(variable, list, body, scope, &row, writer, params, outcome)
                             .await?;
                     }
                     Ok(Vec::new())
@@ -1988,10 +1992,12 @@ fn exec_foreach_body_mode<'a>(
     .boxed()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_foreach_row(
     variable: &str,
     list: &Expression,
     body: &LogicalPlan,
+    scope: Option<&str>,
     row: &Row,
     writer: &mut WriterSession,
     params: &Params,
@@ -2008,7 +2014,29 @@ async fn execute_foreach_row(
             )));
         }
     };
-    foreach_iterations(variable, items, body, row, writer, params, outcome).await
+    foreach_iterations(variable, items, body, scope, row, writer, params, outcome).await
+}
+
+/// The names a FOREACH body can read (see `foreach_iterations`), rendered
+/// once per operator; `None` with the row pipeline off (3.5.4 seeds).
+fn foreach_scope(body: &LogicalPlan) -> Option<String> {
+    crate::exec::pipeline::row_pipeline_enabled().then(|| foreach_body_names(body))
+}
+
+/// The debug rendering of a FOREACH body with its `Argument` import lists
+/// emptied (see `foreach_iterations`).
+fn foreach_body_names(body: &LogicalPlan) -> String {
+    fn clear_imports(plan: &mut LogicalPlan) {
+        if let LogicalPlan::Argument { bindings } = plan {
+            bindings.clear();
+        }
+        for child in plan.children_mut() {
+            clear_imports(child);
+        }
+    }
+    let mut body = body.clone();
+    clear_imports(&mut body);
+    format!("{body:?}")
 }
 
 /// Run a FOREACH's body once per list element. Read-modify-write mutations to
@@ -2016,24 +2044,59 @@ async fn execute_foreach_row(
 /// (so `SET c.n = c.n + i` accumulates), but bindings introduced by the body
 /// (e.g. a CREATE alias) and the loop variable are not, so they cannot corrupt
 /// the next iteration's seed.
+#[allow(clippy::too_many_arguments)]
 async fn foreach_iterations(
     variable: &str,
     items: Vec<RuntimeValue>,
     body: &LogicalPlan,
+    scope: Option<&str>,
     row: &Row,
     writer: &mut WriterSession,
     params: &Params,
     outcome: &mut WriteOutcome,
 ) -> Result<(), ExecError> {
-    let original_keys: Vec<String> = row.bindings.keys().cloned().collect();
-    let mut carry = row.clone();
+    // 3.6: seed the body with only the incoming bindings it can name, so a
+    // row that also carries the list being iterated (`WITH $rows AS rows
+    // FOREACH (r IN rows | ...)`) is not copied once per element (quadratic).
+    // A binding the body never names can neither be read nor changed by it.
+    // "Names" is decided on the body plan's debug rendering, which holds every
+    // identifier the plan stores (a superset of its reads, never a miss),
+    // minus the `Argument` leaves' import lists, which name every outer
+    // binding whether the body reads it or not.
+    let carried_keys: Vec<String> = if let Some(rendered) = scope {
+        let keys: Vec<String> = row
+            .bindings
+            .keys()
+            .filter(|name| rendered.contains(&format!("{name:?}")))
+            .cloned()
+            .collect();
+        if keys.len() < row.bindings.len() {
+            namidb_storage::row_route::record_row(
+                namidb_storage::row_route::RowRoute::ForeachPruned,
+            );
+        }
+        keys
+    } else {
+        row.bindings.keys().cloned().collect()
+    };
+    let mut carry = if carried_keys.len() == row.bindings.len() {
+        row.clone()
+    } else {
+        let mut carry = Row::new();
+        for name in &carried_keys {
+            if let Some(value) = row.get(name) {
+                carry.set(name.clone(), value.clone());
+            }
+        }
+        carry
+    };
     for item in items {
         crate::exec::limits::check_deadline()?;
         let mut seed = carry.clone();
         seed.set(variable.to_string(), item);
         let out = exec_foreach_body(body, writer, params, outcome, &seed).await?;
         if let Some(last) = out.into_iter().next_back() {
-            for k in &original_keys {
+            for k in &carried_keys {
                 if let Some(v) = last.get(k) {
                     carry.set(k.clone(), v.clone());
                 }
