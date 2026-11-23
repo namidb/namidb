@@ -19,6 +19,7 @@ use axum::response::Response;
 use axum::{response::IntoResponse, Json};
 use namidb_core::NamespaceId;
 use namidb_query::StatsCatalog;
+use namidb_storage::ingest::OpenBootstrap;
 use namidb_storage::{Manifest, ManifestStore, NamespacePaths, SnapshotCell, WriterSession};
 use object_store::ObjectStore;
 use tokio::sync::{watch, Mutex, OnceCell, RwLock};
@@ -285,29 +286,19 @@ impl NamespaceRegistry {
 
     /// Open `namespace` only when it already holds a manifest: unlike
     /// [`Self::get_or_open`], an unknown name is never bootstrapped.
-    /// `Ok(None)` when there is nothing to open.
+    /// `Ok(None)` when there is nothing to open, in which case nothing was
+    /// written and no slot is left behind. The open's own first read is the
+    /// existence check (3.5 listed the whole manifest directory first).
     pub async fn open_existing(
         &self,
         namespace: &str,
     ) -> Result<Option<Arc<NamespaceState>>, RegistryError> {
-        let ns_id = NamespaceId::new(namespace)
-            .map_err(|e| RegistryError::InvalidNamespace(e.to_string()))?;
-        let paths = NamespacePaths::new(&self.root, ns_id);
-        let probe_started = Instant::now();
-        let listing = self
-            .store
-            .list_with_delimiter(Some(&paths.manifest_dir()))
-            .await
-            .map_err(|error| RegistryError::OpenFailed(error.to_string()))?;
-        tracing::info!(
-            namespace,
-            preopen_probe_ms = probe_started.elapsed().as_millis() as u64,
-            "pre-open existence probe"
-        );
-        if listing.objects.is_empty() && listing.common_prefixes.is_empty() {
-            return Ok(None);
+        NamespaceId::new(namespace).map_err(|e| RegistryError::InvalidNamespace(e.to_string()))?;
+        match self.get_or_open_with(namespace, OpenBootstrap::Never).await {
+            Ok(state) => Ok(Some(state)),
+            Err(OpenFailure::Absent) => Ok(None),
+            Err(OpenFailure::Registry(error)) => Err(error),
         }
-        self.get_or_open(namespace).await.map(Some)
     }
 
     /// Get or create a `NamespaceState` for `namespace`. Returns an error
@@ -318,19 +309,56 @@ impl NamespaceRegistry {
     /// on the slot, so a slow cold open only makes requests for that same
     /// namespace wait, never the other tenants.
     pub async fn get_or_open(&self, namespace: &str) -> Result<Arc<NamespaceState>, RegistryError> {
+        self.get_or_open_with(namespace, OpenBootstrap::Create)
+            .await
+            .map_err(|failure| match failure {
+                OpenFailure::Registry(error) => error,
+                OpenFailure::Absent => {
+                    RegistryError::OpenFailed("a bootstrapping open found no namespace".into())
+                }
+            })
+    }
+
+    async fn get_or_open_with(
+        &self,
+        namespace: &str,
+        bootstrap: OpenBootstrap,
+    ) -> Result<Arc<NamespaceState>, OpenFailure> {
         let now = self.now_secs();
         let existing = self.sessions.read().await.get(namespace).cloned();
         let slot = match existing {
             Some(slot) => slot,
             None => self.insert_slot(namespace).await?,
         };
-        let state = slot
-            .get_or_try_init(|| self.open_namespace(namespace, now))
-            .await?;
+        let state = match slot
+            .get_or_try_init(|| self.open_namespace(namespace, now, bootstrap))
+            .await
+        {
+            Ok(state) => Arc::clone(state),
+            Err(OpenFailure::Absent) => {
+                drop(slot);
+                self.forget_unopened_slot(namespace).await;
+                return Err(OpenFailure::Absent);
+            }
+            Err(other) => return Err(other),
+        };
         state
             .last_access
             .store(now, std::sync::atomic::Ordering::Relaxed);
-        Ok(Arc::clone(state))
+        Ok(state)
+    }
+
+    /// Remove `namespace`'s slot when it holds no state and nobody else holds
+    /// it (an open that found nothing). A slot another caller is still
+    /// opening stays.
+    async fn forget_unopened_slot(&self, namespace: &str) {
+        let mut sessions = self.sessions.write().await;
+        if sessions
+            .get(namespace)
+            .is_some_and(|slot| !slot.initialized() && Arc::strong_count(slot) == 1)
+        {
+            sessions.remove(namespace);
+        }
     }
 
     /// Insert an empty slot for `namespace`, evicting idle namespaces first
@@ -418,7 +446,8 @@ impl NamespaceRegistry {
         &self,
         namespace: &str,
         now: u64,
-    ) -> Result<Arc<NamespaceState>, RegistryError> {
+        bootstrap: OpenBootstrap,
+    ) -> Result<Arc<NamespaceState>, OpenFailure> {
         // A previous incarnation evicted moments ago may still be draining.
         // Its stale tasks must never recover after the new writer opens:
         // doing so would bump the epoch again and fence the replacement.
@@ -436,8 +465,18 @@ impl NamespaceRegistry {
             .map_err(|e| RegistryError::InvalidNamespace(e.to_string()))?;
         let paths = NamespacePaths::new(&self.root, ns_id);
 
-        let writer = WriterSession::open(self.store.clone(), paths.clone())
-            .await
+        let opened = match bootstrap {
+            OpenBootstrap::Create => WriterSession::open(self.store.clone(), paths.clone())
+                .await
+                .map(Some),
+            OpenBootstrap::Never => WriterSession::open_if_exists(
+                self.store.clone(),
+                paths.clone(),
+                namidb_storage::SessionCaches::shared(),
+            )
+            .await,
+        };
+        let writer = opened
             .map_err(|e| match e {
                 // A momentarily-stale pointer resolution is retryable (503),
                 // not a server bug (500). Classify it before flattening the
@@ -452,7 +491,8 @@ impl NamespaceRegistry {
                     RegistryError::UnsupportedFormat(e.to_string())
                 }
                 other => RegistryError::OpenFailed(other.to_string()),
-            })?;
+            })?
+            .ok_or(OpenFailure::Absent)?;
         let report = *writer.open_report();
         crate::metrics::observe_open_report(&report);
         crate::metrics::observe_namespace_open(
@@ -1216,6 +1256,19 @@ pub enum RegistryError {
     /// `code: "unsupported_storage_format"`: retrying will not help, and it
     /// is not a server fault.
     UnsupportedFormat(String),
+}
+
+/// Why [`NamespaceRegistry::open_namespace`] produced no state.
+enum OpenFailure {
+    /// An [`OpenBootstrap::Never`] open found no manifest.
+    Absent,
+    Registry(RegistryError),
+}
+
+impl From<RegistryError> for OpenFailure {
+    fn from(error: RegistryError) -> Self {
+        OpenFailure::Registry(error)
+    }
 }
 
 impl std::fmt::Display for RegistryError {

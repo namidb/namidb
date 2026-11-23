@@ -386,6 +386,20 @@ pub struct WriterSession {
     open_report: OpenReport,
 }
 
+/// Whether an open may create a namespace that has no manifest yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenBootstrap {
+    /// Bootstrap an empty namespace (`manifest/v0.json`, `p0`).
+    Create,
+    /// Report the namespace as absent and write nothing.
+    Never,
+}
+
+/// The session of an [`OpenBootstrap::Create`] open, which always yields one.
+fn created(opened: Result<Option<WriterSession>>) -> Result<WriterSession> {
+    opened?.ok_or_else(|| Error::invariant("a bootstrapping open returned no session"))
+}
+
 /// Where a namespace open spent its time, step by step. Logged with
 /// "opened namespace writer" and exported by the server as
 /// `namidb_namespace_open_seconds{phase}`.
@@ -567,12 +581,35 @@ impl WriterSession {
         paths: NamespacePaths,
         caches: SessionCaches,
     ) -> Result<Self> {
+        created(
+            Self::open_claiming(
+                store,
+                paths,
+                caches,
+                None,
+                crate::format::FormatUpgrade::Allow,
+                OpenBootstrap::Create,
+            )
+            .await,
+        )
+    }
+
+    /// [`Self::open_with_caches`] for a namespace that may not exist: `None`
+    /// when it has no manifest, in which case nothing is written (no
+    /// bootstrap). The existence check is the open's own first read, so an
+    /// existing namespace pays nothing extra for it.
+    pub async fn open_if_exists(
+        store: Arc<dyn ObjectStore>,
+        paths: NamespacePaths,
+        caches: SessionCaches,
+    ) -> Result<Option<Self>> {
         Self::open_claiming(
             store,
             paths,
             caches,
             None,
             crate::format::FormatUpgrade::Allow,
+            OpenBootstrap::Never,
         )
         .await
     }
@@ -589,11 +626,14 @@ impl WriterSession {
         caches: SessionCaches,
         upgrade: crate::format::FormatUpgrade,
     ) -> Result<Self> {
-        Self::open_claiming(store, paths, caches, None, upgrade).await
+        created(
+            Self::open_claiming(store, paths, caches, None, upgrade, OpenBootstrap::Create).await,
+        )
     }
 
     /// The open behind [`Self::open_with_caches`]; `yield_above` goes to
-    /// [`ManifestStore::claim_writer_unless_newer`].
+    /// [`ManifestStore::claim_writer_unless_newer`]. `None` only with
+    /// [`OpenBootstrap::Never`] for a namespace without a manifest.
     #[instrument(skip(store, paths, caches), fields(namespace = %paths.namespace()))]
     async fn open_claiming(
         store: Arc<dyn ObjectStore>,
@@ -601,7 +641,8 @@ impl WriterSession {
         caches: SessionCaches,
         yield_above: Option<crate::fence::Epoch>,
         upgrade: crate::format::FormatUpgrade,
-    ) -> Result<Self> {
+        bootstrap: OpenBootstrap,
+    ) -> Result<Option<Self>> {
         let manifest_store = ManifestStore::new(store.clone(), paths.clone());
         let wal_store = WalStore::new(store.clone(), paths.clone());
 
@@ -655,6 +696,11 @@ impl WriterSession {
                     report.recover = recover_elapsed;
                 }
                 (claimed, listed)
+            }
+            Err(Error::ObjectStore(object_store::Error::NotFound { .. }))
+                if bootstrap == OpenBootstrap::Never =>
+            {
+                return Ok(None);
             }
             Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
                 report.bootstrapped = true;
@@ -772,7 +818,7 @@ impl WriterSession {
         writer_local_cache_registry()
             .register(&session.property_index_cache, &session.unique_index);
         session.start_indexed_count_seed();
-        Ok(session)
+        Ok(Some(session))
     }
 
     /// With `NAMIDB_COUNT_SEED_ON_OPEN=1`, seed in the background the node
@@ -1750,14 +1796,17 @@ impl WriterSession {
             adjacency_cache: self.adjacency_cache.clone(),
         };
         let dropped_batches = self.dropped_batches.saturating_add(1);
-        *self = Self::open_claiming(
-            store,
-            paths,
-            caches,
-            yield_above,
-            crate::format::FormatUpgrade::Allow,
-        )
-        .await?;
+        *self = created(
+            Self::open_claiming(
+                store,
+                paths,
+                caches,
+                yield_above,
+                crate::format::FormatUpgrade::Allow,
+                OpenBootstrap::Create,
+            )
+            .await,
+        )?;
         self.dropped_batches = dropped_batches;
         Ok(())
     }
