@@ -116,6 +116,34 @@ async fn flushed_only_lookups_reuse_the_cache_across_wal_commits() {
         Some(&namidb_core::Value::I64(1))
     );
 
+    // A compaction rewrites the node SSTs: again a new identity, the same
+    // rows.
+    let node_ssts = |writer: &WriterSession| {
+        writer
+            .snapshot()
+            .manifest()
+            .manifest
+            .ssts
+            .iter()
+            .filter(|sst| sst.kind == namidb_storage::manifest::SstKind::Nodes)
+            .map(|sst| sst.id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = node_ssts(&writer);
+    writer.compact_l0(&Schema::empty()).await.unwrap();
+    assert_ne!(node_ssts(&writer), before, "the flushed runs are rewritten");
+    let hits = cache.hits();
+    let fourth = {
+        let snapshot = writer.snapshot().with_shared_node_cache(cache.clone());
+        snapshot
+            .persisted_only()
+            .batch_lookup_nodes("Doc", &ids)
+            .await
+            .unwrap()
+    };
+    assert_eq!(cache.hits(), hits, "a compaction starts a new identity");
+    assert_eq!(fourth, third);
+
     // Eviction or restore prunes the namespace as before.
     let prefix = ns.namespace_prefix().as_ref().to_string();
     assert!(cache.namespace_entries(&prefix) > 0);
@@ -231,6 +259,9 @@ async fn model_flushed_only_lookups_match_an_uncached_snapshot() {
         writer.commit_batch().await.unwrap();
         if next() % 3 == 0 {
             writer.flush(Schema::empty()).await.unwrap();
+        }
+        if next() % 7 == 0 {
+            writer.compact_l0(&Schema::empty()).await.unwrap();
         }
         let snapshot = writer.snapshot().with_shared_node_cache(cache.clone());
         let cached = snapshot
