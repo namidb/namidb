@@ -1344,7 +1344,47 @@ impl Metrics {
         );
         // 3.6 w0
         render_load(&mut out);
+        // 3.6 r
+        render_row_routes(&mut out);
         out
+    }
+}
+
+// 3.6 r
+/// Route counters from [`namidb_storage::row_route`]: how ordered-prefix
+/// candidates were proven and how result rows were built, plus the
+/// executor's row-moving paths.
+fn render_row_routes(out: &mut String) {
+    use namidb_storage::row_route::{ordered, row, OrderedPrefixRoute, RowRoute};
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_ordered_prefix_route_total Ordered String-property prefix work by route: \
+         candidates proven light / hydrated, declines by cost, backstop mismatches, result rows \
+         built from postings or hydrated for the window (NAMIDB_ORDERED_PREFIX)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_ordered_prefix_route_total counter");
+    for route in OrderedPrefixRoute::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_ordered_prefix_route_total{{route=\"{}\"}} {}",
+            route.as_str(),
+            ordered(route)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_row_route_total Executor operators that moved or pruned rows instead of \
+         copying them (NAMIDB_ROW_PIPELINE)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_row_route_total counter");
+    for route in RowRoute::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_row_route_total{{route=\"{}\"}} {}",
+            route.as_str(),
+            row(route)
+        );
     }
 }
 
