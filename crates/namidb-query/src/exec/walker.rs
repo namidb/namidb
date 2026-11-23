@@ -434,12 +434,17 @@ fn execute_operator<'a>(
                 name,
                 args,
                 yield_items,
+                limit_hint,
             } => {
+                let hints = ProcedureHints {
+                    limit_hint: limit_hint.as_ref(),
+                };
                 flat_call_procedure(
                     namespace.as_deref(),
                     name,
                     args,
                     yield_items,
+                    &hints,
                     snapshot,
                     params,
                 )
@@ -3640,11 +3645,36 @@ struct Step {
 /// `scan_edge_type` (which carries properties, for edge weights) — runs the
 /// kernel, then projects the canonical output columns to the YIELD bindings
 /// (or the canonical names when `YIELD` was omitted).
+/// What the plan around a `CALL` lets the procedure skip (3.6): how many of
+/// its best-first rows the statement reads at most.
+#[derive(Debug, Clone, Copy, Default)]
+struct ProcedureHints<'a> {
+    limit_hint: Option<&'a crate::plan::logical::ProcedureLimitHint>,
+}
+
+impl ProcedureHints<'_> {
+    /// `skip + limit` of the hint, resolved against `params`; `None` when
+    /// there is no hint or it bounds nothing.
+    fn row_bound(&self, params: &Params) -> Result<Option<usize>, ExecError> {
+        let Some(hint) = self.limit_hint else {
+            return Ok(None);
+        };
+        let skip = resolve_row_count(&hint.skip, params, "SKIP")?;
+        let limit = resolve_row_count(&hint.limit, params, "LIMIT")?;
+        if limit == u64::MAX {
+            return Ok(None);
+        }
+        Ok(usize::try_from(skip.saturating_add(limit)).ok())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn flat_call_procedure(
     namespace: Option<&str>,
     name: &str,
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
@@ -3652,7 +3682,7 @@ async fn flat_call_procedure(
     // label's text property rather than the edge graph. Dispatch them before
     // the (potentially expensive) algo-graph build below.
     if namespace == Some("search") {
-        return flat_search_procedure(name, args, yield_items, snapshot, params).await;
+        return flat_search_procedure(name, args, yield_items, hints, snapshot, params).await;
     }
     // Neo4j-compatible `CALL db.index.vector.queryNodes(indexName, k, queryVector)`.
     if namespace == Some("db.index.vector") {
@@ -4151,11 +4181,12 @@ async fn flat_search_procedure(
     name: &str,
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     match name {
-        "bm25" => bm25_search(args, yield_items, snapshot, params).await,
+        "bm25" => bm25_search(args, yield_items, hints, snapshot, params).await,
         "vector" => vector_search_procedure(args, yield_items, snapshot, params).await,
         "hybrid" => hybrid_search_procedure(args, yield_items, snapshot, params).await,
         other => Err(proc_unsupported(format!(
@@ -4181,10 +4212,21 @@ async fn flat_search_procedure(
 async fn bm25_search(
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    let options = bm25_search_args(args, params)?;
+    let mut options = bm25_search_args(args, params)?;
+    // A LIMIT over this call's best-first rows (optionally ordered by its own
+    // score, descending) reads only its first `skip + limit` rows, and the
+    // exact top `n` is the first `n` rows of the full ranking: rank no
+    // further. The TopN above still cuts and sorts.
+    if let Some(bound) = hints.row_bound(params)? {
+        if options.k.is_none_or(|k| bound < k) {
+            options.k = Some(bound);
+            namidb_storage::search_query_telemetry::record_limit_hint_applied();
+        }
+    }
     let filter = proc_opt_filter(options.filter.as_ref())?;
     let native_prefilter = proc_vector_prefilter(options.filter.as_ref());
     let filter_properties = options
@@ -13289,12 +13331,17 @@ fn execute_factor_operator<'a>(
                 name,
                 args,
                 yield_items,
+                limit_hint,
             } => {
+                let hints = ProcedureHints {
+                    limit_hint: limit_hint.as_ref(),
+                };
                 let rows = flat_call_procedure(
                     namespace.as_deref(),
                     name,
                     args,
                     yield_items,
+                    &hints,
                     snapshot,
                     params,
                 )

@@ -37,6 +37,7 @@ pub mod multiway_join;
 pub mod normalize;
 pub mod parquet_pushdown;
 pub mod path_count;
+pub mod procedure_limit;
 pub mod projection_pushdown;
 pub mod pushdown;
 mod unique_lookup;
@@ -141,6 +142,9 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         // it inspects is in its final shape, and before projection
         // pushdown so the new operator sees the right column hint.
         let multiway = detect_multiway_join(reordered);
+        // A LIMIT that keeps a prefix of a ranking procedure's output bounds
+        // the ranking (3.6). Recomputed from the shape every round.
+        let multiway = procedure_limit::apply_procedure_limit(multiway);
         // RFC-015: projection pushdown runs LAST in each round so it
         // sees the final NodeScan shape (with predicates already
         // absorbed) and can compute the minimal column set.

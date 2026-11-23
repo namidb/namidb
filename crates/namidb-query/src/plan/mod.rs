@@ -19,6 +19,7 @@ pub use explain::{
     explain_tree_verbose, explain_verbose, ExplainNode, RuntimeStats,
 };
 pub use logical::{
-    output_columns, AggregateExpr, LogicalPlan, OrderKey, ProjectionItem, RowCount, ShortestMode,
+    output_columns, AggregateExpr, LogicalPlan, OrderKey, ProcedureLimitHint, ProjectionItem,
+    RowCount, ShortestMode,
 };
 pub use lower::{lower, LowerError, LowerErrorKind};

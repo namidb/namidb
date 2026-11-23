@@ -498,6 +498,7 @@ fn lower_call(c: &ast::CallClause, ctx: &mut LowerCtx) -> Result<LogicalPlan, Lo
         name: c.name.clone(),
         args: c.args.clone(),
         yield_items,
+        limit_hint: None,
     })
 }
 

@@ -536,7 +536,21 @@ pub enum LogicalPlan {
         /// `(source_column, binding_name)` pairs; empty → emit the procedure's
         /// canonical columns verbatim.
         yield_items: Vec<(String, String)>,
+        /// The `SKIP` + `LIMIT` of a `TopN` that keeps a prefix of this
+        /// procedure's best-first output (set by
+        /// [`crate::optimize::procedure_limit`], `search.bm25` only). The
+        /// procedure ranks no further than `skip + limit`; the `TopN` above
+        /// still applies both, so the hint changes cost, never rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_hint: Option<ProcedureLimitHint>,
     },
+}
+
+/// The row window a statement reads from a ranking procedure's output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcedureLimitHint {
+    pub skip: RowCount,
+    pub limit: RowCount,
 }
 
 /// One participating variable in a [`LogicalPlan::MultiwayJoin`]
