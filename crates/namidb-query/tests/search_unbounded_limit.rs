@@ -4,6 +4,11 @@
 //! exactly the one the late check gives, on every route: the flat scan, a
 //! lone FT4 base, FT4 segments, and an index merging unflushed documents.
 //!
+//! An unbounded search with a `filter` is answered through the full-text
+//! index when one serves the label (native groups, a selective filter, a
+//! membership set, or the filter checked on the ranked hits), and must give
+//! exactly the exact scan's outcome.
+//!
 //! The cap is lowered to 100 hits for the whole binary
 //! (`NAMIDB_SEARCH_MAX_RESULT_BYTES` = 100 x 320 bytes); every test holds
 //! one lock because the early-limit switch is a process-wide variable.
@@ -37,8 +42,18 @@ fn lock() -> MutexGuard<'static, ()> {
     // environment.
     std::env::set_var("NAMIDB_SEARCH_MAX_RESULT_BYTES", (CAP * 320).to_string());
     std::env::remove_var(telemetry::EARLY_RESULT_LIMIT_ENV);
+    for name in UNBOUNDED_FILTER_SWITCHES {
+        std::env::remove_var(name);
+    }
     guard
 }
+
+/// The switches the unbounded filtered routes read.
+const UNBOUNDED_FILTER_SWITCHES: [&str; 3] = [
+    telemetry::UNBOUNDED_FILTER_INDEX_ENV,
+    telemetry::UNBOUNDED_FILTER_MEMBERSHIP_ENV,
+    "NAMIDB_HYBRID_TEXT_FILTER_SELECTIVE_CAP",
+];
 
 fn set_early(enabled: bool) {
     // Called with `ENV` held.
@@ -56,6 +71,7 @@ fn schema() -> Schema {
             properties: vec![
                 PropertyDef::new("body", DataType::Utf8, true).unwrap(),
                 PropertyDef::new("flag", DataType::Bool, true).unwrap(),
+                PropertyDef::new("n", DataType::Int64, true).unwrap(),
             ],
         })
         .unwrap()
@@ -90,6 +106,7 @@ fn record(i: usize) -> NodeWriteRecord {
     let mut properties = BTreeMap::new();
     properties.insert("body".into(), CoreValue::Str(body(i)));
     properties.insert("flag".into(), CoreValue::Bool(i % 6 == 0));
+    properties.insert("n".into(), CoreValue::I64(i as i64));
     NodeWriteRecord {
         properties,
         schema_version: 1,
@@ -299,4 +316,148 @@ async fn ft4_segments_refuse_exactly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merging_index_refuses_early_and_exactly() {
     assert_layout(Layout::Merging).await;
+}
+
+/// Which index route an unbounded filtered search may take; the oracle is
+/// the exact scan (`NAMIDB_SEARCH_UNBOUNDED_FILTER_INDEX=0`).
+#[derive(Clone, Copy, Debug)]
+enum FilterMode {
+    /// Every route allowed (native groups, selective, membership).
+    Default,
+    /// No selective route: the ranking is intersected with the membership.
+    NoSelective,
+    /// Neither selective nor membership: the filter is checked on the hits.
+    Residual,
+}
+
+fn set_filter_mode(mode: Option<FilterMode>) {
+    // Called with `ENV` held.
+    for name in UNBOUNDED_FILTER_SWITCHES {
+        std::env::remove_var(name);
+    }
+    match mode {
+        None => std::env::set_var(telemetry::UNBOUNDED_FILTER_INDEX_ENV, "0"),
+        Some(FilterMode::Default) => {}
+        Some(FilterMode::NoSelective) => {
+            std::env::set_var("NAMIDB_HYBRID_TEXT_FILTER_SELECTIVE_CAP", "0");
+        }
+        Some(FilterMode::Residual) => {
+            std::env::set_var("NAMIDB_HYBRID_TEXT_FILTER_SELECTIVE_CAP", "0");
+            std::env::set_var(telemetry::UNBOUNDED_FILTER_MEMBERSHIP_ENV, "0");
+        }
+    }
+}
+
+const FILTERED_QUERIES: [&str; 6] = [
+    "common",
+    "alpha",
+    "alpha gamma",
+    "\"common zeta\"",
+    "zeta w3",
+    "fresh",
+];
+
+const FILTERS: [&str; 7] = [
+    "{flag: true}",
+    "{flag: false}",
+    "{n: {lt: 40}}",
+    "{n: {gte: 20}, flag: false}",
+    "{n: {gte: 55, lt: 140}}",
+    "{n: 7}",
+    "{n: {lt: 0}}",
+];
+
+/// Every index route of an unbounded filtered search gives the exact scan's
+/// rows (ids, bit-exact scores, order) or its 413, on every layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unbounded_filtered_index_routes_match_the_scan() {
+    use telemetry::UnboundedFilterRoute as Route;
+    let _guard = lock();
+    for layout in [
+        Layout::Flat,
+        Layout::Ft4Base,
+        Layout::Ft4Segments,
+        Layout::Merging,
+    ] {
+        let writer = writer(&format!("filtered-{layout:?}").to_lowercase(), layout).await;
+        let snapshot = writer.snapshot();
+        let before = telemetry::snapshot();
+        let mut outcomes = [0usize; 2];
+        for mode in [
+            FilterMode::Default,
+            FilterMode::NoSelective,
+            FilterMode::Residual,
+        ] {
+            for query in FILTERED_QUERIES {
+                for filter in FILTERS {
+                    set_filter_mode(None);
+                    let (scan, _) = run(&snapshot, query, Some(filter)).await;
+                    set_filter_mode(Some(mode));
+                    let (index, _) = run(&snapshot, query, Some(filter)).await;
+                    assert_eq!(index, scan, "{layout:?} {mode:?} {query:?} {filter}");
+                    match index {
+                        Outcome::Rows(_) => outcomes[0] += 1,
+                        Outcome::ResultLimit => outcomes[1] += 1,
+                    }
+                }
+            }
+        }
+        set_filter_mode(Some(FilterMode::Default));
+        let after = telemetry::snapshot();
+        let moved = |route| after.unbounded_filter(route) - before.unbounded_filter(route);
+        // Both outcomes are exercised.
+        assert!(outcomes[0] > 0 && outcomes[1] > 0, "{layout:?}: {outcomes:?}");
+        if layout == Layout::Flat {
+            for route in [
+                Route::NativeGroups,
+                Route::Selective,
+                Route::Membership,
+                Route::Residual,
+            ] {
+                assert_eq!(moved(route), 0, "{layout:?} {route:?}");
+            }
+        } else {
+            for route in [Route::Selective, Route::Membership, Route::Residual] {
+                assert!(moved(route) > 0, "{layout:?} {route:?}: {after:?}");
+            }
+        }
+        // The oracle runs and the over-cap unfiltered rankings take the scan.
+        assert!(moved(Route::Scan) > 0, "{layout:?}");
+    }
+}
+
+/// The index route of an unbounded filtered search binds only the filter's
+/// properties to check it, and the switch restores the scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unbounded_filtered_switch_restores_the_scan() {
+    use telemetry::UnboundedFilterRoute as Route;
+    let _guard = lock();
+    let writer = writer("filtered-switch", Layout::Ft4Base).await;
+    let snapshot = writer.snapshot();
+    set_filter_mode(None);
+    let before = telemetry::snapshot();
+    let (scan, _) = run(&snapshot, "alpha", Some("{n: {lt: 40}}")).await;
+    let after = telemetry::snapshot();
+    assert_eq!(
+        after.unbounded_filter(Route::Scan) - before.unbounded_filter(Route::Scan),
+        1
+    );
+    set_filter_mode(Some(FilterMode::Residual));
+    let before = telemetry::snapshot();
+    let (index, _) = run(&snapshot, "alpha", Some("{n: {lt: 40}}")).await;
+    let after = telemetry::snapshot();
+    set_filter_mode(Some(FilterMode::Default));
+    assert_eq!(index, scan);
+    assert_eq!(
+        after.unbounded_filter(Route::Residual) - before.unbounded_filter(Route::Residual),
+        1
+    );
+    assert_eq!(
+        after.unbounded_filter(Route::Scan) - before.unbounded_filter(Route::Scan),
+        0
+    );
+    match index {
+        Outcome::Rows(rows) => assert_eq!(rows.len(), 40),
+        Outcome::ResultLimit => panic!("40 survivors are within the cap"),
+    }
 }

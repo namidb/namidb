@@ -1566,7 +1566,9 @@ fn sanitize_query(query: &str) -> String {
 /// Text/vector query-path counters from
 /// [`namidb_storage::search_query_telemetry`].
 fn render_search_query(out: &mut String) {
-    use namidb_storage::search_query_telemetry::{self as t, EarlyLimitRoute, HydrateMode};
+    use namidb_storage::search_query_telemetry::{
+        self as t, EarlyLimitRoute, HydrateMode, UnboundedFilterRoute,
+    };
     use std::fmt::Write as _;
     let snap = t::snapshot();
     let _ = writeln!(
@@ -1620,6 +1622,20 @@ fn render_search_query(out: &mut String) {
             snap.hydrate_rows(mode)
         );
     }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_unbounded_filter_total Unbounded filtered search.bm25 calls, by \
+         route."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_unbounded_filter_total counter");
+    for route in UnboundedFilterRoute::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_search_unbounded_filter_total{{route=\"{}\"}} {}",
+            route.as_str(),
+            snap.unbounded_filter(route)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1634,6 +1650,8 @@ mod search_query_tests {
             "namidb_search_limit_hint_total ",
             "namidb_search_hydrate_total{mode=\"column\"} ",
             "namidb_search_hydrate_rows_total{mode=\"point\"} ",
+            "namidb_search_unbounded_filter_total{route=\"membership\"} ",
+            "namidb_search_unbounded_filter_total{route=\"scan\"} ",
         ] {
             assert!(out.contains(line), "{line} missing from\n{out}");
         }

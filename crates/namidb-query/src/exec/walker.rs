@@ -4263,8 +4263,10 @@ async fn bm25_search(
             .await?
         }
         (Some(filter), None) => {
-            // An unbounded filtered result has no finite widening target. Use
-            // the exact two-pass scorer; corpus statistics remain unfiltered.
+            // An unbounded filtered result has no finite widening target:
+            // the full-text index serves it when it can prove the survivors
+            // exactly, else the exact two-pass scorer does. Corpus
+            // statistics stay unfiltered on every route.
             let mut props = options.props.clone();
             props.sort();
             props.dedup();
@@ -4272,13 +4274,13 @@ async fn bm25_search(
                 text_analyzer_for(snapshot, &options.label, &props),
                 &options.query,
             );
-            bm25_ranked_flat(
+            bm25_ranked_filtered_unbounded(
                 snapshot,
                 &options.label,
                 &props,
                 &parsed,
-                None,
-                Some((filter, params, &filter_properties)),
+                (filter, params, &filter_properties),
+                &native_prefilter.groups,
             )
             .await?
         }
@@ -4300,6 +4302,212 @@ async fn bm25_search(
         }
     }
     project_proc_rows("search.bm25", &["node", "score"], raw, yield_items)
+}
+
+/// Every filter survivor of an unbounded `search.bm25` ranking, best first
+/// (score descending, `NodeId` ascending), or the result-limit error when
+/// they exceed the materialised-result cap.
+///
+/// 3.5.4 always answered this with the two-pass scan of the label. When an
+/// ONLINE full-text index serves `(label, props)` the index now answers it,
+/// each route exact on its own:
+///
+/// 1. native filter groups: the index applies the String/Bool equality/IN
+///    groups inside its postings (an eligibility superset) and the whole
+///    filter is re-checked on the survivors;
+/// 2. a selective filter: the few admitted nodes are scored directly with
+///    the index's corpus statistics ([`bm25_selective_filtered`]);
+/// 3. the unfiltered ranking intersected with the filter's membership set;
+/// 4. the unfiltered ranking with the filter evaluated on the hits, bound
+///    with only the filter's properties ([`hydrate_ranked`]).
+///
+/// The unfiltered ranking (routes 3 and 4) and the group-filtered one may
+/// exceed the cap while the filter's survivors do not: the exact scan
+/// decides those, as it did before. So does an index that refers to a node
+/// that no longer resolves. `NAMIDB_SEARCH_UNBOUNDED_FILTER_INDEX=0` keeps
+/// the scan for every call.
+async fn bm25_ranked_filtered_unbounded(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    props: &[String],
+    parsed: &crate::exec::text_scoring::TextQuery,
+    filter: (&Expression, &Params, &[String]),
+    native_groups: &[(String, Vec<CoreValue>)],
+) -> Result<Vec<(NodeId, f64)>, ExecError> {
+    use namidb_storage::search_query_telemetry::{record_unbounded_filter, UnboundedFilterRoute};
+    #[cfg(feature = "text-index")]
+    if namidb_storage::search_query_telemetry::unbounded_filter_index_enabled()
+        && !parsed.is_empty()
+    {
+        if let Some((route, hits)) =
+            bm25_unbounded_filtered_index(snapshot, label, props, parsed, filter, native_groups)
+                .await?
+        {
+            record_unbounded_filter(route);
+            return Ok(hits);
+        }
+    }
+    #[cfg(not(feature = "text-index"))]
+    let _ = native_groups;
+    record_unbounded_filter(UnboundedFilterRoute::Scan);
+    bm25_ranked_flat(snapshot, label, props, parsed, None, Some(filter)).await
+}
+
+/// The index routes of [`bm25_ranked_filtered_unbounded`]; `None` hands the
+/// call to the exact scan.
+#[cfg(feature = "text-index")]
+async fn bm25_unbounded_filtered_index(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    props: &[String],
+    parsed: &crate::exec::text_scoring::TextQuery,
+    filter: (&Expression, &Params, &[String]),
+    native_groups: &[(String, Vec<CoreValue>)],
+) -> Result<Option<(namidb_storage::search_query_telemetry::UnboundedFilterRoute, Vec<(NodeId, f64)>)>, ExecError> {
+    use namidb_storage::search_query_telemetry::UnboundedFilterRoute;
+    let (filter_expression, params, filter_properties) = filter;
+    for property in filter_properties {
+        super::auto_index::note_unindexed(snapshot, label, property);
+    }
+    let Some(index_name) = snapshot
+        .manifest()
+        .manifest
+        .text_indexes
+        .iter()
+        .find(|descriptor| descriptor.matches(label, props))
+        .map(|descriptor| descriptor.name.clone())
+    else {
+        return Ok(None);
+    };
+    if building_text_scan(snapshot, label, props).is_some() {
+        return Ok(None);
+    }
+    // The ranking exceeded the cap before the filter: whether the survivors
+    // fit is the exact scan's call.
+    fn unfiltered<T>(
+        outcome: namidb_storage::Result<Option<T>>,
+    ) -> Result<Option<T>, ExecError> {
+        match outcome {
+            Ok(found) => Ok(found),
+            Err(namidb_storage::Error::SearchResultLimitExceeded { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // 1. Native groups, then the whole filter on what they admitted.
+    if !native_groups.is_empty() {
+        if let Some(hits) = unfiltered(
+            snapshot
+                .text_search_filter_groups(&index_name, label, parsed, None, native_groups)
+                .await,
+        )? {
+            let survivors =
+                residual_filter_survivors(snapshot, label, hits, filter_expression, params).await?;
+            return within_unbounded_cap(
+                survivors.map(|hits| (UnboundedFilterRoute::NativeGroups, hits)),
+            );
+        }
+    }
+    // 2. A selective filter: score the admitted nodes.
+    if let Some(hits) = bm25_selective_filtered(
+        snapshot,
+        label,
+        props,
+        parsed,
+        &index_name,
+        usize::MAX,
+        (filter_expression, params),
+        native_groups,
+    )
+    .await?
+    {
+        return within_unbounded_cap(Some((UnboundedFilterRoute::Selective, hits)));
+    }
+    // 3 / 4. The unfiltered ranking, then the filter.
+    let Some(hits) = unfiltered(snapshot.text_search(&index_name, label, parsed, None).await)?
+    else {
+        return Ok(None);
+    };
+    let membership =
+        if namidb_storage::search_query_telemetry::unbounded_filter_membership_enabled() {
+            filter_membership(snapshot, label, "node", "", filter_expression, params).await?
+        } else {
+            None
+        };
+    if let Some(membership) = membership {
+        let mut survivors = Vec::new();
+        for (position, (id, score)) in hits.into_iter().enumerate() {
+            if position % 4096 == 0 {
+                crate::exec::limits::check_deadline()?;
+            }
+            if membership.contains(&id) {
+                survivors.push((id, score));
+            }
+        }
+        return within_unbounded_cap(Some((UnboundedFilterRoute::Membership, survivors)));
+    }
+    within_unbounded_cap(
+        residual_filter_survivors(snapshot, label, hits, filter_expression, params)
+            .await?
+            .map(|hits| (UnboundedFilterRoute::Residual, hits)),
+    )
+}
+
+/// The ranked `hits` whose node passes `filter`, in rank order, binding only
+/// the properties the filter reads (the whole node when that is unknown).
+/// `None` when a hit no longer resolves to a node: the index and the node
+/// store disagree, and the exact scan recomputes from the nodes.
+#[cfg(feature = "text-index")]
+async fn residual_filter_survivors(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    hits: Vec<(NodeId, f64)>,
+    filter: &Expression,
+    params: &Params,
+) -> Result<Option<Vec<(NodeId, f64)>>, ExecError> {
+    let projection = match filter_property_projection(filter, "node") {
+        Some(keys) => ProcNodeProjection::Props(keys.into_iter().collect()),
+        None => ProcNodeProjection::All,
+    };
+    let ids: Vec<NodeId> = hits.iter().map(|(id, _)| *id).collect();
+    let nodes = hydrate_ranked(snapshot, label, &ids, &projection).await?;
+    let mut survivors = Vec::new();
+    for (position, ((id, score), node)) in hits.into_iter().zip(nodes).enumerate() {
+        if position % 4096 == 0 {
+            crate::exec::limits::check_deadline()?;
+        }
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        let mut row = Row::new();
+        row.set("node".to_string(), RuntimeValue::Node(Box::new(node)));
+        if evaluate(filter, &row, params)?.as_bool() == Some(true) {
+            survivors.push((id, score));
+        }
+    }
+    Ok(Some(survivors))
+}
+
+/// The unbounded result-limit check on a filtered result: its survivors are
+/// the answer, so more than the cap is the exact scan's 413 as well.
+#[cfg(feature = "text-index")]
+fn within_unbounded_cap<R>(
+    found: Option<(R, Vec<(NodeId, f64)>)>,
+) -> Result<Option<(R, Vec<(NodeId, f64)>)>, ExecError> {
+    use namidb_storage::search_workspace::{
+        estimated_text_result_bytes, search_max_result_bytes, search_max_text_result_hits,
+    };
+    if let Some((_, hits)) = found.as_ref() {
+        if hits.len() > search_max_text_result_hits() {
+            return Err(namidb_storage::Error::SearchResultLimitExceeded {
+                index_kind: "full-text",
+                estimated_bytes: estimated_text_result_bytes(hits.len()),
+                limit_bytes: search_max_result_bytes(),
+            }
+            .into());
+        }
+    }
+    Ok(found)
 }
 
 /// Ranked hits at or above which a search procedure binds its nodes from one
