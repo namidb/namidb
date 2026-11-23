@@ -19312,7 +19312,7 @@ mod tests {
                     .await
                     .unwrap();
                 let mut expected: Vec<u16> = (0..6000).step_by(300).collect();
-                expected.retain(|i| *i != 600 && !(*i == 900 && !disjoint));
+                expected.retain(|i| *i != 600 && (disjoint || *i != 900));
                 expected.push(601);
                 let mut expected: Vec<NodeId> = expected.into_iter().map(spread_node_id).collect();
                 expected.sort();

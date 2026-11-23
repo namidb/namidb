@@ -1400,7 +1400,7 @@ impl PropertyIndexCache {
                 .count_seed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !guard.as_ref().is_some_and(|seed| seed.id == id) {
+            if guard.as_ref().is_none_or(|seed| seed.id != id) {
                 return false;
             }
             guard.take().expect("checked above")
