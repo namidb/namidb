@@ -126,6 +126,9 @@ pub const DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// `with_buffer_pool_size` configures each buffer, not their aggregate.
 const FOYER_WRITE_BUFFER_COUNT: usize = 2;
+/// Smallest default write buffer once [`DeviceTierOptions::sized_buffers`]
+/// applies.
+const MIN_SIZED_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// Whether the device's block files bypass the kernel page cache
 /// (`NAMIDB_NVME_CACHE_DIRECT_IO`).
@@ -195,6 +198,16 @@ pub struct DeviceTierOptions {
     /// newly fetched pages were dropped instead of persisted
     /// (`NAMIDB_NVME_CACHE_MEMORY_FIRST=0` restores the hybrid read-through).
     pub memory_first_hits: bool,
+    /// Persist warm-up spans on the device only, never in the RAM tier,
+    /// whose blocks already hold the same bytes; a span read back from the
+    /// device is not kept resident either
+    /// (`NAMIDB_NVME_CACHE_SPAN_DISK_ONLY=0` keeps them resident).
+    pub span_disk_only: bool,
+    /// Default write buffers of a sixteenth of the RAM share (2-16 MiB)
+    /// instead of a quarter, a submit queue of two buffers, and no device
+    /// entry larger than one write buffer holds, which the device dropped
+    /// (`NAMIDB_NVME_CACHE_SIZING=v354` restores the 3.5.4 sizing).
+    pub sized_buffers: bool,
 }
 
 impl Default for DeviceTierOptions {
@@ -202,6 +215,8 @@ impl Default for DeviceTierOptions {
         Self {
             direct_io: DirectIoMode::Auto,
             memory_first_hits: true,
+            span_disk_only: true,
+            sized_buffers: true,
         }
     }
 }
@@ -212,11 +227,14 @@ impl DeviceTierOptions {
         Self {
             direct_io: DirectIoMode::Off,
             memory_first_hits: false,
+            span_disk_only: false,
+            sized_buffers: false,
         }
     }
 
     /// Resolve from the environment (`NAMIDB_NVME_CACHE_DIRECT_IO`,
-    /// `NAMIDB_NVME_CACHE_MEMORY_FIRST`).
+    /// `NAMIDB_NVME_CACHE_MEMORY_FIRST`, `NAMIDB_NVME_CACHE_SPAN_DISK_ONLY`,
+    /// `NAMIDB_NVME_CACHE_SIZING`).
     pub fn from_env() -> Result<Self, RangeCacheError> {
         let mut options = Self::default();
         if let Some(raw) = optional_nonempty_env(NVME_CACHE_DIRECT_IO_ENV)? {
@@ -228,6 +246,20 @@ impl DeviceTierOptions {
         }
         if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_MEMORY_FIRST")? {
             options.memory_first_hits = value;
+        }
+        if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_SPAN_DISK_ONLY")? {
+            options.span_disk_only = value;
+        }
+        if let Some(raw) = optional_nonempty_env("NAMIDB_NVME_CACHE_SIZING")? {
+            options.sized_buffers = match raw.to_ascii_lowercase().as_str() {
+                "v354" => false,
+                "v36" => true,
+                _ => {
+                    return Err(RangeCacheError::Configuration(format!(
+                        "NAMIDB_NVME_CACHE_SIZING must be v36 or v354, got {raw:?}"
+                    )))
+                }
+            };
         }
         Ok(options)
     }
@@ -484,7 +516,7 @@ impl RangeCacheConfig {
         disk_capacity_bytes: usize,
         device: DeviceTierOptions,
     ) -> Self {
-        let write_buffer_bytes = default_write_buffer_bytes(ram_budget_bytes);
+        let write_buffer_bytes = default_write_buffer_bytes(ram_budget_bytes, device.sized_buffers);
         Self {
             ram_budget_bytes,
             disk_path: Some(disk_path.into()),
@@ -555,9 +587,11 @@ impl RangeCacheConfig {
         } else {
             0
         };
+        let device = DeviceTierOptions::from_env()?;
         let write_buffer_bytes = if disk_path.is_some() {
-            optional_usize_env("NAMIDB_NVME_CACHE_WRITE_BUFFER_BYTES")?
-                .unwrap_or_else(|| default_write_buffer_bytes(ram_budget_bytes))
+            optional_usize_env("NAMIDB_NVME_CACHE_WRITE_BUFFER_BYTES")?.unwrap_or_else(|| {
+                default_write_buffer_bytes(ram_budget_bytes, device.sized_buffers)
+            })
         } else {
             0
         };
@@ -586,7 +620,7 @@ impl RangeCacheConfig {
             block_size_bytes,
             write_buffer_bytes,
             key_namespace,
-            device: DeviceTierOptions::from_env()?,
+            device,
         };
         let mut config = config;
         if degrade_to_memory_enabled() {
@@ -652,6 +686,31 @@ impl RangeCacheConfig {
     /// page size when pages are smaller.
     pub fn disk_min_entry_bytes(&self) -> usize {
         DISK_MIN_ENTRY_BYTES.min(self.page_size_bytes).max(1)
+    }
+
+    /// Largest entry written to the device: the max entry, but never more
+    /// than one write buffer holds (Foyer drops an entry its buffer cannot
+    /// take) once [`DeviceTierOptions::sized_buffers`] applies. Larger
+    /// entries stay in the memory tier.
+    pub fn disk_max_entry_bytes(&self) -> usize {
+        if !self.device.sized_buffers || self.disk_path.is_none() {
+            return self.max_entry_bytes;
+        }
+        self.max_entry_bytes.min(
+            self.write_buffer_bytes
+                .saturating_sub(STORAGE_ENTRY_HEADROOM_BYTES)
+                .max(1),
+        )
+    }
+
+    /// Foyer's submit-queue threshold: two write buffers (Foyer's own
+    /// default) with [`DeviceTierOptions::sized_buffers`], one before.
+    fn submit_queue_threshold_bytes(&self) -> usize {
+        if self.device.sized_buffers {
+            self.write_buffer_bytes.saturating_mul(2)
+        } else {
+            self.write_buffer_bytes
+        }
     }
 
     pub fn write_buffer_reservation_bytes(&self) -> usize {
@@ -896,6 +955,8 @@ struct RangeCacheCounters {
     /// RAM hits of device-eligible keys served by a plain memory lookup,
     /// each one a device rewrite 3.5.4 enqueued.
     memory_first_hits: AtomicU64,
+    /// Entries written to the device without a RAM copy (warm-up spans).
+    disk_only_inserts: AtomicU64,
 }
 
 /// Stable counter snapshot for diagnostics and tests.
@@ -939,6 +1000,7 @@ pub struct SharedRangeCacheSnapshot {
 pub struct DeviceTierStats {
     pub disk_eligible_bytes: u64,
     pub memory_first_hits: u64,
+    pub disk_only_inserts: u64,
     /// Whether the device was opened with direct I/O.
     pub direct_io: bool,
 }
@@ -1008,6 +1070,26 @@ impl RangeCacheBackend {
             }
             Self::Hybrid(cache) => {
                 cache.insert(key, value);
+            }
+        }
+    }
+
+    /// Write `value` to a hybrid cache's device without keeping it in its
+    /// memory tier. `false` for a memory-only cache or when admission
+    /// refuses it.
+    fn insert_disk_only(&self, key: String, value: Bytes) -> bool {
+        match self {
+            Self::Memory(_) => false,
+            Self::Hybrid(cache) => cache.storage_writer(key).insert(value).is_some(),
+        }
+    }
+
+    /// Drop the RAM copy of a hybrid cache's entry, keeping its device copy.
+    fn evict_memory(&self, key: &str) {
+        match self {
+            Self::Memory(_) => {}
+            Self::Hybrid(cache) => {
+                cache.memory().remove(key);
             }
         }
     }
@@ -1216,7 +1298,7 @@ impl ImmutableRangeCache {
                 .with_flushers(1)
                 .with_reclaimers(1)
                 .with_buffer_pool_size(config.write_buffer_bytes)
-                .with_submit_queue_size_threshold(config.write_buffer_bytes)
+                .with_submit_queue_size_threshold(config.submit_queue_threshold_bytes())
                 // No tombstone log: opening one reads it a page at a time,
                 // which took 1.4 s for an 8 GiB device before the first
                 // query after a start could use the cache. Keys name
@@ -1314,6 +1396,7 @@ impl ImmutableRangeCache {
         DeviceTierStats {
             disk_eligible_bytes: self.counters.disk_eligible_bytes.load(Ordering::Relaxed),
             memory_first_hits: self.counters.memory_first_hits.load(Ordering::Relaxed),
+            disk_only_inserts: self.counters.disk_only_inserts.load(Ordering::Relaxed),
             direct_io: self.direct_io,
         }
     }
@@ -1626,6 +1709,66 @@ impl ImmutableRangeCache {
         Ok(true)
     }
 
+    /// Write a device-eligible range to a hybrid cache's device only, never
+    /// to its RAM tier. `Ok(false)` when it would not reach the device (a
+    /// memory-only cache or a length routed to memory).
+    pub fn insert_disk_only(
+        &self,
+        object_path: &str,
+        generation: &str,
+        range: Range<u64>,
+        value: Bytes,
+    ) -> Result<bool, RangeCacheError> {
+        let key = ImmutableRangeKey::new(object_path, generation, range)?;
+        self.validate_value(&key, &value)?;
+        if !self.is_hybrid() || self.memory_only(value.len()) || !self.can_cache_key(&key) {
+            return Ok(false);
+        }
+        let len = value.len() as u64;
+        if !self.cache.insert_disk_only(self.storage_key(&key), value) {
+            self.counters
+                .admission_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.counters
+            .disk_eligible_bytes
+            .fetch_add(len, Ordering::Relaxed);
+        self.counters.disk_only_inserts.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Persist a warm-up span: device only with
+    /// [`DeviceTierOptions::span_disk_only`], else a plain insert (3.5.4).
+    fn persist_span(&self, path: &str, token: &str, span: Range<u64>, wire: Bytes) {
+        // Refused by admission: only a later miss.
+        let _ = if self.config.device.span_disk_only {
+            self.insert_disk_only(path, token, span, wire)
+        } else {
+            self.insert(path, token, span, wire)
+        };
+    }
+
+    /// Look up a persisted warm-up span. With
+    /// [`DeviceTierOptions::span_disk_only`] a span found on the device is
+    /// not kept in the RAM tier: its blocks are what queries read.
+    async fn get_span(
+        &self,
+        path: &str,
+        token: &str,
+        span: Range<u64>,
+    ) -> Result<Option<Bytes>, RangeCacheError> {
+        let key = ImmutableRangeKey::new(path, token, span)?;
+        let found = self.get_key(&key).await?;
+        if let Some(bytes) = &found {
+            if self.config.device.span_disk_only && self.is_hybrid() && !self.memory_only(bytes.len())
+            {
+                self.cache.evict_memory(&self.storage_key(&key));
+            }
+        }
+        Ok(found)
+    }
+
     /// Read-through cache with Foyer single-flight on a cold key.
     ///
     /// The supplied future fetches the authoritative exact range. Its result
@@ -1771,8 +1914,13 @@ impl ImmutableRangeCache {
     /// itself lives in RAM: writing arbitrary tiny values to the device would
     /// make its entry count proportional to device bytes and invalidate the
     /// configured bound, so a hybrid cache keeps them in its memory tier.
+    ///
+    /// An entry above [`RangeCacheConfig::disk_max_entry_bytes`] stays in
+    /// memory too. Routing remains a function of the length alone.
     fn memory_only(&self, len: usize) -> bool {
-        self.is_hybrid() && len < self.config.disk_min_entry_bytes()
+        self.is_hybrid()
+            && (len < self.config.disk_min_entry_bytes()
+                || len > self.config.disk_max_entry_bytes())
     }
 
     fn validate_value(
@@ -2252,7 +2400,7 @@ impl PinnedObjectRangeSource {
     ) -> crate::error::Result<Vec<Bytes>> {
         let (persist, span_bytes) = match &self.range_cache {
             Some(cache) if cache.is_hybrid() => {
-                (true, span_bytes.min(cache.config().max_entry_bytes as u64))
+                (true, span_bytes.min(cache.config().disk_max_entry_bytes() as u64))
             }
             _ => (false, span_bytes),
         };
@@ -2312,7 +2460,7 @@ impl PinnedObjectRangeSource {
                     let span = members[0].start..members[members.len() - 1].end;
                     let cached_span = match (&self.range_cache, &token) {
                         (Some(cache), Some(token)) if persist_spans => cache
-                            .get(path, token, span.clone())
+                            .get_span(path, token, span.clone())
                             .await
                             .ok()
                             .flatten()
@@ -2332,8 +2480,7 @@ impl PinnedObjectRangeSource {
                             let wire = self.direct_read(span.clone()).await?;
                             if let (Some(cache), Some(token)) = (&self.range_cache, &token) {
                                 if persist_spans {
-                                    // Refused by admission: only a later miss.
-                                    let _ = cache.insert(path, token, span.clone(), wire.clone());
+                                    cache.persist_span(path, token, span.clone(), wire.clone());
                                 }
                             }
                             wire
@@ -2390,8 +2537,7 @@ impl PinnedObjectRangeSource {
             async move {
                 let wire = source.direct_read(span.clone()).await.map_err(Arc::new)?;
                 if let Some((cache, path, token)) = persist {
-                    // Refused by admission: only a later miss.
-                    let _ = cache.insert(&path, &token, span, wire.clone());
+                    cache.persist_span(&path, &token, span, wire.clone());
                 }
                 Ok::<_, Arc<crate::error::Error>>(wire)
             }
@@ -3211,13 +3357,23 @@ fn hash_part(hasher: &mut blake3::Hasher, part: &[u8]) {
     hasher.update(part);
 }
 
-fn default_write_buffer_bytes(ram_budget_bytes: usize) -> usize {
+/// Default size of each write buffer. 3.5.4 carved a quarter of the RAM
+/// share per buffer (half of it for both), which more than halved the RAM
+/// tier of small plans; a sixteenth (2-16 MiB, at most a quarter) keeps the
+/// device fed with far less. `sized` false is the 3.5.4 formula.
+fn default_write_buffer_bytes(ram_budget_bytes: usize, sized: bool) -> usize {
     if ram_budget_bytes == 0 {
         return 0;
     }
-    (ram_budget_bytes / 4)
-        .clamp(PAGE_BYTES, DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES)
-        .min(ram_budget_bytes)
+    if !sized {
+        return (ram_budget_bytes / 4)
+            .clamp(PAGE_BYTES, DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES)
+            .min(ram_budget_bytes);
+    }
+    let buffer = (ram_budget_bytes / 16)
+        .clamp(MIN_SIZED_WRITE_BUFFER_BYTES, DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES)
+        .min(ram_budget_bytes / 4);
+    align_down(buffer, PAGE_BYTES).max(PAGE_BYTES)
 }
 
 fn align_up(value: usize, alignment: usize) -> Result<usize, RangeCacheError> {
@@ -4615,6 +4771,150 @@ mod tests {
         )
         .await;
         assert!(cache.is_none() && degraded, "a zero budget has nothing to fall back to");
+    }
+
+    /// The RAM page tier each cloud plan's range share keeps with its NVMe
+    /// device on (share ~34 % of NAMIDB_CACHE_MAX_BYTES), from the
+    /// configuration alone: nothing is allocated.
+    #[test]
+    fn plan_sized_hybrid_configs_keep_most_of_the_ram_tier() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        let share = |cache_max: usize| cache_max / 100 * 34;
+        let directory = tempfile::tempdir().unwrap();
+        // (cache max, device, 3.5.4 RAM tier floor, 3.6 RAM tier floor)
+        for (cache_max, device, v354_floor, v36_floor) in [
+            (96 * MIB, GIB, 14 * MIB, 26 * MIB),
+            (256 * MIB, 8 * GIB, 38 * MIB, 60 * MIB),
+            (GIB, 32 * GIB, 250 * MIB, 250 * MIB),
+            (1536 * MIB, 8 * GIB, 470 * MIB, 470 * MIB),
+        ] {
+            let budget = share(cache_max);
+            for (options, floor) in [
+                (DeviceTierOptions::default(), v36_floor),
+                (DeviceTierOptions::v354(), v354_floor),
+            ] {
+                let mut config =
+                    RangeCacheConfig::hybrid_with(budget, directory.path(), device, options);
+                config.key_namespace = "plan".into();
+                config.validate().unwrap();
+                let tier = config.memory_capacity_bytes();
+                assert!(
+                    tier >= floor,
+                    "cache {cache_max} device {device} {options:?}: RAM tier {tier}"
+                );
+                assert!(config.write_buffer_bytes.is_multiple_of(PAGE_BYTES));
+                assert!(config.disk_max_entry_bytes() <= config.max_entry_bytes);
+                assert!(
+                    config.disk_max_entry_bytes() + STORAGE_ENTRY_HEADROOM_BYTES
+                        <= config.write_buffer_bytes
+                        || !options.sized_buffers
+                );
+            }
+            let v36 = RangeCacheConfig::hybrid(budget, directory.path(), device);
+            let v354 = RangeCacheConfig::hybrid_with(
+                budget,
+                directory.path(),
+                device,
+                DeviceTierOptions::v354(),
+            );
+            assert!(v36.memory_capacity_bytes() >= v354.memory_capacity_bytes());
+            assert_eq!(v354.write_buffer_bytes, (budget / 4).min(16 * MIB));
+        }
+        // Tiny budgets keep valid, aligned buffers.
+        for budget in [64 * 1024, 1024 * 1024, 3 * MIB + 17] {
+            let buffer = default_write_buffer_bytes(budget, true);
+            assert!(buffer >= PAGE_BYTES && buffer.is_multiple_of(PAGE_BYTES));
+            assert!(buffer.max(PAGE_BYTES) <= (budget / 4).max(PAGE_BYTES));
+        }
+    }
+
+    /// An entry larger than a write buffer can take stays in memory (Foyer
+    /// would drop it), while one that fits still reaches the device.
+    #[tokio::test]
+    async fn entries_above_the_write_buffer_never_reach_the_device() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = hybrid_config(directory.path());
+        config.write_buffer_bytes = 32 * 1024;
+        assert_eq!(config.disk_max_entry_bytes(), 28 * 1024);
+        let cache = ImmutableRangeCache::open(config.clone()).await.unwrap();
+        assert!(cache.memory_only(30 * 1024) && !cache.memory_only(20 * 1024));
+        let large = Bytes::from(vec![3u8; 30 * 1024]);
+        let small = Bytes::from(vec![4u8; 20 * 1024]);
+        assert!(cache.insert("objects/r", "e", 0..30 * 1024, large).unwrap());
+        assert!(cache.insert("objects/r", "e", 0..20 * 1024, small.clone()).unwrap());
+        cache.close().await.unwrap();
+        drop(cache);
+        let reopened = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(reopened.get("objects/r", "e", 0..30 * 1024).await.unwrap(), None);
+        assert_eq!(
+            reopened.get("objects/r", "e", 0..20 * 1024).await.unwrap(),
+            Some(small)
+        );
+        reopened.close().await.unwrap();
+    }
+
+    /// A persistent warm-up keeps its blocks in RAM but the span only on the
+    /// device (3.5.4 kept both), and a span read back after a restart does
+    /// not stay resident either.
+    #[tokio::test]
+    async fn persistent_warm_up_spans_live_on_the_device_only() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let location = ObjectPath::from("objects/warm-span");
+        let body = Bytes::from((0..512 * 1024u32).map(|v| (v % 233) as u8).collect::<Vec<_>>());
+        store
+            .put(&location, PutPayload::from(body.clone()))
+            .await
+            .unwrap();
+        let meta = store.head(&location).await.unwrap();
+        // 30 blocks of 2000 bytes: one 60,000-byte span, above the device floor.
+        let blocks: Vec<Range<u64>> = (0..30u64)
+            .map(|i| 10_000 + i * 2_000..10_000 + (i + 1) * 2_000)
+            .collect();
+        let block_bytes: usize = blocks.iter().map(|b| (b.end - b.start) as usize).sum();
+        let resident_blocks = block_bytes + blocks.len() * STORAGE_KEY_BYTES;
+        for (options, span_resident) in [
+            (DeviceTierOptions::default(), false),
+            (DeviceTierOptions::v354(), true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = hybrid_config(directory.path());
+            config.device = options;
+            let cache = ImmutableRangeCache::open(config.clone()).await.unwrap();
+            let source = PinnedObjectRangeSource::from_meta_with_cache(
+                store.clone(),
+                meta.clone(),
+                Some(cache.clone()),
+            )
+            .unwrap();
+            let warm = source.read_blocks_warm(&blocks).await.unwrap();
+            for (range, bytes) in blocks.iter().zip(&warm) {
+                assert_eq!(bytes, &body.slice(range.start as usize..range.end as usize));
+            }
+            let usage = cache.memory_usage_bytes();
+            if span_resident {
+                assert!(usage >= resident_blocks + 60_000, "{options:?}: {usage}");
+            } else {
+                assert!(usage <= resident_blocks + 4096, "{options:?}: {usage}");
+                assert_eq!(cache.device_stats().disk_only_inserts, 1);
+            }
+            cache.close().await.unwrap();
+            drop(source);
+            drop(cache);
+
+            let reopened = ImmutableRangeCache::open(config).await.unwrap();
+            let source =
+                PinnedObjectRangeSource::from_meta_with_cache(store.clone(), meta.clone(), Some(reopened.clone()))
+                    .unwrap();
+            let again = source.read_blocks_warm(&blocks).await.unwrap();
+            assert_eq!(again, warm);
+            assert_eq!(source.stats().remote_requests, 0, "{options:?}: read from the device");
+            let usage = reopened.memory_usage_bytes();
+            if !span_resident {
+                assert!(usage <= resident_blocks + 4096, "{options:?} after restart: {usage}");
+            }
+            reopened.close().await.unwrap();
+        }
     }
 
     #[test]

@@ -1438,6 +1438,20 @@ fn render_storage_tier(out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "# HELP namidb_range_cache_nvme_disk_only_inserts_total Entries written to the NVMe tier \
+         without a RAM copy (warm-up spans)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_nvme_disk_only_inserts_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_disk_only_inserts_total {}",
+        device.disk_only_inserts
+    );
+    let _ = writeln!(
+        out,
         "# HELP namidb_range_cache_nvme_direct_io Whether the NVMe tier's device bypasses the page \
          cache (NAMIDB_NVME_CACHE_DIRECT_IO); 0 without a device."
     );
