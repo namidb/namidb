@@ -1501,6 +1501,59 @@ fn render_storage_tier(out: &mut String) {
             "namidb_object_store_reads_total{{path=\"{path}\"}} {requests}"
         );
     }
+    use namidb_storage::store_limit::{store_class_stats, StoreClass};
+    let classes = StoreClass::ALL.map(|class| (class.as_str(), store_class_stats(class)));
+    type Family = (
+        &'static str,
+        &'static str,
+        &'static str,
+        fn(&namidb_storage::store_limit::StoreClassStats) -> String,
+    );
+    let families: [Family; 6] = [
+        (
+            "namidb_store_limit",
+            "gauge",
+            "Cap on concurrent object-store requests by class (0: unbounded).",
+            |s| s.limit.to_string(),
+        ),
+        (
+            "namidb_store_inflight",
+            "gauge",
+            "Object-store requests holding a slot (a GET until its body is read).",
+            |s| s.inflight.to_string(),
+        ),
+        (
+            "namidb_store_requests_total",
+            "counter",
+            "Object-store requests through the limiter by class.",
+            |s| s.requests.to_string(),
+        ),
+        (
+            "namidb_store_waits_total",
+            "counter",
+            "Object-store requests that waited for a slot.",
+            |s| s.waits.to_string(),
+        ),
+        (
+            "namidb_store_wait_seconds_total",
+            "counter",
+            "Time object-store requests spent waiting for a slot.",
+            |s| format!("{:.6}", s.wait_nanos as f64 / 1e9),
+        ),
+        (
+            "namidb_store_wait_interrupted_total",
+            "counter",
+            "Waits for a slot ended by the statement's deadline or cancel.",
+            |s| s.interrupted.to_string(),
+        ),
+    ];
+    for (name, kind, help, value) in families {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for (class, stats) in &classes {
+            let _ = writeln!(out, "{name}{{class=\"{class}\"}} {}", value(stats));
+        }
+    }
 }
 
 /// RAII guard returned by [`Metrics::track_in_flight`]; decrements the

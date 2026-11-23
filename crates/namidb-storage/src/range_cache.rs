@@ -2260,7 +2260,10 @@ impl PinnedObjectRangeSource {
             ),
             _ => None,
         };
-        let result = self.read_range_inner(range, granularity).await;
+        let result = self
+            .read_range_inner(range, granularity)
+            .await
+            .map_err(statement_interrupt_or);
         if result.is_err() {
             // The metadata this source pins may have come from the
             // process-wide HEAD cache. Whatever failed, never let a cached
@@ -2826,6 +2829,18 @@ async fn resolved_shared_range_cache(
             Ok(None)
         }
         Err(error) => Err(pinned_range_cache_error(&meta.location, error)),
+    }
+}
+
+/// A read that stopped waiting for an object-store slot because its
+/// statement was interrupted reports the interrupt itself (a timeout, a
+/// cancel), not an object-store failure.
+fn statement_interrupt_or(error: crate::error::Error) -> crate::error::Error {
+    match crate::store_limit::interrupt_in_chain(&error) {
+        Some(crate::cancel::Interrupt::Timeout) => crate::error::Error::Timeout,
+        Some(crate::cancel::Interrupt::Cancelled) => crate::error::Error::Cancelled,
+        Some(crate::cancel::Interrupt::MemoryLimit) => crate::error::Error::MemoryLimit,
+        None => error,
     }
 }
 

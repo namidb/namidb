@@ -49,6 +49,7 @@ pub mod search_progress;
 pub mod search_workspace;
 pub(crate) mod spooled_object;
 pub mod sst;
+pub mod store_limit;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text;
