@@ -1436,6 +1436,17 @@ fn render_storage_tier(out: &mut String) {
         "namidb_range_cache_memory_first_hits_total {}",
         device.memory_first_hits
     );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_nvme_direct_io Whether the NVMe tier's device bypasses the page \
+         cache (NAMIDB_NVME_CACHE_DIRECT_IO); 0 without a device."
+    );
+    let _ = writeln!(out, "# TYPE namidb_range_cache_nvme_direct_io gauge");
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_direct_io {}",
+        u8::from(device.direct_io)
+    );
 }
 
 /// RAII guard returned by [`Metrics::track_in_flight`]; decrements the

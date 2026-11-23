@@ -127,10 +127,67 @@ pub const DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// `with_buffer_pool_size` configures each buffer, not their aggregate.
 const FOYER_WRITE_BUFFER_COUNT: usize = 2;
 
+/// Whether the device's block files bypass the kernel page cache
+/// (`NAMIDB_NVME_CACHE_DIRECT_IO`).
+///
+/// Buffered device I/O makes the page cache a second, unaccounted RAM cache
+/// of the device: on cgroup v2 its pages are charged to the engine's memory
+/// limit, so a device of a few GiB pushes a container into direct reclaim.
+/// Direct I/O keeps device bytes out of RAM; the RAM tier is the accounted
+/// cache. Foyer's device buffers are page-aligned and its offsets and lengths
+/// are multiples of 4 KiB, which `O_DIRECT` needs for 512-byte and 4 KiB
+/// logical blocks alike; the on-disk format is the same in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirectIoMode {
+    /// Probe the directory with an aligned `O_DIRECT` write and read; use
+    /// direct I/O when it works, the page cache otherwise (logged).
+    #[default]
+    Auto,
+    /// Require direct I/O: a directory that refuses it is an open failure.
+    On,
+    /// Buffered device I/O through the page cache (the 3.5.4 behaviour).
+    Off,
+}
+
+impl DirectIoMode {
+    /// Parse `auto`, `on`/`1`/`true` or `off`/`0`/`false` (any case).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if ["on", "1", "true"]
+            .iter()
+            .any(|value| raw.eq_ignore_ascii_case(value))
+        {
+            Some(Self::On)
+        } else if ["off", "0", "false"]
+            .iter()
+            .any(|value| raw.eq_ignore_ascii_case(value))
+        {
+            Some(Self::Off)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Environment variable selecting [`DirectIoMode`].
+pub const NVME_CACHE_DIRECT_IO_ENV: &str = "NAMIDB_NVME_CACHE_DIRECT_IO";
+
 /// Device-tier behaviour of a hybrid cache. Every switch defaults to the 3.6
 /// behaviour; turning one off restores what 3.5.4 did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceTierOptions {
+    /// Device I/O mode (`NAMIDB_NVME_CACHE_DIRECT_IO`, default `auto`).
+    pub direct_io: DirectIoMode,
     /// Serve a RAM-resident entry of a device-eligible key with a plain
     /// memory lookup. Foyer's hybrid read-through re-enqueues every memory
     /// hit of such a key for the device under write-on-insertion, which
@@ -143,6 +200,7 @@ pub struct DeviceTierOptions {
 impl Default for DeviceTierOptions {
     fn default() -> Self {
         Self {
+            direct_io: DirectIoMode::Auto,
             memory_first_hits: true,
         }
     }
@@ -152,13 +210,22 @@ impl DeviceTierOptions {
     /// Exactly the 3.5.4 device tier.
     pub fn v354() -> Self {
         Self {
+            direct_io: DirectIoMode::Off,
             memory_first_hits: false,
         }
     }
 
-    /// Resolve from the environment (`NAMIDB_NVME_CACHE_MEMORY_FIRST`).
+    /// Resolve from the environment (`NAMIDB_NVME_CACHE_DIRECT_IO`,
+    /// `NAMIDB_NVME_CACHE_MEMORY_FIRST`).
     pub fn from_env() -> Result<Self, RangeCacheError> {
         let mut options = Self::default();
+        if let Some(raw) = optional_nonempty_env(NVME_CACHE_DIRECT_IO_ENV)? {
+            options.direct_io = DirectIoMode::parse(&raw).ok_or_else(|| {
+                RangeCacheError::Configuration(format!(
+                    "{NVME_CACHE_DIRECT_IO_ENV} must be auto, on or off, got {raw:?}"
+                ))
+            })?;
+        }
         if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_MEMORY_FIRST")? {
             options.memory_first_hits = value;
         }
@@ -827,6 +894,8 @@ pub struct SharedRangeCacheSnapshot {
 pub struct DeviceTierStats {
     pub disk_eligible_bytes: u64,
     pub memory_first_hits: u64,
+    /// Whether the device was opened with direct I/O.
+    pub direct_io: bool,
 }
 
 /// Backing store for the range cache.
@@ -998,6 +1067,8 @@ pub struct ImmutableRangeCache {
     cache: RangeCacheBackend,
     config: Arc<RangeCacheConfig>,
     counters: Arc<RangeCacheCounters>,
+    /// The device was opened with direct I/O (see [`DirectIoMode`]).
+    direct_io: bool,
     // Holding the file keeps the cache directory process-exclusive. Foyer's
     // filesystem device does not lock the directory itself.
     _directory_lock: Option<Arc<File>>,
@@ -1069,6 +1140,7 @@ impl ImmutableRangeCache {
                 cache: RangeCacheBackend::Memory(cache),
                 config: Arc::new(config),
                 counters: Arc::new(RangeCacheCounters::default()),
+                direct_io: false,
                 _directory_lock: None,
             });
         };
@@ -1083,13 +1155,15 @@ impl ImmutableRangeCache {
             .with_filter(admits)
             .storage();
 
-        let directory_lock = {
+        let (directory_lock, direct_io) = {
             let path = disk_path.as_path();
             std::fs::create_dir_all(path)?;
             let lock = lock_cache_directory(path)?;
-            let device = FsDeviceBuilder::new(path)
-                .with_capacity(config.disk_capacity_bytes)
-                .build()?;
+            let direct_io = resolve_direct_io(path, config.device.direct_io, open_block_file_direct)?;
+            let device = FsDeviceBuilder::new(path).with_capacity(config.disk_capacity_bytes);
+            #[cfg(target_os = "linux")]
+            let device = device.with_direct(direct_io);
+            let device = device.build()?;
             let engine = BlockEngineConfig::new(device)
                 .with_block_size(config.block_size_bytes)
                 .with_indexer_shards(FOYER_INDEXER_SHARDS)
@@ -1108,7 +1182,7 @@ impl ImmutableRangeCache {
             builder = builder
                 .with_recover_mode(RecoverMode::Quiet)
                 .with_engine_config(engine);
-            Some(Arc::new(lock))
+            (Some(Arc::new(lock)), direct_io)
         };
 
         let cache = RangeCacheBackend::Hybrid(builder.build().await?);
@@ -1120,18 +1194,25 @@ impl ImmutableRangeCache {
             range_cache_disk_bytes = config.disk_capacity_bytes,
             range_cache_max_entry_bytes = config.max_entry_bytes,
             range_cache_hybrid = config.is_hybrid(),
+            range_cache_direct_io = direct_io,
             "opened immutable object-range cache"
         );
         Ok(Self {
             cache,
             config: Arc::new(config),
             counters: Arc::new(RangeCacheCounters::default()),
+            direct_io,
             _directory_lock: directory_lock,
         })
     }
 
     pub fn config(&self) -> &RangeCacheConfig {
         &self.config
+    }
+
+    /// Whether the device was opened with direct I/O (false without one).
+    pub fn direct_io(&self) -> bool {
+        self.direct_io
     }
 
     pub fn is_hybrid(&self) -> bool {
@@ -1188,6 +1269,7 @@ impl ImmutableRangeCache {
         DeviceTierStats {
             disk_eligible_bytes: self.counters.disk_eligible_bytes.load(Ordering::Relaxed),
             memory_first_hits: self.counters.memory_first_hits.load(Ordering::Relaxed),
+            direct_io: self.direct_io,
         }
     }
 
@@ -2851,6 +2933,153 @@ fn lock_cache_directory(path: &Path) -> Result<File, RangeCacheError> {
     Ok(file)
 }
 
+/// Probe file [`probe_direct_io`] writes and removes in a cache directory.
+const DIRECT_IO_PROBE_FILE: &str = ".namidb-direct-io-probe";
+/// Name prefix of Foyer's block files (foyer-storage `FsDevice`).
+const FOYER_BLOCK_FILE_PREFIX: &str = "foyer-storage-direct-fs-";
+
+/// Decide whether a cache directory's device uses direct I/O.
+///
+/// `open_direct` opens an existing block file the way Foyer does in direct
+/// mode. A block file it cannot open for lack of permission (typically
+/// `O_NOATIME` on a file owned by another uid, after the directory was laid
+/// out by another user) would fail the whole device open, so it is deleted
+/// first: the cache is reconstructible and the directory lock is held. If
+/// one cannot be deleted, `Auto` keeps the page cache and `On` fails.
+fn resolve_direct_io(
+    dir: &Path,
+    mode: DirectIoMode,
+    open_direct: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<bool, RangeCacheError> {
+    if mode == DirectIoMode::Off {
+        return Ok(false);
+    }
+    let refuse = |error: std::io::Error| -> Result<bool, RangeCacheError> {
+        match mode {
+            DirectIoMode::On => Err(RangeCacheError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "{NVME_CACHE_DIRECT_IO_ENV}=on but {} refuses direct I/O: {error}",
+                    dir.display()
+                ),
+            ))),
+            _ => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    %error,
+                    "direct I/O unavailable for the NVMe range cache; device I/O uses the page cache"
+                );
+                Ok(false)
+            }
+        }
+    };
+    let mut discarded = 0usize;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(FOYER_BLOCK_FILE_PREFIX))
+        {
+            continue;
+        }
+        let path = entry.path();
+        match open_direct(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Err(error) = std::fs::remove_file(&path) {
+                    return refuse(error);
+                }
+                discarded += 1;
+            }
+            Err(error) => return refuse(error),
+        }
+    }
+    if discarded > 0 {
+        tracing::warn!(
+            path = %dir.display(),
+            discarded,
+            "range cache: discarded block files this process cannot open for direct I/O"
+        );
+    }
+    match probe_direct_io(dir) {
+        Ok(()) => Ok(true),
+        Err(error) => refuse(error),
+    }
+}
+
+/// Open `path` read-write with `O_DIRECT | O_NOATIME`, as Foyer's direct
+/// device does.
+#[cfg(target_os = "linux")]
+fn open_block_file_direct(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT | libc::O_NOATIME)
+        .open(path)
+        .map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_block_file_direct(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "direct I/O for the range cache is Linux-only",
+    ))
+}
+
+/// A page-aligned window of `buffer`.
+#[cfg(target_os = "linux")]
+fn aligned_page(buffer: &mut [u8]) -> &mut [u8] {
+    let offset = (PAGE_BYTES - (buffer.as_ptr() as usize) % PAGE_BYTES) % PAGE_BYTES;
+    &mut buffer[offset..offset + PAGE_BYTES]
+}
+
+/// Write and read back one aligned page with `O_DIRECT | O_NOATIME` in
+/// `dir`: what Foyer's direct device needs from the filesystem (some FUSE,
+/// network and older tmpfs mounts refuse `O_DIRECT`).
+#[cfg(target_os = "linux")]
+fn probe_direct_io(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+    let path = dir.join(DIRECT_IO_PROBE_FILE);
+    let _ = std::fs::remove_file(&path);
+    let probe = || -> std::io::Result<()> {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT | libc::O_NOATIME)
+            .open(&path)?;
+        let mut written = vec![0u8; 2 * PAGE_BYTES];
+        let written = aligned_page(&mut written);
+        for (index, byte) in written.iter_mut().enumerate() {
+            *byte = (index % 251) as u8 ^ 0x5a;
+        }
+        file.write_all_at(written, 0)?;
+        let mut read = vec![0u8; 2 * PAGE_BYTES];
+        let read = aligned_page(&mut read);
+        file.read_exact_at(read, 0)?;
+        if read != written {
+            return Err(std::io::Error::other(
+                "direct I/O probe read back different bytes",
+            ));
+        }
+        Ok(())
+    };
+    let result = probe();
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_direct_io(_dir: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "direct I/O for the range cache is Linux-only",
+    ))
+}
+
 fn hash_part(hasher: &mut blake3::Hasher, part: &[u8]) {
     hasher.update(&(part.len() as u64).to_le_bytes());
     hasher.update(part);
@@ -4075,6 +4304,121 @@ mod tests {
             "3.5.4 rewrites a hot entry on its hits: {written} bytes"
         );
         assert_eq!(device.memory_first_hits, 0);
+    }
+
+    /// A directory on the crate's own filesystem (a disk in CI and on dev
+    /// hosts), unlike `/tmp`, which is often a tmpfs.
+    fn disk_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(".range-cache-test-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_io_probe_accepts_a_disk_directory_and_never_errors_on_tmpfs() {
+        let disk = disk_tempdir();
+        probe_direct_io(disk.path()).expect("a disk filesystem takes aligned O_DIRECT I/O");
+        assert!(
+            !disk.path().join(DIRECT_IO_PROBE_FILE).exists(),
+            "the probe cleans up"
+        );
+        // tmpfs takes O_DIRECT since Linux 6.6 only; Auto must open either way.
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.is_dir() {
+            if let Ok(dir) = tempfile::tempdir_in(shm) {
+                let resolved = resolve_direct_io(dir.path(), DirectIoMode::Auto, open_block_file_direct);
+                assert!(resolved.is_ok(), "auto never fails: {resolved:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_io_cache_round_trips_an_entry_across_reopen() {
+        let directory = disk_tempdir();
+        let config = hybrid_config(directory.path());
+        assert_eq!(config.device.direct_io, DirectIoMode::Auto);
+        let value = Bytes::from((0..40 * 1024u32).map(|v| (v % 253) as u8).collect::<Vec<_>>());
+        let range = 4096..4096 + value.len() as u64;
+
+        let cache = ImmutableRangeCache::open(config.clone()).await.unwrap();
+        assert_eq!(cache.direct_io(), cfg!(target_os = "linux"));
+        assert!(cache
+            .insert("objects/direct", "etag-d", range.clone(), value.clone())
+            .unwrap());
+        cache.close().await.unwrap();
+        drop(cache);
+
+        let reopened = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(reopened.direct_io(), cfg!(target_os = "linux"));
+        let got = reopened
+            .get("objects/direct", "etag-d", range)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(value), "read back from the device");
+        assert_eq!(reopened.stats().disk_hits, 1);
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_io_off_keeps_the_buffered_device() {
+        let directory = disk_tempdir();
+        let mut config = hybrid_config(directory.path());
+        config.device.direct_io = DirectIoMode::Off;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert!(!cache.direct_io());
+        assert!(!cache.device_stats().direct_io);
+        cache.close().await.unwrap();
+    }
+
+    #[test]
+    fn block_files_the_process_cannot_open_directly_are_discarded() {
+        let directory = disk_tempdir();
+        let own = directory.path().join(format!("{FOYER_BLOCK_FILE_PREFIX}00000000"));
+        let foreign = directory.path().join(format!("{FOYER_BLOCK_FILE_PREFIX}00000001"));
+        let unrelated = directory.path().join("unrelated");
+        for path in [&own, &foreign, &unrelated] {
+            std::fs::write(path, vec![0u8; PAGE_BYTES]).unwrap();
+        }
+        // Stands in for O_NOATIME on a file owned by another uid (EPERM),
+        // which an unprivileged test cannot create.
+        let opener = |path: &Path| {
+            if path == foreign.as_path() {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        };
+        let direct = resolve_direct_io(directory.path(), DirectIoMode::Auto, opener).unwrap();
+        assert_eq!(direct, cfg!(target_os = "linux"));
+        assert!(own.exists() && unrelated.exists());
+        assert!(!foreign.exists(), "the unusable block file is discarded");
+
+        // Any other refusal keeps the page cache under auto and fails under on.
+        let refusing = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        assert!(!resolve_direct_io(directory.path(), DirectIoMode::Auto, refusing).unwrap());
+        assert!(resolve_direct_io(directory.path(), DirectIoMode::On, refusing).is_err());
+        assert!(own.exists(), "a refusal never deletes a usable cache");
+        // Off never looks.
+        assert!(!resolve_direct_io(directory.path(), DirectIoMode::Off, refusing).unwrap());
+    }
+
+    #[test]
+    fn direct_io_mode_parses_its_spellings() {
+        for (raw, mode) in [
+            ("auto", DirectIoMode::Auto),
+            (" AUTO ", DirectIoMode::Auto),
+            ("on", DirectIoMode::On),
+            ("1", DirectIoMode::On),
+            ("true", DirectIoMode::On),
+            ("off", DirectIoMode::Off),
+            ("0", DirectIoMode::Off),
+            ("False", DirectIoMode::Off),
+        ] {
+            assert_eq!(DirectIoMode::parse(raw), Some(mode), "{raw}");
+        }
+        assert_eq!(DirectIoMode::parse("direct"), None);
     }
 
     #[tokio::test]
