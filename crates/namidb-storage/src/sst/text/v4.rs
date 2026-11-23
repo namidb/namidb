@@ -1482,6 +1482,43 @@ impl TextV4Reader {
         &self.footer.binding.segment
     }
 
+    /// Object length this reader was opened over.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Whether this already-open reader is exactly what [`Self::open`] would
+    /// return for `state` and `segment` now: its footer's lineage binding
+    /// (generation, index, whole segment reference and version-table
+    /// statistics) validates against them. Everything else `open` checks
+    /// (content digest, statistics, layout) depends only on the footer and
+    /// the segment reference, which the binding pins to the one it was
+    /// opened for, so a cached reader that rebinds needs no re-validation.
+    pub fn rebinds_to(&self, state: &SearchLsmState, segment: &SearchSegmentRef) -> bool {
+        self.footer.footer_version == FOOTER_VERSION
+            && state.kind == SearchLsmKind::Text
+            && self.footer.binding.validate(state, segment).is_ok()
+    }
+
+    /// Bytes a process-wide reader cache charges for this reader: the
+    /// resident metadata plus its decoded-dictionary block cache at its
+    /// bound (at most [`MAX_CACHED_DICTIONARY_BLOCKS`] blocks, each charged
+    /// at twice its raw size for the decoded form).
+    pub fn cache_weight_bytes(&self) -> usize {
+        let largest_raw = self
+            .footer
+            .dictionary
+            .iter()
+            .map(|block| block.wire.raw_len as usize)
+            .max()
+            .unwrap_or(0);
+        self.resident_metadata_bytes().saturating_add(
+            largest_raw
+                .saturating_mul(2)
+                .saturating_mul(MAX_CACHED_DICTIONARY_BLOCKS),
+        )
+    }
+
     pub fn version_reader(&self) -> &SearchVersionTableReader {
         &self.version_reader
     }
@@ -3139,7 +3176,6 @@ impl TextV4Reader {
         &self,
         reference: &DictionaryBlockRef,
     ) -> Result<Arc<Vec<TermEntry>>> {
-        const MAX_CACHED_DICTIONARY_BLOCKS: usize = 16;
         let key = reference.wire.range()?.start;
         if let Some(cached) = self
             .dictionary_blocks
@@ -4563,6 +4599,147 @@ fn plan_first_posting_round(cursors: &[PostingCursor]) -> Result<FirstPostingRou
     plan.blocks = chosen;
     plan.bytes = usize::try_from(total).unwrap_or(usize::MAX);
     Ok(plan)
+}
+
+/// Decoded dictionary blocks one reader keeps (cleared when full).
+const MAX_CACHED_DICTIONARY_BLOCKS: usize = 16;
+/// Dictionary bytes one read of the posting-head walk covers.
+pub(crate) const HEAD_DICTIONARY_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+/// Posting-head candidates the walk keeps at most (24 bytes each).
+pub(crate) const MAX_HEAD_CANDIDATES: usize = 1 << 18;
+/// Dictionary blocks one round of prefix expansion reads at most.
+const PREFIX_BATCH_MAX_BLOCKS: usize = 64;
+
+/// What [`TextV4Reader::prefetch_read_metadata_partial`] warmed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextV4MetadataPrefetch {
+    pub dictionary_bytes: u64,
+    pub version_bytes: u64,
+    pub doc_table_bytes: u64,
+    /// The whole dictionary is in the range cache (warmed now, or empty).
+    pub dictionary_resident: bool,
+    /// Some component did not fit the budget.
+    pub skipped: bool,
+}
+
+impl TextV4MetadataPrefetch {
+    pub fn total(&self) -> u64 {
+        self.dictionary_bytes
+            .saturating_add(self.version_bytes)
+            .saturating_add(self.doc_table_bytes)
+    }
+}
+
+/// One posting-head candidate of the warm-up walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeadCandidate {
+    doc_freq: u64,
+    bytes: u64,
+    dictionary: u32,
+    entry: u32,
+}
+
+impl HeadCandidate {
+    /// Larger is worse: lower document frequency, then later in the
+    /// dictionary (the 3.5.4 sort order, reversed).
+    fn rank(&self) -> (std::cmp::Reverse<u64>, u32, u32) {
+        (
+            std::cmp::Reverse(self.doc_freq),
+            self.dictionary,
+            self.entry,
+        )
+    }
+}
+
+impl PartialOrd for HeadCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeadCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+/// Streaming form of the 3.5.4 head selection ([`legacy_head_selection`]):
+/// the longest prefix, in rank order, of the candidates whose head bytes
+/// fit the budget. A max-heap of the kept candidates (worst on top) drops
+/// the worst while the kept bytes exceed the budget (or the count exceeds
+/// the cap); the best dropped candidate becomes the cutoff, and a later
+/// candidate ranked below the cutoff is refused outright, because the
+/// sorted prefix would have stopped at the cutoff before reaching it.
+#[derive(Debug)]
+struct HeadSelector {
+    kept: BinaryHeap<HeadCandidate>,
+    kept_bytes: u64,
+    budget: u64,
+    cap: usize,
+    cutoff: Option<HeadCandidate>,
+}
+
+impl HeadSelector {
+    fn new(budget: u64, cap: usize) -> Self {
+        Self {
+            kept: BinaryHeap::new(),
+            kept_bytes: 0,
+            budget,
+            cap: cap.max(1),
+            cutoff: None,
+        }
+    }
+
+    fn offer(&mut self, candidate: HeadCandidate) {
+        if self.cutoff.is_some_and(|cutoff| candidate > cutoff) {
+            return;
+        }
+        self.kept_bytes = self.kept_bytes.saturating_add(candidate.bytes);
+        self.kept.push(candidate);
+        while self.kept_bytes > self.budget || self.kept.len() > self.cap {
+            let Some(worst) = self.kept.pop() else {
+                break;
+            };
+            self.kept_bytes -= worst.bytes;
+            self.cutoff = Some(match self.cutoff {
+                Some(cutoff) => cutoff.min(worst),
+                None => worst,
+            });
+        }
+    }
+
+    /// Kept candidates as `(dictionary block, entry)`, in dictionary order.
+    fn into_selected(self) -> Vec<(u32, u32)> {
+        let mut selected = self
+            .kept
+            .into_iter()
+            .map(|candidate| (candidate.dictionary, candidate.entry))
+            .collect::<Vec<_>>();
+        selected.sort_unstable();
+        selected
+    }
+}
+
+/// The 3.5.4 head selection over `(document frequency, head bytes,
+/// dictionary block, entry)`: sort by frequency descending then dictionary
+/// order, take the longest prefix that fits `budget`, return it in
+/// dictionary order.
+fn legacy_head_selection(
+    mut candidates: Vec<(u64, u64, u32, u32)>,
+    budget: u64,
+) -> Vec<(u32, u32)> {
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.2, a.3).cmp(&(b.2, b.3))));
+    let mut selected = Vec::<(u32, u32)>::new();
+    let mut total = 0u64;
+    for (_, bytes, dictionary_index, entry_index) in candidates {
+        if total + bytes > budget {
+            break;
+        }
+        total += bytes;
+        selected.push((dictionary_index, entry_index));
+    }
+    selected.sort_unstable();
+    selected
 }
 
 /// Bytes of a posting list's head warmed at open (at least its first block).
