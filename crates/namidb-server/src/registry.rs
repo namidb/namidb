@@ -270,7 +270,8 @@ impl NamespaceRegistry {
             .read()
             .await
             .get(namespace)
-            .and_then(|slot| slot.get().cloned());
+            .and_then(|slot| slot.get().cloned())
+            .filter(|state| !state.is_retired());
         if let Some(state) = &state {
             state
                 .last_access
@@ -327,6 +328,14 @@ impl NamespaceRegistry {
         let now = self.now_secs();
         let existing = self.sessions.read().await.get(namespace).cloned();
         let slot = match existing {
+            // A state that is retired while still in the map gave up its
+            // deferred writer claim (eviction removes its victims first):
+            // replace it with a fresh open.
+            Some(slot) if slot.get().is_some_and(|state| state.is_retired()) => {
+                self.forget_retired_slot(namespace, &slot).await;
+                drop(slot);
+                self.insert_slot(namespace).await?
+            }
             Some(slot) => slot,
             None => self.insert_slot(namespace).await?,
         };
@@ -346,6 +355,17 @@ impl NamespaceRegistry {
             .last_access
             .store(now, std::sync::atomic::Ordering::Relaxed);
         Ok(state)
+    }
+
+    /// Remove `slot` from the map if it is still `namespace`'s slot.
+    async fn forget_retired_slot(&self, namespace: &str, slot: &Slot) {
+        let mut sessions = self.sessions.write().await;
+        if sessions
+            .get(namespace)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            sessions.remove(namespace);
+        }
     }
 
     /// Remove `namespace`'s slot when it holds no state and nobody else holds
@@ -465,16 +485,29 @@ impl NamespaceRegistry {
             .map_err(|e| RegistryError::InvalidNamespace(e.to_string()))?;
         let paths = NamespacePaths::new(&self.root, ns_id);
 
-        let opened = match bootstrap {
-            OpenBootstrap::Create => WriterSession::open(self.store.clone(), paths.clone())
-                .await
-                .map(Some),
-            OpenBootstrap::Never => WriterSession::open_if_exists(
+        let opened = if deferred_claim_enabled() {
+            // Serve reads from the loaded manifest at once; the writer claim
+            // runs in the background below, ahead of every write.
+            WriterSession::open_prepared(
                 self.store.clone(),
                 paths.clone(),
                 namidb_storage::SessionCaches::shared(),
+                namidb_storage::format::FormatUpgrade::Allow,
+                bootstrap,
             )
-            .await,
+            .await
+        } else {
+            match bootstrap {
+                OpenBootstrap::Create => WriterSession::open(self.store.clone(), paths.clone())
+                    .await
+                    .map(Some),
+                OpenBootstrap::Never => WriterSession::open_if_exists(
+                    self.store.clone(),
+                    paths.clone(),
+                    namidb_storage::SessionCaches::shared(),
+                )
+                .await,
+            }
         };
         let writer = opened
             .map_err(|e| match e {
@@ -499,12 +532,17 @@ impl NamespaceRegistry {
             crate::metrics::NamespaceOpenPhase::Ready,
             report.ready,
         );
-        crate::metrics::observe_namespace_open(
-            crate::metrics::NamespaceOpenPhase::Total,
-            report.total,
-        );
-        if !report.bootstrapped {
-            crate::metrics::count_namespace_claim(crate::metrics::NamespaceClaimOutcome::Inline);
+        let claim_pending = !writer.is_claimed();
+        if !claim_pending {
+            crate::metrics::observe_namespace_open(
+                crate::metrics::NamespaceOpenPhase::Total,
+                report.total,
+            );
+            if !report.bootstrapped {
+                crate::metrics::count_namespace_claim(
+                    crate::metrics::NamespaceClaimOutcome::Inline,
+                );
+            }
         }
 
         // Create the snapshot from the writer's owned snapshot (required by
@@ -536,6 +574,16 @@ impl NamespaceRegistry {
                 ))
             }),
         });
+
+        if claim_pending {
+            // Take the writer before anyone else can: every write, flush,
+            // compaction and group commit queues behind the claim on this
+            // FIFO mutex, while reads go through `snapshot` and never wait.
+            let guard = Arc::clone(&state.writer)
+                .try_lock_owned()
+                .expect("a new namespace's writer mutex is free");
+            tokio::spawn(complete_deferred_claim(Arc::clone(&state), guard));
+        }
 
         // Spawn per-namespace background maintenance (flush / compaction /
         // orphan sweep) so a multi-tenant namespace is as durable and
@@ -841,6 +889,15 @@ impl NamespaceRegistry {
             let restore_point_retention = maint.restore_point_retention;
             let ns = state.namespace.clone();
             let handle = tokio::spawn(async move {
+                // Nothing in this loop runs before the writer claim: its sweep
+                // and restore point lease are lock-free writes that belong to
+                // the namespace's writer, and a previous writer this process
+                // has not fenced yet may still be committing.
+                tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|evicted| *evicted) => return,
+                    _ = s.wait_for_writer_claim() => {}
+                }
                 // Open (or release) the restore point window on open. A
                 // namespace evicted for longer than the window comes back
                 // with a lapsed lease and starts a fresh window: nothing was
@@ -1103,6 +1160,13 @@ impl NamespaceState {
         self.cancel_maintenance();
     }
 
+    /// Wait until no one holds the writer mutex that was holding it when
+    /// this was called, in particular until a deferred writer claim (which
+    /// takes the mutex before the state is published) has finished.
+    pub(crate) async fn wait_for_writer_claim(&self) {
+        drop(self.writer.lock().await);
+    }
+
     /// Whether this in-memory namespace incarnation has been evicted.
     pub(crate) fn is_retired(&self) -> bool {
         self.retired.load(std::sync::atomic::Ordering::Acquire)
@@ -1319,6 +1383,88 @@ fn metadata_prefetch_enabled() -> bool {
             .as_deref(),
         Ok("0" | "false" | "off" | "no")
     )
+}
+
+/// `NAMIDB_DEFERRED_CLAIM=0` (or `off`/`false`) claims a namespace's writer
+/// inside its open, before it serves anything (3.5 behaviour). By default the
+/// open serves reads as soon as the manifest is loaded and its WAL tail
+/// recovered, and the claim runs right after in the background.
+fn deferred_claim_enabled() -> bool {
+    !std::env::var("NAMIDB_DEFERRED_CLAIM").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Claim attempts of a deferred claim before the incarnation is retired.
+const DEFERRED_CLAIM_ATTEMPTS: u32 = 3;
+/// Base backoff between deferred claim attempts, scaled per attempt.
+const DEFERRED_CLAIM_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The background half of a deferred-claim open: claim the writer while
+/// holding the writer mutex taken at open, then publish the claimed
+/// snapshot. A transient failure is retried; when the claim still fails (or
+/// is fenced: a peer holds a newer epoch than this open saw), the session
+/// abandons its claim and the incarnation is retired, so queued writes fail
+/// with a retryable error and the next request opens the namespace afresh.
+/// Reads served meanwhile were a committed version and stay valid.
+async fn complete_deferred_claim(
+    state: Arc<NamespaceState>,
+    mut writer: tokio::sync::OwnedMutexGuard<WriterSession>,
+) {
+    use crate::metrics::{count_namespace_claim, observe_namespace_open};
+    use crate::metrics::{NamespaceClaimOutcome, NamespaceOpenPhase};
+    let mut last_error = None;
+    for attempt in 0..DEFERRED_CLAIM_ATTEMPTS {
+        if state.is_retired() {
+            // Evicted before the claim: nothing to claim for.
+            writer.abandon_claim();
+            count_namespace_claim(NamespaceClaimOutcome::Skipped);
+            return;
+        }
+        if attempt > 0 {
+            tokio::time::sleep(DEFERRED_CLAIM_BACKOFF * attempt).await;
+        }
+        match writer.complete_claim().await {
+            Ok(()) => {
+                state.snapshot.store(writer.owned_snapshot());
+                let report = *writer.open_report();
+                observe_namespace_open(NamespaceOpenPhase::Claim, report.claim);
+                observe_namespace_open(NamespaceOpenPhase::WalList, report.wal_list);
+                observe_namespace_open(NamespaceOpenPhase::Total, report.total);
+                count_namespace_claim(NamespaceClaimOutcome::Deferred);
+                return;
+            }
+            Err(error) => {
+                let fatal = matches!(
+                    error,
+                    namidb_storage::Error::Fenced { .. }
+                        | namidb_storage::Error::NewerStorageFormat { .. }
+                        | namidb_storage::Error::StorageFormatUpgradeRequired { .. }
+                );
+                warn!(
+                    namespace = %state.namespace,
+                    attempt = attempt + 1,
+                    %error,
+                    "deferred writer claim failed"
+                );
+                last_error = Some(error);
+                if fatal {
+                    break;
+                }
+            }
+        }
+    }
+    error!(
+        namespace = %state.namespace,
+        error = %last_error.map(|e| e.to_string()).unwrap_or_default(),
+        "deferred writer claim gave up; retiring the namespace incarnation"
+    );
+    writer.abandon_claim();
+    state.mark_retired();
+    count_namespace_claim(NamespaceClaimOutcome::Failed);
 }
 
 /// Warm a freshly opened namespace in the background: node SST footers and
@@ -1952,5 +2098,280 @@ mod tests {
             .expect("an abandoned slot is not an open namespace");
         assert!(!reg.sessions.read().await.contains_key("abandoned"));
         drop(guard);
+    }
+
+    // 3.6 o: deferred writer claim and the pre-open without a LIST.
+
+    /// Gates a namespace's pointer creates (holds or fails them) and counts
+    /// LISTs, for the deferred-claim tests.
+    #[derive(Debug)]
+    struct ClaimGate {
+        inner: Arc<dyn ObjectStore>,
+        /// Pointer creates under this prefix are gated.
+        pointer_prefix: String,
+        hold: std::sync::atomic::AtomicBool,
+        released: tokio::sync::Notify,
+        fail_remaining: std::sync::atomic::AtomicUsize,
+        lists: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ClaimGate {
+        fn new(namespace: &str) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                pointer_prefix: format!("{namespace}/manifest/pointer/"),
+                hold: std::sync::atomic::AtomicBool::new(false),
+                released: tokio::sync::Notify::new(),
+                fail_remaining: std::sync::atomic::AtomicUsize::new(0),
+                lists: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn release(&self) {
+            self.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.released.notify_waiters();
+        }
+    }
+
+    impl std::fmt::Display for ClaimGate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ClaimGate({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ClaimGate {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            use std::sync::atomic::Ordering;
+            if location.as_ref().starts_with(&self.pointer_prefix) {
+                while self.hold.load(Ordering::SeqCst) {
+                    let released = self.released.notified();
+                    if !self.hold.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    released.await;
+                }
+                let mut remaining = self.fail_remaining.load(Ordering::SeqCst);
+                let mut fail = false;
+                while remaining > 0 {
+                    match self.fail_remaining.compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            fail = true;
+                            break;
+                        }
+                        Err(now) => remaining = now,
+                    }
+                }
+                if fail {
+                    return Err(object_store::Error::Generic {
+                        store: "ClaimGate",
+                        source: "injected pointer create failure".into(),
+                    });
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.lists
+                .lock()
+                .unwrap()
+                .push(prefix.map(|p| p.as_ref().to_string()).unwrap_or_default());
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.lists
+                .lock()
+                .unwrap()
+                .push(prefix.map(|p| p.as_ref().to_string()).unwrap_or_default());
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+    }
+
+    fn gate_registry(store: Arc<ClaimGate>) -> NamespaceRegistry {
+        let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), Duration::ZERO);
+        NamespaceRegistry::new(
+            store,
+            String::new(),
+            0,
+            Duration::from_secs(3600),
+            metrics,
+            MaintenanceConfig::default(),
+        )
+    }
+
+    /// Seed `namespace` with `persons` committed (unflushed: WAL tail only)
+    /// rows, through a writer that is gone again.
+    async fn seed_persons(store: &Arc<ClaimGate>, namespace: &str, persons: usize) {
+        let inner: Arc<dyn ObjectStore> = store.clone();
+        let reg = gate_registry(Arc::clone(store));
+        let state = reg.get_or_open(namespace).await.expect("seed open");
+        for i in 0..persons {
+            create_person(&state, &format!("p{i}")).await;
+        }
+        drop(state);
+        drop(reg);
+        let _ = inner;
+    }
+
+    #[tokio::test]
+    async fn reads_are_served_while_the_deferred_claim_is_pending() {
+        let gate = ClaimGate::new("acme");
+        seed_persons(&gate, "acme", 2).await;
+        let deferred_before = crate::metrics::namespace_claims(
+            crate::metrics::NamespaceClaimOutcome::Deferred,
+        );
+        gate.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reg = gate_registry(Arc::clone(&gate));
+        let state = tokio::time::timeout(Duration::from_secs(5), reg.get_or_open("acme"))
+            .await
+            .expect("the open must not wait for the writer claim")
+            .expect("open");
+        // The WAL tail is visible before the claim.
+        assert_eq!(count_persons(&state).await, 2);
+        // A write queues behind the claim.
+        let writer = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { create_person(&state, "late").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!writer.is_finished(), "a write must wait for the claim");
+        // Reads keep being served meanwhile.
+        assert_eq!(count_persons(&state).await, 2);
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the write proceeds once the claim lands")
+            .expect("write");
+        assert_eq!(count_persons(&state).await, 3);
+        assert!(state.writer.lock().await.is_claimed());
+        assert!(
+            crate::metrics::namespace_claims(crate::metrics::NamespaceClaimOutcome::Deferred)
+                > deferred_before
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_deferred_claim_retires_the_incarnation_and_reopens() {
+        let gate = ClaimGate::new("acme");
+        seed_persons(&gate, "acme", 1).await;
+        gate.fail_remaining
+            .store(DEFERRED_CLAIM_ATTEMPTS as usize, std::sync::atomic::Ordering::SeqCst);
+        let reg = gate_registry(Arc::clone(&gate));
+        let first = reg.get_or_open("acme").await.expect("open");
+        assert_eq!(count_persons(&first).await, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !first.is_retired() {
+            assert!(Instant::now() < deadline, "the failed claim never retired the state");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!first.writer.lock().await.is_claimed());
+        assert!(reg.get_if_open("acme").await.is_none());
+        // The next request opens afresh and claims.
+        let second = reg.get_or_open("acme").await.expect("reopen");
+        assert!(!Arc::ptr_eq(&first, &second));
+        create_person(&second, "after").await;
+        assert!(second.writer.lock().await.is_claimed());
+        assert_eq!(count_persons(&second).await, 2);
+        assert_eq!(reg.len().await, 1);
+    }
+
+    #[tokio::test]
+    async fn pre_open_of_a_missing_namespace_creates_nothing_and_leaves_no_slot() {
+        let gate = ClaimGate::new("ghost");
+        let reg = gate_registry(Arc::clone(&gate));
+        assert!(reg.open_existing("ghost").await.expect("probe").is_none());
+        assert_eq!(reg.len().await, 0);
+        let mut objects = gate.inner.list(None);
+        use futures::StreamExt;
+        assert!(objects.next().await.is_none(), "nothing may be written");
+    }
+
+    #[tokio::test]
+    async fn pre_open_does_not_list_the_manifest_directory() {
+        let gate = ClaimGate::new("acme");
+        seed_persons(&gate, "acme", 1).await;
+        gate.lists.lock().unwrap().clear();
+        let reg = gate_registry(Arc::clone(&gate));
+        let state = reg
+            .open_existing("acme")
+            .await
+            .expect("pre-open")
+            .expect("exists");
+        // Wait for the background claim.
+        assert!(state.writer.lock().await.is_claimed());
+        let lists = gate.lists.lock().unwrap().clone();
+        assert!(
+            !lists.iter().any(|prefix| prefix.contains("manifest")),
+            "the open path must not LIST manifest objects: {lists:?}"
+        );
+        assert_eq!(count_persons(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn pre_open_refuses_a_namespace_being_restored() {
+        let gate = ClaimGate::new("fresh");
+        let reg = gate_registry(Arc::clone(&gate));
+        let guard = reg.begin_restore("fresh").await.expect("reserve");
+        assert!(matches!(
+            reg.open_existing("fresh").await,
+            Err(RegistryError::Unavailable(_))
+        ));
+        drop(guard);
+        assert!(reg.open_existing("fresh").await.expect("probe").is_none());
     }
 }
