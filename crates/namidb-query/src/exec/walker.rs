@@ -312,6 +312,10 @@ fn operator_output_kind(plan: &LogicalPlan) -> crate::exec::memory::OutputKind {
         LogicalPlan::TopN { .. } | LogicalPlan::Distinct { .. } | LogicalPlan::Union { .. } => {
             OutputKind::Replaced
         }
+        // A consuming projection frees each input row as it projects it.
+        LogicalPlan::Project {
+            distinct: false, ..
+        } if crate::exec::pipeline::row_pipeline_enabled() => OutputKind::Replaced,
         _ => OutputKind::Additive,
     }
 }
@@ -834,7 +838,11 @@ fn execute_operator<'a>(
                 }
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                let projected = project_rows(&rows, items, *discard_input_bindings, params)?;
+                let projected = if crate::exec::pipeline::row_pipeline_enabled() {
+                    project_rows_owned(rows, items, *discard_input_bindings, params)?
+                } else {
+                    project_rows(&rows, items, *discard_input_bindings, params)?
+                };
                 if *distinct {
                     dedup_rows(projected)
                 } else {
@@ -11681,6 +11689,135 @@ pub(crate) fn project_rows(
     Ok(out)
 }
 
+/// How [`project_rows_owned`] produces one projection item.
+#[derive(Clone, Copy)]
+enum ProjectMove<'p> {
+    /// Evaluate against the input row (borrowing).
+    Evaluate,
+    /// `RETURN x`: move the binding out of the consumed row.
+    Binding(&'p str),
+    /// `RETURN a.k`: move the property out of the consumed node / map.
+    Property(&'p str, &'p str),
+}
+
+/// Plan the moves of a discarding projection: an item that is a bare
+/// variable, or a property of one, may take its value out of the input row
+/// when no other item reads that variable. `None` when an item reads through
+/// a form whose reads are not visible (then every item is evaluated).
+fn plan_project_moves(items: &[ProjectionItem]) -> Option<Vec<ProjectMove<'_>>> {
+    let mut reads: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for item in items {
+        let mut names = Vec::new();
+        if !crate::exec::expr::collect_free_names(&item.expression, &mut names) {
+            return None;
+        }
+        for name in names {
+            *reads.entry(name).or_default() += 1;
+        }
+    }
+    let read_once = |name: &str| reads.get(name).copied() == Some(1);
+    Some(
+        items
+            .iter()
+            .map(|item| match &item.expression.kind {
+                ExpressionKind::Variable(var) if read_once(&var.name) => {
+                    ProjectMove::Binding(var.name.as_str())
+                }
+                ExpressionKind::Property(access) => match &access.target.kind {
+                    ExpressionKind::Variable(var) if read_once(&var.name) => {
+                        ProjectMove::Property(var.name.as_str(), access.key.name.as_str())
+                    }
+                    _ => ProjectMove::Evaluate,
+                },
+                _ => ProjectMove::Evaluate,
+            })
+            .collect(),
+    )
+}
+
+/// [`project_rows`] that consumes its input (3.6): each input row is freed
+/// as soon as it is projected, so the operator peaks at about
+/// `max(input, output)` instead of `input + output`, and a discarding
+/// projection (`WITH a.text AS t`) moves bare bindings and properties of
+/// bindings no other item reads out of the row instead of copying them. The
+/// rows are identical to [`project_rows`]'s; which error surfaces first can
+/// differ when several items fail.
+pub(crate) fn project_rows_owned(
+    rows: Vec<Row>,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    params: &Params,
+) -> Result<Vec<Row>, ExecError> {
+    namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::OwnedProjection);
+    let moves = if discard_input_bindings {
+        plan_project_moves(items)
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    // Input bytes freed since the last observation: credited against the
+    // output's growth, since the inputs' charge is still on the budget.
+    let mut freed = 0usize;
+    let mut values: Vec<Option<RuntimeValue>> = Vec::with_capacity(items.len());
+    for mut row in rows {
+        guard.tick()?;
+        if meter.active() {
+            freed = freed.saturating_add(crate::exec::memory::estimate_row_bytes(&row));
+        }
+        values.clear();
+        match &moves {
+            Some(moves) => {
+                for (item, how) in items.iter().zip(moves) {
+                    values.push(match how {
+                        ProjectMove::Evaluate => Some(evaluate(&item.expression, &row, params)?),
+                        _ => None,
+                    });
+                }
+                for ((item, how), slot) in items.iter().zip(moves).zip(values.iter_mut()) {
+                    let taken = match how {
+                        ProjectMove::Evaluate => continue,
+                        ProjectMove::Binding(name) => row.bindings.remove(*name),
+                        ProjectMove::Property(name, key) => row
+                            .bindings
+                            .remove(*name)
+                            .map(|target| crate::exec::expr::property_take(target, key)),
+                    };
+                    *slot = Some(match taken {
+                        Some(value) => value,
+                        // Unbound: evaluate for the exact error.
+                        None => evaluate(&item.expression, &row, params)?,
+                    });
+                }
+            }
+            None => {
+                for item in items {
+                    values.push(Some(evaluate(&item.expression, &row, params)?));
+                }
+            }
+        }
+        let mut new_row = if discard_input_bindings {
+            Row::new()
+        } else {
+            row
+        };
+        for (item, value) in items.iter().zip(values.drain(..)) {
+            new_row.set(
+                item.alias.clone(),
+                value.expect("every projection item produced a value"),
+            );
+        }
+        out.push(new_row);
+        if out.len() % METER_STRIDE == 0 {
+            meter.observe(&out)?;
+            meter.release(std::mem::take(&mut freed));
+        }
+    }
+    meter.observe(&out)?;
+    Ok(out)
+}
+
 // ───────────────────────── Sort / Distinct ───────────────────────────
 
 /// Serve `TopN(NodeScan)` for one ascending String property from its equality
@@ -13231,6 +13368,10 @@ fn factor_output_kind(plan: &LogicalPlan) -> crate::exec::memory::OutputKind {
         | LogicalPlan::TopN { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::Union { .. } => OutputKind::Replaced,
+        // A consuming projection frees each materialised input row.
+        LogicalPlan::Project {
+            distinct: false, ..
+        } if crate::exec::pipeline::row_pipeline_enabled() => OutputKind::Replaced,
         _ => OutputKind::Additive,
     }
 }
@@ -13738,7 +13879,11 @@ fn execute_factor_operator<'a>(
                     execute_factor_inner_with_routing(input, snapshot, params, outer, routing)
                         .await?;
                 let input_rows = materialize_metered(input_set)?;
-                let projected = project_rows(&input_rows, items, *discard_input_bindings, params)?;
+                let projected = if crate::exec::pipeline::row_pipeline_enabled() {
+                    project_rows_owned(input_rows, items, *discard_input_bindings, params)?
+                } else {
+                    project_rows(&input_rows, items, *discard_input_bindings, params)?
+                };
                 let rows = if *distinct {
                     dedup_rows(projected)?
                 } else {
