@@ -1344,6 +1344,8 @@ impl Metrics {
         );
         // 3.6 w0
         render_load(&mut out);
+        // 3.6 s
+        render_storage_tier(&mut out);
         out
     }
 }
@@ -1395,6 +1397,45 @@ fn render_load(out: &mut String) {
     );
     let _ = writeln!(out, "# TYPE namidb_load_aware_enabled gauge");
     let _ = writeln!(out, "namidb_load_aware_enabled {}", u8::from(load.enabled));
+}
+
+/// Range-cache device tier and object-store gauges from
+/// [`namidb_storage::range_cache`]. Like the other range-cache families, a
+/// scrape never initializes the cache.
+fn render_storage_tier(out: &mut String) {
+    use std::fmt::Write as _;
+    let device = namidb_storage::range_cache::shared_range_cache_snapshot()
+        .unwrap_or_default()
+        .device;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_nvme_eligible_bytes_total Bytes handed to the NVMe tier for \
+         writing (read-through misses and inserts of device-sized entries); compare with \
+         namidb_range_cache_nvme_io_bytes_total{{operation=\"write\"}}."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_nvme_eligible_bytes_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_eligible_bytes_total {}",
+        device.disk_eligible_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_memory_first_hits_total RAM hits of device-sized entries \
+         served without re-enqueueing them for the NVMe tier."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_memory_first_hits_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_memory_first_hits_total {}",
+        device.memory_first_hits
+    );
 }
 
 /// RAII guard returned by [`Metrics::track_in_flight`]; decrements the

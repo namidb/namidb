@@ -127,6 +127,45 @@ pub const DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// `with_buffer_pool_size` configures each buffer, not their aggregate.
 const FOYER_WRITE_BUFFER_COUNT: usize = 2;
 
+/// Device-tier behaviour of a hybrid cache. Every switch defaults to the 3.6
+/// behaviour; turning one off restores what 3.5.4 did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceTierOptions {
+    /// Serve a RAM-resident entry of a device-eligible key with a plain
+    /// memory lookup. Foyer's hybrid read-through re-enqueues every memory
+    /// hit of such a key for the device under write-on-insertion, which
+    /// rewrote hot pages on every hit and kept the submit queue full, so
+    /// newly fetched pages were dropped instead of persisted
+    /// (`NAMIDB_NVME_CACHE_MEMORY_FIRST=0` restores the hybrid read-through).
+    pub memory_first_hits: bool,
+}
+
+impl Default for DeviceTierOptions {
+    fn default() -> Self {
+        Self {
+            memory_first_hits: true,
+        }
+    }
+}
+
+impl DeviceTierOptions {
+    /// Exactly the 3.5.4 device tier.
+    pub fn v354() -> Self {
+        Self {
+            memory_first_hits: false,
+        }
+    }
+
+    /// Resolve from the environment (`NAMIDB_NVME_CACHE_MEMORY_FIRST`).
+    pub fn from_env() -> Result<Self, RangeCacheError> {
+        let mut options = Self::default();
+        if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_MEMORY_FIRST")? {
+            options.memory_first_hits = value;
+        }
+        Ok(options)
+    }
+}
+
 /// Immutable object identity and exact half-open byte range.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImmutableRangeKey {
@@ -336,6 +375,8 @@ pub struct RangeCacheConfig {
     pub write_buffer_bytes: usize,
     /// Stable deployment/store namespace mixed into every on-disk key.
     pub key_namespace: String,
+    /// Device-tier behaviour (ignored without `disk_path`).
+    pub device: DeviceTierOptions,
 }
 
 impl RangeCacheConfig {
@@ -351,6 +392,7 @@ impl RangeCacheConfig {
             block_size_bytes: 0,
             write_buffer_bytes: 0,
             key_namespace: "default".into(),
+            device: DeviceTierOptions::default(),
         }
     }
 
@@ -359,6 +401,21 @@ impl RangeCacheConfig {
         ram_budget_bytes: usize,
         disk_path: impl Into<PathBuf>,
         disk_capacity_bytes: usize,
+    ) -> Self {
+        Self::hybrid_with(
+            ram_budget_bytes,
+            disk_path,
+            disk_capacity_bytes,
+            DeviceTierOptions::default(),
+        )
+    }
+
+    /// [`Self::hybrid`] with explicit device-tier behaviour.
+    pub fn hybrid_with(
+        ram_budget_bytes: usize,
+        disk_path: impl Into<PathBuf>,
+        disk_capacity_bytes: usize,
+        device: DeviceTierOptions,
     ) -> Self {
         let write_buffer_bytes = default_write_buffer_bytes(ram_budget_bytes);
         Self {
@@ -372,6 +429,7 @@ impl RangeCacheConfig {
             // Persistent data can outlive one store client. Force callers to
             // provide an identity that includes deployment/bucket.
             key_namespace: String::new(),
+            device,
         }
     }
 
@@ -461,6 +519,7 @@ impl RangeCacheConfig {
             block_size_bytes,
             write_buffer_bytes,
             key_namespace,
+            device: DeviceTierOptions::from_env()?,
         };
         config.validate()?;
         Ok(Some(config))
@@ -719,6 +778,12 @@ struct RangeCacheCounters {
     inserts: AtomicU64,
     admission_rejections: AtomicU64,
     corrupt_entries: AtomicU64,
+    /// Bytes handed to the hybrid tier for the device: read-through misses
+    /// and inserts of device-eligible keys.
+    disk_eligible_bytes: AtomicU64,
+    /// RAM hits of device-eligible keys served by a plain memory lookup,
+    /// each one a device rewrite 3.5.4 enqueued.
+    memory_first_hits: AtomicU64,
 }
 
 /// Stable counter snapshot for diagnostics and tests.
@@ -749,6 +814,19 @@ pub struct SharedRangeCacheSnapshot {
     pub disk_read_bytes: usize,
     pub disk_write_bytes: usize,
     pub stats: RangeCacheStats,
+    pub device: DeviceTierStats,
+}
+
+/// Device-tier counters of a hybrid cache (all zero for a memory-only one).
+///
+/// Compare `disk_eligible_bytes` with the device's written bytes: writes well
+/// below it mean entries were dropped before reaching the device (a full
+/// submit queue or write buffer), writes well above it mean entries were
+/// written more than once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeviceTierStats {
+    pub disk_eligible_bytes: u64,
+    pub memory_first_hits: u64,
 }
 
 /// Backing store for the range cache.
@@ -859,6 +937,7 @@ impl RangeCacheBackend {
         key: &str,
         fetch: F,
         memory_only: bool,
+        memory_first: bool,
     ) -> Result<(Bytes, Source), RangeCacheError>
     where
         F: FnOnce() -> FU,
@@ -874,6 +953,17 @@ impl RangeCacheBackend {
                 Ok((entry.value().clone(), entry.source()))
             }
             Self::Hybrid(cache) => {
+                // A plain memory lookup joins no in-flight fetch, so it can
+                // never mix fetch contexts with a read-through of this key;
+                // a resident value is returned without being enqueued for
+                // the device again (see `DeviceTierOptions::memory_first_hits`).
+                // A key inserted between this lookup and the read-through
+                // below is still rewritten once.
+                if memory_first {
+                    if let Some(entry) = cache.memory().get(key) {
+                        return Ok((entry.value().clone(), Source::Memory));
+                    }
+                }
                 let entry = cache.get_or_fetch(key, fetch).await?;
                 Ok((entry.value().clone(), entry.source()))
             }
@@ -1091,6 +1181,14 @@ impl ImmutableRangeCache {
     /// pipe, so already-persisted pages are not redundantly rewritten.
     pub fn clear_memory(&self) {
         self.cache.evict_all();
+    }
+
+    /// Device-tier counters (see [`DeviceTierStats`]).
+    pub fn device_stats(&self) -> DeviceTierStats {
+        DeviceTierStats {
+            disk_eligible_bytes: self.counters.disk_eligible_bytes.load(Ordering::Relaxed),
+            memory_first_hits: self.counters.memory_first_hits.load(Ordering::Relaxed),
+        }
     }
 
     pub fn stats(&self) -> RangeCacheStats {
@@ -1391,6 +1489,11 @@ impl ImmutableRangeCache {
             return Ok(false);
         }
         let memory_only = self.memory_only(value.len());
+        if self.is_hybrid() && !memory_only {
+            self.counters
+                .disk_eligible_bytes
+                .fetch_add(value.len() as u64, Ordering::Relaxed);
+        }
         self.cache.insert(self.storage_key(key), value, memory_only);
         self.counters.inserts.fetch_add(1, Ordering::Relaxed);
         Ok(true)
@@ -1446,6 +1549,8 @@ impl ImmutableRangeCache {
         let start = key.range.start;
         let end = key.range.end;
         let counters = self.counters.clone();
+        let memory_only = self.memory_only(expected);
+        let memory_first = self.is_hybrid() && !memory_only && self.config.device.memory_first_hits;
         let (value, source) = self
             .cache
             .get_or_fetch(
@@ -1462,10 +1567,26 @@ impl ImmutableRangeCache {
                     }
                     Ok::<Bytes, anyhow::Error>(value)
                 },
-                self.memory_only(expected),
+                memory_only,
+                memory_first,
             )
             .await?;
         self.record_source(source);
+        if self.is_hybrid() && !memory_only {
+            match source {
+                Source::Outer => {
+                    self.counters
+                        .disk_eligible_bytes
+                        .fetch_add(expected as u64, Ordering::Relaxed);
+                }
+                Source::Memory if memory_first => {
+                    self.counters
+                        .memory_first_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
         if let Err(error) = self.validate_value(key, &value) {
             self.cache.remove(&storage_key);
             self.counters
@@ -2700,6 +2821,7 @@ pub fn shared_range_cache_snapshot() -> Option<SharedRangeCacheSnapshot> {
             disk_read_bytes: cache.disk_read_bytes(),
             disk_write_bytes: cache.disk_write_bytes(),
             stats: cache.stats(),
+            device: cache.device_stats(),
         })
 }
 
@@ -2767,6 +2889,28 @@ fn optional_nonempty_env(name: &str) -> Result<Option<String>, RangeCacheError> 
         Err(std::env::VarError::NotUnicode(_)) => Err(RangeCacheError::Configuration(format!(
             "{name} is not valid UTF-8"
         ))),
+    }
+}
+
+/// `1`/`true`/`on` or `0`/`false`/`off` (any case); unset or empty is `None`.
+fn optional_switch_env(name: &str) -> Result<Option<bool>, RangeCacheError> {
+    let Some(raw) = optional_nonempty_env(name)? else {
+        return Ok(None);
+    };
+    if ["1", "true", "on"]
+        .iter()
+        .any(|value| raw.eq_ignore_ascii_case(value))
+    {
+        Ok(Some(true))
+    } else if ["0", "false", "off"]
+        .iter()
+        .any(|value| raw.eq_ignore_ascii_case(value))
+    {
+        Ok(Some(false))
+    } else {
+        Err(RangeCacheError::Configuration(format!(
+            "{name} must be 1 or 0, got {raw:?}"
+        )))
     }
 }
 
@@ -3880,6 +4024,57 @@ mod tests {
         );
         assert!(reopened.memory_usage_bytes() <= reopened.memory_capacity_bytes());
         reopened.close().await.unwrap();
+    }
+
+    /// One read-through of a device-sized key and then many RAM hits of it,
+    /// with the given device behaviour. Returns the device's written bytes
+    /// after a flushing close.
+    async fn device_writes_after_repeated_hits(device: DeviceTierOptions) -> (usize, DeviceTierStats) {
+        const HITS: usize = 100;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = hybrid_config(directory.path());
+        config.device = device;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        let value = Bytes::from(vec![7u8; 32 * 1024]);
+        assert!(!cache.memory_only(value.len()));
+        let key = ImmutableRangeKey::new("objects/hot", "etag-hot", 0..value.len() as u64).unwrap();
+        for _ in 0..=HITS {
+            let fetched = {
+                let value = value.clone();
+                cache
+                    .get_or_fetch_key(&key, move || async move { Ok::<_, anyhow::Error>(value) })
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(fetched, value);
+            // Let the flusher drain whatever a hit enqueued.
+            tokio::task::yield_now().await;
+        }
+        let stats = cache.stats();
+        assert_eq!((stats.misses, stats.memory_hits), (1, HITS as u64));
+        cache.close().await.unwrap();
+        (cache.disk_write_bytes(), cache.device_stats())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ram_hits_of_a_device_entry_do_not_rewrite_it() {
+        let entry = 32 * 1024 + 2 * PAGE_BYTES;
+        let (written, device) = device_writes_after_repeated_hits(DeviceTierOptions::default()).await;
+        assert!(written > 0, "the read-through miss reaches the device");
+        assert!(
+            written < 2 * entry,
+            "one read-through and 100 hits wrote {written} bytes to the device"
+        );
+        assert_eq!(device.disk_eligible_bytes, 32 * 1024);
+        assert_eq!(device.memory_first_hits, 100);
+
+        // The 3.5.4 read-through enqueues every hit again.
+        let (written, device) = device_writes_after_repeated_hits(DeviceTierOptions::v354()).await;
+        assert!(
+            written >= 2 * entry,
+            "3.5.4 rewrites a hot entry on its hits: {written} bytes"
+        );
+        assert_eq!(device.memory_first_hits, 0);
     }
 
     #[tokio::test]
