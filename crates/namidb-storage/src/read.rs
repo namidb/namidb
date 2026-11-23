@@ -866,6 +866,10 @@ pub struct Snapshot<'mt> {
     /// physical flushes. Caches both positive (`Some(view)`) and negative
     /// (`None`) outcomes.
     shared_node_cache: Option<Arc<NodeViewCache>>,
+    /// Set only by [`Self::persisted_only`]: the interned identity of the
+    /// flushed node data, in its own key domain of the shared node cache
+    /// (see `crate::node_cache::persisted_generation`).
+    persisted_node_generation: Option<u64>,
     /// Cross-snapshot lazy index over `(label, property) → value → NodeId`
     /// (RFC-pending). Attached via [`Self::with_property_index_cache`].
     /// `Snapshot::lookup_node_by_property` populates it on first miss
@@ -1001,6 +1005,7 @@ impl<'mt> Snapshot<'mt> {
             ranged_threshold_bytes: DEFAULT_RANGED_THRESHOLD_BYTES,
             adjacency_cache: None,
             shared_node_cache: None,
+            persisted_node_generation: None,
             property_index_cache: None,
             property_index_generation: None,
             lookup_telemetry: None,
@@ -1107,7 +1112,8 @@ impl<'mt> Snapshot<'mt> {
     /// the logical property-index generation; standalone snapshots fall back
     /// to the manifest version, preserving the conservative legacy behaviour.
     fn node_cache_generation(&self) -> u64 {
-        self.property_index_generation
+        self.persisted_node_generation
+            .or(self.property_index_generation)
             .unwrap_or(self.manifest.manifest.version)
     }
 
@@ -1198,6 +1204,21 @@ impl<'mt> Snapshot<'mt> {
         ))
     }
 
+    /// Interned cache generation of this snapshot's flushed node data.
+    fn persisted_node_identity(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let manifest = &self.manifest.manifest;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}\u{0}{:?}", manifest.schema, manifest.label_dict).hash(&mut hasher);
+        let node_ssts = manifest
+            .ssts
+            .iter()
+            .filter(|descriptor| descriptor.kind == SstKind::Nodes)
+            .map(|descriptor| descriptor.id)
+            .collect::<Vec<_>>();
+        crate::node_cache::persisted_generation(&self.cache_namespace, node_ssts, hasher.finish())
+    }
+
     /// This snapshot's flushed corpus: the same manifest without the
     /// memtable or a transaction overlay.
     pub fn persisted_only(&self) -> Snapshot<'static> {
@@ -1212,6 +1233,20 @@ impl<'mt> Snapshot<'mt> {
             persisted = persisted.with_cache(cache.clone());
         }
         persisted.lookup_telemetry = self.lookup_telemetry.clone();
+        persisted.ranged_mode = self.ranged_mode;
+        persisted.ranged_threshold_bytes = self.ranged_threshold_bytes;
+        // The cross-snapshot node cache, keyed by what the flushed node data
+        // is (its node SSTs, schema and labels) instead of a generation: a
+        // WAL commit keeps it, a flush or compaction changes it.
+        // `NAMIDB_PERSISTED_NODE_CACHE=0` leaves it off (3.5.4).
+        if let Some(shared) = self
+            .shared_node_cache
+            .as_ref()
+            .filter(|_| crate::node_cache::persisted_node_cache_enabled())
+        {
+            persisted.shared_node_cache = Some(shared.clone());
+            persisted.persisted_node_generation = Some(self.persisted_node_identity());
+        }
         persisted
     }
 
