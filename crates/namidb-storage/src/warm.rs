@@ -286,6 +286,7 @@ static TEXT_PREFIX_BATCHED: AtomicU64 = AtomicU64::new(0);
 static TEXT_PREFIX_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// One full-text generation opened (`fanout` or serial).
+#[cfg_attr(not(feature = "text-index"), allow(dead_code))]
 pub(crate) fn note_text_generation_open(fanout: bool) {
     if fanout {
         TEXT_OPEN_FANOUT.fetch_add(1, Ordering::Relaxed);
@@ -296,6 +297,7 @@ pub(crate) fn note_text_generation_open(fanout: bool) {
 
 /// Outcome of one FT4 reader-cache lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "text-index"), allow(dead_code))]
 pub(crate) enum ReaderLookup {
     Hit,
     Miss,
@@ -304,6 +306,7 @@ pub(crate) enum ReaderLookup {
     RebindMiss,
 }
 
+#[cfg_attr(not(feature = "text-index"), allow(dead_code))]
 pub(crate) fn note_text_reader_lookup(outcome: ReaderLookup) {
     match outcome {
         ReaderLookup::Hit => &TEXT_READER_HITS,
@@ -315,6 +318,7 @@ pub(crate) fn note_text_reader_lookup(outcome: ReaderLookup) {
 
 /// Bytes the partial FT4 metadata warm-up read, per component, and whether
 /// some component did not fit.
+#[cfg_attr(not(feature = "text-index"), allow(dead_code))]
 pub(crate) fn note_text_metadata(dictionary: u64, versions: u64, doc_table: u64, skipped: bool) {
     TEXT_META_DICTIONARY.fetch_add(dictionary, Ordering::Relaxed);
     TEXT_META_VERSIONS.fetch_add(versions, Ordering::Relaxed);
@@ -326,6 +330,7 @@ pub(crate) fn note_text_metadata(dictionary: u64, versions: u64, doc_table: u64,
 
 /// One posting-head walk run (`walked`) or skipped because its segment's
 /// dictionary was not resident.
+#[cfg_attr(not(feature = "text-index"), allow(dead_code))]
 pub(crate) fn note_text_head_walk(walked: bool) {
     if walked {
         TEXT_HEAD_WALKS.fetch_add(1, Ordering::Relaxed);
@@ -335,10 +340,12 @@ pub(crate) fn note_text_head_walk(walked: bool) {
 }
 
 /// Dictionary reads (each one call to the source) a head walk issued.
+#[cfg_attr(not(feature = "text-index"), allow(dead_code))]
 pub(crate) fn note_text_head_dictionary_reads(reads: u64) {
     TEXT_HEAD_DICTIONARY_READS.fetch_add(reads, Ordering::Relaxed);
 }
 
+#[cfg_attr(not(feature = "text-index"), allow(dead_code))]
 pub(crate) fn note_text_prefix_expand(batched: bool) {
     if batched {
         TEXT_PREFIX_BATCHED.fetch_add(1, Ordering::Relaxed);
@@ -404,6 +411,10 @@ pub fn stats() -> WarmStats {
 /// add up to at most `span` bytes and whose extent (lowest start to
 /// highest end) is at most `span`. A single larger block forms a group of
 /// its own. Returns index ranges into `ranges`.
+#[cfg_attr(
+    not(any(feature = "text-index", feature = "vector-index")),
+    allow(dead_code)
+)]
 pub(crate) fn span_groups(
     ranges: &[std::ops::Range<u64>],
     span: u64,
@@ -437,6 +448,10 @@ pub(crate) fn span_groups(
 /// Read `ranges` as warm-up blocks through `read`, one [`WARM_SPAN_BYTES`]
 /// group at a time with [`yield_to_foreground`] before each group. Results
 /// keep input order. Callers use this only inside [`background_scope`].
+#[cfg_attr(
+    not(any(feature = "text-index", feature = "vector-index")),
+    allow(dead_code)
+)]
 pub(crate) async fn read_gated<'a, F, Fut>(
     ranges: &'a [std::ops::Range<u64>],
     mut read: F,
@@ -461,8 +476,9 @@ where
     Ok(out)
 }
 
+/// Serialises the tests that flip the process-wide yield overrides.
 #[cfg(test)]
-pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -511,7 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn yield_waits_for_statements_up_to_the_limit_and_only_in_scope() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_SERIAL.lock().await;
         set_yield_enabled_for_tests(Some(true));
         set_max_defer_for_tests(Some(Duration::from_millis(120)));
         // Outside the scope nothing waits, even with a statement running.
@@ -549,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_wait_is_cancelled() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_SERIAL.lock().await;
         set_yield_enabled_for_tests(Some(true));
         set_max_defer_for_tests(Some(Duration::from_secs(30)));
         let _held = TestStatement::enter();

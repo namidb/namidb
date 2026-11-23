@@ -4829,9 +4829,7 @@ mod text_open_tests {
 
     #[tokio::test]
     async fn bulk_warm_up_waits_for_statements_and_stays_cancellable() {
-        let _serial = crate::warm::TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = crate::warm::TEST_SERIAL.lock().await;
         let fixture = build_fixture(Arc::new(InMemory::new()), "p-warm-gate", 3).await;
         let memtable = crate::memtable::Memtable::new();
         let view = memtable.snapshot_view();

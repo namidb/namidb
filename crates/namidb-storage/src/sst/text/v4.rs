@@ -6846,10 +6846,13 @@ mod tests {
         use super::*;
 
         /// Records every call a reader makes, one entry per call.
+        /// One recorded source call: its kind and the ranges it asked for.
+        type Call = (&'static str, Vec<Range<u64>>);
+
         #[derive(Debug)]
         struct RecordingSource {
             body: Bytes,
-            calls: Mutex<Vec<(&'static str, Vec<Range<u64>>)>>,
+            calls: Mutex<Vec<Call>>,
         }
 
         impl RecordingSource {
@@ -7190,7 +7193,7 @@ mod tests {
                 .unwrap();
             assert!(!small.dictionary_resident && small.skipped);
             assert_eq!(small.dictionary_bytes, 0);
-            assert!(small.total() <= full.dictionary_bytes - 1);
+            assert!(small.total() < full.dictionary_bytes);
             assert!(small.total() >= full.version_bytes.min(full.dictionary_bytes - 1));
             source.take();
             // Nothing at all.
