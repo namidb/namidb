@@ -425,9 +425,27 @@ impl crate::sst::vector::v5::VectorV5RangeSource for SearchObjectRangeSource {
         // 8 MiB spans, four at a time: a 50 MB code tier is about seven
         // requests in two round trips instead of one request per page. On
         // an NVMe tier each span (capped at its largest entry) is also kept
-        // on the device, so a restart warms the codes locally.
+        // on the device, so a restart warms the codes locally. As an
+        // open-time warm-up (see `crate::warm`) the spans go one at a time,
+        // each after any running statement.
+        if crate::warm::in_background_scope() {
+            return crate::warm::read_gated(ranges, |group| {
+                self.pinned.prime_blocks_persistent(
+                    group,
+                    crate::warm::WARM_SPAN_BYTES,
+                    64 * 1024,
+                    1,
+                )
+            })
+            .await;
+        }
         self.pinned
-            .prime_blocks_persistent(ranges, 8 * 1024 * 1024, 64 * 1024, 4)
+            .prime_blocks_persistent(
+                ranges,
+                crate::warm::WARM_SPAN_BYTES,
+                64 * 1024,
+                crate::warm::LEGACY_WARM_PARALLEL_SPANS,
+            )
             .await
     }
 }
@@ -451,6 +469,10 @@ impl crate::sst::search_delta::SearchVersionRangeSource for SearchObjectRangeSou
     }
 
     async fn read_blocks_warm(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        if crate::warm::in_background_scope() {
+            return crate::warm::read_gated(ranges, |group| self.pinned.read_blocks_warm(group))
+                .await;
+        }
         self.pinned.read_blocks_warm(ranges).await
     }
 }
@@ -10704,8 +10726,13 @@ impl<'mt> Snapshot<'mt> {
         let started = std::time::Instant::now();
         // Search indexes come first in a query's critical path, then node
         // hydration: warm all three concurrently.
+        // Node SST footers and node-record index pages: independent reads
+        // per SST, `NAMIDB_PREFETCH_NODE_FANOUT` (default 8) in flight like
+        // the edge readers below; 1 is the 3.5.4 one-at-a-time loop.
+        let node_fanout = crate::warm::node_prefetch_fanout();
         let node_ssts = async {
-            let mut node_ssts = 0usize;
+            use futures::StreamExt;
+            let mut opens: Vec<futures::future::BoxFuture<'_, Result<()>>> = Vec::new();
             for idx in self
                 .manifest
                 .index
@@ -10713,16 +10740,26 @@ impl<'mt> Snapshot<'mt> {
                 .into_iter()
                 .take(PREFETCH_NODE_SST_LIMIT)
             {
-                crate::cancel::check()?;
                 let desc = &self.manifest.manifest.ssts[idx];
-                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
-                self.node_sst_metadata(desc, &absolute).await?;
+                opens.push(Box::pin(async move {
+                    crate::cancel::check()?;
+                    let absolute =
+                        format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
+                    self.node_sst_metadata(desc, &absolute).await?;
+                    Ok(())
+                }));
+            }
+            let mut opened = futures::stream::iter(opens).buffer_unordered(node_fanout);
+            let mut node_ssts = 0usize;
+            while let Some(result) = opened.next().await {
+                result?;
                 node_ssts += 1;
             }
             Ok::<_, Error>(node_ssts)
         };
         let node_records = async {
-            let mut pages = 0usize;
+            use futures::StreamExt;
+            let mut reads: Vec<futures::future::BoxFuture<'_, Result<usize>>> = Vec::new();
             for idx in self
                 .manifest
                 .index
@@ -10730,7 +10767,6 @@ impl<'mt> Snapshot<'mt> {
                 .into_iter()
                 .take(PREFETCH_NODE_SST_LIMIT)
             {
-                crate::cancel::check()?;
                 let desc = &self.manifest.manifest.ssts[idx];
                 if !crate::manifest::node_locator_has_exact_records(desc) {
                     continue;
@@ -10742,15 +10778,23 @@ impl<'mt> Snapshot<'mt> {
                 else {
                     continue;
                 };
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    locator.path
-                );
-                let source = self
-                    .pinned_sidecar_source(&absolute, Some(locator.size_bytes))
-                    .await?;
-                pages += crate::sst::paged_index::prefetch_node_record_index(&source).await?;
+                reads.push(Box::pin(async move {
+                    crate::cancel::check()?;
+                    let absolute = format!(
+                        "{}/{}",
+                        self.paths.namespace_prefix().as_ref(),
+                        locator.path
+                    );
+                    let source = self
+                        .pinned_sidecar_source(&absolute, Some(locator.size_bytes))
+                        .await?;
+                    crate::sst::paged_index::prefetch_node_record_index(&source).await
+                }));
+            }
+            let mut read = futures::stream::iter(reads).buffer_unordered(node_fanout);
+            let mut pages = 0usize;
+            while let Some(result) = read.next().await {
+                pages += result?;
             }
             Ok::<_, Error>(pages)
         };
@@ -10800,15 +10844,23 @@ impl<'mt> Snapshot<'mt> {
         let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts) =
             futures::try_join!(node_ssts, node_records, search, edges)?;
         let metadata_elapsed = started.elapsed();
-        #[cfg(feature = "vector-index")]
-        let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
-        #[cfg(not(feature = "vector-index"))]
-        let vector_code_bytes = 0;
-        #[cfg(feature = "text-index")]
-        let (text_meta_bytes, text_head_bytes) =
-            self.prefetch_text_metadata(&text_segments).await?;
-        #[cfg(not(feature = "text-index"))]
-        let (text_meta_bytes, text_head_bytes) = (0, 0);
+        // Phase 2, the bulk tiers: every span waits for running statements
+        // first (bounded per span), one span at a time (see `crate::warm`).
+        let warm_before = crate::warm::stats();
+        let (vector_code_bytes, (text_meta_bytes, text_head_bytes)) =
+            crate::warm::background_scope(async {
+                #[cfg(feature = "vector-index")]
+                let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
+                #[cfg(not(feature = "vector-index"))]
+                let vector_code_bytes = 0;
+                #[cfg(feature = "text-index")]
+                let text = self.prefetch_text_metadata(&text_segments).await?;
+                #[cfg(not(feature = "text-index"))]
+                let text = (0, 0);
+                Ok::<_, Error>((vector_code_bytes, text))
+            })
+            .await?;
+        let warm_after = crate::warm::stats();
         Ok(PrefetchSummary {
             node_ssts,
             edge_ssts,
@@ -10820,6 +10872,16 @@ impl<'mt> Snapshot<'mt> {
             text_head_bytes,
             elapsed: metadata_elapsed,
             total_elapsed: started.elapsed(),
+            // Process-wide counters: a concurrent warm-up of another
+            // namespace adds to these.
+            deferred_spans: warm_after
+                .spans_deferred
+                .saturating_sub(warm_before.spans_deferred),
+            deferred: std::time::Duration::from_micros(
+                warm_after
+                    .deferred_micros
+                    .saturating_sub(warm_before.deferred_micros),
+            ),
         })
     }
 
@@ -14454,6 +14516,10 @@ pub struct PrefetchSummary {
     pub elapsed: std::time::Duration,
     /// Including the vector code tier, which is read after the metadata.
     pub total_elapsed: std::time::Duration,
+    /// Bulk-tier spans that waited for running statements.
+    pub deferred_spans: u64,
+    /// Time those spans waited.
+    pub deferred: std::time::Duration,
 }
 
 /// Atomic publisher cell for the currently-active [`OwnedSnapshot`].
