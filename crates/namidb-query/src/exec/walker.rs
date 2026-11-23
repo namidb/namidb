@@ -12720,14 +12720,11 @@ fn percentile_fraction(rows: &[Row], e: &Expression, params: &Params) -> Result<
 fn evaluate_agg_arg<'r>(
     arg: &Expression,
     row: &'r Row,
-    params: &Params,
+    params: &'r Params,
 ) -> Result<std::borrow::Cow<'r, RuntimeValue>, ExecError> {
-    if let ExpressionKind::Variable(id) = &arg.kind {
-        if let Some(value) = row.get(&id.name) {
-            return Ok(std::borrow::Cow::Borrowed(value));
-        }
-    }
-    Ok(std::borrow::Cow::Owned(evaluate(arg, row, params)?))
+    // Borrows a bound value, a parameter, a stored property or a list
+    // element (3.6); computes anything else.
+    Ok(crate::exec::expr::evaluate_ref(arg, row, params)?)
 }
 
 fn collect_non_null(

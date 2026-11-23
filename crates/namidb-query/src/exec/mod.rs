@@ -14,6 +14,7 @@ pub mod leapfrog;
 pub mod limits;
 pub mod memory;
 pub mod path_count;
+pub mod pipeline;
 pub mod row;
 pub mod show;
 pub mod text_scoring;
