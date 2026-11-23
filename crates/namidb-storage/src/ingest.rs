@@ -817,7 +817,12 @@ impl WriterSession {
                 let mut claim = crate::manifest::ClaimReport::default();
                 let (claimed, fence) = self
                     .manifest_store
-                    .claim_writer_as(yield_above, Some(self.current.clone()), writer_id, &mut claim)
+                    .claim_writer_as(
+                        yield_above,
+                        Some(self.current.clone()),
+                        writer_id,
+                        &mut claim,
+                    )
                     .await?;
                 report.record_claim(&claim, claim_started.elapsed());
                 (claimed, fence, claim)
@@ -853,9 +858,12 @@ impl WriterSession {
             // again on the claimed manifest, as an inline claim that retried
             // would have.
             let recover_started = std::time::Instant::now();
-            let recovered =
-                recover_memtable_with_snapshot(&claimed.manifest, &self.wal_store, Some(&self.store))
-                    .await?;
+            let recovered = recover_memtable_with_snapshot(
+                &claimed.manifest,
+                &self.wal_store,
+                Some(&self.store),
+            )
+            .await?;
             report.recover += recover_started.elapsed();
             records_replayed = recovered.records_replayed;
             used_snapshot = recovered.used_snapshot;

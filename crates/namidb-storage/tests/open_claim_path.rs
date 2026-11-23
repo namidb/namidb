@@ -31,7 +31,8 @@ use object_store::{
 static ENV: Mutex<()> = Mutex::new(());
 
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    ENV.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// One request the store saw.
@@ -115,7 +116,10 @@ impl ObjectStore for CountingStore {
                 }
                 released.await;
             }
-            if self.lose_next_pointer_response.swap(false, Ordering::SeqCst) {
+            if self
+                .lose_next_pointer_response
+                .swap(false, Ordering::SeqCst)
+            {
                 self.inner.put_opts(location, payload, opts).await?;
                 return Err(object_store::Error::AlreadyExists {
                     path: location.as_ref().to_string(),
@@ -558,10 +562,7 @@ async fn an_advisory_whose_body_is_reclaimed_still_resolves_forward() {
     assert!(lagging < truth.manifest.version);
     // The janitor may reclaim a body below the horizon while the advisory
     // keeps its pointer.
-    store
-        .delete(&ns.manifest_version(lagging))
-        .await
-        .unwrap();
+    store.delete(&ns.manifest_version(lagging)).await.unwrap();
     let (fast, report) = manifests.load_current_fast_reported().await.unwrap();
     assert_eq!(report.route, PointerResolveRoute::AdvisoryForward);
     assert_eq!(fast.manifest, truth.manifest);
@@ -676,7 +677,9 @@ async fn reads_are_served_before_the_claim_with_the_wal_tail_visible() {
     assert!(session.open_report().deferred_claim);
 
     // Staging is refused until the claim.
-    assert!(session.upsert_node("Doc", NodeId::new(), &doc("x")).is_err());
+    assert!(session
+        .upsert_node("Doc", NodeId::new(), &doc("x"))
+        .is_err());
 
     // The claim waits on the held pointer create; release it.
     let claim = tokio::spawn(async move {
@@ -689,14 +692,19 @@ async fn reads_are_served_before_the_claim_with_the_wal_tail_visible() {
     let mut session = claim.await.unwrap();
     assert!(session.is_claimed());
     assert_eq!(session.manifest_version(), loaded.manifest.version + 1);
-    assert_eq!(session.current_manifest().epoch, loaded.manifest.epoch.next());
+    assert_eq!(
+        session.current_manifest().epoch,
+        loaded.manifest.epoch.next()
+    );
     assert_eq!(keys(&session).await.len(), 5);
     let report = *session.open_report();
     assert!(report.total >= report.ready);
     assert_eq!(report.claim_rounds, 1);
 
     // Writes work after the claim, and continue the WAL past every segment.
-    session.upsert_node("Doc", NodeId::new(), &doc("w")).unwrap();
+    session
+        .upsert_node("Doc", NodeId::new(), &doc("w"))
+        .unwrap();
     session.commit_batch().await.unwrap();
     assert_eq!(keys(&session).await.len(), 6);
     drop(session);
@@ -717,7 +725,9 @@ async fn a_write_on_a_pending_session_claims_first() {
     session.flush(Schema::empty()).await.unwrap();
     assert!(session.is_claimed());
     assert!(session.manifest_version() > loaded_version);
-    session.upsert_node("Doc", NodeId::new(), &doc("b")).unwrap();
+    session
+        .upsert_node("Doc", NodeId::new(), &doc("b"))
+        .unwrap();
     session.commit_batch().await.unwrap();
     assert_eq!(keys(&session).await.len(), 2);
 }
@@ -802,7 +812,9 @@ async fn a_claim_over_a_concurrent_commit_moves_the_session_forward() {
     // The peer's committed row is part of the claimed session.
     assert_eq!(keys(&session).await.len(), 4);
     assert!(session.property_index_cache().generation() > generation_before);
-    session.upsert_node("Doc", NodeId::new(), &doc("ours")).unwrap();
+    session
+        .upsert_node("Doc", NodeId::new(), &doc("ours"))
+        .unwrap();
     session.commit_batch().await.unwrap();
     assert_eq!(keys(&session).await.len(), 5);
 }
@@ -824,7 +836,9 @@ async fn a_claim_over_a_concurrent_claim_is_fenced_and_stays_pending() {
         "{error:?}"
     );
     assert!(!session.is_claimed());
-    assert!(session.upsert_node("Doc", NodeId::new(), &doc("x")).is_err());
+    assert!(session
+        .upsert_node("Doc", NodeId::new(), &doc("x"))
+        .is_err());
 }
 
 #[tokio::test]
@@ -838,7 +852,9 @@ async fn a_fenced_or_abandoned_claim_refuses_mutations_and_reopen() {
     assert!(session.commit_batch().await.is_err());
     assert!(session.complete_claim().await.is_err());
     assert!(session.reopen().await.is_err());
-    assert!(session.upsert_node("Doc", NodeId::new(), &doc("x")).is_err());
+    assert!(session
+        .upsert_node("Doc", NodeId::new(), &doc("x"))
+        .is_err());
     // It still serves its snapshot.
     assert_eq!(keys(&session).await.len(), 1);
     // Nothing was claimed: the store still names the seeded version.
@@ -863,7 +879,9 @@ async fn a_failed_claim_can_be_retried_and_keeps_its_writer_id() {
         .store(true, Ordering::SeqCst);
     session.complete_claim().await.unwrap();
     let writer_id = session.current_manifest().writer_id;
-    session.upsert_node("Doc", NodeId::new(), &doc("x")).unwrap();
+    session
+        .upsert_node("Doc", NodeId::new(), &doc("x"))
+        .unwrap();
     session.commit_batch().await.unwrap();
     assert_eq!(session.current_manifest().writer_id, writer_id);
 }
@@ -916,7 +934,9 @@ async fn deferred_and_inline_claims_serve_identical_sessions() {
             deferred.property_index_cache().generation()
         );
         for session in [&mut inline, &mut deferred] {
-            session.upsert_node("Doc", NodeId::new(), &doc("new")).unwrap();
+            session
+                .upsert_node("Doc", NodeId::new(), &doc("new"))
+                .unwrap();
             session.commit_batch().await.unwrap();
         }
         assert_eq!(keys(&inline).await, keys(&deferred).await);
@@ -1048,10 +1068,25 @@ async fn open_latency_bench_at_60ms_rtt() {
     let rounds = 5;
     let mut rows = Vec::new();
     for (label, list, inline_advisory, deferred) in [
-        ("3.5.4 open (LIST resolve, inline claim + advisory)", true, true, false),
+        (
+            "3.5.4 open (LIST resolve, inline claim + advisory)",
+            true,
+            true,
+            false,
+        ),
         ("open, LIST resolve, deferred advisory", true, false, false),
-        ("open, advisory resolve, deferred advisory", false, false, false),
-        ("prepared (reads before claim), advisory resolve", false, false, true),
+        (
+            "open, advisory resolve, deferred advisory",
+            false,
+            false,
+            false,
+        ),
+        (
+            "prepared (reads before claim), advisory resolve",
+            false,
+            false,
+            true,
+        ),
     ] {
         let mut ready = Vec::new();
         let mut total = Vec::new();

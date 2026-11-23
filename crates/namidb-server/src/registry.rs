@@ -501,12 +501,14 @@ impl NamespaceRegistry {
                 OpenBootstrap::Create => WriterSession::open(self.store.clone(), paths.clone())
                     .await
                     .map(Some),
-                OpenBootstrap::Never => WriterSession::open_if_exists(
-                    self.store.clone(),
-                    paths.clone(),
-                    namidb_storage::SessionCaches::shared(),
-                )
-                .await,
+                OpenBootstrap::Never => {
+                    WriterSession::open_if_exists(
+                        self.store.clone(),
+                        paths.clone(),
+                        namidb_storage::SessionCaches::shared(),
+                    )
+                    .await
+                }
             }
         };
         let writer = opened
@@ -2272,9 +2274,8 @@ mod tests {
     async fn reads_are_served_while_the_deferred_claim_is_pending() {
         let gate = ClaimGate::new("acme");
         seed_persons(&gate, "acme", 2).await;
-        let deferred_before = crate::metrics::namespace_claims(
-            crate::metrics::NamespaceClaimOutcome::Deferred,
-        );
+        let deferred_before =
+            crate::metrics::namespace_claims(crate::metrics::NamespaceClaimOutcome::Deferred);
         gate.hold.store(true, std::sync::atomic::Ordering::SeqCst);
         let reg = gate_registry(Arc::clone(&gate));
         let state = tokio::time::timeout(Duration::from_secs(5), reg.get_or_open("acme"))
@@ -2309,14 +2310,19 @@ mod tests {
     async fn a_failing_deferred_claim_retires_the_incarnation_and_reopens() {
         let gate = ClaimGate::new("acme");
         seed_persons(&gate, "acme", 1).await;
-        gate.fail_remaining
-            .store(DEFERRED_CLAIM_ATTEMPTS as usize, std::sync::atomic::Ordering::SeqCst);
+        gate.fail_remaining.store(
+            DEFERRED_CLAIM_ATTEMPTS as usize,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         let reg = gate_registry(Arc::clone(&gate));
         let first = reg.get_or_open("acme").await.expect("open");
         assert_eq!(count_persons(&first).await, 1);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !first.is_retired() {
-            assert!(Instant::now() < deadline, "the failed claim never retired the state");
+            assert!(
+                Instant::now() < deadline,
+                "the failed claim never retired the state"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!first.writer.lock().await.is_claimed());

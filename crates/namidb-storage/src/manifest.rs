@@ -2330,7 +2330,8 @@ fn claim_defers_advisory() -> bool {
 /// route (3.5 behaviour); anything else (default `advisory`) uses
 /// [`ManifestStore::load_current_fast`].
 fn fast_pointer_resolve_enabled() -> bool {
-    !std::env::var("NAMIDB_POINTER_RESOLVE").is_ok_and(|value| value.trim().eq_ignore_ascii_case("list"))
+    !std::env::var("NAMIDB_POINTER_RESOLVE")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("list"))
 }
 
 /// How a load found the current manifest pointer.
@@ -2384,8 +2385,12 @@ fn record_pointer_resolve(route: PointerResolveRoute) {
 /// [`PointerResolveRoute::ALL`] order. A fallback load counts once as
 /// `Fallback` and once as `List`.
 pub fn pointer_resolve_counts() -> [(PointerResolveRoute, u64); 4] {
-    PointerResolveRoute::ALL
-        .map(|route| (route, POINTER_RESOLVES[route as usize].load(std::sync::atomic::Ordering::Relaxed)))
+    PointerResolveRoute::ALL.map(|route| {
+        (
+            route,
+            POINTER_RESOLVES[route as usize].load(std::sync::atomic::Ordering::Relaxed),
+        )
+    })
 }
 
 /// Where a manifest load spent its time.
