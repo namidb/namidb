@@ -17,7 +17,9 @@ use crate::parser::ast::{
     CaseBranch, Expression, ExpressionKind, MapLiteral, NodePattern, PatternElement,
     PatternProperties, RelationshipPattern, UnaryOp,
 };
-use crate::plan::logical::{AggregateExpr, CreateElement, LogicalPlan, RemoveOp, SetOp};
+use crate::plan::logical::{
+    AggregateExpr, CreateElement, LogicalPlan, ProcNodeProjection, RemoveOp, SetOp,
+};
 
 /// Required-properties tracker for a single alias.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,15 @@ impl RequiredProps {
 #[derive(Default, Clone, Debug)]
 struct RequiredSet {
     by_alias: BTreeMap<String, RequiredProps>,
+    /// Treat a `WITH x` / `WITH x AS y` item as passing the binding on
+    /// rather than reading it whole: `y`'s requirements become `x`'s
+    /// (`renames`, unified after collection). Only the search-procedure
+    /// projection uses this; scan projections keep the 3.5.4 rule.
+    with_passthrough: bool,
+    renames: Vec<(String, String)>,
+    /// The statement's result projections (by address): their items reach
+    /// the client, so a bare variable there is read whole.
+    result_projections: std::collections::HashSet<usize>,
 }
 
 impl RequiredSet {
@@ -107,7 +118,134 @@ impl RequiredSet {
 /// carries `projection = Some(cols)`.
 pub fn apply_projection_pushdown(plan: LogicalPlan) -> LogicalPlan {
     let required = compute_required(&plan);
-    rewrite(plan, &required)
+    let mut plan = rewrite(plan, &required);
+    annotate_procedure_projections(&mut plan);
+    plan
+}
+
+/// Environment switch of the search-procedure node projection
+/// (`NAMIDB_SEARCH_NODE_PROJECTION=0`: every ranked node is bound whole).
+pub const NODE_PROJECTION_ENV: &str = "NAMIDB_SEARCH_NODE_PROJECTION";
+
+/// Procedures whose `node` column is a ranked hit the executor hydrates.
+fn projects_node_column(namespace: Option<&str>, name: &str) -> bool {
+    matches!(
+        (namespace, name),
+        (Some("search"), "bm25" | "vector" | "hybrid") | (Some("db.index.vector"), "queryNodes")
+    )
+}
+
+/// Set each search procedure's `node_projection` from what the statement
+/// reads of its `node` binding. Recomputed from scratch on every run, so it
+/// is idempotent and follows later rewrites.
+fn annotate_procedure_projections(plan: &mut LogicalPlan) {
+    let enabled = namidb_storage::search_query_telemetry::env_flag(NODE_PROJECTION_ENV, true);
+    let req = if enabled {
+        let mut req = RequiredSet {
+            with_passthrough: true,
+            ..Default::default()
+        };
+        collect_result_projections(plan, &mut req.result_projections);
+        collect_from_plan(plan, &mut req);
+        let mut shared = std::mem::take(&mut req.renames);
+        collect_zero_hop_aliases(plan, &mut shared);
+        req.unify(&shared);
+        // Bindings that reach the client without a RETURN projection
+        // (`CALL ... YIELD node` as the whole statement) are read whole.
+        mark_streamed_procedure_bindings(plan, &mut req);
+        Some(req)
+    } else {
+        None
+    };
+    set_procedure_projections(plan, req.as_ref());
+}
+
+/// The projections whose rows are the statement's result: the first
+/// binding-discarding projection on every path down from the root (the
+/// RETURN of each UNION branch).
+fn collect_result_projections(plan: &LogicalPlan, out: &mut std::collections::HashSet<usize>) {
+    match plan {
+        LogicalPlan::Project {
+            discard_input_bindings: true,
+            ..
+        } => {
+            out.insert(plan as *const LogicalPlan as usize);
+        }
+        LogicalPlan::Aggregate { .. } | LogicalPlan::DiscardResult { .. } => {}
+        other => {
+            for child in other.children() {
+                collect_result_projections(child, out);
+            }
+        }
+    }
+}
+
+/// The binding of a procedure's canonical `node` column, if it is bound.
+fn node_binding(yield_items: &[(String, String)]) -> Option<&str> {
+    if yield_items.is_empty() {
+        return Some("node");
+    }
+    yield_items
+        .iter()
+        .find(|(source, _)| source == "node")
+        .map(|(_, bind)| bind.as_str())
+}
+
+/// Record `All` for the `node` bindings of every procedure whose rows reach
+/// the result without passing a RETURN projection, an aggregation or a
+/// result sink.
+fn mark_streamed_procedure_bindings(plan: &LogicalPlan, req: &mut RequiredSet) {
+    match plan {
+        LogicalPlan::Project {
+            discard_input_bindings: true,
+            ..
+        }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::DiscardResult { .. } => {}
+        LogicalPlan::CallProcedure { yield_items, .. } => {
+            if let Some(binding) = node_binding(yield_items) {
+                req.record_all(binding);
+            }
+        }
+        other => {
+            for child in other.children() {
+                mark_streamed_procedure_bindings(child, req);
+            }
+        }
+    }
+}
+
+fn set_procedure_projections(plan: &mut LogicalPlan, req: Option<&RequiredSet>) {
+    if let LogicalPlan::CallProcedure {
+        namespace,
+        name,
+        yield_items,
+        node_projection,
+        ..
+    } = plan
+    {
+        *node_projection = match req {
+            Some(req) if projects_node_column(namespace.as_deref(), name) => {
+                match node_binding(yield_items) {
+                    None => ProcNodeProjection::Unused,
+                    Some(binding) => match req.by_alias.get(binding) {
+                        None => ProcNodeProjection::Unused,
+                        Some(RequiredProps::All) => ProcNodeProjection::All,
+                        Some(RequiredProps::Set(keys)) if keys.is_empty() => {
+                            ProcNodeProjection::Structural
+                        }
+                        Some(RequiredProps::Set(keys)) => {
+                            ProcNodeProjection::Props(keys.iter().cloned().collect())
+                        }
+                    },
+                }
+            }
+            _ => ProcNodeProjection::All,
+        };
+    }
+    for child in plan.children_mut() {
+        set_procedure_projections(child, req);
+    }
 }
 
 fn compute_required(plan: &LogicalPlan) -> RequiredSet {
@@ -195,8 +333,15 @@ fn collect_from_plan(plan: &LogicalPlan, req: &mut RequiredSet) {
             input,
             source,
             path_binding,
+            target_alias,
+            back_reference,
             ..
         } => {
+            // A bound target (and a zero-hop source) is checked against the
+            // pattern's labels: a search procedure must bind its real labels.
+            if req.with_passthrough && *back_reference {
+                req.record_touch(target_alias);
+            }
             // The source binding must expose its `id` for traversal —
             // the executor reads `row.get(source).id` to call
             // `out_edges` / `in_edges`. Record `id` defensively so the
@@ -220,10 +365,24 @@ fn collect_from_plan(plan: &LogicalPlan, req: &mut RequiredSet) {
         LogicalPlan::Project {
             input,
             items,
-            distinct: _,
+            distinct,
             discard_input_bindings: _,
         } => {
+            // `WITH node AS a` hands the binding on: `a`'s readers decide
+            // what `node` must carry. A result or DISTINCT projection reads
+            // it whole.
+            let passthrough = req.with_passthrough
+                && !*distinct
+                && !req
+                    .result_projections
+                    .contains(&(plan as *const LogicalPlan as usize));
             for it in items {
+                if passthrough {
+                    if let ExpressionKind::Variable(id) = &it.expression.kind {
+                        req.renames.push((id.name.clone(), it.alias.clone()));
+                        continue;
+                    }
+                }
                 collect_from_expr(&it.expression, req);
             }
             collect_from_plan(input, req);
@@ -1192,5 +1351,172 @@ mod tests {
         // wholly unused the optimizer may drop the side later; v0 keeps
         // it.
         assert!(b.1.is_none());
+    }
+}
+
+#[cfg(test)]
+mod procedure_projection_tests {
+    use super::*;
+    use crate::cost::StatsCatalog;
+
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const BM25: &str = "CALL search.bm25({label: 'Doc', text_property: 'body', query: 'x'})";
+
+    fn projections(plan: &LogicalPlan, out: &mut Vec<ProcNodeProjection>) {
+        if let LogicalPlan::CallProcedure {
+            node_projection, ..
+        } = plan
+        {
+            out.push(node_projection.clone());
+        }
+        for child in plan.children() {
+            projections(child, out);
+        }
+    }
+
+    fn projection(cypher: &str) -> ProcNodeProjection {
+        let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let query = crate::parse(cypher).unwrap_or_else(|e| panic!("{cypher}: {e:?}"));
+        let plan = crate::optimize::optimize(crate::lower(&query).unwrap(), &StatsCatalog::empty());
+        let mut out = Vec::new();
+        projections(&plan, &mut out);
+        assert_eq!(out.len(), 1, "{cypher}");
+        out.pop().unwrap()
+    }
+
+    fn props(keys: &[&str]) -> ProcNodeProjection {
+        ProcNodeProjection::Props(keys.iter().map(|key| key.to_string()).collect())
+    }
+
+    #[test]
+    fn an_unread_node_is_not_bound() {
+        for cypher in [
+            format!("{BM25} YIELD node RETURN count(*) AS n"),
+            format!("{BM25} YIELD node, score RETURN score"),
+            format!("{BM25} YIELD score RETURN score"),
+            format!("{BM25} YIELD node, score RETURN max(score) AS best, count(*) AS n"),
+        ] {
+            assert_eq!(projection(&cypher), ProcNodeProjection::Unused, "{cypher}");
+        }
+    }
+
+    #[test]
+    fn identity_reads_bind_identity_and_labels() {
+        for cypher in [
+            format!("{BM25} YIELD node RETURN id(node) AS i"),
+            format!("{BM25} YIELD node RETURN elementId(node) AS i"),
+            format!("{BM25} YIELD node RETURN labels(node) AS l"),
+            format!("{BM25} YIELD node RETURN count(node) AS n"),
+            format!("{BM25} YIELD node AS d RETURN count(DISTINCT d) AS n"),
+        ] {
+            assert_eq!(
+                projection(&cypher),
+                ProcNodeProjection::Structural,
+                "{cypher}"
+            );
+        }
+    }
+
+    #[test]
+    fn property_reads_bind_those_properties() {
+        assert_eq!(
+            projection(&format!("{BM25} YIELD node RETURN node.title AS t")),
+            props(&["title"])
+        );
+        assert_eq!(
+            projection(&format!(
+                "{BM25} YIELD node, score WHERE node.n > 3 RETURN node.title AS t, score"
+            )),
+            props(&["n", "title"])
+        );
+        assert_eq!(
+            projection(&format!("{BM25} YIELD node RETURN collect(node.id) AS ids")),
+            props(&["id"])
+        );
+        assert_eq!(
+            projection(&format!(
+                "{BM25} YIELD node AS d RETURN d.title AS t ORDER BY d.n"
+            )),
+            props(&["n", "title"])
+        );
+        // Through WITH renames.
+        assert_eq!(
+            projection(&format!(
+                "{BM25} YIELD node, score WITH node AS d, score LIMIT 5 RETURN d.title AS t"
+            )),
+            props(&["title"])
+        );
+        assert_eq!(
+            projection(&format!(
+                "{BM25} YIELD node WITH node WITH node AS x RETURN x.title AS t, id(x) AS i"
+            )),
+            props(&["title"])
+        );
+    }
+
+    #[test]
+    fn whole_node_reads_bind_the_whole_node() {
+        for cypher in [
+            format!("{BM25} YIELD node RETURN node"),
+            format!("{BM25} YIELD node, score RETURN node, score ORDER BY score DESC LIMIT 3"),
+            format!("{BM25} YIELD node RETURN properties(node) AS p"),
+            format!("{BM25} YIELD node RETURN keys(node) AS k"),
+            format!("{BM25} YIELD node RETURN node {{.*}} AS m"),
+            format!("{BM25} YIELD node RETURN [node] AS l"),
+            format!("{BM25} YIELD node RETURN collect(node) AS c"),
+            format!("{BM25} YIELD node WITH node AS d RETURN d"),
+            format!("{BM25} YIELD node WITH DISTINCT node RETURN node.title AS t"),
+            format!("{BM25} YIELD node RETURN DISTINCT node"),
+            format!("{BM25} YIELD node, score"),
+            BM25.to_string(),
+            format!("{BM25} YIELD node SET node.seen = true"),
+            format!("{BM25} YIELD node WHERE node:Other RETURN node.title AS t"),
+        ] {
+            assert_eq!(projection(&cypher), ProcNodeProjection::All, "{cypher}");
+        }
+    }
+
+    #[test]
+    fn the_other_search_procedures_are_annotated_too() {
+        assert_eq!(
+            projection(
+                "CALL search.vector({label: 'Doc', property: 'emb', query: [1.0, 0.0], k: 5}) \
+                 YIELD node RETURN node.title AS t"
+            ),
+            props(&["title"])
+        );
+        assert_eq!(
+            projection(
+                "CALL db.index.vector.queryNodes('doc_emb', 5, [1.0, 0.0]) YIELD node, score \
+                 RETURN id(node) AS i, score"
+            ),
+            ProcNodeProjection::Structural
+        );
+        assert_eq!(
+            projection(
+                "CALL search.hybrid({label: 'Doc', query_text: 'x', text_property: 'body', \
+                 query_vector: [1.0, 0.0], property: 'emb', k: 5}) YIELD node RETURN count(*) AS n"
+            ),
+            ProcNodeProjection::Unused
+        );
+    }
+
+    #[test]
+    fn the_switch_restores_whole_nodes() {
+        let cypher = format!("{BM25} YIELD node RETURN node.title AS t");
+        let _guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var(NODE_PROJECTION_ENV, "0");
+        let query = crate::parse(&cypher).unwrap();
+        let plan = crate::optimize::optimize(crate::lower(&query).unwrap(), &StatsCatalog::empty());
+        std::env::remove_var(NODE_PROJECTION_ENV);
+        let mut out = Vec::new();
+        projections(&plan, &mut out);
+        assert_eq!(out, vec![ProcNodeProjection::All]);
+        let text = crate::plan::explain::explain(&crate::optimize::optimize(
+            crate::lower(&query).unwrap(),
+            &StatsCatalog::empty(),
+        ));
+        assert!(text.contains("node=props(title)"), "{text}");
     }
 }

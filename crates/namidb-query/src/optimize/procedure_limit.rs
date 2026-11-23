@@ -322,6 +322,7 @@ mod tests {
                 skip: RowCount::Const(0),
                 limit: RowCount::Const(10),
             }),
+            node_projection: Default::default(),
         };
         let plan = LogicalPlan::TopN {
             input: Box::new(call),

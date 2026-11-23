@@ -1344,6 +1344,8 @@ impl Metrics {
         );
         // 3.6 w0
         render_load(&mut out);
+        // 3.6 t1
+        render_search_query(&mut out);
         out
     }
 }
@@ -1558,6 +1560,84 @@ fn sanitize_query(query: &str) -> String {
         end -= 1;
     }
     format!("{}...", &collapsed[..end])
+}
+
+// 3.6 t1
+/// Text/vector query-path counters from
+/// [`namidb_storage::search_query_telemetry`].
+fn render_search_query(out: &mut String) {
+    use namidb_storage::search_query_telemetry::{self as t, EarlyLimitRoute, HydrateMode};
+    use std::fmt::Write as _;
+    let snap = t::snapshot();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_early_result_limit_total Unbounded searches refused before \
+         ranking finished because the result provably exceeds the result cap, by proof."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_early_result_limit_total counter");
+    for route in EarlyLimitRoute::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_search_early_result_limit_total{{route=\"{}\"}} {}",
+            route.as_str(),
+            snap.early_limit(route)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_limit_hint_total search.bm25 calls whose ranking a LIMIT bounded."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_limit_hint_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_search_limit_hint_total {}",
+        snap.limit_hint_applied
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_hydrate_total Search procedure node bindings by hydration mode."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_hydrate_total counter");
+    for mode in HydrateMode::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_search_hydrate_total{{mode=\"{}\"}} {}",
+            mode.as_str(),
+            snap.hydrate_calls(mode)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_hydrate_rows_total Ranked hits bound by search procedures, by \
+         hydration mode."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_hydrate_rows_total counter");
+    for mode in HydrateMode::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_search_hydrate_rows_total{{mode=\"{}\"}} {}",
+            mode.as_str(),
+            snap.hydrate_rows(mode)
+        );
+    }
+}
+
+#[cfg(test)]
+mod search_query_tests {
+    #[test]
+    fn search_query_counters_are_exported() {
+        let mut out = String::new();
+        super::render_search_query(&mut out);
+        for line in [
+            "namidb_search_early_result_limit_total{route=\"index_df\"} ",
+            "namidb_search_early_result_limit_total{route=\"scan_overflow\"} ",
+            "namidb_search_limit_hint_total ",
+            "namidb_search_hydrate_total{mode=\"column\"} ",
+            "namidb_search_hydrate_rows_total{mode=\"point\"} ",
+        ] {
+            assert!(out.contains(line), "{line} missing from\n{out}");
+        }
+    }
 }
 
 #[cfg(test)]

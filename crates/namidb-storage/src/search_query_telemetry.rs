@@ -109,52 +109,12 @@ impl HydrateMode {
     }
 }
 
-/// The route an unbounded `search.bm25` with a `filter` took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnboundedFilterRoute {
-    /// FT4 applied every filter group inside its postings.
-    NativeGroups,
-    /// The few admitted nodes were scored directly.
-    Selective,
-    /// The unfiltered ranking was intersected with a membership set.
-    Membership,
-    /// The unfiltered ranking was checked against the filter's columns.
-    Residual,
-    /// The exact two-pass scan of the label (the 3.5.4 route).
-    Scan,
-}
-
-impl UnboundedFilterRoute {
-    pub const ALL: [UnboundedFilterRoute; 5] = [
-        UnboundedFilterRoute::NativeGroups,
-        UnboundedFilterRoute::Selective,
-        UnboundedFilterRoute::Membership,
-        UnboundedFilterRoute::Residual,
-        UnboundedFilterRoute::Scan,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            UnboundedFilterRoute::NativeGroups => "native_groups",
-            UnboundedFilterRoute::Selective => "selective",
-            UnboundedFilterRoute::Membership => "membership",
-            UnboundedFilterRoute::Residual => "residual",
-            UnboundedFilterRoute::Scan => "scan",
-        }
-    }
-
-    fn slot(self) -> usize {
-        self as usize
-    }
-}
-
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static EARLY_LIMIT: [AtomicU64; 4] = [ZERO; 4];
 static LIMIT_HINT_APPLIED: AtomicU64 = AtomicU64::new(0);
 static HYDRATE_CALLS: [AtomicU64; 4] = [ZERO; 4];
 static HYDRATE_ROWS: [AtomicU64; 4] = [ZERO; 4];
-static UNBOUNDED_FILTER: [AtomicU64; 5] = [ZERO; 5];
 
 /// Record one unbounded search refused early on `route`.
 pub fn record_early_limit(route: EarlyLimitRoute) {
@@ -173,11 +133,6 @@ pub fn record_hydrate(mode: HydrateMode, rows: usize) {
     HYDRATE_ROWS[mode.slot()].fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Ordering::Relaxed);
 }
 
-/// Record the route of one unbounded filtered `search.bm25`.
-pub fn record_unbounded_filter(route: UnboundedFilterRoute) {
-    UNBOUNDED_FILTER[route.slot()].fetch_add(1, Ordering::Relaxed);
-}
-
 /// A monotonic snapshot of every counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SearchQueryTelemetry {
@@ -188,8 +143,6 @@ pub struct SearchQueryTelemetry {
     pub hydrate_calls: [u64; 4],
     /// Indexed by [`HydrateMode::ALL`] order.
     pub hydrate_rows: [u64; 4],
-    /// Indexed by [`UnboundedFilterRoute::ALL`] order.
-    pub unbounded_filter: [u64; 5],
 }
 
 impl SearchQueryTelemetry {
@@ -203,10 +156,6 @@ impl SearchQueryTelemetry {
 
     pub fn hydrate_rows(&self, mode: HydrateMode) -> u64 {
         self.hydrate_rows[mode.slot()]
-    }
-
-    pub fn unbounded_filter(&self, route: UnboundedFilterRoute) -> u64 {
-        self.unbounded_filter[route.slot()]
     }
 }
 
@@ -224,8 +173,6 @@ pub fn snapshot() -> SearchQueryTelemetry {
     out.early_limit.copy_from_slice(&load(&EARLY_LIMIT));
     out.hydrate_calls.copy_from_slice(&load(&HYDRATE_CALLS));
     out.hydrate_rows.copy_from_slice(&load(&HYDRATE_ROWS));
-    out.unbounded_filter
-        .copy_from_slice(&load(&UNBOUNDED_FILTER));
     out
 }
 
@@ -239,7 +186,6 @@ mod tests {
         record_early_limit(EarlyLimitRoute::ScanOverflow);
         record_limit_hint_applied();
         record_hydrate(HydrateMode::Column, 7);
-        record_unbounded_filter(UnboundedFilterRoute::Membership);
         let after = snapshot();
         assert!(
             after.early_limit(EarlyLimitRoute::ScanOverflow)
@@ -252,17 +198,12 @@ mod tests {
         assert!(
             after.hydrate_rows(HydrateMode::Column) >= before.hydrate_rows(HydrateMode::Column) + 7
         );
-        assert!(
-            after.unbounded_filter(UnboundedFilterRoute::Membership)
-                > before.unbounded_filter(UnboundedFilterRoute::Membership)
-        );
     }
 
     #[test]
     fn labels_are_distinct() {
         let mut names: Vec<&str> = EarlyLimitRoute::ALL.iter().map(|r| r.as_str()).collect();
         names.extend(HydrateMode::ALL.iter().map(|m| m.as_str()));
-        names.extend(UnboundedFilterRoute::ALL.iter().map(|r| r.as_str()));
         let before = names.len();
         names.sort_unstable();
         names.dedup();

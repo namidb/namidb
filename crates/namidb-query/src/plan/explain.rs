@@ -635,6 +635,7 @@ fn write_header(plan: &LogicalPlan, out: &mut String) {
             args,
             yield_items,
             limit_hint,
+            node_projection,
         } => {
             let _ = write!(
                 out,
@@ -657,6 +658,9 @@ fn write_header(plan: &LogicalPlan, out: &mut String) {
                     }
                     out.push_str(bind);
                 }
+            }
+            if let Some(projection) = node_projection.describe() {
+                let _ = write!(out, " node={projection}");
             }
             if let Some(hint) = limit_hint {
                 let count = |rc: &crate::plan::logical::RowCount| match rc {
