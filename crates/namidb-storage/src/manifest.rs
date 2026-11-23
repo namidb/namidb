@@ -2146,10 +2146,15 @@ fn decode_loaded_manifest(
     ))
 }
 
-/// Whether a writer claim leaves its advisory `current.json` PUT owed (to the
-/// next flush tick or commit) instead of waiting for it.
+/// Whether a writer claim leaves its advisory `current.json` PUT owed instead
+/// of waiting a third round trip for it, as `commit_batch` does. The owed PUT
+/// is sent by the next commit or by every flush tick (even with nothing to
+/// flush); until then readers, the janitor and the forward probe treat an
+/// advisory one version behind as they always have.
+/// `NAMIDB_CLAIM_ADVISORY=inline` writes it inside the claim (3.5 behaviour).
 fn claim_defers_advisory() -> bool {
-    false
+    !std::env::var("NAMIDB_CLAIM_ADVISORY")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("inline"))
 }
 
 /// How a load found the current manifest pointer.
