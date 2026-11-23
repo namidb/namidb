@@ -852,6 +852,10 @@ pub struct Snapshot<'mt> {
     /// Cache generation captured with this immutable snapshot. Entries built
     /// by an older pinned reader cannot become visible to a newer snapshot.
     property_index_generation: Option<u64>,
+    /// Lookup-path counters of the writer cache this snapshot came from. Set
+    /// with the cache, and kept by [`Self::persisted_only`] (which drops the
+    /// cache), so lookups on a flushed-only view still count.
+    lookup_telemetry: Option<Arc<crate::property_index::PropertyLookupTelemetry>>,
     /// Snapshot-stable exact total/per-label node counts. Unlike the
     /// reconstructible property maps, this cell is retained by pinned
     /// snapshots across cache-pressure resets and replaced only for a logical
@@ -977,6 +981,7 @@ impl<'mt> Snapshot<'mt> {
             shared_node_cache: None,
             property_index_cache: None,
             property_index_generation: None,
+            lookup_telemetry: None,
             exact_node_counts: None,
             memtable_claimant_cell: None,
             transactional_property_index: None,
@@ -1058,6 +1063,7 @@ impl<'mt> Snapshot<'mt> {
         self.exact_node_counts = Some(counts);
         self.memtable_claimant_cell = Some(claimants);
         self.property_index_generation = Some(generation);
+        self.lookup_telemetry = Some(cache.lookup_telemetry().clone());
         self.property_index_cache = Some(cache);
         self
     }
@@ -1070,6 +1076,7 @@ impl<'mt> Snapshot<'mt> {
         self.exact_node_counts = cache.node_count_cell_at(generation);
         self.memtable_claimant_cell = Some(cache.current_memtable_claimant_cell());
         self.property_index_generation = Some(generation);
+        self.lookup_telemetry = Some(cache.lookup_telemetry().clone());
         self.property_index_cache = Some(cache);
         self
     }
@@ -1182,7 +1189,16 @@ impl<'mt> Snapshot<'mt> {
         if let Some(cache) = &self.cache {
             persisted = persisted.with_cache(cache.clone());
         }
+        persisted.lookup_telemetry = self.lookup_telemetry.clone();
         persisted
+    }
+
+    /// Run `record` against this snapshot's lookup counters, if it has any.
+    #[inline]
+    fn telemetry(&self, record: impl FnOnce(&crate::property_index::PropertyLookupTelemetry)) {
+        if let Some(telemetry) = &self.lookup_telemetry {
+            record(telemetry);
+        }
     }
 
     /// Ids of every unflushed node row (committed memtable and overlay),
@@ -1595,9 +1611,7 @@ impl<'mt> Snapshot<'mt> {
                         return Ok(None);
                     }
                     posting_read_limit = widened;
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_equality_posting_widening();
-                    }
+                    self.telemetry(|t| t.record_equality_posting_widening());
                 }
             }
         }
@@ -1875,9 +1889,7 @@ impl<'mt> Snapshot<'mt> {
                 crate::route_telemetry::record_property(false);
                 return Ok(None);
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_equality_index_bytes_read(page.stats.bytes_read);
-            }
+            self.telemetry(|t| t.record_equality_index_bytes_read(page.stats.bytes_read));
             if page.more_in_range {
                 // Too wide to be worth an index: the scan reads the same rows
                 // once, without also paying the posting reads.
@@ -1931,9 +1943,7 @@ impl<'mt> Snapshot<'mt> {
             if confirmed.len() >= limit {
                 break;
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_equality_confirmation_candidates(batch.len());
-            }
+            self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, batch).await?;
             for view in views.into_iter().flatten() {
                 let value = view.properties.get(property);
@@ -2194,9 +2204,7 @@ impl<'mt> Snapshot<'mt> {
                 descriptor.distinct_values, stats.index_entries
             )));
         }
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_index_bytes_read(stats.bytes_read);
-        }
+        self.telemetry(|t| t.record_equality_index_bytes_read(stats.bytes_read));
         Ok(found
             .get(probe_key)
             .map(|ids| {
@@ -2248,9 +2256,7 @@ impl<'mt> Snapshot<'mt> {
         let Some(memtable_key) = crate::cache::encode_equality_property_value(value) else {
             return Ok(IndexedPropertyLookup::Unavailable);
         };
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
-        }
+        self.telemetry(|t| t.record_equality_lookup());
 
         // The transactional overlay keys off `unique_index::key_part`, whose
         // `I64` and `F64` are DISTINCT variants — it does not canonicalise
@@ -2456,17 +2462,13 @@ impl<'mt> Snapshot<'mt> {
                 let Some(id) = next_equality_candidate(&mut cursors) else {
                     break;
                 };
-                if let Some(cache) = &self.property_index_cache {
-                    cache.record_equality_candidate_iterated();
-                }
+                self.telemetry(|t| t.record_equality_candidate_iterated());
                 batch.push(id);
             }
             if batch.is_empty() {
                 break;
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_equality_confirmation_candidates(batch.len());
-            }
+            self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, &batch).await?;
             for (id, view) in batch.into_iter().zip(views) {
                 // Cypher equality, not `==`. The canonical numeric key makes
@@ -2534,9 +2536,7 @@ impl<'mt> Snapshot<'mt> {
         limit: usize,
     ) -> Result<Option<Vec<NodeId>>> {
         namidb_core::profile_scope!("Snapshot::ordered_node_ids_by_string_property");
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_ordered_prefix_call();
-        }
+        self.telemetry(|t| t.record_ordered_prefix_call());
         if limit == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -2704,18 +2704,14 @@ impl<'mt> Snapshot<'mt> {
                     };
                     sources[source].advance();
                     if seen.insert((value.clone(), id)) {
-                        if let Some(cache) = &self.property_index_cache {
-                            cache.record_ordered_prefix_candidate_iterated();
-                        }
+                        self.telemetry(|t| t.record_ordered_prefix_candidate_iterated());
                         pending.push((value, id));
                     }
                 }
                 if pending.is_empty() {
                     break;
                 }
-                if let Some(cache) = &self.property_index_cache {
-                    cache.record_ordered_prefix_confirmation_candidates(pending.len());
-                }
+                self.telemetry(|t| t.record_ordered_prefix_confirmation_candidates(pending.len()));
                 let ids: Vec<NodeId> = pending.iter().map(|(_, id)| *id).collect();
                 let views = self.batch_lookup_nodes(label, &ids).await?;
                 for ((value, id), view) in pending.into_iter().zip(views) {
@@ -2754,9 +2750,7 @@ impl<'mt> Snapshot<'mt> {
                 let widened = prefix_target.saturating_mul(4);
                 if widened > prefix_target {
                     prefix_target = widened;
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_ordered_prefix_widening();
-                    }
+                    self.telemetry(|t| t.record_ordered_prefix_widening());
                     continue;
                 }
             }
@@ -2868,9 +2862,7 @@ impl<'mt> Snapshot<'mt> {
         value: &str,
     ) -> Result<Option<NodeView>> {
         namidb_core::profile_scope!("Snapshot::lookup_node_by_property");
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_unique_lookup();
-        }
+        self.telemetry(|t| t.record_unique_lookup());
         // Writer/RYOW path: the private transactional postings map sees both
         // committed and staged rows and is incrementally maintained across
         // overlay snapshots. Confirm against this snapshot so relabels,
@@ -3134,10 +3126,8 @@ impl<'mt> Snapshot<'mt> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(cache) = &self.property_index_cache {
-            // One storage operation, regardless of batch cardinality.
-            cache.record_unique_lookup();
-        }
+        // One storage operation, regardless of batch cardinality.
+        self.telemetry(|t| t.record_unique_lookup());
 
         // `batch_lookup_nodes` is label-scoped. Preserve the existing
         // label-agnostic sentinel exactly through one all-node scan.
@@ -3370,9 +3360,7 @@ impl<'mt> Snapshot<'mt> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
-        }
+        self.telemetry(|t| t.record_equality_lookup());
 
         // RYOW snapshots: the writer-private postings map is authoritative
         // per value. Values it does not know yet are resolved in one batch
@@ -3794,9 +3782,7 @@ impl<'mt> Snapshot<'mt> {
         value: &str,
     ) -> Result<Vec<NodeView>> {
         namidb_core::profile_scope!("Snapshot::lookup_nodes_by_property");
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
-        }
+        self.telemetry(|t| t.record_equality_lookup());
         if let Some(ids) = self
             .transactional_property_candidates(label, property, &Value::Str(value.to_string()))
             .await?
@@ -3971,8 +3957,8 @@ impl<'mt> Snapshot<'mt> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
+        self.telemetry(|t| t.record_equality_lookup());
         if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
             let generation = self
                 .property_index_generation
                 .unwrap_or_else(|| cache.generation());
@@ -11937,9 +11923,7 @@ impl<'mt> Snapshot<'mt> {
                         descriptor.distinct_values, stats.index_entries
                     )));
                 }
-                if let Some(cache) = &self.property_index_cache {
-                    cache.record_equality_index_bytes_read(stats.bytes_read);
-                }
+                self.telemetry(|t| t.record_equality_index_bytes_read(stats.bytes_read));
                 Ok(Arc::new(found))
             }
         }
@@ -11971,9 +11955,7 @@ impl<'mt> Snapshot<'mt> {
             };
             match probed {
                 Ok((found, stats)) if stats.index_entries == descriptor.distinct_values => {
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_equality_index_bytes_read(stats.bytes_read);
-                    }
+                    self.telemetry(|t| t.record_equality_index_bytes_read(stats.bytes_read));
                     return Ok((
                         Arc::new(found),
                         (stats.matched_value_bytes / 16) as usize,
@@ -12048,9 +12030,7 @@ impl<'mt> Snapshot<'mt> {
             };
             match prefix {
                 Ok((map, stats)) if stats.index_entries == descriptor.distinct_values => {
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_ordered_prefix_index_bytes_read(stats.bytes_read);
-                    }
+                    self.telemetry(|t| t.record_ordered_prefix_index_bytes_read(stats.bytes_read));
                     return Ok((Arc::new(map), stats.values_truncated));
                 }
                 Ok((_map, stats)) => {
@@ -12083,9 +12063,7 @@ impl<'mt> Snapshot<'mt> {
                     descriptor.distinct_values, stats.index_entries
                 )));
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_ordered_prefix_index_bytes_read(stats.bytes_read);
-            }
+            self.telemetry(|t| t.record_ordered_prefix_index_bytes_read(stats.bytes_read));
             return Ok((Arc::new(map), stats.values_truncated));
         }
         Ok((
@@ -22418,6 +22396,24 @@ mod tests {
             property_cache.equality_lookup_calls() - lookup_calls,
             1,
             "one logical batch must count as one equality-index lookup"
+        );
+        // The flushed-only view of the same snapshot leaves the cache (and its
+        // memtable claimants) behind but still counts on the writer's
+        // counters, so read-route assertions see lookups made through it.
+        let persisted = snap.persisted_only();
+        let persisted_calls = property_cache.equality_lookup_calls();
+        let persisted_hits = persisted
+            .batch_lookup_nodes_by_property_any_label("key", &["shared".into()])
+            .await
+            .unwrap();
+        assert!(
+            persisted_hits[0].iter().all(|node| node.id != c),
+            "the flushed-only view must not see a memtable claimant"
+        );
+        assert_eq!(
+            property_cache.equality_lookup_calls() - persisted_calls,
+            1,
+            "a flushed-only lookup counts on the writer's lookup telemetry"
         );
         assert!(
             property_cache.get_global_at("key", generation).is_none(),

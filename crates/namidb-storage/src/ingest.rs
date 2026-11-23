@@ -5437,7 +5437,7 @@ mod tests {
             "key".into(),
             Arc::new(HashMap::from([("existing".into(), node)])),
         );
-        property.record_unique_lookup();
+        property.lookup_telemetry().record_unique_lookup();
         let property_lookups = property.unique_lookup_calls();
         let property_generation = property.generation();
         property.insert_node_counts_at(
