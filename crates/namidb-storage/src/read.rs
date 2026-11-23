@@ -119,6 +119,10 @@ pub use overlap_prefix_read::NodeScanCursor;
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 #[path = "search_lsm_read.rs"]
 mod search_lsm_read;
+// 3.6 r
+#[path = "ordered_prefix_read.rs"]
+mod ordered_prefix_read;
+pub use ordered_prefix_read::OrderedPrefixMode;
 
 const SNAPSHOT_ROW_GROUP_CACHE_MAX_BYTES_ENV: &str = "NAMIDB_SNAPSHOT_ROW_GROUP_CACHE_MAX_BYTES";
 const SNAPSHOT_EDGE_READER_CACHE_MAX_BYTES_ENV: &str =
@@ -2518,12 +2522,9 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// Read the first `limit` live nodes in ascending String-property order
-    /// from a complete equality index.
-    ///
-    /// The iterator k-way merges immutable per-SST BTree sidecars plus the
-    /// current memtable claimants and confirms each candidate against the
-    /// snapshot. It therefore positions by value and hydrates only the prefix
-    /// needed for `SKIP + LIMIT`, instead of decoding and sorting the label.
+    /// from a complete equality index: the ids of
+    /// [`Self::ordered_node_entries_by_string_property`] in the process-wide
+    /// [`OrderedPrefixMode`] (`NAMIDB_ORDERED_PREFIX`).
     ///
     /// Returns `None` when the property is not a declared String index, any
     /// relevant SST lacks a compatible sidecar, or the non-null indexed prefix
@@ -2535,231 +2536,15 @@ impl<'mt> Snapshot<'mt> {
         property: &str,
         limit: usize,
     ) -> Result<Option<Vec<NodeId>>> {
-        namidb_core::profile_scope!("Snapshot::ordered_node_ids_by_string_property");
-        self.telemetry(|t| t.record_ordered_prefix_call());
-        if limit == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        let indexed_string = self
-            .manifest
-            .manifest
-            .schema
-            .label(label)
-            .and_then(|def| def.properties.iter().find(|p| p.name == property))
-            .is_some_and(|p| {
-                // A pending placeholder `Utf8` is not a String declaration:
-                // the shared sidecar may file numeric keys for this name.
-                (p.indexed || p.unique)
-                    && !p.type_pending
-                    && matches!(
-                        p.data_type,
-                        namidb_core::DataType::Utf8 | namidb_core::DataType::LargeUtf8
-                    )
-            });
-        if !indexed_string {
-            return Ok(None);
-        }
-
-        let node_ssts: Vec<usize> = self
-            .manifest
-            .index
-            .node_descriptors()
-            .into_iter()
-            .filter(|idx| node_sst_can_contain_label(&self.manifest.manifest, *idx, label))
-            .collect();
-        let sidecars: Option<Vec<_>> = node_ssts
-            .iter()
-            .map(|idx| string_property_sidecar(&self.manifest.manifest.ssts[*idx], label, property))
-            .collect();
-        let Some(sidecars) = sidecars else {
-            return Ok(None);
-        };
-        let mut legacy_unique_sidecars = Vec::new();
-        let mut equality_sidecars = Vec::new();
-        for sidecar in sidecars {
-            match sidecar {
-                StringPropertySidecar::Unique(descriptor) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        descriptor.path
-                    );
-                    match self.fetch_unique_property_sidecar(&absolute).await {
-                        Ok(sidecar) => legacy_unique_sidecars.push(sidecar),
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %descriptor.path,
-                                error = %error,
-                                "legacy ordered-property accelerator unavailable; falling back to exact scan"
-                            );
-                            return Ok(None);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                StringPropertySidecar::Equality(descriptor) => {
-                    equality_sidecars.push(descriptor);
-                }
-            }
-        }
-
-        // The committed/staged memtable claimant cache uses ScalarV1 keys but
-        // is a HashMap (point-lookup optimised). Sort only that bounded delta
-        // into a BTreeMap so it can participate in each widening attempt.
-        let memtable = self.memtable_property_claimants(label, property)?;
-        let memtable_sorted = if memtable.is_empty() {
-            None
-        } else {
-            let sorted: EqualityPropertySidecar = memtable
-                .iter()
-                .map(|(key, ids)| (key.clone(), ids.iter().map(|id| *id.as_bytes()).collect()))
-                .collect();
-            Some(Arc::new(sorted))
-        };
-
-        // Equality sidecars are global to the id-primary node SST. The first K
-        // values can therefore all belong to another label (e.g. 10k Article
-        // keys before a sparse Materia label). Geometrically widen the
-        // range-readable prefix until K requested-label rows are confirmed or
-        // every sidecar is exhausted. Restarting is deliberate: the final pass
-        // dominates the geometric series and preserves a simple exact merge.
-        let mut prefix_target = limit;
-        loop {
-            let mut sources: Vec<OrderedStringPostingCursor> =
-                Vec::with_capacity(legacy_unique_sidecars.len() + equality_sidecars.len() + 1);
-            let mut truncated_source_without_cursor = false;
-            for sidecar in &legacy_unique_sidecars {
-                if let Some(cursor) = OrderedStringPostingCursor::new_unique(sidecar.clone()) {
-                    sources.push(cursor);
-                }
-            }
-            for sidecar in &equality_sidecars {
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    sidecar.path
-                );
-                let prefix = self
-                    .fetch_equality_property_sidecar_prefix(sidecar, &absolute, prefix_target)
-                    .await;
-                let (map, truncated) = match prefix {
-                    Ok(prefix) => prefix,
-                    Err(error) if optional_accelerator_fallback(&error) => {
-                        tracing::warn!(
-                            path = %sidecar.path,
-                            error = %error,
-                            "ordered-property accelerator unavailable; falling back to exact scan"
-                        );
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if let Some(cursor) =
-                    OrderedStringPostingCursor::new_equality(map, sidecar.key_encoding, truncated)
-                {
-                    sources.push(cursor);
-                } else {
-                    // A malformed/legacy map may contain only empty posting
-                    // lists. If the range read stopped there, its first real
-                    // tuple is unknown and can precede every visible source.
-                    truncated_source_without_cursor |= truncated;
-                }
-            }
-            if let Some(sorted) = &memtable_sorted {
-                if let Some(cursor) = OrderedStringPostingCursor::new_equality(
-                    sorted.clone(),
-                    crate::manifest::EqualityKeyEncoding::ScalarV1,
-                    false,
-                ) {
-                    sources.push(cursor);
-                }
-            }
-
-            let mut out = Vec::with_capacity(ordered_prefix_initial_capacity(limit));
-            let mut seen: std::collections::HashSet<(String, NodeId)> =
-                std::collections::HashSet::new();
-            let mut confirmed_cutoff: Option<(String, NodeId)> = None;
-            while out.len() < limit {
-                crate::cancel::check()?;
-                // Pull a small ordered candidate window, then confirm all ids in
-                // one row-group-aware storage pass. This keeps `SKIP 1000` at a
-                // handful of batched SST reads instead of ~1,000 sequential point
-                // lookups while still allowing stale postings to be discarded and
-                // replenished from the next window.
-                const CONFIRM_BATCH: usize = 256;
-                let batch_target = CONFIRM_BATCH.min(limit - out.len());
-                let mut pending: Vec<(String, NodeId)> = Vec::with_capacity(batch_target);
-                while pending.len() < batch_target {
-                    let next = sources
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(source, cursor)| {
-                            cursor
-                                .current()
-                                .map(|(value, id)| (source, value.to_string(), id))
-                        })
-                        .min_by(|(_, av, aid), (_, bv, bid)| av.cmp(bv).then(aid.cmp(bid)));
-                    let Some((source, value, id)) = next else {
-                        break;
-                    };
-                    sources[source].advance();
-                    if seen.insert((value.clone(), id)) {
-                        self.telemetry(|t| t.record_ordered_prefix_candidate_iterated());
-                        pending.push((value, id));
-                    }
-                }
-                if pending.is_empty() {
-                    break;
-                }
-                self.telemetry(|t| t.record_ordered_prefix_confirmation_candidates(pending.len()));
-                let ids: Vec<NodeId> = pending.iter().map(|(_, id)| *id).collect();
-                let views = self.batch_lookup_nodes(label, &ids).await?;
-                for ((value, id), view) in pending.into_iter().zip(views) {
-                    if view.as_ref().is_some_and(|view| {
-                        matches!(view.properties.get(property), Some(Value::Str(current)) if current == &value)
-                    }) {
-                        confirmed_cutoff = Some((value, id));
-                        out.push(id);
-                        if out.len() == limit {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let any_truncated =
-                truncated_source_without_cursor || sources.iter().any(|source| source.truncated);
-            if out.len() == limit {
-                let cutoff = confirmed_cutoff
-                    .as_ref()
-                    .expect("a full ordered prefix has a confirmed cutoff");
-                // A truncated source needs another range only when its first
-                // unread tuple could sort before the Kth confirmed result.
-                // This is exact per source: it avoids both the old false
-                // return (one SST hid a smaller value) and needless widening
-                // merely because an unrelated-label candidate was discarded.
-                let must_widen = truncated_source_without_cursor
-                    || sources
-                        .iter()
-                        .any(|source| source.unread_may_precede(cutoff));
-                if !must_widen {
-                    return Ok(Some(out));
-                }
-            }
-            if any_truncated {
-                let widened = prefix_target.saturating_mul(4);
-                if widened > prefix_target {
-                    prefix_target = widened;
-                    self.telemetry(|t| t.record_ordered_prefix_widening());
-                    continue;
-                }
-            }
-
-            // Every indexed non-null value was exhausted (or usize saturated)
-            // before K live rows were proven. The ordinary scan must account
-            // for NULL/missing values and remains the exact fallback.
-            return Ok(None);
-        }
+        Ok(self
+            .ordered_node_entries_by_string_property(
+                label,
+                property,
+                limit,
+                OrderedPrefixMode::from_env(),
+            )
+            .await?
+            .map(|entries| entries.into_iter().map(|(_, id)| id).collect()))
     }
 
     /// Posting-sidecar coverage for `(label, property)` over the node SSTs

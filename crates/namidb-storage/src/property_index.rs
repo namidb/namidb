@@ -839,6 +839,10 @@ pub struct PropertyLookupTelemetry {
     ordered_prefix_confirmation_candidates: AtomicU64,
     /// Range-readable equality-index bytes fetched by ordered prefix probes.
     ordered_prefix_index_bytes_read: AtomicU64,
+    // 3.6 r
+    /// Ordered-prefix candidates proven live from sidecar metadata alone
+    /// (label membership and newest-version presence), without hydration.
+    ordered_prefix_light_confirmations: AtomicU64,
 }
 
 impl PropertyLookupTelemetry {
@@ -941,6 +945,17 @@ impl PropertyLookupTelemetry {
 
     pub fn ordered_prefix_index_bytes_read(&self) -> u64 {
         self.ordered_prefix_index_bytes_read.load(Ordering::Relaxed)
+    }
+
+    // 3.6 r
+    pub(crate) fn record_ordered_prefix_light_confirmations(&self, count: usize) {
+        self.ordered_prefix_light_confirmations
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn ordered_prefix_light_confirmations(&self) -> u64 {
+        self.ordered_prefix_light_confirmations
+            .load(Ordering::Relaxed)
     }
 }
 
@@ -1069,6 +1084,11 @@ impl PropertyIndexCache {
 
     pub fn ordered_prefix_index_bytes_read(&self) -> u64 {
         self.lookup_telemetry.ordered_prefix_index_bytes_read()
+    }
+
+    // 3.6 r
+    pub fn ordered_prefix_light_confirmations(&self) -> u64 {
+        self.lookup_telemetry.ordered_prefix_light_confirmations()
     }
 
     /// Start a writer-local cache at a namespace-safe generation floor.

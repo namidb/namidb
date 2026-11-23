@@ -60,6 +60,8 @@ pub mod uri;
 #[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub(crate) mod vector_tail;
 pub mod wal;
+// 3.6 r
+pub mod row_route;
 
 pub use adjacency::{
     adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,
@@ -152,3 +154,5 @@ pub use sst::{
 pub use unique_index::UniqueProbe;
 pub use uri::{check_uri_within_prefix, parse_store, parse_uri, UriError};
 pub use wal::{WalRecord, WalSegment, WalSegmentRef, WalStore};
+// 3.6 r
+pub use read::OrderedPrefixMode;
