@@ -10918,8 +10918,10 @@ impl<'mt> Snapshot<'mt> {
     /// vector codes, so a new full-text query reads only its posting blocks
     /// and records, then the heads of their posting lists (see
     /// `TextV4Reader::prefetch_posting_heads`). Bounded to a quarter of the
-    /// range cache's RAM budget across all segments; a segment whose
-    /// metadata does not fit in what is left is skipped.
+    /// range cache's RAM budget across all segments; each segment warms its
+    /// dictionary, version table and document table in that order, each
+    /// when it fits what is left (see
+    /// `TextV4Reader::prefetch_read_metadata_partial`).
     /// `NAMIDB_TEXT_METADATA_PREFETCH=0` turns it off. Returns the metadata
     /// and head bytes loaded.
     #[cfg(feature = "text-index")]
@@ -10945,17 +10947,41 @@ impl<'mt> Snapshot<'mt> {
             .iter()
             .filter(|reader| seen.insert(Arc::as_ptr(reader) as usize))
             .collect::<Vec<_>>();
+        // `NAMIDB_TEXT_PREFETCH=legacy`: the 3.5.4 all-or-nothing metadata
+        // and block-at-a-time head walk over every segment.
+        let partial = crate::warm::text_prefetch_partial();
+        let mut dictionary_resident = Vec::with_capacity(segments.len());
         for reader in &segments {
             crate::cancel::check()?;
-            let bytes = reader.prefetch_read_metadata(remaining).await?;
+            let bytes = if partial {
+                let report = reader.prefetch_read_metadata_partial(remaining).await?;
+                dictionary_resident.push(report.dictionary_resident);
+                report.total()
+            } else {
+                dictionary_resident.push(true);
+                reader
+                    .prefetch_read_metadata_all_or_nothing(remaining)
+                    .await?
+            };
             remaining = remaining.saturating_sub(bytes);
             loaded = loaded.saturating_add(bytes);
         }
-        // Then the heads of the posting lists, with what is left.
+        // Then the heads of the posting lists, with what is left. A segment
+        // whose dictionary did not fit is skipped: walking it would read the
+        // whole dictionary from the store only to warm a few heads, and push
+        // other entries out of the cache.
         let mut heads = 0u64;
-        for reader in &segments {
+        for (reader, resident) in segments.iter().zip(dictionary_resident) {
             crate::cancel::check()?;
-            let bytes = reader.prefetch_posting_heads(remaining).await?;
+            let bytes = if !partial {
+                reader.prefetch_posting_heads_legacy(remaining).await?
+            } else if resident {
+                crate::warm::note_text_head_walk(true);
+                reader.prefetch_posting_heads(remaining).await?
+            } else {
+                crate::warm::note_text_head_walk(false);
+                0
+            };
             remaining = remaining.saturating_sub(bytes);
             heads = heads.saturating_add(bytes);
         }
