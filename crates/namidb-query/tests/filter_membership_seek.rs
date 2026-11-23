@@ -2144,3 +2144,90 @@ async fn served_lookups_are_unchanged_with_unordered_probes() {
     );
     namidb_storage::set_equality_sidecar_early_decline_for_tests(None);
 }
+
+/// A column read whose data is already in memory never waits on I/O, so
+/// without cooperative yields it decodes a whole label in one poll and a
+/// read racing it on the same thread (the seek of a first sighting) sees
+/// its own completed fetches only afterwards. With the default 2 ms slice
+/// the read gives the thread back between SSTs, batches and row chunks:
+/// its longest poll shrinks, the visit is complete either way.
+#[tokio::test(flavor = "current_thread")]
+async fn cooperative_yields_bound_the_longest_poll() {
+    use std::future::Future;
+    let _serial = SERIAL.lock().await;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut writer = WriterSession::open(store, paths("membership-yields"))
+        .await
+        .unwrap();
+    let mut rng = Rng(0x41e1d);
+    let total = 24_000;
+    for n in 0..total {
+        let doc = Section {
+            label: LABEL,
+            parent: rng.below(PARENTS),
+            rank: rng.below(7) as i64,
+            level: 1 + rng.below(3) as i64,
+            active: n % 2 == 0,
+        };
+        writer
+            .upsert_node(LABEL, NodeId::new(), &doc.record())
+            .unwrap();
+        if n % 6_000 == 5_999 {
+            writer.commit_batch().await.unwrap();
+            writer.flush(schema()).await.unwrap();
+        }
+    }
+    let snapshot = writer.snapshot();
+    let projection = vec!["parentId".to_string(), "level".to_string()];
+    // (longest poll, polls, rows) of one visit under the current slice.
+    async fn visit(
+        snapshot: &Snapshot<'_>,
+        projection: &[String],
+    ) -> (std::time::Duration, usize, usize) {
+        let mut rows = 0usize;
+        let mut read = Box::pin(
+            snapshot.visit_label_with_projection::<_, namidb_storage::Error>(
+                LABEL,
+                projection,
+                |view| {
+                    // A little per-row work, like a filter evaluation.
+                    rows += usize::from(view.properties.contains_key("parentId"));
+                    Ok(())
+                },
+            ),
+        );
+        let mut longest = std::time::Duration::ZERO;
+        let mut polls = 0;
+        std::future::poll_fn(|cx| {
+            let started = std::time::Instant::now();
+            let output = read.as_mut().poll(cx);
+            longest = longest.max(started.elapsed());
+            polls += 1;
+            output
+        })
+        .await
+        .unwrap();
+        drop(read);
+        (longest, polls, rows)
+    }
+    // Warm every cache first, so no read below waits on the store.
+    namidb_storage::cancel::set_cooperative_slice_for_tests(Some(0));
+    visit(&snapshot, &projection).await;
+    let (off_longest, off_polls, off_rows) = visit(&snapshot, &projection).await;
+    namidb_storage::cancel::set_cooperative_slice_for_tests(Some(2_000));
+    let yields0 = namidb_storage::cancel::cooperative_yields();
+    let (on_longest, on_polls, on_rows) = visit(&snapshot, &projection).await;
+    let yields = namidb_storage::cancel::cooperative_yields() - yields0;
+    namidb_storage::cancel::set_cooperative_slice_for_tests(None);
+    eprintln!(
+        "yields off: longest poll {off_longest:?} over {off_polls} polls; \
+         on: {on_longest:?} over {on_polls} polls, {yields} yields"
+    );
+    assert_eq!(off_rows, total);
+    assert_eq!(on_rows, total, "the visit is complete with yields");
+    assert!(yields > 0 && on_polls > off_polls, "the read yielded");
+    assert!(
+        on_longest * 2 < off_longest,
+        "yields shorten the longest poll: {on_longest:?} vs {off_longest:?}"
+    );
+}

@@ -1405,6 +1405,18 @@ fn render_load_aware_reads(out: &mut String) {
         "namidb_filter_membership_speculative_dropped_seconds_total {}",
         namidb_query::filter_membership_speculative_dropped_seconds()
     );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cooperative_yields_total Times a read gave its thread back after running \
+         longer than NAMIDB_COOPERATIVE_SLICE_US without waiting, so a read racing it on the same \
+         thread could proceed."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cooperative_yields_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_cooperative_yields_total {}",
+        namidb_storage::cancel::cooperative_yields()
+    );
     let probes = namidb_storage::equality_sidecar_probe_stats();
     let _ = writeln!(
         out,

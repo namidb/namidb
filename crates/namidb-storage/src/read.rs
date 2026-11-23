@@ -249,6 +249,10 @@ fn shared_edge_reader_cache() -> &'static Mutex<SnapshotByteCache<String, Arc<Pa
     })
 }
 
+/// Rows `Snapshot::visit_label_with_projection` hands its visitor between
+/// checks of the cooperative time slice ([`crate::cancel::yield_if_slice_spent`]).
+const VISIT_YIELD_ROWS: usize = 128;
+
 /// Process-wide memo of equality posting lengths, keyed by store, sidecar path
 /// and probe key: the length a probe advertised. An immutable sidecar's
 /// posting never changes, so a capped lookup can decline from these lengths
@@ -2626,6 +2630,7 @@ impl<'mt> Snapshot<'mt> {
                         }
                     }
                     results[index] = Some(sidecar_probe);
+                    crate::cancel::yield_if_slice_spent().await;
                 }
             }
             for ((sidecar, _absolute, probe), sidecar_probe) in probes.into_iter().zip(results) {
@@ -6799,8 +6804,15 @@ impl<'mt> Snapshot<'mt> {
             // decode happens before it sees any: probe between SSTs and row
             // groups too, or a scan overshoots by whole decodes.
             crate::cancel::check().map_err(E::from)?;
+            crate::cancel::yield_if_slice_spent().await;
             if let Some(views) = views.map_err(E::from)? {
-                for view in views {
+                // The visitor is synchronous and its rows are decoded: give
+                // the thread back now and then, so a read racing this one on
+                // the same thread sees its completed fetches.
+                for (n, view) in views.into_iter().enumerate() {
+                    if n % VISIT_YIELD_ROWS == VISIT_YIELD_ROWS - 1 {
+                        crate::cancel::yield_if_slice_spent().await;
+                    }
                     visitor(view)?;
                 }
                 continue;
@@ -6832,6 +6844,7 @@ impl<'mt> Snapshot<'mt> {
                     .map_err(E::from)?;
                 for batch in batches {
                     crate::cancel::check().map_err(E::from)?;
+                    crate::cancel::yield_if_slice_spent().await;
                     let mut rows = Vec::new();
                     consume_limited_node_batches(
                         std::iter::once(batch),
@@ -6869,6 +6882,7 @@ impl<'mt> Snapshot<'mt> {
                 while let Some(batches) = stream.next_row_group().await.map_err(E::from)? {
                     crate::cancel::check().map_err(E::from)?;
                     for batch in batches {
+                        crate::cancel::yield_if_slice_spent().await;
                         let mut rows = Vec::new();
                         consume_limited_node_batches(
                             std::iter::once(batch),
@@ -6930,6 +6944,7 @@ impl<'mt> Snapshot<'mt> {
                         crate::cancel::check()?;
                         for batch in batches {
                             crate::cancel::check()?;
+                            crate::cancel::yield_if_slice_spent().await;
                             let batch = batch.map_err(|error| {
                                 Error::invariant(format!("projected Parquet visitor read: {error}"))
                             })?;
