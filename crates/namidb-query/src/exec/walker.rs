@@ -866,15 +866,17 @@ fn execute_operator<'a>(
                 // `execute_capped`, so the worst case equals today's
                 // behaviour. The sort/skip/take below are unchanged — they
                 // still truncate the (possibly over-shooting) result exactly.
-                let indexed_rows = if !keys.is_empty() && limit != u64::MAX {
-                    let bound = row_window_bound(skip, limit);
-                    try_indexed_ordered_node_prefix(input, keys, snapshot, bound).await?
-                } else {
-                    None
-                };
-                let mut rows = if let Some(rows) = indexed_rows {
-                    rows
-                } else if keys.is_empty() && limit != u64::MAX {
+                if !keys.is_empty() && limit != u64::MAX {
+                    // The indexed prefix returns the window itself, ordered
+                    // and with SKIP applied.
+                    if let Some(rows) =
+                        try_indexed_ordered_node_prefix(input, keys, snapshot, skip, limit, routing)
+                            .await?
+                    {
+                        return Ok(rows);
+                    }
+                }
+                let mut rows = if keys.is_empty() && limit != u64::MAX {
                     let cap = row_window_bound(skip, limit);
                     execute_capped(input, snapshot, params, outer, routing, cap).await?
                 } else {
@@ -11682,14 +11684,27 @@ pub(crate) fn project_rows(
 // ───────────────────────── Sort / Distinct ───────────────────────────
 
 /// Serve `TopN(NodeScan)` for one ascending String property from its equality
-/// sidecar. Returns `None` for every shape/storage state where the ordinary
-/// executor must retain control.
+/// sidecar, returning exactly the rows of the `skip..skip + limit` window
+/// (SKIP already applied). Returns `None` for every shape/storage state where
+/// the ordinary executor must retain control.
+///
+/// Only the window is materialised (3.6): when the scan's projection reads
+/// nothing but the sort key, the rows are built from the confirmed postings
+/// with no hydration at all; otherwise only the `limit` window ids are
+/// hydrated, trimmed to the projection, and checked against their postings
+/// (a disagreement discards the indexed answer for the exact scan). 3.5.4
+/// hydrated every one of the `skip + limit` ids in full and skipped after
+/// (`NAMIDB_ORDERED_PREFIX=legacy` restores that).
 async fn try_indexed_ordered_node_prefix(
     input: &LogicalPlan,
     keys: &[OrderKey],
     snapshot: &Snapshot<'_>,
-    bound: usize,
+    skip: u64,
+    limit: u64,
+    routing: &PlanRouting,
 ) -> Result<Option<Vec<Row>>, ExecError> {
+    use namidb_storage::row_route::{record_ordered, OrderedPrefixRoute};
+    use namidb_storage::OrderedPrefixMode;
     if keys.len() != 1 || !matches!(keys[0].direction, crate::parser::OrderDirection::Asc) {
         return Ok(None);
     }
@@ -11697,7 +11712,7 @@ async fn try_indexed_ordered_node_prefix(
         label: Some(label),
         alias,
         predicates,
-        ..
+        projection,
     } = input
     else {
         return Ok(None);
@@ -11714,26 +11729,96 @@ async fn try_indexed_ordered_node_prefix(
     if target.name != *alias {
         return Ok(None);
     }
-    let Some(ids) = snapshot
-        .ordered_node_ids_by_string_property(label, &access.key.name, bound)
+    let property = access.key.name.as_str();
+    let bound = row_window_bound(skip, limit);
+    let mode = OrderedPrefixMode::from_env();
+    let Some(entries) = snapshot
+        .ordered_node_entries_by_string_property(label, property, bound, mode)
         .await?
     else {
         return Ok(None);
     };
-    let views = snapshot.batch_lookup_nodes(label, &ids).await?;
-    if views.iter().any(Option::is_none) {
-        return Ok(None);
+    if mode == OrderedPrefixMode::Legacy {
+        // 3.5.4: hydrate the whole prefix, let the caller skip.
+        let ids: Vec<NodeId> = entries.into_iter().map(|(_, id)| id).collect();
+        let views = snapshot.batch_lookup_nodes(label, &ids).await?;
+        if views.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let rows: Vec<Row> = views
+            .into_iter()
+            .flatten()
+            .map(|view| {
+                Row::new().with(
+                    alias.clone(),
+                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                )
+            })
+            .collect();
+        return Ok(Some(
+            rows.into_iter()
+                .skip(row_count_as_usize(skip))
+                .take(row_count_as_usize(limit))
+                .collect(),
+        ));
     }
-    let rows = views
-        .into_iter()
-        .flatten()
-        .map(|view| {
-            Row::new().with(
-                alias.clone(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-            )
-        })
-        .collect();
+    let start = row_count_as_usize(skip).min(entries.len());
+    let window = &entries[start..];
+    // Projection pushdown sets `Some(P)` only when the alias is read solely
+    // as `alias.key` for keys in P, so a P inside {sort key} is answered by
+    // the postings themselves. The label set is then just the scanned label,
+    // which only a row-label read (`*0..` source, labelled back-reference)
+    // could observe — those aliases stay hydrated.
+    let key_only = projection
+        .as_ref()
+        .is_some_and(|cols| cols.iter().all(|col| col == property))
+        && !routing.row_label_aliases.contains(alias.as_str());
+    if key_only {
+        let keep_key = projection
+            .as_ref()
+            .is_some_and(|cols| cols.iter().any(|col| col == property));
+        let rows: Vec<Row> = window
+            .iter()
+            .map(|(value, id)| {
+                let mut properties = std::collections::BTreeMap::new();
+                if keep_key {
+                    properties.insert(property.to_string(), RuntimeValue::String(value.clone()));
+                }
+                Row::new().with(
+                    alias.clone(),
+                    RuntimeValue::Node(Box::new(NodeValue {
+                        id: *id,
+                        labels: BTreeSet::from([label.clone()]),
+                        properties,
+                    })),
+                )
+            })
+            .collect();
+        record_ordered(OrderedPrefixRoute::KeyOnlyRows, rows.len());
+        return Ok(Some(rows));
+    }
+    let ids: Vec<NodeId> = window.iter().map(|(_, id)| *id).collect();
+    let views = snapshot.batch_lookup_nodes(label, &ids).await?;
+    let mut rows = Vec::with_capacity(views.len());
+    for ((value, _), view) in window.iter().zip(views) {
+        let Some(view) = view else {
+            record_ordered(OrderedPrefixRoute::BackstopMismatch, 1);
+            return Ok(None);
+        };
+        // Integrity backstop: the posting proved this row; the hydrated
+        // version must still carry the posting's value.
+        if !matches!(view.properties.get(property), Some(CoreValue::Str(current)) if current == value)
+        {
+            record_ordered(OrderedPrefixRoute::BackstopMismatch, 1);
+            return Ok(None);
+        }
+        let mut node = NodeValue::from(view);
+        if let Some(cols) = projection {
+            node.properties.retain(|key, _| cols.iter().any(|col| col == key));
+        }
+        rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
+    }
+    record_ordered(OrderedPrefixRoute::WindowRows, rows.len());
     Ok(Some(rows))
 }
 
@@ -13691,15 +13776,16 @@ fn execute_factor_operator<'a>(
                 // regardless of input cardinality.
                 let skip = resolve_row_count(skip, params, "SKIP")?;
                 let limit = resolve_row_count(limit, params, "LIMIT")?;
-                let indexed_rows = if !keys.is_empty() && limit != u64::MAX {
-                    let bound = row_window_bound(skip, limit);
-                    try_indexed_ordered_node_prefix(input, keys, snapshot, bound).await?
-                } else {
-                    None
-                };
-                let input_set = if let Some(rows) = indexed_rows {
-                    FactorRowSet::from_flat(rows)
-                } else if keys.is_empty() && limit != u64::MAX {
+                if !keys.is_empty() && limit != u64::MAX {
+                    // Same windowed indexed prefix as the flat TopN arm.
+                    if let Some(rows) =
+                        try_indexed_ordered_node_prefix(input, keys, snapshot, skip, limit, routing)
+                            .await?
+                    {
+                        return Ok(FactorRowSet::from_flat(rows));
+                    }
+                }
+                let input_set = if keys.is_empty() && limit != u64::MAX {
                     let cap = row_window_bound(skip, limit);
                     FactorRowSet::from_flat(
                         execute_capped(input, snapshot, params, outer, routing, cap).await?,
