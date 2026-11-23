@@ -1279,6 +1279,18 @@ fn execute_operator<'a>(
                     try_metadata_node_count(input, group_by, aggregations, snapshot).await?
                 {
                     Ok(rows)
+                } else if let Some(rows) = try_fused_unwind_aggregate(
+                    input,
+                    group_by,
+                    aggregations,
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    Ok(rows)
                 } else {
                     let rows =
                         execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
@@ -12545,74 +12557,17 @@ fn execute_aggregate_streaming(
     aggregations: &[(String, AggregateExpr)],
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    use std::collections::BTreeMap;
-    let mut groups: BTreeMap<String, (Vec<RuntimeValue>, Vec<StreamAcc>)> = BTreeMap::new();
-    let mut meter = crate::exec::memory::GrowthMeter::new();
-    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    let mut fold = StreamFold::new(group_by, aggregations, params);
     for row in rows {
-        guard.tick()?;
-        let mut key_vals = Vec::with_capacity(group_by.len());
-        let mut fingerprint = String::new();
-        for (expr, _) in group_by {
-            let v = evaluate(expr, &row, params)?;
-            fingerprint.push_str(&fingerprint_value(&v));
-            fingerprint.push('|');
-            key_vals.push(v);
-        }
-        let group = match groups.entry(fingerprint) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                if meter.active() {
-                    meter.add(
-                        entry
-                            .key()
-                            .capacity()
-                            .saturating_add(crate::exec::memory::estimate_values_bytes(&key_vals))
-                            .saturating_add(AGGREGATE_GROUP_OVERHEAD_BYTES),
-                    )?;
-                }
-                let accs = aggregations
-                    .iter()
-                    .map(|(_, a)| StreamAcc::new(a))
-                    .collect();
-                entry.insert((key_vals, accs))
-            }
-        };
-        for (acc, (_, agg)) in group.1.iter_mut().zip(aggregations) {
-            acc.update(agg, &row, params)?;
-        }
+        fold.fold(&row)?;
     }
-    if groups.is_empty() && group_by.is_empty() {
-        let mut row = Row::new();
-        for (alias, agg) in aggregations {
-            row.set(alias.clone(), aggregate_over(&[], agg, params)?);
-        }
-        return Ok(vec![row]);
-    }
-    let mut out = Vec::with_capacity(groups.len());
-    for (_, (key_vals, accs)) in groups {
-        guard.tick()?;
-        let mut row = Row::new();
-        for ((_, alias), v) in group_by.iter().zip(key_vals) {
-            row.set(alias.clone(), v);
-        }
-        for ((alias, _), acc) in aggregations.iter().zip(accs) {
-            row.set(alias.clone(), acc.finish());
-        }
-        out.push(row);
-    }
-    meter.observe(&out)?;
-    Ok(out)
+    fold.finish()
 }
 
-pub(crate) fn execute_aggregate(
-    rows: Vec<Row>,
-    group_by: &[(Expression, String)],
-    aggregations: &[(String, AggregateExpr)],
-    params: &Params,
-) -> Result<Vec<Row>, ExecError> {
-    use std::collections::BTreeMap;
-    if !aggregations.is_empty()
+/// Whether every aggregation folds one row at a time (non-distinct `count`
+/// and `sum`), i.e. [`StreamFold`] can serve the aggregate.
+fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
+    !aggregations.is_empty()
         && aggregations.iter().all(|(_, a)| {
             matches!(
                 a,
@@ -12625,7 +12580,164 @@ pub(crate) fn execute_aggregate(
                 }
             )
         })
-    {
+}
+
+/// The streamed grouping state of [`execute_aggregate_streaming`]: rows are
+/// folded one at a time by reference, so a caller can fold rows it never
+/// materialises (the fused UNWIND below).
+struct StreamFold<'a> {
+    group_by: &'a [(Expression, String)],
+    aggregations: &'a [(String, AggregateExpr)],
+    params: &'a Params,
+    groups: std::collections::BTreeMap<String, (Vec<RuntimeValue>, Vec<StreamAcc>)>,
+    meter: crate::exec::memory::GrowthMeter,
+    guard: crate::exec::limits::DeadlineProbe,
+}
+
+impl<'a> StreamFold<'a> {
+    fn new(
+        group_by: &'a [(Expression, String)],
+        aggregations: &'a [(String, AggregateExpr)],
+        params: &'a Params,
+    ) -> Self {
+        StreamFold {
+            group_by,
+            aggregations,
+            params,
+            groups: std::collections::BTreeMap::new(),
+            meter: crate::exec::memory::GrowthMeter::new(),
+            guard: crate::exec::limits::DeadlineProbe::new(),
+        }
+    }
+
+    fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
+        self.guard.tick()?;
+        let params = self.params;
+        let mut key_vals = Vec::with_capacity(self.group_by.len());
+        let mut fingerprint = String::new();
+        for (expr, _) in self.group_by {
+            let v = evaluate(expr, row, params)?;
+            fingerprint.push_str(&fingerprint_value(&v));
+            fingerprint.push('|');
+            key_vals.push(v);
+        }
+        let group = match self.groups.entry(fingerprint) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if self.meter.active() {
+                    self.meter.add(
+                        entry
+                            .key()
+                            .capacity()
+                            .saturating_add(crate::exec::memory::estimate_values_bytes(&key_vals))
+                            .saturating_add(AGGREGATE_GROUP_OVERHEAD_BYTES),
+                    )?;
+                }
+                let accs = self
+                    .aggregations
+                    .iter()
+                    .map(|(_, a)| StreamAcc::new(a))
+                    .collect();
+                entry.insert((key_vals, accs))
+            }
+        };
+        for (acc, (_, agg)) in group.1.iter_mut().zip(self.aggregations) {
+            acc.update(agg, row, params)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<Row>, ExecError> {
+        if self.groups.is_empty() && self.group_by.is_empty() {
+            let mut row = Row::new();
+            for (alias, agg) in self.aggregations {
+                row.set(alias.clone(), aggregate_over(&[], agg, self.params)?);
+            }
+            return Ok(vec![row]);
+        }
+        let mut out = Vec::with_capacity(self.groups.len());
+        for (_, (key_vals, accs)) in std::mem::take(&mut self.groups) {
+            self.guard.tick()?;
+            let mut row = Row::new();
+            for ((_, alias), v) in self.group_by.iter().zip(key_vals) {
+                row.set(alias.clone(), v);
+            }
+            for ((alias, _), acc) in self.aggregations.iter().zip(accs) {
+                row.set(alias.clone(), acc.finish());
+            }
+            out.push(row);
+        }
+        self.meter.observe(&out)?;
+        Ok(out)
+    }
+}
+
+// 3.6 r (2c-i): fused UNWIND -> streamed aggregate.
+/// `... UNWIND list AS x RETURN <keys>, count(..)/sum(..)`: fold each element
+/// straight into the aggregate instead of materialising one row per element.
+/// The source row is bound once and the element written into it in place, so
+/// a list still read by the aggregate (`size(xs)`, `xs[i]`) is never copied
+/// per element. Same errors, row-cap and deadline probes as the two-step
+/// path: the cap counts the elements the UNWIND would have produced.
+/// `None` when the shape does not fuse.
+async fn try_fused_unwind_aggregate(
+    input: &LogicalPlan,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    outer: Option<&Row>,
+    routing: &PlanRouting,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if !crate::exec::pipeline::row_pipeline_enabled() || !aggregations_stream(aggregations) {
+        return Ok(None);
+    }
+    let LogicalPlan::Unwind {
+        input: source,
+        list,
+        alias,
+    } = input
+    else {
+        return Ok(None);
+    };
+    let rows = execute_inner_with_routing(source, snapshot, params, outer, routing).await?;
+    namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::FusedAggregate);
+    let mut fold = StreamFold::new(group_by, aggregations, params);
+    let mut produced = 0usize;
+    for mut row in rows {
+        crate::exec::limits::check_deadline()?;
+        match evaluate(list, &row, params)? {
+            RuntimeValue::List(items) => {
+                for item in items {
+                    if produced % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                        crate::exec::limits::check_deadline()?;
+                        crate::exec::limits::check_row_cap(produced)?;
+                    }
+                    row.set(alias.clone(), item);
+                    fold.fold(&row)?;
+                    produced += 1;
+                }
+            }
+            RuntimeValue::Null => {}
+            v => {
+                return Err(ExecError::Runtime(format!(
+                    "UNWIND requires a list; got {}",
+                    v.type_name()
+                )))
+            }
+        }
+    }
+    fold.finish().map(Some)
+}
+
+pub(crate) fn execute_aggregate(
+    rows: Vec<Row>,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    params: &Params,
+) -> Result<Vec<Row>, ExecError> {
+    use std::collections::BTreeMap;
+    if aggregations_stream(aggregations) {
         return execute_aggregate_streaming(rows, group_by, aggregations, params);
     }
 
@@ -14205,6 +14317,19 @@ fn execute_factor_operator<'a>(
                 if let Some(rows) =
                     try_metadata_node_count(input, group_by, aggregations, snapshot).await?
                 {
+                    Ok(FactorRowSet::from_flat(rows))
+                } else if let Some(rows) = try_fused_unwind_aggregate(
+                    input,
+                    group_by,
+                    aggregations,
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    // Same fused fold as the flat arm (its source runs flat).
                     Ok(FactorRowSet::from_flat(rows))
                 } else {
                     let input_set =
