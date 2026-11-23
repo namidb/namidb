@@ -1447,6 +1447,18 @@ fn render_storage_tier(out: &mut String) {
         "namidb_range_cache_nvme_direct_io {}",
         u8::from(device.direct_io)
     );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_nvme_degraded Whether the range cache could not open as \
+         configured (an unusable NVMe directory or an invalid configuration) and serves from \
+         RAM only."
+    );
+    let _ = writeln!(out, "# TYPE namidb_range_cache_nvme_degraded gauge");
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_degraded {}",
+        u8::from(namidb_storage::range_cache::shared_range_cache_degraded())
+    );
 }
 
 /// RAII guard returned by [`Metrics::track_in_flight`]; decrements the

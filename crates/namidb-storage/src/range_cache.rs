@@ -588,8 +588,53 @@ impl RangeCacheConfig {
             key_namespace,
             device: DeviceTierOptions::from_env()?,
         };
+        let mut config = config;
+        if degrade_to_memory_enabled() {
+            config.clamp_disk_capacity_to_index_room();
+        }
         config.validate()?;
         Ok(Some(config))
+    }
+
+    /// Lower an NVMe capacity whose persistent index and write buffers do not
+    /// fit the RAM budget (which [`Self::validate`] rejects, and which 3.5.4
+    /// turned into a failure of every ranged read) to the largest capacity
+    /// whose reservation takes at most half of the budget. A configuration
+    /// that already fits is left alone. Returns the requested capacity when
+    /// it was lowered; a budget too small for any device leaves the
+    /// configuration invalid (the shared cache then runs from RAM only).
+    pub fn clamp_disk_capacity_to_index_room(&mut self) -> Option<usize> {
+        if self.disk_path.is_none() || self.disk_capacity_bytes == 0 {
+            return None;
+        }
+        let reserved = self
+            .write_buffer_reservation_bytes()
+            .saturating_add(self.disk_index_estimate_bytes());
+        if reserved < self.ram_budget_bytes {
+            return None;
+        }
+        let index_room = (self.ram_budget_bytes / 2)
+            .saturating_sub(self.write_buffer_reservation_bytes())
+            .saturating_sub(FOYER_INDEXER_SHARDS.saturating_mul(FOYER_INDEX_SHARD_OVERHEAD_BYTES));
+        let entries = index_room / FOYER_INDEX_BYTES_PER_ENTRY;
+        let block = self.block_size_bytes.max(PAGE_BYTES);
+        let capacity = align_down(
+            entries.saturating_mul(self.disk_min_entry_bytes()),
+            block,
+        );
+        let minimum_device = block.saturating_mul(8);
+        if capacity < minimum_device || capacity >= self.disk_capacity_bytes {
+            return None;
+        }
+        let requested = self.disk_capacity_bytes;
+        self.disk_capacity_bytes = capacity;
+        tracing::warn!(
+            requested_bytes = requested,
+            effective_bytes = capacity,
+            ram_budget_bytes = self.ram_budget_bytes,
+            "NVMe range-cache capacity lowered to what its RAM budget can index"
+        );
+        Some(requested)
     }
 
     /// Conservative bytes reserved for Foyer's persistent hash index.
@@ -2858,21 +2903,102 @@ fn local_etag_pin_forced() -> bool {
 static SHARED_RANGE_CACHE: tokio::sync::OnceCell<Option<ImmutableRangeCache>> =
     tokio::sync::OnceCell::const_new();
 
+/// Set when the shared cache could not open as configured and runs from RAM
+/// only (or not at all) instead.
+static SHARED_RANGE_CACHE_DEGRADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `NAMIDB_NVME_CACHE_DEGRADE` (default on): a range-cache configuration or
+/// device that cannot open degrades to a RAM-only cache instead of failing
+/// every ranged read, and an NVMe capacity the RAM budget cannot index is
+/// lowered. `0` restores the 3.5.4 behaviour (both are errors).
+fn degrade_to_memory_enabled() -> bool {
+    match optional_switch_env("NAMIDB_NVME_CACHE_DEGRADE") {
+        Ok(value) => value.unwrap_or(true),
+        Err(error) => {
+            tracing::warn!(%error, "ignoring malformed NAMIDB_NVME_CACHE_DEGRADE");
+            true
+        }
+    }
+}
+
 /// Lazily open the process-wide immutable range cache.
 ///
 /// No environment configuration yields `Ok(None)`. Configuration is sampled
-/// once on the first successful initialization, matching the other shared
-/// cache tiers.
+/// once, matching the other shared cache tiers. A configuration or device
+/// that cannot open degrades to a RAM-only cache of the same budget (see
+/// `NAMIDB_NVME_CACHE_DEGRADE`): the cache is reconstructible, reads never
+/// fail for it, and the outcome is kept so later reads do not retry the
+/// device open.
 pub async fn shared_range_cache() -> Result<Option<ImmutableRangeCache>, RangeCacheError> {
     SHARED_RANGE_CACHE
         .get_or_try_init(|| async {
-            let Some(config) = RangeCacheConfig::from_env()? else {
-                return Ok(None);
-            };
-            ImmutableRangeCache::open(config).await.map(Some)
+            if !degrade_to_memory_enabled() {
+                let Some(config) = RangeCacheConfig::from_env()? else {
+                    return Ok(None);
+                };
+                return ImmutableRangeCache::open(config).await.map(Some);
+            }
+            let ram_budget_bytes = shared_cache_capacities().range_page_capacity_bytes();
+            let (cache, degraded) =
+                open_or_degrade(RangeCacheConfig::from_env(), ram_budget_bytes).await;
+            if degraded {
+                SHARED_RANGE_CACHE_DEGRADED.store(true, Ordering::Relaxed);
+            }
+            Ok(cache)
         })
         .await
         .cloned()
+}
+
+/// Whether the shared cache runs degraded (see [`shared_range_cache`]).
+pub fn shared_range_cache_degraded() -> bool {
+    SHARED_RANGE_CACHE_DEGRADED.load(Ordering::Relaxed)
+}
+
+/// Open `resolved`, or a RAM-only cache of `ram_budget_bytes` when it is a
+/// configuration error or fails to open. Returns the cache and whether it
+/// degraded.
+async fn open_or_degrade(
+    resolved: Result<Option<RangeCacheConfig>, RangeCacheError>,
+    ram_budget_bytes: usize,
+) -> (Option<ImmutableRangeCache>, bool) {
+    match resolved {
+        Ok(None) => return (None, false),
+        Ok(Some(config)) => {
+            let path = config.disk_path.clone();
+            match ImmutableRangeCache::open(config).await {
+                Ok(cache) => return (Some(cache), false),
+                Err(error) => {
+                    tracing::error!(
+                        path = ?path,
+                        %error,
+                        ram_budget_bytes,
+                        "range cache did not open as configured; serving it from RAM only"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                ram_budget_bytes,
+                "invalid range-cache configuration; serving it from RAM only"
+            );
+        }
+    }
+    if ram_budget_bytes == 0 {
+        return (None, true);
+    }
+    let mut fallback = RangeCacheConfig::memory_only(ram_budget_bytes);
+    fallback.key_namespace = "memory-only".into();
+    match ImmutableRangeCache::open(fallback).await {
+        Ok(cache) => (Some(cache), true),
+        Err(error) => {
+            tracing::error!(%error, ram_budget_bytes, "RAM-only range cache did not open either");
+            (None, true)
+        }
+    }
 }
 
 /// Synchronous usage probe for the aggregate cache-budget reporter. It never
@@ -4402,6 +4528,93 @@ mod tests {
         assert!(own.exists(), "a refusal never deletes a usable cache");
         // Off never looks.
         assert!(!resolve_direct_io(directory.path(), DirectIoMode::Off, refusing).unwrap());
+    }
+
+    #[test]
+    fn an_nvme_capacity_the_ram_budget_cannot_index_is_lowered() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = hybrid_config(directory.path());
+        // 2 MiB of RAM cannot index 64 GiB of 16 KiB entries.
+        config.disk_capacity_bytes = 64 * 1024 * 1024 * 1024;
+        assert!(config.validate().is_err());
+        let requested = config.clamp_disk_capacity_to_index_room();
+        assert_eq!(requested, Some(64 * 1024 * 1024 * 1024));
+        config.validate().expect("the lowered capacity is valid");
+        let reserved = config.write_buffer_reservation_bytes() + config.disk_index_estimate_bytes();
+        assert!(
+            reserved <= config.ram_budget_bytes / 2,
+            "{reserved} of {}",
+            config.ram_budget_bytes
+        );
+        assert!(config.disk_capacity_bytes >= 8 * config.block_size_bytes);
+
+        // A capacity that fits is never touched.
+        let mut fits = hybrid_config(directory.path());
+        let before = fits.clone();
+        assert_eq!(fits.clamp_disk_capacity_to_index_room(), None);
+        assert_eq!(fits, before);
+
+        // A budget too small for any device stays invalid (RAM only).
+        let mut tiny = hybrid_config(directory.path());
+        tiny.ram_budget_bytes = 2 * tiny.write_buffer_bytes + 64 * 1024;
+        tiny.disk_capacity_bytes = 1 << 40;
+        assert_eq!(tiny.clamp_disk_capacity_to_index_room(), None);
+        assert!(tiny.validate().is_err());
+    }
+
+    /// An NVMe directory that cannot be created, an invalid configuration
+    /// and a directory held by another cache each open a RAM-only cache of
+    /// the same budget, through which reads succeed.
+    #[tokio::test]
+    async fn an_unusable_nvme_tier_degrades_to_a_ram_only_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = directory.path().join("not-a-directory");
+        std::fs::write(&blocker, b"x").unwrap();
+        let unwritable = hybrid_config(&blocker.join("nvme"));
+        let budget = unwritable.ram_budget_bytes;
+        let busy_dir = directory.path().join("busy");
+        let holder = ImmutableRangeCache::open(hybrid_config(&busy_dir)).await.unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let location = ObjectPath::from("objects/degraded");
+        let body = Bytes::from((0..300 * 1024u32).map(|v| (v % 239) as u8).collect::<Vec<_>>());
+        store
+            .put(&location, PutPayload::from(body.clone()))
+            .await
+            .unwrap();
+        let meta = store.head(&location).await.unwrap();
+
+        for resolved in [
+            Ok(Some(unwritable)),
+            Err(RangeCacheError::Configuration("NVMe path without a size".into())),
+            Ok(Some(hybrid_config(&busy_dir))),
+        ] {
+            let (cache, degraded) = open_or_degrade(resolved, budget).await;
+            assert!(degraded);
+            let cache = cache.expect("a RAM-only cache");
+            assert!(!cache.is_hybrid());
+            assert_eq!(cache.ram_budget_bytes(), budget);
+            let source = PinnedObjectRangeSource::from_meta_with_cache(
+                store.clone(),
+                meta.clone(),
+                Some(cache.clone()),
+            )
+            .unwrap();
+            let read = source.read_range(1000..200_000).await.unwrap();
+            assert_eq!(read, body.slice(1000..200_000));
+            source.read_range(1000..200_000).await.unwrap();
+            assert!(cache.stats().memory_hits > 0, "the RAM tier serves");
+        }
+        holder.close().await.unwrap();
+
+        let (cache, degraded) = open_or_degrade(Ok(None), budget).await;
+        assert!(cache.is_none() && !degraded, "no configuration stays no cache");
+        let (cache, degraded) = open_or_degrade(
+            Err(RangeCacheError::Configuration("bad".into())),
+            0,
+        )
+        .await;
+        assert!(cache.is_none() && degraded, "a zero budget has nothing to fall back to");
     }
 
     #[test]
