@@ -65,8 +65,9 @@ impl PropertyPageIndex {
         let mut entries = Vec::with_capacity(page_count);
         let mut expected_row = 0u64;
         let mut expected_offset = prefix_len as u64;
-        for raw in
-            bytes[PROPERTY_PAGES_HEADER_LEN..prefix_len].chunks_exact(PROPERTY_PAGE_ENTRY_LEN)
+        for raw in bytes[PROPERTY_PAGES_HEADER_LEN..prefix_len]
+            .as_chunks::<PROPERTY_PAGE_ENTRY_LEN>()
+            .0
         {
             let entry = PropertyPageEntry::decode(raw);
             if entry.row_count == 0 {

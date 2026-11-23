@@ -2153,14 +2153,7 @@ async fn probe_equality_bytes_limited_with_source(
                 "equality paged-index posting is not NodeId-aligned",
             ));
         }
-        let ids = value
-            .chunks_exact(16)
-            .map(|chunk| {
-                let mut id = [0; 16];
-                id.copy_from_slice(chunk);
-                id
-            })
-            .collect();
+        let ids = value.as_chunks::<16>().0.to_vec();
         out.insert(key, ids);
     }
     Ok((out, stats))
@@ -2817,11 +2810,7 @@ pub fn decode_all_equality(body: &Bytes) -> Result<BTreeMap<String, Vec<[u8; 16]
                 return Err(Error::invariant("unaligned equality posting"));
             }
             let mut ids = Vec::with_capacity(value.len() / 16);
-            for chunk in value.chunks_exact(16) {
-                let mut id = [0; 16];
-                id.copy_from_slice(chunk);
-                ids.push(id);
-            }
+            ids.extend_from_slice(value.as_chunks::<16>().0);
             out.insert(
                 String::from_utf8(entry.key)
                     .map_err(|e| Error::invariant(format!("equality key utf8: {e}")))?,
@@ -3060,11 +3049,7 @@ async fn equality_range_with_source(
             ));
         }
         let mut ids = Vec::with_capacity(value.len() / 16);
-        for chunk in value.chunks_exact(16) {
-            let mut id = [0; 16];
-            id.copy_from_slice(chunk);
-            ids.push(id);
-        }
+        ids.extend_from_slice(value.as_chunks::<16>().0);
         postings_out.insert(
             String::from_utf8(key)
                 .map_err(|e| Error::invariant(format!("equality range key utf8: {e}")))?,
@@ -3192,11 +3177,7 @@ async fn equality_prefix_with_source(
             ));
         }
         let mut ids = Vec::with_capacity(value.len() / 16);
-        for chunk in value.chunks_exact(16) {
-            let mut id = [0; 16];
-            id.copy_from_slice(chunk);
-            ids.push(id);
-        }
+        ids.extend_from_slice(value.as_chunks::<16>().0);
         out.insert(
             String::from_utf8(key)
                 .map_err(|e| Error::invariant(format!("equality prefix key utf8: {e}")))?,

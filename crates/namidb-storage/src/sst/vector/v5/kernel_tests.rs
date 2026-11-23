@@ -12,7 +12,7 @@
 
 use rand::Rng;
 
-use super::{approximate_score, lane_norm, VectorMetric};
+use super::{approximate_score, dot_lanes, lane_norm, VectorMetric};
 use crate::kernel_test_support::{random_f32, random_i8, test_lengths, test_rng};
 
 /// [`lane_norm`]'s arithmetic, one element at a time.
@@ -27,6 +27,22 @@ fn lane_norm_reference(query: &[f32]) -> f32 {
         sum += q * q;
     }
     sum.sqrt()
+}
+
+/// [`dot_lanes`]'s arithmetic, one element at a time: eight lane sums over
+/// the full groups both sides have, then the pairs of the two tails.
+fn dot_lanes_reference(left: &[f32], right: &[f32]) -> f32 {
+    let groups = (left.len() / 8).min(right.len() / 8);
+    let mut lanes = [0.0f32; 8];
+    for index in 0..groups * 8 {
+        lanes[index % 8] += left[index] * right[index];
+    }
+    let tail: f32 = left[left.len() / 8 * 8..]
+        .iter()
+        .zip(&right[right.len() / 8 * 8..])
+        .map(|(l, r)| l * r)
+        .sum();
+    lanes.iter().sum::<f32>() + tail
 }
 
 /// [`approximate_score`]'s arithmetic, one element at a time.
@@ -164,6 +180,28 @@ fn lane_norm_matches_the_scalar_lane_order_on_every_length() {
         assert!(
             (got as f64 - exact).abs() <= 1e-5 * exact + 1e-30,
             "len {len}: {got} vs {exact}"
+        );
+    }
+}
+
+#[test]
+fn dot_lanes_matches_the_scalar_lane_order_on_every_length() {
+    let mut rng = test_rng("dot_lanes");
+    for len in test_lengths(&mut rng) {
+        let left = random_f32(&mut rng, len);
+        let right = random_f32(&mut rng, len);
+        assert_eq!(
+            dot_lanes(&left, &right).to_bits(),
+            dot_lanes_reference(&left, &right).to_bits(),
+            "len {len}"
+        );
+        // Unequal lengths (not used by the k-means callers, but defined).
+        let shorter = &right[..len / 2];
+        assert_eq!(
+            dot_lanes(&left, shorter).to_bits(),
+            dot_lanes_reference(&left, shorter).to_bits(),
+            "len {len} against {}",
+            len / 2
         );
     }
 }

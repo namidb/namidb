@@ -452,7 +452,7 @@ impl Encoder {
         if alpha.is_nan() || alpha <= 0.0 {
             return Err(Error::invariant("vector v5 rabitq code has no alignment"));
         }
-        for chunk in self.rotated.chunks_exact(8) {
+        for chunk in self.rotated.as_chunks::<8>().0 {
             let mut byte = 0u8;
             for (bit, value) in chunk.iter().enumerate() {
                 if *value > 0.0 {
@@ -1020,8 +1020,10 @@ impl QueryScorer {
         self.sum_rotated = self.rotated.iter().sum();
         for (table, coords) in self
             .lut
-            .chunks_exact_mut(256)
-            .zip(self.rotated.chunks_exact(8))
+            .as_chunks_mut::<256>()
+            .0
+            .iter_mut()
+            .zip(self.rotated.as_chunks::<8>().0)
         {
             table[0] = 0.0;
             for value in 1..256usize {
@@ -1035,16 +1037,16 @@ impl QueryScorer {
     #[inline]
     fn code_dot(&self, code: &[u8]) -> f32 {
         let mut sums = [0.0f32; 4];
-        let mut chunks = code.chunks_exact(4);
+        let (chunks, tail) = code.as_chunks::<4>();
         let mut base = 0usize;
-        for chunk in &mut chunks {
+        for chunk in chunks {
             for lane in 0..4 {
                 sums[lane] += self.lut[(base + lane) * 256 + chunk[lane] as usize];
             }
             base += 4;
         }
         let mut total = sums[0] + sums[1] + sums[2] + sums[3];
-        for (offset, byte) in chunks.remainder().iter().enumerate() {
+        for (offset, byte) in tail.iter().enumerate() {
             total += self.lut[(base + offset) * 256 + *byte as usize];
         }
         (2.0 * total - self.sum_rotated) * self.inv_sqrt_d

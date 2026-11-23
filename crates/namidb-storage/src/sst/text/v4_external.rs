@@ -1604,7 +1604,7 @@ fn decode_filter_sort_key(key: &str) -> Result<(String, SearchFilterValue)> {
         ));
     }
     let mut encoded = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let high = decode_hex_nibble(pair[0])?;
         let low = decode_hex_nibble(pair[1])?;
         encoded.push(high << 4 | low);
@@ -3179,8 +3179,8 @@ fn validate_filter_spool_posting(
             }
             let mut count = 0u64;
             let mut last_word = 0u64;
-            for bytes in raw.chunks_exact(8) {
-                last_word = u64::from_le_bytes(bytes.try_into().expect("fixed filter bitmap word"));
+            for bytes in raw.as_chunks::<8>().0 {
+                last_word = u64::from_le_bytes(*bytes);
                 count += u64::from(last_word.count_ones());
             }
             let remainder = row_count % 64;

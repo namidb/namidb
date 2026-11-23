@@ -746,8 +746,10 @@ impl PagedEdgeReader {
             .read_section_range(ordinals, first_key * 8..(window_end + 1) * 8)
             .await?;
         let ordinals: Vec<u64> = ordinal_bytes
-            .chunks_exact(8)
-            .map(|row| u64::from_le_bytes(row.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|row| u64::from_le_bytes(*row))
             .collect();
         if ordinals.windows(2).any(|pair| pair[0] >= pair[1])
             || ordinals[ordinals.len() - 1] > self.footer.edge_count
@@ -1157,8 +1159,8 @@ impl PagedEdgeReader {
         };
 
         let mut lsns = Vec::with_capacity(degree);
-        for row in lsn_bytes.chunks_exact(8) {
-            lsns.push(u64::from_le_bytes(row.try_into().unwrap()));
+        for row in lsn_bytes.as_chunks::<8>().0 {
+            lsns.push(u64::from_le_bytes(*row));
         }
         if lsns.len() != degree {
             return Err(self

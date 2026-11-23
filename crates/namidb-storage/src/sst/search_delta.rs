@@ -1381,7 +1381,7 @@ fn decode_directory(bytes: &[u8], header: &Header) -> Result<Vec<DirectoryEntry>
     let mut min_lsn = u64::MAX;
     let mut max_lsn = 0u64;
     let mut previous_last: Option<[u8; 16]> = None;
-    for chunk in bytes.chunks_exact(DIRECTORY_ENTRY_LEN) {
+    for chunk in bytes.as_chunks::<DIRECTORY_ENTRY_LEN>().0 {
         let entry = DirectoryEntry::decode(chunk)?;
         if entry.record_count == 0
             || entry.record_count as usize > RECORDS_PER_PAGE
@@ -1442,7 +1442,7 @@ fn decode_page(bytes: &[u8], entry: &DirectoryEntry) -> Result<Vec<SearchVersion
     let mut suppress_count = 0u32;
     let mut min_lsn = u64::MAX;
     let mut max_lsn = 0u64;
-    for encoded in bytes.chunks_exact(RECORD_LEN) {
+    for encoded in bytes.as_chunks::<RECORD_LEN>().0 {
         let record = SearchVersionRecord::decode(encoded)?;
         if previous.is_some_and(|node_id| node_id >= record.node_id) {
             return Err(Error::invariant(

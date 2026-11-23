@@ -1417,8 +1417,10 @@ mod tests {
         let ordinal_bytes =
             &finish.body[ordinals.offset as usize..(ordinals.offset + ordinals.length) as usize];
         let decoded_ordinals: Vec<u64> = ordinal_bytes
-            .chunks_exact(8)
-            .map(|row| u64::from_le_bytes(row.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|row| u64::from_le_bytes(*row))
             .collect();
         assert_eq!(decoded_ordinals, vec![0, 2, 3, 4]);
         let page_directory = footer.find_kind(SECTION_PAGE_CHECKSUMS).unwrap();

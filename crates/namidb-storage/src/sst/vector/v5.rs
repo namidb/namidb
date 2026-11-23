@@ -846,12 +846,8 @@ impl VectorV5Reader {
         let mut rows = Vec::with_capacity(nav.ids.len());
         for (id, exact) in nav.ids.iter().zip(raw.chunks_exact(row_bytes.max(1))) {
             let mut vector = Vec::with_capacity(dim);
-            for bytes in exact.chunks_exact(4) {
-                let component = f32::from_le_bytes(
-                    bytes
-                        .try_into()
-                        .map_err(|_| Error::invariant("vector v5 invalid f32 bytes"))?,
-                );
+            for bytes in exact.as_chunks::<4>().0 {
+                let component = f32::from_le_bytes(*bytes);
                 if !component.is_finite() {
                     return Err(Error::invariant(
                         "vector v5 exact page contains a non-finite component",
@@ -1362,11 +1358,12 @@ impl VectorV5Reader {
                     .get(start..end)
                     .ok_or_else(|| Error::invariant("vector v5 exact row leaves page"))?;
                 vector.clear();
-                for component in bytes.chunks_exact(size_of::<f32>()) {
-                    vector.push(f32::from_le_bytes(component.try_into().map_err(|_| {
-                        Error::invariant("vector v5 exact component is truncated")
-                    })?));
-                }
+                let (components, _) = bytes.as_chunks::<{ size_of::<f32>() }>();
+                vector.extend(
+                    components
+                        .iter()
+                        .map(|component| f32::from_le_bytes(*component)),
+                );
                 let score = metric_score(self.metric, &vector, query).0 as f32;
                 exact_hits.insert(self.metric, nav.ids[row_index], score);
             }
@@ -2024,19 +2021,14 @@ pub(super) fn dot_f32(left: &[f32], right: &[f32]) -> f32 {
 /// the k-means splits below spend nearly all their time here.
 pub(super) fn dot_lanes(left: &[f32], right: &[f32]) -> f32 {
     let mut lanes = [0.0f32; 8];
-    let mut left_chunks = left.chunks_exact(8);
-    let mut right_chunks = right.chunks_exact(8);
-    for (l, r) in (&mut left_chunks).zip(&mut right_chunks) {
+    let (left_chunks, left_tail) = left.as_chunks::<8>();
+    let (right_chunks, right_tail) = right.as_chunks::<8>();
+    for (l, r) in left_chunks.iter().zip(right_chunks) {
         for lane in 0..8 {
             lanes[lane] += l[lane] * r[lane];
         }
     }
-    let tail: f32 = left_chunks
-        .remainder()
-        .iter()
-        .zip(right_chunks.remainder())
-        .map(|(l, r)| l * r)
-        .sum();
+    let tail: f32 = left_tail.iter().zip(right_tail).map(|(l, r)| l * r).sum();
     lanes.iter().sum::<f32>() + tail
 }
 
@@ -2506,7 +2498,7 @@ fn lane_norm(query: &[f32]) -> f32 {
     const LANES: usize = 8;
     let split = query.len() - query.len() % LANES;
     let mut lanes = [0.0f32; LANES];
-    for q in query[..split].chunks_exact(LANES) {
+    for q in query[..split].as_chunks::<LANES>().0 {
         for lane in 0..LANES {
             lanes[lane] += q[lane] * q[lane];
         }
@@ -2537,8 +2529,10 @@ fn approximate_score(
         VectorMetric::Dot => {
             let mut dot = [0.0f32; LANES];
             for (q, c) in query[..split]
-                .chunks_exact(LANES)
-                .zip(codes[..split].chunks_exact(LANES))
+                .as_chunks::<LANES>()
+                .0
+                .iter()
+                .zip(codes[..split].as_chunks::<LANES>().0)
             {
                 for lane in 0..LANES {
                     dot[lane] += q[lane] * c[lane] as f32;
@@ -2557,8 +2551,10 @@ fn approximate_score(
             // `MAX_DIM`, one past `i32::MAX`.
             let mut code_norm = [0u32; LANES];
             for (q, c) in query[..split]
-                .chunks_exact(LANES)
-                .zip(codes[..split].chunks_exact(LANES))
+                .as_chunks::<LANES>()
+                .0
+                .iter()
+                .zip(codes[..split].as_chunks::<LANES>().0)
             {
                 for lane in 0..LANES {
                     dot[lane] += q[lane] * c[lane] as f32;
@@ -2582,8 +2578,10 @@ fn approximate_score(
         VectorMetric::Euclidean => {
             let mut sum = [0.0f32; LANES];
             for (q, c) in query[..split]
-                .chunks_exact(LANES)
-                .zip(codes[..split].chunks_exact(LANES))
+                .as_chunks::<LANES>()
+                .0
+                .iter()
+                .zip(codes[..split].as_chunks::<LANES>().0)
             {
                 for lane in 0..LANES {
                     let delta = q[lane] - c[lane] as f32 * scale;
@@ -2768,11 +2766,7 @@ fn decode_nav_raw(raw: &[u8]) -> Result<NavPage, Error> {
     }
     let mut cursor = Cursor { bytes: raw };
     let rows = cursor.len(16)?;
-    let ids = cursor
-        .take(rows * 16)?
-        .chunks_exact(16)
-        .map(|id| id.try_into().expect("16 bytes"))
-        .collect();
+    let ids = cursor.take(rows * 16)?.as_chunks::<16>().0.to_vec();
     let code_len = cursor.len(1)?;
     let codes = cursor
         .take(code_len)?
@@ -2782,8 +2776,10 @@ fn decode_nav_raw(raw: &[u8]) -> Result<NavPage, Error> {
     let scale_len = cursor.len(4)?;
     let scales = cursor
         .take(scale_len * 4)?
-        .chunks_exact(4)
-        .map(|scale| f32::from_le_bytes(scale.try_into().expect("4 bytes")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|scale| f32::from_le_bytes(*scale))
         .collect();
     let mut filters = BTreeMap::new();
     let properties = cursor.len(8 + 8)?;
@@ -2796,8 +2792,10 @@ fn decode_nav_raw(raw: &[u8]) -> Result<NavPage, Error> {
             let words = cursor.len(8)?;
             let bitmap = cursor
                 .take(words * 8)?
-                .chunks_exact(8)
-                .map(|word| u64::from_le_bytes(word.try_into().expect("8 bytes")))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|word| u64::from_le_bytes(*word))
                 .collect();
             values.insert(value, bitmap);
         }
@@ -3018,8 +3016,10 @@ fn plan_raw_rows(
 
 fn f32_row(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
-        .map(|value| f32::from_le_bytes(value.try_into().expect("4 bytes")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|value| f32::from_le_bytes(*value))
         .collect()
 }
 

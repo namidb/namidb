@@ -1490,11 +1490,10 @@ fn decode_filter_query_mask(
                 .sum::<u64>();
             let remainder = row_count % 64;
             let last_word = raw
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
                 .last()
-                .map(|bytes| {
-                    u64::from_le_bytes(bytes.try_into().expect("fixed filter bitmap word"))
-                })
+                .map(|bytes| u64::from_le_bytes(*bytes))
                 .unwrap_or(0);
             if (remainder != 0 && last_word & (!0u64 << remainder) != 0)
                 || cardinality != reference.cardinality

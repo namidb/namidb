@@ -207,8 +207,10 @@ fn decode_binary_node_record(bytes: &[u8]) -> Result<NodeWriteRecord> {
     let labels = bytes
         .get(12..labels_end)
         .ok_or_else(truncated)?
-        .chunks_exact(4)
-        .map(|label| u32::from_le_bytes(label.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|label| u32::from_le_bytes(*label))
         .collect();
     Ok(NodeWriteRecord {
         properties: crate::sst::nodes::decode_binary_properties(&bytes[labels_end..])?,

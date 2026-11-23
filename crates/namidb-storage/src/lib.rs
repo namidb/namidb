@@ -12,11 +12,6 @@
 
 #![warn(rust_2018_idioms)]
 #![deny(missing_debug_implementations)]
-// MSRV 1.91 enables this lint. The fixed-size `chunks_exact` loops decode
-// on-disk little-endian words; rewriting them to `as_chunks` is left for a
-// release that is not a patch.
-// TODO(3.6): move the decode loops to `as_chunks` and drop this allow.
-#![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod adjacency;
 pub mod background;
