@@ -652,10 +652,7 @@ impl RangeCacheConfig {
             .saturating_sub(FOYER_INDEXER_SHARDS.saturating_mul(FOYER_INDEX_SHARD_OVERHEAD_BYTES));
         let entries = index_room / FOYER_INDEX_BYTES_PER_ENTRY;
         let block = self.block_size_bytes.max(PAGE_BYTES);
-        let capacity = align_down(
-            entries.saturating_mul(self.disk_min_entry_bytes()),
-            block,
-        );
+        let capacity = align_down(entries.saturating_mul(self.disk_min_entry_bytes()), block);
         let minimum_device = block.saturating_mul(8);
         if capacity < minimum_device || capacity >= self.disk_capacity_bytes {
             return None;
@@ -1286,7 +1283,8 @@ impl ImmutableRangeCache {
             let path = disk_path.as_path();
             std::fs::create_dir_all(path)?;
             let lock = lock_cache_directory(path)?;
-            let direct_io = resolve_direct_io(path, config.device.direct_io, open_block_file_direct)?;
+            let direct_io =
+                resolve_direct_io(path, config.device.direct_io, open_block_file_direct)?;
             let device = FsDeviceBuilder::new(path).with_capacity(config.disk_capacity_bytes);
             #[cfg(target_os = "linux")]
             let device = device.with_direct(direct_io);
@@ -1526,42 +1524,41 @@ impl ImmutableRangeCache {
                 let source_counters = source_counters.clone();
                 async move {
                     let fetch_page = page.clone();
-                    let value = cache
-                        .get_or_fetch(
-                            &path_string,
-                            &generation_token,
-                            page.clone(),
-                            move || async move {
-                                let _permit = match remote_limit {
-                                    Some(limit) => Some(
-                                        limit
-                                            .acquire_owned()
-                                            .await
-                                            .expect("pinned range semaphore is never closed"),
-                                    ),
-                                    None => None,
-                                };
-                                // Count only requests that progress past the concurrency gate.
-                                // A cancelled future waiting for a permit never reaches the
-                                // authoritative store and must not inflate remote I/O metrics.
-                                if let Some(counters) = source_counters.as_ref() {
-                                    counters.remote_requests.fetch_add(1, Ordering::Relaxed);
-                                }
-                                let options = generation.get_options(fetch_page.clone());
-                                let result = store
-                                    .get_opts(&location, options)
-                                    .await
-                                    .map_err(anyhow::Error::from)?;
-                                validate_get_result(
-                                    &result,
-                                    &location,
-                                    &generation,
-                                    object_size,
-                                    &fetch_page,
-                                )?;
-                                let bytes = result.bytes().await.map_err(anyhow::Error::from)?;
-                                let expected = usize::try_from(fetch_page.end - fetch_page.start)
-                                    .map_err(|_| {
+                    let value = interruptible(cache.get_or_fetch(
+                        &path_string,
+                        &generation_token,
+                        page.clone(),
+                        move || async move {
+                            let _permit = match remote_limit {
+                                Some(limit) => Some(
+                                    limit
+                                        .acquire_owned()
+                                        .await
+                                        .expect("pinned range semaphore is never closed"),
+                                ),
+                                None => None,
+                            };
+                            // Count only requests that progress past the concurrency gate.
+                            // A cancelled future waiting for a permit never reaches the
+                            // authoritative store and must not inflate remote I/O metrics.
+                            if let Some(counters) = source_counters.as_ref() {
+                                counters.remote_requests.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let options = generation.get_options(fetch_page.clone());
+                            let result = store
+                                .get_opts(&location, options)
+                                .await
+                                .map_err(anyhow::Error::from)?;
+                            validate_get_result(
+                                &result,
+                                &location,
+                                &generation,
+                                object_size,
+                                &fetch_page,
+                            )?;
+                            let bytes = result.bytes().await.map_err(anyhow::Error::from)?;
+                            let expected = usize::try_from(fetch_page.end - fetch_page.start)
+                                .map_err(|_| {
                                     anyhow::Error::new(RangeCacheError::ResponseValidation(
                                         format!(
                                             "authoritative range length {} does not fit this \
@@ -1571,28 +1568,28 @@ impl ImmutableRangeCache {
                                         ),
                                     ))
                                 })?;
-                                if bytes.len() != expected {
-                                    return Err(anyhow::Error::new(
-                                        RangeCacheError::ResponseValidation(format!(
-                                            "authoritative range {}..{} for {} returned {} bytes, \
+                            if bytes.len() != expected {
+                                return Err(anyhow::Error::new(
+                                    RangeCacheError::ResponseValidation(format!(
+                                        "authoritative range {}..{} for {} returned {} bytes, \
                                              expected {expected}",
-                                            fetch_page.start,
-                                            fetch_page.end,
-                                            location,
-                                            bytes.len()
-                                        )),
-                                    ));
-                                }
-                                if let Some(counters) = source_counters.as_ref() {
-                                    counters
-                                        .remote_bytes
-                                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                                }
-                                record_object_store_read(ObjectReadKind::Range, bytes.len());
-                                Ok(bytes)
-                            },
-                        )
-                        .await?;
+                                        fetch_page.start,
+                                        fetch_page.end,
+                                        location,
+                                        bytes.len()
+                                    )),
+                                ));
+                            }
+                            if let Some(counters) = source_counters.as_ref() {
+                                counters
+                                    .remote_bytes
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
+                            record_object_store_read(ObjectReadKind::Range, bytes.len());
+                            Ok(bytes)
+                        },
+                    ))
+                    .await?;
                     Ok::<_, RangeCacheError>((page, value))
                 }
             })
@@ -1735,7 +1732,9 @@ impl ImmutableRangeCache {
         self.counters
             .disk_eligible_bytes
             .fetch_add(len, Ordering::Relaxed);
-        self.counters.disk_only_inserts.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .disk_only_inserts
+            .fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -1762,7 +1761,9 @@ impl ImmutableRangeCache {
         let key = ImmutableRangeKey::new(path, token, span)?;
         let found = self.get_key(&key).await?;
         if let Some(bytes) = &found {
-            if self.config.device.span_disk_only && self.is_hybrid() && !self.memory_only(bytes.len())
+            if self.config.device.span_disk_only
+                && self.is_hybrid()
+                && !self.memory_only(bytes.len())
             {
                 self.cache.evict_memory(&self.storage_key(&key));
             }
@@ -2260,10 +2261,7 @@ impl PinnedObjectRangeSource {
             ),
             _ => None,
         };
-        let result = self
-            .read_range_inner(range, granularity)
-            .await
-            .map_err(statement_interrupt_or);
+        let result = self.read_range_inner(range, granularity).await;
         if result.is_err() {
             // The metadata this source pins may have come from the
             // process-wide HEAD cache. Whatever failed, never let a cached
@@ -2314,14 +2312,21 @@ impl PinnedObjectRangeSource {
                         error = %error,
                         "local range-cache failure; retrying pinned authoritative range"
                     );
-                    self.direct_read(range.clone()).await?
+                    self.direct_read(range.clone())
+                        .await
+                        .map_err(statement_interrupt_or)?
                 }
                 Err(error) => {
-                    return Err(pinned_range_cache_error(&self.meta.location, error));
+                    return Err(statement_interrupt_or(pinned_range_cache_error(
+                        &self.meta.location,
+                        error,
+                    )));
                 }
             }
         } else {
-            self.direct_read(range.clone()).await?
+            self.direct_read(range.clone())
+                .await
+                .map_err(statement_interrupt_or)?
         };
         self.counters
             .logical_bytes
@@ -2403,9 +2408,10 @@ impl PinnedObjectRangeSource {
         parallel: usize,
     ) -> crate::error::Result<Vec<Bytes>> {
         let (persist, span_bytes) = match &self.range_cache {
-            Some(cache) if cache.is_hybrid() => {
-                (true, span_bytes.min(cache.config().disk_max_entry_bytes() as u64))
-            }
+            Some(cache) if cache.is_hybrid() => (
+                true,
+                span_bytes.min(cache.config().disk_max_entry_bytes() as u64),
+            ),
             _ => (false, span_bytes),
         };
         self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, persist)
@@ -2801,16 +2807,16 @@ impl PinnedObjectRangeSource {
 /// is the 3.5.4 one-at-a-time probe). Sampled once.
 fn coalesced_probe_concurrency() -> usize {
     static CONCURRENCY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CONCURRENCY.get_or_init(|| {
-        match optional_usize_env("NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY") {
+    *CONCURRENCY.get_or_init(
+        || match optional_usize_env("NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY") {
             Ok(Some(value)) => value.clamp(1, 256),
             Ok(None) => DEFAULT_COALESCED_PROBE_CONCURRENCY,
             Err(error) => {
                 tracing::warn!(%error, "ignoring malformed NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY");
                 DEFAULT_COALESCED_PROBE_CONCURRENCY
             }
-        }
-    })
+        },
+    )
 }
 
 const DEFAULT_COALESCED_PROBE_CONCURRENCY: usize = 16;
@@ -2830,6 +2836,54 @@ async fn resolved_shared_range_cache(
         }
         Err(error) => Err(pinned_range_cache_error(&meta.location, error)),
     }
+}
+
+/// Await a range-cache read-through, but give up when the statement in
+/// scope is interrupted (deadline, cancel, memory limit) while it is still
+/// pending. The fetch itself runs on the cache's own task, where the
+/// statement's scope is not visible, so a waiter queued behind a busy
+/// object store would otherwise outlive its deadline. A dropped waiter
+/// leaves the shared fetch running: it completes for the other waiters and
+/// fills the cache. A read that is ready at once is never interrupted.
+async fn interruptible<T>(
+    read: impl std::future::Future<Output = Result<T, RangeCacheError>>,
+) -> Result<T, RangeCacheError> {
+    if !crate::cancel::guarded() || !interruptible_reads_enabled() {
+        return read.await;
+    }
+    tokio::pin!(read);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut read => return result,
+            () = tokio::time::sleep(INTERRUPT_POLL) => {}
+        }
+        if let Some(interrupt) = crate::cancel::interrupted() {
+            return Err(RangeCacheError::Fetch(anyhow::Error::new(
+                object_store::Error::Generic {
+                    store: "namidb-store-limit",
+                    source: Box::new(crate::store_limit::LimitWaitInterrupted {
+                        class: crate::store_limit::StoreClass::Read,
+                        interrupt,
+                    }),
+                },
+            )));
+        }
+    }
+}
+
+/// How often a pending read-through re-checks its statement's interrupt.
+const INTERRUPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `NAMIDB_RANGE_CACHE_INTERRUPTIBLE_READS=0` waits for every read-through
+/// whatever the statement's deadline, as 3.5.4 did.
+fn interruptible_reads_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NAMIDB_RANGE_CACHE_INTERRUPTIBLE_READS")
+            .map(|value| !matches!(value.trim(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true)
+    })
 }
 
 /// A read that stopped waiting for an object-store slot because its
@@ -3451,12 +3505,19 @@ fn default_write_buffer_bytes(ram_budget_bytes: usize, sized: bool) -> usize {
         return 0;
     }
     if !sized {
-        return (ram_budget_bytes / 4)
+        // 3.5.4's formula, aligned: an unaligned quarter (any budget under
+        // 64 MiB that is not a multiple of 16 KiB, as the proportional cache
+        // plan produces) used to fail the configuration.
+        let buffer = (ram_budget_bytes / 4)
             .clamp(PAGE_BYTES, DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES)
             .min(ram_budget_bytes);
+        return align_down(buffer, PAGE_BYTES).max(PAGE_BYTES.min(ram_budget_bytes));
     }
     let buffer = (ram_budget_bytes / 16)
-        .clamp(MIN_SIZED_WRITE_BUFFER_BYTES, DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES)
+        .clamp(
+            MIN_SIZED_WRITE_BUFFER_BYTES,
+            DEFAULT_NVME_CACHE_WRITE_BUFFER_BYTES,
+        )
         .min(ram_budget_bytes / 4);
     align_down(buffer, PAGE_BYTES).max(PAGE_BYTES)
 }
@@ -4625,7 +4686,9 @@ mod tests {
     /// One read-through of a device-sized key and then many RAM hits of it,
     /// with the given device behaviour. Returns the device's written bytes
     /// after a flushing close.
-    async fn device_writes_after_repeated_hits(device: DeviceTierOptions) -> (usize, DeviceTierStats) {
+    async fn device_writes_after_repeated_hits(
+        device: DeviceTierOptions,
+    ) -> (usize, DeviceTierStats) {
         const HITS: usize = 100;
         let directory = tempfile::tempdir().unwrap();
         let mut config = hybrid_config(directory.path());
@@ -4655,7 +4718,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ram_hits_of_a_device_entry_do_not_rewrite_it() {
         let entry = 32 * 1024 + 2 * PAGE_BYTES;
-        let (written, device) = device_writes_after_repeated_hits(DeviceTierOptions::default()).await;
+        let (written, device) =
+            device_writes_after_repeated_hits(DeviceTierOptions::default()).await;
         assert!(written > 0, "the read-through miss reaches the device");
         assert!(
             written < 2 * entry,
@@ -4695,7 +4759,8 @@ mod tests {
         let shm = std::path::Path::new("/dev/shm");
         if shm.is_dir() {
             if let Ok(dir) = tempfile::tempdir_in(shm) {
-                let resolved = resolve_direct_io(dir.path(), DirectIoMode::Auto, open_block_file_direct);
+                let resolved =
+                    resolve_direct_io(dir.path(), DirectIoMode::Auto, open_block_file_direct);
                 assert!(resolved.is_ok(), "auto never fails: {resolved:?}");
             }
         }
@@ -4706,7 +4771,11 @@ mod tests {
         let directory = disk_tempdir();
         let config = hybrid_config(directory.path());
         assert_eq!(config.device.direct_io, DirectIoMode::Auto);
-        let value = Bytes::from((0..40 * 1024u32).map(|v| (v % 253) as u8).collect::<Vec<_>>());
+        let value = Bytes::from(
+            (0..40 * 1024u32)
+                .map(|v| (v % 253) as u8)
+                .collect::<Vec<_>>(),
+        );
         let range = 4096..4096 + value.len() as u64;
 
         let cache = ImmutableRangeCache::open(config.clone()).await.unwrap();
@@ -4742,8 +4811,12 @@ mod tests {
     #[test]
     fn block_files_the_process_cannot_open_directly_are_discarded() {
         let directory = disk_tempdir();
-        let own = directory.path().join(format!("{FOYER_BLOCK_FILE_PREFIX}00000000"));
-        let foreign = directory.path().join(format!("{FOYER_BLOCK_FILE_PREFIX}00000001"));
+        let own = directory
+            .path()
+            .join(format!("{FOYER_BLOCK_FILE_PREFIX}00000000"));
+        let foreign = directory
+            .path()
+            .join(format!("{FOYER_BLOCK_FILE_PREFIX}00000001"));
         let unrelated = directory.path().join("unrelated");
         for path in [&own, &foreign, &unrelated] {
             std::fs::write(path, vec![0u8; PAGE_BYTES]).unwrap();
@@ -4814,11 +4887,17 @@ mod tests {
         let unwritable = hybrid_config(&blocker.join("nvme"));
         let budget = unwritable.ram_budget_bytes;
         let busy_dir = directory.path().join("busy");
-        let holder = ImmutableRangeCache::open(hybrid_config(&busy_dir)).await.unwrap();
+        let holder = ImmutableRangeCache::open(hybrid_config(&busy_dir))
+            .await
+            .unwrap();
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let location = ObjectPath::from("objects/degraded");
-        let body = Bytes::from((0..300 * 1024u32).map(|v| (v % 239) as u8).collect::<Vec<_>>());
+        let body = Bytes::from(
+            (0..300 * 1024u32)
+                .map(|v| (v % 239) as u8)
+                .collect::<Vec<_>>(),
+        );
         store
             .put(&location, PutPayload::from(body.clone()))
             .await
@@ -4827,7 +4906,9 @@ mod tests {
 
         for resolved in [
             Ok(Some(unwritable)),
-            Err(RangeCacheError::Configuration("NVMe path without a size".into())),
+            Err(RangeCacheError::Configuration(
+                "NVMe path without a size".into(),
+            )),
             Ok(Some(hybrid_config(&busy_dir))),
         ] {
             let (cache, degraded) = open_or_degrade(resolved, budget).await;
@@ -4849,13 +4930,16 @@ mod tests {
         holder.close().await.unwrap();
 
         let (cache, degraded) = open_or_degrade(Ok(None), budget).await;
-        assert!(cache.is_none() && !degraded, "no configuration stays no cache");
-        let (cache, degraded) = open_or_degrade(
-            Err(RangeCacheError::Configuration("bad".into())),
-            0,
-        )
-        .await;
-        assert!(cache.is_none() && degraded, "a zero budget has nothing to fall back to");
+        assert!(
+            cache.is_none() && !degraded,
+            "no configuration stays no cache"
+        );
+        let (cache, degraded) =
+            open_or_degrade(Err(RangeCacheError::Configuration("bad".into())), 0).await;
+        assert!(
+            cache.is_none() && degraded,
+            "a zero budget has nothing to fall back to"
+        );
     }
 
     /// The RAM page tier each cloud plan's range share keeps with its NVMe
@@ -4904,7 +4988,10 @@ mod tests {
                 DeviceTierOptions::v354(),
             );
             assert!(v36.memory_capacity_bytes() >= v354.memory_capacity_bytes());
-            assert_eq!(v354.write_buffer_bytes, (budget / 4).min(16 * MIB));
+            assert_eq!(
+                v354.write_buffer_bytes,
+                align_down((budget / 4).min(16 * MIB), PAGE_BYTES)
+            );
         }
         // Tiny budgets keep valid, aligned buffers.
         for budget in [64 * 1024, 1024 * 1024, 3 * MIB + 17] {
@@ -4927,11 +5014,16 @@ mod tests {
         let large = Bytes::from(vec![3u8; 30 * 1024]);
         let small = Bytes::from(vec![4u8; 20 * 1024]);
         assert!(cache.insert("objects/r", "e", 0..30 * 1024, large).unwrap());
-        assert!(cache.insert("objects/r", "e", 0..20 * 1024, small.clone()).unwrap());
+        assert!(cache
+            .insert("objects/r", "e", 0..20 * 1024, small.clone())
+            .unwrap());
         cache.close().await.unwrap();
         drop(cache);
         let reopened = ImmutableRangeCache::open(config).await.unwrap();
-        assert_eq!(reopened.get("objects/r", "e", 0..30 * 1024).await.unwrap(), None);
+        assert_eq!(
+            reopened.get("objects/r", "e", 0..30 * 1024).await.unwrap(),
+            None
+        );
         assert_eq!(
             reopened.get("objects/r", "e", 0..20 * 1024).await.unwrap(),
             Some(small)
@@ -4946,7 +5038,11 @@ mod tests {
     async fn persistent_warm_up_spans_live_on_the_device_only() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let location = ObjectPath::from("objects/warm-span");
-        let body = Bytes::from((0..512 * 1024u32).map(|v| (v % 233) as u8).collect::<Vec<_>>());
+        let body = Bytes::from(
+            (0..512 * 1024u32)
+                .map(|v| (v % 233) as u8)
+                .collect::<Vec<_>>(),
+        );
         store
             .put(&location, PutPayload::from(body.clone()))
             .await
@@ -4988,15 +5084,25 @@ mod tests {
             drop(cache);
 
             let reopened = ImmutableRangeCache::open(config).await.unwrap();
-            let source =
-                PinnedObjectRangeSource::from_meta_with_cache(store.clone(), meta.clone(), Some(reopened.clone()))
-                    .unwrap();
+            let source = PinnedObjectRangeSource::from_meta_with_cache(
+                store.clone(),
+                meta.clone(),
+                Some(reopened.clone()),
+            )
+            .unwrap();
             let again = source.read_blocks_warm(&blocks).await.unwrap();
             assert_eq!(again, warm);
-            assert_eq!(source.stats().remote_requests, 0, "{options:?}: read from the device");
+            assert_eq!(
+                source.stats().remote_requests,
+                0,
+                "{options:?}: read from the device"
+            );
             let usage = reopened.memory_usage_bytes();
             if !span_resident {
-                assert!(usage <= resident_blocks + 4096, "{options:?} after restart: {usage}");
+                assert!(
+                    usage <= resident_blocks + 4096,
+                    "{options:?} after restart: {usage}"
+                );
             }
             reopened.close().await.unwrap();
         }
@@ -5012,24 +5118,39 @@ mod tests {
             .unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let location = ObjectPath::from("objects/probe");
-        let body = Bytes::from((0..2 * 1024 * 1024u32).map(|v| (v % 229) as u8).collect::<Vec<_>>());
+        let body = Bytes::from(
+            (0..2 * 1024 * 1024u32)
+                .map(|v| (v % 229) as u8)
+                .collect::<Vec<_>>(),
+        );
         store
             .put(&location, PutPayload::from(body.clone()))
             .await
             .unwrap();
         let meta = store.head(&location).await.unwrap();
         let source =
-            PinnedObjectRangeSource::from_meta_with_cache(store, meta, Some(cache.clone())).unwrap();
+            PinnedObjectRangeSource::from_meta_with_cache(store, meta, Some(cache.clone()))
+                .unwrap();
         // 24 KiB blocks: above the 16 KiB device floor of the test config.
         let mut blocks: Vec<Range<u64>> = (0..40u64)
             .map(|i| i * 40_000..i * 40_000 + 24 * 1024)
             .collect();
-        source.read_ranges_as(&blocks, ReadGranularity::Block).await.unwrap();
-        // Wait until the flusher has written every block to the device.
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while cache.disk_write_bytes() < 40 * 24 * 1024 {
-            assert!(std::time::Instant::now() < deadline, "blocks never reached the device");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // A few blocks at a time, each batch flushed before the next: more
+        // than the submit queue at once would be dropped, not written.
+        for (batch, chunk) in blocks.chunks(8).enumerate() {
+            source
+                .read_ranges_as(chunk, ReadGranularity::Block)
+                .await
+                .unwrap();
+            let written = (batch * 8 + chunk.len()) * 24 * 1024;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while cache.disk_write_bytes() < written {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "blocks never reached the device"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         cache.clear_memory();
         blocks.reverse();
@@ -5039,7 +5160,11 @@ mod tests {
         for (range, bytes) in blocks.iter().zip(&read) {
             assert_eq!(bytes, &body.slice(range.start as usize..range.end as usize));
         }
-        assert_eq!(source.stats().remote_requests, before, "every block from the device");
+        assert_eq!(
+            source.stats().remote_requests,
+            before,
+            "every block from the device"
+        );
         assert!(cache.stats().disk_hits >= 40);
         cache.close().await.unwrap();
     }
