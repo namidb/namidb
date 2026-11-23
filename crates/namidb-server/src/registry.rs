@@ -293,11 +293,17 @@ impl NamespaceRegistry {
         let ns_id = NamespaceId::new(namespace)
             .map_err(|e| RegistryError::InvalidNamespace(e.to_string()))?;
         let paths = NamespacePaths::new(&self.root, ns_id);
+        let probe_started = Instant::now();
         let listing = self
             .store
             .list_with_delimiter(Some(&paths.manifest_dir()))
             .await
             .map_err(|error| RegistryError::OpenFailed(error.to_string()))?;
+        tracing::info!(
+            namespace,
+            preopen_probe_ms = probe_started.elapsed().as_millis() as u64,
+            "pre-open existence probe"
+        );
         if listing.objects.is_empty() && listing.common_prefixes.is_empty() {
             return Ok(None);
         }
@@ -447,6 +453,19 @@ impl NamespaceRegistry {
                 }
                 other => RegistryError::OpenFailed(other.to_string()),
             })?;
+        let report = *writer.open_report();
+        crate::metrics::observe_open_report(&report);
+        crate::metrics::observe_namespace_open(
+            crate::metrics::NamespaceOpenPhase::Ready,
+            report.ready,
+        );
+        crate::metrics::observe_namespace_open(
+            crate::metrics::NamespaceOpenPhase::Total,
+            report.total,
+        );
+        if !report.bootstrapped {
+            crate::metrics::count_namespace_claim(crate::metrics::NamespaceClaimOutcome::Inline);
+        }
 
         // Create the snapshot from the writer's owned snapshot (required by
         // SnapshotCell::new).

@@ -1092,29 +1092,39 @@ impl ManifestStore {
     /// Resolve the current pointer, then read the manifest it points at.
     #[instrument(skip(self), fields(namespace = %self.paths.namespace()))]
     pub async fn load_current(&self) -> Result<LoadedManifest> {
-        let (pointer, pointer_etag, pointer_version) = self.load_pointer().await?;
+        Ok(self.load_current_reported().await?.0)
+    }
 
+    /// [`Self::load_current`] that also reports where the time went (see
+    /// [`LoadReport`]). Resolves the pointer through the LIST of the pointer
+    /// family.
+    pub async fn load_current_reported(&self) -> Result<(LoadedManifest, LoadReport)> {
+        let started = std::time::Instant::now();
+        let (pointer, pointer_etag, pointer_version) = self.load_pointer().await?;
+        let resolve = started.elapsed();
+        record_pointer_resolve(PointerResolveRoute::List);
+
+        let body_started = std::time::Instant::now();
         let manifest_path = Path::from(pointer.manifest_path.clone());
         let manifest_res = self.store.get(&manifest_path).await?;
         let manifest_body = manifest_res.bytes().await?;
-        let manifest: Manifest = serde_json::from_slice(&manifest_body)?;
-        crate::format::ensure_readable(&manifest)?;
-
-        if manifest.version != pointer.version {
-            return Err(Error::Corrupted {
-                path: manifest_path.as_ref().to_string(),
-                detail: format!(
-                    "manifest version {} does not match pointer version {}",
-                    manifest.version, pointer.version
-                ),
-            });
-        }
-
-        Ok(LoadedManifest::new(
+        let body = body_started.elapsed();
+        let parse_started = std::time::Instant::now();
+        let loaded = decode_loaded_manifest(
+            &manifest_path,
+            &manifest_body,
             pointer,
             pointer_etag,
             pointer_version,
-            manifest,
+        )?;
+        Ok((
+            loaded,
+            LoadReport {
+                route: PointerResolveRoute::List,
+                resolve,
+                body,
+                parse: parse_started.elapsed(),
+            },
         ))
     }
 
@@ -1532,8 +1542,20 @@ impl ManifestStore {
     pub async fn claim_writer_from(
         &self,
         mine: Option<Epoch>,
-        mut loaded: Option<LoadedManifest>,
+        loaded: Option<LoadedManifest>,
     ) -> Result<(LoadedManifest, WriterFence)> {
+        let (claimed, fence, _) = self.claim_writer_reported(mine, loaded).await?;
+        Ok((claimed, fence))
+    }
+
+    /// [`Self::claim_writer_from`] that also reports where the claim spent
+    /// its time (see [`ClaimReport`]).
+    pub async fn claim_writer_reported(
+        &self,
+        mine: Option<Epoch>,
+        mut loaded: Option<LoadedManifest>,
+    ) -> Result<(LoadedManifest, WriterFence, ClaimReport)> {
+        let mut report = ClaimReport::default();
         // A genuine concurrent claim resolves quickly: the winner advances
         // the pointer, so a reloaded base sees a higher version within a
         // couple of rounds and we make progress. A CAS loss where the
@@ -1581,8 +1603,12 @@ impl ManifestStore {
                 epoch: base.manifest.epoch,
                 writer_id: fence.writer_id,
             };
-            match self.commit(&pretend, &base, new_manifest).await {
-                Ok(loaded) => return Ok((loaded, fence)),
+            report.rounds += 1;
+            match self
+                .commit_claim(&pretend, &base, new_manifest, &mut report)
+                .await
+            {
+                Ok(loaded) => return Ok((loaded, fence, report)),
                 Err(Error::ManifestCommitCas { .. }) => {
                     // Reload and retry while we keep making progress (the
                     // pointer version advances). If it stalls at the same
@@ -1609,6 +1635,35 @@ impl ManifestStore {
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// [`Self::commit`] for a claim, timing its body PUT, pointer create and
+    /// advisory PUT into `report`.
+    async fn commit_claim(
+        &self,
+        fence: &WriterFence,
+        base: &LoadedManifest,
+        new_manifest: Manifest,
+        report: &mut ClaimReport,
+    ) -> Result<LoadedManifest> {
+        let started = std::time::Instant::now();
+        let pointer = self.put_body(fence, base, &new_manifest).await?;
+        report.body_put = started.elapsed();
+        let started = std::time::Instant::now();
+        let claimed = self
+            .cas_pointer_deferring_advisory(fence, base, new_manifest, pointer)
+            .await?;
+        report.pointer_put = started.elapsed();
+        report.advisory = std::time::Duration::ZERO;
+        report.advisory_deferred = claim_defers_advisory();
+        if !report.advisory_deferred {
+            // The 3.5 claim: the advisory is written before the claim
+            // returns, and its failure fails the claim.
+            let started = std::time::Instant::now();
+            self.publish_pending_advisory_unchecked().await?;
+            report.advisory = started.elapsed();
+        }
+        Ok(claimed)
     }
 
     /// Repair a stalled commit at `base.pointer.version + 1`: a manifest
@@ -2010,6 +2065,124 @@ impl ManifestStore {
             advisory.pending = None;
         }
     }
+}
+
+/// Decode a manifest body read for `pointer`: parse, check that this build
+/// can read its storage format and that it is the version the pointer names,
+/// and build the descriptor index.
+fn decode_loaded_manifest(
+    manifest_path: &Path,
+    manifest_body: &[u8],
+    pointer: ManifestPointer,
+    pointer_etag: Option<String>,
+    pointer_version: Option<String>,
+) -> Result<LoadedManifest> {
+    let manifest: Manifest = serde_json::from_slice(manifest_body)?;
+    crate::format::ensure_readable(&manifest)?;
+    if manifest.version != pointer.version {
+        return Err(Error::Corrupted {
+            path: manifest_path.as_ref().to_string(),
+            detail: format!(
+                "manifest version {} does not match pointer version {}",
+                manifest.version, pointer.version
+            ),
+        });
+    }
+    Ok(LoadedManifest::new(
+        pointer,
+        pointer_etag,
+        pointer_version,
+        manifest,
+    ))
+}
+
+/// Whether a writer claim leaves its advisory `current.json` PUT owed (to the
+/// next flush tick or commit) instead of waiting for it.
+fn claim_defers_advisory() -> bool {
+    false
+}
+
+/// How a load found the current manifest pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerResolveRoute {
+    /// LIST of the pointer family, then a forward probe and the pointer GET
+    /// (the only route before 3.6, and `NAMIDB_POINTER_RESOLVE=list`).
+    #[default]
+    List,
+    /// The advisory `current.json` named the newest pointer: two dependent
+    /// round trips.
+    Advisory,
+    /// The advisory lagged: a forward probe from the version it names.
+    AdvisoryForward,
+    /// The advisory could not be used (missing, unreadable, or naming a
+    /// pointer that does not exist, as in a legacy namespace) and the load
+    /// fell back to the LIST route.
+    Fallback,
+}
+
+impl PointerResolveRoute {
+    pub const ALL: [PointerResolveRoute; 4] = [
+        PointerResolveRoute::List,
+        PointerResolveRoute::Advisory,
+        PointerResolveRoute::AdvisoryForward,
+        PointerResolveRoute::Fallback,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PointerResolveRoute::List => "list",
+            PointerResolveRoute::Advisory => "advisory",
+            PointerResolveRoute::AdvisoryForward => "advisory_forward",
+            PointerResolveRoute::Fallback => "fallback",
+        }
+    }
+}
+
+static POINTER_RESOLVES: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+fn record_pointer_resolve(route: PointerResolveRoute) {
+    POINTER_RESOLVES[route as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Process-wide count of manifest loads per [`PointerResolveRoute`], in
+/// [`PointerResolveRoute::ALL`] order. A fallback load counts once as
+/// `Fallback` and once as `List`.
+pub fn pointer_resolve_counts() -> [(PointerResolveRoute, u64); 4] {
+    PointerResolveRoute::ALL
+        .map(|route| (route, POINTER_RESOLVES[route as usize].load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// Where a manifest load spent its time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadReport {
+    pub route: PointerResolveRoute,
+    /// Until the current pointer was known.
+    pub resolve: std::time::Duration,
+    /// Reading the manifest body. On the advisory route the body GET runs
+    /// beside the pointer checks, so it overlaps `resolve`.
+    pub body: std::time::Duration,
+    /// Decoding the body and building its descriptor index.
+    pub parse: std::time::Duration,
+}
+
+/// Where a writer claim spent its time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClaimReport {
+    /// Claim attempts (1 unless the base went stale or a stall was repaired).
+    pub rounds: u32,
+    /// The claim manifest body PUT (last round).
+    pub body_put: std::time::Duration,
+    /// The pointer create (last round).
+    pub pointer_put: std::time::Duration,
+    /// The advisory `current.json` PUT when sent inline; zero when deferred.
+    pub advisory: std::time::Duration,
+    /// Whether the advisory PUT was left owed to the next flush or commit.
+    pub advisory_deferred: bool,
 }
 
 /// Parse `N` out of a `p<16-hex>.json` pointer filename (RFC-029). Returns

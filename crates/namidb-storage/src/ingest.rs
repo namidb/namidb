@@ -382,6 +382,96 @@ pub struct WriterSession {
     /// extended as `upsert_node*` interns new label names; stamped onto every
     /// committed manifest so a node's on-row `LabelId`s always resolve to names.
     label_dict: LabelDictionary,
+    /// Where the open that created this session spent its time.
+    open_report: OpenReport,
+}
+
+/// Where a namespace open spent its time, step by step. Logged with
+/// "opened namespace writer" and exported by the server as
+/// `namidb_namespace_open_seconds{phase}`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenReport {
+    /// How the current manifest pointer was found.
+    pub route: crate::manifest::PointerResolveRoute,
+    /// Until the current pointer was known.
+    pub resolve: std::time::Duration,
+    /// Reading the manifest body (overlaps `resolve` on the advisory route).
+    pub body: std::time::Duration,
+    /// Decoding the manifest body.
+    pub parse: std::time::Duration,
+    /// Memtable recovery: snapshot read and WAL replay.
+    pub recover: std::time::Duration,
+    /// The writer claim: format check, claim body PUT, pointer create and
+    /// (inline) advisory PUT, over every claim round.
+    pub claim: std::time::Duration,
+    pub claim_body_put: std::time::Duration,
+    pub claim_pointer_put: std::time::Duration,
+    pub claim_advisory: std::time::Duration,
+    pub claim_rounds: u32,
+    pub claim_advisory_deferred: bool,
+    /// LIST of the WAL directory after the claim.
+    pub wal_list: std::time::Duration,
+    /// From the start of the open until the session could serve reads.
+    pub ready: std::time::Duration,
+    /// From the start of the open until the writer claim landed.
+    pub total: std::time::Duration,
+    /// A fresh namespace was created instead of loaded.
+    pub bootstrapped: bool,
+    /// The session served reads before its claim (see
+    /// [`WriterSession::open_prepared`]).
+    pub deferred_claim: bool,
+}
+
+impl OpenReport {
+    fn record_load(&mut self, load: &crate::manifest::LoadReport) {
+        self.route = load.route;
+        self.resolve = load.resolve;
+        self.body = load.body;
+        self.parse = load.parse;
+    }
+
+    fn record_claim(&mut self, claim: &crate::manifest::ClaimReport, elapsed: std::time::Duration) {
+        self.claim = elapsed;
+        self.claim_body_put = claim.body_put;
+        self.claim_pointer_put = claim.pointer_put;
+        self.claim_advisory = claim.advisory;
+        self.claim_rounds = claim.rounds;
+        self.claim_advisory_deferred = claim.advisory_deferred;
+    }
+
+    fn log_opened(
+        &self,
+        paths: &NamespacePaths,
+        wal_segments: usize,
+        records_replayed: usize,
+        used_snapshot: bool,
+    ) {
+        let ms = |d: std::time::Duration| d.as_millis() as u64;
+        tracing::info!(
+            namespace = %paths.namespace(),
+            load_ms = ms(self.resolve.max(self.body) + self.parse),
+            total_ms = ms(self.total),
+            ready_ms = ms(self.ready),
+            pointer_resolve = self.route.as_str(),
+            resolve_ms = ms(self.resolve),
+            body_ms = ms(self.body),
+            parse_ms = ms(self.parse),
+            recover_ms = ms(self.recover),
+            claim_ms = ms(self.claim),
+            claim_body_put_ms = ms(self.claim_body_put),
+            claim_pointer_put_ms = ms(self.claim_pointer_put),
+            claim_advisory_ms = ms(self.claim_advisory),
+            claim_advisory_deferred = self.claim_advisory_deferred,
+            claim_rounds = self.claim_rounds,
+            wal_list_ms = ms(self.wal_list),
+            deferred_claim = self.deferred_claim,
+            bootstrapped = self.bootstrapped,
+            wal_segments,
+            records_replayed,
+            used_snapshot,
+            "opened namespace writer"
+        );
+    }
 }
 
 impl std::fmt::Debug for WriterSession {
@@ -516,11 +606,11 @@ impl WriterSession {
         let wal_store = WalStore::new(store.clone(), paths.clone());
 
         let started = std::time::Instant::now();
-        let mut load_ms = 0u128;
+        let mut report = OpenReport::default();
         let mut recovered_early = None;
-        let ((current, fence), listed) = match manifest_store.load_current().await {
-            Ok(loaded) => {
-                load_ms = started.elapsed().as_millis();
+        let ((current, fence), listed) = match manifest_store.load_current_reported().await {
+            Ok((loaded, load)) => {
+                report.record_load(&load);
                 // The claim (a manifest commit) and the memtable recovery
                 // (snapshot and WAL reads) only share the manifest's WAL
                 // closure, so they run together on the loaded manifest. A
@@ -531,27 +621,47 @@ impl WriterSession {
                 // segment final.
                 let loaded_manifest = loaded.manifest.clone();
                 let claim = async {
+                    let claim_started = std::time::Instant::now();
                     crate::format::check_upgrade(&store, &paths, &loaded.manifest, upgrade).await?;
-                    let claimed = manifest_store
-                        .claim_writer_from(yield_above, Some(loaded))
+                    let (claimed, fence, claim) = manifest_store
+                        .claim_writer_reported(yield_above, Some(loaded))
                         .await?;
+                    let claim_elapsed = claim_started.elapsed();
+                    let list_started = std::time::Instant::now();
                     let listed = wal_store.list_segments().await?;
-                    Ok::<_, Error>((claimed, listed))
+                    Ok::<_, Error>((
+                        (claimed, fence),
+                        listed,
+                        claim,
+                        claim_elapsed,
+                        list_started.elapsed(),
+                    ))
                 };
-                let recover =
-                    recover_memtable_with_snapshot(&loaded_manifest, &wal_store, Some(&store));
-                let (claimed, recovered) = futures::join!(claim, recover);
-                let claimed = claimed?;
-                if claimed.0 .0.manifest.wal_segments == loaded_manifest.wal_segments {
+                let recover = async {
+                    let recover_started = std::time::Instant::now();
+                    let recovered =
+                        recover_memtable_with_snapshot(&loaded_manifest, &wal_store, Some(&store))
+                            .await;
+                    (recovered, recover_started.elapsed())
+                };
+                let (claimed, (recovered, recover_elapsed)) = futures::join!(claim, recover);
+                let (claimed, listed, claim, claim_elapsed, wal_list) = claimed?;
+                report.record_claim(&claim, claim_elapsed);
+                report.wal_list = wal_list;
+                if claimed.0.manifest.wal_segments == loaded_manifest.wal_segments {
                     recovered_early = Some(recovered?);
+                    report.recover = recover_elapsed;
                 }
-                claimed
+                (claimed, listed)
             }
             Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+                report.bootstrapped = true;
                 let writer_id = Uuid::now_v7();
                 let loaded = manifest_store.bootstrap(writer_id).await?;
                 let fence = WriterFence::new(loaded.manifest.epoch);
+                let list_started = std::time::Instant::now();
                 let listed = wal_store.list_segments().await?;
+                report.wal_list = list_started.elapsed();
                 ((loaded, fence), listed)
             }
             Err(other) => return Err(other),
@@ -563,17 +673,21 @@ impl WriterSession {
         let recovered = match recovered_early {
             Some(recovered) => recovered,
             None => {
-                recover_memtable_with_snapshot(&current.manifest, &wal_store, Some(&store)).await?
+                let recover_started = std::time::Instant::now();
+                let recovered =
+                    recover_memtable_with_snapshot(&current.manifest, &wal_store, Some(&store))
+                        .await?;
+                report.recover += recover_started.elapsed();
+                recovered
             }
         };
-        tracing::info!(
-            namespace = %paths.namespace(),
-            load_ms = load_ms as u64,
-            total_ms = started.elapsed().as_millis() as u64,
-            wal_segments = current.manifest.wal_segments.len(),
-            records_replayed = recovered.records_replayed,
-            used_snapshot = recovered.used_snapshot,
-            "opened namespace writer"
+        report.ready = started.elapsed();
+        report.total = report.ready;
+        report.log_opened(
+            &paths,
+            current.manifest.wal_segments.len(),
+            recovered.records_replayed,
+            recovered.used_snapshot,
         );
         // Rebase the LSN counter past the highest LSN durably held in any
         // SST, not just what recovery saw in the WAL + memtable snapshot.
@@ -642,6 +756,7 @@ impl WriterSession {
             flush_lineage: next_flush_lineage(),
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
             pending_types: PendingTypes::default(),
+            open_report: report,
         };
         session.observe_recovered_pending_types()?;
         session.seed_exact_node_counts_from_metadata();
@@ -1400,6 +1515,11 @@ impl WriterSession {
     /// The manifest store this writer commits through (its object store and
     /// namespace paths). Lets callers read the namespace's committed history
     /// without taking the writer lock.
+    /// Where the open that created this session spent its time.
+    pub fn open_report(&self) -> &OpenReport {
+        &self.open_report
+    }
+
     pub fn manifest_store(&self) -> &ManifestStore {
         &self.manifest_store
     }
