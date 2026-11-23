@@ -266,13 +266,77 @@ type SidecarProbe = (Arc<EqualityPropertySidecar>, usize, bool);
 static EQUALITY_SIDECAR_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EQUALITY_POSTING_MEMO_DECLINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static EQUALITY_SIDECAR_FANOUT_REDUCED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static EQUALITY_SIDECAR_EARLY_DECLINES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// What a process knows, without I/O, about the posting set an equality
+/// lookup would merge ([`Snapshot::equality_posting_bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostingBound {
+    /// Every posting's advertised length is known: their sum.
+    Known(usize),
+    /// Some are known, and sum to this; the others are not.
+    AtLeast(usize),
+    /// Nothing is known.
+    Unknown,
+    /// The index cannot answer the probe exactly: the lookup reports
+    /// unavailable without any I/O.
+    Unavailable,
+}
+
+/// Test override of [`equality_sidecar_early_decline_enabled`]: 0 none, 1
+/// on, 2 off.
+static EQUALITY_SIDECAR_EARLY_DECLINE_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: force the early decline of a capped lookup on or off (`None`
+/// restores `NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE`). Process-wide.
+#[doc(hidden)]
+pub fn set_equality_sidecar_early_decline_for_tests(enabled: Option<bool>) {
+    EQUALITY_SIDECAR_EARLY_DECLINE_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether a capped lookup declines as soon as the postings it has probed
+/// exceed its cap (`NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE`, default on;
+/// `0`/`off` probes every sidecar first, as 3.5.4 did).
+fn equality_sidecar_early_decline_enabled() -> bool {
+    match EQUALITY_SIDECAR_EARLY_DECLINE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE")
+                .ok()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
 
 /// Process totals of the equality sidecar probe path: sidecar probes issued,
-/// and capped lookups declined from remembered posting lengths alone.
+/// capped lookups declined from remembered posting lengths alone, and
+/// lookups that kept fewer probes in flight than configured because the
+/// process was loaded ([`crate::load::scaled_fanout`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EqualitySidecarProbeStats {
     pub probes: u64,
     pub memo_declines: u64,
+    pub fanout_reduced: u64,
+    /// Capped lookups declined while probes were still due or in flight.
+    pub early_declines: u64,
 }
 
 pub fn equality_sidecar_probe_stats() -> EqualitySidecarProbeStats {
@@ -280,13 +344,47 @@ pub fn equality_sidecar_probe_stats() -> EqualitySidecarProbeStats {
     EqualitySidecarProbeStats {
         probes: EQUALITY_SIDECAR_PROBES.load(Relaxed),
         memo_declines: EQUALITY_POSTING_MEMO_DECLINES.load(Relaxed),
+        fanout_reduced: EQUALITY_SIDECAR_FANOUT_REDUCED.load(Relaxed),
+        early_declines: EQUALITY_SIDECAR_EARLY_DECLINES.load(Relaxed),
     }
 }
 
+/// Test override of [`equality_sidecar_probe_concurrency`]; zero means none.
+static EQUALITY_SIDECAR_PROBE_CONCURRENCY_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Test hook: probe at most `concurrency` sidecars at a time per lookup
+/// before any load scaling (`None` restores
+/// `NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY`). Process-wide.
+#[doc(hidden)]
+pub fn set_equality_sidecar_probe_concurrency_for_tests(concurrency: Option<usize>) {
+    EQUALITY_SIDECAR_PROBE_CONCURRENCY_OVERRIDE.store(
+        concurrency.map_or(0, |n| n.max(1)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Most sidecar probes one lookup had in flight at once since the previous
+/// call of [`equality_sidecar_probe_peak_for_tests`].
+static EQUALITY_SIDECAR_PROBE_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Test hook: the most sidecar probes one lookup had in flight at once since
+/// the previous call, which resets it.
+#[doc(hidden)]
+pub fn equality_sidecar_probe_peak_for_tests() -> usize {
+    EQUALITY_SIDECAR_PROBE_PEAK.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Equality sidecars one lookup probes at a time
-/// (`NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY`, default 8, at least 1).
+/// (`NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY`, default 8, at least 1), before
+/// load scaling.
 fn equality_sidecar_probe_concurrency() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    match EQUALITY_SIDECAR_PROBE_CONCURRENCY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        forced => return forced,
+    }
     *N.get_or_init(|| {
         std::env::var("NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY")
             .ok()
@@ -294,6 +392,19 @@ fn equality_sidecar_probe_concurrency() -> usize {
             .unwrap_or(8)
             .max(1)
     })
+}
+
+/// Sidecars a lookup of `probes` sidecars keeps in flight now: the
+/// configured concurrency, scaled down while the process is loaded so a
+/// statement does not open eight connections at once while others wait for
+/// CPU. Counts the lookups the scaling actually narrowed.
+fn equality_sidecar_probe_fanout(probes: usize) -> usize {
+    let configured = equality_sidecar_probe_concurrency();
+    let scaled = crate::load::scaled_fanout(configured).max(1);
+    if scaled < configured && probes > scaled {
+        EQUALITY_SIDECAR_FANOUT_REDUCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    scaled
 }
 
 fn snapshot_local_cache_max_bytes(name: &str) -> usize {
@@ -2215,6 +2326,129 @@ impl<'mt> Snapshot<'mt> {
             .unwrap_or_default())
     }
 
+    /// The equality sidecars a lookup of `label.property = value` merges,
+    /// one per node SST that may hold `label`, in manifest order. `None` when
+    /// some such SST has no sidecar that can answer the probe exactly (none
+    /// for the property, one predating mixed-type or numeric postings, or a
+    /// key encoding that cannot spell the value): the lookup is unavailable
+    /// and the caller scans.
+    fn equality_lookup_sidecars(
+        &self,
+        label: &str,
+        property: &str,
+        value: &Value,
+    ) -> Option<Vec<(usize, &EqualityIndexDescriptor)>> {
+        let all_node_ssts: Vec<usize> = self.manifest.index.node_descriptors();
+        let have_node_ssts = !all_node_ssts.is_empty();
+        let sst_idxs: Vec<usize> = all_node_ssts
+            .into_iter()
+            .filter(|idx| {
+                label.is_empty() || node_sst_can_contain_label(&self.manifest.manifest, *idx, label)
+            })
+            .collect();
+        let sidecars: Vec<_> = sst_idxs
+            .iter()
+            .map(|idx| {
+                self.manifest.manifest.ssts[*idx]
+                    .equality_property_indices
+                    .iter()
+                    .find(|desc| desc.property == property && desc.mixed_type_complete)
+                    // A numeric probe needs a sidecar that actually
+                    // harvested numbers. On one written before numeric
+                    // equality was indexable the flag defaults to false,
+                    // so the whole lookup reports Unavailable and the
+                    // caller scans — correct, and exactly today's cost.
+                    .filter(|desc| !probe_is_numeric(value) || desc.numeric_complete)
+                    .filter(|desc| equality_sidecar_key(desc.key_encoding, value).is_some())
+                    .map(|desc| (*idx, desc))
+            })
+            .collect::<Option<_>>()?;
+        // No SSTs means the committed/staged memtable is the whole store.
+        // Otherwise every relevant SST must have contributed one sidecar.
+        if have_node_ssts && sidecars.len() != sst_idxs.len() {
+            return None;
+        }
+        Some(sidecars)
+    }
+
+    /// What this process already knows, with no I/O, about the posting set
+    /// a capped equality lookup of `label.property = value` would merge: the
+    /// unflushed claimants plus the posting length each sidecar advertised
+    /// when this process last probed it (sidecars are immutable). The sum is
+    /// the one the capped lookup compares with its cap, so
+    /// [`PostingBound::Known`] or [`PostingBound::AtLeast`] above a cap means
+    /// the lookup declines (from memory, without probing), and `Known` at or
+    /// below it means it does not decline on the cap.
+    pub fn equality_posting_bound(
+        &self,
+        label: &str,
+        property: &str,
+        value: &Value,
+    ) -> PostingBound {
+        let indexed = if label.is_empty() {
+            self.manifest.manifest.schema.labels.values().any(|def| {
+                def.properties
+                    .iter()
+                    .find(|p| p.name == property)
+                    .is_some_and(|p| p.indexed || p.unique)
+            })
+        } else {
+            self.manifest
+                .manifest
+                .schema
+                .label(label)
+                .and_then(|def| def.properties.iter().find(|p| p.name == property))
+                .is_some_and(|p| p.indexed || p.unique)
+        };
+        if !indexed {
+            return PostingBound::Unavailable;
+        }
+        if matches!(value, Value::Null) {
+            return PostingBound::Known(0);
+        }
+        let Some(memtable_key) = crate::cache::encode_equality_property_value(value) else {
+            return PostingBound::Unavailable;
+        };
+        if self.transactional_property_index.is_some() {
+            // A write transaction answers from its overlay index (numbers
+            // keyed apart, so a numeric probe declines); its size is not
+            // known without building it.
+            return if probe_is_numeric(value) {
+                PostingBound::Unavailable
+            } else {
+                PostingBound::Unknown
+            };
+        }
+        let Some(sidecars) = self.equality_lookup_sidecars(label, property, value) else {
+            return PostingBound::Unavailable;
+        };
+        let Ok(memtable) = self.memtable_property_claimants(label, property) else {
+            return PostingBound::Unknown;
+        };
+        let mut sum = memtable.get(&memtable_key).map_or(0, |ids| ids.len());
+        let mut complete = true;
+        for (_idx, sidecar) in sidecars {
+            let absolute = format!(
+                "{}/{}",
+                self.paths.namespace_prefix().as_ref(),
+                sidecar.path
+            );
+            let probe = equality_sidecar_key(sidecar.key_encoding, value)
+                .expect("sidecar compatibility checked by the selection");
+            match self.posting_length_memo_get(&absolute, &probe) {
+                Some(length) => sum = sum.saturating_add(length),
+                None => complete = false,
+            }
+        }
+        if complete {
+            PostingBound::Known(sum)
+        } else if sum > 0 {
+            PostingBound::AtLeast(sum)
+        } else {
+            PostingBound::Unknown
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn indexed_node_ids_by_property_value_inner(
         &self,
@@ -2287,42 +2521,10 @@ impl<'mt> Snapshot<'mt> {
                 cursors.push(EqualityNodePostingCursor::Owned { ids, position: 0 });
             }
         } else {
-            let all_node_ssts: Vec<usize> = self.manifest.index.node_descriptors();
-            let have_node_ssts = !all_node_ssts.is_empty();
-            let sst_idxs: Vec<usize> = all_node_ssts
-                .into_iter()
-                .filter(|idx| {
-                    label.is_empty()
-                        || node_sst_can_contain_label(&self.manifest.manifest, *idx, label)
-                })
-                .collect();
-            let sidecars: Option<Vec<_>> = sst_idxs
-                .iter()
-                .map(|idx| {
-                    self.manifest.manifest.ssts[*idx]
-                        .equality_property_indices
-                        .iter()
-                        .find(|desc| desc.property == property && desc.mixed_type_complete)
-                        // A numeric probe needs a sidecar that actually
-                        // harvested numbers. On one written before numeric
-                        // equality was indexable the flag defaults to false,
-                        // so the whole lookup reports Unavailable and the
-                        // caller scans — correct, and exactly today's cost.
-                        .filter(|desc| !probe_is_numeric(value) || desc.numeric_complete)
-                        .filter(|desc| equality_sidecar_key(desc.key_encoding, value).is_some())
-                        .map(|desc| (*idx, desc))
-                })
-                .collect();
-            let Some(sidecars) = sidecars else {
+            let Some(sidecars) = self.equality_lookup_sidecars(label, property, value) else {
                 crate::route_telemetry::record_property(false);
                 return Ok(IndexedPropertyLookup::Unavailable);
             };
-            // No SSTs means the committed/staged memtable is the whole store.
-            // Otherwise every relevant SST must have contributed one sidecar.
-            if have_node_ssts && sidecars.len() != sst_idxs.len() {
-                crate::route_telemetry::record_property(false);
-                return Ok(IndexedPropertyLookup::Unavailable);
-            }
 
             let memtable = self.memtable_property_claimants(label, property)?;
             advertised_source_entries =
@@ -2371,34 +2573,63 @@ impl<'mt> Snapshot<'mt> {
             // `equality_sidecar_probe_concurrency()` at a time; results are
             // taken in manifest order, as a sequential probe would.
             let read_limit = posting_read_limit.or(limit).or(candidate_cap);
-            let results: Vec<_> = {
+            //
+            // Results arrive in completion order. Each advertised length is
+            // remembered as it arrives, and a capped lookup whose lengths so
+            // far already exceed its cap declines at once: the probes still
+            // in flight are dropped and the rest never start. The decline
+            // the full sum would reach after every probe is reached on the
+            // first probes that prove it. (A lookup that also hits a probe
+            // error then declines instead of reporting the error; the caller
+            // scans either way.)
+            let fanout = equality_sidecar_probe_fanout(probes.len());
+            let early_decline = equality_sidecar_early_decline_enabled();
+            let mut results: Vec<Option<Result<SidecarProbe>>> =
+                std::iter::repeat_with(|| None).take(probes.len()).collect();
+            {
                 use futures::StreamExt;
-                let mut pending: Vec<futures::future::BoxFuture<'_, Result<SidecarProbe>>> =
-                    Vec::with_capacity(probes.len());
-                for (sidecar, absolute, probe) in &probes {
+                use std::sync::atomic::Ordering::Relaxed;
+                let in_flight = std::sync::atomic::AtomicUsize::new(0);
+                let in_flight = &in_flight;
+                type Pending<'f> = futures::future::BoxFuture<'f, (usize, Result<SidecarProbe>)>;
+                let mut pending: Vec<Pending<'_>> = Vec::with_capacity(probes.len());
+                for (index, (sidecar, absolute, probe)) in probes.iter().enumerate() {
                     let sidecar: &EqualityIndexDescriptor = sidecar;
                     let absolute: &str = absolute;
                     let probe: &String = probe;
                     pending.push(Box::pin(async move {
-                        EQUALITY_SIDECAR_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.probe_equality_property_sidecar_limited(
-                            sidecar,
-                            absolute,
-                            std::slice::from_ref(probe),
-                            read_limit,
-                        )
-                        .await
+                        EQUALITY_SIDECAR_PROBES.fetch_add(1, Relaxed);
+                        EQUALITY_SIDECAR_PROBE_PEAK
+                            .fetch_max(in_flight.fetch_add(1, Relaxed) + 1, Relaxed);
+                        let result = self
+                            .probe_equality_property_sidecar_limited(
+                                sidecar,
+                                absolute,
+                                std::slice::from_ref(probe),
+                                read_limit,
+                            )
+                            .await;
+                        in_flight.fetch_sub(1, Relaxed);
+                        (index, result)
                     }));
                 }
-                futures::stream::iter(pending)
-                    .buffered(equality_sidecar_probe_concurrency())
-                    .collect()
-                    .await
-            };
-            for ((sidecar, absolute, probe), sidecar_probe) in probes.into_iter().zip(results) {
-                if let Ok((_, posting_len, _)) = &sidecar_probe {
-                    self.posting_length_memo_put(&absolute, &probe, *posting_len);
+                let mut arrived = futures::stream::iter(pending).buffer_unordered(fanout);
+                let mut advertised = advertised_source_entries.unwrap_or(0);
+                while let Some((index, sidecar_probe)) = arrived.next().await {
+                    if let Ok((_, posting_len, _)) = &sidecar_probe {
+                        let (_, absolute, probe) = &probes[index];
+                        self.posting_length_memo_put(absolute, probe, *posting_len);
+                        advertised = advertised.saturating_add(*posting_len);
+                        if early_decline && candidate_cap.is_some_and(|cap| advertised > cap) {
+                            EQUALITY_SIDECAR_EARLY_DECLINES.fetch_add(1, Relaxed);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                    results[index] = Some(sidecar_probe);
                 }
+            }
+            for ((sidecar, _absolute, probe), sidecar_probe) in probes.into_iter().zip(results) {
+                let sidecar_probe = sidecar_probe.expect("every probe ran to completion");
                 let (map, posting_len, truncated) = match sidecar_probe {
                     Ok(result) => result,
                     Err(error) if optional_accelerator_fallback(&error) => {

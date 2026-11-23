@@ -1545,7 +1545,6 @@ async fn a_small_label_reads_its_columns_while_the_seek_decides() {
     let _serial = SERIAL.lock().await;
     // 1000 nodes / 4: a budget of max(250, 256) = 256, below the 4096 cap.
     set_filter_membership_seek_population_divisor(Some(4));
-    let (writer, docs) = speculation_fixture("membership-speculation").await;
     let cases = [
         (
             "one value over the budget",
@@ -1566,7 +1565,12 @@ async fn a_small_label_reads_its_columns_while_the_seek_decides() {
             true,
         ),
     ];
-    for (context, filter, served) in cases {
+    for (case, (context, filter, served)) in cases.into_iter().enumerate() {
+        // A store of its own per case: posting lengths an earlier case
+        // probed would let the seek's outcome be known without probing,
+        // which skips the speculative read (see
+        // `known_posting_lengths_decide_without_speculating`).
+        let (writer, docs) = speculation_fixture(&format!("membership-speculation-{case}")).await;
         let (used0, dropped0) = filter_membership_seek_speculation();
         let (served0, _) = filter_membership_seeks();
         let budget0 = filter_membership_seek_budget_declines();
@@ -1626,12 +1630,30 @@ async fn a_label_the_cap_bounds_never_speculates() {
 
 /// A posting length a probe advertised is remembered for the process: a
 /// later statement with a different filter sharing the over-budget value
-/// declines that value without opening the sidecars again.
+/// declines that value without opening the sidecars again. With
+/// `NAMIDB_FILTER_MEMBERSHIP_SPECULATION=on` (3.5.4) the lookup itself
+/// declines from the remembered length; by default the seek already skips
+/// the conjunct before any lookup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_known_posting_length_declines_without_probing() {
     let _serial = SERIAL.lock().await;
     set_filter_membership_seek_population_divisor(Some(4));
-    let (writer, docs) = speculation_fixture("membership-posting-memo").await;
+    for mode in [
+        namidb_query::FilterMembershipSpeculation::On,
+        namidb_query::FilterMembershipSpeculation::Auto,
+    ] {
+        namidb_query::set_filter_membership_speculation_for_tests(Some(mode));
+        a_known_posting_length_declines_without_probing_in(mode).await;
+    }
+    namidb_query::set_filter_membership_speculation_for_tests(None);
+    set_filter_membership_seek_population_divisor(None);
+}
+
+async fn a_known_posting_length_declines_without_probing_in(
+    mode: namidb_query::FilterMembershipSpeculation,
+) {
+    let (writer, docs) =
+        speculation_fixture(&format!("membership-posting-memo-{}", mode as u8)).await;
     let first = map(&[("parentId", string("p0"))]);
     let probes0 = namidb_storage::equality_sidecar_probe_stats();
     assert_eq!(
@@ -1640,6 +1662,7 @@ async fn a_known_posting_length_declines_without_probing() {
     );
     let probes1 = namidb_storage::equality_sidecar_probe_stats();
     assert!(probes1.probes > probes0.probes, "the first sighting probes");
+    let skipped1 = namidb_query::filter_membership_speculation_skips().seek_conjuncts_skipped;
     // A different filter (its own kept set) that shares parentId = 'p0'.
     let second = map(&[
         ("parentId", string("p0")),
@@ -1651,10 +1674,473 @@ async fn a_known_posting_length_declines_without_probing() {
     );
     let probes2 = namidb_storage::equality_sidecar_probe_stats();
     assert_eq!(probes2.probes, probes1.probes, "no sidecar is probed again");
-    assert_eq!(
-        probes2.memo_declines,
-        probes1.memo_declines + 1,
-        "declined from the remembered length"
-    );
+    let skipped = namidb_query::filter_membership_speculation_skips().seek_conjuncts_skipped;
+    if mode == namidb_query::FilterMembershipSpeculation::On {
+        assert_eq!(
+            probes2.memo_declines,
+            probes1.memo_declines + 1,
+            "declined from the remembered length"
+        );
+        assert_eq!(skipped, skipped1, "the seek did not skip the conjunct");
+    } else {
+        assert_eq!(probes2.memo_declines, probes1.memo_declines, "no lookup");
+        // `active` has no index: its conjunct is skipped as well.
+        assert_eq!(skipped, skipped1 + 2, "the seek skipped both conjuncts");
+    }
+}
+
+/// 1000 `LABEL` nodes flushed in five SSTs (so a lookup probes five
+/// sidecars) on a store whose every read waits 20 ms, so the probes a lookup
+/// issues together are in flight together. `p0` admits 400.
+async fn five_sst_fixture(name: &str) -> (WriterSession, BTreeMap<NodeId, Section>) {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let store: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: std::time::Duration::from_millis(20),
+            ..ThrottleConfig::default()
+        },
+    ));
+    let mut writer = WriterSession::open(store, paths(name)).await.unwrap();
+    let mut docs = BTreeMap::new();
+    for n in 0..1000 {
+        let id = NodeId::new();
+        let doc = Section {
+            label: LABEL,
+            parent: if n % 5 < 2 { 0 } else { 1 + n % 3 },
+            rank: (n % 7) as i64,
+            level: 1 + (n % 2) as i64,
+            active: true,
+        };
+        writer.upsert_node(LABEL, id, &doc.record()).unwrap();
+        docs.insert(id, doc);
+        if n % 200 == 199 {
+            writer.commit_batch().await.unwrap();
+            writer.flush(schema()).await.unwrap();
+        }
+    }
+    (writer, docs)
+}
+
+/// Restores the process-wide load and speculation test hooks on drop, so a
+/// failed assertion does not leak a forced level into the next test.
+struct LoadHooks {
+    guards: Vec<namidb_storage::load::AdmittedRead>,
+}
+
+impl LoadHooks {
+    /// Pretend the process may use `cpus` CPUs with `admitted` reads running.
+    fn new(cpus: usize, admitted: usize) -> Self {
+        namidb_storage::load::set_cpus_for_tests(Some(cpus));
+        namidb_storage::load::set_enabled_for_tests(Some(true));
+        namidb_storage::load::set_cpu_reading_for_tests(None, namidb_storage::load::Pressure::Idle);
+        Self {
+            guards: (0..admitted)
+                .map(|_| namidb_storage::load::AdmittedRead::enter())
+                .collect(),
+        }
+    }
+}
+
+impl Drop for LoadHooks {
+    fn drop(&mut self) {
+        self.guards.clear();
+        namidb_storage::load::set_cpus_for_tests(None);
+        namidb_storage::load::set_enabled_for_tests(None);
+        namidb_storage::load::set_cpu_reading_for_tests(None, namidb_storage::load::Pressure::Idle);
+        namidb_query::set_filter_membership_speculation_for_tests(None);
+        namidb_storage::set_equality_sidecar_probe_concurrency_for_tests(None);
+    }
+}
+
+/// With other reads holding every CPU, a first sighting on a small label
+/// runs the seek and then the column read in turn, without a speculative
+/// read next to the seek: the answer is the same, and the skip is counted.
+/// `NAMIDB_LOAD_AWARE=0` (or `NAMIDB_FILTER_MEMBERSHIP_SPECULATION=on`)
+/// speculates under the same load, as 3.5.4 did; `off` never speculates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speculation_is_skipped_under_load() {
+    use namidb_query::{
+        filter_membership_speculation_skips, set_filter_membership_speculation_for_tests,
+        FilterMembershipSpeculation,
+    };
+    let _serial = SERIAL.lock().await;
+    set_filter_membership_seek_population_divisor(Some(4));
+    let over_budget = map(&[("parentId", string("p0"))]);
+    // name, load aware, mode, whether the read speculates.
+    let cases = [
+        ("auto, loaded", true, None, false),
+        ("load-aware off", false, None, true),
+        ("mode on", true, Some(FilterMembershipSpeculation::On), true),
+        (
+            "mode off",
+            true,
+            Some(FilterMembershipSpeculation::Off),
+            false,
+        ),
+    ];
+    for (context, aware, mode, speculates) in cases {
+        // 4 CPUs, this read and four others: Saturated.
+        let _hooks = LoadHooks::new(4, 4);
+        namidb_storage::load::set_enabled_for_tests(Some(aware));
+        set_filter_membership_speculation_for_tests(mode);
+        let (writer, docs) = speculation_fixture(&format!(
+            "membership-load-{}",
+            context.replace([',', ' '], "-")
+        ))
+        .await;
+        let _admitted = namidb_storage::load::AdmittedRead::enter();
+        let (used0, dropped0) = filter_membership_seek_speculation();
+        let skips0 = filter_membership_speculation_skips();
+        let budget0 = filter_membership_seek_budget_declines();
+        assert_eq!(
+            first_sighting(&writer, &over_budget).await,
+            Some(model_ids(&docs, &over_budget)),
+            "{context}: exact"
+        );
+        let skips = filter_membership_speculation_skips();
+        assert_eq!(
+            filter_membership_seek_budget_declines(),
+            budget0 + 1,
+            "{context}: the seek declined on the budget"
+        );
+        if speculates {
+            assert_eq!(
+                filter_membership_seek_speculation(),
+                (used0 + 1, dropped0),
+                "{context}: read used"
+            );
+            assert_eq!(skips, skips0, "{context}: nothing skipped");
+        } else {
+            assert_eq!(
+                filter_membership_seek_speculation(),
+                (used0, dropped0),
+                "{context}: no speculative read"
+            );
+            let (load, off) = match mode {
+                Some(FilterMembershipSpeculation::Off) => (0, 1),
+                _ => (1, 0),
+            };
+            assert_eq!(
+                (skips.load, skips.off),
+                (skips0.load + load, skips0.off + off),
+                "{context}: skip counted"
+            );
+        }
+    }
     set_filter_membership_seek_population_divisor(None);
+}
+
+/// An idle process lets a lookup probe all five sidecars together; a
+/// saturated one keeps two in flight and a busy one half the configured
+/// concurrency. The answer is the same each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_fanout_scales_with_load() {
+    let _serial = SERIAL.lock().await;
+    let value = CoreValue::Str(parent(1));
+    // (context, cpus, other reads admitted, load aware, configured, peak).
+    let cases = [
+        ("idle", 8, 0, true, 8, 5),
+        ("saturated", 4, 4, true, 8, 2),
+        ("busy", 8, 4, true, 8, 4),
+        ("busy, concurrency 6", 8, 4, true, 6, 3),
+        ("saturated, load-aware off", 4, 4, false, 8, 5),
+    ];
+    for (case, (context, cpus, others, aware, configured, peak)) in cases.into_iter().enumerate() {
+        // A cold store per case: cached sidecar pages would let probes
+        // complete without waiting, never overlapping.
+        let (writer, docs) = five_sst_fixture(&format!("membership-probe-fanout-{case}")).await;
+        let snapshot = writer.snapshot();
+        let model = model_ids(&docs, &map(&[("parentId", string("p1"))]));
+        let hooks = LoadHooks::new(cpus, others);
+        namidb_storage::load::set_enabled_for_tests(Some(aware));
+        namidb_storage::set_equality_sidecar_probe_concurrency_for_tests(Some(configured));
+        let _admitted = namidb_storage::load::AdmittedRead::enter();
+        let reduced0 = namidb_storage::equality_sidecar_probe_stats().fanout_reduced;
+        namidb_storage::equality_sidecar_probe_peak_for_tests();
+        let mut ids = snapshot
+            .indexed_node_ids_by_property_value_capped(LABEL, "parentId", &value, 4096)
+            .await
+            .unwrap()
+            .expect("served");
+        ids.sort_unstable();
+        assert_eq!(
+            namidb_storage::equality_sidecar_probe_peak_for_tests(),
+            peak,
+            "{context}: probes in flight"
+        );
+        let reduced = namidb_storage::equality_sidecar_probe_stats().fanout_reduced;
+        assert_eq!(
+            reduced - reduced0,
+            u64::from(peak < 5),
+            "{context}: a narrowed fan-out is counted"
+        );
+        assert_eq!(ids, model, "{context}: exact");
+        drop(hooks);
+    }
+}
+
+/// Once this process knows a filter's posting lengths, a first sighting on
+/// a small label does not speculate: a seek the lengths show serving runs
+/// alone, and one they show declining skips its probes and the column read
+/// runs at once. Both answers stay exact; `on` (3.5.4) still speculates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn known_posting_lengths_decide_without_speculating() {
+    use namidb_query::{
+        filter_membership_speculation_skips, set_filter_membership_speculation_for_tests,
+        FilterMembershipSpeculation,
+    };
+    let _serial = SERIAL.lock().await;
+    let _hooks = LoadHooks::new(64, 0);
+    set_filter_membership_seek_population_divisor(Some(4));
+    for mode in [
+        FilterMembershipSpeculation::Auto,
+        FilterMembershipSpeculation::On,
+    ] {
+        set_filter_membership_speculation_for_tests(Some(mode));
+        let (writer, docs) = speculation_fixture(&format!("membership-known-{}", mode as u8)).await;
+        let _admitted = namidb_storage::load::AdmittedRead::enter();
+        // Cold: p0 (400, over the 256 budget) and p2 (200) are probed once,
+        // each next to a speculative read.
+        for filter in [
+            map(&[("parentId", string("p0"))]),
+            map(&[("parentId", string("p2"))]),
+        ] {
+            let (used0, dropped0) = filter_membership_seek_speculation();
+            assert_eq!(
+                first_sighting(&writer, &filter).await,
+                Some(model_ids(&docs, &filter))
+            );
+            let (used, dropped) = filter_membership_seek_speculation();
+            assert_eq!(
+                used + dropped,
+                used0 + dropped0 + 1,
+                "{mode:?}: cold speculates"
+            );
+        }
+        // Warm lengths, new filters (sets of their own).
+        let cases = [
+            (
+                "known to decline",
+                map(&[
+                    ("parentId", string("p0")),
+                    ("active", RuntimeValue::Bool(true)),
+                ]),
+                false,
+            ),
+            (
+                "known to serve",
+                map(&[
+                    ("parentId", string("p2")),
+                    ("active", RuntimeValue::Bool(true)),
+                ]),
+                true,
+            ),
+            (
+                "an IN alternative known to overrun",
+                map(&[(
+                    "parentId",
+                    RuntimeValue::List(vec![string("p1"), string("p0")]),
+                )]),
+                false,
+            ),
+        ];
+        for (context, filter, serves) in cases {
+            let speculation0 = filter_membership_seek_speculation();
+            let skips0 = filter_membership_speculation_skips();
+            let probes0 = namidb_storage::equality_sidecar_probe_stats().probes;
+            let (served0, _) = filter_membership_seeks();
+            assert_eq!(
+                first_sighting(&writer, &filter).await,
+                Some(model_ids(&docs, &filter)),
+                "{mode:?} {context}: exact"
+            );
+            let speculation = filter_membership_seek_speculation();
+            let skips = filter_membership_speculation_skips();
+            let probes = namidb_storage::equality_sidecar_probe_stats().probes;
+            assert_eq!(
+                filter_membership_seeks().0,
+                served0 + u64::from(serves),
+                "{mode:?} {context}: served"
+            );
+            if mode == FilterMembershipSpeculation::On {
+                assert_eq!(
+                    speculation.0 + speculation.1,
+                    speculation0.0 + speculation0.1 + 1,
+                    "on {context}: speculates as 3.5.4"
+                );
+                continue;
+            }
+            assert_eq!(speculation, speculation0, "{context}: no speculative read");
+            if serves {
+                assert_eq!(
+                    skips.known_serves,
+                    skips0.known_serves + 1,
+                    "{context}: counted"
+                );
+            } else {
+                assert_eq!(
+                    skips.known_declines,
+                    skips0.known_declines + 1,
+                    "{context}: counted"
+                );
+                // An unindexed `active` conjunct is skipped as well.
+                let conjuncts = match &filter {
+                    RuntimeValue::Map(m) => m.len() as u64,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    skips.seek_conjuncts_skipped,
+                    skips0.seek_conjuncts_skipped + conjuncts,
+                    "{context}: every conjunct is skipped"
+                );
+                assert_eq!(probes, probes0, "{context}: nothing probed");
+            }
+        }
+    }
+    set_filter_membership_speculation_for_tests(None);
+    set_filter_membership_seek_population_divisor(None);
+}
+
+/// A capped lookup whose first posting alone exceeds the cap declines on
+/// that probe: with one probe in flight at a time, one of five sidecars is
+/// opened, and the length it advertised is remembered. With the early
+/// decline off (3.5.4) all five are probed, for the same answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_decline_stops_remaining_probes() {
+    let _serial = SERIAL.lock().await;
+    let _hooks = LoadHooks::new(64, 0);
+    namidb_storage::set_equality_sidecar_probe_concurrency_for_tests(Some(1));
+    for (early, probed) in [(true, 1), (false, 5)] {
+        namidb_storage::set_equality_sidecar_early_decline_for_tests(Some(early));
+        let (writer, _docs) = five_sst_fixture(&format!("membership-early-decline-{early}")).await;
+        let snapshot = writer.snapshot();
+        let value = CoreValue::Str(parent(0));
+        let stats0 = namidb_storage::equality_sidecar_probe_stats();
+        // p0 holds 80 of each SST's 200 rows: one posting is over a cap of 50.
+        assert_eq!(
+            snapshot
+                .indexed_node_ids_by_property_value_capped(LABEL, "parentId", &value, 50)
+                .await
+                .unwrap(),
+            None,
+            "declined"
+        );
+        let stats = namidb_storage::equality_sidecar_probe_stats();
+        assert_eq!(
+            stats.probes - stats0.probes,
+            probed,
+            "early {early}: probes"
+        );
+        assert_eq!(
+            stats.early_declines - stats0.early_declines,
+            u64::from(early),
+            "early {early}: counted"
+        );
+        let bound = snapshot.equality_posting_bound(LABEL, "parentId", &value);
+        if early {
+            assert_eq!(
+                bound,
+                namidb_storage::PostingBound::AtLeast(80),
+                "one length is remembered"
+            );
+        } else {
+            assert_eq!(bound, namidb_storage::PostingBound::Known(400));
+        }
+    }
+    namidb_storage::set_equality_sidecar_early_decline_for_tests(None);
+}
+
+/// Differential: with probes arriving in any order and the early decline
+/// on, every lookup (capped or not, served or declined, over unflushed rows
+/// too) answers exactly what one probe at a time in manifest order with no
+/// early decline (3.5.4) answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_lookups_are_unchanged_with_unordered_probes() {
+    let _serial = SERIAL.lock().await;
+    let _hooks = LoadHooks::new(64, 0);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut writer = WriterSession::open(store, paths("membership-unordered"))
+        .await
+        .unwrap();
+    let mut rng = Rng(0x5eed_1b);
+    let mut ids = Vec::new();
+    for round in 0..6 {
+        for _ in 0..300 {
+            // New nodes, and moves of earlier ones (overlapping versions).
+            let id = if !ids.is_empty() && rng.below(3) == 0 {
+                ids[rng.below(ids.len())]
+            } else {
+                let id = NodeId::new();
+                ids.push(id);
+                id
+            };
+            let doc = Section {
+                label: LABEL,
+                parent: rng.below(PARENTS),
+                rank: rng.below(7) as i64,
+                level: 1,
+                active: true,
+            };
+            writer.upsert_node(LABEL, id, &doc.record()).unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        if round < 5 {
+            writer.flush(schema()).await.unwrap();
+        }
+    }
+    let snapshot = writer.snapshot();
+    let values: Vec<CoreValue> = (0..PARENTS)
+        .map(|n| CoreValue::Str(parent(n)))
+        .chain([CoreValue::Str("p-none".into())])
+        .collect();
+    async fn answers(
+        snapshot: &Snapshot<'_>,
+        values: &[CoreValue],
+    ) -> Vec<(Option<Vec<NodeId>>, Vec<Option<Vec<NodeId>>>)> {
+        let mut out = Vec::new();
+        for value in values {
+            let mut uncapped = snapshot
+                .indexed_node_ids_by_property_value_capped(LABEL, "parentId", value, usize::MAX)
+                .await
+                .unwrap();
+            if let Some(ids) = uncapped.as_mut() {
+                ids.sort_unstable();
+            }
+            let mut capped = Vec::new();
+            for cap in [0, 1, 50, 150, 220, 400] {
+                let mut ids = snapshot
+                    .indexed_node_ids_by_property_value_capped(LABEL, "parentId", value, cap)
+                    .await
+                    .unwrap();
+                if let Some(ids) = ids.as_mut() {
+                    ids.sort_unstable();
+                }
+                capped.push(ids);
+            }
+            out.push((uncapped, capped));
+        }
+        out
+    }
+    namidb_storage::set_equality_sidecar_probe_concurrency_for_tests(Some(1));
+    namidb_storage::set_equality_sidecar_early_decline_for_tests(Some(false));
+    let old = answers(&snapshot, &values).await;
+    for concurrency in [2, 8] {
+        namidb_storage::set_equality_sidecar_probe_concurrency_for_tests(Some(concurrency));
+        namidb_storage::set_equality_sidecar_early_decline_for_tests(Some(true));
+        assert_eq!(
+            answers(&snapshot, &values).await,
+            old,
+            "{concurrency} probes in flight, early decline"
+        );
+    }
+    assert!(
+        old.iter()
+            .any(|(_, capped)| capped.iter().any(Option::is_some))
+            && old
+                .iter()
+                .any(|(_, capped)| capped.iter().any(Option::is_none)),
+        "the caps both serve and decline"
+    );
+    namidb_storage::set_equality_sidecar_early_decline_for_tests(None);
 }

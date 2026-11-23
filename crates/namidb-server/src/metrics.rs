@@ -1344,8 +1344,98 @@ impl Metrics {
         );
         // 3.6 w0
         render_load(&mut out);
+        // 3.6 l
+        render_load_aware_reads(&mut out);
         out
     }
+}
+
+/// Load-aware read decisions (speculation and probe fan-out).
+fn render_load_aware_reads(out: &mut String) {
+    use std::fmt::Write as _;
+    let skips = namidb_query::filter_membership_speculation_skips();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_filter_membership_speculation_skipped_total Speculative column reads not \
+         started next to an index seek on a label small enough for one: the process was loaded \
+         (load), NAMIDB_FILTER_MEMBERSHIP_SPECULATION=off (off), or posting lengths the process \
+         already knew showed the seek would serve (known_serves) or decline (known_declines)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_filter_membership_speculation_skipped_total counter"
+    );
+    for (reason, value) in [
+        ("load", skips.load),
+        ("off", skips.off),
+        ("known_serves", skips.known_serves),
+        ("known_declines", skips.known_declines),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_filter_membership_speculation_skipped_total{{reason=\"{reason}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_filter_membership_seek_conjuncts_skipped_total Equality/IN conjuncts a \
+         filter membership seek skipped without probing, because posting lengths the process \
+         already knew put them over the budget or their index could not answer."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_filter_membership_seek_conjuncts_skipped_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_filter_membership_seek_conjuncts_skipped_total {}",
+        skips.seek_conjuncts_skipped
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_filter_membership_speculative_dropped_seconds_total Wall time speculative \
+         column reads ran before the index seek next to them served and they were dropped."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_filter_membership_speculative_dropped_seconds_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_filter_membership_speculative_dropped_seconds_total {}",
+        namidb_query::filter_membership_speculative_dropped_seconds()
+    );
+    let probes = namidb_storage::equality_sidecar_probe_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_equality_sidecar_probe_early_declined_total Capped equality-index lookups \
+         declined as soon as the postings probed so far exceeded the cap, with the remaining \
+         probes dropped or never started."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_equality_sidecar_probe_early_declined_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_equality_sidecar_probe_early_declined_total {}",
+        probes.early_declines
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_equality_sidecar_probe_fanout_reduced_total Equality-index lookups that \
+         kept fewer sidecar probes in flight than NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY \
+         because the process was loaded."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_equality_sidecar_probe_fanout_reduced_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_equality_sidecar_probe_fanout_reduced_total {}",
+        probes.fanout_reduced
+    );
 }
 
 /// Load-signal gauges from [`namidb_storage::load`].

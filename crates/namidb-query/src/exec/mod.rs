@@ -48,6 +48,12 @@ pub use walker::{
     set_filter_membership_seek_enabled, set_filter_membership_seek_population_divisor,
     set_vector_member_scan_enabled, vector_member_scans, ExecError, FilterMembershipCarries,
 };
+// 3.6 l
+pub use walker::{
+    filter_membership_speculation_skips, filter_membership_speculative_dropped_seconds,
+    set_filter_membership_speculation_for_tests, FilterMembershipSpeculation,
+    FilterMembershipSpeculationSkips,
+};
 pub use writer::{
     enforce_node_unique_constraints, execute_write, execute_write_checked_with_deadline,
     execute_write_staged, execute_write_staged_with_deadline, execute_write_with_deadline,

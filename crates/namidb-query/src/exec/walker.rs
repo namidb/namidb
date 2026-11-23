@@ -8558,8 +8558,19 @@ async fn seek_filter_membership(
             }
         }
     };
+    let forecast = filter_membership_speculation() != FilterMembershipSpeculation::On;
     for (property, alternatives) in &plan.groups {
         crate::exec::limits::check_deadline()?;
+        if forecast
+            && group_forecast(snapshot, label, property, alternatives, budget)
+                == SeekForecast::Declines
+        {
+            // Postings this process already knows put the conjunct over the
+            // budget (or its index cannot answer): the lookups would decline
+            // when they reached that value. Skip the probes before it.
+            MEMBERSHIP_SEEK_FORECAST_SKIPS.fetch_add(1, Relaxed);
+            continue;
+        }
         examined.store(0, Relaxed);
         let mut ids: Vec<NodeId> = Vec::new();
         let mut complete = true;
@@ -8635,6 +8646,186 @@ pub fn filter_membership_seek_speculation() -> (u64, u64) {
     )
 }
 
+static MEMBERSHIP_SPECULATION_SKIPPED_LOAD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MEMBERSHIP_SPECULATION_SKIPPED_OFF: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MEMBERSHIP_SPECULATION_SKIPPED_KNOWN_SERVES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MEMBERSHIP_SPECULATION_SKIPPED_KNOWN_DECLINES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MEMBERSHIP_SEEK_FORECAST_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Wall time speculative column reads ran before a serving seek dropped
+/// them, in nanoseconds.
+static MEMBERSHIP_SPECULATIVE_DROPPED_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Process totals of speculative column reads not started where the label
+/// allowed one, and of seek conjuncts skipped from known posting lengths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilterMembershipSpeculationSkips {
+    /// The process was loaded ([`namidb_storage::load::speculation_allowed`]).
+    pub load: u64,
+    /// `NAMIDB_FILTER_MEMBERSHIP_SPECULATION=off`.
+    pub off: u64,
+    /// Known posting lengths showed the seek would serve.
+    pub known_serves: u64,
+    /// Known posting lengths showed the seek would decline (so the column
+    /// read runs at once, alone).
+    pub known_declines: u64,
+    /// Seek conjuncts skipped without probing because known posting lengths
+    /// put them over the budget.
+    pub seek_conjuncts_skipped: u64,
+}
+
+#[doc(hidden)]
+pub fn filter_membership_speculation_skips() -> FilterMembershipSpeculationSkips {
+    use std::sync::atomic::Ordering::Relaxed;
+    FilterMembershipSpeculationSkips {
+        load: MEMBERSHIP_SPECULATION_SKIPPED_LOAD.load(Relaxed),
+        off: MEMBERSHIP_SPECULATION_SKIPPED_OFF.load(Relaxed),
+        known_serves: MEMBERSHIP_SPECULATION_SKIPPED_KNOWN_SERVES.load(Relaxed),
+        known_declines: MEMBERSHIP_SPECULATION_SKIPPED_KNOWN_DECLINES.load(Relaxed),
+        seek_conjuncts_skipped: MEMBERSHIP_SEEK_FORECAST_SKIPS.load(Relaxed),
+    }
+}
+
+/// Seconds speculative column reads ran before the seek next to them served
+/// and they were dropped (process total): the work speculation threw away.
+#[doc(hidden)]
+pub fn filter_membership_speculative_dropped_seconds() -> f64 {
+    MEMBERSHIP_SPECULATIVE_DROPPED_NANOS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
+}
+
+/// What the posting lengths this process already knows say about a seek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekForecast {
+    /// It serves (barring a probe error): every posting of a conjunct is
+    /// known and they fit the budget together.
+    Serves,
+    /// It declines: every conjunct has a value whose known postings alone
+    /// exceed the budget, or that its index cannot answer.
+    Declines,
+    /// Not known without probing.
+    Unknown,
+}
+
+/// [`SeekForecast`] of one conjunct (`property` IN `alternatives`).
+///
+/// The seek looks the alternatives up in turn, each capped at what the
+/// budget has left, and a capped lookup declines once the postings it would
+/// merge exceed its cap. So one alternative whose known postings alone
+/// exceed the budget declines the conjunct whatever the others hold, and
+/// alternatives whose postings are all known and sum to at most the budget
+/// never exceed what is left for each.
+fn group_forecast(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    property: &str,
+    alternatives: &[CoreValue],
+    budget: usize,
+) -> SeekForecast {
+    use namidb_storage::PostingBound;
+    let mut total = 0usize;
+    let mut all_known = true;
+    for value in alternatives {
+        match snapshot.equality_posting_bound(label, property, value) {
+            PostingBound::Unavailable => return SeekForecast::Declines,
+            PostingBound::Known(n) | PostingBound::AtLeast(n) if n > budget => {
+                return SeekForecast::Declines;
+            }
+            PostingBound::Known(n) => total = total.saturating_add(n),
+            PostingBound::AtLeast(_) | PostingBound::Unknown => all_known = false,
+        }
+    }
+    if all_known && total <= budget {
+        SeekForecast::Serves
+    } else {
+        SeekForecast::Unknown
+    }
+}
+
+/// [`SeekForecast`] of a whole seek: it serves when some conjunct serves
+/// (the seek tries them in order and takes the first that completes), and
+/// declines when every conjunct declines.
+fn seek_forecast(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    plan: &FilterSeekPlan,
+    budget: usize,
+) -> SeekForecast {
+    let mut all_decline = true;
+    for (property, alternatives) in &plan.groups {
+        match group_forecast(snapshot, label, property, alternatives, budget) {
+            SeekForecast::Serves => return SeekForecast::Serves,
+            SeekForecast::Declines => {}
+            SeekForecast::Unknown => all_decline = false,
+        }
+    }
+    if all_decline {
+        SeekForecast::Declines
+    } else {
+        SeekForecast::Unknown
+    }
+}
+
+/// When a speculative column read may start next to a seek
+/// (`NAMIDB_FILTER_MEMBERSHIP_SPECULATION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FilterMembershipSpeculation {
+    /// Only while the process has spare CPU (the default).
+    Auto = 0,
+    /// Whenever the label allows it, whatever the load (3.5.4).
+    On = 1,
+    /// Never: the routes always run one after the other (3.5.3).
+    Off = 2,
+}
+
+impl FilterMembershipSpeculation {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("on" | "1" | "true" | "always") => Self::On,
+            Some("off" | "0" | "false" | "never") => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Test override of [`filter_membership_speculation`]: 0 none, else mode + 1.
+static MEMBERSHIP_SPECULATION_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: force the speculation mode (`None` restores the env knob).
+#[doc(hidden)]
+pub fn set_filter_membership_speculation_for_tests(mode: Option<FilterMembershipSpeculation>) {
+    MEMBERSHIP_SPECULATION_OVERRIDE.store(
+        mode.map_or(0, |mode| mode as u8 + 1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn filter_membership_speculation() -> FilterMembershipSpeculation {
+    match MEMBERSHIP_SPECULATION_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return FilterMembershipSpeculation::Auto,
+        2 => return FilterMembershipSpeculation::On,
+        3 => return FilterMembershipSpeculation::Off,
+        _ => {}
+    }
+    static MODE: std::sync::OnceLock<FilterMembershipSpeculation> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        FilterMembershipSpeculation::parse(
+            std::env::var("NAMIDB_FILTER_MEMBERSHIP_SPECULATION")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// Whether a filter's column read starts together with its index seek.
 ///
 /// Only where the label-relative budget, not the fixed cap, bounds the seek:
@@ -8644,6 +8835,17 @@ pub fn filter_membership_seek_speculation() -> (u64, u64) {
 /// label (or one of unknown size) the fixed cap binds, and a speculative read
 /// would cost real egress and memory for every first sighting the seek
 /// serves, so the routes run one after the other as before.
+///
+/// The read is optional work: a served seek throws it away. With
+/// `NAMIDB_FILTER_MEMBERSHIP_SPECULATION=auto` (the default) it starts only
+/// when the outcome is unknown and the process has spare CPU:
+/// - posting lengths this process already knows (sidecars are immutable)
+///   may show the seek serves (no read needed) or declines (it then declines
+///   without probing, and the read runs alone at once);
+/// - under load the routes run in turn, which costs a declined seek its
+///   probes' round trips but no CPU another statement needs.
+///
+/// `on` speculates whenever the label allows (3.5.4), `off` never.
 fn speculate_column_read(
     snapshot: &Snapshot<'_>,
     label: &str,
@@ -8651,6 +8853,7 @@ fn speculate_column_read(
     filter: &Expression,
     params: &Params,
 ) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
     let cap = filter_membership_seek_cap();
     let divisor = filter_membership_seek_population_divisor();
     if cap == 0 || divisor == 0 || label.is_empty() {
@@ -8659,8 +8862,38 @@ fn speculate_column_read(
     let Some(population) = snapshot.manifest_label_population(label) else {
         return false;
     };
-    filter_membership_seek_budget(cap, Some(population), divisor) < cap
-        && filter_seek_plan(filter, alias, params).is_some()
+    let budget = filter_membership_seek_budget(cap, Some(population), divisor);
+    if budget >= cap {
+        return false;
+    }
+    let Some(plan) = filter_seek_plan(filter, alias, params) else {
+        return false;
+    };
+    match filter_membership_speculation() {
+        FilterMembershipSpeculation::On => true,
+        FilterMembershipSpeculation::Off => {
+            MEMBERSHIP_SPECULATION_SKIPPED_OFF.fetch_add(1, Relaxed);
+            false
+        }
+        FilterMembershipSpeculation::Auto => {
+            match seek_forecast(snapshot, label, &plan, budget) {
+                SeekForecast::Serves => {
+                    MEMBERSHIP_SPECULATION_SKIPPED_KNOWN_SERVES.fetch_add(1, Relaxed);
+                    return false;
+                }
+                SeekForecast::Declines => {
+                    MEMBERSHIP_SPECULATION_SKIPPED_KNOWN_DECLINES.fetch_add(1, Relaxed);
+                    return false;
+                }
+                SeekForecast::Unknown => {}
+            }
+            let allowed = namidb_storage::load::speculation_allowed();
+            if !allowed {
+                MEMBERSHIP_SPECULATION_SKIPPED_LOAD.fetch_add(1, Relaxed);
+            }
+            allowed
+        }
+    }
 }
 
 /// A filter's membership resolved whole: through a property index when an
@@ -8694,13 +8927,20 @@ async fn seek_or_column_membership(
     let column = compute_filter_membership(snapshot, label, alias, properties, filter, params);
     tokio::pin!(seek);
     tokio::pin!(column);
+    let started = std::time::Instant::now();
     let mut column_done = None;
+    let mut column_ran = None;
     loop {
         tokio::select! {
             biased;
             seeked = &mut seek => {
                 if let Some(membership) = seeked? {
                     MEMBERSHIP_SPECULATIVE_DROPPED.fetch_add(1, Relaxed);
+                    let wasted = column_ran.unwrap_or_else(|| started.elapsed());
+                    MEMBERSHIP_SPECULATIVE_DROPPED_NANOS.fetch_add(
+                        u64::try_from(wasted.as_nanos()).unwrap_or(u64::MAX),
+                        Relaxed,
+                    );
                     return Ok((Some(membership), false));
                 }
                 MEMBERSHIP_SPECULATIVE_USED.fetch_add(1, Relaxed);
@@ -8711,6 +8951,7 @@ async fn seek_or_column_membership(
                 return Ok((membership, true));
             }
             read = &mut column, if column_done.is_none() => {
+                column_ran = Some(started.elapsed());
                 column_done = Some(read);
             }
         }
