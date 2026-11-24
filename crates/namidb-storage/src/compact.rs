@@ -460,6 +460,10 @@ impl CompactionBasis {
     /// activations: the long search work, for a caller that runs delta
     /// consolidations in passes of their own meanwhile.
     pub async fn prepare_search_bases(&self, schema: &Schema) -> Result<PreparedCompaction> {
+        #[cfg(feature = "text-index")]
+        if let Some(prepared) = self.resume_search_base().await? {
+            return Ok(prepared);
+        }
         self.prepare_scoped(schema, CompactionScope::SearchBases)
             .await
     }
@@ -493,8 +497,137 @@ impl CompactionBasis {
             compaction_level_ratio(),
             scope,
             &self.protected_search,
+            None,
         )
         .await
+    }
+
+    /// The durable build job of `kind` for full-text index `index` that can
+    /// still install into this basis ([`crate::search_build`]), or `None`.
+    /// A job under the index's key that no longer applies is discarded.
+    #[cfg(feature = "text-index")]
+    async fn lookup_build_job(
+        &self,
+        kind: crate::search_build::BuildKind,
+        index: &str,
+    ) -> Result<Option<crate::search_build::BuildCheckpoint>> {
+        if crate::search_build::config_for(self.manifest_store.paths()).is_none() {
+            return Ok(None);
+        }
+        let manifest = &self.base.manifest;
+        let Some(state) = manifest.search_lsm.iter().find(|state| {
+            state.kind == crate::search_lsm::SearchLsmKind::Text && state.index_name == index
+        }) else {
+            return Ok(None);
+        };
+        let store = self.manifest_store.store();
+        let paths = self.manifest_store.paths();
+        let job =
+            crate::search_build::job_id(kind, index, state.generation_id, &state.catalog_signature);
+        let Some(checkpoint) =
+            crate::search_build::latest_checkpoint(store.as_ref(), paths, &job).await?
+        else {
+            return Ok(None);
+        };
+        if checkpoint.kind == kind
+            && checkpoint.basis_version <= manifest.version
+            && checkpoint.applies_to(manifest)
+        {
+            return Ok(Some(checkpoint));
+        }
+        tracing::info!(
+            index,
+            job = %job,
+            basis_version = checkpoint.basis_version,
+            "discarding a search index build checkpoint the index no longer matches"
+        );
+        crate::search_build::record_resume(kind, crate::search_build::ResumeOutcome::Discarded);
+        crate::search_build::discard_job(store.as_ref(), paths, &job).await?;
+        Ok(None)
+    }
+
+    /// Continue a durable full-text base build this basis plans (an earlier
+    /// process stopped it): prepare that one base against the basis the job
+    /// started from (its lease kept it), which installs into the current
+    /// manifest with the usual prefix rebase. `None` when there is none.
+    #[cfg(feature = "text-index")]
+    async fn resume_search_base(&self) -> Result<Option<PreparedCompaction>> {
+        for ((kind, index), _) in self.planned_search_bases() {
+            if kind != crate::search_lsm::SearchLsmKind::Text {
+                continue;
+            }
+            let Some(checkpoint) = self
+                .lookup_build_job(crate::search_build::BuildKind::TextBase, &index)
+                .await?
+            else {
+                continue;
+            };
+            let job = checkpoint.job_id.clone();
+            let basis = match self
+                .manifest_store
+                .load_manifest_at(checkpoint.basis_version)
+                .await
+            {
+                Ok(basis) => basis,
+                Err(Error::ManifestNotFound(_))
+                | Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+                    crate::search_build::record_resume(
+                        crate::search_build::BuildKind::TextBase,
+                        crate::search_build::ResumeOutcome::Discarded,
+                    );
+                    crate::search_build::discard_job(
+                        self.manifest_store.store().as_ref(),
+                        self.manifest_store.paths(),
+                        &job,
+                    )
+                    .await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // Only this index's base: every other generation is protected.
+            let protected = basis
+                .search_lsm
+                .iter()
+                .filter(|state| {
+                    !(state.kind == crate::search_lsm::SearchLsmKind::Text
+                        && state.index_name == index)
+                })
+                .map(|state| ((state.kind, state.index_name.clone()), 0))
+                .collect::<HashMap<_, _>>();
+            let schema = basis.schema.clone();
+            let base = LoadedManifest::new(
+                self.base.pointer.clone(),
+                self.base.pointer_etag.clone(),
+                self.base.pointer_version.clone(),
+                basis,
+            );
+            let prepared = prepare_leveled_scoped(
+                &self.manifest_store,
+                &self.fence,
+                &base,
+                &schema,
+                compaction_base_bytes(),
+                compaction_level_ratio(),
+                CompactionScope::SearchBases,
+                &protected,
+                Some(checkpoint),
+            )
+            .await?;
+            if prepared.search_compactions.is_empty() {
+                // The old basis no longer plans this base (a policy change):
+                // the job can never finish; plan from the current basis.
+                crate::search_build::discard_job(
+                    self.manifest_store.store().as_ref(),
+                    self.manifest_store.paths(),
+                    &job,
+                )
+                .await?;
+                continue;
+            }
+            return Ok(Some(prepared));
+        }
+        Ok(None)
     }
 }
 
@@ -554,6 +687,8 @@ pub struct PreparedTextReanalysis {
     )>,
     /// Every object a catch-up uploaded, including superseded attempts.
     catch_up_uploads: Vec<String>,
+    /// The base build continued a durable checkpoint job.
+    resumed: bool,
 }
 
 #[cfg(feature = "text-index")]
@@ -641,6 +776,30 @@ impl PreparedTextReanalysis {
             })
     }
 
+    /// The durable checkpoint job of this rebuild's base build, if it wrote
+    /// one ([`crate::search_build`]). An install deletes it; a caller that
+    /// abandons the rebuild deletes it with [`Self::discard_build_job`].
+    pub fn build_job(&self) -> Option<crate::search_build::DurableJob> {
+        self.inner
+            .search_build_hold
+            .as_ref()
+            .and_then(|hold| hold.durable_jobs().into_iter().next())
+    }
+
+    /// Whether the base build resumed a job an earlier process checkpointed.
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// Delete the build job of an abandoned rebuild (best effort).
+    pub async fn discard_build_job(&self) {
+        if let Some(hold) = self.inner.search_build_hold.as_ref() {
+            for job in hold.take_durable_jobs() {
+                job.discard().await;
+            }
+        }
+    }
+
     /// Whether the catch-up covers exactly what `manifest` appended after the
     /// basis, so an install against it needs no further catch-up.
     pub fn caught_up_with(&self, manifest: &crate::manifest::Manifest) -> Result<bool> {
@@ -705,12 +864,99 @@ impl CompactionBasis {
 
     /// Build a folded base for the legacy text index `index_name` off-lock.
     /// `Ok(None)` when the index is no longer a candidate.
+    ///
+    /// The base build checkpoints durably ([`crate::search_build`]): when an
+    /// earlier process left a job for this index that still applies, the
+    /// rebuild continues it against the basis it started from (its lease kept
+    /// that basis alive) instead of starting over; [`Self::catch_up_text_reanalysis`]
+    /// then covers everything written since that basis, as usual.
     pub async fn prepare_text_reanalysis(
         &self,
         index_name: &str,
     ) -> Result<Option<PreparedTextReanalysis>> {
+        use crate::search_build::{BuildKind, ResumeOutcome};
+        let mut resume = self
+            .lookup_build_job(BuildKind::TextReanalysis, index_name)
+            .await?;
+        let mut base = self.base.clone();
+        if let Some(checkpoint) = resume.as_ref() {
+            let current_descriptor = self
+                .base
+                .manifest
+                .text_indexes
+                .iter()
+                .find(|descriptor| descriptor.name == index_name);
+            let loaded = match self
+                .manifest_store
+                .load_manifest_at(checkpoint.basis_version)
+                .await
+            {
+                Ok(loaded) => Some(loaded),
+                Err(Error::ManifestNotFound(_))
+                | Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => None,
+                Err(error) => return Err(error),
+            };
+            match loaded.filter(|loaded| {
+                loaded
+                    .text_indexes
+                    .iter()
+                    .find(|descriptor| descriptor.name == index_name)
+                    == current_descriptor
+            }) {
+                Some(loaded) => {
+                    base = LoadedManifest::new(
+                        self.base.pointer.clone(),
+                        self.base.pointer_etag.clone(),
+                        self.base.pointer_version.clone(),
+                        loaded,
+                    );
+                }
+                None => {
+                    crate::search_build::record_resume(
+                        BuildKind::TextReanalysis,
+                        ResumeOutcome::Discarded,
+                    );
+                    crate::search_build::discard_job(
+                        self.manifest_store.store().as_ref(),
+                        self.manifest_store.paths(),
+                        &checkpoint.job_id,
+                    )
+                    .await?;
+                    resume = None;
+                }
+            }
+        }
+        let published_signature = base
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| {
+                state.kind == crate::search_lsm::SearchLsmKind::Text
+                    && state.index_name == index_name
+            })
+            .map(|state| state.catalog_signature.clone());
+        let checkpoint = search_lsm_compact::BuildCheckpointRequest::for_paths(
+            self.manifest_store.paths(),
+            BuildKind::TextReanalysis,
+            self.fence.epoch.as_u64(),
+        )
+        .map(|mut request| {
+            request.source_signature = published_signature;
+            request.resume = resume;
+            request
+        });
+        self.prepare_text_reanalysis_from(&base, index_name, checkpoint)
+            .await
+    }
+
+    async fn prepare_text_reanalysis_from(
+        &self,
+        base: &LoadedManifest,
+        index_name: &str,
+        checkpoint: Option<search_lsm_compact::BuildCheckpointRequest>,
+    ) -> Result<Option<PreparedTextReanalysis>> {
         let target = crate::text::TextAnalyzer::Folded;
-        let manifest = &self.base.manifest;
+        let manifest = &base.manifest;
         let Some(basis_descriptor) = manifest
             .text_indexes
             .iter()
@@ -741,18 +987,20 @@ impl CompactionBasis {
             return Ok(None);
         };
         let derived = LoadedManifest::new(
-            self.base.pointer.clone(),
-            self.base.pointer_etag.clone(),
-            self.base.pointer_version.clone(),
+            base.pointer.clone(),
+            base.pointer_etag.clone(),
+            base.pointer_version.clone(),
             derived,
         );
-        let (search_compactions, search_build_hold) = search_lsm_compact::prepare_text_reanalysis(
-            self.manifest_store.store().clone(),
-            self.manifest_store.paths(),
-            &derived,
-            selection,
-        )
-        .await?;
+        let (search_compactions, search_build_hold) =
+            search_lsm_compact::prepare_text_reanalysis_checkpointed(
+                self.manifest_store.store().clone(),
+                self.manifest_store.paths(),
+                &derived,
+                selection,
+                checkpoint,
+            )
+            .await?;
         if search_compactions.is_empty() {
             return Ok(None);
         }
@@ -785,6 +1033,9 @@ impl CompactionBasis {
             })
             .into_iter()
             .collect();
+        let resumed = search_build_hold
+            .as_ref()
+            .is_some_and(|hold| hold.resumed());
         let inner = PreparedCompaction {
             new_descs,
             removed_ids,
@@ -815,6 +1066,7 @@ impl CompactionBasis {
             inner,
             catch_up: None,
             catch_up_uploads: Vec::new(),
+            resumed,
         }))
     }
 
@@ -2210,6 +2462,7 @@ async fn prepare_leveled(
         ratio,
         CompactionScope::Full,
         &HashMap::new(),
+        None,
     )
     .await
 }
@@ -2224,6 +2477,7 @@ async fn prepare_leveled_scoped(
     ratio: u64,
     scope: CompactionScope,
     protected_search: &HashMap<(crate::search_lsm::SearchLsmKind, String), usize>,
+    resume: Option<crate::search_build::BuildCheckpoint>,
 ) -> Result<PreparedCompaction> {
     fence.assert_alive(base.manifest.epoch)?;
 
@@ -2707,12 +2961,24 @@ async fn prepare_leveled_scoped(
         }
         !overlaps
     });
+    // A node-corpus full-text base checkpoints durably (and continues
+    // `resume`'s job when given), see `crate::search_build`.
+    let checkpoint = search_lsm_compact::BuildCheckpointRequest::for_paths(
+        paths,
+        crate::search_build::BuildKind::TextBase,
+        fence.epoch.as_u64(),
+    )
+    .map(|mut request| {
+        request.resume = resume;
+        request
+    });
     let (search_compactions, search_build_hold) =
-        search_lsm_compact::prepare_search_compactions_held(
+        search_lsm_compact::prepare_search_compactions_checkpointed(
             store.clone(),
             paths,
             base,
             search_selections,
+            checkpoint,
         )
         .await?;
     for search in &search_compactions {
@@ -3949,6 +4215,14 @@ pub async fn install_prepared(
         });
     }
     let committed = manifest_store.commit(fence, current, next).await?;
+    // The installed bases' durable checkpoint jobs are finished: delete them
+    // off the install path (the caller holds the writer lock).
+    if let Some(hold) = prepared.search_build_hold.as_ref() {
+        for job in hold.take_durable_jobs() {
+            crate::search_build::record_completed(job.kind);
+            job.discard_in_background();
+        }
+    }
 
     Ok(CompactionOutcome {
         committed,

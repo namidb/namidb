@@ -68,6 +68,11 @@ pub struct BuildGuard {
     generations: Vec<Uuid>,
     progress: Arc<BuildProgress>,
     finished: AtomicBool,
+    /// Durable checkpoint jobs of this build ([`crate::search_build`]):
+    /// deleted once its output is installed.
+    durable_jobs: Mutex<Vec<crate::search_build::DurableJob>>,
+    /// The build continued a job an earlier process checkpointed.
+    resumed: AtomicBool,
 }
 
 impl BuildGuard {
@@ -97,6 +102,48 @@ impl BuildGuard {
                 "search index base build progress"
             );
         }
+    }
+
+    /// A resumed build starts its progress at the rows its checkpoint had
+    /// already scanned, so `SHOW INDEXES` continues instead of resetting.
+    pub fn resumed_at(&self, rows: u64) {
+        self.progress.scanned.fetch_max(rows, Ordering::Relaxed);
+        self.resumed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the build continued a checkpointed job.
+    pub fn resumed(&self) -> bool {
+        self.resumed.load(Ordering::Relaxed)
+    }
+
+    /// The durable jobs attached so far.
+    pub fn durable_jobs(&self) -> Vec<crate::search_build::DurableJob> {
+        self.durable_jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Record a durable checkpoint job of this build (idempotent per job).
+    pub(crate) fn attach_durable_job(&self, job: crate::search_build::DurableJob) {
+        let mut jobs = self
+            .durable_jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !jobs.iter().any(|known| known.job_id() == job.job_id()) {
+            jobs.push(job);
+        }
+    }
+
+    /// The durable jobs of this build, removed from the registration (the
+    /// caller installed the output and deletes them).
+    pub(crate) fn take_durable_jobs(&self) -> Vec<crate::search_build::DurableJob> {
+        std::mem::take(
+            &mut *self
+                .durable_jobs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )
     }
 
     /// The corpus scan is over; the build's finishing phase runs next.
@@ -181,6 +228,8 @@ pub fn begin_build(
         generations,
         progress,
         finished: AtomicBool::new(false),
+        durable_jobs: Mutex::new(Vec::new()),
+        resumed: AtomicBool::new(false),
     }
 }
 

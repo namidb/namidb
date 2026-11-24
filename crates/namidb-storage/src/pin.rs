@@ -157,6 +157,44 @@ impl RetentionPin {
         Ok(pin)
     }
 
+    /// [`Self::acquire_scoped`] at a caller-chosen lease `path` instead of a
+    /// fresh UUID: a resumable index build keeps one lease per job
+    /// (`manifest/pins/build-<job>.json`, [`NamespacePaths::build_pin_object`])
+    /// so a later process can find it, renew it in place and release it. An
+    /// existing lease at `path` is overwritten (renewed). The same re-check
+    /// rule as [`Self::acquire`] applies.
+    pub async fn acquire_at(
+        store: Arc<dyn ObjectStore>,
+        path: Path,
+        version: u64,
+        scope: PinScope,
+        ttl: Duration,
+    ) -> Result<Self> {
+        let mut pin = Self {
+            store,
+            path,
+            version,
+            scope,
+            ttl,
+            expires_at_unix: 0,
+        };
+        pin.write_lease().await?;
+        Ok(pin)
+    }
+
+    /// The lease stored at `path`, or `None` when it is absent, undecodable
+    /// or expired. Read-only.
+    pub async fn read_live_lease(store: &dyn ObjectStore, path: &Path) -> Result<Option<PinLease>> {
+        let body = match store.get(path).await {
+            Ok(result) => result.bytes().await.map_err(Error::ObjectStore)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(Error::ObjectStore(error)),
+        };
+        Ok(serde_json::from_slice::<PinLease>(&body)
+            .ok()
+            .filter(|lease| lease.expires_at_unix >= unix_now()))
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -221,6 +259,7 @@ pub(crate) fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
     use namidb_core::NamespaceId;
     use object_store::memory::InMemory;
 
@@ -228,6 +267,69 @@ mod tests {
 
     fn paths() -> NamespacePaths {
         NamespacePaths::new("tenants", NamespaceId::new("pin-unit").unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_named_lease_is_found_renewed_in_place_and_released() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = paths();
+        let path = paths.build_pin_object("job-a");
+        assert!(RetentionPin::read_live_lease(store.as_ref(), &path)
+            .await
+            .unwrap()
+            .is_none());
+        let pin = RetentionPin::acquire_at(
+            store.clone(),
+            path.clone(),
+            9,
+            PinScope::Point,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let lease = RetentionPin::read_live_lease(store.as_ref(), &path)
+            .await
+            .unwrap()
+            .expect("live lease");
+        assert_eq!((lease.version, lease.scope), (9, PinScope::Point));
+        // A second holder (the next process) renews the same object.
+        let renewed = RetentionPin::acquire_at(
+            store.clone(),
+            path.clone(),
+            9,
+            PinScope::Point,
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.path(), pin.path());
+        let listed = store
+            .list(Some(&paths.pins_dir()))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(listed.len(), 1, "one lease object per job");
+        renewed.release().await.unwrap();
+        assert!(RetentionPin::read_live_lease(store.as_ref(), &path)
+            .await
+            .unwrap()
+            .is_none());
+        // An expired lease reads as absent.
+        let expired = PinLease {
+            version: 9,
+            expires_at_unix: unix_now() - 10,
+            scope: PinScope::Point,
+        };
+        store
+            .put(
+                &path,
+                PutPayload::from(serde_json::to_vec(&expired).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert!(RetentionPin::read_live_lease(store.as_ref(), &path)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

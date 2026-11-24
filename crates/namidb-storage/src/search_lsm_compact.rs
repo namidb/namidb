@@ -1642,6 +1642,7 @@ fn delta_run_position(
 /// slot instead of the corpus co-residing.
 struct SearchNodeSourcePlan {
     min_key: [u8; 16],
+    max_key: [u8; 16],
     size_bytes: u64,
     label_def: LabelDef,
     scope: String,
@@ -2521,13 +2522,62 @@ pub(crate) type SearchBuildHold = Option<Arc<crate::search_progress::BuildGuard>
 /// data objects are uploaded before the returned plan can reach manifest CAS.
 /// Also returns the base build's registration, for the caller to hold until
 /// the install (see [`SearchBuildHold`]).
+#[cfg(test)]
 pub(super) async fn prepare_search_compactions_held(
     store: Arc<dyn ObjectStore>,
     paths: &NamespacePaths,
     base: &LoadedManifest,
     selections: Vec<SearchCompactionSelection>,
 ) -> Result<(Vec<PreparedSearchCompaction>, SearchBuildHold)> {
-    prepare_search_compactions_with(store, paths, base, selections, true, true, false).await
+    prepare_search_compactions_with(store, paths, base, selections, true, true, false, None).await
+}
+
+/// [`prepare_search_compactions_held`] whose node-corpus full-text base, when
+/// the pass scans exactly one, checkpoints durably (or resumes `checkpoint`'s
+/// job), see [`crate::search_build`].
+pub(super) async fn prepare_search_compactions_checkpointed(
+    store: Arc<dyn ObjectStore>,
+    paths: &NamespacePaths,
+    base: &LoadedManifest,
+    selections: Vec<SearchCompactionSelection>,
+    checkpoint: Option<BuildCheckpointRequest>,
+) -> Result<(Vec<PreparedSearchCompaction>, SearchBuildHold)> {
+    prepare_search_compactions_with(
+        store, paths, base, selections, true, true, false, checkpoint,
+    )
+    .await
+}
+
+/// How a node-corpus base build of one pass checkpoints
+/// ([`crate::search_build`]).
+#[derive(Debug, Clone)]
+pub(crate) struct BuildCheckpointRequest {
+    pub(crate) config: crate::search_build::BuildCheckpointConfig,
+    pub(crate) kind: crate::search_build::BuildKind,
+    pub(crate) writer_epoch: u64,
+    /// The generation's published signature (the job's key). `None`: the
+    /// selection's own (a routine base is built against the published one).
+    pub(crate) source_signature: Option<String>,
+    /// A durable state to continue, validated by the caller against the
+    /// current manifest; the build checks it against this basis.
+    pub(crate) resume: Option<crate::search_build::BuildCheckpoint>,
+}
+
+impl BuildCheckpointRequest {
+    /// A fresh routine request from the environment; `None` when disabled.
+    pub(crate) fn for_paths(
+        paths: &NamespacePaths,
+        kind: crate::search_build::BuildKind,
+        writer_epoch: u64,
+    ) -> Option<Self> {
+        crate::search_build::config_for(paths).map(|config| Self {
+            config,
+            kind,
+            writer_epoch,
+            source_signature: None,
+            resume: None,
+        })
+    }
 }
 
 /// A BasePrefix over every segment of the Active text generation
@@ -2598,15 +2648,27 @@ pub(super) fn select_text_reanalysis(
 
 /// Build the base a [`select_text_reanalysis`] selection names from the node
 /// corpus, under the process-wide one-base-at-a-time gate and the index-build
-/// memory budget, never by merging the selected segments.
+/// memory budget, never by merging the selected segments; the build
+/// checkpoints durably as `checkpoint` says.
 #[cfg(feature = "text-index")]
-pub(super) async fn prepare_text_reanalysis(
+pub(super) async fn prepare_text_reanalysis_checkpointed(
     store: Arc<dyn ObjectStore>,
     paths: &NamespacePaths,
     base: &LoadedManifest,
     selection: SearchCompactionSelection,
+    checkpoint: Option<BuildCheckpointRequest>,
 ) -> Result<(Vec<PreparedSearchCompaction>, SearchBuildHold)> {
-    prepare_search_compactions_with(store, paths, base, vec![selection], true, false, true).await
+    prepare_search_compactions_with(
+        store,
+        paths,
+        base,
+        vec![selection],
+        true,
+        false,
+        true,
+        checkpoint,
+    )
+    .await
 }
 
 /// Re-tokenize, with the target analyzer, the deltas a flush appended to text
@@ -2961,6 +3023,7 @@ fn shared_build_memory(per_collector: usize) -> usize {
 
 /// [`prepare_search_compactions_held`]; `vector_segment_merge: false` forces every
 /// vector base through the node scan (tests compare the two builds).
+#[allow(clippy::too_many_arguments)]
 async fn prepare_search_compactions_with(
     store: Arc<dyn ObjectStore>,
     paths: &NamespacePaths,
@@ -2969,6 +3032,7 @@ async fn prepare_search_compactions_with(
     vector_segment_merge: bool,
     text_segment_merge: bool,
     reanalysis: bool,
+    checkpoint: Option<BuildCheckpointRequest>,
 ) -> Result<(Vec<PreparedSearchCompaction>, SearchBuildHold)> {
     if selections.is_empty() {
         return Ok((Vec::new(), None));
@@ -3106,6 +3170,7 @@ async fn prepare_search_compactions_with(
             };
             plan.push(SearchNodeSourcePlan {
                 min_key: descriptor.min_key,
+                max_key: descriptor.max_key,
                 size_bytes: descriptor.size_bytes,
                 label_def,
                 scope: descriptor.scope.clone(),
@@ -3118,12 +3183,50 @@ async fn prepare_search_compactions_with(
             ));
         }
 
+        // Durable checkpoints (`crate::search_build`): only a pass that scans
+        // exactly one full-text base, whose builder state its document
+        // stream determines.
+        #[cfg(feature = "text-index")]
+        let checkpoint = match checkpoint {
+            Some(request)
+                if base_selections.len() == 1
+                    && base_selections[0].captured_state.kind == SearchLsmKind::Text =>
+            {
+                open_checkpoint_session(
+                    store.clone(),
+                    paths,
+                    manifest,
+                    &base_selections[0],
+                    request,
+                    progress.clone(),
+                )
+                .await?
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "text-index"))]
+        let checkpoint: Option<CheckpointSetup> = {
+            let _ = checkpoint;
+            None
+        };
+        let resumed_job = checkpoint
+            .as_ref()
+            .filter(|setup| setup.session.resumed)
+            .and_then(|setup| setup.session.durable_job());
+        // Sources a resumed scan already consumed entirely are not fetched.
+        let skip = checkpoint
+            .as_ref()
+            .map(|setup| setup.skipped_sources(&plan))
+            .transpose()?
+            .unwrap_or_else(|| vec![false; plan.len()]);
+
         // Producer/consumer pipeline. The merge activates sources in
         // (min_key, ordinal) order, so fetching in that exact order lets the
         // builder receive each body precisely when its heap entry activates.
         // Residency is bounded by activated-unexhausted bodies plus the
         // channel's lookahead — never the corpus.
-        let mut fetch_order: Vec<usize> = (0..plan.len()).collect();
+        let mut fetch_order: Vec<usize> =
+            (0..plan.len()).filter(|&ordinal| !skip[ordinal]).collect();
         fetch_order.sort_by_key(|&ordinal| (plan[ordinal].min_key, ordinal));
         let (sender, receiver) =
             tokio::sync::mpsc::channel::<(usize, Bytes)>(SEARCH_BASE_FETCH_LOOKAHEAD);
@@ -3147,6 +3250,8 @@ async fn prepare_search_compactions_with(
                 input_bytes,
                 started,
                 &build_progress,
+                checkpoint,
+                skip,
             )
         });
         let producer_result: Result<()> = async {
@@ -3170,8 +3275,29 @@ async fn prepare_search_compactions_with(
         // A genuine fetch error outranks the builder's derived channel-closed
         // error; a builder error must not be masked by the send failure it
         // caused.
-        producer_result?;
-        built.extend(build_result?);
+        let result = producer_result.and(build_result);
+        if let (Err(error), Some(job)) = (&result, resumed_job) {
+            // A resumed build that fails on its own data (a missing basis body
+            // or chunk, a digest or invariant violation) would fail again:
+            // drop the job so the next attempt starts fresh. A transient store
+            // error or a lost job race keeps it.
+            if crate::search_build::resume_failure_is_permanent(error) {
+                tracing::warn!(
+                    job = %job.job_id(),
+                    %error,
+                    "resumed search index build failed on its checkpoint; discarding the job"
+                );
+                crate::search_build::record_resume(
+                    job.kind,
+                    crate::search_build::ResumeOutcome::Discarded,
+                );
+                if let Some(progress) = &progress {
+                    progress.take_durable_jobs();
+                }
+                job.discard().await;
+            }
+        }
+        built.extend(result?);
     }
 
     if let Some(progress) = &progress {
@@ -4107,6 +4233,16 @@ fn winner_hasher(selection: &SearchCompactionSelection) -> Xxh3 {
     digest
 }
 
+/// The winner digest a build continues with after a checkpoint whose
+/// digest was `prefix` (the digest is chained at every checkpoint, so a
+/// resumed build and the uninterrupted one agree).
+fn chained_winner_hasher(selection: &SearchCompactionSelection, prefix: u64) -> Xxh3 {
+    let mut digest = winner_hasher(selection);
+    digest.update(b"NamiDB/SearchLsmBaseWinner/chain");
+    digest.update(&prefix.to_le_bytes());
+    digest
+}
+
 fn update_winner_digest(
     digest: &mut Xxh3,
     node_id: [u8; 16],
@@ -4464,6 +4600,312 @@ fn finish_vector_base(
     }))
 }
 
+/// A base build's checkpoint session and, when it resumes a job, what its
+/// builder restarts from.
+struct CheckpointSetup {
+    session: crate::search_build::CheckpointSession,
+    resume: Option<TextResume>,
+    memory_budget_bytes: usize,
+}
+
+/// The durable part of a resumed full-text base build: its document stream
+/// (downloaded and verified) and its runs (read back remotely).
+struct TextResume {
+    documents: std::fs::File,
+    runs: Vec<(crate::sst::text::run_merge::RemoteRun, u64)>,
+}
+
+impl CheckpointSetup {
+    /// Planned Nodes SSTs a resumed scan never needs: every key at or below
+    /// the checkpoint's last observed node id (all of them once the scan
+    /// completed).
+    fn skipped_sources(&self, plan: &[SearchNodeSourcePlan]) -> Result<Vec<bool>> {
+        if !self.session.resumed {
+            return Ok(vec![false; plan.len()]);
+        }
+        if self.session.state.scan_complete {
+            return Ok(vec![true; plan.len()]);
+        }
+        let after = self.session.state.resume_after_id()?;
+        Ok(plan
+            .iter()
+            .map(|entry| after.is_some_and(|after| entry.max_key <= after))
+            .collect())
+    }
+}
+
+/// Whether a durable job is the build `template` describes (same index,
+/// generation, signatures, basis and selection).
+#[cfg(feature = "text-index")]
+fn same_build(
+    template: &crate::search_build::BuildCheckpoint,
+    durable: &crate::search_build::BuildCheckpoint,
+) -> bool {
+    template.job_id == durable.job_id
+        && template.kind == durable.kind
+        && template.index == durable.index
+        && template.generation_id == durable.generation_id
+        && template.source_signature == durable.source_signature
+        && template.build_signature == durable.build_signature
+        && template.status == durable.status
+        && template.basis_version == durable.basis_version
+        && template.basis_segment_ids == durable.basis_segment_ids
+        && template.selected_event_ranges == durable.selected_event_ranges
+        && template.coverage_digest == durable.coverage_digest
+}
+
+/// Prepare the checkpoint session of the one full-text base `selection` this
+/// pass scans: continue `request.resume` when it is this exact build and its
+/// objects are intact, otherwise start a fresh job (deleting any leftover of
+/// the same key). `Err` only for a transient store failure or a job owned by
+/// a newer writer.
+#[cfg(feature = "text-index")]
+async fn open_checkpoint_session(
+    store: Arc<dyn ObjectStore>,
+    paths: &NamespacePaths,
+    manifest: &Manifest,
+    selection: &SearchCompactionSelection,
+    request: BuildCheckpointRequest,
+    progress: SearchBuildHold,
+) -> Result<Option<CheckpointSetup>> {
+    use crate::search_build::{
+        discard_job, job_id, list_job_objects, record_resume, BuildCheckpoint, CheckpointSession,
+        ResumeOutcome, TextBuilderCounters, CHECKPOINT_FORMAT,
+    };
+    let state = &selection.captured_state;
+    let source_signature = request
+        .source_signature
+        .clone()
+        .unwrap_or_else(|| state.catalog_signature.clone());
+    let job = job_id(
+        request.kind,
+        &state.index_name,
+        state.generation_id,
+        &source_signature,
+    );
+    let memory_budget_bytes = shared_build_memory(
+        super::per_collector_index_build_memory_bytes(1)?
+            .ok_or_else(|| Error::invariant("Search-LSM compaction has no build memory share"))?,
+    );
+    let now = Utc::now();
+    let template = BuildCheckpoint {
+        format: CHECKPOINT_FORMAT,
+        job_id: job.clone(),
+        kind: request.kind,
+        seq: 0,
+        writer_epoch: request.writer_epoch,
+        index: state.index_name.clone(),
+        generation_id: state.generation_id,
+        source_signature,
+        build_signature: state.catalog_signature.clone(),
+        status: state.status,
+        basis_version: manifest.version,
+        basis_segment_ids: selection.selected_ids().collect(),
+        selected_event_ranges: selection
+            .selected_event_ranges
+            .iter()
+            .map(|range| [range.start, range.end])
+            .collect(),
+        coverage_digest: selection.captured_coverage_digest,
+        sst_id: Uuid::now_v7(),
+        memory_budget_bytes: memory_budget_bytes as u64,
+        resume_after: None,
+        rows_scanned: 0,
+        scan_complete: false,
+        live_rows: 0,
+        live_total_len: 0,
+        winner_digest_prefix: 0,
+        builder: TextBuilderCounters::default(),
+        runs: Vec::new(),
+        docs: Vec::new(),
+        docs_len: 0,
+        attempts: 0,
+        rows_at_last_attempt: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let handle = tokio::runtime::Handle::current();
+    if let Some(durable) = request.resume.clone() {
+        if durable.writer_epoch > request.writer_epoch {
+            return Err(Error::precondition(format!(
+                "search build job {job} belongs to a newer writer (epoch {} > {})",
+                durable.writer_epoch, request.writer_epoch
+            )));
+        }
+        let verdict = if !same_build(&template, &durable) {
+            Err((
+                "the checkpoint describes another basis or selection",
+                ResumeOutcome::Discarded,
+            ))
+        } else if durable.attempts >= request.config.max_resumes
+            && durable.rows_scanned <= durable.rows_at_last_attempt
+        {
+            Err((
+                "resumed repeatedly without progress",
+                ResumeOutcome::CrashLoop,
+            ))
+        } else {
+            match load_text_resume(&store, paths, &durable, &handle).await? {
+                Some(resume) => Ok(resume),
+                None => Err((
+                    "a checkpointed object is missing or corrupt",
+                    ResumeOutcome::Discarded,
+                )),
+            }
+        };
+        match verdict {
+            Ok(resume) => {
+                let memory_budget_bytes =
+                    usize::try_from(durable.memory_budget_bytes).map_err(|_| {
+                        Error::invariant("build checkpoint memory budget exceeds usize")
+                    })?;
+                let mut session = CheckpointSession::new(
+                    store.clone(),
+                    paths.clone(),
+                    handle,
+                    request.config,
+                    durable,
+                    true,
+                );
+                session.ensure_lease_async().await?;
+                session.claim(request.writer_epoch).await?;
+                session.progress = progress.clone();
+                if let Some(progress) = &progress {
+                    progress.resumed_at(session.state.rows_scanned);
+                    if let Some(job) = session.durable_job() {
+                        progress.attach_durable_job(job);
+                    }
+                }
+                record_resume(request.kind, ResumeOutcome::Resumed);
+                tracing::info!(
+                    index = %session.state.index,
+                    job = %session.state.job_id,
+                    kind = request.kind.label(),
+                    basis_version = session.state.basis_version,
+                    rows_scanned = session.state.rows_scanned,
+                    scan_complete = session.state.scan_complete,
+                    runs = session.state.runs.len(),
+                    attempt = session.state.attempts,
+                    "resuming search index base build from its checkpoint"
+                );
+                return Ok(Some(CheckpointSetup {
+                    session,
+                    resume: Some(resume),
+                    memory_budget_bytes,
+                }));
+            }
+            Err((reason, outcome)) => {
+                tracing::warn!(
+                    index = %state.index_name,
+                    job = %job,
+                    reason,
+                    "discarding search index build checkpoint; building from scratch"
+                );
+                record_resume(request.kind, outcome);
+            }
+        }
+    }
+    // A fresh build supersedes whatever an earlier process left under this
+    // job id (a stale or abandoned job).
+    if !list_job_objects(store.as_ref(), paths, &job)
+        .await?
+        .is_empty()
+    {
+        discard_job(store.as_ref(), paths, &job).await?;
+    }
+    let mut session = CheckpointSession::new(
+        store,
+        paths.clone(),
+        handle,
+        request.config,
+        template,
+        false,
+    );
+    session.progress = progress;
+    Ok(Some(CheckpointSetup {
+        session,
+        resume: None,
+        memory_budget_bytes,
+    }))
+}
+
+/// Verify a durable job's objects and download its document stream: the
+/// basis lease is live at the basis version, every run chunk has its
+/// recorded length, every document chunk its length and digest. `None` when
+/// something is missing or wrong (the job is then discarded).
+#[cfg(feature = "text-index")]
+async fn load_text_resume(
+    store: &Arc<dyn ObjectStore>,
+    paths: &NamespacePaths,
+    durable: &crate::search_build::BuildCheckpoint,
+    handle: &tokio::runtime::Handle,
+) -> Result<Option<TextResume>> {
+    use std::io::Write as _;
+    let job = durable.job_id.as_str();
+    let lease =
+        crate::pin::RetentionPin::read_live_lease(store.as_ref(), &paths.build_pin_object(job))
+            .await?;
+    if lease.is_none_or(|lease| lease.version != durable.basis_version) {
+        return Ok(None);
+    }
+    // The lease keeps the basis closure; make sure it still exists (a lease
+    // that lapsed and came back could have let a sweep take it).
+    match crate::manifest::ManifestStore::new(store.clone(), paths.clone())
+        .load_manifest_at(durable.basis_version)
+        .await
+    {
+        Ok(_) => {}
+        Err(Error::ManifestNotFound(_)) => return Ok(None),
+        Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut runs = Vec::with_capacity(durable.runs.len());
+    for chunk in &durable.runs {
+        let path = paths.build_chunk(job, &chunk.name);
+        match store.head(&path).await {
+            Ok(meta) if meta.size == chunk.len => {}
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(Error::ObjectStore(error)),
+        }
+        runs.push((
+            crate::sst::text::run_merge::RemoteRun {
+                store: store.clone(),
+                path,
+                len: chunk.len,
+                handle: handle.clone(),
+            },
+            chunk.xxh3,
+        ));
+    }
+    let spool = crate::sst::text::v4::TextV4ExternalBuildConfig::from_env(
+        crate::sst::text::v4::TextV4BuildOptions::default(),
+    )?
+    .spool_directory;
+    let mut documents = match spool {
+        Some(directory) => tempfile::tempfile_in(directory)?,
+        None => tempfile::tempfile()?,
+    };
+    let mut total = 0u64;
+    for chunk in &durable.docs {
+        let body = match store.get(&paths.build_chunk(job, &chunk.name)).await {
+            Ok(result) => result.bytes().await.map_err(Error::ObjectStore)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(Error::ObjectStore(error)),
+        };
+        if body.len() as u64 != chunk.len || xxhash_rust::xxh3::xxh3_64(&body) != chunk.xxh3 {
+            return Ok(None);
+        }
+        documents.write_all(&body)?;
+        total += chunk.len;
+    }
+    if total != durable.docs_len {
+        return Ok(None);
+    }
+    documents.flush()?;
+    std::io::Seek::rewind(&mut documents)?;
+    Ok(Some(TextResume { documents, runs }))
+}
+
 #[cfg(feature = "text-index")]
 struct TextBaseWork {
     selection: SearchCompactionSelection,
@@ -4527,6 +4969,131 @@ impl TextBaseWork {
             before: None,
             after: Some(payload),
         })
+    }
+
+    /// Make everything observed so far durable (see
+    /// [`crate::search_build`]): spill the sort buffer, upload the runs and
+    /// the new documents, write the next checkpoint. A failed upload or write
+    /// only skips this checkpoint; a lost job race aborts the build.
+    fn checkpoint(
+        &mut self,
+        session: &mut crate::search_build::CheckpointSession,
+        resume_after: Option<[u8; 16]>,
+        rows_scanned: u64,
+        scan_complete: bool,
+    ) -> Result<()> {
+        use crate::search_build::{node_hex, record_checkpoint, ChunkRef, TextBuilderCounters};
+        let kind = session.kind();
+        let index = self.descriptor.name.clone();
+        let job = session.state.job_id.clone();
+        let skipped = move |what: &str, error: &Error| {
+            tracing::warn!(
+                index = %index,
+                job = %job,
+                %error,
+                "search index build checkpoint skipped: {what}"
+            );
+            record_checkpoint(kind, false, 0);
+        };
+        self.builder.checkpoint_spill()?;
+        if let Err(error) = session.ensure_lease() {
+            skipped("basis lease", &error);
+            return Ok(());
+        }
+        let keep_local = !session.config.remote_runs;
+        for upload in self.builder.runs_to_upload()? {
+            let crate::sst::text::v4::RunUpload {
+                index,
+                file,
+                len,
+                payload_xxh3,
+            } = upload;
+            match session.upload_file(file, len, payload_xxh3, "run") {
+                Ok(chunk) => {
+                    let remote = crate::sst::text::run_merge::RemoteRun {
+                        store: session.store.clone(),
+                        path: session.chunk_path(&chunk.name),
+                        len: chunk.len,
+                        handle: session.handle.clone(),
+                    };
+                    self.builder
+                        .adopt_remote(index, remote, payload_xxh3, keep_local)?;
+                }
+                Err(error) => {
+                    skipped("run upload", &error);
+                    return Ok(());
+                }
+            }
+        }
+        let previous_docs = session.state.docs_len;
+        let (documents, docs_len, docs_xxh3) = self.builder.copy_documents(previous_docs)?;
+        let mut docs = session.state.docs.clone();
+        if docs_len > 0 {
+            match session.upload_file(documents, docs_len, docs_xxh3, "docs") {
+                Ok(chunk) => docs.push(chunk),
+                Err(error) => {
+                    skipped("document upload", &error);
+                    return Ok(());
+                }
+            }
+        }
+        let runs = self
+            .builder
+            .durable_runs()
+            .ok_or_else(|| Error::invariant("checkpointed text base run has no durable copy"))?
+            .into_iter()
+            .map(|(remote, xxh3)| {
+                remote
+                    .path
+                    .filename()
+                    .map(|name| ChunkRef {
+                        name: name.to_owned(),
+                        len: remote.len,
+                        xxh3,
+                    })
+                    .ok_or_else(|| Error::invariant("checkpointed run path has no file name"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let counters = self.builder.base_counters();
+        let prefix = self.digest.digest();
+        let mut next = session.state.clone();
+        next.resume_after = resume_after.map(node_hex);
+        next.rows_scanned = rows_scanned;
+        next.scan_complete = scan_complete;
+        next.live_rows = self.live_rows;
+        next.live_total_len = self.live_total_len;
+        next.winner_digest_prefix = prefix;
+        next.builder = TextBuilderCounters {
+            live_count: counters.live_count,
+            min_lsn: counters.min_lsn,
+            max_lsn: counters.max_lsn,
+            total_len: counters.total_len,
+            last_node_id: counters.last_node_id.map(node_hex),
+        };
+        next.runs = runs;
+        next.docs = docs;
+        next.docs_len = previous_docs + docs_len;
+        match session.commit(next) {
+            Ok(()) => {
+                self.digest = chained_winner_hasher(&self.selection, prefix);
+                tracing::info!(
+                    index = %self.descriptor.name,
+                    job = %session.state.job_id,
+                    seq = session.state.seq,
+                    rows_scanned,
+                    live_rows = self.live_rows,
+                    runs = session.state.runs.len(),
+                    scan_complete,
+                    "search index build checkpoint written"
+                );
+                Ok(())
+            }
+            Err(error @ Error::Precondition(_)) => Err(error),
+            Err(error) => {
+                skipped("checkpoint write", &error);
+                Ok(())
+            }
+        }
     }
 
     fn finish(self, input_bytes: u64, started: Instant) -> Result<Option<BuiltSearchCompaction>> {
@@ -4648,11 +5215,51 @@ impl TextBaseWork {
     }
 }
 
+/// At a node-id boundary of the corpus merge (every version of `last_id`
+/// consumed): checkpoint the full-text base build when one is due, or always
+/// at the end of the scan (`scan_complete`).
+#[cfg(feature = "text-index")]
+fn checkpoint_at_boundary(
+    checkpoint: &mut Option<CheckpointSetup>,
+    works: &mut [SearchBuildWork],
+    last_id: Option<[u8; 16]>,
+    rows_scanned: u64,
+    scan_complete: bool,
+) -> Result<()> {
+    #[allow(irrefutable_let_patterns)]
+    let (Some(setup), Some(SearchBuildWork::Text(work))) = (checkpoint.as_mut(), works.first_mut()) else {
+        return Ok(());
+    };
+    if last_id.is_some() && setup.session.stop_requested() {
+        return Err(Error::Cancelled);
+    }
+    if scan_complete {
+        return work.checkpoint(&mut setup.session, last_id, rows_scanned, true);
+    }
+    if last_id.is_some() && setup.session.due(work.builder.pending_run_bytes()) {
+        work.checkpoint(&mut setup.session, last_id, rows_scanned, false)?;
+    }
+    setup.session.observed_id();
+    Ok(())
+}
+
+#[cfg(all(feature = "vector-index", not(feature = "text-index")))]
+fn checkpoint_at_boundary(
+    _checkpoint: &mut Option<CheckpointSetup>,
+    _works: &mut [SearchBuildWork],
+    _last_id: Option<[u8; 16]>,
+    _rows_scanned: u64,
+    _scan_complete: bool,
+) -> Result<()> {
+    Ok(())
+}
+
 fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[allow(clippy::too_many_arguments)]
 fn build_search_compactions_blocking(
     manifest: &Manifest,
     selections: Vec<SearchCompactionSelection>,
@@ -4661,11 +5268,19 @@ fn build_search_compactions_blocking(
     input_bytes: u64,
     started: Instant,
     progress: &crate::search_progress::BuildGuard,
+    mut checkpoint: Option<CheckpointSetup>,
+    skip: Vec<bool>,
 ) -> Result<Vec<BuiltSearchCompaction>> {
-    let per_builder_memory = shared_build_memory(
-        super::per_collector_index_build_memory_bytes(selections.len())?
-            .ok_or_else(|| Error::invariant("Search-LSM compaction has no build memory share"))?,
-    );
+    let per_builder_memory = match &checkpoint {
+        // A checkpointed build keeps the budget it started with: it shapes
+        // the artifact's block layout.
+        Some(setup) => setup.memory_budget_bytes,
+        None => shared_build_memory(
+            super::per_collector_index_build_memory_bytes(selections.len())?.ok_or_else(|| {
+                Error::invariant("Search-LSM compaction has no build memory share")
+            })?,
+        ),
+    };
     let mut works = Vec::with_capacity(selections.len());
     for selection in selections {
         match selection.captured_state.kind {
@@ -4724,22 +5339,73 @@ fn build_search_compactions_blocking(
                     };
                     let filters =
                         crate::search_lsm::text_native_filter_properties(manifest, descriptor);
-                    let sst_id = Uuid::now_v7();
+                    // A checkpointed build names its output up front: the id
+                    // is inside the artifact, and a resume must reproduce it.
+                    let sst_id = checkpoint
+                        .as_ref()
+                        .map(|setup| setup.session.state.sst_id)
+                        .unwrap_or_else(Uuid::now_v7);
                     let mut config = crate::sst::text::v4::TextV4ExternalBuildConfig::from_env(
                         crate::sst::text::v4::TextV4BuildOptions::default(),
                     )?;
                     config.memory_budget_bytes = per_builder_memory;
-                    let builder = crate::sst::text::v4::TextV4ExternalBuilder::with_config_base(
-                        &selection.captured_state,
-                        crate::sst::text::v4::TextV4BuildContext {
-                            analyzer: descriptor.effective_analyzer(),
-                            sst_id,
-                            event_ranges: selection.selected_event_ranges.clone(),
-                            complete_filter_properties: filters.clone(),
-                        },
-                        config,
-                    )?;
-                    let digest = winner_hasher(&selection);
+                    let context = crate::sst::text::v4::TextV4BuildContext {
+                        analyzer: descriptor.effective_analyzer(),
+                        sst_id,
+                        event_ranges: selection.selected_event_ranges.clone(),
+                        complete_filter_properties: filters.clone(),
+                    };
+                    let resume = checkpoint.as_mut().and_then(|setup| {
+                        setup
+                            .resume
+                            .take()
+                            .map(|resume| (resume, setup.session.state.clone()))
+                    });
+                    let (builder, digest, live_rows, live_total_len) = match resume {
+                        Some((resume, state)) => {
+                            let TextResume {
+                                mut documents,
+                                runs,
+                            } = resume;
+                            let expected = crate::sst::text::v4::TextV4BaseCounters {
+                                live_count: state.builder.live_count,
+                                min_lsn: state.builder.min_lsn,
+                                max_lsn: state.builder.max_lsn,
+                                total_len: state.builder.total_len,
+                                last_node_id: state
+                                    .builder
+                                    .last_node_id
+                                    .as_deref()
+                                    .map(crate::search_build::parse_node_hex)
+                                    .transpose()?,
+                            };
+                            let builder = crate::sst::text::v4::TextV4ExternalBuilder::resume_base(
+                                &selection.captured_state,
+                                context,
+                                config,
+                                runs,
+                                &mut documents,
+                                state.docs_len,
+                                expected,
+                            )?;
+                            (
+                                builder,
+                                chained_winner_hasher(&selection, state.winner_digest_prefix),
+                                state.live_rows,
+                                state.live_total_len,
+                            )
+                        }
+                        None => (
+                            crate::sst::text::v4::TextV4ExternalBuilder::with_config_base(
+                                &selection.captured_state,
+                                context,
+                                config,
+                            )?,
+                            winner_hasher(&selection),
+                            0,
+                            0,
+                        ),
+                    };
                     works.push(SearchBuildWork::Text(TextBaseWork {
                         label_id: manifest
                             .label_dict
@@ -4750,8 +5416,8 @@ fn build_search_compactions_blocking(
                         builder,
                         selection,
                         digest,
-                        live_rows: 0,
-                        live_total_len: 0,
+                        live_rows,
+                        live_total_len,
                     }));
                 }
                 #[cfg(not(feature = "text-index"))]
@@ -4772,8 +5438,23 @@ fn build_search_compactions_blocking(
     let mut cursors: Vec<Option<SearchNodeCursor>> = (0..plan.len()).map(|_| None).collect();
     let mut unopened = BinaryHeap::with_capacity(plan.len());
     for (source, entry) in plan.iter().enumerate() {
-        unopened.push(Reverse((entry.min_key, source)));
+        if !skip.get(source).copied().unwrap_or(false) {
+            unopened.push(Reverse((entry.min_key, source)));
+        }
     }
+    // A resumed scan consumes the versions of every node id up to the one
+    // its checkpoint observed last without observing them again.
+    let resume_after = match &checkpoint {
+        Some(setup) if setup.session.resumed => setup.session.state.resume_after_id()?,
+        _ => None,
+    };
+    let mut rows_scanned = checkpoint
+        .as_ref()
+        .filter(|setup| setup.session.resumed)
+        .map_or(0, |setup| setup.session.state.rows_scanned);
+    let scan_already_complete = checkpoint
+        .as_ref()
+        .is_some_and(|setup| setup.session.resumed && setup.session.state.scan_complete);
     let mut resident_input_bytes = 0u64;
     let mut peak_resident_input_bytes = 0u64;
     let mut heap: BinaryHeap<Reverse<super::NodeHeapEntry>> = BinaryHeap::with_capacity(plan.len());
@@ -4828,12 +5509,20 @@ fn build_search_compactions_blocking(
             break;
         };
         crate::background::pace();
-        progress.scanned(1);
+        let consumed = resume_after.is_some_and(|after| entry.id <= after);
+        if !consumed && last_id != Some(entry.id) {
+            // Every version of `last_id` is consumed: a clean boundary.
+            checkpoint_at_boundary(&mut checkpoint, &mut works, last_id, rows_scanned, false)?;
+        }
+        if !consumed {
+            rows_scanned = rows_scanned.saturating_add(1);
+            progress.scanned(1);
+        }
         let exhausted = {
             let source = cursors[entry.src]
                 .as_mut()
                 .ok_or_else(|| Error::invariant("Search-LSM merge popped an inactive source"))?;
-            if last_id != Some(entry.id) {
+            if !consumed && last_id != Some(entry.id) {
                 last_id = Some(entry.id);
                 let (row, record) = source.cursor.materialize_current(&source.label_def)?;
                 let record = if matches!(row.op, MemOp::Tombstone) {
@@ -4864,6 +5553,21 @@ fn build_search_compactions_blocking(
         }
     }
 
+    // A long build (one that already checkpointed) also checkpoints the end
+    // of its scan, so a stop during the final merge or the upload resumes
+    // with only those left. A short one finishes as it always did.
+    if checkpoint
+        .as_ref()
+        .is_some_and(|setup| setup.session.durable && !scan_already_complete)
+    {
+        checkpoint_at_boundary(
+            &mut checkpoint,
+            &mut works,
+            last_id.or(resume_after),
+            rows_scanned,
+            true,
+        )?;
+    }
     progress.scan_finished();
     let mut finished = works
         .into_iter()
@@ -4876,6 +5580,7 @@ fn build_search_compactions_blocking(
 }
 
 #[cfg(not(any(feature = "vector-index", feature = "text-index")))]
+#[allow(clippy::too_many_arguments)]
 fn build_search_compactions_blocking(
     _manifest: &Manifest,
     selections: Vec<SearchCompactionSelection>,
@@ -4884,6 +5589,8 @@ fn build_search_compactions_blocking(
     _input_bytes: u64,
     _started: Instant,
     _progress: &crate::search_progress::BuildGuard,
+    _checkpoint: Option<CheckpointSetup>,
+    _skip: Vec<bool>,
 ) -> Result<Vec<BuiltSearchCompaction>> {
     if selections.is_empty() {
         Ok(Vec::new())
