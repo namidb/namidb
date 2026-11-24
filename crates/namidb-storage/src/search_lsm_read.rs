@@ -1340,6 +1340,42 @@ async fn reconcile_vector_candidates(
     Ok(Some(accepted))
 }
 
+/// Whether every segment of `generation` applies every one of `groups`
+/// natively: each value has a native filter form and each property is a
+/// complete filter property of every segment. The same rule
+/// [`vector_search_where`] answers `Unsupported` by, decided from metadata.
+#[cfg(feature = "vector-index")]
+fn vector_generation_supports_groups(
+    generation: &OpenedVectorGeneration,
+    groups: &[(String, Vec<Value>)],
+) -> bool {
+    canonical_search_filter_groups(groups).is_some()
+        && groups.iter().all(|(property, _)| {
+            generation
+                .segments
+                .iter()
+                .all(|segment| segment.supports_filter_property(property))
+        })
+}
+
+/// [`vector_generation_supports_groups`] for the active generation of
+/// `index_name`, opening it the way a search would (segment readers are
+/// cached, so a warm process reads nothing).
+#[cfg(feature = "vector-index")]
+pub(super) async fn vector_filter_groups_native(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    groups: &[(String, Vec<Value>)],
+) -> Result<ActiveSearch<bool>> {
+    Ok(match open_vector_generation(snapshot, index_name).await? {
+        ActiveSearch::NotActive => ActiveSearch::NotActive,
+        ActiveSearch::Unavailable => ActiveSearch::Unavailable,
+        ActiveSearch::Ready(generation) => {
+            ActiveSearch::Ready(vector_generation_supports_groups(&generation, groups))
+        }
+    })
+}
+
 #[cfg(feature = "vector-index")]
 pub(super) async fn vector_search(
     snapshot: &Snapshot<'_>,
@@ -1386,12 +1422,7 @@ pub(super) async fn vector_search_where(
             CoordinatedVectorFilterResult::Unsupported,
         ));
     };
-    if groups.iter().any(|(property, _)| {
-        generation
-            .segments
-            .iter()
-            .any(|segment| !segment.supports_filter_property(property))
-    }) {
+    if !vector_generation_supports_groups(&generation, groups) {
         return Ok(ActiveSearch::Ready(
             CoordinatedVectorFilterResult::Unsupported,
         ));

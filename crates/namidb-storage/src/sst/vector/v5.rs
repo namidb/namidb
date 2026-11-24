@@ -745,6 +745,15 @@ impl VectorV5Reader {
             .is_ok()
     }
 
+    /// Whether a search applies every one of `groups` natively, before
+    /// `k`: each property is a filter property of this body and each value
+    /// a String or Bool equality. Decided from the footer alone; the
+    /// `applied_filter_groups` a search would report equals `groups.len()`
+    /// exactly when this is `true`.
+    pub fn supports_filter_groups(&self, groups: &[(String, Vec<Value>)]) -> bool {
+        prepare_groups(&self.footer.filter_properties, groups).len() == groups.len()
+    }
+
     pub fn node_id_bounds(&self) -> ([u8; 16], [u8; 16]) {
         (self.footer.min_node_id, self.footer.max_node_id)
     }

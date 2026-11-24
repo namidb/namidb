@@ -10708,6 +10708,82 @@ impl<'mt> Snapshot<'mt> {
         }))
     }
 
+    /// Whether a filtered search of `index_name` would apply every one of
+    /// `groups` natively (before `k`, from the index's own filter postings),
+    /// decided from metadata only: segment footers or the base footer, which
+    /// a warm process already holds, so it reads nothing a first probe would
+    /// not. `Some(true)` for no groups; `Some(false)` when any group is not a
+    /// String/Bool equality or any segment lacks one of the properties (a
+    /// [`Self::try_vector_search_filter_groups`] of them would answer
+    /// [`VectorFilterSearch::Unsupported`], a legacy V5 base only after a
+    /// whole probe); `None` when the index is unavailable, and the caller
+    /// keeps whatever route it would take without the answer.
+    #[cfg(feature = "vector-index")]
+    pub async fn vector_filter_groups_native(
+        &self,
+        index_name: &str,
+        groups: &[(String, Vec<Value>)],
+    ) -> Result<Option<bool>> {
+        if groups.is_empty() {
+            return Ok(Some(true));
+        }
+        match search_lsm_read::vector_filter_groups_native(self, index_name, groups).await? {
+            search_lsm_read::ActiveSearch::Ready(native) => return Ok(Some(native)),
+            search_lsm_read::ActiveSearch::Unavailable => return Ok(None),
+            search_lsm_read::ActiveSearch::NotActive => {}
+        }
+        let Some(selected) = self
+            .select_search_base(SearchLsmKind::Vector, index_name)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let desc = &self.manifest.manifest.ssts[selected.descriptor_index];
+        let Some(idx) = self.fetch_vector_search_index(desc).await? else {
+            return Ok(None);
+        };
+        if selected
+            .active_segment
+            .as_ref()
+            .is_some_and(|segment| !active_vector_base_matches(&idx, desc, segment))
+        {
+            return Ok(None);
+        }
+        Ok(Some(match idx {
+            VectorSearchIndex::Ranged(reader) => reader.supports_filter_groups(groups),
+            VectorSearchIndex::Legacy(graph) => graph.supports_filter_groups(groups),
+        }))
+    }
+
+    /// Whether every score the vector index `index_name` returns is the
+    /// exact full-precision score (the one a flat scan computes), so a
+    /// caller need not re-score its hits from the stored vectors. True for
+    /// a Search-LSM generation (a `NAMIVG05` base re-ranks with its stored
+    /// f32 rows, VG6 deltas score exactly) and for a `NAMIVG05` body served
+    /// alone, whatever the descriptor's `quantization` says (no builder
+    /// quantizes the returned scores); false for a legacy graph body and
+    /// whenever the index cannot be opened (the caller keeps re-scoring).
+    #[cfg(feature = "vector-index")]
+    pub async fn vector_scores_exact(&self, index_name: &str) -> Result<bool> {
+        if matches!(
+            select_search_read_plan(&self.manifest.manifest, SearchLsmKind::Vector, index_name),
+            SearchReadPlan::ActiveSegments { .. }
+        ) {
+            return Ok(true);
+        }
+        let Some(selected) = self
+            .select_search_base(SearchLsmKind::Vector, index_name)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let desc = &self.manifest.manifest.ssts[selected.descriptor_index];
+        Ok(matches!(
+            self.fetch_vector_search_index(desc).await?,
+            Some(VectorSearchIndex::Ranged(_))
+        ))
+    }
+
     /// Warm what a namespace's first queries would otherwise fetch one round
     /// trip at a time: the Parquet footers of up to
     /// [`PREFETCH_NODE_SST_LIMIT`] node SSTs (row-group indexes for id
