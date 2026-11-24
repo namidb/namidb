@@ -344,6 +344,43 @@ pub struct NodeView {
     pub schema_version: u64,
 }
 
+/// Test override of `NAMIDB_EXISTENCE_PROBE_MAX_LABELS`: 0 = none (read
+/// the environment), otherwise the hard cap plus one.
+static EXISTENCE_PROBE_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn existence_probe_cap_override() -> Option<Option<usize>> {
+    match EXISTENCE_PROBE_CAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(Some(n - 1)),
+    }
+}
+
+/// Existence proofs (disjoint node SSTs) that probed past the 3.5.4 cap of
+/// 8 labels in one descriptor, which 3.5.4 answered by hydrating every id.
+static EXISTENCE_PROOFS_WIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Ids a wide-schema existence proof left to the batched point reader.
+static EXISTENCE_PROOF_POINT_IDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `(wide-schema proofs, ids settled by a point read)` since process start.
+pub fn existence_proof_counters() -> (u64, u64) {
+    (
+        EXISTENCE_PROOFS_WIDE.load(std::sync::atomic::Ordering::Relaxed),
+        EXISTENCE_PROOF_POINT_IDS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Force the 3.5.4 hard label cap of the endpoint existence proof
+/// (`Some(8)` is the 3.5.4 behaviour) or clear the override (`None`).
+/// Process-wide; for differential tests.
+pub fn set_existence_probe_max_labels_for_tests(cap: Option<usize>) {
+    EXISTENCE_PROBE_CAP_OVERRIDE.store(
+        cap.map_or(0, |cap| cap.saturating_add(1)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Result of probing native metadata postings inside a vector `.vg`.
 ///
 /// `Unsupported` is not an empty result: it means the body predates v4 or none
@@ -4523,9 +4560,31 @@ impl<'mt> Snapshot<'mt> {
         Ok(result)
     }
 
-    /// Past this many labels in one descriptor, an existence proof costs
-    /// more probes than the row read it is avoiding.
-    const EXISTENCE_PROBE_MAX_LABELS: usize = 8;
+    /// Labels probed for every id of a descriptor before the wide-schema
+    /// budget below is consulted.
+    const EXISTENCE_PROBE_FIRST_LABELS: usize = 8;
+
+    /// A descriptor with more labels than this whose first
+    /// [`Self::EXISTENCE_PROBE_FIRST_LABELS`] (most populated) labels left
+    /// over a quarter of its ids unproved resolves those ids with one
+    /// batched point read instead of probing the long tail of labels.
+    const EXISTENCE_PROBE_SOFT_LABELS: usize = 64;
+
+    /// `NAMIDB_EXISTENCE_PROBE_MAX_LABELS=<n>` restores the 3.5.4 hard cap:
+    /// a descriptor holding more than `n` labels declines the whole proof
+    /// (3.5.4 used 8). Unset, the proof probes labels by population and
+    /// settles ids as it goes (see [`Self::try_batch_nodes_exist`]).
+    fn existence_probe_hard_cap() -> Option<usize> {
+        static VALUE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(cap) = existence_probe_cap_override() {
+            return cap;
+        }
+        *VALUE.get_or_init(|| {
+            std::env::var("NAMIDB_EXISTENCE_PROBE_MAX_LABELS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+        })
+    }
 
     /// Prove that each id names a LIVE node, without decoding its row.
     ///
@@ -4616,13 +4675,14 @@ impl<'mt> Snapshot<'mt> {
                 }
                 return Ok(None);
             }
-            // A wide-schema descriptor would turn one read into one probe per
-            // label; past that point hydrating is the cheaper answer.
-            if index.per_label_counts.len() > Self::EXISTENCE_PROBE_MAX_LABELS {
-                if let Some(cache) = &self.cache {
-                    cache.record_label_membership_fallback();
+            // 3.5.4 escape hatch: a hard label cap declines the whole proof.
+            if let Some(cap) = Self::existence_probe_hard_cap() {
+                if index.per_label_counts.len() > cap {
+                    if let Some(cache) = &self.cache {
+                        cache.record_label_membership_fallback();
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
             }
             let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), index.path);
             let source = match self
@@ -4638,12 +4698,38 @@ impl<'mt> Snapshot<'mt> {
                 }
                 Err(error) => return Err(error),
             };
-            let probe_ids = probes.iter().map(|(_, id)| *id).collect::<Vec<_>>();
-            let mut descriptor_matches = vec![false; probes.len()];
-            for (label_id, count) in &index.per_label_counts {
-                if *count == 0 {
-                    continue;
+            // Most populated labels first, and an id leaves the probe set at
+            // its first posting: the big labels settle most ids, so a wide
+            // schema costs probes only for the ids they leave (the same
+            // order the overlapping path below uses).
+            let mut labels: Vec<(u32, u64)> = index
+                .per_label_counts
+                .iter()
+                .copied()
+                .filter(|entry| entry.1 > 0)
+                .collect();
+            labels.sort_by_key(|(label_id, count)| (Reverse(*count), *label_id));
+            if labels.len() > Self::EXISTENCE_PROBE_FIRST_LABELS {
+                EXISTENCE_PROOFS_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let total = probes.len();
+            let mut unproved = probes;
+            let mut over_budget = false;
+            for (rank, (label_id, _)) in labels.iter().enumerate() {
+                if unproved.is_empty() {
+                    break;
                 }
+                if rank == Self::EXISTENCE_PROBE_FIRST_LABELS
+                    && labels.len() > Self::EXISTENCE_PROBE_SOFT_LABELS
+                    && unproved.len().saturating_mul(4) > total
+                {
+                    // The long tail of a very wide schema would cost one probe
+                    // per remaining label per id: settle the rest with one
+                    // batched read of the authoritative point reader.
+                    over_budget = true;
+                    break;
+                }
+                let probe_ids: Vec<[u8; 16]> = unproved.iter().map(|(_, id)| *id).collect();
                 let (matches, stats) =
                     match crate::sst::paged_index::batch_label_contains_from_source(
                         &source,
@@ -4666,21 +4752,39 @@ impl<'mt> Snapshot<'mt> {
                 if let Some(cache) = &self.cache {
                     cache.record_label_membership_probe(probe_ids.len(), stats);
                 }
-                if matches.len() != probes.len() || stats.index_entries != index.posting_count {
+                if matches.len() != probe_ids.len() || stats.index_entries != index.posting_count {
                     if let Some(cache) = &self.cache {
                         cache.record_label_membership_fallback();
                     }
                     return Ok(None);
                 }
-                for (combined, one_label) in descriptor_matches.iter_mut().zip(matches) {
-                    *combined |= one_label;
+                let mut still = Vec::with_capacity(unproved.len());
+                for ((position, id), found) in unproved.into_iter().zip(matches) {
+                    if found {
+                        output[position] = true;
+                    } else {
+                        still.push((position, id));
+                    }
                 }
-                if descriptor_matches.iter().all(|matched| *matched) {
-                    break;
-                }
+                unproved = still;
             }
-            for ((position, _), matched) in probes.into_iter().zip(descriptor_matches) {
-                output[position] = matched;
+            if over_budget && !unproved.is_empty() {
+                // Whatever the budget left: one batched authoritative read.
+                // With every label probed, an id with no posting stays
+                // `false` (absent or tombstoned), as before.
+                let point_ids: Vec<NodeId> = unproved
+                    .iter()
+                    .map(|(position, _)| ids[*position])
+                    .collect();
+                let views = Box::pin(self.batch_lookup_nodes("", &point_ids)).await?;
+                if let Some(cache) = &self.cache {
+                    cache.record_label_membership_point_reads(point_ids.len());
+                }
+                EXISTENCE_PROOF_POINT_IDS
+                    .fetch_add(point_ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                for ((position, _), view) in unproved.into_iter().zip(views) {
+                    output[position] = view.is_some();
+                }
             }
         }
         if let Some(cache) = &self.cache {

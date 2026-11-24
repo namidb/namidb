@@ -2070,6 +2070,28 @@ pub(crate) fn resolve_length(
     Ok(Some(crate::parser::RelationshipLength::fixed(min, max)))
 }
 
+/// Semi-join mode of an Expand (the build side of a decorrelated
+/// `[NOT] EXISTS`): per input row, emit only the first row that passes
+/// `filters` (the Filters stacked on the Expand, applied bottom-up), then
+/// stop that row's traversal. The join only reads keys bound below the
+/// Expand, so one surviving row per input row decides the same key set.
+pub(crate) struct SemiProbe<'a> {
+    filters: Vec<&'a Expression>,
+    params: &'a Params,
+}
+
+impl SemiProbe<'_> {
+    fn passes(&self, row: &Row) -> Result<bool, ExecError> {
+        for filter in &self.filters {
+            if evaluate(filter, row, self.params)?.as_bool() != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// [`execute_expand_projected`] binding whole target nodes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_expand(
     rows: Vec<Row>,
@@ -2090,6 +2112,57 @@ pub(crate) async fn execute_expand(
     skip_target_materialize: bool,
     cap: Option<usize>,
     endpoint_distinct: bool,
+) -> Result<Vec<Row>, ExecError> {
+    execute_expand_projected(
+        rows,
+        source,
+        edge_type,
+        direction,
+        rel_alias,
+        target_alias,
+        target_labels,
+        length,
+        optional,
+        back_reference,
+        shortest,
+        path_binding,
+        unique_rels,
+        snapshot,
+        edge_read_mode,
+        skip_target_materialize,
+        cap,
+        endpoint_distinct,
+        None,
+        None,
+    )
+    .await
+}
+
+/// One Expand over `rows`. `projection` lists the target properties the
+/// statement reads (`None` binds whole nodes); see
+/// `PlanRouting::target_projection`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_expand_projected(
+    rows: Vec<Row>,
+    source: &str,
+    edge_type: Option<&[String]>,
+    direction: RelationshipDirection,
+    rel_alias: Option<&str>,
+    target_alias: &str,
+    target_labels: &[String],
+    length: Option<crate::parser::RelationshipLength>,
+    optional: bool,
+    back_reference: bool,
+    shortest: crate::plan::ShortestMode,
+    path_binding: Option<&str>,
+    unique_rels: &[String],
+    snapshot: &Snapshot<'_>,
+    edge_read_mode: EdgeReadMode,
+    skip_target_materialize: bool,
+    cap: Option<usize>,
+    endpoint_distinct: bool,
+    projection: Option<&BTreeSet<String>>,
+    semi: Option<&SemiProbe<'_>>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
     let edge_types = resolve_edge_types(snapshot, edge_type);
@@ -2115,6 +2188,11 @@ pub(crate) async fn execute_expand(
     // pushed LIMIT budget (`cap`) exact: the capped prefix of a
     // globally-deduped stream is a prefix of the uncapped DISTINCT result.
     let mut emitted: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    // In-seed budget exit (3.6). Not for shortest-path modes, whose
+    // emission is decided per level.
+    let cap_exit = cap.is_some()
+        && shortest == crate::plan::ShortestMode::None
+        && crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::CapExit);
 
     // Seed-grouped shortest path (NDB-09 follow-up): consecutive seed rows
     // sharing a source (the CrossProduct's row-major (a, b) pairs) run ONE
@@ -2408,6 +2486,7 @@ pub(crate) async fn execute_expand(
             std::collections::HashSet::new();
         let hop_start = min.max(1);
         let _ = hop_start;
+        let mut cap_met = false;
         for hop in 1..=max {
             // A single seed's expansion can dwarf the whole result set (a
             // dense 6-hop enumeration is millions of walks), so the deadline
@@ -2718,7 +2797,7 @@ pub(crate) async fn execute_expand(
                                 // graph: fall back to the authoritative point
                                 // reader so a batch that under-reports can never
                                 // drop a real row.
-                                None => match scan_node_for_id(snapshot, target_id).await? {
+                                None => match expand_point_read(snapshot, target_id).await? {
                                     Some(v) => {
                                         let matches =
                                             target_labels.iter().all(|l| v.labels.contains(l));
@@ -2739,7 +2818,7 @@ pub(crate) async fn execute_expand(
                             if max > 1 {
                                 // Multi-hop: traverse through any existing node; the
                                 // far-end label gates only whether it is a result.
-                                match scan_node_for_id(snapshot, target_id).await? {
+                                match expand_point_read(snapshot, target_id).await? {
                                     Some(v) => {
                                         target_is_result =
                                             target_labels.iter().all(|l| v.labels.contains(l));
@@ -2751,6 +2830,7 @@ pub(crate) async fn execute_expand(
                                 // Single hop: the target IS the result, so a label
                                 // mismatch excludes the edge (no traversal beyond it).
                                 // Conjunctive multi-label: must carry EVERY label.
+                                crate::exec::graph_routes::record_expand_hydration(1);
                                 match snapshot.lookup_node(label, target_id).await? {
                                     Some(v)
                                         if target_labels.iter().all(|l| v.labels.contains(l)) =>
@@ -2761,7 +2841,7 @@ pub(crate) async fn execute_expand(
                                 }
                             }
                         } else {
-                            match scan_node_for_id(snapshot, target_id).await? {
+                            match expand_point_read(snapshot, target_id).await? {
                                 Some(v) => Some(v),
                                 None => continue,
                             }
@@ -2892,6 +2972,18 @@ pub(crate) async fn execute_expand(
                                 if shortest == crate::plan::ShortestMode::First {
                                     break 'wave_edges;
                                 }
+                                // A pushed-down budget met inside the seed:
+                                // emission within a seed is hop-major and
+                                // deterministic, so what is out is a prefix
+                                // of the uncapped stream. Stop here instead
+                                // of enumerating the rest of the
+                                // neighbourhood.
+                                if cap_exit
+                                    && cap.is_some_and(|c| out.len() + hop_results.len() >= c)
+                                {
+                                    cap_met = true;
+                                    break 'wave_edges;
+                                }
                             }
                         }
                     }
@@ -2909,6 +3001,10 @@ pub(crate) async fn execute_expand(
                     }
                 }
                 wave_size = wave_size.saturating_mul(2);
+            }
+            if cap_met {
+                crate::exec::graph_routes::record_cap_exit();
+                break;
             }
             // shortestPath: hit found this hop → don't extend the
             // frontier into hop+1.
@@ -2955,6 +3051,44 @@ pub(crate) async fn execute_expand(
         }
     }
     Ok(out)
+}
+
+/// Bind a hydrated node keeping only the properties in `keep` (all of them
+/// with `None`), counting what the projection left out.
+fn projected_node(view: namidb_storage::NodeView, keep: Option<&BTreeSet<String>>) -> RuntimeValue {
+    if let Some(keep) = keep {
+        record_projection(&view, keep);
+    }
+    RuntimeValue::Node(Box::new(NodeValue::from_owned_projected(view, keep)))
+}
+
+/// [`projected_node`] for a borrowed view (only the kept values are cloned).
+fn projected_node_ref(
+    view: &namidb_storage::NodeView,
+    keep: Option<&BTreeSet<String>>,
+) -> RuntimeValue {
+    if let Some(keep) = keep {
+        record_projection(view, keep);
+    }
+    RuntimeValue::Node(Box::new(NodeValue::from_view_projected(view, keep)))
+}
+
+fn record_projection(view: &namidb_storage::NodeView, keep: &BTreeSet<String>) {
+    let dropped = view
+        .properties
+        .keys()
+        .filter(|key| !keep.contains(*key))
+        .count();
+    crate::exec::graph_routes::record_projected_binding(dropped);
+}
+
+/// [`scan_node_for_id`] for one expansion endpoint, counted as a hydration.
+async fn expand_point_read(
+    snapshot: &Snapshot<'_>,
+    id: NodeId,
+) -> Result<Option<namidb_storage::NodeView>, ExecError> {
+    crate::exec::graph_routes::record_expand_hydration(1);
+    scan_node_for_id(snapshot, id).await
 }
 
 /// The row an OPTIONAL Expand emits for a seed with no match: the
@@ -11362,6 +11496,7 @@ pub(crate) async fn prepare_expand_targets(
                 ));
             }
             // Fail-closed: hydrate and let the per-edge loop decide.
+            crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
             let views = snapshot.batch_lookup_nodes("", unique_targets).await?;
             return Ok(ExpandTargets::Membership(
                 unique_targets
@@ -11378,6 +11513,7 @@ pub(crate) async fn prepare_expand_targets(
             Some(matches) => matches,
             None => {
                 let label = target_labels.first().map_or("", String::as_str);
+                crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
                 snapshot
                     .batch_lookup_nodes(label, unique_targets)
                     .await?
@@ -11458,6 +11594,7 @@ pub(crate) async fn prepare_expand_targets(
             candidates = &members;
         }
     }
+    crate::exec::graph_routes::record_expand_hydration(candidates.len());
     if !views_usable || candidates.len() > expand_target_view_budget() {
         let _ = snapshot.batch_lookup_nodes(label, candidates).await?;
         return Ok(ExpandTargets::Cold(rejected));

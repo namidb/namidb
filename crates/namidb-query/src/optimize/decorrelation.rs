@@ -65,7 +65,11 @@ fn try_convert_at_root(plan: LogicalPlan, _catalog: &StatsCatalog) -> LogicalPla
 
     let mut outer_labels = BTreeMap::new();
     collect_outer_labels(&input, &mut outer_labels);
-    let Some(Some(label)) = outer_labels.get(&x).cloned() else {
+    let Some(Some(label)) = outer_labels
+        .get(&x)
+        .cloned()
+        .filter(|label| label.as_deref() != Some(""))
+    else {
         return LogicalPlan::SemiApply {
             input,
             subplan,
@@ -154,7 +158,10 @@ fn collect_outer_labels(plan: &LogicalPlan, out: &mut BTreeMap<String, Option<St
             ..
         } => {
             collect_outer_labels(input, out);
-            out.insert(alias.clone(), Some(label.clone()));
+            // An empty label is the label-agnostic lookup sentinel, not a
+            // label: an inner scan of label "" would match nothing and turn
+            // every EXISTS false. The alias's label is unknown.
+            out.insert(alias.clone(), (!label.is_empty()).then(|| label.clone()));
         }
         LogicalPlan::Expand {
             input,

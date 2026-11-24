@@ -114,6 +114,47 @@ impl From<NodeView> for NodeValue {
     }
 }
 
+impl NodeValue {
+    /// A node value carrying only the properties in `keep` (all of them
+    /// with `None`). Id and labels are always whole. Only the kept values
+    /// are cloned and converted.
+    pub fn from_view_projected(view: &NodeView, keep: Option<&BTreeSet<String>>) -> Self {
+        match keep {
+            None => NodeValue::from(view.clone()),
+            Some(keep) => NodeValue {
+                id: view.id,
+                labels: view.labels.clone(),
+                properties: keep
+                    .iter()
+                    .filter_map(|key| {
+                        view.properties
+                            .get(key)
+                            .map(|value| (key.clone(), RuntimeValue::from(value.clone())))
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// [`Self::from_view_projected`] for an owned view: the kept values are
+    /// moved, the rest dropped unconverted.
+    pub fn from_owned_projected(view: NodeView, keep: Option<&BTreeSet<String>>) -> Self {
+        match keep {
+            None => NodeValue::from(view),
+            Some(keep) => NodeValue {
+                id: view.id,
+                labels: view.labels,
+                properties: view
+                    .properties
+                    .into_iter()
+                    .filter(|(key, _)| keep.contains(key))
+                    .map(|(key, value)| (key, RuntimeValue::from(value)))
+                    .collect(),
+            },
+        }
+    }
+}
+
 impl From<EdgeView> for RelValue {
     fn from(v: EdgeView) -> Self {
         RelValue {
