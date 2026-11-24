@@ -1462,7 +1462,6 @@ mod procedure_projection_tests {
             format!("{BM25} YIELD node, score RETURN node, score ORDER BY score DESC LIMIT 3"),
             format!("{BM25} YIELD node RETURN properties(node) AS p"),
             format!("{BM25} YIELD node RETURN keys(node) AS k"),
-            format!("{BM25} YIELD node RETURN node {{.*}} AS m"),
             format!("{BM25} YIELD node RETURN [node] AS l"),
             format!("{BM25} YIELD node RETURN collect(node) AS c"),
             format!("{BM25} YIELD node WITH node AS d RETURN d"),

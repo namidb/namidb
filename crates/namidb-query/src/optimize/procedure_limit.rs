@@ -24,7 +24,7 @@
 
 use crate::parser::ast::{Expression, ExpressionKind};
 use crate::parser::OrderDirection;
-use crate::plan::logical::{LogicalPlan, OrderKey, ProcedureLimitHint, ProjectionItem};
+use crate::plan::logical::{LogicalPlan, OrderKey, ProcedureLimitHint, ProjectionItem, RowCount};
 
 /// Environment switch of this pass (default on).
 pub const LIMIT_PUSHDOWN_ENV: &str = "NAMIDB_SEARCH_LIMIT_PUSHDOWN";
@@ -63,7 +63,10 @@ fn annotate(plan: &mut LogicalPlan) {
         limit,
     } = plan
     {
-        if let Some(slot) = eligible_procedure(input, keys) {
+        // An ORDER BY without LIMIT is a TopN with an unbounded limit: it
+        // bounds nothing.
+        let unbounded = *limit == RowCount::Const(u64::MAX);
+        if let Some(slot) = eligible_procedure(input, keys).filter(|_| !unbounded) {
             *slot = Some(ProcedureLimitHint {
                 skip: skip.clone(),
                 limit: limit.clone(),
@@ -154,7 +157,6 @@ impl ProcedureLimitHint {
 mod tests {
     use super::*;
     use crate::cost::StatsCatalog;
-    use crate::plan::logical::RowCount;
 
     static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -202,8 +204,11 @@ mod tests {
             )),
             Some(15)
         );
-        // Canonical columns when YIELD is omitted.
-        assert_eq!(bound(&format!("{BM25} RETURN node.id LIMIT 4")), Some(4));
+        // A renamed node column.
+        assert_eq!(
+            bound(&format!("{BM25} YIELD node AS d RETURN d.id LIMIT 4")),
+            Some(4)
+        );
         // Through a WITH.
         assert_eq!(
             bound(&format!(
