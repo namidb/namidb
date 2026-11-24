@@ -505,6 +505,7 @@ fn execute_operator<'a>(
             } => {
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
                 let mut keyed = Vec::with_capacity(input_rows.len());
                 for row in input_rows {
                     if let Some(node_id) = seek_node_id(&evaluate(id, &row, params)?) {
@@ -520,10 +521,7 @@ fn execute_operator<'a>(
                 for ((mut row, _), view) in keyed.into_iter().zip(found) {
                     guard.tick()?;
                     if let Some(view) = view {
-                        row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        row.set(alias.clone(), projected_node(view, keep));
                         out.push(row);
                     }
                 }
@@ -539,6 +537,7 @@ fn execute_operator<'a>(
             } => {
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
                 let mut out = Vec::new();
                 for row in input_rows {
                     let member_values = values
@@ -554,10 +553,7 @@ fn execute_operator<'a>(
                     .await?
                     {
                         let mut new_row = row.clone();
-                        new_row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        new_row.set(alias.clone(), projected_node(view, keep));
                         out.push(new_row);
                     }
                 }
@@ -574,6 +570,7 @@ fn execute_operator<'a>(
             } => {
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
 
                 if *multi && label.is_empty() {
                     // A label-agnostic correlated lookup may fan out across
@@ -632,10 +629,7 @@ fn execute_operator<'a>(
                         };
                         for view in matches {
                             let mut new_row = row.clone();
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                            );
+                            new_row.set(alias.clone(), projected_node(view, keep));
                             out.push(new_row);
                         }
                     }
@@ -700,10 +694,7 @@ fn execute_operator<'a>(
                         };
                         if let Some(view) = found {
                             let mut new_row = row;
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                            );
+                            new_row.set(alias.clone(), projected_node(view, keep));
                             out.push(new_row);
                         }
                     }
@@ -771,10 +762,7 @@ fn execute_operator<'a>(
                         };
                         for view in views {
                             let mut new_row = row.clone();
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                            );
+                            new_row.set(alias.clone(), projected_node(view, keep));
                             out.push(new_row);
                         }
                     } else if let Some(view) =
@@ -782,10 +770,7 @@ fn execute_operator<'a>(
                             .await?
                     {
                         let mut new_row = row;
-                        new_row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        new_row.set(alias.clone(), projected_node(view, keep));
                         out.push(new_row);
                     }
                 }
@@ -1213,7 +1198,7 @@ fn execute_operator<'a>(
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
                 let length = resolve_length(length, params)?;
-                execute_expand(
+                execute_expand_projected(
                     rows,
                     source,
                     edge_type.as_deref(),
@@ -1238,6 +1223,8 @@ fn execute_operator<'a>(
                     ),
                     None,
                     false,
+                    routing.target_projection(target_alias, path_binding.as_deref()),
+                    None,
                 )
                 .await
             }
@@ -1455,7 +1442,7 @@ fn execute_capped<'a>(
                             true,
                         ),
                     };
-                    let mut expanded = execute_expand(
+                    let mut expanded = execute_expand_projected(
                         fresh,
                         source,
                         edge_type.as_deref(),
@@ -1474,6 +1461,8 @@ fn execute_capped<'a>(
                         skip_target_materialize,
                         Some(cap - out.len()),
                         false,
+                        routing.target_projection(target_alias, path_binding.as_deref()),
+                        None,
                     )
                     .await?;
                     out.append(&mut expanded);
@@ -1500,6 +1489,7 @@ fn execute_capped<'a>(
                 // only the remaining prefix requested by the enclosing LIMIT.
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
                 let mut out = Vec::with_capacity(cap.min(input_rows.len()));
                 for row in input_rows {
                     if out.len() >= cap {
@@ -1517,10 +1507,7 @@ fn execute_capped<'a>(
                     .await?;
                     for view in views {
                         let mut new_row = row.clone();
-                        new_row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        new_row.set(alias.clone(), projected_node(view, keep));
                         out.push(new_row);
                     }
                 }
@@ -1989,7 +1976,7 @@ async fn try_execute_endpoint_distinct_project(
         return Ok(None);
     }
     let rows = execute_inner_with_routing(expand_input, snapshot, params, outer, routing).await?;
-    let expanded = execute_expand(
+    let expanded = execute_expand_projected(
         rows,
         source,
         edge_type.as_deref(),
@@ -2008,6 +1995,8 @@ async fn try_execute_endpoint_distinct_project(
         should_skip_target_materialize(routing, target_alias, None, resolved, false),
         cap,
         true,
+        routing.target_projection(target_alias, None),
+        None,
     )
     .await?;
     let mut expanded = expanded;
@@ -2815,7 +2804,7 @@ pub(crate) async fn execute_expand_projected(
                                 None if rejected.contains(&target_id) => continue,
                                 Some(v) => {
                                     if target_labels.iter().all(|l| v.labels.contains(l)) {
-                                        Some(v.clone())
+                                        Some(std::borrow::Cow::Borrowed(v))
                                     } else if max > 1 {
                                         // Multi-hop: the far-end label decides
                                         // whether this node is a RESULT, never
@@ -2824,7 +2813,7 @@ pub(crate) async fn execute_expand_projected(
                                         // `(s)-[:R*1..n]->(a:L)` return empty when
                                         // the intermediates were not themselves L.
                                         target_is_result = false;
-                                        Some(v.clone())
+                                        Some(std::borrow::Cow::Borrowed(v))
                                     } else {
                                         continue;
                                     }
@@ -2841,7 +2830,7 @@ pub(crate) async fn execute_expand_projected(
                                             continue;
                                         }
                                         target_is_result = matches;
-                                        Some(v)
+                                        Some(std::borrow::Cow::Owned(v))
                                     }
                                     None => continue,
                                 },
@@ -2858,7 +2847,7 @@ pub(crate) async fn execute_expand_projected(
                                     Some(v) => {
                                         target_is_result =
                                             target_labels.iter().all(|l| v.labels.contains(l));
-                                        Some(v)
+                                        Some(std::borrow::Cow::Owned(v))
                                     }
                                     None => continue,
                                 }
@@ -2871,14 +2860,14 @@ pub(crate) async fn execute_expand_projected(
                                     Some(v)
                                         if target_labels.iter().all(|l| v.labels.contains(l)) =>
                                     {
-                                        Some(v)
+                                        Some(std::borrow::Cow::Owned(v))
                                     }
                                     _ => continue,
                                 }
                             }
                         } else {
                             match expand_point_read(snapshot, target_id).await? {
-                                Some(v) => Some(v),
+                                Some(v) => Some(std::borrow::Cow::Owned(v)),
                                 None => continue,
                             }
                         };
@@ -2900,7 +2889,9 @@ pub(crate) async fn execute_expand_projected(
                         // and the trail.
                         let target_node_value: Option<NodeValue> =
                             if let Some(view) = target_view_opt.as_ref() {
-                                Some(NodeValue::from(view.clone()))
+                                // Only the path trail needs the whole node
+                                // (the row binding below is projected).
+                                materialise_trail.then(|| NodeValue::from(view.as_ref().clone()))
                             } else if back_reference {
                                 if materialise_trail && Some(target_id) != existing_target_id {
                                     // The trail must carry the node actually
@@ -2932,7 +2923,14 @@ pub(crate) async fn execute_expand_projected(
                         if let Some(view) = target_view_opt {
                             new_row.set(
                                 target_alias.to_string(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                match view {
+                                    std::borrow::Cow::Borrowed(view) => {
+                                        projected_node_ref(view, projection)
+                                    }
+                                    std::borrow::Cow::Owned(view) => {
+                                        projected_node(view, projection)
+                                    }
+                                },
                             );
                         } else if skip_target_materialize && !back_reference {
                             // id-only stub: enough for the next Expand to read
@@ -14339,6 +14337,7 @@ fn execute_factor_operator<'a>(
                     execute_factor_inner_with_routing(input, snapshot, params, outer, routing)
                         .await?;
                 let alias_arc: Arc<str> = Arc::from(alias.as_str());
+                let keep = routing.target_projection(alias, None);
                 let mut out_leaves = Vec::new();
                 // We need a temporary materialised row per leaf to evaluate
                 // `id` (which is an Expression over bindings). Building
@@ -14364,7 +14363,7 @@ fn execute_factor_operator<'a>(
                     if let Some(view) = view {
                         let slot = Slot {
                             name: alias_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            value: projected_node(view, keep),
                         };
                         out_leaves.push(next_arena.push(leaf, vec![slot]));
                     }
@@ -14395,6 +14394,7 @@ fn execute_factor_operator<'a>(
                     execute_factor_inner_with_routing(input, snapshot, params, outer, routing)
                         .await?;
                 let alias_arc: Arc<str> = Arc::from(alias.as_str());
+                let keep = routing.target_projection(alias, None);
                 let mut out_leaves = Vec::new();
                 // Read before extending, so no arena copy (see NodeById).
                 let mut next_arena = input_set.arena;
@@ -14452,7 +14452,7 @@ fn execute_factor_operator<'a>(
                         for view in matches {
                             let slot = Slot {
                                 name: alias_arc.clone(),
-                                value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                value: projected_node(view, keep),
                             };
                             out_leaves.push(next_arena.push(leaf, vec![slot]));
                         }
@@ -14469,7 +14469,7 @@ fn execute_factor_operator<'a>(
                         {
                             let slot = Slot {
                                 name: alias_arc.clone(),
-                                value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                value: projected_node(view, keep),
                             };
                             out_leaves.push(next_arena.push(leaf, vec![slot]));
                         }
@@ -14479,7 +14479,7 @@ fn execute_factor_operator<'a>(
                     {
                         let slot = Slot {
                             name: alias_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            value: projected_node(view, keep),
                         };
                         out_leaves.push(next_arena.push(leaf, vec![slot]));
                     }
@@ -14549,7 +14549,7 @@ fn execute_factor_operator<'a>(
                     || (length.is_some() && rel_alias.is_some())
                 {
                     let rows = materialize_metered(input_set)?;
-                    let out = execute_expand(
+                    let out = execute_expand_projected(
                         rows,
                         source,
                         edge_type.as_deref(),
@@ -14568,6 +14568,8 @@ fn execute_factor_operator<'a>(
                         false,
                         None,
                         false,
+                        routing.target_projection(target_alias, path_binding.as_deref()),
+                        None,
                     )
                     .await?;
                     return Ok(FactorRowSet::from_flat(out));
@@ -14593,6 +14595,7 @@ fn execute_factor_operator<'a>(
                         length,
                         *back_reference,
                     ),
+                    routing.target_projection(target_alias, path_binding.as_deref()),
                 )
                 .await
             }
@@ -15179,6 +15182,7 @@ async fn execute_expand_factor(
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
+    projection: Option<&BTreeSet<String>>,
 ) -> Result<FactorRowSet, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand_factor");
     let edge_types = resolve_edge_types(snapshot, edge_type);
@@ -15498,7 +15502,7 @@ async fn execute_expand_factor(
                     if let Some(view) = target_view_opt {
                         slots.push(Slot {
                             name: target_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            value: projected_node(view, projection),
                         });
                     } else if skip_target_materialize && !back_reference {
                         // Membership/existence was proven in the batched
@@ -16434,6 +16438,11 @@ pub(crate) struct PlanRouting {
     /// instead of copying it onto every element's row: a 20,000-item list
     /// would otherwise be copied 20,000 times.
     dead_unwind_sources: BTreeSet<String>,
+    /// Per node alias, the properties the statement reads (`None` = all),
+    /// from the projection-pushdown analysis
+    /// (`projection_pushdown::required_node_properties`). Expand targets and
+    /// id / property lookups bind only those.
+    node_projection: std::collections::BTreeMap<String, Option<BTreeSet<String>>>,
 }
 
 impl PlanRouting {
@@ -16452,7 +16461,28 @@ impl PlanRouting {
             row_label_aliases,
             transactional_property_reads: plan_requires_transactional_property_reads(plan),
             dead_unwind_sources: collect_dead_unwind_sources(plan),
+            node_projection: if crate::exec::graph_routes::enabled(
+                crate::exec::graph_routes::Switch::TargetProjection,
+            ) {
+                crate::optimize::projection_pushdown::required_node_properties(plan)
+            } else {
+                std::collections::BTreeMap::new()
+            },
         }
+    }
+
+    /// The properties to keep on a node bound to `alias`, or `None` to keep
+    /// all of them: a path binding owns whole nodes, and an alias the
+    /// analysis did not see, or saw used whole, keeps everything.
+    pub(crate) fn target_projection(
+        &self,
+        alias: &str,
+        path_binding: Option<&str>,
+    ) -> Option<&BTreeSet<String>> {
+        if path_binding.is_some() {
+            return None;
+        }
+        self.node_projection.get(alias)?.as_ref()
     }
 
     /// Whether the UNWIND over the bare variable `name` is its last reader

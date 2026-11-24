@@ -110,6 +110,65 @@ pub fn apply_projection_pushdown(plan: LogicalPlan) -> LogicalPlan {
     rewrite(plan, &required)
 }
 
+/// Per node alias, the properties `plan` reads: `Some(keys)` when every
+/// use of the alias is a property access (or an identity/label touch), and
+/// `None` when the alias is used whole anywhere (`RETURN n`, `collect(n)`,
+/// `properties(n)`, `n = m`, `WITH n AS m`, writes, path bindings, pattern
+/// bindings in subqueries) or reaches an expression this analysis does not
+/// see into (procedure arguments, vector-search queries). Aliases never
+/// referenced are absent. Aliases that repeat across scopes or UNION
+/// branches get the union of their uses, which only ever keeps more.
+///
+/// The executor uses it to bind Expand targets and id/property lookups
+/// with only the properties the statement can observe.
+pub fn required_node_properties(plan: &LogicalPlan) -> BTreeMap<String, Option<BTreeSet<String>>> {
+    let required = compute_required(plan);
+    let mut out: BTreeMap<String, Option<BTreeSet<String>>> = required
+        .by_alias
+        .into_iter()
+        .map(|(alias, props)| {
+            let keys = match props {
+                RequiredProps::Set(keys) => Some(keys),
+                RequiredProps::All => None,
+            };
+            (alias, keys)
+        })
+        .collect();
+    let mut opaque = BTreeSet::new();
+    collect_opaque_aliases(plan, &mut opaque);
+    for alias in opaque {
+        out.insert(alias, None);
+    }
+    out
+}
+
+/// Aliases read by expressions `collect_from_plan` does not visit.
+fn collect_opaque_aliases(plan: &LogicalPlan, out: &mut BTreeSet<String>) {
+    match plan {
+        LogicalPlan::CallProcedure { args, .. } => {
+            for arg in args {
+                out.extend(crate::optimize::expression_aliases(arg));
+            }
+        }
+        LogicalPlan::VectorSearch {
+            alias,
+            query,
+            post_filter,
+            ..
+        } => {
+            out.insert(alias.clone());
+            out.extend(crate::optimize::expression_aliases(query));
+            if let Some(filter) = post_filter {
+                out.extend(crate::optimize::expression_aliases(filter));
+            }
+        }
+        _ => {}
+    }
+    for child in plan.children() {
+        collect_opaque_aliases(child, out);
+    }
+}
+
 fn compute_required(plan: &LogicalPlan) -> RequiredSet {
     let mut req = RequiredSet::default();
     collect_from_plan(plan, &mut req);
