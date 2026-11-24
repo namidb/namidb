@@ -2220,6 +2220,30 @@ pub(crate) async fn execute_expand_projected(
         .await;
     }
 
+    if level_var_length_eligible(cap, shortest, endpoint_bfs, max, &edge_types) {
+        return execute_expand_level_window(
+            rows,
+            source,
+            &edge_types,
+            direction,
+            rel_alias,
+            target_alias,
+            target_labels,
+            min,
+            max,
+            optional,
+            back_reference,
+            path_binding,
+            unique_rels,
+            snapshot,
+            edge_read_mode,
+            skip_target_materialize,
+            projection,
+            semi,
+        )
+        .await;
+    }
+
     let mut out = Vec::new();
     // Partner-list memo shared across ALL input rows of this operator
     // invocation (item 62): a workload whose rows repeatedly bind the same
@@ -3062,6 +3086,636 @@ pub(crate) async fn execute_expand_projected(
             ));
         }
     }
+    Ok(out)
+}
+
+/// Seeds of a variable-length expansion run level by level together.
+const LEVEL_SEED_WINDOW: usize = SEED_PREFETCH_WINDOW;
+
+/// Smallest seed window the adaptive halving goes down to.
+const LEVEL_SEED_WINDOW_MIN: usize = 16;
+
+/// Distinct frontier tails whose adjacency one level chunk reads.
+const LEVEL_CHUNK_TAILS: usize = 4_096;
+
+/// Edges one level chunk holds outside the operator's neighbour memo.
+const LEVEL_CHUNK_EDGES: usize = 1_000_000;
+
+/// Tails per batched adjacency read inside a level chunk.
+const LEVEL_READ_BATCH: usize = 256;
+
+/// Frontier steps (over the whole window) past which the next window is
+/// halved.
+const LEVEL_FRONTIER_SOFT_STEPS: usize = 1_000_000;
+
+/// A relationship's stored identity, with its type as an index into the
+/// operator's edge types (no String per traversed edge).
+type LevelEdgeKey = (u16, NodeId, NodeId);
+
+/// One walk of a level-synchronous expansion: which seed it started from,
+/// where it is, and what it carries. No row: rows are built only for
+/// emitted results.
+struct LevelStep {
+    seed: u32,
+    tail: NodeId,
+    rels: Vec<LevelEdgeKey>,
+    rel_values: Vec<RuntimeValue>,
+    trail: Vec<RuntimeValue>,
+}
+
+impl LevelStep {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.rels
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<LevelEdgeKey>()),
+            )
+            .saturating_add(crate::exec::memory::estimate_values_bytes(&self.rel_values))
+            .saturating_add(crate::exec::memory::estimate_values_bytes(&self.trail))
+    }
+}
+
+/// Per-seed state of a level-synchronous window.
+struct LevelSeed {
+    row: Row,
+    /// `None`: the source is NULL (an OPTIONAL MATCH above padded it).
+    starting: Option<NodeId>,
+    bound_rels: Vec<(String, NodeId, NodeId)>,
+    existing_target_id: Option<NodeId>,
+    bound_target_matches_labels: bool,
+    results: Vec<Row>,
+    matched_any: bool,
+    frontier: usize,
+    /// Semi-join mode: the seed has its surviving row.
+    done: bool,
+}
+
+/// Whether [`execute_expand_level_window`] runs this expansion.
+fn level_var_length_eligible(
+    cap: Option<usize>,
+    shortest: crate::plan::ShortestMode,
+    endpoint_bfs: bool,
+    max: u32,
+    edge_types: &[String],
+) -> bool {
+    cap.is_none()
+        && shortest == crate::plan::ShortestMode::None
+        && !endpoint_bfs
+        && max > 1
+        && edge_types.len() <= usize::from(u16::MAX)
+        && crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::LevelVarLength)
+}
+
+/// Variable-length expansion, level by level over a window of seeds.
+///
+/// The per-seed loop of [`execute_expand`] reads every frontier tail's
+/// adjacency one after the other and resolves each hop's endpoints once per
+/// seed: S seeds of k hops cost about S·k dependent storage calls. Here a
+/// window of seeds advances together: each level reads the distinct tails
+/// of the whole window with [`read_level_neighbours`] (concurrent,
+/// type-major) and resolves the level's distinct endpoints in a few batched
+/// calls, so the cost is about k·S/window batched rounds.
+///
+/// Rows are identical to the per-seed loop, in the same order: each seed
+/// keeps its own result buffer, filled hop by hop in frontier order
+/// (the window's frontier is seed-major and is rebuilt in order), and the
+/// buffers are appended seed by seed. Only uncapped, non-shortest,
+/// non-endpoint-BFS expansions come here.
+#[allow(clippy::too_many_arguments)]
+async fn execute_expand_level_window(
+    mut rows: Vec<Row>,
+    source: &str,
+    edge_types: &[String],
+    direction: RelationshipDirection,
+    rel_alias: Option<&str>,
+    target_alias: &str,
+    target_labels: &[String],
+    min: u32,
+    max: u32,
+    optional: bool,
+    back_reference: bool,
+    path_binding: Option<&str>,
+    unique_rels: &[String],
+    snapshot: &Snapshot<'_>,
+    edge_read_mode: EdgeReadMode,
+    skip_target_materialize: bool,
+    projection: Option<&BTreeSet<String>>,
+    semi: Option<&SemiProbe<'_>>,
+) -> Result<Vec<Row>, ExecError> {
+    const NEIGHBOUR_MEMO_MAX_EDGES: usize = 1_000_000;
+    let materialise_trail = path_binding.is_some();
+    let type_index: HashMap<&str, u16> = edge_types
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u16))
+        .collect();
+    let edge_key = |edge: &EdgeView| -> LevelEdgeKey {
+        (
+            type_index
+                .get(edge.edge_type.as_str())
+                .copied()
+                .unwrap_or(u16::MAX),
+            edge.src,
+            edge.dst,
+        )
+    };
+    let target_cap = if skip_target_materialize {
+        SUBWINDOW_MEMBERSHIP_TARGETS
+    } else {
+        SUBWINDOW_VIEW_TARGETS
+    };
+    let mut out: Vec<Row> = Vec::new();
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    let mut memo: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+    let mut memo_edges = 0usize;
+    let mut window = LEVEL_SEED_WINDOW;
+    let mut start = 0usize;
+    let mut probe = crate::exec::limits::DeadlineProbe::new();
+    while start < rows.len() {
+        crate::exec::limits::check_deadline()?;
+        crate::exec::limits::check_row_cap(out.len())?;
+        meter.observe(&out)?;
+        let end = start.saturating_add(window).min(rows.len());
+        crate::exec::graph_routes::record_varlen_level_window();
+
+        // Seed states, in input order.
+        let mut seeds: Vec<LevelSeed> = Vec::with_capacity(end - start);
+        for row in rows[start..end].iter_mut() {
+            let row = std::mem::take(row);
+            let starting = match row.get(source) {
+                Some(RuntimeValue::Node(n)) => Some(n.id),
+                Some(RuntimeValue::Null) => None,
+                _ => {
+                    return Err(ExecError::Runtime(format!(
+                        "Expand source `{}` is not a Node",
+                        source
+                    )))
+                }
+            };
+            let bound_rels = bound_rel_keys(unique_rels.iter().map(|name| row.get(name)));
+            let (existing_target_id, bound_target_matches_labels) = if back_reference {
+                match row.get(target_alias) {
+                    Some(RuntimeValue::Node(n)) => (
+                        Some(n.id),
+                        target_labels.iter().all(|label| n.labels.contains(label)),
+                    ),
+                    Some(RuntimeValue::Null) => (None, false),
+                    other => {
+                        return Err(ExecError::Runtime(format!(
+                            "Expand back-reference target `{}` is not a Node (got {:?})",
+                            target_alias, other
+                        )))
+                    }
+                }
+            } else {
+                (None, true)
+            };
+            seeds.push(LevelSeed {
+                row,
+                starting,
+                bound_rels,
+                existing_target_id,
+                bound_target_matches_labels,
+                results: Vec::new(),
+                matched_any: false,
+                frontier: 0,
+                done: false,
+            });
+        }
+        start = end;
+
+        let mut results_total = 0usize;
+        let mut results_bytes = 0usize;
+        let mut frontier: Vec<LevelStep> = Vec::new();
+        for (index, seed) in seeds.iter_mut().enumerate() {
+            let Some(starting) = seed.starting else {
+                continue;
+            };
+            if min == 0 {
+                // Hop 0, exactly as the per-seed loop: the source is its own
+                // far end and must carry every target label.
+                let mut zero_row = seed.row.clone();
+                if !back_reference {
+                    if let Some(RuntimeValue::Node(n)) = seed.row.get(source) {
+                        zero_row.set(target_alias.to_string(), RuntimeValue::Node(n.clone()));
+                    }
+                }
+                if let Some(name) = rel_alias {
+                    zero_row.set(name, RuntimeValue::List(Vec::new()));
+                }
+                let source_has_target_labels = match seed.row.get(source) {
+                    Some(RuntimeValue::Node(n)) => {
+                        target_labels.iter().all(|l| n.labels.contains(l))
+                    }
+                    _ => target_labels.is_empty(),
+                };
+                let zero_keeps = seed.bound_target_matches_labels
+                    && source_has_target_labels
+                    && seed
+                        .existing_target_id
+                        .is_none_or(|existing| starting == existing);
+                let zero_keeps = zero_keeps
+                    && match semi {
+                        Some(semi) => semi.passes(&zero_row)?,
+                        None => true,
+                    };
+                if zero_keeps {
+                    if meter.active() {
+                        let bytes = crate::exec::memory::estimate_row_bytes(&zero_row);
+                        results_bytes = results_bytes.saturating_add(bytes);
+                        meter.add(bytes)?;
+                    }
+                    seed.results.push(zero_row);
+                    seed.matched_any = true;
+                    seed.done = semi.is_some();
+                    results_total += 1;
+                }
+            }
+            if seed.bound_target_matches_labels && !seed.done {
+                let trail = if materialise_trail {
+                    match seed.row.get(source) {
+                        Some(RuntimeValue::Node(n)) => vec![RuntimeValue::Node(n.clone())],
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                frontier.push(LevelStep {
+                    seed: index as u32,
+                    tail: starting,
+                    rels: Vec::new(),
+                    rel_values: Vec::new(),
+                    trail,
+                });
+                seed.frontier = 1;
+            }
+        }
+
+        let mut peak_frontier = frontier.len();
+        let mut frontier_bytes = 0usize;
+        for hop in 1..=max {
+            if frontier.is_empty() {
+                break;
+            }
+            crate::exec::limits::check_deadline()?;
+            let widest_seed = seeds.iter().map(|seed| seed.frontier).max().unwrap_or(0);
+            crate::exec::limits::check_row_cap(out.len() + results_total + widest_seed)?;
+            if meter.active() {
+                meter.release(frontier_bytes);
+                frontier_bytes = frontier
+                    .iter()
+                    .map(LevelStep::estimated_bytes)
+                    .fold(0usize, usize::saturating_add);
+                meter.add(frontier_bytes)?;
+                crate::exec::memory::check_transient(meter.bytes())?;
+            }
+            for seed in seeds.iter_mut() {
+                seed.frontier = 0;
+            }
+            let mut next: Vec<LevelStep> = Vec::new();
+            let mut chunk_start = 0usize;
+            while chunk_start < frontier.len() {
+                // One chunk: the next steps whose distinct tails fit the
+                // chunk, with their adjacency read in batches.
+                let mut local: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+                let mut local_bytes = 0usize;
+                let mut chunk_tails: std::collections::HashSet<NodeId> =
+                    std::collections::HashSet::new();
+                let mut chunk_edges = 0usize;
+                let mut chunk_end = chunk_start;
+                while chunk_end < frontier.len()
+                    && chunk_tails.len() < LEVEL_CHUNK_TAILS
+                    && chunk_edges < LEVEL_CHUNK_EDGES
+                {
+                    // Collect the next batch of unread tails.
+                    let mut batch: Vec<NodeId> = Vec::new();
+                    let mut batch_end = chunk_end;
+                    while batch_end < frontier.len()
+                        && batch.len() < LEVEL_READ_BATCH
+                        && chunk_tails.len() < LEVEL_CHUNK_TAILS
+                    {
+                        let tail = frontier[batch_end].tail;
+                        if chunk_tails.insert(tail) && !memo.contains_key(&tail) {
+                            batch.push(tail);
+                        }
+                        batch_end += 1;
+                    }
+                    if !batch.is_empty() {
+                        crate::exec::graph_routes::record_varlen_level_read();
+                        let lists = read_level_neighbours(
+                            snapshot,
+                            edge_types,
+                            direction,
+                            &batch,
+                            edge_read_mode,
+                        )
+                        .await?;
+                        for (tail, list) in batch.into_iter().zip(lists) {
+                            chunk_edges = chunk_edges.saturating_add(list.len());
+                            let list = Arc::new(list);
+                            if memo_edges.saturating_add(list.len()) <= NEIGHBOUR_MEMO_MAX_EDGES {
+                                if meter.active() {
+                                    meter.add(estimate_edges_bytes(&list))?;
+                                }
+                                memo_edges += list.len();
+                                memo.insert(tail, list);
+                            } else {
+                                if meter.active() {
+                                    let bytes = estimate_edges_bytes(&list);
+                                    local_bytes = local_bytes.saturating_add(bytes);
+                                    meter.add(bytes)?;
+                                }
+                                local.insert(tail, list);
+                            }
+                        }
+                    }
+                    chunk_end = batch_end;
+                }
+                let list_of = |tail: &NodeId| -> Arc<Vec<EdgeView>> {
+                    memo.get(tail)
+                        .or_else(|| local.get(tail))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+
+                // Sub-chunks: consecutive steps whose distinct endpoints fit
+                // one resolution call.
+                let mut sub_start = chunk_start;
+                while sub_start < chunk_end {
+                    let mut endpoints: Vec<NodeId> = Vec::new();
+                    let mut seen: std::collections::HashSet<NodeId> =
+                        std::collections::HashSet::new();
+                    let mut sub_end = sub_start;
+                    while sub_end < chunk_end {
+                        let step = &frontier[sub_end];
+                        let list = list_of(&step.tail);
+                        if !back_reference {
+                            let fresh = list
+                                .iter()
+                                .map(|edge| partner_id(edge, direction, step.tail))
+                                .filter(|id| !seen.contains(id))
+                                .collect::<std::collections::HashSet<_>>();
+                            if sub_end > sub_start && endpoints.len() + fresh.len() > target_cap {
+                                break;
+                            }
+                            for edge in list.iter() {
+                                probe.tick()?;
+                                let id = partner_id(edge, direction, step.tail);
+                                if seen.insert(id) {
+                                    endpoints.push(id);
+                                }
+                            }
+                        }
+                        sub_end += 1;
+                    }
+                    let targets = if back_reference {
+                        ExpandTargets::Cold(Default::default())
+                    } else {
+                        prepare_expand_targets(
+                            snapshot,
+                            target_labels,
+                            &endpoints,
+                            skip_target_materialize,
+                            true,
+                            true,
+                        )
+                        .await?
+                    };
+                    drop(endpoints);
+                    drop(seen);
+
+                    for step in &frontier[sub_start..sub_end] {
+                        let seed_index = step.seed as usize;
+                        if seeds[seed_index].done {
+                            continue;
+                        }
+                        let list = list_of(&step.tail);
+                        for edge in list.iter() {
+                            probe.tick()?;
+                            let seed = &seeds[seed_index];
+                            if seed.done {
+                                break;
+                            }
+                            if reuses_bound_rel(&seed.bound_rels, edge) {
+                                continue;
+                            }
+                            let target_id = partner_id(edge, direction, step.tail);
+                            let key = edge_key(edge);
+                            if step.rels.contains(&key) {
+                                continue;
+                            }
+                            // Far-end labels decide RESULTS, never traversal.
+                            let mut target_is_result = true;
+                            let mut point_view: Option<namidb_storage::NodeView> = None;
+                            let target_view: Option<&namidb_storage::NodeView> = if back_reference {
+                                None
+                            } else if skip_target_materialize {
+                                match &targets {
+                                    ExpandTargets::Traversal(state) => {
+                                        match state.get(&target_id) {
+                                            Some((true, is_result)) => {
+                                                target_is_result = *is_result
+                                            }
+                                            _ => continue,
+                                        }
+                                    }
+                                    ExpandTargets::Membership(membership) => {
+                                        // Existence-only answer (no labels to
+                                        // prove): a member is a result.
+                                        if !membership.get(&target_id).copied().unwrap_or(false) {
+                                            continue;
+                                        }
+                                    }
+                                    _ => continue,
+                                }
+                                None
+                            } else {
+                                let batched = match &targets {
+                                    ExpandTargets::Views(views, _) => views.get(&target_id),
+                                    _ => None,
+                                };
+                                match batched {
+                                    Some(view) => {
+                                        target_is_result =
+                                            target_labels.iter().all(|l| view.labels.contains(l));
+                                        Some(view)
+                                    }
+                                    // Absent from the batch (or no batch): the
+                                    // authoritative point reader decides.
+                                    None => match expand_point_read(snapshot, target_id).await? {
+                                        Some(view) => {
+                                            target_is_result = target_labels
+                                                .iter()
+                                                .all(|l| view.labels.contains(l));
+                                            point_view = Some(view);
+                                            point_view.as_ref()
+                                        }
+                                        None => continue,
+                                    },
+                                }
+                            };
+                            let seed = &seeds[seed_index];
+                            let keeps = hop >= min.max(1)
+                                && seed.bound_target_matches_labels
+                                && target_is_result
+                                && seed
+                                    .existing_target_id
+                                    .is_none_or(|existing| target_id == existing);
+                            let extend = hop < max;
+                            if !keeps && !extend {
+                                continue;
+                            }
+                            let rel_value = (rel_alias.is_some() || materialise_trail)
+                                .then(|| RuntimeValue::Rel(Box::new(RelValue::from(edge.clone()))));
+                            let mut rel_values = step.rel_values.clone();
+                            if rel_alias.is_some() {
+                                if let Some(rel) = &rel_value {
+                                    rel_values.push(rel.clone());
+                                }
+                            }
+                            let stub = || NodeValue {
+                                id: target_id,
+                                labels: target_labels.iter().map(|l| l.to_string()).collect(),
+                                properties: std::collections::BTreeMap::new(),
+                            };
+                            let mut trail = Vec::new();
+                            if materialise_trail {
+                                trail = step.trail.clone();
+                                if let Some(rel) = rel_value {
+                                    trail.push(rel);
+                                }
+                                let node = if let Some(view) = target_view {
+                                    Some(NodeValue::from(view.clone()))
+                                } else if back_reference {
+                                    if Some(target_id) != seed.existing_target_id {
+                                        expand_point_read(snapshot, target_id)
+                                            .await?
+                                            .map(NodeValue::from)
+                                    } else {
+                                        match seed.row.get(target_alias) {
+                                            Some(RuntimeValue::Node(n)) => Some(n.as_ref().clone()),
+                                            _ => None,
+                                        }
+                                    }
+                                } else if skip_target_materialize {
+                                    Some(stub())
+                                } else {
+                                    None
+                                };
+                                trail.push(match node {
+                                    Some(node) => RuntimeValue::Node(Box::new(node)),
+                                    None => RuntimeValue::Null,
+                                });
+                            }
+                            if keeps {
+                                let seed = &seeds[seed_index];
+                                let mut hit = seed.row.clone();
+                                if let Some(view) = target_view {
+                                    hit.set(
+                                        target_alias.to_string(),
+                                        projected_node_ref(view, projection),
+                                    );
+                                } else if skip_target_materialize && !back_reference {
+                                    hit.set(
+                                        target_alias.to_string(),
+                                        RuntimeValue::Node(Box::new(stub())),
+                                    );
+                                }
+                                if let Some(name) = rel_alias {
+                                    hit.set(
+                                        name.to_string(),
+                                        RuntimeValue::List(rel_values.clone()),
+                                    );
+                                }
+                                if let Some(name) = path_binding {
+                                    let path = if extend {
+                                        trail.clone()
+                                    } else {
+                                        std::mem::take(&mut trail)
+                                    };
+                                    hit.set(name.to_string(), RuntimeValue::Path(path));
+                                }
+                                let passes = match semi {
+                                    Some(semi) => semi.passes(&hit)?,
+                                    None => true,
+                                };
+                                if passes {
+                                    if meter.active() {
+                                        let bytes = crate::exec::memory::estimate_row_bytes(&hit);
+                                        results_bytes = results_bytes.saturating_add(bytes);
+                                        meter.add(bytes)?;
+                                    }
+                                    let seed = &mut seeds[seed_index];
+                                    seed.results.push(hit);
+                                    seed.matched_any = true;
+                                    // Semi-join build side: the seed's key is
+                                    // decided; nothing more to walk for it.
+                                    seed.done = semi.is_some();
+                                    results_total += 1;
+                                }
+                                if results_total.is_multiple_of(4096) {
+                                    crate::exec::limits::check_row_cap(out.len() + results_total)?;
+                                }
+                            }
+                            if extend && !seeds[seed_index].done {
+                                let mut rels = Vec::with_capacity(step.rels.len() + 1);
+                                rels.extend_from_slice(&step.rels);
+                                rels.push(key);
+                                next.push(LevelStep {
+                                    seed: step.seed,
+                                    tail: target_id,
+                                    rels,
+                                    rel_values,
+                                    trail,
+                                });
+                                seeds[seed_index].frontier += 1;
+                                if next.len().is_multiple_of(4096) {
+                                    let widest =
+                                        seeds.iter().map(|seed| seed.frontier).max().unwrap_or(0);
+                                    crate::exec::limits::check_row_cap(
+                                        out.len() + results_total + widest,
+                                    )?;
+                                }
+                            }
+                            drop(point_view);
+                        }
+                    }
+                    sub_start = sub_end;
+                }
+                if local_bytes > 0 {
+                    meter.release(local_bytes);
+                }
+                drop(local);
+                chunk_start = chunk_end;
+            }
+            frontier = next;
+            peak_frontier = peak_frontier.max(frontier.len());
+        }
+        drop(frontier);
+        meter.release(frontier_bytes);
+        meter.release(results_bytes);
+
+        for seed in seeds {
+            if seed.matched_any {
+                out.extend(seed.results);
+            } else if optional {
+                out.push(optional_null_row(
+                    seed.row,
+                    rel_alias,
+                    target_alias,
+                    back_reference,
+                    path_binding,
+                ));
+            }
+        }
+        // Adaptive window: a window whose frontier ran wide hands a smaller
+        // one to the next seeds.
+        if peak_frontier > LEVEL_FRONTIER_SOFT_STEPS {
+            window = (window / 2).max(LEVEL_SEED_WINDOW_MIN);
+        }
+    }
+    meter.observe(&out)?;
     Ok(out)
 }
 
