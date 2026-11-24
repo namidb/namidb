@@ -50,6 +50,8 @@ pub use external::{
     TextV4ExternalBuildMetrics, TextV4ExternalBuilder,
 };
 pub use merge::{merge_text_v4_segments, TextV4MergeOutput};
+// 3.6 t2: checkpoint/resume of node-corpus base builds.
+pub(crate) use external::{RunUpload, TextV4BaseCounters};
 
 pub const MAGIC_V4: &[u8; 8] = b"NAMIFT04";
 const TRAILER_MAGIC: &[u8; 8] = b"NFT4END!";
