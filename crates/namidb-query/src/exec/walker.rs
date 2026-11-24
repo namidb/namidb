@@ -2242,11 +2242,21 @@ pub(crate) async fn execute_expand_projected(
     let mut exact_memo: HashMap<(NodeId, NodeId), Vec<EdgeView>> = HashMap::new();
     let prefetch = cap.is_none() && shortest == crate::plan::ShortestMode::None && rows.len() > 1;
     let exact_prefetch = prefetch && back_reference && max == 1;
-    let mut seed_prefetch = prefetch
-        && !exact_prefetch
-        && !edge_types.is_empty()
-        && persisted_degree_bound(snapshot, &edge_types, direction)
-            .is_some_and(|bound| bound <= SEED_PREFETCH_MAX_DEGREE);
+    let degree_bound = if prefetch && !exact_prefetch && !edge_types.is_empty() {
+        persisted_degree_bound(snapshot, &edge_types, direction)
+    } else {
+        None
+    };
+    // A hub anywhere in the edge type (3.5.4: no read-ahead at all, so every
+    // seed also resolved its endpoints alone). With sub-windows on, the
+    // window is still read ahead, fewer reads at a time and up to an edge
+    // budget per window, so the non-hub seeds batch their endpoints.
+    let hub_read_ahead = degree_bound.is_some_and(|bound| bound > SEED_PREFETCH_MAX_DEGREE)
+        && max == 1
+        && !back_reference
+        && crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
+    let mut seed_prefetch = degree_bound.is_some()
+        && (degree_bound.is_some_and(|bound| bound <= SEED_PREFETCH_MAX_DEGREE) || hub_read_ahead);
     let mut prefetched_until = 0usize;
     // Accounts `out` and both memos: the neighbour memo can hold up to
     // NEIGHBOUR_MEMO_MAX_EDGES edges with their properties, which a query's
@@ -2256,7 +2266,7 @@ pub(crate) async fn execute_expand_projected(
     let mut rows = rows;
     // Endpoints of the current seed window, resolved once for all of its
     // seeds; see `window_expand_targets`.
-    let mut window_targets: Option<(std::collections::HashSet<NodeId>, ExpandTargets)> = None;
+    let mut window_targets: Option<WindowTargets> = None;
     for row_index in 0..rows.len() {
         if row_index >= prefetched_until {
             window_targets = None;
@@ -2299,6 +2309,7 @@ pub(crate) async fn execute_expand_projected(
                     &mut neighbour_memo_edges,
                     NEIGHBOUR_MEMO_MAX_EDGES,
                     &mut meter,
+                    hub_read_ahead,
                 )
                 .await?;
                 if seed_prefetch && max == 1 && !back_reference {
@@ -2651,12 +2662,9 @@ pub(crate) async fn execute_expand_projected(
                 // prewarm the ordinary point cache for this window. This
                 // keeps work proportional to touched endpoints and avoids
                 // hydrating large vectors solely to evaluate `(:Label)`.
-                let window_hit = window_targets.as_ref().and_then(|(covered, targets)| {
-                    unique_targets
-                        .iter()
-                        .all(|id| covered.contains(id))
-                        .then_some(targets)
-                });
+                let window_hit = window_targets
+                    .as_ref()
+                    .and_then(|window| window.for_seed(starting, &unique_targets));
                 let own_targets;
                 let target_membership = match window_hit {
                     Some(targets) => targets,
@@ -2759,13 +2767,17 @@ pub(crate) async fn execute_expand_projected(
                         let target_view_opt = if back_reference {
                             None
                         } else if skip_target_materialize {
-                            if !match target_membership {
+                            match target_membership {
                                 ExpandTargets::Membership(membership) => {
-                                    membership.get(&target_id).copied().unwrap_or(false)
+                                    if !membership.get(&target_id).copied().unwrap_or(false) {
+                                        continue;
+                                    }
                                 }
-                                _ => false,
-                            } {
-                                continue;
+                                ExpandTargets::Traversal(state) => match state.get(&target_id) {
+                                    Some((true, is_result)) => target_is_result = *is_result,
+                                    _ => continue,
+                                },
+                                _ => continue,
                             }
                             None
                         } else if let ExpandTargets::Views(views, rejected) = target_membership {
@@ -11036,8 +11048,19 @@ async fn prefetch_seed_neighbours(
     memo_edges: &mut usize,
     max_memo_edges: usize,
     meter: &mut crate::exec::memory::GrowthMeter,
+    hubs: bool,
 ) -> Result<bool, ExecError> {
     use futures::stream::{self, StreamExt};
+    // With hubs in the edge type, fewer lists are in flight at once and the
+    // window stops reading ahead past an edge budget (the rest of its seeds
+    // read on demand, as without the read-ahead); the next window reads
+    // ahead again.
+    let (concurrency, window_budget) = if hubs {
+        (HUB_PREFETCH_CONCURRENCY, HUB_PREFETCH_WINDOW_EDGES)
+    } else {
+        (SEED_PREFETCH_CONCURRENCY, usize::MAX)
+    };
+    let mut window_edges = 0usize;
     let mut seen = std::collections::HashSet::new();
     let seeds: Vec<NodeId> = rows
         .iter()
@@ -11056,7 +11079,7 @@ async fn prefetch_seed_neighbours(
                 .await
                 .map(|edges| (id, edges))
         })
-        .buffered(SEED_PREFETCH_CONCURRENCY);
+        .buffered(concurrency);
     while let Some(read) = reads.next().await {
         crate::exec::limits::check_deadline()?;
         let (id, edges) = read?;
@@ -11067,14 +11090,54 @@ async fn prefetch_seed_neighbours(
             meter.add(estimate_edges_bytes(&edges))?;
         }
         *memo_edges += edges.len();
+        window_edges = window_edges.saturating_add(edges.len());
         memo.insert(id, Arc::new(edges));
+        if window_edges >= window_budget {
+            break;
+        }
     }
     Ok(true)
 }
 
+/// Partner lists in flight at once when the edge type holds hubs.
+const HUB_PREFETCH_CONCURRENCY: usize = 4;
+
+/// Edges one window reads ahead when the edge type holds hubs.
+const HUB_PREFETCH_WINDOW_EDGES: usize = 262_144;
+
 /// Endpoints resolved together for one seed window at most. Beyond it each
-/// seed resolves its own endpoints as before.
+/// seed resolves its own endpoints as before (the 3.5.4 window rule, kept
+/// with `NAMIDB_EXPAND_SUBWINDOWS=0`).
 const SEED_WINDOW_TARGETS_MAX: usize = 4_096;
+
+/// Endpoints of one sub-window when the hop only proves membership or
+/// existence (one bool per id).
+const SUBWINDOW_MEMBERSHIP_TARGETS: usize = 65_536;
+
+/// Endpoints of one sub-window when the hop hydrates them: the views are
+/// held until the sub-window's seeds are done, so this stays the 3.5.4
+/// window size.
+const SUBWINDOW_VIEW_TARGETS: usize = SEED_WINDOW_TARGETS_MAX;
+
+/// The endpoint batches of one seed window: consecutive groups of seeds
+/// (sub-windows) whose endpoints were resolved with one call each.
+pub(crate) struct WindowTargets {
+    subs: Vec<(std::collections::HashSet<NodeId>, ExpandTargets)>,
+    /// Seed id -> the sub-window that resolved its endpoints.
+    seed_sub: HashMap<NodeId, usize>,
+}
+
+impl WindowTargets {
+    /// The resolved endpoints for a row whose seed is `seed` and whose hop
+    /// reaches `targets`, when one sub-window covers them all.
+    fn for_seed(&self, seed: NodeId, targets: &[NodeId]) -> Option<&ExpandTargets> {
+        let (covered, resolved) = &self.subs[*self.seed_sub.get(&seed)?];
+        targets
+            .iter()
+            .all(|id| covered.contains(id))
+            .then_some(resolved)
+    }
+}
 
 /// Resolve the endpoints of a whole seed window of a single hop at once.
 ///
@@ -11082,12 +11145,19 @@ const SEED_WINDOW_TARGETS_MAX: usize = 4_096;
 /// seeds (every row of a ranked search joined to its parent, say) paid its
 /// label-membership proof or node hydration as a few dependent reads per
 /// seed. The window's partner lists are already memoised by
-/// [`prefetch_seed_neighbours`]; their union is resolved here in one call
-/// with the hop's own arguments. Every answer [`ExpandTargets`] gives is per
+/// [`prefetch_seed_neighbours`]; their union is resolved here with the
+/// hop's own arguments. Every answer [`ExpandTargets`] gives is per
 /// endpoint id, so each seed reads the shared result exactly as it would its
-/// own. Returns the ids covered with the result, or `None` when the window
-/// has fewer than two seeds or more than [`SEED_WINDOW_TARGETS_MAX`]
-/// endpoints.
+/// own.
+///
+/// The seeds are walked in order and cut into sub-windows whenever the
+/// union of their endpoints would pass the batch size
+/// ([`SUBWINDOW_MEMBERSHIP_TARGETS`] for an identity-only hop,
+/// [`SUBWINDOW_VIEW_TARGETS`] when the endpoints are hydrated), one call
+/// per sub-window. 3.5.4 gave up on the whole window past 4,096 endpoints,
+/// so a window of degree-14 seeds paid one call per seed. A seed whose own
+/// list does not fit, or that is not in the memo, resolves alone as before.
+/// Returns `None` when the window has fewer than two seeds.
 async fn window_expand_targets(
     rows: &[Row],
     source: &str,
@@ -11096,10 +11166,20 @@ async fn window_expand_targets(
     memo: &HashMap<NodeId, Arc<Vec<EdgeView>>>,
     target_labels: &[String],
     skip_target_materialize: bool,
-) -> Result<Option<(std::collections::HashSet<NodeId>, ExpandTargets)>, ExecError> {
+) -> Result<Option<WindowTargets>, ExecError> {
+    let sub_windows =
+        crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
+    let cap = if !sub_windows {
+        SEED_WINDOW_TARGETS_MAX
+    } else if skip_target_materialize {
+        SUBWINDOW_MEMBERSHIP_TARGETS
+    } else {
+        SUBWINDOW_VIEW_TARGETS
+    };
     let mut seeds = std::collections::HashSet::new();
-    let mut covered = std::collections::HashSet::new();
-    let mut targets = Vec::new();
+    // Sub-windows under construction: (covered, targets in order, seeds).
+    let mut groups: Vec<(std::collections::HashSet<NodeId>, Vec<NodeId>, Vec<NodeId>)> =
+        vec![Default::default()];
     for row in rows {
         let Some(RuntimeValue::Node(seed)) = row.get(source) else {
             continue;
@@ -11110,29 +11190,79 @@ async fn window_expand_targets(
         let Some(edges) = memo.get(&seed.id) else {
             continue;
         };
-        for edge in edges.iter() {
-            let target = partner_id(edge, direction, seed.id);
-            if covered.insert(target) {
-                if targets.len() == SEED_WINDOW_TARGETS_MAX {
-                    return Ok(None);
+        let mut fresh: Vec<NodeId> = Vec::new();
+        {
+            let (covered, _, _) = groups.last().expect("one group");
+            let mut local = std::collections::HashSet::new();
+            for edge in edges.iter() {
+                let target = partner_id(edge, direction, seed.id);
+                if !covered.contains(&target) && local.insert(target) {
+                    fresh.push(target);
                 }
-                targets.push(target);
             }
         }
+        let current_len = groups.last().map_or(0, |group| group.1.len());
+        if current_len + fresh.len() > cap {
+            if !sub_windows {
+                // 3.5.4: one window or none.
+                return Ok(None);
+            }
+            // Recompute against a new (empty) group: every partner is
+            // fresh there.
+            let mut local = std::collections::HashSet::new();
+            fresh = edges
+                .iter()
+                .map(|edge| partner_id(edge, direction, seed.id))
+                .filter(|target| local.insert(*target))
+                .collect();
+            // This seed's list alone is over the batch size: it resolves
+            // on its own, as before.
+            if fresh.len() > cap {
+                continue;
+            }
+            groups.push(Default::default());
+        }
+        let group = groups.last_mut().expect("one group");
+        for target in fresh {
+            group.0.insert(target);
+            group.1.push(target);
+        }
+        group.2.push(seed.id);
     }
-    if seeds.len() < 2 || targets.is_empty() {
+    if seeds.len() < 2 {
         return Ok(None);
     }
-    let resolved = prepare_expand_targets(
-        snapshot,
-        target_labels,
-        &targets,
-        skip_target_materialize,
-        true,
-        false,
-    )
-    .await?;
-    Ok(Some((covered, resolved)))
+    let mut out = WindowTargets {
+        subs: Vec::with_capacity(groups.len()),
+        seed_sub: HashMap::new(),
+    };
+    for (covered, targets, group_seeds) in groups {
+        if targets.is_empty() || group_seeds.is_empty() {
+            continue;
+        }
+        crate::exec::limits::check_deadline()?;
+        let resolved = prepare_expand_targets(
+            snapshot,
+            target_labels,
+            &targets,
+            skip_target_materialize,
+            true,
+            false,
+        )
+        .await?;
+        if sub_windows {
+            crate::exec::graph_routes::record_expand_subwindow();
+        }
+        let index = out.subs.len();
+        for seed in group_seeds {
+            out.seed_sub.insert(seed, index);
+        }
+        out.subs.push((covered, resolved));
+    }
+    if out.subs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 /// Estimated heap footprint of a memoised partner list, for the query's
@@ -11451,6 +11581,102 @@ pub(crate) enum ExpandTargets {
     /// Nothing prepared: each edge resolves its own endpoint, except the
     /// endpoints a single hop already proved lack the target label.
     Cold(std::collections::HashSet<NodeId>),
+    /// Identity-only route of a variable-length hop: per distinct endpoint,
+    /// whether it EXISTS (may be traversed through) and whether it is a
+    /// RESULT (carries every target label). Nothing is hydrated.
+    Traversal(HashMap<NodeId, (bool, bool)>),
+}
+
+/// [`prepare_expand_targets`] for an identity-only target of a
+/// variable-length hop: prove existence and the target labels from the
+/// label sidecars, falling back to one batched hydration when they decline.
+async fn traversal_targets(
+    snapshot: &Snapshot<'_>,
+    target_labels: &[String],
+    unique_targets: &[NodeId],
+) -> Result<ExpandTargets, ExecError> {
+    let hydrate_all = |views: Vec<Option<namidb_storage::NodeView>>| {
+        ExpandTargets::Traversal(
+            unique_targets
+                .iter()
+                .copied()
+                .zip(views)
+                .map(|(id, view)| {
+                    let exists = view.is_some();
+                    let is_result = view.is_some_and(|view| {
+                        target_labels
+                            .iter()
+                            .all(|label| view.labels.contains(label))
+                    });
+                    (id, (exists, is_result))
+                })
+                .collect(),
+        )
+    };
+    let members: Option<Vec<bool>> = if target_labels.is_empty() {
+        None
+    } else {
+        match snapshot
+            .try_batch_nodes_have_labels(target_labels, unique_targets)
+            .await?
+        {
+            Some(members) => Some(members),
+            None => {
+                crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
+                let views = snapshot.batch_lookup_nodes("", unique_targets).await?;
+                return Ok(hydrate_all(views));
+            }
+        }
+    };
+    if members
+        .as_ref()
+        .is_some_and(|members| members.len() != unique_targets.len())
+    {
+        return Err(ExecError::Runtime(
+            "batched endpoint membership returned a misaligned result".into(),
+        ));
+    }
+    // A member is a live node; only the others need an existence proof.
+    let unproved: Vec<NodeId> = match &members {
+        Some(members) => unique_targets
+            .iter()
+            .copied()
+            .zip(members.iter())
+            .filter(|(_, member)| !**member)
+            .map(|(id, _)| id)
+            .collect(),
+        None => unique_targets.to_vec(),
+    };
+    let present: Vec<bool> = match snapshot.try_batch_nodes_exist(&unproved).await? {
+        Some(present) if present.len() == unproved.len() => present,
+        Some(_) => {
+            return Err(ExecError::Runtime(
+                "batched endpoint existence returned a misaligned result".into(),
+            ))
+        }
+        None => {
+            crate::exec::graph_routes::record_expand_hydration(unproved.len());
+            snapshot
+                .batch_lookup_nodes("", &unproved)
+                .await?
+                .into_iter()
+                .map(|view| view.is_some())
+                .collect()
+        }
+    };
+    let mut state: HashMap<NodeId, (bool, bool)> = HashMap::with_capacity(unique_targets.len());
+    for (id, exists) in unproved.into_iter().zip(present) {
+        state.insert(id, (exists, exists && target_labels.is_empty()));
+    }
+    if let Some(members) = members {
+        for (id, member) in unique_targets.iter().copied().zip(members) {
+            if member {
+                state.insert(id, (true, true));
+            }
+        }
+    }
+    crate::exec::graph_routes::record_multihop_stub_level();
+    Ok(ExpandTargets::Traversal(state))
 }
 
 /// Upper bound on endpoint views held for one hop. Beyond it the batch is
@@ -11478,6 +11704,9 @@ pub(crate) async fn prepare_expand_targets(
         } else {
             ExpandTargets::Cold(Default::default())
         });
+    }
+    if skip_target_materialize && multi_hop {
+        return traversal_targets(snapshot, target_labels, unique_targets).await;
     }
     if skip_target_materialize {
         // No labels to prove: prove EXISTENCE instead. A dangling edge must
@@ -11635,7 +11864,14 @@ fn should_skip_target_materialize(
         && (!routing.referenced_aliases.contains(target_alias)
             || routing.identity_only_aliases.contains(target_alias))
         && !routing.row_label_aliases.contains(target_alias)
-        && length.as_ref().is_none_or(|length| length.max == 1)
+        // 3.6: a variable-length target takes the stub too; its hops prove
+        // existence (to traverse) and the target labels (to emit) by id
+        // (`ExpandTargets::Traversal`). NAMIDB_EXPAND_MULTIHOP_STUB=0 keeps
+        // the 3.5.4 single-hop-only rule.
+        && (length.as_ref().is_none_or(|length| length.max == 1)
+            || crate::exec::graph_routes::enabled(
+                crate::exec::graph_routes::Switch::MultiHopStub,
+            ))
 }
 
 /// Aliases whose every reference reads only the node's identity.
@@ -14513,13 +14749,17 @@ async fn execute_expand_factor(
                     let target_view_opt = if back_reference {
                         None
                     } else if skip_target_materialize {
-                        if !match &target_membership {
+                        match &target_membership {
                             ExpandTargets::Membership(membership) => {
-                                membership.get(&target_id).copied().unwrap_or(false)
+                                if !membership.get(&target_id).copied().unwrap_or(false) {
+                                    continue;
+                                }
                             }
-                            _ => false,
-                        } {
-                            continue;
+                            ExpandTargets::Traversal(state) => match state.get(&target_id) {
+                                Some((true, is_result)) => target_is_result = *is_result,
+                                _ => continue,
+                            },
+                            _ => continue,
                         }
                         None
                     } else if let ExpandTargets::Views(views, rejected) = &target_membership {
