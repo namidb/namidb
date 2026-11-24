@@ -1426,7 +1426,7 @@ mod procedure_projection_tests {
         );
         assert_eq!(
             projection(&format!(
-                "{BM25} YIELD node, score WHERE node.n > 3 RETURN node.title AS t, score"
+                "{BM25} YIELD node, score WITH node, score WHERE node.n > 3 RETURN node.title AS t, score"
             )),
             props(&["n", "title"])
         );
@@ -1471,7 +1471,7 @@ mod procedure_projection_tests {
             format!("{BM25} YIELD node, score"),
             BM25.to_string(),
             format!("{BM25} YIELD node SET node.seen = true"),
-            format!("{BM25} YIELD node WHERE node:Other RETURN node.title AS t"),
+            format!("{BM25} YIELD node WITH node WHERE node:Other RETURN node.title AS t"),
         ] {
             assert_eq!(projection(&cypher), ProcNodeProjection::All, "{cypher}");
         }

@@ -264,7 +264,7 @@ mod tests {
             format!(
                 "{BM25} YIELD node, score RETURN node.id AS score ORDER BY score DESC LIMIT 10"
             ),
-            format!("{BM25} YIELD node, score WHERE score > 1.0 RETURN node.id LIMIT 10"),
+            format!("{BM25} YIELD node, score WITH node, score WHERE score > 1.0 RETURN node.id LIMIT 10"),
             format!("{BM25} YIELD node RETURN DISTINCT node.id LIMIT 10"),
             format!("{BM25} YIELD node WITH DISTINCT node.id AS id RETURN id LIMIT 10"),
             format!("{BM25} YIELD node RETURN count(*) AS n LIMIT 10"),

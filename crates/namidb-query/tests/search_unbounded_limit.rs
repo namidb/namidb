@@ -406,7 +406,10 @@ async fn unbounded_filtered_index_routes_match_the_scan() {
         let after = telemetry::snapshot();
         let moved = |route| after.unbounded_filter(route) - before.unbounded_filter(route);
         // Both outcomes are exercised.
-        assert!(outcomes[0] > 0 && outcomes[1] > 0, "{layout:?}: {outcomes:?}");
+        assert!(
+            outcomes[0] > 0 && outcomes[1] > 0,
+            "{layout:?}: {outcomes:?}"
+        );
         if layout == Layout::Flat {
             for route in [
                 Route::NativeGroups,

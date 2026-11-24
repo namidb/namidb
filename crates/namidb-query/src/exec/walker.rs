@@ -4363,7 +4363,13 @@ async fn bm25_unbounded_filtered_index(
     parsed: &crate::exec::text_scoring::TextQuery,
     filter: (&Expression, &Params, &[String]),
     native_groups: &[(String, Vec<CoreValue>)],
-) -> Result<Option<(namidb_storage::search_query_telemetry::UnboundedFilterRoute, Vec<(NodeId, f64)>)>, ExecError> {
+) -> Result<
+    Option<(
+        namidb_storage::search_query_telemetry::UnboundedFilterRoute,
+        Vec<(NodeId, f64)>,
+    )>,
+    ExecError,
+> {
     use namidb_storage::search_query_telemetry::UnboundedFilterRoute;
     let (filter_expression, params, filter_properties) = filter;
     for property in filter_properties {
@@ -4384,9 +4390,7 @@ async fn bm25_unbounded_filtered_index(
     }
     // The ranking exceeded the cap before the filter: whether the survivors
     // fit is the exact scan's call.
-    fn unfiltered<T>(
-        outcome: namidb_storage::Result<Option<T>>,
-    ) -> Result<Option<T>, ExecError> {
+    fn unfiltered<T>(outcome: namidb_storage::Result<Option<T>>) -> Result<Option<T>, ExecError> {
         match outcome {
             Ok(found) => Ok(found),
             Err(namidb_storage::Error::SearchResultLimitExceeded { .. }) => Ok(None),
@@ -4615,7 +4619,10 @@ async fn hydrate_ranked(
             let label_scope = [label.to_string()];
             for chunk in ids.chunks(EXIST_BATCH) {
                 crate::exec::limits::check_deadline()?;
-                match snapshot.try_batch_nodes_have_labels(&label_scope, chunk).await? {
+                match snapshot
+                    .try_batch_nodes_have_labels(&label_scope, chunk)
+                    .await?
+                {
                     Some(exists) => {
                         for (id, exists) in chunk.iter().zip(exists) {
                             out.push(exists.then(|| NodeValue {

@@ -409,7 +409,7 @@ fn projection_shapes(layout: Layout) -> Vec<String> {
         format!("{BM25}}}) YIELD node, score RETURN node.title AS t, score"),
         format!("{BM25}}}) YIELD node, score RETURN id(node) AS i, labels(node) AS l, score"),
         format!("{BM25}}}) YIELD node RETURN count(node) AS c, collect(node.n) AS ns"),
-        format!("{BM25}}}) YIELD node, score WHERE node.flag RETURN node.n AS n, score"),
+        format!("{BM25}}}) YIELD node, score WITH node, score WHERE node.flag RETURN node.n AS n, score"),
         format!(
             "{BM25}}}) YIELD node, score WITH node AS d, score \
              RETURN d.title AS t, d.n AS n, score ORDER BY n"
