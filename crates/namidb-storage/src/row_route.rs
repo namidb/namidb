@@ -25,16 +25,20 @@ pub enum OrderedPrefixRoute {
     KeyOnlyRows,
     /// Result rows hydrated for the requested window only.
     WindowRows,
+    /// A keyset page (`WHERE n.key > $last ORDER BY n.key LIMIT l`) entered
+    /// the index at its bound.
+    KeysetPage,
 }
 
 impl OrderedPrefixRoute {
-    pub const ALL: [OrderedPrefixRoute; 6] = [
+    pub const ALL: [OrderedPrefixRoute; 7] = [
         OrderedPrefixRoute::Light,
         OrderedPrefixRoute::Hydrated,
         OrderedPrefixRoute::CostDeclined,
         OrderedPrefixRoute::BackstopMismatch,
         OrderedPrefixRoute::KeyOnlyRows,
         OrderedPrefixRoute::WindowRows,
+        OrderedPrefixRoute::KeysetPage,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -45,6 +49,7 @@ impl OrderedPrefixRoute {
             OrderedPrefixRoute::BackstopMismatch => "backstop_mismatch",
             OrderedPrefixRoute::KeyOnlyRows => "key_only_rows",
             OrderedPrefixRoute::WindowRows => "window_rows",
+            OrderedPrefixRoute::KeysetPage => "keyset_page",
         }
     }
 
@@ -70,18 +75,26 @@ pub enum RowRoute {
     /// A `reduce` appended to its accumulator in place.
     ReduceInPlace,
     /// An UNWIND folded its elements straight into a streamed aggregate
-    /// (`count` / `sum`) without materialising a row per element.
+    /// without materialising a row per element.
     FusedAggregate,
+    /// A `TopN` over a label scan read only the sort-key columns, kept a
+    /// heap bounded by `SKIP + LIMIT` and hydrated only the window.
+    LateTopN,
+    /// A label scan ran through its WHERE / WITH chain straight into a
+    /// streamed aggregate, materialising neither the scan nor the chain.
+    FusedScanAggregate,
 }
 
 impl RowRoute {
-    pub const ALL: [RowRoute; 6] = [
+    pub const ALL: [RowRoute; 8] = [
         RowRoute::OwnedProjection,
         RowRoute::UnwindPruned,
         RowRoute::ForeachPruned,
         RowRoute::LoopScopePruned,
         RowRoute::ReduceInPlace,
         RowRoute::FusedAggregate,
+        RowRoute::LateTopN,
+        RowRoute::FusedScanAggregate,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -92,6 +105,8 @@ impl RowRoute {
             RowRoute::LoopScopePruned => "loop_scope_pruned",
             RowRoute::ReduceInPlace => "reduce_in_place",
             RowRoute::FusedAggregate => "fused_aggregate",
+            RowRoute::LateTopN => "late_topn",
+            RowRoute::FusedScanAggregate => "fused_scan_aggregate",
         }
     }
 
@@ -100,8 +115,8 @@ impl RowRoute {
     }
 }
 
-static ORDERED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static ROWS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static ORDERED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static ROWS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Add `count` to an ordered-prefix route counter.
 #[inline]

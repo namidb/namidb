@@ -76,6 +76,41 @@ impl OrderedPrefixMode {
     }
 }
 
+/// Bounds of a keyset page over the ordered String prefix
+/// (`WHERE n.key > $last ORDER BY n.key LIMIT l`): each bound is
+/// `(value, inclusive)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderedKeyRange {
+    pub lower: Option<(String, bool)>,
+    pub upper: Option<(String, bool)>,
+}
+
+impl OrderedKeyRange {
+    /// Whether `value` falls below the lower bound.
+    fn below_lower(&self, value: &str) -> bool {
+        self.lower.as_ref().is_some_and(|(bound, inclusive)| {
+            value < bound.as_str() || (!inclusive && value == bound.as_str())
+        })
+    }
+
+    /// Whether `value` (and so everything after it) lies past the upper bound.
+    fn past_upper(&self, value: &str) -> bool {
+        self.upper.as_ref().is_some_and(|(bound, inclusive)| {
+            value > bound.as_str() || (!inclusive && value == bound.as_str())
+        })
+    }
+
+    /// Whether no String can satisfy both bounds.
+    fn is_empty(&self) -> bool {
+        match (&self.lower, &self.upper) {
+            (Some((lo, lo_inc)), Some((hi, hi_inc))) => {
+                lo > hi || (lo == hi && !(*lo_inc && *hi_inc))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Fewest hydrations the light mode may spend before its cost switch
 /// declines, whatever the label's size: a small label answers either way in
 /// milliseconds.
@@ -158,6 +193,42 @@ impl Snapshot<'_> {
         limit: usize,
         mode: OrderedPrefixMode,
     ) -> Result<Option<Vec<(String, NodeId)>>> {
+        self.ordered_node_entries_impl(label, property, None, limit, mode)
+            .await
+    }
+
+    /// The first `limit` live `label` nodes whose String `property` lies in
+    /// `range`, in ascending order, as `(value, id)` pairs (keyset
+    /// pagination, 3.6). Each sidecar is entered at the lower bound, so a page
+    /// costs its own postings whatever its depth.
+    ///
+    /// Unlike the unbounded prefix, a short answer is complete: NULL and
+    /// missing values never satisfy a range. `None` in the same cases as
+    /// [`Self::ordered_node_entries_by_string_property`], and always in
+    /// [`OrderedPrefixMode::Legacy`] (3.5.4 had no keyset route).
+    pub async fn ordered_node_entries_by_string_property_in_range(
+        &self,
+        label: &str,
+        property: &str,
+        range: &OrderedKeyRange,
+        limit: usize,
+        mode: OrderedPrefixMode,
+    ) -> Result<Option<Vec<(String, NodeId)>>> {
+        if mode == OrderedPrefixMode::Legacy {
+            return Ok(None);
+        }
+        self.ordered_node_entries_impl(label, property, Some(range), limit, mode)
+            .await
+    }
+
+    async fn ordered_node_entries_impl(
+        &self,
+        label: &str,
+        property: &str,
+        range: Option<&OrderedKeyRange>,
+        limit: usize,
+        mode: OrderedPrefixMode,
+    ) -> Result<Option<Vec<(String, NodeId)>>> {
         namidb_core::profile_scope!("Snapshot::ordered_node_entries_by_string_property");
         self.telemetry(|t| t.record_ordered_prefix_call());
         if limit == 0 {
@@ -185,6 +256,9 @@ impl Snapshot<'_> {
         let Some(sidecars) = self.ordered_prefix_sidecars(label, property).await? else {
             return Ok(None);
         };
+        if range.is_some_and(OrderedKeyRange::is_empty) {
+            return Ok(Some(Vec::new()));
+        }
         match mode {
             OrderedPrefixMode::Legacy => {
                 self.ordered_prefix_legacy(label, property, limit, &sidecars)
@@ -194,6 +268,7 @@ impl Snapshot<'_> {
                 self.ordered_prefix_proven(
                     label,
                     property,
+                    range,
                     limit,
                     &sidecars,
                     mode == OrderedPrefixMode::Light,
@@ -276,12 +351,17 @@ impl Snapshot<'_> {
         &self,
         sidecars: &OrderedSidecars<'_>,
         prefix_target: usize,
+        lower: Option<&str>,
     ) -> Result<Option<(Vec<PassSource>, bool)>> {
         let mut sources =
             Vec::with_capacity(sidecars.unique.len() + sidecars.equality.len() + 1);
         let mut truncated_source_without_cursor = false;
         for (idx, sidecar) in &sidecars.unique {
-            if let Some(cursor) = OrderedStringPostingCursor::new_unique(sidecar.clone()) {
+            let cursor = match lower {
+                Some(lower) => OrderedStringPostingCursor::new_unique_from(sidecar.clone(), lower),
+                None => OrderedStringPostingCursor::new_unique(sidecar.clone()),
+            };
+            if let Some(cursor) = cursor {
                 sources.push(PassSource {
                     cursor,
                     sst: Some(*idx),
@@ -295,9 +375,16 @@ impl Snapshot<'_> {
                 self.paths.namespace_prefix().as_ref(),
                 sidecar.path
             );
-            let prefix = self
-                .fetch_equality_property_sidecar_prefix(sidecar, &absolute, prefix_target)
-                .await;
+            let prefix = match lower {
+                Some(lower) => {
+                    self.fetch_equality_sidecar_from(sidecar, &absolute, lower, prefix_target)
+                        .await
+                }
+                None => {
+                    self.fetch_equality_property_sidecar_prefix(sidecar, &absolute, prefix_target)
+                        .await
+                }
+            };
             let (map, truncated) = match prefix {
                 Ok(prefix) => prefix,
                 Err(error) if optional_accelerator_fallback(&error) => {
@@ -310,9 +397,11 @@ impl Snapshot<'_> {
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(cursor) =
-                OrderedStringPostingCursor::new_equality(map, sidecar.key_encoding, truncated)
-            {
+            let cursor = match lower {
+                Some(lower) => OrderedStringPostingCursor::new_equality_from(map, truncated, lower),
+                None => OrderedStringPostingCursor::new_equality(map, sidecar.key_encoding, truncated),
+            };
+            if let Some(cursor) = cursor {
                 sources.push(PassSource {
                     cursor,
                     sst: Some(*idx),
@@ -326,9 +415,17 @@ impl Snapshot<'_> {
             }
         }
         if let Some(sorted) = &sidecars.memtable {
-            if let Some(cursor) =
-                OrderedStringPostingCursor::new_equality(sorted.clone(), EqualityKeyEncoding::ScalarV1, false)
-            {
+            let cursor = match lower {
+                Some(lower) => {
+                    OrderedStringPostingCursor::new_equality_from(sorted.clone(), false, lower)
+                }
+                None => OrderedStringPostingCursor::new_equality(
+                    sorted.clone(),
+                    EqualityKeyEncoding::ScalarV1,
+                    false,
+                ),
+            };
+            if let Some(cursor) = cursor {
                 sources.push(PassSource {
                     cursor,
                     sst: None,
@@ -501,10 +598,12 @@ impl Snapshot<'_> {
     }
 
     /// The light / non-retaining hydrating merge (3.6).
+    #[allow(clippy::too_many_arguments)]
     async fn ordered_prefix_proven(
         &self,
         label: &str,
         property: &str,
+        range: Option<&OrderedKeyRange>,
         limit: usize,
         sidecars: &OrderedSidecars<'_>,
         light: bool,
@@ -532,14 +631,22 @@ impl Snapshot<'_> {
         loop {
             pass = pass.wrapping_add(1);
             let Some((mut sources, truncated_source_without_cursor)) =
-                self.ordered_prefix_pass_sources(sidecars, prefix_target).await?
+                self.ordered_prefix_pass_sources(
+                    sidecars,
+                    prefix_target,
+                    range.and_then(|range| range.lower.as_ref().map(|(lower, _)| lower.as_str())),
+                )
+                .await?
             else {
                 return Ok(None);
             };
             let mut out: Vec<(String, NodeId)> =
                 Vec::with_capacity(ordered_prefix_initial_capacity(limit));
             let mut confirmed_cutoff: Option<(String, NodeId)> = None;
-            while out.len() < limit {
+            // The merge reached a value past the range's upper bound: every
+            // later posting of every source is past it too.
+            let mut past_upper = false;
+            while out.len() < limit && !past_upper {
                 crate::cancel::check()?;
                 let batch_target = CONFIRM_BATCH.min(limit - out.len());
                 let mut window: Vec<Candidate> = Vec::with_capacity(batch_target);
@@ -555,6 +662,17 @@ impl Snapshot<'_> {
                     let Some((source, value, id)) = next else {
                         break;
                     };
+                    if let Some(range) = range {
+                        if range.past_upper(&value) {
+                            past_upper = true;
+                            break;
+                        }
+                        if range.below_lower(&value) {
+                            // The excluded boundary of a strict `>`.
+                            sources[source].cursor.advance();
+                            continue;
+                        }
+                    }
                     sources[source].cursor.advance();
                     let known = if remember {
                         match memo.entry((value.clone(), id)) {
@@ -658,6 +776,17 @@ impl Snapshot<'_> {
                     return Ok(Some(out));
                 }
             }
+            // A short keyset page is complete unless a source may still hold
+            // unread postings inside the range: one whose loaded part is
+            // exhausted (a source still showing a tuple shows one past the
+            // upper bound, or the merge would have taken it).
+            let short_needs_more = truncated_source_without_cursor
+                || sources
+                    .iter()
+                    .any(|source| source.cursor.truncated && source.cursor.current().is_none());
+            if range.is_some() && out.len() < limit && !short_needs_more {
+                return Ok(Some(out));
+            }
             if any_truncated {
                 let widened = prefix_target.saturating_mul(4);
                 if widened > prefix_target {
@@ -671,6 +800,56 @@ impl Snapshot<'_> {
             // for NULL/missing values and remains the exact fallback.
             return Ok(None);
         }
+    }
+
+    /// [`Snapshot::fetch_equality_property_sidecar_prefix`] entered at the
+    /// first key `>= lower`: a paged sidecar is read from the leaf holding
+    /// `lower`; a whole-object sidecar is read whole (the cursor then starts
+    /// at `lower`).
+    async fn fetch_equality_sidecar_from(
+        &self,
+        descriptor: &EqualityIndexDescriptor,
+        absolute: &str,
+        lower: &str,
+        min_postings: usize,
+    ) -> Result<(Arc<EqualityPropertySidecar>, bool)> {
+        let paged_path = match &descriptor.paged {
+            Some(paged) => Some((
+                format!("{}/{}", self.paths.namespace_prefix().as_ref(), paged.path),
+                paged.size_bytes,
+            )),
+            None if descriptor.format == PropertyIndexFormat::PagedV1 => {
+                Some((absolute.to_string(), descriptor.size_bytes))
+            }
+            None => None,
+        };
+        if let Some((path, size)) = paged_path {
+            let read = match self.pinned_sidecar_source(&path, Some(size)).await {
+                Ok(source) => {
+                    crate::sst::paged_index::equality_prefix_from_key_source(
+                        &source,
+                        lower.as_bytes(),
+                        min_postings,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match read {
+                Ok((map, stats)) if stats.index_entries == descriptor.distinct_values => {
+                    self.telemetry(|t| t.record_ordered_prefix_index_bytes_read(stats.bytes_read));
+                    return Ok((Arc::new(map), stats.values_truncated));
+                }
+                Ok(_) => {
+                    // A stale or partial paged object: let the whole-object
+                    // path decide, exactly as the unbounded prefix does.
+                }
+                Err(error) if optional_accelerator_fallback(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.fetch_equality_property_sidecar_prefix(descriptor, absolute, usize::MAX)
+            .await
     }
 
     /// The 3.5.4 merge, kept verbatim behind [`OrderedPrefixMode::Legacy`].
@@ -689,7 +868,7 @@ impl Snapshot<'_> {
         let mut prefix_target = limit;
         loop {
             let Some((mut sources, truncated_source_without_cursor)) =
-                self.ordered_prefix_pass_sources(sidecars, prefix_target).await?
+                self.ordered_prefix_pass_sources(sidecars, prefix_target, None).await?
             else {
                 return Ok(None);
             };

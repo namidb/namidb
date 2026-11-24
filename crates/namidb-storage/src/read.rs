@@ -122,7 +122,7 @@ mod search_lsm_read;
 // 3.6 r
 #[path = "ordered_prefix_read.rs"]
 mod ordered_prefix_read;
-pub use ordered_prefix_read::OrderedPrefixMode;
+pub use ordered_prefix_read::{OrderedKeyRange, OrderedPrefixMode};
 
 const SNAPSHOT_ROW_GROUP_CACHE_MAX_BYTES_ENV: &str = "NAMIDB_SNAPSHOT_ROW_GROUP_CACHE_MAX_BYTES";
 const SNAPSHOT_EDGE_READER_CACHE_MAX_BYTES_ENV: &str =
@@ -13004,6 +13004,38 @@ impl OrderedStringPostingCursor {
 
     fn new_unique(map: Arc<UniquePropertySidecar>) -> Option<Self> {
         let key = map.keys().next()?.clone();
+        Some(Self {
+            source: OrderedStringPostingSource::Unique(map),
+            key,
+            posting: 0,
+            truncated: false,
+            last_advanced: None,
+        })
+    }
+
+    /// [`Self::new_equality`] positioned at the first key `>= lower`
+    /// (keyset pagination, 3.6).
+    fn new_equality_from(
+        map: Arc<EqualityPropertySidecar>,
+        truncated: bool,
+        lower: &str,
+    ) -> Option<Self> {
+        let key = map
+            .range(lower.to_string()..)
+            .find(|(_, ids)| !ids.is_empty())
+            .map(|(key, _)| key.clone())?;
+        Some(Self {
+            source: OrderedStringPostingSource::Equality(map),
+            key,
+            posting: 0,
+            truncated,
+            last_advanced: None,
+        })
+    }
+
+    /// [`Self::new_unique`] positioned at the first key `>= lower`.
+    fn new_unique_from(map: Arc<UniquePropertySidecar>, lower: &str) -> Option<Self> {
+        let key = map.range(lower.to_string()..).next()?.0.clone();
         Some(Self {
             source: OrderedStringPostingSource::Unique(map),
             key,

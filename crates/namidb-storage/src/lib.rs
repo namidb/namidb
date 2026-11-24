@@ -155,4 +155,4 @@ pub use unique_index::UniqueProbe;
 pub use uri::{check_uri_within_prefix, parse_store, parse_uri, UriError};
 pub use wal::{WalRecord, WalSegment, WalSegmentRef, WalStore};
 // 3.6 r
-pub use read::OrderedPrefixMode;
+pub use read::{OrderedKeyRange, OrderedPrefixMode};
