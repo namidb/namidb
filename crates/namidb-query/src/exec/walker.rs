@@ -8574,19 +8574,39 @@ async fn seek_filter_membership(
         examined.store(0, Relaxed);
         let mut ids: Vec<NodeId> = Vec::new();
         let mut complete = true;
-        for value in alternatives {
-            // A posting over the remaining budget declines before any lookup.
-            let remaining = budget.saturating_sub(examined.load(Relaxed));
+        if alternatives.len() > 1 && filter_membership_seek_multi_value() {
+            // One lookup for all the alternatives: each sidecar is probed
+            // once, and the budget bounds their postings together.
+            MEMBERSHIP_SEEK_MULTI_VALUE.fetch_add(1, Relaxed);
             match snapshot
-                .indexed_node_ids_by_property_value_capped_where(
-                    label, property, value, remaining, &keep,
+                .indexed_node_ids_by_property_values_capped_where(
+                    label,
+                    property,
+                    alternatives,
+                    budget,
+                    &keep,
                 )
                 .await?
             {
-                Some(found) => ids.extend(found),
-                None => {
-                    complete = false;
-                    break;
+                Some(found) => ids = found,
+                None => complete = false,
+            }
+        } else {
+            for value in alternatives {
+                // A posting over the remaining budget declines before any
+                // lookup.
+                let remaining = budget.saturating_sub(examined.load(Relaxed));
+                match snapshot
+                    .indexed_node_ids_by_property_value_capped_where(
+                        label, property, value, remaining, &keep,
+                    )
+                    .await?
+                {
+                    Some(found) => ids.extend(found),
+                    None => {
+                        complete = false;
+                        break;
+                    }
                 }
             }
         }
@@ -8698,6 +8718,56 @@ pub fn filter_membership_speculative_dropped_seconds() -> f64 {
     MEMBERSHIP_SPECULATIVE_DROPPED_NANOS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
 }
 
+static MEMBERSHIP_SEEK_MULTI_VALUE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// IN conjuncts a filter membership seek looked up as one multi-value lookup
+/// (process total).
+#[doc(hidden)]
+pub fn filter_membership_seek_multi_value_lookups() -> u64 {
+    MEMBERSHIP_SEEK_MULTI_VALUE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test override of [`filter_membership_seek_multi_value`]: 0 none, 1 on,
+/// 2 off.
+static MEMBERSHIP_SEEK_MULTI_VALUE_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: force the multi-value IN lookup on or off (`None` restores
+/// `NAMIDB_FILTER_MEMBERSHIP_SEEK_MULTI_VALUE`).
+#[doc(hidden)]
+pub fn set_filter_membership_seek_multi_value_for_tests(enabled: Option<bool>) {
+    MEMBERSHIP_SEEK_MULTI_VALUE_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether a seek looks an IN conjunct up as one lookup for all its values
+/// (`NAMIDB_FILTER_MEMBERSHIP_SEEK_MULTI_VALUE`, default on; `0`/`off` looks
+/// the values up one after the other, as 3.5.4 did).
+fn filter_membership_seek_multi_value() -> bool {
+    match MEMBERSHIP_SEEK_MULTI_VALUE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_FILTER_MEMBERSHIP_SEEK_MULTI_VALUE")
+                .ok()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// What the posting lengths this process already knows say about a seek.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeekForecast {
@@ -8718,7 +8788,9 @@ enum SeekForecast {
 /// merge exceed its cap. So one alternative whose known postings alone
 /// exceed the budget declines the conjunct whatever the others hold, and
 /// alternatives whose postings are all known and sum to at most the budget
-/// never exceed what is left for each.
+/// never exceed what is left for each. When the alternatives are looked up
+/// as one multi-value lookup, it also declines once the known postings of
+/// its distinct keys together exceed the budget.
 fn group_forecast(
     snapshot: &Snapshot<'_>,
     label: &str,
@@ -8728,16 +8800,43 @@ fn group_forecast(
 ) -> SeekForecast {
     use namidb_storage::PostingBound;
     let mut total = 0usize;
+    // Postings of the distinct posting keys (the multi-value lookup probes
+    // `1` and `1.0`, or a repeated value, once).
+    let mut at_least = 0usize;
+    let mut keys: Vec<String> = Vec::new();
     let mut all_known = true;
     for value in alternatives {
-        match snapshot.equality_posting_bound(label, property, value) {
+        let bound = snapshot.equality_posting_bound(label, property, value);
+        let first_of_key = match namidb_storage::cache::encode_equality_property_value(value) {
+            Some(key) if !keys.contains(&key) => {
+                keys.push(key);
+                true
+            }
+            _ => false,
+        };
+        match bound {
             PostingBound::Unavailable => return SeekForecast::Declines,
             PostingBound::Known(n) | PostingBound::AtLeast(n) if n > budget => {
                 return SeekForecast::Declines;
             }
-            PostingBound::Known(n) => total = total.saturating_add(n),
-            PostingBound::AtLeast(_) | PostingBound::Unknown => all_known = false,
+            PostingBound::Known(n) => {
+                total = total.saturating_add(n);
+                if first_of_key {
+                    at_least = at_least.saturating_add(n);
+                }
+            }
+            PostingBound::AtLeast(n) => {
+                if first_of_key {
+                    at_least = at_least.saturating_add(n);
+                }
+                all_known = false;
+            }
+            PostingBound::Unknown => all_known = false,
         }
+    }
+    // One lookup for all the alternatives declines on their summed postings.
+    if keys.len() > 1 && filter_membership_seek_multi_value() && at_least > budget {
+        return SeekForecast::Declines;
     }
     if all_known && total <= budget {
         SeekForecast::Serves

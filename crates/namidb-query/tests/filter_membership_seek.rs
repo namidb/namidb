@@ -2231,3 +2231,160 @@ async fn cooperative_yields_bound_the_longest_poll() {
         "yields shorten the longest poll: {on_longest:?} vs {off_longest:?}"
     );
 }
+
+/// An IN conjunct is looked up as one lookup for all its values: each of
+/// the five sidecars is probed once (not once per value), and the answer is
+/// the per-value one, for served and declined lists, numbers that share a
+/// posting, repeated values and unflushed rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_conjunct_probes_each_sidecar_once() {
+    use namidb_query::{
+        filter_membership_seek_multi_value_lookups,
+        set_filter_membership_seek_multi_value_for_tests,
+    };
+    let _serial = SERIAL.lock().await;
+    let _hooks = LoadHooks::new(64, 0);
+    // Only the fixed cap bounds the seek (no share of the label), so every
+    // list below fits it and is served.
+    set_filter_membership_seek_population_divisor(Some(0));
+    let (mut writer, mut docs) = five_sst_fixture("membership-multi-value").await;
+    // A few unflushed rows, and moves of flushed ones.
+    let moved: Vec<NodeId> = docs.keys().copied().step_by(97).collect();
+    for (n, id) in moved.into_iter().enumerate() {
+        let doc = docs.get_mut(&id).unwrap();
+        doc.parent = 4 + n % 3;
+        writer.upsert_node(LABEL, id, &doc.record()).unwrap();
+    }
+    for n in 0..20 {
+        let id = NodeId::new();
+        let doc = Section {
+            label: LABEL,
+            parent: 5 + n % 2,
+            rank: 3,
+            level: 1,
+            active: true,
+        };
+        writer.upsert_node(LABEL, id, &doc.record()).unwrap();
+        docs.insert(id, doc);
+    }
+    writer.commit_batch().await.unwrap();
+    let snapshot = writer.snapshot();
+    let list = |values: &[&str]| {
+        map(&[(
+            "parentId",
+            RuntimeValue::List(values.iter().map(|v| string(v)).collect()),
+        )])
+    };
+    let filters = [
+        list(&["p1", "p4"]),
+        list(&["p4", "p5", "p6", "p-none"]),
+        list(&["p1", "p2"]),
+        list(&["p0", "p1"]),
+        map(&[(
+            "parentId",
+            RuntimeValue::List(vec![string("p5"), string("p5")]),
+        )]),
+        map(&[(
+            "rank",
+            RuntimeValue::List(vec![
+                RuntimeValue::Integer(3),
+                RuntimeValue::Float(3.0),
+                RuntimeValue::Integer(5),
+            ]),
+        )]),
+        map(&[
+            ("parentId", list_values(&["p4", "p6"])),
+            ("active", RuntimeValue::Bool(true)),
+        ]),
+    ];
+    fn list_values(values: &[&str]) -> RuntimeValue {
+        RuntimeValue::List(values.iter().map(|v| string(v)).collect())
+    }
+    for filter in &filters {
+        set_filter_membership_seek_multi_value_for_tests(Some(false));
+        let per_value = filter_membership_seek_ids_for_tests(&snapshot, LABEL, filter)
+            .await
+            .unwrap();
+        set_filter_membership_seek_multi_value_for_tests(Some(true));
+        let lookups0 = filter_membership_seek_multi_value_lookups();
+        let stats0 = namidb_storage::equality_sidecar_probe_stats();
+        let multi = filter_membership_seek_ids_for_tests(&snapshot, LABEL, filter)
+            .await
+            .unwrap();
+        let stats = namidb_storage::equality_sidecar_probe_stats();
+        assert_eq!(
+            filter_membership_seek_multi_value_lookups(),
+            lookups0 + 1,
+            "{filter:?}: one multi-value lookup"
+        );
+        assert!(
+            stats.probes - stats0.probes <= 5,
+            "{filter:?}: each sidecar probed at most once ({} probes)",
+            stats.probes - stats0.probes
+        );
+        let model = model_ids(&docs, filter);
+        if let Some(ids) = &multi {
+            assert_eq!(ids, &model, "{filter:?}: multi-value exact");
+        }
+        if let Some(ids) = &per_value {
+            assert_eq!(ids, &model, "{filter:?}: per-value exact");
+        }
+        // The fixed cap (4096) admits every list here.
+        assert!(multi.is_some(), "{filter:?}: served");
+        assert_eq!(
+            multi.is_some(),
+            per_value.is_some(),
+            "{filter:?}: same route"
+        );
+    }
+    // Over a budget: p0 (400 + moves) and p1 together exceed 500, each alone
+    // does not. One lookup declines on the sum.
+    set_filter_membership_seek_cap_for_tests(Some(500));
+    set_filter_membership_seek_multi_value_for_tests(Some(true));
+    let declined = filter_membership_seek_ids_for_tests(&snapshot, LABEL, &list(&["p0", "p1"]))
+        .await
+        .unwrap();
+    assert_eq!(declined, None, "declined on the summed postings");
+    set_filter_membership_seek_cap_for_tests(None);
+    set_filter_membership_seek_multi_value_for_tests(None);
+    set_filter_membership_seek_population_divisor(None);
+}
+
+/// Inside a write transaction (whose overlay answers per value), the
+/// multi-value lookup looks the values up in turn: same answer as the
+/// per-value seek, staged rows included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_conjunct_in_a_write_transaction_is_exact() {
+    use namidb_query::set_filter_membership_seek_multi_value_for_tests;
+    let _serial = SERIAL.lock().await;
+    // Only the fixed cap bounds the seek, so both values fit it.
+    set_filter_membership_seek_population_divisor(Some(0));
+    let (mut writer, mut docs) = speculation_fixture("membership-multi-value-tx").await;
+    let id = NodeId::new();
+    let doc = Section {
+        label: LABEL,
+        parent: 2,
+        rank: 1,
+        level: 1,
+        active: true,
+    };
+    writer.upsert_node(LABEL, id, &doc.record()).unwrap();
+    docs.insert(id, doc);
+    let snapshot = writer.transactional_overlay_snapshot();
+    let filter = map(&[(
+        "parentId",
+        RuntimeValue::List(vec![string("p2"), string("p3")]),
+    )]);
+    for multi in [false, true] {
+        set_filter_membership_seek_multi_value_for_tests(Some(multi));
+        assert_eq!(
+            filter_membership_seek_ids_for_tests(&snapshot, LABEL, &filter)
+                .await
+                .unwrap(),
+            Some(model_ids(&docs, &filter)),
+            "multi-value {multi}"
+        );
+    }
+    set_filter_membership_seek_multi_value_for_tests(None);
+    set_filter_membership_seek_population_divisor(None);
+}

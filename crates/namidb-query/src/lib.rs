@@ -54,9 +54,10 @@ pub use exec::{
 };
 // 3.6 l
 pub use exec::{
-    filter_membership_speculation_skips, filter_membership_speculative_dropped_seconds,
-    set_filter_membership_speculation_for_tests, FilterMembershipSpeculation,
-    FilterMembershipSpeculationSkips,
+    filter_membership_seek_multi_value_lookups, filter_membership_speculation_skips,
+    filter_membership_speculative_dropped_seconds,
+    set_filter_membership_seek_multi_value_for_tests, set_filter_membership_speculation_for_tests,
+    FilterMembershipSpeculation, FilterMembershipSpeculationSkips,
 };
 pub use optimize::{convert_cross_to_hash, normalize_filters, optimize, predicate_pushdown};
 pub use parser::{parse, ParseError, ParseResult, Query};

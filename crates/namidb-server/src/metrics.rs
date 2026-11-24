@@ -1448,6 +1448,20 @@ fn render_load_aware_reads(out: &mut String) {
         "namidb_equality_sidecar_probe_fanout_reduced_total {}",
         probes.fanout_reduced
     );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_equality_multi_value_lookups_total Capped IN lookups that probed each \
+         equality-index file once for all their values."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_equality_multi_value_lookups_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_equality_multi_value_lookups_total {}",
+        probes.multi_value_lookups
+    );
 }
 
 /// Load-signal gauges from [`namidb_storage::load`].

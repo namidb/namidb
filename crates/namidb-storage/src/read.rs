@@ -274,6 +274,8 @@ static EQUALITY_SIDECAR_FANOUT_REDUCED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static EQUALITY_SIDECAR_EARLY_DECLINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static EQUALITY_MULTI_VALUE_LOOKUPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// What a process knows, without I/O, about the posting set an equality
 /// lookup would merge ([`Snapshot::equality_posting_bound`]).
@@ -341,6 +343,8 @@ pub struct EqualitySidecarProbeStats {
     pub fanout_reduced: u64,
     /// Capped lookups declined while probes were still due or in flight.
     pub early_declines: u64,
+    /// `IN` lookups that probed each sidecar once for all their values.
+    pub multi_value_lookups: u64,
 }
 
 pub fn equality_sidecar_probe_stats() -> EqualitySidecarProbeStats {
@@ -350,6 +354,7 @@ pub fn equality_sidecar_probe_stats() -> EqualitySidecarProbeStats {
         memo_declines: EQUALITY_POSTING_MEMO_DECLINES.load(Relaxed),
         fanout_reduced: EQUALITY_SIDECAR_FANOUT_REDUCED.load(Relaxed),
         early_declines: EQUALITY_SIDECAR_EARLY_DECLINES.load(Relaxed),
+        multi_value_lookups: EQUALITY_MULTI_VALUE_LOOKUPS.load(Relaxed),
     }
 }
 
@@ -1794,6 +1799,301 @@ impl<'mt> Snapshot<'mt> {
                 IndexedPropertyLookup::Unavailable | IndexedPropertyLookup::Truncated => None,
             },
         )
+    }
+
+    /// [`Self::indexed_node_ids_by_property_value_capped_where`] for
+    /// `property IN values`, as one lookup: each sidecar is probed once for
+    /// all the values (one header and index walk instead of one per value),
+    /// and the cap bounds the postings of all the values together. A node is
+    /// kept when its current `property` equals one of the values (Cypher
+    /// equality) and `keep` accepts it. `None` when the index cannot answer
+    /// or the postings exceed `max_candidates`.
+    ///
+    /// Inside a write transaction (whose overlay answers per value) the
+    /// values are looked up one after the other, each capped at what the
+    /// earlier ones left.
+    pub async fn indexed_node_ids_by_property_values_capped_where(
+        &self,
+        label: &str,
+        property: &str,
+        values: &[Value],
+        max_candidates: usize,
+        keep: &IndexedNodeFilter<'_>,
+    ) -> Result<Option<Vec<NodeId>>> {
+        namidb_core::profile_scope!("Snapshot::indexed_node_ids_by_property_values");
+        // One value per posting key (`1` and `1.0` share one); `null`
+        // equals nothing.
+        let mut keyed: Vec<(String, &Value)> = Vec::with_capacity(values.len());
+        for value in values {
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let Some(key) = crate::cache::encode_equality_property_value(value) else {
+                return Ok(None);
+            };
+            if !keyed.iter().any(|(seen, _)| *seen == key) {
+                keyed.push((key, value));
+            }
+        }
+        if keyed.len() <= 1 || self.transactional_property_index.is_some() {
+            return self
+                .indexed_node_ids_by_property_values_in_turn(
+                    label,
+                    property,
+                    &keyed
+                        .iter()
+                        .map(|(_, value)| (*value).clone())
+                        .collect::<Vec<_>>(),
+                    max_candidates,
+                    keep,
+                )
+                .await;
+        }
+        let indexed = !label.is_empty()
+            && self
+                .manifest
+                .manifest
+                .schema
+                .label(label)
+                .and_then(|def| def.properties.iter().find(|p| p.name == property))
+                .is_some_and(|p| p.indexed || p.unique);
+        if !indexed {
+            return self
+                .indexed_node_ids_by_property_values_in_turn(
+                    label,
+                    property,
+                    &keyed
+                        .iter()
+                        .map(|(_, value)| (*value).clone())
+                        .collect::<Vec<_>>(),
+                    max_candidates,
+                    keep,
+                )
+                .await;
+        }
+        EQUALITY_MULTI_VALUE_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for _ in &keyed {
+            self.telemetry(|t| t.record_equality_lookup());
+        }
+        // Every value must be answerable by the same sidecars.
+        let mut selection: Option<Vec<(usize, &EqualityIndexDescriptor)>> = None;
+        for (_, value) in &keyed {
+            let Some(sidecars) = self.equality_lookup_sidecars(label, property, value) else {
+                crate::route_telemetry::record_property(false);
+                return Ok(None);
+            };
+            match &selection {
+                None => selection = Some(sidecars),
+                Some(first) => {
+                    let same = first.len() == sidecars.len()
+                        && first
+                            .iter()
+                            .zip(&sidecars)
+                            .all(|((a, da), (b, db))| a == b && std::ptr::eq(*da, *db));
+                    if !same {
+                        crate::route_telemetry::record_property(false);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let sidecars = selection.unwrap_or_default();
+        let memtable = self.memtable_property_claimants(label, property)?;
+        let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
+        let mut advertised = 0_usize;
+        for (key, _) in &keyed {
+            let unflushed = memtable.get(key).map_or(0, |ids| ids.len());
+            advertised = advertised.saturating_add(unflushed);
+            if unflushed > 0 {
+                cursors.push(EqualityNodePostingCursor::memtable(
+                    memtable.clone(),
+                    key.clone(),
+                ));
+            }
+        }
+        // (sidecar, its absolute path, the probe key of each value).
+        let probes: Vec<(&EqualityIndexDescriptor, String, Vec<String>)> = sidecars
+            .into_iter()
+            .map(|(_idx, sidecar)| {
+                let absolute = format!(
+                    "{}/{}",
+                    self.paths.namespace_prefix().as_ref(),
+                    sidecar.path
+                );
+                let keys = keyed
+                    .iter()
+                    .map(|(_, value)| {
+                        equality_sidecar_key(sidecar.key_encoding, value)
+                            .expect("sidecar compatibility checked by the selection")
+                    })
+                    .collect();
+                (sidecar, absolute, keys)
+            })
+            .collect();
+        let known = probes
+            .iter()
+            .flat_map(|(_, absolute, keys)| {
+                keys.iter()
+                    .filter_map(move |key| self.posting_length_memo_get(absolute, key))
+            })
+            .fold(advertised, usize::saturating_add);
+        if known > max_candidates {
+            EQUALITY_POSTING_MEMO_DECLINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(None);
+        }
+        let read_limit = Some(max_candidates);
+        let fanout = equality_sidecar_probe_fanout(probes.len());
+        let early_decline = equality_sidecar_early_decline_enabled();
+        let mut results: Vec<Option<Result<SidecarProbe>>> =
+            std::iter::repeat_with(|| None).take(probes.len()).collect();
+        {
+            use futures::StreamExt;
+            use std::sync::atomic::Ordering::Relaxed;
+            type Pending<'f> = futures::future::BoxFuture<'f, (usize, Result<SidecarProbe>)>;
+            let mut pending: Vec<Pending<'_>> = Vec::with_capacity(probes.len());
+            for (index, (sidecar, absolute, keys)) in probes.iter().enumerate() {
+                let sidecar: &EqualityIndexDescriptor = sidecar;
+                let absolute: &str = absolute;
+                let keys: &[String] = keys;
+                pending.push(Box::pin(async move {
+                    EQUALITY_SIDECAR_PROBES.fetch_add(1, Relaxed);
+                    let result = self
+                        .probe_equality_property_sidecar_limited(
+                            sidecar, absolute, keys, read_limit,
+                        )
+                        .await;
+                    (index, result)
+                }));
+            }
+            let mut arrived = futures::stream::iter(pending).buffer_unordered(fanout);
+            while let Some((index, sidecar_probe)) = arrived.next().await {
+                if let Ok((map, posting_len, truncated)) = &sidecar_probe {
+                    let (_, absolute, keys) = &probes[index];
+                    // Per-value lengths are known for the postings read
+                    // whole (a truncated one stopped at the read limit).
+                    for key in keys {
+                        let length = map.get(key).map_or(0, Vec::len);
+                        if !*truncated || length < max_candidates {
+                            self.posting_length_memo_put(absolute, key, length);
+                        }
+                    }
+                    advertised = advertised.saturating_add(*posting_len);
+                    if early_decline && advertised > max_candidates {
+                        EQUALITY_SIDECAR_EARLY_DECLINES.fetch_add(1, Relaxed);
+                        return Ok(None);
+                    }
+                }
+                results[index] = Some(sidecar_probe);
+                crate::cancel::yield_if_slice_spent().await;
+            }
+        }
+        let mut truncated_source_without_cursor = false;
+        for ((sidecar, _absolute, keys), sidecar_probe) in probes.into_iter().zip(results) {
+            let (map, _posting_len, truncated) =
+                match sidecar_probe.expect("every probe ran to completion") {
+                    Ok(result) => result,
+                    Err(error) if optional_accelerator_fallback(&error) => {
+                        tracing::warn!(
+                            path = %sidecar.path,
+                            error = %error,
+                            "equality accelerator unavailable; falling back to exact scan"
+                        );
+                        crate::route_telemetry::record_property(false);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+            for key in keys {
+                if map.get(&key).is_some_and(|ids| !ids.is_empty()) {
+                    cursors.push(EqualityNodePostingCursor::Sidecar {
+                        map: map.clone(),
+                        key,
+                        position: 0,
+                        truncated,
+                    });
+                } else {
+                    truncated_source_without_cursor |= truncated;
+                }
+            }
+        }
+        // Over-counts ids present in several versions or values, as the
+        // single-value lookup does: the safe side is to decline.
+        if advertised > max_candidates {
+            return Ok(None);
+        }
+        let mut confirmed = Vec::with_capacity(advertised);
+        const CONFIRM_BATCH: usize = 256;
+        loop {
+            let mut batch = Vec::with_capacity(CONFIRM_BATCH);
+            while batch.len() < CONFIRM_BATCH {
+                let Some(id) = next_equality_candidate(&mut cursors) else {
+                    break;
+                };
+                self.telemetry(|t| t.record_equality_candidate_iterated());
+                batch.push(id);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
+            let views = self.batch_lookup_nodes(label, &batch).await?;
+            for (id, view) in batch.into_iter().zip(views) {
+                // Cypher equality with any of the values (see the
+                // single-value lookup).
+                if view.as_ref().is_some_and(|view| {
+                    view.properties.get(property).is_some_and(|current| {
+                        keyed
+                            .iter()
+                            .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
+                    }) && keep(view)
+                }) {
+                    confirmed.push(id);
+                }
+            }
+        }
+        if truncated_source_without_cursor
+            || cursors
+                .iter()
+                .any(EqualityNodePostingCursor::has_truncated_suffix)
+        {
+            return Ok(None);
+        }
+        crate::route_telemetry::record_property(true);
+        Ok(Some(confirmed))
+    }
+
+    /// `property IN values` as one capped lookup per value, in turn, each
+    /// capped at what the candidates examined so far left of the cap.
+    async fn indexed_node_ids_by_property_values_in_turn(
+        &self,
+        label: &str,
+        property: &str,
+        values: &[Value],
+        max_candidates: usize,
+        keep: &IndexedNodeFilter<'_>,
+    ) -> Result<Option<Vec<NodeId>>> {
+        let examined = std::sync::atomic::AtomicUsize::new(0);
+        let counting = |view: &NodeView| {
+            examined.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            keep(view)
+        };
+        let mut ids = Vec::new();
+        for value in values {
+            let remaining =
+                max_candidates.saturating_sub(examined.load(std::sync::atomic::Ordering::Relaxed));
+            match self
+                .indexed_node_ids_by_property_value_capped_where(
+                    label, property, value, remaining, &counting,
+                )
+                .await?
+            {
+                Some(found) => ids.extend(found),
+                None => return Ok(None),
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids))
     }
 
     /// Flushed live `label` rows from the manifest alone (no I/O, no memtable
