@@ -30,6 +30,24 @@ use crate::sst::search_delta::{
 use crate::sst::vector::v5::VectorMemberFilter;
 
 const WINNER_PROBE_BATCH: usize = 512;
+/// Version-table probe chunks one vector reconciliation keeps in flight.
+#[cfg(feature = "vector-index")]
+const RECONCILE_FANOUT: usize = 4;
+
+/// [`RECONCILE_FANOUT`], or `NAMIDB_VECTOR_RECONCILE_FANOUT` (1 probes the
+/// chunks one after another, as 3.5.4 did).
+#[cfg(feature = "vector-index")]
+fn reconcile_fanout() -> usize {
+    static FANOUT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FANOUT.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_RECONCILE_FANOUT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|fanout| *fanout > 0)
+            .unwrap_or(RECONCILE_FANOUT)
+            .min(16)
+    })
+}
 /// Segment lookups inside one query are independent object-store reads. Issuing
 /// them serially turns a generation of N segments into N dependent round trips
 /// before anything can be scored, which dominates cold latency far more than
@@ -1301,22 +1319,38 @@ async fn reconcile_vector_candidates(
     generation: &OpenedVectorGeneration,
     candidates: &[VectorCandidate],
 ) -> Result<Option<Vec<VectorCandidate>>> {
+    use futures::StreamExt as _;
+
     let mut accepted = Vec::with_capacity(candidates.len());
-    for chunk in candidates.chunks(WINNER_PROBE_BATCH) {
-        crate::cancel::check()?;
-        let node_ids = chunk
-            .iter()
-            .map(|candidate| candidate.node_id)
-            .collect::<Vec<_>>();
-        let winners = probe_winners(
-            generation
-                .segments
-                .iter()
-                .rev()
-                .filter_map(OpenedVectorSegment::version_reader),
-            &node_ids,
-        )
-        .await?;
+    let readers: Vec<&SearchVersionTableReader> = generation
+        .segments
+        .iter()
+        .rev()
+        .filter_map(OpenedVectorSegment::version_reader)
+        .collect();
+    // Chunks are independent version-table probes: a few in flight turn a
+    // large `k`'s serial chain of round trips into a short one. Ordered, so
+    // the accepted candidates and any conflict verdict are those of the
+    // serial loop. Built as a Vec of futures first (see `probe_winners`).
+    let probes = candidates
+        .chunks(WINNER_PROBE_BATCH)
+        .map(|chunk| {
+            let readers = readers.clone();
+            async move {
+                crate::cancel::check()?;
+                let node_ids = chunk
+                    .iter()
+                    .map(|candidate| candidate.node_id)
+                    .collect::<Vec<_>>();
+                probe_winners(readers, &node_ids)
+                    .await
+                    .map(|winners| (chunk, winners))
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut probes = futures::stream::iter(probes).buffered(reconcile_fanout());
+    while let Some(probed) = probes.next().await {
+        let (chunk, winners) = probed?;
         if winners.conflict {
             tracing::warn!(
                 index = %generation.state.index_name,
