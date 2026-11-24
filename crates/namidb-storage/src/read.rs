@@ -416,6 +416,11 @@ impl crate::sst::vector::v5::VectorV5RangeSource for SearchObjectRangeSource {
     }
 
     async fn read_small(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        if fine_coalesce_enabled() {
+            // Candidate rows of a large re-rank are thousands of scattered
+            // 16 KiB pages: fetch the missing ones in runs.
+            return self.pinned.read_fine_coalesced(ranges).await;
+        }
         self.pinned
             .read_ranges_as(ranges, crate::range_cache::ReadGranularity::Fine)
             .await
@@ -430,6 +435,19 @@ impl crate::sst::vector::v5::VectorV5RangeSource for SearchObjectRangeSource {
             .prime_blocks_persistent(ranges, 8 * 1024 * 1024, 64 * 1024, 4)
             .await
     }
+}
+
+/// `NAMIDB_VECTOR_FINE_COALESCE=0`: read vector re-rank rows one fine page
+/// per request, as 3.5.4 did.
+#[cfg(feature = "vector-index")]
+fn fine_coalesce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_VECTOR_FINE_COALESCE").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
 }
 
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
