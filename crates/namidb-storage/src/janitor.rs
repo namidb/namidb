@@ -64,6 +64,15 @@
 //! manifest version, under the same `min_age` guard (see the deletion
 //! rule inline at the sweep). Also removes a stale `memtable_snapshot.bin`
 //! once its exact WAL binding no longer matches the current manifest.
+//! 7. Lists `build/` (resumable index builds, [`crate::search_build`]). A job
+//! whose lease (`manifest/pins/build-<job>.json`) is live and whose latest
+//! checkpoint still applies to the current manifest keeps that checkpoint
+//! and the chunks it names; every other object of it (superseded folds, a
+//! crash between a chunk upload and its checkpoint) and every object of a
+//! dead job (no checkpoint, an expired lease, an index that was dropped,
+//! re-created or migrated) is reclaimed once older than `min_age`, with the
+//! dead job's lease. The basis closure a live build lease keeps is reported
+//! as `build_basis_retained`.
 //!
 //! ## Safety
 //!
@@ -196,6 +205,23 @@ pub struct JanitorReport {
     pub live_sst_bytes: u64,
     /// Bytes of the listed WAL segments in the live set.
     pub live_wal_bytes: u64,
+    /// Objects listed under `build/` (resumable index builds), before deletion.
+    pub build_objects: usize,
+    /// Bytes of the objects in `build_objects`.
+    pub build_bytes: u64,
+    /// Build jobs with a live lease and a checkpoint that still applies.
+    pub build_jobs_live: usize,
+    /// `build/` objects (and dead build leases) reclaimed this sweep (or that
+    /// would be, in a dry run).
+    pub build_objects_reclaimed: usize,
+    /// Bytes held by the objects in `build_objects_reclaimed`.
+    pub build_bytes_freed: u64,
+    /// `sst/` objects kept only because a running index build's lease pins
+    /// its basis version: at most one older copy of the node data, for as
+    /// long as the build (or its lease TTL) lasts.
+    pub build_basis_retained: usize,
+    /// Bytes held by the objects in `build_basis_retained`.
+    pub build_basis_retained_bytes: u64,
 }
 
 impl JanitorReport {
@@ -212,6 +238,8 @@ impl JanitorReport {
             || self.wal_segments_reclaimed > 0
             || self.memtable_snapshots_reclaimed > 0
             || self.restore_window_retained > 0
+            || self.build_objects_reclaimed > 0
+            || self.build_basis_retained > 0
     }
 }
 
@@ -570,6 +598,10 @@ pub async fn sweep_orphans_with(
     let mut window: Option<RestoreWindow> = None;
     // Every lease honoured, by path, for the pre-delete re-check.
     let mut honoured: std::collections::HashMap<String, crate::pin::PinLease> = Default::default();
+    // Build leases (`build-<job>.json`), with their write times, for step 7.
+    let mut build_leases: std::collections::HashMap<String, chrono::DateTime<Utc>> =
+        Default::default();
+    let mut build_versions: std::collections::BTreeSet<u64> = Default::default();
     let now_unix = now.timestamp();
     let mut pins = store.list(Some(&paths.pins_dir()));
     while let Some(meta) = pins.try_next().await.map_err(Error::ObjectStore)? {
@@ -594,6 +626,17 @@ pub async fn sweep_orphans_with(
             continue;
         }
         report.pins_honoured += 1;
+        if let Some(job) = meta
+            .location
+            .filename()
+            .and_then(|name| name.strip_prefix(crate::paths::BUILD_PIN_PREFIX))
+            .and_then(|name| name.strip_suffix(".json"))
+        {
+            build_leases.insert(job.to_owned(), meta.last_modified);
+            if lease.scope == crate::pin::PinScope::Point {
+                build_versions.insert(lease.version);
+            }
+        }
         match lease.scope {
             crate::pin::PinScope::Floor => pin_floor = pin_floor.min(lease.version),
             crate::pin::PinScope::Point => {
@@ -714,6 +757,7 @@ pub async fn sweep_orphans_with(
     let extra_versions: std::collections::BTreeSet<u64> = point_versions
         .iter()
         .copied()
+        .filter(|v| !build_versions.contains(v))
         .chain(window.map(|w| w.version))
         .filter(|v| *v < horizon)
         .collect();
@@ -729,6 +773,33 @@ pub async fn sweep_orphans_with(
                 None => debug!(
                     version,
                     "point/window-pinned manifest version already reclaimed; skipping"
+                ),
+            }
+            Ok(())
+        },
+    )
+    .await?;
+
+    // Basis versions of running index builds (point leases named
+    // `build-<job>`): kept like any point lease, and what only they keep is
+    // reported as the cost of resumable builds.
+    let mut build_only = ObjectSet::default();
+    for_each_manifest_version(
+        manifest_store,
+        build_versions
+            .iter()
+            .copied()
+            .filter(|v| *v < horizon && !extra_versions.contains(v)),
+        |version, manifest| {
+            match manifest {
+                Some(manifest) => {
+                    build_only.mark_outside(manifest, &live);
+                    live.mark(manifest);
+                    report.live_versions_loaded += 1;
+                }
+                None => debug!(
+                    version,
+                    "build-pinned manifest version already reclaimed; skipping"
                 ),
             }
             Ok(())
@@ -893,6 +964,11 @@ pub async fn sweep_orphans_with(
         }
         if live.paths.contains(relative) {
             report.live_sst_bytes = report.live_sst_bytes.saturating_add(meta.size);
+            if build_only.paths.contains(relative) {
+                report.build_basis_retained += 1;
+                report.build_basis_retained_bytes =
+                    report.build_basis_retained_bytes.saturating_add(meta.size);
+            }
             continue;
         }
         match classify(meta.last_modified, superseded.paths.contains(relative)) {
@@ -1055,6 +1131,18 @@ pub async fn sweep_orphans_with(
         }
     }
 
+    sweep_build_jobs(
+        store.as_ref(),
+        paths,
+        &current.manifest,
+        &build_leases,
+        now,
+        min_age_secs,
+        delete,
+        &mut report,
+    )
+    .await?;
+
     // Reclaim a stale `memtable_snapshot.bin`. The snapshot is a cold-start
     // cache over the CURRENT manifest's unflushed WAL closure; version 2 names
     // that exact descriptor vector. A flush can garbage-collect the highest
@@ -1093,6 +1181,113 @@ pub async fn sweep_orphans_with(
     }
 
     Ok(report)
+}
+
+/// Step 7 of the sweep: `build/` (see the module docs). `leases` are the
+/// unexpired build leases the sweep honoured, by job, with their write times.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_build_jobs(
+    store: &dyn object_store::ObjectStore,
+    paths: &crate::paths::NamespacePaths,
+    current: &crate::manifest::Manifest,
+    leases: &std::collections::HashMap<String, chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+    min_age_secs: i64,
+    delete: bool,
+    report: &mut JanitorReport,
+) -> Result<()> {
+    let build_dir = paths.build_dir();
+    let mut jobs: std::collections::BTreeMap<String, Vec<object_store::ObjectMeta>> =
+        Default::default();
+    let mut listing = store.list(Some(&build_dir));
+    while let Some(meta) = listing.try_next().await.map_err(Error::ObjectStore)? {
+        report.build_objects += 1;
+        report.build_bytes = report.build_bytes.saturating_add(meta.size);
+        let Some(job) = meta
+            .location
+            .prefix_match(&build_dir)
+            .and_then(|mut parts| parts.next())
+            .map(|part| part.as_ref().to_owned())
+        else {
+            continue;
+        };
+        jobs.entry(job).or_default().push(meta);
+    }
+    let old_enough =
+        |modified: chrono::DateTime<Utc>| (now - modified).num_seconds() >= min_age_secs;
+    for (job, objects) in &jobs {
+        let checkpoint = crate::search_build::latest_checkpoint_in(store, objects, job).await?;
+        let lease_live = leases.contains_key(job);
+        let live = lease_live
+            && checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.applies_to(current));
+        let keep: HashSet<String> = match (&checkpoint, live) {
+            (Some(checkpoint), true) => checkpoint
+                .chunk_names()
+                .map(str::to_owned)
+                .chain(std::iter::once(
+                    paths
+                        .build_checkpoint(job, checkpoint.seq)
+                        .filename()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ))
+                .collect(),
+            _ => HashSet::new(),
+        };
+        if live {
+            report.build_jobs_live += 1;
+        }
+        for meta in objects {
+            let name = meta.location.filename().unwrap_or_default();
+            if keep.contains(name) {
+                continue;
+            }
+            if !old_enough(meta.last_modified) {
+                report.skipped_too_young += 1;
+                continue;
+            }
+            report.build_objects_reclaimed += 1;
+            report.build_bytes_freed = report.build_bytes_freed.saturating_add(meta.size);
+            if delete {
+                match store.delete(&meta.location).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(other) => return Err(Error::ObjectStore(other)),
+                }
+            }
+        }
+        // A dead job's lease would hold its basis until it expires: release
+        // it once the job has a checkpoint that no longer applies, or has
+        // none and nothing younger than `min_age`.
+        let dead = match &checkpoint {
+            Some(_) => !live,
+            None => objects.iter().all(|meta| old_enough(meta.last_modified)),
+        };
+        if dead && lease_live && leases.get(job).is_some_and(|written| old_enough(*written)) {
+            report.build_objects_reclaimed += 1;
+            if delete {
+                match store.delete(&paths.build_pin_object(job)).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(other) => return Err(Error::ObjectStore(other)),
+                }
+            }
+        }
+    }
+    // A build lease without any job object left (its holder deleted the job
+    // but not the lease, or never uploaded anything).
+    for (job, written) in leases {
+        if !jobs.contains_key(job) && old_enough(*written) {
+            report.build_objects_reclaimed += 1;
+            if delete {
+                match store.delete(&paths.build_pin_object(job)).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(other) => return Err(Error::ObjectStore(other)),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
