@@ -1509,7 +1509,7 @@ fn render_storage_tier(out: &mut String) {
         &'static str,
         fn(&namidb_storage::store_limit::StoreClassStats) -> String,
     );
-    let families: [Family; 6] = [
+    let families: [Family; 7] = [
         (
             "namidb_store_limit",
             "gauge",
@@ -1527,6 +1527,12 @@ fn render_storage_tier(out: &mut String) {
             "counter",
             "Object-store requests through the limiter by class.",
             |s| s.requests.to_string(),
+        ),
+        (
+            "namidb_store_bypassed_total",
+            "counter",
+            "Small single-shot object-store puts (commits, manifests) that skipped the slots.",
+            |s| s.bypassed.to_string(),
         ),
         (
             "namidb_store_waits_total",

@@ -17,6 +17,12 @@
 //! * writes: puts, multipart parts, copies, renames and deletes;
 //!   `NAMIDB_STORE_MAX_INFLIGHT_WRITES`, default 64.
 //!
+//! A single-shot put of at most `NAMIDB_STORE_SMALL_PUT_BYPASS_BYTES`
+//! (default 1 MiB; `0`: none) skips the write slots: those are commits (WAL
+//! segments), manifests and leases, already serialized per namespace, and a
+//! commit must not queue behind the multipart parts of a flush or a
+//! compaction. Their number is bounded by the namespaces committing at once.
+//!
 //! `0` turns a class off (unbounded, as in 3.5.4). LISTs are not limited:
 //! they are rare, and a listing consumed lazily while its items are read
 //! must not hold a read permit.
@@ -59,6 +65,11 @@ pub const STORE_MAX_INFLIGHT_READS_ENV: &str = "NAMIDB_STORE_MAX_INFLIGHT_READS"
 pub const STORE_MAX_INFLIGHT_WRITES_ENV: &str = "NAMIDB_STORE_MAX_INFLIGHT_WRITES";
 /// Default write cap.
 pub const DEFAULT_STORE_MAX_INFLIGHT_WRITES: usize = 64;
+/// Environment variable: single-shot puts up to this many bytes skip the
+/// write slots.
+pub const STORE_SMALL_PUT_BYPASS_ENV: &str = "NAMIDB_STORE_SMALL_PUT_BYPASS_BYTES";
+/// Default of [`STORE_SMALL_PUT_BYPASS_ENV`].
+pub const DEFAULT_STORE_SMALL_PUT_BYPASS_BYTES: usize = 1024 * 1024;
 /// How often a waiting request re-checks the statement's interrupt.
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
@@ -96,6 +107,8 @@ pub struct StoreLimits {
     writes: Option<Arc<Semaphore>>,
     read_limit: usize,
     write_limit: usize,
+    /// Single-shot puts up to this size take no write slot (`0`: none).
+    small_put_bypass_bytes: usize,
 }
 
 impl fmt::Debug for StoreLimits {
@@ -103,19 +116,35 @@ impl fmt::Debug for StoreLimits {
         f.debug_struct("StoreLimits")
             .field("reads", &self.read_limit)
             .field("writes", &self.write_limit)
+            .field("small_put_bypass_bytes", &self.small_put_bypass_bytes)
             .finish()
     }
 }
 
 impl StoreLimits {
     /// Limits of `reads` and `writes` concurrent requests (`0`: unbounded).
+    /// Every put takes a write slot; see [`Self::with_small_put_bypass`].
     pub fn new(reads: usize, writes: usize) -> Self {
         Self {
             reads: (reads > 0).then(|| Arc::new(Semaphore::new(reads))),
             writes: (writes > 0).then(|| Arc::new(Semaphore::new(writes))),
             read_limit: reads,
             write_limit: writes,
+            small_put_bypass_bytes: 0,
         }
+    }
+
+    /// Let single-shot puts of at most `bytes` skip the write slots.
+    pub fn with_small_put_bypass(mut self, bytes: usize) -> Self {
+        self.small_put_bypass_bytes = bytes;
+        self
+    }
+
+    /// Whether a single-shot put of `len` bytes skips the write slots.
+    fn bypasses_put(&self, len: usize) -> bool {
+        self.writes.is_some()
+            && self.small_put_bypass_bytes > 0
+            && len <= self.small_put_bypass_bytes
     }
 
     /// The process-wide limits, from the environment, sampled once. Every
@@ -128,12 +157,15 @@ impl StoreLimits {
                 .unwrap_or_else(|| default_max_inflight_reads(cpus));
             let writes = env_limit(STORE_MAX_INFLIGHT_WRITES_ENV)
                 .unwrap_or(DEFAULT_STORE_MAX_INFLIGHT_WRITES);
+            let small_puts = env_limit(STORE_SMALL_PUT_BYPASS_ENV)
+                .unwrap_or(DEFAULT_STORE_SMALL_PUT_BYPASS_BYTES);
             tracing::info!(
                 store_max_inflight_reads = reads,
                 store_max_inflight_writes = writes,
+                store_small_put_bypass_bytes = small_puts,
                 "object-store request limits"
             );
-            StoreLimits::new(reads, writes)
+            StoreLimits::new(reads, writes).with_small_put_bypass(small_puts)
         })
     }
 
@@ -295,6 +327,7 @@ pub fn interrupt_in_chain(error: &(dyn std::error::Error + 'static)) -> Option<I
 #[derive(Default)]
 struct LimitStats {
     requests: [AtomicU64; 2],
+    bypassed: [AtomicU64; 2],
     waits: [AtomicU64; 2],
     wait_nanos: [AtomicU64; 2],
     interrupted: [AtomicU64; 2],
@@ -303,6 +336,7 @@ struct LimitStats {
 
 static STATS: LimitStats = LimitStats {
     requests: [AtomicU64::new(0), AtomicU64::new(0)],
+    bypassed: [AtomicU64::new(0), AtomicU64::new(0)],
     waits: [AtomicU64::new(0), AtomicU64::new(0)],
     wait_nanos: [AtomicU64::new(0), AtomicU64::new(0)],
     interrupted: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -318,6 +352,8 @@ pub struct StoreClassStats {
     pub inflight: u64,
     /// Requests that went through a limited store.
     pub requests: u64,
+    /// Requests that skipped the slots (small single-shot puts).
+    pub bypassed: u64,
     /// Requests that had to wait for a permit.
     pub waits: u64,
     /// Total time spent waiting, in nanoseconds.
@@ -336,6 +372,7 @@ pub fn store_class_stats(class: StoreClass) -> StoreClassStats {
             .map_or(0, |limits| limits.limit(class)),
         inflight: STATS.inflight[i].load(Ordering::Relaxed),
         requests: STATS.requests[i].load(Ordering::Relaxed),
+        bypassed: STATS.bypassed[i].load(Ordering::Relaxed),
         waits: STATS.waits[i].load(Ordering::Relaxed),
         wait_nanos: STATS.wait_nanos[i].load(Ordering::Relaxed),
         interrupted: STATS.interrupted[i].load(Ordering::Relaxed),
@@ -421,7 +458,14 @@ impl ObjectStore for LimitedStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let _permit = self.limits.acquire(StoreClass::Write).await?;
+        let _permit = if self.limits.bypasses_put(payload.content_length()) {
+            let i = StoreClass::Write.index();
+            STATS.requests[i].fetch_add(1, Ordering::Relaxed);
+            STATS.bypassed[i].fetch_add(1, Ordering::Relaxed);
+            None
+        } else {
+            self.limits.acquire(StoreClass::Write).await?
+        };
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -760,6 +804,61 @@ mod tests {
         for read in blocked {
             read.await.unwrap().unwrap();
         }
+    }
+
+    /// A small single-shot put (a commit) skips write slots held by large
+    /// transfers; a large put and the no-bypass setting still wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn small_puts_skip_write_slots_held_by_large_transfers() {
+        let slow = SlowPeakStore::new(Duration::from_millis(800), Duration::ZERO);
+        for (bypass, small_waits) in [(1024, false), (0, true)] {
+            let limits = StoreLimits::new(4, 1).with_small_put_bypass(bypass);
+            let store: Arc<dyn ObjectStore> = Arc::new(LimitedStore::new(slow.clone(), limits));
+            let large = {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    store
+                        .put(
+                            &Path::from("objects/large"),
+                            PutPayload::from(vec![1u8; 4096]),
+                        )
+                        .await
+                })
+            };
+            while slow.inflight.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let before = store_class_stats(StoreClass::Write).bypassed;
+            let started = Instant::now();
+            store
+                .put(
+                    &Path::from("objects/commit"),
+                    PutPayload::from(vec![2u8; 100]),
+                )
+                .await
+                .unwrap();
+            let waited = started.elapsed() >= Duration::from_millis(1500);
+            assert_eq!(
+                waited,
+                small_waits,
+                "bypass {bypass}: {:?}",
+                started.elapsed()
+            );
+            if !small_waits {
+                assert!(store_class_stats(StoreClass::Write).bypassed > before);
+            }
+            large.await.unwrap().unwrap();
+        }
+        // Past the threshold a put takes a slot.
+        assert!(StoreLimits::new(1, 1)
+            .with_small_put_bypass(1024)
+            .bypasses_put(1024));
+        assert!(!StoreLimits::new(1, 1)
+            .with_small_put_bypass(1024)
+            .bypasses_put(1025));
+        assert!(!StoreLimits::new(1, 0)
+            .with_small_put_bypass(1024)
+            .bypasses_put(1));
     }
 
     #[tokio::test]
