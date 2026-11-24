@@ -351,6 +351,12 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                if crate::exec::graph_routes::enabled(
+                    crate::exec::graph_routes::Switch::SemiApplyCapped,
+                ) {
+                    return semi_apply_capped(rows, subplan, *negated, snapshot, params, routing)
+                        .await;
+                }
                 let mut out = Vec::with_capacity(rows.len());
                 let mark = crate::exec::memory::frame_base();
                 for row in rows {
@@ -1017,9 +1023,23 @@ fn execute_operator<'a>(
             } => {
                 // Build phase: execute inner ONCE (no outer correlation),
                 // hash each row by the JoinKey::build_side fingerprint.
-                let inner_rows =
-                    execute_inner_with_routing(inner_plan, snapshot, params, outer, routing)
-                        .await?;
+                let inner_rows = match semi_join_build(
+                    inner_plan,
+                    on,
+                    residual.as_ref(),
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    Some(rows) => rows,
+                    None => {
+                        execute_inner_with_routing(inner_plan, snapshot, params, outer, routing)
+                            .await?
+                    }
+                };
                 let mut key_set: std::collections::HashSet<Vec<String>> =
                     std::collections::HashSet::new();
                 let mut residual_index: std::collections::HashMap<Vec<String>, Vec<Row>> =
@@ -1646,6 +1666,240 @@ pub(crate) async fn apply_rows(
         }
     }
     Ok(out)
+}
+
+/// The build side of a `HashSemiJoin` in semi mode, when its shape allows.
+///
+/// The decorrelated inner side of `[NOT] EXISTS` is `Filter* (Expand(..))`.
+/// Run as is, it emits one row per matching EDGE, so a big label holds |E|
+/// rows (and can meet the row cap) to answer a per-node question. When the
+/// join keys only read bindings from below the Expand, one surviving row
+/// per Expand input row decides the same key set: the Expand runs in
+/// semi mode ([`SemiProbe`]) with the Filters evaluated inside it, and the
+/// build side holds at most one row per input row. `None` when the shape
+/// does not qualify (a residual, an OPTIONAL or shortest-path Expand, a key
+/// over what the Expand binds), or with `NAMIDB_SEMI_JOIN_SEMI_MODE=0`.
+#[allow(clippy::too_many_arguments)]
+async fn semi_join_build(
+    inner: &LogicalPlan,
+    on: &[crate::plan::logical::JoinKey],
+    residual: Option<&Expression>,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    outer: Option<&Row>,
+    routing: &PlanRouting,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if residual.is_some()
+        || !crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SemiJoinSemiMode)
+    {
+        return Ok(None);
+    }
+    let mut filters: Vec<&Expression> = Vec::new();
+    let mut node = inner;
+    while let LogicalPlan::Filter { input, predicate } = node {
+        filters.push(predicate);
+        node = input;
+    }
+    let LogicalPlan::Expand {
+        input,
+        source,
+        edge_type,
+        direction,
+        rel_alias,
+        target_alias,
+        target_labels,
+        length,
+        optional,
+        back_reference,
+        shortest,
+        path_binding,
+        unique_rels,
+    } = node
+    else {
+        return Ok(None);
+    };
+    if *optional || *shortest != crate::plan::ShortestMode::None {
+        return Ok(None);
+    }
+    let bound_here: BTreeSet<&str> = [
+        (!*back_reference).then_some(target_alias.as_str()),
+        rel_alias.as_deref(),
+        path_binding.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let keys_read_below = on.iter().all(|key| {
+        crate::optimize::expression_aliases(&key.build_side)
+            .iter()
+            .all(|alias| !bound_here.contains(alias.as_str()))
+    });
+    if !keys_read_below {
+        return Ok(None);
+    }
+    // Stacked Filters apply bottom-up.
+    filters.reverse();
+    let rows = execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+    let length = resolve_length(length, params)?;
+    let probe = SemiProbe { filters, params };
+    let out = execute_expand_projected(
+        rows,
+        source,
+        edge_type.as_deref(),
+        *direction,
+        rel_alias.as_deref(),
+        target_alias,
+        target_labels,
+        length.clone(),
+        *optional,
+        *back_reference,
+        *shortest,
+        path_binding.as_deref(),
+        unique_rels,
+        snapshot,
+        routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref()),
+        should_skip_target_materialize(
+            routing,
+            target_alias,
+            path_binding.as_deref(),
+            length,
+            *back_reference,
+        ),
+        None,
+        false,
+        routing.target_projection(target_alias, path_binding.as_deref()),
+        Some(&probe),
+    )
+    .await?;
+    crate::exec::graph_routes::record_semi_join_semi_build();
+    Ok(Some(out))
+}
+
+/// Correlated `[NOT] EXISTS`: keep each outer row whose subplan has (or,
+/// negated, lacks) at least one row.
+///
+/// Each probe asks the subplan for its FIRST row only ([`exists_probe`]),
+/// and up to `NAMIDB_APPLY_CONCURRENCY` probes are in flight at once (fewer
+/// when one probe is not a bounded amount of work), so k outer rows cost k
+/// overlapping first-match probes instead of k complete subplan runs one
+/// after the other. Output keeps the input order.
+async fn semi_apply_capped(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    negated: bool,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+) -> Result<Vec<Row>, ExecError> {
+    use futures::stream::{FuturesOrdered, StreamExt};
+    /// Probes in flight when one probe may be an unbounded traversal.
+    const UNBOUNDED_PROBE_CONCURRENCY: usize = 8;
+    let concurrency = if bounded_per_row(subplan) {
+        apply_concurrency()
+    } else {
+        apply_concurrency().min(UNBOUNDED_PROBE_CONCURRENCY)
+    };
+    crate::exec::graph_routes::record_semi_apply_capped(rows.len());
+    let mut keep = vec![false; rows.len()];
+    let mark = crate::exec::memory::frame_base();
+    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    let segment = concurrency.saturating_mul(4).max(1);
+    let mut next = 0usize;
+    while next < rows.len() {
+        guard.tick()?;
+        crate::exec::memory::restore(mark);
+        let end = next.saturating_add(segment).min(rows.len());
+        let mut window: FuturesOrdered<BoxFuture<'_, Result<bool, ExecError>>> =
+            FuturesOrdered::new();
+        let mut started = next;
+        let mut consumed = next;
+        while consumed < end {
+            while started < end && started - consumed < concurrency {
+                window.push_back(exists_probe(
+                    subplan,
+                    snapshot,
+                    params,
+                    &rows[started],
+                    routing,
+                ));
+                started += 1;
+            }
+            let Some(matched) = window.next().await else {
+                break;
+            };
+            keep[consumed] = matched? != negated;
+            consumed += 1;
+        }
+        next = end;
+    }
+    crate::exec::memory::restore(mark);
+    Ok(rows
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .collect())
+}
+
+/// Whether `subplan`, correlated on `row`, yields at least one row.
+fn exists_probe<'a>(
+    subplan: &'a LogicalPlan,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    row: &'a Row,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<bool, ExecError>> {
+    async move {
+        let rows = capped_prefix(subplan, snapshot, params, Some(row), routing, 1).await?;
+        Ok(!rows.is_empty())
+    }
+    .boxed()
+}
+
+/// A prefix of `plan`'s output holding at least `min(cap, total)` rows.
+///
+/// [`execute_capped`] plus a capped `Filter`: the filter's input runs under
+/// growing caps (`cap`, 16·cap, 256·cap, …) until `cap` rows pass or the
+/// input is exhausted. Each round re-runs a prefix of the same input, so the
+/// rows that pass are a prefix of the uncapped filtered stream; the cost of
+/// the rounds before the last is a geometric fraction of the last. Used for
+/// existence probes, where it lets `EXISTS { (n)-->(m) WHERE m.p = 1 }`
+/// stop at the first qualifying neighbour.
+fn capped_prefix<'a>(
+    plan: &'a LogicalPlan,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    outer: Option<&'a Row>,
+    routing: &'a PlanRouting,
+    cap: usize,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        const GROWTH: usize = 16;
+        let LogicalPlan::Filter { input, predicate } = plan else {
+            return execute_capped(plan, snapshot, params, outer, routing, cap).await;
+        };
+        let mut round = cap.max(1);
+        loop {
+            crate::exec::limits::check_deadline()?;
+            let rows = capped_prefix(input, snapshot, params, outer, routing, round).await?;
+            let exhausted = rows.len() < round;
+            let mut out = Vec::new();
+            let mut guard = crate::exec::limits::DeadlineProbe::new();
+            for row in rows {
+                guard.tick()?;
+                if evaluate(predicate, &row, params)?.as_bool() == Some(true) {
+                    out.push(row);
+                    if out.len() >= cap {
+                        return Ok(out);
+                    }
+                }
+            }
+            if exhausted {
+                return Ok(out);
+            }
+            round = round.saturating_mul(GROWTH);
+        }
+    }
+    .boxed()
 }
 
 /// Correlated subquery runs in flight at once (`NAMIDB_APPLY_CONCURRENCY`,
@@ -2413,6 +2667,8 @@ pub(crate) async fn execute_expand_projected(
         let mut hop_results: Vec<Row> = Vec::new();
         let mut hop_meter = crate::exec::memory::GrowthMeter::new();
         let mut matched_any = false;
+        // Semi-join mode: a surviving zero-hop row already decides the seed.
+        let mut zero_decides = false;
         if min == 0 {
             let mut zero_row = row.clone();
             if !back_reference {
@@ -2444,9 +2700,15 @@ pub(crate) async fn execute_expand_projected(
                     Some(existing) => starting == existing,
                     None => true,
                 };
+            let zero_keeps = zero_keeps
+                && match semi {
+                    Some(semi) => semi.passes(&zero_row)?,
+                    None => true,
+                };
             if zero_keeps && (!endpoint_bfs || emitted.insert(starting)) {
                 hop_results.push(zero_row);
                 matched_any = true;
+                zero_decides = semi.is_some();
             }
         }
 
@@ -2511,6 +2773,10 @@ pub(crate) async fn execute_expand_projected(
         let hop_start = min.max(1);
         let _ = hop_start;
         let mut cap_met = false;
+        let mut seed_done = false;
+        if zero_decides {
+            frontier.clear();
+        }
         for hop in 1..=max {
             // A single seed's expansion can dwarf the whole result set (a
             // dense 6-hop enumeration is millions of walks), so the deadline
@@ -2998,12 +3264,23 @@ pub(crate) async fn execute_expand_projected(
                                 if let Some(name) = path_binding {
                                     hit_row.set(name.to_string(), RuntimeValue::Path(new_trail));
                                 }
+                                if let Some(semi) = semi {
+                                    if !semi.passes(&hit_row)? {
+                                        continue;
+                                    }
+                                }
                                 hop_results.push(hit_row);
                                 matched_any = true;
                                 // shortestPath: at most one row per
                                 // (source, target). Stop the whole BFS
                                 // for this seed row.
                                 if shortest == crate::plan::ShortestMode::First {
+                                    break 'wave_edges;
+                                }
+                                // Semi-join build side: this seed's key is
+                                // decided by its first surviving row.
+                                if semi.is_some() {
+                                    seed_done = true;
                                     break 'wave_edges;
                                 }
                                 // A pushed-down budget met inside the seed:
@@ -3038,6 +3315,9 @@ pub(crate) async fn execute_expand_projected(
             }
             if cap_met {
                 crate::exec::graph_routes::record_cap_exit();
+                break;
+            }
+            if seed_done {
                 break;
             }
             // shortestPath: hit found this hop → don't extend the

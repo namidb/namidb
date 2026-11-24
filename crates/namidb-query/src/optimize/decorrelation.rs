@@ -30,7 +30,69 @@ pub fn convert_semi_apply_to_hash_semi_join(
     try_convert_at_root(recursed, catalog)
 }
 
-fn try_convert_at_root(plan: LogicalPlan, _catalog: &StatsCatalog) -> LogicalPlan {
+/// Outer rows from which a decorrelated `[NOT] EXISTS` pays off whatever
+/// the label's population.
+const DECORRELATE_MIN_OUTER_ROWS: f64 = 2_048.0;
+
+/// Share of the label's population the outer side must reach otherwise.
+const DECORRELATE_MIN_OUTER_SHARE: f64 = 0.05;
+
+/// Whether decorrelating an EXISTS over `x` (label `label`) pays off.
+///
+/// The decorrelated inner side scans and expands the WHOLE label, so it is
+/// worth it only when the outer side covers a good part of it. A small
+/// outer (an anchored `MATCH (n:L {key: $k})`, an id lookup, a selective
+/// filter) keeps the correlated SemiApply, which probes each outer row with
+/// a first-match subplan: O(outer · degree) instead of O(|L| · degree).
+/// Without statistics only a bare label scan (or a filter over one)
+/// decorrelates. `NAMIDB_DECORRELATE_COST_GATE=0` decorrelates every
+/// eligible shape, as 3.5.4 did.
+fn decorrelation_pays(input: &LogicalPlan, label: &str, catalog: &StatsCatalog) -> bool {
+    if !crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::DecorrelateCostGate) {
+        return true;
+    }
+    let pays = if anchored_outer(input) {
+        false
+    } else {
+        match catalog.label(label) {
+            Some(stats) => {
+                let outer = crate::cost::estimate(input, catalog).rows;
+                outer >= DECORRELATE_MIN_OUTER_ROWS
+                    || outer >= DECORRELATE_MIN_OUTER_SHARE * stats.node_count as f64
+            }
+            None => bare_label_scan(input),
+        }
+    };
+    if !pays {
+        crate::exec::graph_routes::record_decorrelation_kept();
+    }
+    pays
+}
+
+/// The outer side is a point lookup: by id, or by a unique property.
+fn anchored_outer(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::NodeById { .. } => true,
+        LogicalPlan::NodeByPropertyValue { multi: false, .. } => true,
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
+            anchored_outer(input)
+        }
+        _ => false,
+    }
+}
+
+/// A label scan, possibly under filters (or a union of such scans), with
+/// nothing else below.
+fn bare_label_scan(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::NodeScan { label: Some(_), .. } => true,
+        LogicalPlan::Filter { input, .. } => bare_label_scan(input),
+        LogicalPlan::Union { left, right, .. } => bare_label_scan(left) && bare_label_scan(right),
+        _ => false,
+    }
+}
+
+fn try_convert_at_root(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
     let LogicalPlan::SemiApply {
         input,
         subplan,
@@ -82,7 +144,7 @@ fn try_convert_at_root(plan: LogicalPlan, _catalog: &StatsCatalog) -> LogicalPla
     // CrossProduct, nested HashJoin/SemiApply, writes). The rest
     // (Expand, Filter, NodeById, NodeScan, Project preserving bindings)
     // is safe.
-    if !subplan_is_decorrelable(&subplan) {
+    if !subplan_is_decorrelable(&subplan) || !decorrelation_pays(&input, &label, catalog) {
         return LogicalPlan::SemiApply {
             input,
             subplan,
