@@ -258,12 +258,34 @@ pub fn wait_interrupt(error: &object_store::Error) -> Option<Interrupt> {
 }
 
 /// The interrupt anywhere in `error`'s source chain that ended a wait for
-/// a permit, however many layers (range cache, storage error) wrap it.
+/// a permit, or a storage interrupt (timeout, cancel, memory limit) raised
+/// below a shared fetch, however many layers (range cache, shared `Arc`
+/// errors, storage error) wrap it.
 pub fn interrupt_in_chain(error: &(dyn std::error::Error + 'static)) -> Option<Interrupt> {
+    fn storage_interrupt(error: &crate::error::Error) -> Option<Interrupt> {
+        match error {
+            crate::error::Error::Timeout => Some(Interrupt::Timeout),
+            crate::error::Error::Cancelled => Some(Interrupt::Cancelled),
+            crate::error::Error::MemoryLimit => Some(Interrupt::MemoryLimit),
+            _ => None,
+        }
+    }
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = current {
         if let Some(interrupted) = error.downcast_ref::<LimitWaitInterrupted>() {
             return Some(interrupted.interrupt);
+        }
+        if let Some(interrupt) = error
+            .downcast_ref::<crate::error::Error>()
+            .and_then(storage_interrupt)
+        {
+            return Some(interrupt);
+        }
+        // `Arc<E>`'s `source` skips `E` itself.
+        if let Some(shared) = error.downcast_ref::<Arc<crate::error::Error>>() {
+            if let Some(interrupt) = storage_interrupt(shared) {
+                return Some(interrupt);
+            }
         }
         current = error.source();
     }
@@ -821,6 +843,21 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(error, crate::error::Error::Timeout), "{error:?}");
+            // Batched ranges and warm-up spans take the same slots.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let error =
+                cancel::with_deadline(Some(deadline), source.read_ranges(&[0..100, 200..300]))
+                    .await
+                    .unwrap_err();
+            assert!(matches!(error, crate::error::Error::Timeout), "{error:?}");
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let error = cancel::with_deadline(
+                Some(deadline),
+                source.prime_blocks(&[0..100, 100..200], 4096, 2),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, crate::error::Error::Timeout), "{error:?}");
         }
         holder.abort();
     }
@@ -848,6 +885,28 @@ mod tests {
         store.get_range(&location, 0..10).await.unwrap();
         store.get_ranges(&location, &[0..10, 20..30]).await.unwrap();
         assert_eq!(available(), 2);
+    }
+
+    /// An interrupt is found under shared (`Arc`) and boxed storage errors,
+    /// as a span read shared by several blocks reports it.
+    #[test]
+    fn interrupts_are_found_under_shared_and_boxed_errors() {
+        let shared = Arc::new(crate::error::Error::Timeout);
+        let wrapped = crate::error::Error::ObjectStore(object_store::Error::Generic {
+            store: "test",
+            source: Box::new(shared),
+        });
+        assert_eq!(interrupt_in_chain(&wrapped), Some(Interrupt::Timeout));
+        let cancelled = crate::error::Error::ObjectStore(object_store::Error::Generic {
+            store: "test",
+            source: Box::new(Arc::new(crate::error::Error::Cancelled)),
+        });
+        assert_eq!(interrupt_in_chain(&cancelled), Some(Interrupt::Cancelled));
+        let other = crate::error::Error::ObjectStore(object_store::Error::Generic {
+            store: "test",
+            source: Box::new(std::io::Error::other("boom")),
+        });
+        assert_eq!(interrupt_in_chain(&other), None);
     }
 
     #[test]

@@ -1524,41 +1524,42 @@ impl ImmutableRangeCache {
                 let source_counters = source_counters.clone();
                 async move {
                     let fetch_page = page.clone();
-                    let value = interruptible(cache.get_or_fetch(
-                        &path_string,
-                        &generation_token,
-                        page.clone(),
-                        move || async move {
-                            let _permit = match remote_limit {
-                                Some(limit) => Some(
-                                    limit
-                                        .acquire_owned()
-                                        .await
-                                        .expect("pinned range semaphore is never closed"),
-                                ),
-                                None => None,
-                            };
-                            // Count only requests that progress past the concurrency gate.
-                            // A cancelled future waiting for a permit never reaches the
-                            // authoritative store and must not inflate remote I/O metrics.
-                            if let Some(counters) = source_counters.as_ref() {
-                                counters.remote_requests.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let options = generation.get_options(fetch_page.clone());
-                            let result = store
-                                .get_opts(&location, options)
-                                .await
-                                .map_err(anyhow::Error::from)?;
-                            validate_get_result(
-                                &result,
-                                &location,
-                                &generation,
-                                object_size,
-                                &fetch_page,
-                            )?;
-                            let bytes = result.bytes().await.map_err(anyhow::Error::from)?;
-                            let expected = usize::try_from(fetch_page.end - fetch_page.start)
-                                .map_err(|_| {
+                    let value = cache
+                        .get_or_fetch(
+                            &path_string,
+                            &generation_token,
+                            page.clone(),
+                            move || async move {
+                                let _permit = match remote_limit {
+                                    Some(limit) => Some(
+                                        limit
+                                            .acquire_owned()
+                                            .await
+                                            .expect("pinned range semaphore is never closed"),
+                                    ),
+                                    None => None,
+                                };
+                                // Count only requests that progress past the concurrency gate.
+                                // A cancelled future waiting for a permit never reaches the
+                                // authoritative store and must not inflate remote I/O metrics.
+                                if let Some(counters) = source_counters.as_ref() {
+                                    counters.remote_requests.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let options = generation.get_options(fetch_page.clone());
+                                let result = store
+                                    .get_opts(&location, options)
+                                    .await
+                                    .map_err(anyhow::Error::from)?;
+                                validate_get_result(
+                                    &result,
+                                    &location,
+                                    &generation,
+                                    object_size,
+                                    &fetch_page,
+                                )?;
+                                let bytes = result.bytes().await.map_err(anyhow::Error::from)?;
+                                let expected = usize::try_from(fetch_page.end - fetch_page.start)
+                                    .map_err(|_| {
                                     anyhow::Error::new(RangeCacheError::ResponseValidation(
                                         format!(
                                             "authoritative range length {} does not fit this \
@@ -1568,28 +1569,28 @@ impl ImmutableRangeCache {
                                         ),
                                     ))
                                 })?;
-                            if bytes.len() != expected {
-                                return Err(anyhow::Error::new(
-                                    RangeCacheError::ResponseValidation(format!(
-                                        "authoritative range {}..{} for {} returned {} bytes, \
+                                if bytes.len() != expected {
+                                    return Err(anyhow::Error::new(
+                                        RangeCacheError::ResponseValidation(format!(
+                                            "authoritative range {}..{} for {} returned {} bytes, \
                                              expected {expected}",
-                                        fetch_page.start,
-                                        fetch_page.end,
-                                        location,
-                                        bytes.len()
-                                    )),
-                                ));
-                            }
-                            if let Some(counters) = source_counters.as_ref() {
-                                counters
-                                    .remote_bytes
-                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                            }
-                            record_object_store_read(ObjectReadKind::Range, bytes.len());
-                            Ok(bytes)
-                        },
-                    ))
-                    .await?;
+                                            fetch_page.start,
+                                            fetch_page.end,
+                                            location,
+                                            bytes.len()
+                                        )),
+                                    ));
+                                }
+                                if let Some(counters) = source_counters.as_ref() {
+                                    counters
+                                        .remote_bytes
+                                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                }
+                                record_object_store_read(ObjectReadKind::Range, bytes.len());
+                                Ok(bytes)
+                            },
+                        )
+                        .await?;
                     Ok::<_, RangeCacheError>((page, value))
                 }
             })
@@ -1789,7 +1790,9 @@ impl ImmutableRangeCache {
         E: Into<anyhow::Error>,
     {
         let key = ImmutableRangeKey::new(object_path, generation, range)?;
-        self.get_or_fetch_key(&key, fetch).await
+        // The fetch runs on the cache's task, outside the statement's scope:
+        // a waiter gives up at its own deadline (see `interruptible`).
+        interruptible(self.get_or_fetch_key(&key, fetch)).await
     }
 
     pub async fn get_or_fetch_key<F, Fut, E>(
@@ -2568,10 +2571,12 @@ impl PinnedObjectRangeSource {
             async move {
                 if block.is_empty() || block.end - block.start > MAX_BLOCK_READ_BYTES {
                     let bytes = wire.await.map_err(|error| {
-                        crate::error::Error::ObjectStore(object_store::Error::Generic {
-                            store: "pinned-object-range",
-                            source: Box::new(error),
-                        })
+                        statement_interrupt_or(crate::error::Error::ObjectStore(
+                            object_store::Error::Generic {
+                                store: "pinned-object-range",
+                                source: Box::new(error),
+                            },
+                        ))
                     })?;
                     return Ok(slice(&bytes, block));
                 }
@@ -2766,7 +2771,11 @@ impl PinnedObjectRangeSource {
             .remote_requests
             .fetch_add(1, Ordering::Relaxed);
         let options = self.generation.get_options(range.clone());
-        let result = self.store.get_opts(&self.meta.location, options).await?;
+        let result = self
+            .store
+            .get_opts(&self.meta.location, options)
+            .await
+            .map_err(|error| statement_interrupt_or(error.into()))?;
         validate_get_result(
             &result,
             &self.meta.location,
@@ -2891,14 +2900,27 @@ fn interruptible_reads_enabled() -> bool {
 /// cancel), not an object-store failure.
 fn statement_interrupt_or(error: crate::error::Error) -> crate::error::Error {
     match crate::store_limit::interrupt_in_chain(&error) {
-        Some(crate::cancel::Interrupt::Timeout) => crate::error::Error::Timeout,
-        Some(crate::cancel::Interrupt::Cancelled) => crate::error::Error::Cancelled,
-        Some(crate::cancel::Interrupt::MemoryLimit) => crate::error::Error::MemoryLimit,
+        Some(interrupt) => interrupt_error(interrupt),
         None => error,
     }
 }
 
+fn interrupt_error(interrupt: crate::cancel::Interrupt) -> crate::error::Error {
+    match interrupt {
+        crate::cancel::Interrupt::Timeout => crate::error::Error::Timeout,
+        crate::cancel::Interrupt::Cancelled => crate::error::Error::Cancelled,
+        crate::cancel::Interrupt::MemoryLimit => crate::error::Error::MemoryLimit,
+    }
+}
+
+/// The storage error of a failed pinned range read. A read that stopped
+/// waiting because its statement was interrupted is that interrupt, on every
+/// read path (ranges, coalesced blocks, warm-up spans), so the caller answers
+/// with a timeout or a cancel rather than a store failure.
 fn pinned_range_cache_error(location: &ObjectPath, error: RangeCacheError) -> crate::error::Error {
+    if let Some(interrupt) = crate::store_limit::interrupt_in_chain(&error) {
+        return interrupt_error(interrupt);
+    }
     if error.is_response_validation_failure() {
         return crate::error::Error::Corrupted {
             path: location.to_string(),
