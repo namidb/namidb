@@ -28,11 +28,10 @@ use object_store::{
 };
 
 /// Environment knobs read by the open path are process-global.
-static ENV: Mutex<()> = Mutex::new(());
+static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    ENV.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    ENV.lock().await
 }
 
 /// One request the store saw.
@@ -369,7 +368,7 @@ async fn a_claim_whose_pointer_response_was_lost_adopts_its_own_version() {
 
 #[tokio::test]
 async fn the_claim_defers_its_advisory_to_the_next_flush_tick() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let ns = paths("claim-advisory");
     seed(&store, &ns, 0, 1).await;
@@ -420,7 +419,7 @@ fn summarize(log: &[Op]) -> (usize, usize, usize) {
 
 #[tokio::test]
 async fn the_advisory_resolves_the_current_manifest_in_two_round_trips() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let counting = CountingStore::new();
     let store: Arc<dyn ObjectStore> = counting.clone();
     let ns = paths("fast-resolve");
@@ -463,7 +462,7 @@ async fn the_advisory_resolves_the_current_manifest_in_two_round_trips() {
 
 #[tokio::test]
 async fn an_advisory_one_behind_costs_one_more_head() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let counting = CountingStore::new();
     let store: Arc<dyn ObjectStore> = counting.clone();
     let ns = paths("fast-resolve-lag");
@@ -488,7 +487,7 @@ async fn an_advisory_one_behind_costs_one_more_head() {
 
 #[tokio::test]
 async fn a_legacy_namespace_falls_back_to_the_list_route() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let ns = paths("legacy-pointer");
     seed(&store, &ns, 0, 2).await;
@@ -525,7 +524,7 @@ async fn a_legacy_namespace_falls_back_to_the_list_route() {
 
 #[tokio::test]
 async fn an_advisory_naming_a_reclaimed_pointer_falls_back() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let ns = paths("reclaimed-advisory");
     seed(&store, &ns, 0, 3).await;
@@ -552,7 +551,7 @@ async fn an_advisory_naming_a_reclaimed_pointer_falls_back() {
 
 #[tokio::test]
 async fn an_advisory_whose_body_is_reclaimed_still_resolves_forward() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let ns = paths("reclaimed-advisory-body");
     seed(&store, &ns, 0, 3).await;
@@ -1039,7 +1038,7 @@ impl ObjectStore for LatencyStore {
 #[tokio::test]
 #[ignore = "latency bench; run explicitly"]
 async fn open_latency_bench_at_60ms_rtt() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let rtt_ms: u64 = std::env::var("OPEN_BENCH_RTT_MS")
         .ok()
         .and_then(|v| v.parse().ok())
