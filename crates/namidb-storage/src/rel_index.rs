@@ -39,6 +39,9 @@ use crate::paths::NamespacePaths;
 use crate::read::Snapshot;
 use crate::sst::edges::writer::EdgeRecord;
 
+/// Descriptors and sidecar bodies one SST's relationship indexes produce.
+type RelIndexSidecars = (Vec<EqualityIndexDescriptor>, Vec<(Path, SidecarPayload)>);
+
 /// `NAMIDB_REL_INDEX=0` keeps the indexes maintained but stops lookups from
 /// using them (every relationship predicate scans, as in 3.5.5).
 pub const REL_INDEX_ENV: &str = "NAMIDB_REL_INDEX";
@@ -278,7 +281,7 @@ impl RelIndexCollector {
         level: u32,
         sst_id: &Uuid,
         edge_type: &str,
-    ) -> Result<(Vec<EqualityIndexDescriptor>, Vec<(Path, SidecarPayload)>)> {
+    ) -> Result<RelIndexSidecars> {
         let mut sorted = self.sorter.finish()?;
         let mut builders: Vec<_> = self
             .properties

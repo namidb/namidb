@@ -1432,6 +1432,7 @@ fn canonical_search_filter_groups(
 }
 
 #[cfg(feature = "vector-index")]
+#[allow(clippy::too_many_arguments)]
 async fn search_vector_segment(
     segment: &OpenedVectorSegment,
     query: &[f32],

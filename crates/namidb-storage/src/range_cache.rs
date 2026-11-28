@@ -4421,6 +4421,7 @@ mod tests {
     /// page-by-page read and every page fetched is admitted as the Fine
     /// entry a later read hits.
     #[tokio::test]
+    #[allow(clippy::single_range_in_vec_init)] // one-range slices are the case under test
     async fn coalesced_fine_reads_fetch_runs_and_admit_pages() {
         const P: u64 = FINE_RANGE_PAGE_BYTES;
         let (store, cache, meta, body) = slow_source_fixture(Duration::ZERO).await;

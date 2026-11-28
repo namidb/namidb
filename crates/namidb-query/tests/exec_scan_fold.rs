@@ -11,6 +11,11 @@
 //! the route, the row cap, the deadline and a WITH over wide nodes under a
 //! small memory budget.
 
+// Tests serialise on a process-wide std mutex (they share env knobs and
+// counters) and each runs on its own current-thread runtime, so holding
+// the guard across awaits only orders whole tests.
+#![allow(clippy::await_holding_lock)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -76,7 +81,7 @@ fn record(i: usize, text_bytes: usize) -> NodeWriteRecord {
     if i % 17 != 16 {
         properties.insert("k".into(), CoreValue::I64((i % 101) as i64));
     }
-    if i % 3 == 0 {
+    if i.is_multiple_of(3) {
         properties.insert("f".into(), CoreValue::F64(i as f64 / 7.0));
     }
     properties.insert(

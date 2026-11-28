@@ -1496,6 +1496,7 @@ fn render_vector_core(out: &mut String) {
         out,
         "namidb_search_workspace_interrupted_total {interrupted}"
     );
+    #[allow(clippy::type_complexity)]
     let counters: [(&str, &str, &[(&str, u64)]); 5] = [
         (
             "namidb_vector_member_probes_total",

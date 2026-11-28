@@ -398,7 +398,7 @@ fn es_residual_suffix(w: &mut Vec<u8>, rv: usize) {
         return;
     }
     w.truncate(start);
-    if suffix == "e" && start >= 2 && w[start - 1] == b'u' && w[start - 2] == b'g' && start - 1 >= rv
+    if suffix == "e" && start >= 2 && w[start - 1] == b'u' && w[start - 2] == b'g' && start > rv
     {
         w.truncate(start - 1);
     }
@@ -670,10 +670,8 @@ fn en_step_5(w: &mut Vec<u8>, p1: usize, p2: usize) {
                 w.truncate(start);
             }
         }
-        b'l' => {
-            if start >= p2 && start >= 1 && w[start - 1] == b'l' {
-                w.truncate(start);
-            }
+        b'l' if start >= p2 && start >= 1 && w[start - 1] == b'l' => {
+            w.truncate(start);
         }
         _ => {}
     }

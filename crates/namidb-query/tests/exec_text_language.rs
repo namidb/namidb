@@ -73,7 +73,7 @@ async fn search(writer: &WriterSession, query: &str) -> Vec<(NodeId, f64)> {
             (id, score)
         })
         .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by_key(|a| a.0);
     rows
 }
 

@@ -299,6 +299,7 @@ pub fn prepared_stats() -> (u64, u64) {
 /// prepared write set when nothing it read has changed, else execute it the
 /// pessimistic way, against the latest state. On `Err` the request may have
 /// staged a prefix: roll it back as for any failed statement.
+#[allow(clippy::result_large_err)] // cold failure path; the progress rides with the error
 pub async fn stage_write_prepared(
     prepared: Option<Prepared>,
     plan: &LogicalPlan,

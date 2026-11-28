@@ -16,6 +16,11 @@
 //! are exact (self-loops and repeated rows count once), and a deleted
 //! unique key can be created again in the same and in the next statement.
 
+// Tests serialise on a process-wide std mutex (they share env knobs and
+// counters) and each runs on its own current-thread runtime, so holding
+// the guard across awaits only orders whole tests.
+#![allow(clippy::await_holding_lock)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

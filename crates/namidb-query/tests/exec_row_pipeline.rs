@@ -10,6 +10,11 @@
 //! answers must be identical, including errors. The route counters are
 //! process-wide, so the tests hold `SERIAL`.
 
+// Tests serialise on a process-wide std mutex (they share env knobs and
+// counters) and each runs on its own current-thread runtime, so holding
+// the guard across awaits only orders whole tests.
+#![allow(clippy::await_holding_lock)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};

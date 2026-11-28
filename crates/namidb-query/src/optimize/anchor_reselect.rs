@@ -398,7 +398,7 @@ fn sink_and_reselect(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<Logic
             let mut op = (*op).clone();
             match &mut op {
                 LogicalPlan::Expand { input, .. } | LogicalPlan::Filter { input, .. } => {
-                    *input = Box::new(sunk);
+                    **input = sunk;
                 }
                 _ => unreachable!("only Expand and Filter are collected"),
             }

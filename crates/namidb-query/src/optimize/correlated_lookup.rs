@@ -168,7 +168,7 @@ fn try_side(
             SideOp::Expand(expand) => {
                 let mut expand = expand.clone();
                 if let LogicalPlan::Expand { input, .. } = &mut expand {
-                    *input = Box::new(rebuilt);
+                    **input = rebuilt;
                 }
                 expand
             }

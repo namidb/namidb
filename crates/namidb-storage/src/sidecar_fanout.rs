@@ -56,11 +56,11 @@ pub fn concurrent_lookups() -> u64 {
 /// a caller's early exit cheap. The probes are boxed: a concrete future type
 /// keeps the callers' `Send` futures provable (a stream of closures over
 /// borrowed sidecars trips the higher-ranked `Send` check of boxed callers).
-pub(crate) fn ordered<'a, T: 'a>(
+pub(crate) fn ordered<'a, T>(
     probes: Vec<futures::future::BoxFuture<'a, T>>,
 ) -> impl Stream<Item = T> + Send + 'a
 where
-    T: Send,
+    T: Send + 'a,
 {
     let width = fan_out();
     PROBES.fetch_add(probes.len() as u64, Ordering::Relaxed);

@@ -39,7 +39,7 @@ async fn twelve_label_existence_hydrates_nothing() {
         let count = if label == 0 { 50 } else { 30 };
         let ids: Vec<NodeId> = (0..count).map(|_| NodeId::new()).collect();
         for id in &ids {
-            w.upsert_node(&format!("L{label}"), *id, &rec(n)).unwrap();
+            w.upsert_node(format!("L{label}"), *id, &rec(n)).unwrap();
             n += 1;
         }
         by_label.push(ids);

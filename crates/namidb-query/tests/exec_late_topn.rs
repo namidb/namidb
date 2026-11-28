@@ -11,6 +11,11 @@
 //! label moves and pushed predicates. Plus the routes taken / not taken, a
 //! deep page of whole nodes under a small memory budget, and the deadline.
 
+// Tests serialise on a process-wide std mutex (they share env knobs and
+// counters) and each runs on its own current-thread runtime, so holding
+// the guard across awaits only orders whole tests.
+#![allow(clippy::await_holding_lock)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 

@@ -12,6 +12,10 @@
 //! layout, with unflushed writes, ties in the scores, SKIP, filters and
 //! params. Seeded corpora stand in for a property test: each seed builds
 //! its own corpus and statement mix.
+
+// Tests serialise on a process-wide std mutex (they share env knobs and
+// counters); holding the guard across awaits only orders whole tests.
+#![allow(clippy::await_holding_lock)]
 #![cfg(all(feature = "text-index", feature = "vector-index"))]
 
 use std::collections::BTreeMap;

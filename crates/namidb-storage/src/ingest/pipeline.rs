@@ -240,6 +240,7 @@ pub(super) struct DurableCommit {
 /// The next manifest version: `base + 1` with one fresh WAL descriptor at
 /// `seq` whose content hash is `xxh3` (shared by the inline and the
 /// orphan-retry paths, and by `WriterSession::build_next`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn next_manifest(
     base: &LoadedManifest,
     writer_id: Uuid,

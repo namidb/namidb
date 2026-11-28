@@ -5221,6 +5221,7 @@ async fn cypher_one(state: &AppState, principal: &Principal, req: CypherRequest)
 }
 
 /// Outcome of the shielded write section.
+#[allow(clippy::large_enum_variant)] // one per statement, moved once
 enum WriteSection {
     /// The bounded writer-lock wait timed out.
     Busy,
@@ -5246,6 +5247,7 @@ enum WriteSection {
 ///
 /// `writer` is the writer the handler already waited for (see
 /// [`http_write_wait_in_handler`]); `None` waits for it here.
+#[allow(clippy::result_large_err)] // cold failure path; the progress rides with the error
 async fn run_write_section(
     state: AppState,
     plan: namidb_query::LogicalPlan,
@@ -7465,6 +7467,7 @@ async fn dispatch_cypher_multi(
 }
 
 /// Multi-tenant twin of [`WriteSection`].
+#[allow(clippy::large_enum_variant)] // one per statement, moved once
 enum WriteSectionMulti {
     Busy,
     Retired,
@@ -7549,6 +7552,7 @@ impl Drop for HandlerWriteWait {
 
 /// Multi-tenant twin of [`run_write_section`] — same drop-shield rationale.
 /// `writer` is the writer the handler already waited for; `None` waits here.
+#[allow(clippy::result_large_err)] // cold failure path; the progress rides with the error
 async fn run_write_section_multi(
     ns_state: Arc<NamespaceState>,
     shared: SharedAppState,

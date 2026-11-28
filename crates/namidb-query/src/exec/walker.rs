@@ -5801,6 +5801,7 @@ async fn residual_filter_survivors(
 /// The unbounded result-limit check on a filtered result: its survivors are
 /// the answer, so more than the cap is the exact scan's 413 as well.
 #[cfg(feature = "text-index")]
+#[allow(clippy::type_complexity)]
 fn within_unbounded_cap<R>(
     found: Option<(R, Vec<(NodeId, f64)>)>,
 ) -> Result<Option<(R, Vec<(NodeId, f64)>)>, ExecError> {
@@ -13017,6 +13018,7 @@ async fn try_index_search(
     // The persisted hits of a round prepared outside the loop (a member
     // probe or a member scan), whether nothing wider exists, whether they
     // are provably every admitted persisted vector, and the route.
+    #[allow(clippy::type_complexity)]
     let mut prepared_round: Option<(Vec<(NodeId, f32)>, bool, bool, Route)> = None;
     if let Some(membership) = membership.as_ref().filter(|_| {
         widen
@@ -13793,6 +13795,7 @@ impl WindowTargets {
 /// so a window of degree-14 seeds paid one call per seed. A seed whose own
 /// list does not fit, or that is not in the memo, resolves alone as before.
 /// Returns `None` when the window has fewer than two seeds.
+#[allow(clippy::too_many_arguments)]
 async fn window_expand_targets(
     rows: &[Row],
     source: &str,
@@ -16151,7 +16154,7 @@ async fn try_fused_unwind_aggregate(
         match evaluate(list, &row, params)? {
             RuntimeValue::List(items) => {
                 for item in items {
-                    if produced % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                    if produced.is_multiple_of(namidb_storage::cancel::CHECK_STRIDE) {
                         crate::exec::limits::check_deadline()?;
                         crate::exec::limits::check_row_cap(produced)?;
                     }
@@ -16246,7 +16249,7 @@ async fn try_fused_scan_aggregate(
     let mut values: Vec<Option<RuntimeValue>> = Vec::new();
     let mut scanned = 0usize;
     let mut push = |view: namidb_storage::NodeView| -> Result<(), ExecError> {
-        if scanned % namidb_storage::cancel::CHECK_STRIDE == 0 {
+        if scanned.is_multiple_of(namidb_storage::cancel::CHECK_STRIDE) {
             crate::exec::limits::check_deadline()?;
             crate::exec::limits::check_row_cap(scanned)?;
         }

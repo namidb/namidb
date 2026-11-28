@@ -251,10 +251,8 @@ async fn indexed_graph(w: &mut WriterSession) {
         .await;
     write(
         w,
-        &format!(
-            "MATCH (a:A), (b:B) WHERE b.k >= a.k AND b.k < a.k + 3 \
-             CREATE (a)-[:R {{w: a.k % 4, tag: 'x' + toString(a.k)}}]->(b)"
-        ),
+        "MATCH (a:A), (b:B) WHERE b.k >= a.k AND b.k < a.k + 3 \
+         CREATE (a)-[:R {w: a.k % 4, tag: 'x' + toString(a.k)}]->(b)",
     )
     .await;
     write(

@@ -4626,7 +4626,7 @@ mod tests {
         };
         assert_eq!(bookmark, "namidb:ns:v5");
         let summary = run_and_pull(&mut client, "MATCH (a) RETURN a", BTreeMap::new()).await;
-        assert!(summary.get("bookmark").is_none(), "a read emits no bookmark");
+        assert!(!summary.contains_key("bookmark"), "a read emits no bookmark");
         assert!(backend.awaited.lock().unwrap().is_empty(), "no bookmarks sent yet");
         drop(client);
         let _ = task.await.expect("session task panicked");

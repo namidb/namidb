@@ -12,6 +12,10 @@
 //! The cap is lowered to 100 hits for the whole binary
 //! (`NAMIDB_SEARCH_MAX_RESULT_BYTES` = 100 x 320 bytes); every test holds
 //! one lock because the early-limit switch is a process-wide variable.
+
+// Tests serialise on a process-wide std mutex (they share env knobs and
+// counters); holding the guard across awaits only orders whole tests.
+#![allow(clippy::await_holding_lock)]
 #![cfg(all(feature = "text-index", feature = "vector-index"))]
 
 use std::collections::BTreeMap;
@@ -105,7 +109,7 @@ fn body(i: usize) -> String {
 fn record(i: usize) -> NodeWriteRecord {
     let mut properties = BTreeMap::new();
     properties.insert("body".into(), CoreValue::Str(body(i)));
-    properties.insert("flag".into(), CoreValue::Bool(i % 6 == 0));
+    properties.insert("flag".into(), CoreValue::Bool(i.is_multiple_of(6)));
     properties.insert("n".into(), CoreValue::I64(i as i64));
     NodeWriteRecord {
         properties,

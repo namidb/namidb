@@ -2086,7 +2086,7 @@ async fn served_lookups_are_unchanged_with_unordered_probes() {
     let mut writer = WriterSession::open(store, paths("membership-unordered"))
         .await
         .unwrap();
-    let mut rng = Rng(0x5eed_1b);
+    let mut rng = Rng(0x005e_ed1b);
     let mut ids = Vec::new();
     for round in 0..6 {
         for _ in 0..300 {

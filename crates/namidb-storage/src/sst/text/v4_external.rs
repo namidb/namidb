@@ -693,7 +693,7 @@ impl TextV4ExternalBuilder {
     /// spool file, rewound; returns it with its length and xxh3.
     pub(crate) fn copy_documents(&mut self, from: u64) -> Result<(File, u64, u64)> {
         let end = self.documents_len();
-        if from > end || from % super::DOC_RECORD_LEN != 0 {
+        if from > end || !from.is_multiple_of(super::DOC_RECORD_LEN) {
             return Err(Error::invariant(
                 "text v4 checkpoint document offset is outside the stream",
             ));
@@ -748,7 +748,7 @@ impl TextV4ExternalBuilder {
         expected: TextV4BaseCounters,
     ) -> Result<Self> {
         let mut builder = Self::with_config_base(state, context, config)?;
-        if documents_len % super::DOC_RECORD_LEN != 0 {
+        if !documents_len.is_multiple_of(super::DOC_RECORD_LEN) {
             return Err(Error::precondition(
                 "text v4 checkpoint document stream is not whole records",
             ));
@@ -4404,7 +4404,7 @@ mod checkpoint_tests {
                 text,
                 filters: BTreeMap::from([(
                     "active".into(),
-                    SearchFilterValue::Bool(value % 4 == 0),
+                    SearchFilterValue::Bool(value.is_multiple_of(4)),
                 )]),
             }),
         }

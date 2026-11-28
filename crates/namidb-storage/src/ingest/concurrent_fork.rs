@@ -53,7 +53,7 @@ fn unique_claims(
     }
     for constraint in schema.constraints() {
         if constraint.kind != ConstraintKind::Unique
-            || !labels.iter().any(|label| *label == constraint.label)
+            || !labels.contains(&constraint.label)
         {
             continue;
         }

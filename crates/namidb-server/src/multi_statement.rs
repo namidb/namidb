@@ -117,6 +117,7 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 impl CypherEnvelope {
+    #[allow(clippy::result_large_err)] // the Err is the finished HTTP response
     pub(crate) fn split(self) -> Result<Requests, Response> {
         let defaults = self.params.unwrap_or_default();
         // Off: the 3.5.5 shape exactly (`statements` ignored next to `query`).

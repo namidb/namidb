@@ -293,6 +293,7 @@ where
     }
 }
 
+#[allow(clippy::manual_async_fn)] // the explicit `+ Send` bound is the point
 fn warm_pinned<'a>(
     pinned: &'a PinnedSnapshot,
     known: &'a HashSet<Uuid>,

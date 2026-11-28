@@ -654,6 +654,7 @@ impl ServerBackend {
     }
 
     /// Bolt shape for `CREATE CONSTRAINT`/`CREATE INDEX` (always-on schema DDL).
+    #[allow(clippy::too_many_arguments)]
     async fn run_create_property_ddl(
         &self,
         name: Option<&str>,

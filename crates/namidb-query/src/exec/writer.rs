@@ -165,6 +165,7 @@ impl WriteProgress {
 
 /// [`execute_write_staged_with_deadline`] that also hands back, on failure,
 /// the [`WriteProgress`] the statement had reached before it stopped.
+#[allow(clippy::result_large_err)] // cold failure path; the progress rides with the error
 pub async fn execute_write_staged_reporting(
     plan: &LogicalPlan,
     writer: &mut WriterSession,
@@ -240,6 +241,7 @@ pub async fn execute_write_checked_with_deadline(
 /// [`execute_write_checked_with_deadline`] that also hands back, on failure,
 /// the [`WriteProgress`] the statement had reached before it stopped (all of
 /// it discarded, nothing committed).
+#[allow(clippy::result_large_err)] // cold failure path; the progress rides with the error
 pub async fn execute_write_checked_reporting(
     plan: &LogicalPlan,
     writer: &mut WriterSession,
@@ -274,6 +276,7 @@ pub async fn execute_write_checked_reporting(
 /// run against a concurrent-write fork (3.6 fmw): its write set is applied
 /// when it still validates, else the statement executes on `writer`. Either
 /// way the result is committed (or discarded) exactly as for any statement.
+#[allow(clippy::result_large_err)] // cold failure path; the progress rides with the error
 pub async fn execute_write_checked_prepared(
     prepared: Option<crate::exec::concurrent::Prepared>,
     plan: &LogicalPlan,

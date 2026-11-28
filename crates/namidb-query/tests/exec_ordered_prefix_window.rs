@@ -18,6 +18,11 @@
 //! The route counters are process-wide, so every test in this binary holds
 //! `SERIAL`.
 
+// Tests serialise on a process-wide std mutex (they share env knobs and
+// counters) and each runs on its own current-thread runtime, so holding
+// the guard across awaits only orders whole tests.
+#![allow(clippy::await_holding_lock)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 

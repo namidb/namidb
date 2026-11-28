@@ -65,6 +65,7 @@ fn rewrite(mut plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
 }
 
 /// `Ok(rewritten Expand)` or `Err(the input unchanged)`.
+#[allow(clippy::result_large_err)] // the Err hands the plan back by value
 fn try_seek(
     input: LogicalPlan,
     predicate: &Expression,

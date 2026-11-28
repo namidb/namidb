@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn decimal_rounding_modes() {
         assert_eq!(round_decimal(1.005, 2, RoundMode::HalfUp), 1.01);
-        assert_eq!(round_decimal(3.14159, 3, RoundMode::HalfUp), 3.142);
+        assert_eq!(round_decimal(1.23456, 3, RoundMode::HalfUp), 1.235);
         assert_eq!(round_decimal(-1.5, 0, RoundMode::HalfUp), -2.0);
         assert_eq!(round_decimal(2.5, 0, RoundMode::HalfEven), 2.0);
         assert_eq!(round_decimal(3.5, 0, RoundMode::HalfEven), 4.0);

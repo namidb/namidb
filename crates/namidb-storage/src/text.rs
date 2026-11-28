@@ -104,6 +104,9 @@ pub fn language_analyzer_queries() -> u64 {
     LANGUAGE_ANALYZER_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Stop-word list and stemmer of a language analyzer.
+type LanguageRules = (&'static [&'static str], fn(&str) -> String);
+
 impl TextAnalyzer {
     /// Every analyzer name a user may give, for diagnostics.
     pub const NAMES: [&'static str; 5] = ["folded", "standard", "exact", "spanish", "english"];
@@ -186,7 +189,7 @@ impl TextAnalyzer {
     }
 
     /// Stop-word list and stemmer of a language analyzer.
-    fn language_rules(self) -> Option<(&'static [&'static str], fn(&str) -> String)> {
+    fn language_rules(self) -> Option<LanguageRules> {
         match self {
             TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords => {
                 Some((stem::SPANISH_STOPWORDS, stem::spanish))

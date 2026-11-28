@@ -120,11 +120,13 @@ impl CypherDuration {
     /// Multiply (or divide, with `factor = 1/d`) every component, cascading
     /// fractional months into days and fractional days into seconds.
     fn scale_f64(&self, factor: f64) -> Option<Self> {
-        let mut acc = DurationAcc::default();
-        acc.months_frac = self.months as f64 * factor;
-        acc.days_frac = self.days as f64 * factor;
-        acc.nanos_frac = self.total_nanos() as f64 * factor;
-        acc.finish()
+        DurationAcc {
+            months_frac: self.months as f64 * factor,
+            days_frac: self.days as f64 * factor,
+            nanos_frac: self.total_nanos() as f64 * factor,
+            ..DurationAcc::default()
+        }
+        .finish()
     }
 
     fn scale_int(&self, factor: i64) -> Option<Self> {
@@ -1650,7 +1652,7 @@ pub fn binary(
             _ => return None,
         },
         (BinaryOp::Div, RuntimeValue::Duration(d), n) => match as_f64(n) {
-            Some(x) if x == 0.0 => Err(EvalError::new("division of a duration by zero", span)),
+            Some(0.0) => Err(EvalError::new("division of a duration by zero", span)),
             Some(x) => d
                 .scale_f64(1.0 / x)
                 .map(|r| RuntimeValue::Duration(Box::new(r)))

@@ -3752,7 +3752,7 @@ mod tests {
         assert!(reader.supports_filter_groups(&groups));
         assert!(!reader.supports_filter_groups(&[("other".to_string(), vec![Value::Bool(true)])]));
         assert!(!reader.supports_filter_groups(&[("flag".to_string(), vec![Value::I64(1)])]));
-        let member = |id: &[u8; 16]| row_of(id) % 3 == 0;
+        let member = |id: &[u8; 16]| row_of(id).is_multiple_of(3);
         for (_, query) in rows.iter().step_by(541) {
             // Odd rows of the flag; ordinals equal row numbers here.
             let truth = exact_top(&reader, query, 10, |id| member(id) && row_of(id) % 2 == 1).await;

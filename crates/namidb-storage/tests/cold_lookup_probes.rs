@@ -173,7 +173,7 @@ async fn run(fanout: usize) -> (Answers, Vec<Cost>, BTreeMap<String, NodeId>) {
     let store: Arc<dyn ObjectStore> = slow.clone();
     let paths = NamespacePaths::new(
         "tenants",
-        NamespaceId::new(&format!("cold-lookup-{fanout}")).unwrap(),
+        NamespaceId::new(format!("cold-lookup-{fanout}")).unwrap(),
     );
     let mut writer = WriterSession::open(store.clone(), paths.clone())
         .await
