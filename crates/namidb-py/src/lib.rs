@@ -36,8 +36,8 @@ mod format;
 
 use namidb_storage::{
     sweep_orphans, CommitOutcome, EdgeListView, EdgeScanCursor, EdgeView, EdgeWriteRecord,
-    JanitorReport, ManifestStore, NodeScanCursor, NodeView, NodeWriteRecord, OwnedSnapshot,
-    PinnedSnapshot, ReaderSession, SnapshotCell, SstCache, WriterSession,
+    Follower, FollowerOptions, JanitorReport, ManifestStore, NodeScanCursor, NodeView,
+    NodeWriteRecord, OwnedSnapshot, PinnedSnapshot, SnapshotCell, SstCache, WriterSession,
 };
 
 // pyo3 0.22's macro expands a `gil-refs` feature check this crate does not
@@ -227,21 +227,18 @@ async fn cancelled(flag: &AtomicBool) {
     }
 }
 
-/// What a [`Client`] holds: the namespace's writer, or a reader that never
-/// claims the writer epoch (`read_only=True`).
+/// What a [`Client`] holds: the namespace's writer, or a follower that
+/// never claims the writer epoch (`read_only=True`).
 #[derive(Clone)]
 enum Session {
     Writer(Arc<Writer>),
-    Reader(Arc<Mutex<ReaderSession>>),
+    Reader(Arc<Follower>),
 }
 
-/// The snapshot one read runs on. A writer's is registered with the sweep's
-/// retention horizon until it drops. A reader's is a plain `Arc`, because
-/// [`ReaderSession`] releases a retired version's pin once nothing else
-/// holds its snapshot.
+/// The snapshot one read runs on, registered with the retention horizon
+/// (the writer's sweep, or the follower's standing lease) until it drops.
 enum ReadSnapshot {
     Pinned(PinnedSnapshot),
-    Shared(Arc<OwnedSnapshot>),
 }
 
 impl std::ops::Deref for ReadSnapshot {
@@ -249,31 +246,33 @@ impl std::ops::Deref for ReadSnapshot {
     fn deref(&self) -> &OwnedSnapshot {
         match self {
             ReadSnapshot::Pinned(p) => p,
-            ReadSnapshot::Shared(s) => s,
         }
     }
 }
 
 impl Session {
     /// The committed snapshot reads run on. A writer's is taken without its
-    /// lock, so reads never wait for a write. A reader's lock is held only to
-    /// clone it; waiting for that lock, or for a refresh it is due, gives up
-    /// at `deadline`.
+    /// lock, so reads never wait for a write. A follower's is published
+    /// lock-free, so reads never wait for a refresh either; only a follower
+    /// that must refresh before serving (released, its lease may have
+    /// lapsed, or its version is an hour old) refreshes first, giving up at
+    /// `deadline` and serving what it has.
     async fn snapshot(&self, deadline: Option<Instant>) -> PyResult<ReadSnapshot> {
         Ok(match self {
             Session::Writer(w) => ReadSnapshot::Pinned(w.reads.load()),
             Session::Reader(r) => {
-                let mut r = lock_until(r, deadline).await?;
-                match deadline {
-                    // keep_alive is cancel-safe: a refresh cut short leaves
-                    // the version already loaded in place and releases the
-                    // lease it took, and a later read finishes it.
-                    Some(d) => {
-                        let _ = tokio::time::timeout_at(d.into(), r.keep_alive()).await;
+                if r.needs_refresh() {
+                    match deadline {
+                        // maintain is cancel-safe: a refresh cut short leaves
+                        // the published version in place, and a later read
+                        // or the renewal timer finishes it.
+                        Some(d) => {
+                            let _ = tokio::time::timeout_at(d.into(), r.maintain()).await;
+                        }
+                        None => r.maintain().await,
                     }
-                    None => r.keep_alive().await,
                 }
-                ReadSnapshot::Shared(r.snapshot())
+                ReadSnapshot::Pinned(r.snapshot())
             }
         })
     }
@@ -290,7 +289,7 @@ impl Session {
                 }
                 Ok(())
             }
-            Session::Reader(r) => r.lock().await.release().await.map_err(map_storage_err),
+            Session::Reader(r) => r.release().await.map_err(map_storage_err),
         }
     }
 
@@ -376,16 +375,17 @@ impl Drop for WriterGuard<'_> {
     }
 }
 
-/// Renew a `read_only` client's leases between reads, so a read that
-/// outlasts the lease TTL keeps its files. Ends once the client is gone.
-async fn renew_reader_pins(reader: Weak<Mutex<ReaderSession>>) {
+/// Renew a `read_only` client's lease between reads (moving its floor up to
+/// the oldest version a read still uses), so a read that outlasts the lease
+/// TTL keeps its files. Ends once the client is gone.
+async fn renew_reader_pins(reader: Weak<Follower>) {
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     loop {
         tick.tick().await;
         let Some(reader) = reader.upgrade() else {
             return;
         };
-        reader.lock().await.renew_pins().await;
+        reader.maintain().await;
     }
 }
 
@@ -527,10 +527,16 @@ impl Client {
             .allow_threads(|| {
                 runtime.block_on(async {
                     Ok::<_, namidb_storage::Error>(if read_only {
-                        let reader =
-                            ReaderSession::open(store.clone(), paths.clone(), Some(cache.clone()))
-                                .await?;
-                        let reader = Arc::new(Mutex::new(reader));
+                        let reader = Follower::open(
+                            store.clone(),
+                            paths.clone(),
+                            FollowerOptions {
+                                cache: Some(cache.clone()),
+                                ..FollowerOptions::default()
+                            },
+                        )
+                        .await?;
+                        let reader = Arc::new(reader);
                         tokio::spawn(renew_reader_pins(Arc::downgrade(&reader)));
                         Session::Reader(reader)
                     } else {
@@ -1116,11 +1122,13 @@ impl Client {
         };
         py.allow_threads(|| {
             self.runtime.block_on(async {
-                // ponytail: reads wait on this lock while the WAL tail
-                // replays; swap in the new snapshot outside it if refreshes
-                // get slow enough to matter.
-                let mut reader = reader.lock().await;
-                reader.refresh().await.map_err(map_storage_err)
+                // Reads keep the published snapshot while this replays the
+                // WAL difference; the new version is published in one step.
+                reader
+                    .refresh()
+                    .await
+                    .map(|outcome| outcome.version != outcome.from_version)
+                    .map_err(map_storage_err)
             })
         })
     }
