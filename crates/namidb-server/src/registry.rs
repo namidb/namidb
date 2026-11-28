@@ -1492,6 +1492,11 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
     let snapshot = state.snapshot.load();
     let namespace = state.namespace.clone();
     let mut cancel = state.cancel_tx.subscribe();
+    // 3.6 fcold: after the open-time warm-up, keep warming what each flush
+    // or compaction publishes (`NAMIDB_WARM_PUBLISHED`). Held weakly: the
+    // loop never keeps an evicted namespace alive.
+    let follow_state =
+        namidb_storage::cold_path::warm_published_enabled().then(|| Arc::downgrade(state));
     // Not a maintenance task: it holds no namespace state, only a pinned
     // snapshot, and it ends on its own or as soon as eviction cancels it.
     tokio::spawn(async move {
@@ -1527,7 +1532,30 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
                 ),
             },
         }
+        // The follow loop below must not keep this snapshot (its memtable)
+        // alive: it loads the current one on every poll.
+        drop(owned);
+        // What the open-time warm-up read is warm; follow from there.
+        let follow = follow_state.map(|weak| {
+            namidb_storage::read::warm_published::follow_published(
+                move || weak.upgrade().map(|state| state.snapshot.load()),
+                namidb_storage::read::warm_published::manifest_sst_ids(
+                    &snapshot.manifest().manifest,
+                ),
+                snapshot.manifest_version(),
+            )
+        });
         drop(snapshot);
+        if let Some(follow) = follow {
+            if *cancel.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => {}
+                () = follow => {}
+            }
+        }
     });
 }
 
