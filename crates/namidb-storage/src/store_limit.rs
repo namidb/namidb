@@ -407,6 +407,8 @@ impl Drop for ClassPermit {
 /// Wrap a remote store with the process-wide limits, unless both classes
 /// are unbounded (then the store itself is returned).
 pub fn limit_remote_store(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    // 3.6 fcold: keep the client's pooled connections warm while in use.
+    crate::store_keepalive::spawn_for(&store);
     let limits = StoreLimits::process();
     if !limits.is_bounded() {
         return store;
