@@ -2055,16 +2055,27 @@ impl<'mt> Snapshot<'mt> {
                 return Ok(None);
             };
             candidates = self.memtable_tuple_claimants(label, properties, &probe_key)?;
-            for sidecar in sidecars {
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    sidecar.path
-                );
-                match self
-                    .probe_composite_property_sidecar(sidecar, &absolute, &probe_key)
-                    .await
-                {
+            // 3.6 fw1: the SSTs are probed concurrently (in-order results).
+            let probe_key_ref = &probe_key;
+            let probes: Vec<futures::future::BoxFuture<'_, _>> = sidecars
+                .into_iter()
+                .map(|sidecar| {
+                    futures::FutureExt::boxed(async move {
+                        let absolute = format!(
+                            "{}/{}",
+                            self.paths.namespace_prefix().as_ref(),
+                            sidecar.path
+                        );
+                        let probed = self
+                            .probe_composite_property_sidecar(sidecar, &absolute, probe_key_ref)
+                            .await;
+                        (sidecar, probed)
+                    })
+                })
+                .collect();
+            let mut probed = std::pin::pin!(crate::sidecar_fanout::ordered(probes));
+            while let Some((sidecar, probed)) = futures::StreamExt::next(&mut probed).await {
+                match probed {
                     Ok(ids) => candidates.extend(ids),
                     Err(error) if optional_accelerator_fallback(&error) => {
                         tracing::warn!(
@@ -2964,22 +2975,20 @@ impl<'mt> Snapshot<'mt> {
             // retain every claimant. Confirmation below resolves tombstones,
             // renames, relabels, and cross-SST last-write-wins by id.
             let mut sidecars_available = true;
-            for sidecar in sidecars {
-                match sidecar {
-                    StringPropertySidecar::Unique(sidecar_desc) => {
-                        let absolute = format!(
-                            "{}/{}",
-                            self.paths.namespace_prefix().as_ref(),
-                            sidecar_desc.path
-                        );
-                        let map = match self
-                            .probe_unique_property_sidecar(
-                                sidecar_desc,
-                                &absolute,
-                                &[value.to_string()],
-                            )
-                            .await
-                        {
+            // 3.6 fw1: the SSTs are probed concurrently (in-order results).
+            let single = [value.to_string()];
+            let single = &single;
+            let probes: Vec<futures::future::BoxFuture<'_, _>> = sidecars
+                .into_iter()
+                .map(|sidecar| {
+                    futures::FutureExt::boxed(self.probe_string_sidecar(sidecar, single))
+                })
+                .collect();
+            let mut probed = std::pin::pin!(crate::sidecar_fanout::ordered(probes));
+            while let Some(probe) = futures::StreamExt::next(&mut probed).await {
+                match probe {
+                    StringSidecarProbe::Unique(sidecar_desc, probed_map) => {
+                        let map = match probed_map {
                             Ok(map) => map,
                             Err(error) if optional_accelerator_fallback(&error) => {
                                 tracing::warn!(
@@ -2996,25 +3005,13 @@ impl<'mt> Snapshot<'mt> {
                             candidates.insert(NodeId::from_uuid(Uuid::from_bytes(*id_bytes)));
                         }
                     }
-                    StringPropertySidecar::Equality(sidecar_desc) => {
-                        let absolute = format!(
-                            "{}/{}",
-                            self.paths.namespace_prefix().as_ref(),
-                            sidecar_desc.path
-                        );
+                    StringSidecarProbe::Equality(sidecar_desc, probed_map) => {
                         let probe = equality_sidecar_key(
                             sidecar_desc.key_encoding,
                             &Value::Str(value.to_string()),
                         )
                         .expect("String sidecar compatibility checked during coverage");
-                        let map = match self
-                            .probe_equality_property_sidecar(
-                                sidecar_desc,
-                                &absolute,
-                                std::slice::from_ref(&probe),
-                            )
-                            .await
-                        {
+                        let map = match probed_map {
                             Ok(map) => map,
                             Err(error) if optional_accelerator_fallback(&error) => {
                                 tracing::warn!(
@@ -3212,18 +3209,17 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        for sidecar in sidecars.unwrap_or_default() {
-            match sidecar {
-                StringPropertySidecar::Unique(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let index = match self
-                        .probe_unique_property_sidecar(sidecar, &absolute, values)
-                        .await
-                    {
+        // 3.6 fw1: the SSTs are probed concurrently (in-order results).
+        let probes: Vec<futures::future::BoxFuture<'_, _>> = sidecars
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sidecar| futures::FutureExt::boxed(self.probe_string_sidecar(sidecar, values)))
+            .collect();
+        let mut probed = std::pin::pin!(crate::sidecar_fanout::ordered(probes));
+        while let Some(probe) = futures::StreamExt::next(&mut probed).await {
+            match probe {
+                StringSidecarProbe::Unique(sidecar, probed_index) => {
+                    let index = match probed_index {
                         Ok(index) => index,
                         Err(error) if optional_accelerator_fallback(&error) => {
                             tracing::warn!(
@@ -3243,23 +3239,8 @@ impl<'mt> Snapshot<'mt> {
                         }
                     }
                 }
-                StringPropertySidecar::Equality(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let probes: Vec<String> = values
-                        .iter()
-                        .map(|value| {
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage")
-                        })
-                        .collect();
-                    let index = match self
-                        .probe_equality_property_sidecar(sidecar, &absolute, &probes)
-                        .await
-                    {
+                StringSidecarProbe::Equality(sidecar, probed_index) => {
+                    let index = match probed_index {
                         Ok(index) => index,
                         Err(error) if optional_accelerator_fallback(&error) => {
                             tracing::warn!(
@@ -3565,23 +3546,22 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        for sidecar in sidecars.unwrap_or_default() {
-            match sidecar {
-                StringPropertySidecar::Unique(sidecar) => {
+        // 3.6 fw1: the SSTs are probed concurrently (in-order results).
+        let probes: Vec<futures::future::BoxFuture<'_, _>> = sidecars
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sidecar| futures::FutureExt::boxed(self.probe_string_sidecar(sidecar, values)))
+            .collect();
+        let mut probed = std::pin::pin!(crate::sidecar_fanout::ordered(probes));
+        while let Some(probe) = futures::StreamExt::next(&mut probed).await {
+            match probe {
+                StringSidecarProbe::Unique(sidecar, probed_index) => {
                     // A legacy label-scoped unique map: at most one holder
                     // per value from that generation — still a valid
                     // candidate source (the property was unique when the
                     // SST was written); newer duplicates live in newer
                     // generations or the memtable.
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let index = match self
-                        .probe_unique_property_sidecar(sidecar, &absolute, values)
-                        .await
-                    {
+                    let index = match probed_index {
                         Ok(index) => index,
                         Err(error) if optional_accelerator_fallback(&error) => {
                             tracing::warn!(
@@ -3601,23 +3581,8 @@ impl<'mt> Snapshot<'mt> {
                         }
                     }
                 }
-                StringPropertySidecar::Equality(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let probes: Vec<String> = values
-                        .iter()
-                        .map(|value| {
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage")
-                        })
-                        .collect();
-                    let index = match self
-                        .probe_equality_property_sidecar(sidecar, &absolute, &probes)
-                        .await
-                    {
+                StringSidecarProbe::Equality(sidecar, probed_index) => {
+                    let index = match probed_index {
                         Ok(index) => index,
                         Err(error) if optional_accelerator_fallback(&error) => {
                             tracing::warn!(
@@ -13538,9 +13503,83 @@ const TRANSACTIONAL_SEED_MIN_VALUES: usize = 16;
 /// equality posting map. A rolling-upgrade manifest can contain both at once,
 /// so completeness must be decided per SST rather than by requiring one format
 /// across the complete generation.
+#[derive(Clone, Copy)]
 enum StringPropertySidecar<'a> {
     Unique(&'a UniquePropertyIndexDescriptor),
     Equality(&'a EqualityIndexDescriptor),
+}
+
+/// One SST's String-property sidecar probe result, tagged with the sidecar it
+/// came from (3.6 fw1: produced concurrently by
+/// [`Snapshot::probe_string_sidecar`] through [`crate::sidecar_fanout`]).
+enum StringSidecarProbe<'a> {
+    Unique(
+        &'a UniquePropertyIndexDescriptor,
+        Result<Arc<crate::cache::UniquePropertySidecar>>,
+    ),
+    Equality(
+        &'a EqualityIndexDescriptor,
+        Result<Arc<crate::cache::EqualityPropertySidecar>>,
+    ),
+}
+
+impl Snapshot<'_> {
+    /// Whether every node SST that can hold `label` carries a String sidecar
+    /// for `property`, so [`Self::batch_lookup_nodes_by_property`] answers by
+    /// point probes instead of a label scan (3.6 fw1).
+    pub(crate) fn has_string_sidecar_coverage(&self, label: &str, property: &str) -> bool {
+        self.manifest
+            .index
+            .node_descriptors()
+            .into_iter()
+            .filter(|idx| node_sst_can_contain_label(&self.manifest.manifest, *idx, label))
+            .all(|idx| {
+                string_property_sidecar(&self.manifest.manifest.ssts[idx], label, property)
+                    .is_some()
+            })
+    }
+
+    /// Probe one SST's String-property sidecar for `values` (the unique map
+    /// or the equality postings, whichever the SST carries).
+    async fn probe_string_sidecar<'s>(
+        &self,
+        sidecar: StringPropertySidecar<'s>,
+        values: &[String],
+    ) -> StringSidecarProbe<'s> {
+        match sidecar {
+            StringPropertySidecar::Unique(descriptor) => {
+                let absolute = format!(
+                    "{}/{}",
+                    self.paths.namespace_prefix().as_ref(),
+                    descriptor.path
+                );
+                StringSidecarProbe::Unique(
+                    descriptor,
+                    self.probe_unique_property_sidecar(descriptor, &absolute, values)
+                        .await,
+                )
+            }
+            StringPropertySidecar::Equality(descriptor) => {
+                let absolute = format!(
+                    "{}/{}",
+                    self.paths.namespace_prefix().as_ref(),
+                    descriptor.path
+                );
+                let probes: Vec<String> = values
+                    .iter()
+                    .map(|value| {
+                        equality_sidecar_key(descriptor.key_encoding, &Value::Str(value.clone()))
+                            .expect("String sidecar compatibility checked during coverage")
+                    })
+                    .collect();
+                StringSidecarProbe::Equality(
+                    descriptor,
+                    self.probe_equality_property_sidecar(descriptor, &absolute, &probes)
+                        .await,
+                )
+            }
+        }
+    }
 }
 
 fn string_property_sidecar<'a>(

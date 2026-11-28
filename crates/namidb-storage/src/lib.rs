@@ -47,6 +47,7 @@ pub mod search_lsm;
 pub(crate) mod search_lsm_flush;
 pub mod search_progress;
 pub mod search_workspace;
+pub mod sidecar_fanout;
 pub(crate) mod spooled_object;
 pub mod sst;
 #[cfg(test)]
