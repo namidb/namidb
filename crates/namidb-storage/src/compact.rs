@@ -1288,9 +1288,44 @@ fn any_bucket_plans(manifest: &crate::manifest::Manifest, base_bytes: u64, ratio
                 rebuild_search,
             )
             .is_some()
+        } else if *kind == SstKind::EdgesFwd {
+            plan_fwd_edge_bucket(sources, base_bytes, ratio, &manifest.relationship_indexes)
+                .is_some()
         } else {
             plan_bucket_merge(sources, base_bytes, ratio).is_some()
         }
+    })
+}
+
+/// A forward edge bucket's merge plan, or — when a relationship index of the
+/// type is missing from one of its SSTs (an index created over existing
+/// data) — a rewrite of the whole bucket that builds the sidecars.
+fn plan_fwd_edge_bucket<'a>(
+    sources: &[&'a SstDescriptor],
+    base: u64,
+    ratio: u64,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+) -> Option<BucketPlan<'a>> {
+    if let Some(plan) = plan_bucket_merge(sources, base, ratio) {
+        return Some(plan);
+    }
+    if sources.is_empty()
+        || !sources
+            .iter()
+            .any(|desc| crate::rel_index::needs_backfill(rel_indexes, desc))
+    {
+        return None;
+    }
+    let target_level = sources
+        .iter()
+        .map(|desc| desc.level.as_u32())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    Some(BucketPlan {
+        inputs: sources.to_vec(),
+        target_level,
+        is_deepest: true,
     })
 }
 
@@ -2757,7 +2792,12 @@ async fn prepare_leveled_scoped(
 
     // Edges (forward).
     for (edge_type, sources) in fwd_buckets {
-        let Some(plan) = plan_bucket_merge(&sources, base_bytes, ratio) else {
+        let Some(plan) = plan_fwd_edge_bucket(
+            &sources,
+            base_bytes,
+            ratio,
+            &base.manifest.relationship_indexes,
+        ) else {
             continue;
         };
         note_planned_merge(&plan);
@@ -2770,6 +2810,7 @@ async fn prepare_leveled_scoped(
             EdgeDirection::Forward,
             plan.target_level,
             plan.is_deepest,
+            &base.manifest.relationship_indexes,
         )
         .await?;
         if wrote_bloom {
@@ -2798,6 +2839,7 @@ async fn prepare_leveled_scoped(
             EdgeDirection::Inverse,
             plan.target_level,
             plan.is_deepest,
+            &[],
         )
         .await?;
         if wrote_bloom {
@@ -4115,6 +4157,7 @@ async fn compact_and_write_edges(
     direction: EdgeDirection,
     level: u32,
     gc_tombstones: bool,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
 ) -> Result<(Option<SstDescriptor>, bool, Vec<Uuid>)> {
     let edge_def = schema.edge_type(edge_type).cloned();
     let declared_property_names: Vec<String> = edge_def
@@ -4130,23 +4173,40 @@ async fn compact_and_write_edges(
     }
     let merge_type = edge_type.to_string();
     let merge_def = edge_def.clone();
-    let finish = run_cpu(move || {
-        merge_edge_sources(
+    let mut harvest = match direction {
+        EdgeDirection::Forward => crate::rel_index::RelIndexCollector::for_type(
+            rel_indexes,
+            edge_type,
+            &declared_property_names,
+        )?,
+        EdgeDirection::Inverse => None,
+    };
+    let (finish, harvest) = run_cpu(move || {
+        let finish = merge_edge_sources_with(
             bodies,
             &merge_type,
             merge_def.as_ref(),
             &declared_property_names,
             direction,
             gc_tombstones,
-        )
+            harvest.as_mut(),
+        )?;
+        Ok::<_, Error>((finish, harvest))
     })
     .await??;
     let removed: Vec<Uuid> = sources.iter().map(|d| d.id).collect();
     if finish.stats.edge_count == 0 {
         return Ok((None, false, removed));
     }
-    let (descriptor, wrote_bloom) =
-        put_edge_sst_leveled(store, paths, level, edge_type, direction, finish).await?;
+    let (mut descriptor, wrote_bloom) =
+        put_edge_sst_leveled(store.clone(), paths, level, edge_type, direction, finish).await?;
+    if let Some(harvest) = harvest {
+        let (indices, bodies) = harvest.finish(paths, level, &descriptor.id, edge_type)?;
+        for (path, body) in bodies {
+            crate::flush::put_sidecar_payload(store.clone(), &path, body).await?;
+        }
+        descriptor.equality_property_indices = indices;
+    }
     Ok((Some(descriptor), wrote_bloom, removed))
 }
 
@@ -5418,6 +5478,7 @@ impl PartialOrd for EdgeHeapEntry {
 /// tombstone masks, so it is kept. Old readers see the delete through the
 /// retained source bodies. Winners feed the row-at-a-time [`EdgeSstWriter`]
 /// directly.
+#[cfg(test)]
 fn merge_edge_sources(
     bodies: Vec<Bytes>,
     edge_type: &str,
@@ -5425,6 +5486,28 @@ fn merge_edge_sources(
     declared_property_names: &[String],
     direction: EdgeDirection,
     gc_tombstones: bool,
+) -> Result<EdgeSstBuild> {
+    merge_edge_sources_with(
+        bodies,
+        edge_type,
+        edge_def,
+        declared_property_names,
+        direction,
+        gc_tombstones,
+        None,
+    )
+}
+
+/// The k-way edge merge; `harvest` (forward SSTs of a type with a
+/// relationship index) observes every record the output keeps.
+fn merge_edge_sources_with(
+    bodies: Vec<Bytes>,
+    edge_type: &str,
+    edge_def: Option<&EdgeTypeDef>,
+    declared_property_names: &[String],
+    direction: EdgeDirection,
+    gc_tombstones: bool,
+    mut harvest: Option<&mut crate::rel_index::RelIndexCollector>,
 ) -> Result<EdgeSstBuild> {
     let mut cursors: Vec<EdgeSourceCursor> = Vec::with_capacity(bodies.len());
     let mut total_keys: u64 = 0;
@@ -5474,6 +5557,9 @@ fn merge_edge_sources(
                 .pop(true)?
                 .ok_or_else(|| Error::invariant("edge merge winner yielded no record"))?;
             if !(gc_tombstones && record.tombstone) {
+                if let Some(harvest) = harvest.as_deref_mut() {
+                    harvest.observe(&record)?;
+                }
                 writer.append(record)?;
             }
         } else {

@@ -128,6 +128,8 @@ pub struct EdgeScanCursor {
     ssts: Vec<EdgeSstCursor>,
     /// An earlier batch failed.
     failed: bool,
+    /// The type may hold parallel relationship rows: expand each winner.
+    parallel: bool,
 }
 
 impl std::fmt::Debug for EdgeScanCursor {
@@ -165,6 +167,7 @@ impl Snapshot<'_> {
                     dst: *dst,
                     properties: EdgeWriteRecord::decode(payload)?.properties,
                     lsn: entry.lsn,
+                    ordinal: 0,
                 }),
             };
             update_edge_winner(&mut memtable, (*src, *dst), entry.lsn, view);
@@ -196,6 +199,7 @@ impl Snapshot<'_> {
             memtable: memtable.into_iter().peekable(),
             ssts,
             failed: false,
+            parallel: self.edge_type_has_parallel_rows(edge_type),
         })
     }
 }
@@ -255,13 +259,19 @@ impl EdgeScanCursor {
                                 i,
                             )?,
                             lsn,
+                            ordinal: 0,
                         })
                     };
                     winner = Some((lsn, view));
                 }
             }
             if let Some((_, Some(view))) = winner {
-                out.push(view);
+                if self.parallel {
+                    // A batch may run past `max` by the rest of one row.
+                    crate::parallel_edges::expand_into(view, &mut out)?;
+                } else {
+                    out.push(view);
+                }
             }
         }
         Ok(out)

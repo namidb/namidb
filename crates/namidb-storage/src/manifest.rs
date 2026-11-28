@@ -115,9 +115,70 @@ pub struct Manifest {
     /// commits carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_format: Option<StorageFormat>,
+    /// Edge types that hold (or once held) parallel relationships: rows
+    /// carrying [`crate::parallel_edges::PARALLEL_PROPERTY`]. Sorted, never
+    /// shrinks. Absent from the serialised manifest while empty, so a store
+    /// that never wrote a parallel relationship is unchanged. Setting it
+    /// raises the format stamp so older releases refuse the namespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parallel_edge_types: Vec<String>,
+    /// Declared relationship-property indexes
+    /// (`CREATE INDEX FOR ()-[r:T]-() ON (r.p)`). Their postings are
+    /// sidecars of the forward edge SSTs ([`crate::rel_index`]). Absent
+    /// while empty; declaring one raises the format stamp.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationship_indexes: Vec<RelationshipIndexDescriptor>,
+}
+
+/// One declared relationship-property equality/range index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationshipIndexDescriptor {
+    pub name: String,
+    pub edge_type: String,
+    pub property: String,
 }
 
 impl Manifest {
+    /// Whether `edge_type` may hold parallel relationship rows.
+    pub fn has_parallel_edges(&self, edge_type: &str) -> bool {
+        self.parallel_edge_types
+            .binary_search_by(|t| t.as_str().cmp(edge_type))
+            .is_ok()
+    }
+
+    /// Record that `edge_type` holds parallel relationships and raise the
+    /// format stamp accordingly. Idempotent.
+    pub fn mark_parallel_edges(&mut self, edge_type: &str) {
+        if let Err(at) = self
+            .parallel_edge_types
+            .binary_search_by(|t| t.as_str().cmp(edge_type))
+        {
+            self.parallel_edge_types.insert(at, edge_type.to_string());
+        }
+        self.require_format(crate::parallel_edges::PARALLEL_EDGES_MIN_FORMAT);
+    }
+
+    /// Raise this manifest's reader/writer requirement to at least `format`.
+    pub fn require_format(&mut self, format: u32) {
+        let stamp = self
+            .storage_format
+            .get_or_insert_with(StorageFormat::current);
+        stamp.version = stamp.version.max(format);
+        stamp.min_reader_version = stamp.min_reader_version.max(format);
+        stamp.min_writer_version = stamp.min_writer_version.max(format);
+    }
+
+    /// The relationship index over `(edge_type, property)`, if declared.
+    pub fn relationship_index(
+        &self,
+        edge_type: &str,
+        property: &str,
+    ) -> Option<&RelationshipIndexDescriptor> {
+        self.relationship_indexes
+            .iter()
+            .find(|index| index.edge_type == edge_type && index.property == property)
+    }
+
     /// Empty manifest at version 0 with the supplied epoch.
     pub fn empty(epoch: Epoch, writer_id: Uuid) -> Self {
         Self {
@@ -134,6 +195,8 @@ impl Manifest {
             search_index_builds: Vec::new(),
             search_lsm: Vec::new(),
             storage_format: Some(StorageFormat::current()),
+            parallel_edge_types: Vec::new(),
+            relationship_indexes: Vec::new(),
         }
     }
 
@@ -155,6 +218,8 @@ impl Manifest {
             search_index_builds: self.search_index_builds.clone(),
             search_lsm: self.search_lsm.clone(),
             storage_format: Some(StorageFormat::successor(self.storage_format.as_ref())),
+            parallel_edge_types: self.parallel_edge_types.clone(),
+            relationship_indexes: self.relationship_indexes.clone(),
         }
     }
 }

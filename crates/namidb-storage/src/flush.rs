@@ -502,6 +502,7 @@ pub(crate) async fn build_and_upload(
     let build_paths: NamespacePaths = paths.clone();
     let build_schema = schema.clone();
     let build_label_dict = base.manifest.label_dict.clone();
+    let build_rel_indexes = base.manifest.relationship_indexes.clone();
     let (pendings, node_rows) = run_flush_build(move || {
         let pendings = build_pending_ssts(
             &build_paths,
@@ -509,6 +510,7 @@ pub(crate) async fn build_and_upload(
             edge_buckets,
             &build_schema,
             &build_label_dict,
+            &build_rel_indexes,
         )?;
         Ok((pendings, node_rows))
     })
@@ -758,6 +760,7 @@ fn build_pending_ssts(
     edge_buckets: BTreeMap<String, Vec<EdgeRow>>,
     schema: &Schema,
     label_dict: &LabelDictionary,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
 ) -> Result<Vec<PendingSst>> {
     let mut pendings = Vec::new();
 
@@ -810,12 +813,28 @@ fn build_pending_ssts(
             &inverse_rows,
             EdgeDirection::Inverse,
         )?;
-        pendings.push(prepare_edge_pending(
-            paths,
+        let mut forward_pending =
+            prepare_edge_pending(paths, &edge_type, EdgeDirection::Forward, forward);
+        // Relationship-property index sidecars ride on the forward SST.
+        if let Some(mut collector) = crate::rel_index::RelIndexCollector::for_type(
+            rel_indexes,
             &edge_type,
-            EdgeDirection::Forward,
-            forward,
-        ));
+            &declared_property_names,
+        )? {
+            for row in &forward_rows {
+                collector.observe(row)?;
+            }
+            let descriptor = &forward_pending.descriptor;
+            let (indices, bodies) = collector.finish(
+                paths,
+                descriptor.level.as_u32(),
+                &descriptor.id,
+                &edge_type,
+            )?;
+            forward_pending.descriptor.equality_property_indices = indices;
+            forward_pending.index_sidecars.extend(bodies);
+        }
+        pendings.push(forward_pending);
         pendings.push(prepare_edge_pending(
             paths,
             &edge_type,
@@ -1783,7 +1802,7 @@ fn legacy_property_index_max_bytes() -> Result<Option<u64>> {
     }
 }
 
-struct LegacyMapSpool {
+pub(crate) struct LegacyMapSpool {
     file: std::fs::File,
     len: u64,
     entries: u64,
@@ -2578,7 +2597,7 @@ pub(crate) fn prepare_composite_property_sidecars(
     collector.finish(paths, level, sst_id, label)
 }
 
-struct PendingExternalPosting {
+pub(crate) struct PendingExternalPosting {
     property: u32,
     key: Vec<u8>,
     file: std::fs::File,
@@ -2587,7 +2606,7 @@ struct PendingExternalPosting {
 }
 
 impl PendingExternalPosting {
-    fn new(property: u32, key: Vec<u8>) -> Result<Self> {
+    pub(crate) fn new(property: u32, key: Vec<u8>) -> Result<Self> {
         Ok(Self {
             property,
             key,
@@ -2597,7 +2616,7 @@ impl PendingExternalPosting {
         })
     }
 
-    fn push(&mut self, id: [u8; 16]) -> Result<()> {
+    pub(crate) fn push(&mut self, id: [u8; 16]) -> Result<()> {
         let next_len = self
             .len
             .checked_add(16)
@@ -2614,7 +2633,7 @@ impl PendingExternalPosting {
     }
 }
 
-fn finish_external_posting(
+pub(crate) fn finish_external_posting(
     mut posting: PendingExternalPosting,
     builders: &mut [crate::sst::paged_index::SortedSpooledPagedIndexBuilder],
     distinct_counts: &mut [u64],
@@ -2973,11 +2992,11 @@ pub(crate) async fn put_object(
 /// Render a UUID in its lowercase simple (32-hex-char) form. RFC-002 §1
 /// pins the full UUIDv7 to the SST filename so writers that flush more
 /// than once per millisecond cannot collide.
-fn uuid_path_id(u: &Uuid) -> String {
+pub(crate) fn uuid_path_id(u: &Uuid) -> String {
     u.simple().to_string()
 }
 
-fn relative_sst_path(level: u32, file_name: &str) -> String {
+pub(crate) fn relative_sst_path(level: u32, file_name: &str) -> String {
     format!("sst/level{level}/{file_name}")
 }
 
@@ -4066,6 +4085,7 @@ mod tests {
             BTreeMap::new(),
             &SchemaBuilder::new().build(),
             &dict,
+            &[],
         )
         .unwrap();
         let per_row = (NODE_RECORD_DECODES.with(|n| n.get()) - before) / rows.len();
