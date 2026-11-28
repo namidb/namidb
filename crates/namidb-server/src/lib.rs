@@ -4405,6 +4405,11 @@ async fn apply_drop_fulltext_index(
     snapshot: &SnapshotCell,
     dfi: &namidb_query::parser::ast::DropFulltextIndexClause,
 ) -> Result<u64, namidb_storage::Error> {
+    // `DROP INDEX name` also names relationship-property indexes.
+    if let Some(version) = writer.drop_relationship_index(&dfi.name.name).await? {
+        snapshot.store(writer.owned_snapshot());
+        return Ok(version);
+    }
     let version = writer
         .drop_text_index(&dfi.name.name, dfi.if_exists)
         .await?;
@@ -4568,6 +4573,24 @@ async fn apply_create_composite_index(
 ) -> Result<u64, namidb_storage::Error> {
     let version = writer
         .create_composite_index_named(name, label, properties, if_not_exists)
+        .await?;
+    snapshot.store(writer.owned_snapshot());
+    Ok(version)
+}
+
+/// Apply `CREATE INDEX ... FOR ()-[r:T]-() ON (r.p)` and republish the
+/// snapshot. The DDL-triggered compaction then builds the sidecars on the
+/// type's existing forward SSTs.
+async fn apply_create_relationship_index(
+    writer: &mut WriterSession,
+    snapshot: &SnapshotCell,
+    name: Option<&str>,
+    edge_type: &str,
+    property: &str,
+    if_not_exists: bool,
+) -> Result<u64, namidb_storage::Error> {
+    let version = writer
+        .create_relationship_index_named(name, edge_type, property, if_not_exists)
         .await?;
     snapshot.store(writer.owned_snapshot());
     Ok(version)
@@ -4768,6 +4791,7 @@ async fn run_create_property_ddl(
     label: &str,
     properties: &[String],
     unique: bool,
+    relationship: bool,
     if_not_exists: bool,
     principal: &Principal,
     started: std::time::Instant,
@@ -4845,7 +4869,24 @@ async fn run_create_property_ddl(
                     apply,
                 )
             };
-            let end = if unique {
+            let end = if relationship {
+                let (name, label, property) = (name.clone(), label.clone(), properties[0].clone());
+                section(Box::new(move |w, s| {
+                    Box::pin(async move {
+                        apply_create_relationship_index(
+                            w,
+                            s,
+                            name.as_deref(),
+                            &label,
+                            &property,
+                            if_not_exists,
+                        )
+                        .await
+                        .map(HintedDdlOutcome::Committed)
+                    })
+                }))
+                .await
+            } else if unique {
                 let (name, label, properties) = (name.clone(), label.clone(), properties.clone());
                 section(Box::new(move |w, s| {
                     Box::pin(async move {
@@ -5253,6 +5294,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             &c.label.name,
             &properties,
             true,
+            false,
             c.if_not_exists,
             principal,
             started,
@@ -5274,6 +5316,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             &c.label.name,
             &properties,
             false,
+            c.relationship,
             c.if_not_exists,
             principal,
             started,
@@ -7413,6 +7456,7 @@ async fn run_cypher_multi(
             &c.label.name,
             &properties,
             true,
+            false,
             c.if_not_exists,
             principal,
             started,
@@ -7434,6 +7478,7 @@ async fn run_cypher_multi(
             &c.label.name,
             &properties,
             false,
+            c.relationship,
             c.if_not_exists,
             principal,
             started,
@@ -8041,6 +8086,12 @@ fn runtime_to_json(v: &RuntimeValue) -> serde_json::Value {
             o.insert("edge_type".into(), J::String(r.edge_type.clone()));
             o.insert("src".into(), J::String(r.src.to_string()));
             o.insert("dst".into(), J::String(r.dst.to_string()));
+            // A parallel relationship (several of one type between the same
+            // nodes) needs its own identity on the wire; the first of a pair
+            // renders exactly as before.
+            if r.ordinal != 0 {
+                o.insert("element_id".into(), J::String(r.element_id()));
+            }
             let props: serde_json::Map<String, J> = r
                 .properties
                 .iter()

@@ -2650,7 +2650,7 @@ pub(crate) async fn execute_expand(
                         // `(edge_type, src, dst)`, so a Both-direction traversal of
                         // the same edge in either orientation collapses to one key.
                         let edge_key = if max > 1 {
-                            Some((edge.edge_type.clone(), edge.src, edge.dst))
+                            Some((edge.edge_type.clone(), edge.src, edge.dst, edge.ordinal))
                         } else {
                             None
                         };
@@ -3430,7 +3430,7 @@ async fn execute_expand_shortest_grouped(
         struct PathState {
             tail: NodeId,
             trail: Vec<RuntimeValue>,
-            rels: Vec<(String, NodeId, NodeId)>,
+            rels: Vec<EdgeIdentity>,
             rel_values: Vec<RuntimeValue>,
         }
         let bfs_prune = min <= 1;
@@ -3488,7 +3488,7 @@ async fn execute_expand_shortest_grouped(
                     // Trail semantics first, then the frontier dedups (same
                     // ordering rationale as the per-seed loop).
                     let edge_key = if max > 1 {
-                        Some((edge.edge_type.clone(), edge.src, edge.dst))
+                        Some((edge.edge_type.clone(), edge.src, edge.dst, edge.ordinal))
                     } else {
                         None
                     };
@@ -3614,7 +3614,7 @@ struct Step {
     /// relationship, so `-[:R*2..2]-` cannot walk one edge out and back. Only
     /// populated for multi-hop expansions (`max > 1`); left empty on the
     /// single-hop hot path, where reuse is impossible.
-    rels: Vec<(String, NodeId, NodeId)>,
+    rels: Vec<EdgeIdentity>,
     /// The path's relationship values in traversal order. openCypher binds a
     /// variable-length alias (`[r:KNOWS*1..2]`) to the LIST of traversed
     /// relationships, never to one hop. Populated only when the pattern
@@ -3653,6 +3653,12 @@ async fn flat_call_procedure(
     // the (potentially expensive) algo-graph build below.
     if namespace == Some("search") {
         return flat_search_procedure(name, args, yield_items, snapshot, params).await;
+    }
+    // The relationship-index seek the optimizer emits (never user-written).
+    if namespace == Some(crate::optimize::rel_index_seek::PROC_NAMESPACE)
+        && name == crate::optimize::rel_index_seek::PROC_NAME
+    {
+        return super::rel_index::rel_index_endpoints(args, yield_items, snapshot, params).await;
     }
     // Neo4j-compatible `CALL db.index.vector.queryNodes(indexName, k, queryVector)`.
     if namespace == Some("db.index.vector") {
@@ -4077,6 +4083,7 @@ async fn db_schema_procedure(
                         src: virtual_schema_node_id(&src),
                         dst: virtual_schema_node_id(&dst),
                         properties: std::collections::BTreeMap::new(),
+                        ordinal: 0,
                     })))
                 })
                 .collect();
@@ -11071,25 +11078,17 @@ async fn exact_edges_between_any(
     for edge_type in edge_types {
         match direction {
             RelationshipDirection::Right => {
-                if let Some(edge) = exact_edge(snapshot, edge_type, from, to, mode).await? {
-                    out.push(edge);
-                }
+                out.extend(exact_edge(snapshot, edge_type, from, to, mode).await?);
             }
             RelationshipDirection::Left => {
-                if let Some(edge) = exact_edge(snapshot, edge_type, to, from, mode).await? {
-                    out.push(edge);
-                }
+                out.extend(exact_edge(snapshot, edge_type, to, from, mode).await?);
             }
             RelationshipDirection::Both => {
-                if let Some(edge) = exact_edge(snapshot, edge_type, from, to, mode).await? {
-                    out.push(edge);
-                }
+                out.extend(exact_edge(snapshot, edge_type, from, to, mode).await?);
                 // `neighbours_of(Both)` yields a self-loop only from its
                 // forward half; keep the same multiplicity/order here.
                 if from != to {
-                    if let Some(edge) = exact_edge(snapshot, edge_type, to, from, mode).await? {
-                        out.push(edge);
-                    }
+                    out.extend(exact_edge(snapshot, edge_type, to, from, mode).await?);
                 }
             }
         }
@@ -11103,23 +11102,26 @@ async fn exact_edge(
     src: NodeId,
     dst: NodeId,
     mode: EdgeReadMode,
-) -> Result<Option<EdgeView>, ExecError> {
-    if mode == EdgeReadMode::Properties {
+) -> Result<Vec<EdgeView>, ExecError> {
+    // Every relationship of the pair: parallel relationships are distinct
+    // matches. A type that never held parallel rows has at most one.
+    if mode == EdgeReadMode::Properties || snapshot.edge_type_has_parallel_rows(edge_type) {
         return snapshot
-            .lookup_edge_via_sst(edge_type, src, dst)
+            .lookup_edge_instances_via_sst(edge_type, src, dst)
             .await
             .map_err(ExecError::from);
     }
     if !snapshot.contains_edge_via_sst(edge_type, src, dst).await? {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    Ok(Some(EdgeView {
+    Ok(vec![EdgeView {
         edge_type: edge_type.to_string(),
         src,
         dst,
         properties: Default::default(),
         lsn: 0,
-    }))
+        ordinal: 0,
+    }])
 }
 
 async fn neighbours_of(
@@ -11222,6 +11224,14 @@ async fn identity_edges_via_sst(
     node: NodeId,
     direction: EdgeDirection,
 ) -> Result<Vec<EdgeView>, ExecError> {
+    if snapshot.edge_type_has_parallel_rows(edge_type) {
+        // Partner lists collapse parallel relationships; the row path keeps
+        // one view (and ordinal) per relationship.
+        return Ok(match direction {
+            EdgeDirection::Forward => snapshot.out_edges_via_sst(edge_type, node).await?.edges,
+            EdgeDirection::Inverse => snapshot.in_edges_via_sst(edge_type, node).await?.edges,
+        });
+    }
     let partners = snapshot
         .sorted_partners_via_sst(edge_type, node, direction)
         .await?;
@@ -11240,6 +11250,7 @@ async fn identity_edges_via_sst(
                 // Runtime relationship values do not expose LSN, and a
                 // tombstone is keyed solely by (type, src, dst).
                 lsn: 0,
+                ordinal: 0,
             }
         })
         .collect())
@@ -11250,10 +11261,10 @@ async fn identity_edges_via_sst(
 /// a variable-length hop's list. NULL (an unmatched OPTIONAL hop) holds none.
 fn bound_rel_keys<'v>(
     values: impl IntoIterator<Item = Option<&'v RuntimeValue>>,
-) -> Vec<(String, NodeId, NodeId)> {
-    fn push(v: &RuntimeValue, out: &mut Vec<(String, NodeId, NodeId)>) {
+) -> Vec<EdgeIdentity> {
+    fn push(v: &RuntimeValue, out: &mut Vec<EdgeIdentity>) {
         match v {
-            RuntimeValue::Rel(r) => out.push((r.edge_type.clone(), r.src, r.dst)),
+            RuntimeValue::Rel(r) => out.push((r.edge_type.clone(), r.src, r.dst, r.ordinal)),
             RuntimeValue::List(items) => items.iter().for_each(|i| push(i, out)),
             _ => {}
         }
@@ -11267,10 +11278,10 @@ fn bound_rel_keys<'v>(
 
 /// Cypher relationship uniqueness across the hops of one MATCH clause:
 /// `edge` is one of the relationships an earlier hop already bound.
-fn reuses_bound_rel(bound: &[(String, NodeId, NodeId)], edge: &EdgeView) -> bool {
-    bound
-        .iter()
-        .any(|(t, s, d)| *s == edge.src && *d == edge.dst && *t == edge.edge_type)
+fn reuses_bound_rel(bound: &[EdgeIdentity], edge: &EdgeView) -> bool {
+    bound.iter().any(|(t, s, d, o)| {
+        *s == edge.src && *d == edge.dst && *o == edge.ordinal && *t == edge.edge_type
+    })
 }
 
 fn partner_id(edge: &EdgeView, direction: RelationshipDirection, source: NodeId) -> NodeId {
@@ -12105,6 +12116,11 @@ fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
                 r.src,
                 r.dst
             );
+            // A parallel relationship differs from the first of its pair
+            // only by ordinal; the first keeps the 3.5.5 fingerprint.
+            if r.ordinal != 0 {
+                let _ = write!(out, "#{};", r.ordinal);
+            }
         }
         RuntimeValue::Date(d) => {
             let _ = write!(out, "D{d};");
@@ -14122,9 +14138,9 @@ fn execute_factor_operator<'a>(
     .boxed()
 }
 
-/// A stored edge's identity `(edge_type, src, dst)` — the key for Cypher
+/// A relationship's identity `(edge_type, src, dst, ordinal)` — the key for Cypher
 /// relationship uniqueness in variable-length expansion.
-type EdgeIdentity = (String, NodeId, NodeId);
+type EdgeIdentity = (String, NodeId, NodeId, u32);
 
 /// A factor-path expansion frontier entry: the factor node the path was reached
 /// under, its tail node, and the relationships already traversed on the path
@@ -14360,7 +14376,7 @@ async fn execute_expand_factor(
                     // edge already traversed on this path so `-[:R*2..2]-` can't
                     // walk one edge out and back. Only enforced for multi-hop.
                     let edge_key = if max > 1 {
-                        Some((edge.edge_type.clone(), edge.src, edge.dst))
+                        Some((edge.edge_type.clone(), edge.src, edge.dst, edge.ordinal))
                     } else {
                         None
                     };
@@ -14640,7 +14656,7 @@ fn descend_multiway<'a>(
             // the same stored edge, so count the distinct choices instead
             // of taking the plain product.
             let mut copies: usize = 1;
-            let mut choices: Vec<Vec<(&str, NodeId, NodeId)>> = Vec::new();
+            let mut choices: Vec<Vec<(&str, NodeId, NodeId, u32)>> = Vec::new();
             for e in edges {
                 let from = state.bound[e.from_idx].ok_or_else(|| {
                     ExecError::Runtime("MultiwayJoin: from_idx not bound at leaf level".into())
@@ -14840,7 +14856,7 @@ async fn existing_edges_between<'t>(
     to: NodeId,
     edge_types: &'t [String],
     direction: RelationshipDirection,
-) -> Result<Vec<(&'t str, NodeId, NodeId)>, ExecError> {
+) -> Result<Vec<(&'t str, NodeId, NodeId, u32)>, ExecError> {
     let mut found = Vec::new();
     for et in edge_types {
         let (src, dst) = match direction {
@@ -14852,8 +14868,13 @@ async fn existing_edges_between<'t>(
                 ));
             }
         };
-        if snapshot.contains_edge_via_sst(et, src, dst).await? {
-            found.push((et.as_str(), src, dst));
+        if snapshot.edge_type_has_parallel_rows(et) {
+            // One choice per parallel relationship of the pair.
+            for edge in snapshot.lookup_edge_instances_via_sst(et, src, dst).await? {
+                found.push((et.as_str(), src, dst, edge.ordinal));
+            }
+        } else if snapshot.contains_edge_via_sst(et, src, dst).await? {
+            found.push((et.as_str(), src, dst, 0));
         }
     }
     Ok(found)
@@ -14863,9 +14884,9 @@ async fn existing_edges_between<'t>(
 /// `distinct` pair picks two different edges. `picked` holds the choices
 /// made for the constraints before `picked.len()`.
 fn count_distinct_choices<'t>(
-    choices: &[Vec<(&'t str, NodeId, NodeId)>],
+    choices: &[Vec<(&'t str, NodeId, NodeId, u32)>],
     distinct: &[(usize, usize)],
-    picked: &mut Vec<(&'t str, NodeId, NodeId)>,
+    picked: &mut Vec<(&'t str, NodeId, NodeId, u32)>,
 ) -> usize {
     let i = picked.len();
     if i == choices.len() {

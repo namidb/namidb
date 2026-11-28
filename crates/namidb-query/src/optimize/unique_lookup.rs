@@ -945,7 +945,7 @@ pub(super) fn id_seek(
 
 /// `predicate` with a scan's pushed predicates ANDed back on as filter
 /// conjuncts, so a lookup that replaces the scan keeps enforcing them.
-fn with_scan_predicates(
+pub(super) fn with_scan_predicates(
     predicate: &Expression,
     scan_predicates: &[namidb_storage::sst::predicates::ScanPredicate],
     alias: &str,

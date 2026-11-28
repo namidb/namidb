@@ -250,7 +250,7 @@ fn property_access(target: &RuntimeValue, key: &str) -> RuntimeValue {
         RuntimeValue::Rel(r) => match key {
             // Rel internal identifier — see Node accessor above for the
             // rationale behind the `_id` sigil.
-            "_id" => RuntimeValue::String(format!("{}:{}", r.src, r.dst)),
+            "_id" => RuntimeValue::String(r.legacy_id()),
             _ => r.properties.get(key).cloned().unwrap_or(RuntimeValue::Null),
         },
         RuntimeValue::Map(m) => m.get(key).cloned().unwrap_or(RuntimeValue::Null),
@@ -548,9 +548,7 @@ pub(crate) fn is_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
         (RuntimeValue::List(x), RuntimeValue::List(y)) => x == y,
         (RuntimeValue::Map(x), RuntimeValue::Map(y)) => x == y,
         (RuntimeValue::Node(x), RuntimeValue::Node(y)) => x.id == y.id,
-        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => {
-            x.edge_type == y.edge_type && x.src == y.src && x.dst == y.dst
-        }
+        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => x.same_identity(y),
         (RuntimeValue::Date(x), RuntimeValue::Date(y)) => x == y,
         (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => x == y,
         _ => false,
@@ -676,7 +674,7 @@ fn call_scalar_function(
         // --- Identity / graph projection
         "id" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Node(n) => RuntimeValue::String(n.id.to_string()),
-            RuntimeValue::Rel(r) => RuntimeValue::String(format!("{}:{}", r.src, r.dst)),
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.legacy_id()),
             _ => RuntimeValue::Null,
         }),
         // `elementId()` returns the exact id string the Bolt layer emits
@@ -686,9 +684,7 @@ fn call_scalar_function(
         // mirror `uuid_to_bolt_ids` / `synthetic_edge_id` in namidb-bolt.
         "elementid" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Node(n) => RuntimeValue::String(n.id.to_string()),
-            RuntimeValue::Rel(r) => {
-                RuntimeValue::String(format!("{}-{}->{}", r.edge_type, r.src.0, r.dst.0))
-            }
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.element_id()),
             _ => RuntimeValue::Null,
         }),
         "labels" => single_arg(name, args, span).map(|v| match v {

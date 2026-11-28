@@ -1140,6 +1140,29 @@ impl<'src> Parser<'src> {
         Ok(label)
     }
 
+    /// Parse `()-[<var>:<Type>]-()` (either arrow, or none) returning the
+    /// relationship type.
+    fn parse_ddl_relationship_target(&mut self) -> Result<Identifier, ParseError> {
+        self.expect(&Token::LParen)?;
+        self.expect(&Token::RParen)?;
+        if self.eat(&Token::ArrowLeft).is_none() {
+            self.eat(&Token::Lt);
+            self.expect(&Token::Minus)?;
+        }
+        self.expect(&Token::LBracket)?;
+        let _var = self.expect_identifier()?;
+        self.expect(&Token::Colon)?;
+        let edge_type = self.expect_identifier()?;
+        self.expect(&Token::RBracket)?;
+        if self.eat(&Token::Arrow).is_none() {
+            self.expect(&Token::Minus)?;
+            self.eat(&Token::Gt);
+        }
+        self.expect(&Token::LParen)?;
+        self.expect(&Token::RParen)?;
+        Ok(edge_type)
+    }
+
     /// Parse a `<var>.<property>` reference, returning the property identifier.
     fn parse_ddl_property_ref(&mut self) -> Result<Identifier, ParseError> {
         let _var = self.expect_identifier()?;
@@ -1224,6 +1247,7 @@ impl<'src> Parser<'src> {
         let name = self.parse_optional_ddl_name();
         let if_not_exists = self.parse_if_not_exists()?;
         let (label, properties, end);
+        let mut relationship = false;
         if self.eat(&Token::On).is_some() {
             // Legacy: ON :Label(a[, b, …])
             self.expect(&Token::Colon)?;
@@ -1236,9 +1260,17 @@ impl<'src> Parser<'src> {
             properties = props;
             end = self.expect_in(&Token::RParen, "index target")?.span.end;
         } else {
-            // Modern: FOR (n:Label) ON (n.a[, n.b, …])
+            // Modern: FOR (n:Label) ON (n.a[, n.b, …]), or a relationship
+            // target FOR ()-[r:T]-() ON (r.p).
             self.expect_soft_keyword("FOR")?;
-            label = self.parse_ddl_node_target()?;
+            if matches!(self.peek(), Some(Token::LParen))
+                && matches!(self.peek_at(1), Some(Token::RParen))
+            {
+                relationship = true;
+                label = self.parse_ddl_relationship_target()?;
+            } else {
+                label = self.parse_ddl_node_target()?;
+            }
             self.expect_in(&Token::On, "index requires `ON (n.prop)`")?;
             self.expect(&Token::LParen)?;
             let mut props = vec![self.parse_ddl_property_ref()?];
@@ -1248,12 +1280,20 @@ impl<'src> Parser<'src> {
             properties = props;
             end = self.expect_in(&Token::RParen, "index target")?.span.end;
         }
+        if relationship && properties.len() != 1 {
+            return Err(ParseError::new(
+                ErrorCode::UnexpectedToken,
+                "a relationship index covers exactly one property",
+                SourceSpan::new(start, end),
+            ));
+        }
         Ok(CreateIndexClause {
             name,
             label,
             properties,
             if_not_exists,
             span: SourceSpan::new(start, end),
+            relationship,
         })
     }
 

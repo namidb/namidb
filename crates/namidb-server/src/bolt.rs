@@ -562,6 +562,7 @@ impl ServerBackend {
         label: &str,
         properties: &[String],
         unique: bool,
+        relationship: bool,
         if_not_exists: bool,
         started: std::time::Instant,
     ) -> RunObservation {
@@ -602,7 +603,7 @@ impl ServerBackend {
         // The type of an undeclared property is looked up before the writer
         // lock is taken, so writes keep flowing meanwhile (see
         // `create_index_off_lock` on the HTTP path).
-        let hint = if unique || properties.len() != 1 {
+        let hint = if unique || relationship || properties.len() != 1 {
             None
         } else {
             let pinned = self.state.snapshot.load();
@@ -638,6 +639,16 @@ impl ServerBackend {
             Ok(version)
         } else if let Some(Err(e)) = hinted {
             Err(e)
+        } else if relationship {
+            crate::apply_create_relationship_index(
+                &mut writer,
+                &self.state.snapshot,
+                name,
+                label,
+                &properties[0],
+                if_not_exists,
+            )
+            .await
         } else if unique {
             crate::apply_create_constraint(
                 &mut writer,
@@ -780,6 +791,7 @@ impl ServerBackend {
                     &c.label.name,
                     &properties,
                     true,
+                    false,
                     c.if_not_exists,
                     started,
                 )
@@ -793,6 +805,7 @@ impl ServerBackend {
                     &c.label.name,
                     &properties,
                     false,
+                    c.relationship,
                     c.if_not_exists,
                     started,
                 )

@@ -468,11 +468,16 @@ pub struct CreateConstraintClause {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateIndexClause {
     pub name: Option<Identifier>,
+    /// The node label, or the relationship type when `relationship`.
     pub label: Identifier,
     /// Properties in declaration order. Length >= 1.
     pub properties: Vec<Identifier>,
     pub if_not_exists: bool,
     pub span: SourceSpan,
+    /// `CREATE INDEX FOR ()-[r:T]-() ON (r.p)`: a relationship-property
+    /// index on type `label`.
+    #[serde(default)]
+    pub relationship: bool,
 }
 
 /// Which schema objects a `SHOW` statement lists.
