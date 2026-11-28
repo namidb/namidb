@@ -1353,6 +1353,8 @@ impl Metrics {
         render_load(&mut out);
         // 3.6 fw1
         render_commit_path(&mut out);
+        // 3.6 fw2
+        render_statement_lifecycle(&mut out);
         out
     }
 }
@@ -1758,6 +1760,47 @@ fn render_memory_bound_counters(out: &mut String) {
         "namidb_prefetch_pressure_stops_total {}",
         namidb_storage::read::prefetch_pressure_stops()
     );
+}
+
+// 3.6 fw2: statement lifecycle and admission counters
+// ([`crate::statement`]).
+fn render_statement_lifecycle(out: &mut String) {
+    use std::fmt::Write as _;
+    let counters: [(&str, &str, u64); 5] = [
+        (
+            "namidb_writes_cancelled_on_disconnect_total",
+            "HTTP writes cancelled because their client left before they finished; none of \
+             their work was committed.",
+            crate::statement::writes_cancelled_on_disconnect(),
+        ),
+        (
+            "namidb_writes_off_runtime_total",
+            "Write statements whose apply ran on a blocking-pool thread instead of a runtime \
+             worker.",
+            crate::statement::writes_off_runtime(),
+        ),
+        (
+            "namidb_group_commits_inline_total",
+            "Group commits run by the writer-lock holder because the group window had passed \
+             while the committer waited for the lock.",
+            crate::statement::group_commits_inline(),
+        ),
+        (
+            "namidb_trivial_reads_bypassed_total",
+            "Storage-free reads (RETURN 1, RETURN $x) admitted without a read slot.",
+            crate::statement::trivial_reads_bypassed(),
+        ),
+        (
+            "namidb_packed_vector_params_total",
+            "Packed ($f32_b64) vector parameters decoded from HTTP requests.",
+            crate::statement::packed_vector_params(),
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 #[cfg(test)]

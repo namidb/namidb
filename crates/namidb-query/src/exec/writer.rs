@@ -106,6 +106,47 @@ pub async fn execute_write_staged_with_deadline(
     params: &Params,
     deadline: Option<Instant>,
 ) -> Result<WriteOutcome, ExecError> {
+    execute_write_staged_reporting(plan, writer, params, deadline)
+        .await
+        .map_err(|(e, _)| e)
+}
+
+/// The mutation counters a write statement had reached when it stopped.
+/// A statement that fails (a timeout or a cancel included) commits none of
+/// this work; the counters tell its client how far it got, so a batch that
+/// ran out of time can be split by measure instead of blind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteProgress {
+    pub nodes_created: u64,
+    pub edges_created: u64,
+    pub nodes_deleted: u64,
+    pub edges_deleted: u64,
+    pub properties_set: u64,
+    pub labels_set: u64,
+}
+
+impl WriteProgress {
+    /// The counters of `outcome`.
+    pub fn of(outcome: &WriteOutcome) -> Self {
+        Self {
+            nodes_created: outcome.nodes_created,
+            edges_created: outcome.edges_created,
+            nodes_deleted: outcome.nodes_deleted,
+            edges_deleted: outcome.edges_deleted,
+            properties_set: outcome.properties_set,
+            labels_set: outcome.labels_set,
+        }
+    }
+}
+
+/// [`execute_write_staged_with_deadline`] that also hands back, on failure,
+/// the [`WriteProgress`] the statement had reached before it stopped.
+pub async fn execute_write_staged_reporting(
+    plan: &LogicalPlan,
+    writer: &mut WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
     let mut outcome = WriteOutcome::default();
     // Analyse the complete statement once. Read subplans delegated from below
     // must retain write-parent context: in particular, an Expand under bare
@@ -117,9 +158,14 @@ pub async fn execute_write_staged_with_deadline(
         None,
         execute_write_inner(plan, writer, params, &mut outcome, &routing),
     )
-    .await?;
-    outcome.rows = rows;
-    Ok(outcome)
+    .await;
+    match rows {
+        Ok(rows) => {
+            outcome.rows = rows;
+            Ok(outcome)
+        }
+        Err(e) => Err((e, WriteProgress::of(&outcome))),
+    }
 }
 
 /// Execute `plan` against `writer` and commit. Auto-commit mode: each call
@@ -162,9 +208,27 @@ pub async fn execute_write_checked_with_deadline(
     deadline: Option<Instant>,
     before_commit: impl FnOnce(&WriteOutcome) -> Result<(), ExecError>,
 ) -> Result<WriteOutcome, ExecError> {
-    let staged = execute_write_staged_with_deadline(plan, writer, params, deadline)
+    execute_write_checked_reporting(plan, writer, params, deadline, before_commit)
         .await
-        .and_then(|outcome| before_commit(&outcome).map(|()| outcome));
+        .map_err(|(e, _)| e)
+}
+
+/// [`execute_write_checked_with_deadline`] that also hands back, on failure,
+/// the [`WriteProgress`] the statement had reached before it stopped (all of
+/// it discarded, nothing committed).
+pub async fn execute_write_checked_reporting(
+    plan: &LogicalPlan,
+    writer: &mut WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+    before_commit: impl FnOnce(&WriteOutcome) -> Result<(), ExecError>,
+) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
+    let staged = execute_write_staged_reporting(plan, writer, params, deadline)
+        .await
+        .and_then(|outcome| match before_commit(&outcome) {
+            Ok(()) => Ok(outcome),
+            Err(e) => Err((e, WriteProgress::of(&outcome))),
+        });
     let outcome = match staged {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -189,7 +253,7 @@ pub async fn execute_write_checked_with_deadline(
         // negatively-acked write durable. Nothing is durable until the manifest
         // CAS lands, so discarding here is safe.
         writer.discard_batch();
-        return Err(ExecError::from(e));
+        return Err((ExecError::from(e), WriteProgress::of(&outcome)));
     }
     Ok(outcome)
 }
