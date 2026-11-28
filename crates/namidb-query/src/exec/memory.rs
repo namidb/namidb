@@ -1035,7 +1035,7 @@ fn map_heap(map: &std::collections::BTreeMap<String, RuntimeValue>) -> usize {
         )
 }
 
-fn node_heap(node: &NodeValue) -> usize {
+pub(crate) fn node_heap(node: &NodeValue) -> usize {
     let labels = node
         .labels
         .iter()

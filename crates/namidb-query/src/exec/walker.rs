@@ -878,8 +878,25 @@ fn execute_operator<'a>(
                     // The indexed prefix returns the window itself, ordered
                     // and with SKIP applied.
                     if let Some(rows) =
-                        try_indexed_ordered_node_prefix(input, keys, snapshot, skip, limit, routing)
+                        try_indexed_ordered_node_prefix(
+                        input, keys, snapshot, params, skip, limit, routing,
+                    )
                             .await?
+                    {
+                        return Ok(rows);
+                    }
+                    // Any other key over a label scan: read the key columns
+                    // only, keep a bounded heap, hydrate the window.
+                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
+                        input,
+                        keys,
+                        snapshot,
+                        params,
+                        row_count_as_usize(skip),
+                        row_count_as_usize(limit),
+                        &routing.row_label_aliases,
+                    )
+                    .await?
                     {
                         return Ok(rows);
                     }
@@ -11866,6 +11883,7 @@ async fn try_indexed_ordered_node_prefix(
     input: &LogicalPlan,
     keys: &[OrderKey],
     snapshot: &Snapshot<'_>,
+    params: &Params,
     skip: u64,
     limit: u64,
     routing: &PlanRouting,
@@ -11875,18 +11893,21 @@ async fn try_indexed_ordered_node_prefix(
     if keys.len() != 1 || !matches!(keys[0].direction, crate::parser::OrderDirection::Asc) {
         return Ok(None);
     }
+    // Keyset pagination: range bounds on the sort key, pushed into the scan
+    // (literals) or left in a filter right above it (parameters).
+    let (scan, filter) = match input {
+        LogicalPlan::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
+        other => (other, None),
+    };
     let LogicalPlan::NodeScan {
         label: Some(label),
         alias,
         predicates,
         projection,
-    } = input
+    } = scan
     else {
         return Ok(None);
     };
-    if !predicates.is_empty() {
-        return Ok(None);
-    }
     let ExpressionKind::Property(access) = &keys[0].expression.kind else {
         return Ok(None);
     };
@@ -11897,14 +11918,47 @@ async fn try_indexed_ordered_node_prefix(
         return Ok(None);
     }
     let property = access.key.name.as_str();
+    let range = if predicates.is_empty() && filter.is_none() {
+        None
+    } else {
+        if !super::pipeline::keyset_enabled() {
+            return Ok(None);
+        }
+        let mut range = namidb_storage::OrderedKeyRange::default();
+        for predicate in predicates {
+            if !keyset_scan_bound(predicate, property, &mut range) {
+                return Ok(None);
+            }
+        }
+        if let Some(predicate) = filter {
+            if !keyset_filter_bounds(predicate, alias, property, params, &mut range)? {
+                return Ok(None);
+            }
+        }
+        Some(range)
+    };
     let bound = row_window_bound(skip, limit);
     let mode = OrderedPrefixMode::from_env();
-    let Some(entries) = snapshot
-        .ordered_node_entries_by_string_property(label, property, bound, mode)
-        .await?
-    else {
+    let entries = match &range {
+        None => {
+            snapshot
+                .ordered_node_entries_by_string_property(label, property, bound, mode)
+                .await?
+        }
+        Some(range) => {
+            snapshot
+                .ordered_node_entries_by_string_property_in_range(
+                    label, property, range, bound, mode,
+                )
+                .await?
+        }
+    };
+    let Some(entries) = entries else {
         return Ok(None);
     };
+    if range.is_some() {
+        record_ordered(OrderedPrefixRoute::KeysetPage, 1);
+    }
     if mode == OrderedPrefixMode::Legacy {
         // 3.5.4: hydrate the whole prefix, let the caller skip.
         let ids: Vec<NodeId> = entries.into_iter().map(|(_, id)| id).collect();
@@ -11987,6 +12041,110 @@ async fn try_indexed_ordered_node_prefix(
     }
     record_ordered(OrderedPrefixRoute::WindowRows, rows.len());
     Ok(Some(rows))
+}
+
+/// Tighten `range` with a String bound `op value` (`op` as written with the
+/// property on the left).
+fn tighten_keyset_range(
+    range: &mut namidb_storage::OrderedKeyRange,
+    op: crate::parser::BinaryOp,
+    value: String,
+) -> bool {
+    use crate::parser::BinaryOp;
+    let (lower, inclusive) = match op {
+        BinaryOp::Gt => (true, false),
+        BinaryOp::Ge => (true, true),
+        BinaryOp::Lt => (false, false),
+        BinaryOp::Le => (false, true),
+        _ => return false,
+    };
+    let slot = if lower { &mut range.lower } else { &mut range.upper };
+    let tighter = match slot.as_ref() {
+        None => true,
+        Some((current, current_inclusive)) => {
+            let ord = value.cmp(current);
+            let ord = if lower { ord } else { ord.reverse() };
+            ord == Ordering::Greater || (ord == Ordering::Equal && *current_inclusive && !inclusive)
+        }
+    };
+    if tighter {
+        *slot = Some((value, inclusive));
+    }
+    true
+}
+
+/// A scan predicate the keyset route can serve: a String range bound on the
+/// sort key.
+fn keyset_scan_bound(
+    predicate: &namidb_storage::sst::predicates::ScanPredicate,
+    property: &str,
+    range: &mut namidb_storage::OrderedKeyRange,
+) -> bool {
+    use crate::parser::BinaryOp;
+    use namidb_storage::sst::predicates::ScanPredicate;
+    use namidb_storage::sst::stats::StatScalar;
+    let (op, column, value) = match predicate {
+        ScanPredicate::Gt { column, value } => (BinaryOp::Gt, column, value),
+        ScanPredicate::GtEq { column, value } => (BinaryOp::Ge, column, value),
+        ScanPredicate::Lt { column, value } => (BinaryOp::Lt, column, value),
+        ScanPredicate::LtEq { column, value } => (BinaryOp::Le, column, value),
+        _ => return false,
+    };
+    let (StatScalar::Utf8(value) | StatScalar::LargeUtf8(value)) = value else {
+        return false;
+    };
+    column == property && tighten_keyset_range(range, op, value.clone())
+}
+
+/// A residual filter the keyset route can serve: a conjunction of
+/// `alias.property <op> <literal or parameter>` comparisons whose values are
+/// Strings. `Ok(false)` for anything else (including a NULL or non-String
+/// bound, which the exact path answers).
+fn keyset_filter_bounds(
+    predicate: &Expression,
+    alias: &str,
+    property: &str,
+    params: &Params,
+    range: &mut namidb_storage::OrderedKeyRange,
+) -> Result<bool, ExecError> {
+    use crate::parser::BinaryOp;
+    let ExpressionKind::Binary { op, left, right } = &predicate.kind else {
+        return Ok(false);
+    };
+    if *op == BinaryOp::And {
+        return Ok(keyset_filter_bounds(left, alias, property, params, range)?
+            && keyset_filter_bounds(right, alias, property, params, range)?);
+    }
+    let is_key = |expr: &Expression| {
+        matches!(&expr.kind, ExpressionKind::Property(access)
+            if access.key.name == property
+                && matches!(&access.target.kind, ExpressionKind::Variable(v) if v.name == alias))
+    };
+    let is_constant = |expr: &Expression| {
+        matches!(
+            expr.kind,
+            ExpressionKind::Literal(_) | ExpressionKind::Parameter(_)
+        )
+    };
+    let (left, right) = (left.as_ref(), right.as_ref());
+    let (op, constant) = if is_key(left) && is_constant(right) {
+        (*op, right)
+    } else if is_key(right) && is_constant(left) {
+        let flipped = match op {
+            BinaryOp::Gt => BinaryOp::Lt,
+            BinaryOp::Ge => BinaryOp::Le,
+            BinaryOp::Lt => BinaryOp::Gt,
+            BinaryOp::Le => BinaryOp::Ge,
+            _ => return Ok(false),
+        };
+        (flipped, left)
+    } else {
+        return Ok(false);
+    };
+    let RuntimeValue::String(value) = evaluate(constant, &Row::new(), params)? else {
+        return Ok(false);
+    };
+    Ok(tighten_keyset_range(range, op, value))
 }
 
 pub(crate) fn sort_rows(
@@ -14051,7 +14209,9 @@ fn execute_factor_operator<'a>(
                 if !keys.is_empty() && limit != u64::MAX {
                     // Same windowed indexed prefix as the flat TopN arm.
                     if let Some(rows) =
-                        try_indexed_ordered_node_prefix(input, keys, snapshot, skip, limit, routing)
+                        try_indexed_ordered_node_prefix(
+                        input, keys, snapshot, params, skip, limit, routing,
+                    )
                             .await?
                     {
                         return Ok(FactorRowSet::from_flat(rows));
@@ -14369,6 +14529,19 @@ fn execute_factor_operator<'a>(
                     let keep = if *negated { !matched } else { matched };
                     if keep {
                         out.push(row);
+                    }
+                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
+                        input,
+                        keys,
+                        snapshot,
+                        params,
+                        row_count_as_usize(skip),
+                        row_count_as_usize(limit),
+                        &routing.row_label_aliases,
+                    )
+                    .await?
+                    {
+                        return Ok(FactorRowSet::from_flat(rows));
                     }
                 }
                 Ok(FactorRowSet::from_flat(out))

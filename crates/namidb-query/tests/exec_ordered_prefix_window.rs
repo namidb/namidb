@@ -91,6 +91,15 @@ async fn rows(writer: &WriterSession, cypher: &str) -> Vec<namidb_query::Row> {
         .unwrap_or_else(|e| panic!("{cypher}: {e}"))
 }
 
+/// The reference scan: the plain materialising TopN (the late-hydrated
+/// TopN would otherwise serve the `+ ''` key too).
+async fn scan_rows(writer: &WriterSession, cypher: &str) -> Vec<namidb_query::Row> {
+    namidb_query::exec::late_topn::set_late_topn_for_tests(Some(false));
+    let got = execute(&plan_of(cypher), &writer.snapshot(), &Params::new()).await;
+    namidb_query::exec::late_topn::set_late_topn_for_tests(None);
+    got.unwrap_or_else(|e| panic!("{cypher}: {e}"))
+}
+
 async fn factor_rows(writer: &WriterSession, cypher: &str) -> Vec<namidb_query::Row> {
     execute_factor_path(&plan_of(cypher), &writer.snapshot(), &Params::new())
         .await
@@ -246,7 +255,7 @@ async fn assert_windows_match_scan(writer: &WriterSession, state: &str) {
                 ),
             ] {
                 let got = rows(writer, &indexed).await;
-                let want = rows(writer, &scan).await;
+                let want = scan_rows(writer, &scan).await;
                 let factor = factor_rows(writer, &indexed).await;
                 let key = |rows: &[namidb_query::Row]| -> Vec<RuntimeValue> {
                     if col == "d" {
@@ -397,13 +406,11 @@ async fn deep_skip_fits_a_small_budget() {
     let (writer, _) = seed("r-ordered-budget", 6000, 4096).await;
     let snap = writer.snapshot();
     let plan = plan_of("MATCH (d:Doc) RETURN d.id AS v ORDER BY d.id SKIP 5500 LIMIT 10");
-    let want = execute(
-        &plan_of("MATCH (d:Doc) RETURN d.id AS v ORDER BY d.id + '' SKIP 5500 LIMIT 10"),
-        &snap,
-        &Params::new(),
+    let want = scan_rows(
+        &writer,
+        "MATCH (d:Doc) RETURN d.id AS v ORDER BY d.id + '' SKIP 5500 LIMIT 10",
     )
-    .await
-    .unwrap();
+    .await;
     let budget = Arc::new(QueryMemoryBudget::new(4 * 1024 * 1024));
     let got = with_query_memory(
         Some(Arc::clone(&budget)),
@@ -490,7 +497,7 @@ async fn overlap_cost_switch_declines_to_the_exact_scan() {
         "MATCH (d:Doc) RETURN d.id AS v ORDER BY d.id SKIP 4980 LIMIT 10",
     )
     .await;
-    let want = rows(
+    let want = scan_rows(
         &writer,
         "MATCH (d:Doc) RETURN d.id AS v ORDER BY d.id + '' SKIP 4980 LIMIT 10",
     )

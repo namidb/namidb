@@ -42,6 +42,32 @@ pub fn set_row_pipeline_for_tests(enabled: Option<bool>) {
     OVERRIDE.with(|cell| cell.set(enabled));
 }
 
+/// Keyset pagination switch: `ORDER BY n.key` with range bounds on the
+/// indexed String key (`WHERE n.key > $last`) enters the ordered index at
+/// the bound instead of scanning the label. `legacy` / `0` / `off` restores
+/// the 3.5.4 scan.
+pub const KEYSET_SEEK_ENV: &str = "NAMIDB_KEYSET_SEEK";
+
+thread_local! {
+    static KEYSET_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the keyset route is on for this thread.
+#[inline]
+pub fn keyset_enabled() -> bool {
+    if let Some(forced) = KEYSET_OVERRIDE.with(Cell::get) {
+        return forced;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse(std::env::var(KEYSET_SEEK_ENV).ok().as_deref()))
+}
+
+/// Force the keyset route on or off for the calling thread (`None` restores
+/// the process setting), for differential tests.
+pub fn set_keyset_for_tests(enabled: Option<bool>) {
+    KEYSET_OVERRIDE.with(|cell| cell.set(enabled));
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse;
