@@ -28,6 +28,8 @@ use crate::plan::logical::{CreateElement, LogicalPlan, ProjectionItem};
 
 pub mod anchor_choice;
 pub mod anchor_inversion;
+// 3.6 fpl
+pub mod anchor_reselect;
 pub mod decorrelation;
 pub mod edge_count_pushdown;
 pub mod join_conversion;
@@ -111,6 +113,10 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         // `(p:Person)-[w]->(c:Company {cid: 0})` plans like the
         // `(c {cid: 0})<-[w]-(p)` form the user could have written.
         let unique_lookup = anchor_inversion::apply_anchor_inversion(unique_lookup, catalog);
+        // 3.6 fpl: the shapes inversion leaves on the first node (a filtered
+        // or posting root, a branching pattern) start at their most
+        // selective node too.
+        let unique_lookup = anchor_reselect::apply_anchor_reselect(unique_lookup, catalog);
         // The reverse: an id-anchored hop whose anchor is a hub (its average
         // degree on that edge type dwarfs the hop target's label) starts
         // from a scan of the target label instead. Both passes decide with
