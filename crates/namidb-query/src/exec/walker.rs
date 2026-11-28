@@ -470,6 +470,16 @@ fn execute_operator<'a>(
                     limit_hint: limit_hint.as_ref(),
                     node_projection,
                 };
+                // 3.6 fpl: a CALL after other clauses reads its arguments from
+                // the row it runs for (see `procedure_apply`).
+                let bound = match outer {
+                    Some(row) => crate::exec::procedure_apply::bind_args(args, row, params)?,
+                    None => None,
+                };
+                let (args, params) = match &bound {
+                    Some((args, bound_params)) => (args.as_slice(), bound_params),
+                    None => (args.as_slice(), params),
+                };
                 flat_call_procedure(
                     namespace.as_deref(),
                     name,
@@ -1684,6 +1694,13 @@ pub(crate) async fn apply_rows(
     routing: &PlanRouting,
     cap: Option<usize>,
 ) -> Result<Vec<Row>, ExecError> {
+    // 3.6 fpl: rows with equal procedure arguments share one invocation.
+    if optional.is_none() && crate::exec::procedure_apply::is_row_procedure(subplan) {
+        return crate::exec::procedure_apply::apply_procedure_rows(
+            rows, subplan, snapshot, params, routing, cap,
+        )
+        .await;
+    }
     let correlated = reads_outer_row(subplan);
     let concurrency = apply_concurrency();
     if correlated && concurrency > 1 && rows.len() > 1 && bounded_per_row(subplan) {
@@ -2130,6 +2147,10 @@ async fn apply_rows_concurrent(
 fn reads_outer_row(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Argument { bindings } => !bindings.is_empty(),
+        // 3.6 fpl: a CALL after other clauses whose arguments read the row.
+        LogicalPlan::CallProcedure { args, .. } => {
+            crate::exec::procedure_apply::args_read_row(args)
+        }
         LogicalPlan::SemiApply { input, .. }
         | LogicalPlan::Apply { input, .. }
         | LogicalPlan::PatternList { input, .. } => reads_outer_row(input),

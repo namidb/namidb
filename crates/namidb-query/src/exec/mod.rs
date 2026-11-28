@@ -19,6 +19,7 @@ pub mod path_count;
 pub mod pipeline;
 // 3.6 fpl
 pub mod plan_routes;
+pub(crate) mod procedure_apply;
 pub(crate) mod correlated_probe;
 pub mod row;
 pub mod show;
