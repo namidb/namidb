@@ -1247,6 +1247,24 @@ mod member_scan {
     const DIM: usize = 16;
     const DOCS: usize = 54_000;
 
+    /// The member probe off for the whole process while it lives (this
+    /// test runs on a multi-threaded runtime).
+    struct MemberProbeOff;
+
+    impl MemberProbeOff {
+        fn new() -> Self {
+            use namidb_query::exec::vector_routes::{all_but, set_process_switches_for_tests, Switch};
+            set_process_switches_for_tests(Some(all_but(&[Switch::MemberProbe])));
+            MemberProbeOff
+        }
+    }
+
+    impl Drop for MemberProbeOff {
+        fn drop(&mut self) {
+            namidb_query::exec::vector_routes::set_process_switches_for_tests(None);
+        }
+    }
+
     fn schema() -> Schema {
         SchemaBuilder::new()
             .label(LabelDef {
@@ -1401,6 +1419,9 @@ mod member_scan {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn far_members_are_ranked_from_the_codes_like_the_widening_route() {
         let _serial = SERIAL.lock().await;
+        // This pins the 3.5.3 member scan; the 3.6 member probe (which would
+        // answer these filters first) is covered by exec_vector_filter_routes.
+        let _probe_off = MemberProbeOff::new();
         let paths = NamespacePaths::new("tenants", NamespaceId::new("member-scan").unwrap());
         let mut writer = WriterSession::open(Arc::new(InMemory::new()), paths)
             .await

@@ -937,12 +937,20 @@ mod indexed_sparse_filter {
 
         cap.update(8);
         let capped_before = probe.barrier_pins();
+        let fallbacks_before = namidb_query::exec::vector_routes::thread_counts();
         let capped = run(&writer, cypher, vec![]).await;
         assert_eq!(
             probe.barrier_pins() - capped_before,
             1,
             "the capped route consults the initial authoritative prefix \
              exactly once before the exact fallback"
+        );
+        assert_eq!(
+            namidb_query::exec::vector_routes::thread_counts()
+                .since(&fallbacks_before)
+                .text_fallback(namidb_query::exec::vector_routes::TextFallback::CandidateCap),
+            1,
+            "the candidate-cap fallback is counted"
         );
         assert_eq!(
             titles(&capped),

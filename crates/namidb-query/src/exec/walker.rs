@@ -6472,6 +6472,9 @@ async fn bm25_ranked_filtered(
         return Ok(Vec::new());
     }
 
+    // Why the exact scan below answers, for the fallback counter.
+    #[cfg_attr(not(feature = "text-index"), allow(unused_mut))]
+    let mut fallback = super::vector_routes::TextFallback::NoIndex;
     #[cfg(feature = "text-index")]
     {
         let index_name = snapshot
@@ -6485,6 +6488,13 @@ async fn bm25_ranked_filtered(
         // A BUILDING index goes straight to the bounded exact scan below:
         // no membership scan of the whole label before a budgeted refusal.
         let building = building_text_scan(snapshot, label, &props).is_some();
+        if index_name.is_some() {
+            if building {
+                fallback = super::vector_routes::TextFallback::Building;
+            } else if candidate_cap < target {
+                fallback = super::vector_routes::TextFallback::CandidateCap;
+            }
+        }
         if let Some(index_name) = index_name.filter(|_| candidate_cap >= target && !building) {
             const OVERFETCH_BASE: usize = 8;
             const WIDEN_GROWTH: usize = 4;
@@ -6604,6 +6614,9 @@ async fn bm25_ranked_filtered(
                         let Some(view) = view else {
                             // The supposedly authoritative index references a
                             // missing node. Recompute from the node corpus.
+                            super::vector_routes::record_text_fallback(
+                                super::vector_routes::TextFallback::MissingNode,
+                            );
                             return bm25_ranked_flat(
                                 snapshot,
                                 label,
@@ -6632,10 +6645,12 @@ async fn bm25_ranked_filtered(
                     return Ok(survivors);
                 }
                 if fetch >= candidate_cap {
+                    fallback = super::vector_routes::TextFallback::CandidateCap;
                     break;
                 }
                 let widened = fetch.saturating_mul(WIDEN_GROWTH).min(candidate_cap);
                 if widened <= fetch {
+                    fallback = super::vector_routes::TextFallback::CandidateCap;
                     break;
                 }
                 fetch = widened;
@@ -6643,6 +6658,7 @@ async fn bm25_ranked_filtered(
         }
     }
 
+    super::vector_routes::record_text_fallback(fallback);
     bm25_ranked_flat(
         snapshot,
         label,
@@ -8391,11 +8407,12 @@ async fn hybrid_search_procedure(
     // The legs are independent: run them concurrently, so a new query waits
     // for the slower leg's store round trips rather than for their sum.
     // Dense leg (vector KNN), best-first.
+    let mut dense_route = None;
     let dense_leg = async {
         let Some((q, vprop)) = dense_input.as_ref() else {
             return Ok::<_, ExecError>((Vec::new(), std::time::Duration::ZERO));
         };
-        let rows = vector_search_rows(
+        let rows = vector_search_rows_routed(
             snapshot,
             Some(&label),
             "node",
@@ -8410,6 +8427,7 @@ async fn hybrid_search_procedure(
             ef,
             params,
             VectorRowMaterialization::IdentityOnly,
+            &mut dense_route,
         )
         .await?;
         Ok((rows_to_id_score(&rows), started.elapsed()))
@@ -8527,6 +8545,7 @@ async fn hybrid_search_procedure(
         dense_ms = dense_elapsed.as_secs_f64() * 1e3,
         sparse_ms = sparse_elapsed.as_secs_f64() * 1e3,
         hydrate_ms = legs_done.elapsed().as_secs_f64() * 1e3,
+        dense_route = dense_route.map_or("unfiltered", |route| route.as_str()),
         "search.hybrid timing"
     );
     project_proc_rows("search.hybrid", &["node", "score"], raw, yield_items)
@@ -9267,7 +9286,60 @@ async fn vector_search_rows(
     params: &Params,
     materialize: VectorRowMaterialization,
 ) -> Result<Vec<Row>, ExecError> {
+    let mut route = None;
+    vector_search_rows_routed(
+        snapshot,
+        label,
+        alias,
+        property,
+        q,
+        span,
+        limit,
+        distance,
+        score_alias,
+        source_filter,
+        prefilter,
+        ef_search,
+        params,
+        materialize,
+        &mut route,
+    )
+    .await
+}
+
+/// [`vector_search_rows`], also reporting the route that answered a
+/// filtered search (`None` for an unfiltered one).
+#[allow(clippy::too_many_arguments)]
+async fn vector_search_rows_routed(
+    snapshot: &Snapshot<'_>,
+    label: Option<&str>,
+    alias: &str,
+    property: &str,
+    q: &RuntimeValue,
+    span: SourceSpan,
+    limit: usize,
+    distance: crate::plan::logical::VectorDistance,
+    score_alias: &str,
+    source_filter: Option<&Expression>,
+    prefilter: Option<&ProcVectorPrefilter>,
+    ef_search: Option<usize>,
+    params: &Params,
+    materialize: VectorRowMaterialization,
+    route_out: &mut Option<crate::exec::vector_routes::Route>,
+) -> Result<Vec<Row>, ExecError> {
     use crate::exec::expr::vector_score;
+    use crate::exec::vector_routes::{self, Route};
+    // A filtered search records the route that answered it once, here.
+    #[cfg_attr(not(feature = "vector-index"), allow(unused_mut))]
+    let mut note = VectorRouteNote::default();
+    let filtered = source_filter.is_some();
+    let mut record = |note: &VectorRouteNote| {
+        if filtered {
+            let route = note.route.unwrap_or(Route::Flat);
+            vector_routes::record_route(route, note.rounds);
+            *route_out = Some(route);
+        }
+    };
     if let (Some(label), Some(plan)) = (label, prefilter) {
         note_filter_groups(snapshot, label, &plan.groups);
     }
@@ -9322,12 +9394,17 @@ async fn vector_search_rows(
             params,
             &mut flat_eligible,
             materialize,
+            &mut note,
         )
         .await?
         {
+            record(&note);
             return Ok(rows);
         }
     }
+    // The flat routes below: the one the index path chose (`note.route`
+    // names it), or the exact scan of the label.
+    record(&note);
     #[cfg(not(feature = "vector-index"))]
     let _ = (ef_search, prefilter.map(|plan| &plan.groups));
 
@@ -10103,8 +10180,48 @@ static VECTOR_MEMBER_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static VECTOR_MEMBER_SCAN_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the member routes (the 3.6 member probe and the 3.5.3 member
+/// scan) may answer; [`set_vector_member_scan_enabled`] turns both off.
+#[cfg(feature = "vector-index")]
+fn vector_member_routes_enabled() -> bool {
+    !VECTOR_MEMBER_SCAN_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Largest node batch the index route hydrates (or re-scores) in one call
+/// when the hydration pipeline is on.
+#[cfg(feature = "vector-index")]
+const VECTOR_HYDRATE_CHUNK: usize = 1024;
+
+/// Which route answered one vector search and how many index probes it
+/// made, for the route counters and the hybrid timing log.
+#[derive(Debug, Default, Clone, Copy)]
+struct VectorRouteNote {
+    #[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
+    route: Option<crate::exec::vector_routes::Route>,
+    #[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
+    rounds: usize,
+}
+
+/// Whether `filter` holds a conjunct that is not a lossless String/Bool
+/// equality group (what [`natural_vector_prefilter`] extracts): a range, a
+/// numeric equality, a negation, a disjunction... Only such a residual can
+/// dilute a probe the index restricts by its native groups.
+#[cfg(feature = "vector-index")]
+fn filter_has_residual(filter: &Expression, alias: &str, params: &Params) -> bool {
+    use crate::parser::ast::BinaryOp;
+    match &filter.kind {
+        ExpressionKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => filter_has_residual(left, alias, params) || filter_has_residual(right, alias, params),
+        _ => natural_vector_prefilter(filter, alias, params).groups.len() != 1,
+    }
+}
+
 /// Turn the member scan off or back on process-wide (the widening route then
-/// answers alone; for differential tests and benchmarks).
+/// answers alone; for differential tests and benchmarks). Off also turns off
+/// the 3.6 member probe.
 pub fn set_vector_member_scan_enabled(enabled: bool) {
     VECTOR_MEMBER_SCAN_DISABLED.store(!enabled, std::sync::atomic::Ordering::Relaxed);
 }
@@ -12357,8 +12474,10 @@ async fn try_index_search(
     params: &Params,
     flat_eligible: &mut Option<Option<Vec<NodeId>>>,
     materialize: VectorRowMaterialization,
+    note: &mut VectorRouteNote,
 ) -> Result<Option<Vec<Row>>, ExecError> {
     use crate::exec::expr::vector_score;
+    use crate::exec::vector_routes::{self, Route, Switch};
     use crate::plan::logical::VectorDistance;
     use namidb_storage::manifest::VectorMetric;
 
@@ -12430,6 +12549,7 @@ async fn try_index_search(
         .any(|(_, alternatives)| alternatives.is_empty())
     {
         // `IN []` is identically false regardless of index/materialisation.
+        note.route = Some(Route::Empty);
         return Ok(Some(Vec::new()));
     }
 
@@ -12559,14 +12679,63 @@ async fn try_index_search(
                                        // on true scores, confining the quantization error to beam recall.
     const INT8_RESCORE_POOL: usize = 4;
     let widen = source_filter.is_some();
-    let max_rounds = if widen { MAX_WIDEN_ROUNDS } else { 1 };
+    // An int8 descriptor over an index that already re-ranks with its stored
+    // f32 rows (every clustered base and Search-LSM delta) returns exact
+    // scores: re-scoring its hits from hydrated nodes would only repeat them.
+    let index_int8 = if index_int8 && vector_routes::enabled(Switch::SkipExactRescore) {
+        let exact = snapshot
+            .vector_scores_exact(&index_name)
+            .await
+            .unwrap_or(false);
+        if exact {
+            vector_routes::record_rescore_skipped();
+        }
+        !exact
+    } else {
+        index_int8
+    };
+    // Whether the index can apply every equality group natively, asked from
+    // its metadata before any probe: `Some(false)` skips the native probe a
+    // legacy base would only refuse after running it whole.
+    let groups_native = if widen
+        && !filter_groups.is_empty()
+        && vector_routes::enabled(Switch::NativeCheck)
+    {
+        snapshot
+            .vector_filter_groups_native(&index_name, filter_groups)
+            .await?
+    } else {
+        None
+    };
+    // The filter is exactly its native groups: the index's own postings
+    // decide it, so neither the exact member set nor a member probe can do
+    // better than the native probe.
+    let index_decides_filter = !filter_groups.is_empty()
+        && groups_native != Some(false)
+        && !source_filter.is_some_and(|filter| filter_has_residual(filter, alias, params));
+    let mut max_rounds = if widen { MAX_WIDEN_ROUNDS } else { 1 };
     let mut mult = if let Some(membership) = membership.as_ref().filter(|_| widen) {
         // A known selectivity sizes the first round (`k / selectivity`, half
         // again as margin) instead of the blind ×8; an under-filled round
         // still widens below.
         let sized = (1.5 / membership.selectivity().max(f64::MIN_POSITIVE)).ceil();
         let floor = if index_int8 { INT8_RESCORE_POOL } else { 1 };
-        (sized.min(OVERFETCH_BASE as f64) as usize).max(floor)
+        let applied_natively = !filter_groups.is_empty() && groups_native != Some(false);
+        if sized > OVERFETCH_BASE as f64
+            && !applied_natively
+            && vector_routes::enabled(Switch::BlindSizing)
+        {
+            // Nothing restricts the probe to eligible rows, so the x8 round
+            // would dilute below `k` and only widen afterwards: start at the
+            // first widening step that reaches the sized fetch, with the
+            // rounds left from there (the final beam never narrows).
+            let (step, rounds) =
+                vector_routes::first_blind_step_at_least(sized.min(1e9) as usize);
+            max_rounds = rounds;
+            step.max(floor)
+        } else {
+            (sized.min(OVERFETCH_BASE as f64) as usize).max(floor)
+        }
     } else if widen {
         OVERFETCH_BASE
     } else if index_int8 {
@@ -12577,7 +12746,79 @@ async fn try_index_search(
     // `None` means the first v4 posting probe has not happened; `Some(true)`
     // means repeat it as `ef` widens; `Some(false)` skips straight to the lazy
     // capped-sidecar/unfiltered fallback on later rounds.
-    let mut native_groups_supported = filter_groups.is_empty().then_some(false);
+    let mut native_groups_supported = if filter_groups.is_empty() || groups_native == Some(false)
+    {
+        Some(false)
+    } else {
+        None
+    };
+
+    // A filter with a known member set the index does not decide on its own.
+    if let Some(membership) = membership.as_ref().filter(|_| widen && !index_decides_filter) {
+        let exact_cap = vector_routes::exact_set_cap();
+        if exact_cap > 0 && flat_eligible.is_none() {
+            // The set is exact and includes unflushed writes: no member,
+            // no answer, and nothing to probe.
+            if membership.ids.is_empty() {
+                note.route = Some(Route::Empty);
+                return Ok(Some(Vec::new()));
+            }
+            // Few members: scoring exactly those nodes beats any index
+            // round, which still probes, re-ranks and dilutes its fetch.
+            if membership.ids.len() <= exact_cap {
+                *flat_eligible = Some(Some(membership.ids.as_ref().clone()));
+                note.route = Some(Route::MembershipFlat);
+                return Ok(None);
+            }
+        }
+    }
+    // The persisted hits of a round prepared outside the loop (a member
+    // probe or a member scan), whether nothing wider exists, whether they
+    // are provably every admitted persisted vector, and the route.
+    let mut prepared_round: Option<(Vec<(NodeId, f32)>, bool, bool, Route)> = None;
+    if let Some(membership) = membership.as_ref().filter(|_| {
+        widen
+            && !index_decides_filter
+            && vector_routes::enabled(Switch::MemberProbe)
+            && vector_member_routes_enabled()
+    }) {
+        // Probe like an unfiltered search of `k`, offering only members:
+        // every hit is a member (no dilution, no post-filter), and fresh
+        // writes are scored from the delta, so their persisted versions
+        // never take a slot. Native groups still prune pages.
+        let search_k = if index_int8 {
+            k.saturating_mul(INT8_RESCORE_POOL)
+        } else {
+            k
+        };
+        let ef = match ef_search {
+            Some(e) => e.max(search_k),
+            None => search_k.max(64),
+        };
+        let groups = if groups_native == Some(true) {
+            filter_groups
+        } else {
+            &[][..]
+        };
+        let admit = |id: &NodeId| membership.contains(id) && !delta_contains(id);
+        note.rounds += 1;
+        if let Some(namidb_storage::VectorFilterSearch::Applied {
+            hits,
+            eligible_count,
+            ..
+        }) = snapshot
+            .try_vector_search_where(&index_name, &qv, search_k, ef, groups, Some(&admit), false)
+            .await?
+        {
+            // A finite eligible count means every page was probed.
+            let all_probed = eligible_count != usize::MAX;
+            let complete = all_probed
+                && (eligible_count == 0
+                    || (eligible_count <= search_k && hits.len() == eligible_count));
+            prepared_round = Some((hits, all_probed, complete, Route::MemberProbe));
+        }
+        // `Unsupported` / unavailable: the rounds below answer as before.
+    }
     let mut capped_eligibility_resolved = false;
     let mut capped_eligibility: Option<BTreeSet<NodeId>> = None;
 
@@ -12593,11 +12834,9 @@ async fn try_index_search(
     // guarantee the full over-fetch gave.
     let mut delta_overfetch = 0_usize;
     let mut rounds_left = max_rounds;
-    // Under-filled rounds so far, and the persisted hits of a member scan
-    // ([`vector_member_scan_after_rounds`]) for the next round to use.
+    // Under-filled rounds so far ([`vector_member_scan_after_rounds`]).
     let mut underfilled_rounds = 0_usize;
     let mut member_scanned = false;
-    let mut member_round: Option<(Vec<(NodeId, f32)>, bool)> = None;
     while rounds_left > 0 {
         let round_started = std::time::Instant::now();
         let kprime = k
@@ -12618,9 +12857,10 @@ async fn try_index_search(
         // residual expression. It grows with the widening round so a second,
         // unsupported conjunct does not force an immediate flat scan.
         let search_k = kprime;
-        let native = if member_round.is_some() || native_groups_supported == Some(false) {
+        let native = if prepared_round.is_some() || native_groups_supported == Some(false) {
             None
         } else {
+            note.rounds += 1;
             match snapshot
                 .try_vector_search_filter_groups(&index_name, &qv, search_k, ef, filter_groups)
                 .await?
@@ -12650,7 +12890,7 @@ async fn try_index_search(
             }
         };
         if native.is_none()
-            && member_round.is_none()
+            && prepared_round.is_none()
             && native_groups_supported == Some(false)
             && !filter_groups.is_empty()
             && !capped_eligibility_resolved
@@ -12661,6 +12901,7 @@ async fn try_index_search(
             // This is a complete snapshot-wide sidecar result (including the
             // fresh overlay), so empty proves there can be no residual match.
             if capped_eligibility.as_ref().is_some_and(BTreeSet::is_empty) {
+                note.route = Some(Route::Empty);
                 return Ok(Some(Vec::new()));
             }
             // Few admitted nodes: scoring them exactly beats an index search
@@ -12672,17 +12913,25 @@ async fn try_index_search(
                     && ids.len() <= FILTERED_FLAT_FIRST_CAP
                 {
                     *flat_eligible = Some(Some(ids.iter().copied().collect()));
+                    note.route = Some(Route::CappedFlat);
                     return Ok(None);
                 }
             }
         }
+        // Hits of a member route never contain a fresh (delta) id.
+        let mut from_members = false;
+        let mut round_route = if widen { Route::Diluted } else { Route::Flat };
         let (raw_hits, index_exhausted, persisted_candidates_complete) =
-            if let Some((hits, complete)) = member_round.take() {
-                // Every persisted member was ranked: nothing wider exists.
-                (hits, true, complete)
+            if let Some((hits, exhausted, complete, route)) = prepared_round.take() {
+                from_members = true;
+                round_route = route;
+                (hits, exhausted, complete)
             } else if let Some(applied) = native {
+                round_route = Route::Native;
                 applied
             } else if let Some(eligible) = capped_eligibility.as_ref() {
+                round_route = Route::CappedIndex;
+                note.rounds += 1;
                 let Some((hits, point_count)) = snapshot
                     .try_vector_search_filtered(&index_name, &qv, search_k, ef, eligible)
                     .await?
@@ -12699,6 +12948,7 @@ async fn try_index_search(
                     persisted_complete || u64::try_from(ef).unwrap_or(u64::MAX) >= point_count;
                 (hits, exhausted, persisted_complete)
             } else {
+                note.rounds += 1;
                 let Some((hits, point_count)) = snapshot
                     .try_vector_search_with_point_count(&index_name, &qv, kprime, ef)
                     .await?
@@ -12715,7 +12965,7 @@ async fn try_index_search(
                 (hits, exhausted, persisted_complete)
             };
         let probe_ms = round_started.elapsed().as_secs_f64() * 1e3;
-        if delta_overfetch == 0 && delta_len > 0 && !index_exhausted {
+        if delta_overfetch == 0 && delta_len > 0 && !index_exhausted && !from_members {
             let survivors = raw_hits
                 .iter()
                 .filter(|(id, _)| !delta_contains(id))
@@ -12742,13 +12992,33 @@ async fn try_index_search(
         let mut candidates_materialized_completely = delta_candidates_materialized_completely;
         let mut rescored_views: std::collections::HashMap<NodeId, NodeValue> =
             std::collections::HashMap::new();
+        let pipelined = vector_routes::enabled(Switch::HydratePipeline);
         let hits: Vec<(NodeId, f64)> = if index_int8 {
+            use futures::stream::{self, StreamExt};
             let mut exact = Vec::with_capacity(raw_hits.len());
-            const RESCORE_BATCH: usize = 64;
-            for raw_chunk in raw_hits.chunks(RESCORE_BATCH) {
+            // Every candidate is re-scored before ranking, so the lookups
+            // are independent: large chunks, two in flight, in order.
+            let rescore_batch = if pipelined { VECTOR_HYDRATE_CHUNK } else { 64 };
+            let chunk_ids: Vec<Vec<NodeId>> = raw_hits
+                .chunks(rescore_batch)
+                .map(|raw_chunk| raw_chunk.iter().map(|(id, _)| *id).collect())
+                .collect();
+            let mut lookups = stream::iter(
+                chunk_ids
+                    .into_iter()
+                    .map(|ids| async move {
+                        vector_routes::record_hydrate_call(ids.len());
+                        snapshot.batch_lookup_nodes(label, &ids).await
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .buffered(if pipelined { 2 } else { 1 });
+            for raw_chunk in raw_hits.chunks(rescore_batch) {
                 crate::exec::limits::check_deadline()?;
-                let ids: Vec<NodeId> = raw_chunk.iter().map(|(id, _)| *id).collect();
-                let hydrated = snapshot.batch_lookup_nodes(label, &ids).await?;
+                let hydrated = lookups
+                    .next()
+                    .await
+                    .expect("one lookup per re-score chunk")?;
                 for ((id, _quantized), view) in raw_chunk.iter().zip(hydrated) {
                     crate::exec::limits::check_deadline()?;
                     // A fresh upsert/tombstone deliberately supersedes this
@@ -12818,49 +13088,99 @@ async fn try_index_search(
         }
         const HYDRATE_BATCH: usize = 64;
         let hydrate_candidates: &[(f64, NodeId)] = if out.is_empty() { &scored } else { &[] };
-        'batches: for batch in hydrate_candidates.chunks(HYDRATE_BATCH) {
+        // Which candidates to hydrate, in rank order. 3.5.5 (the pipeline
+        // switch off): 64 at a time, one call after another. Pipelined: when
+        // every hydrated candidate is emitted (no filter, or one its member
+        // set already decided), exactly the missing rows, in chunks of up to
+        // `VECTOR_HYDRATE_CHUNK` with two calls in flight; when the filter
+        // must read the node, windows growing 64, 128, ... 1024 (at most
+        // twice what is needed). Rows and order are identical.
+        let filter_reads_nodes = source_filter.is_some() && membership.is_none();
+        let mut next_candidate = 0_usize;
+        let mut grow = HYDRATE_BATCH;
+        'batches: while out.len() < k && next_candidate < hydrate_candidates.len() {
+            use futures::stream::{self, StreamExt};
             crate::exec::limits::check_deadline()?;
-            let ids: Vec<NodeId> = batch
-                .iter()
-                .map(|(_, id)| *id)
-                .filter(|id| !rescored_views.contains_key(id))
+            let (window_len, chunk_len) = if !pipelined {
+                (HYDRATE_BATCH, HYDRATE_BATCH)
+            } else if filter_reads_nodes {
+                let window = grow;
+                grow = grow.saturating_mul(2).min(VECTOR_HYDRATE_CHUNK);
+                (window, VECTOR_HYDRATE_CHUNK)
+            } else {
+                (k - out.len(), VECTOR_HYDRATE_CHUNK)
+            };
+            let window_end = next_candidate
+                .saturating_add(window_len.max(1))
+                .min(hydrate_candidates.len());
+            let window = &hydrate_candidates[next_candidate..window_end];
+            next_candidate = window_end;
+            let chunk_ids: Vec<Vec<NodeId>> = window
+                .chunks(chunk_len)
+                .map(|batch| {
+                    batch
+                        .iter()
+                        .map(|(_, id)| *id)
+                        .filter(|id| !rescored_views.contains_key(id))
+                        .collect()
+                })
                 .collect();
-            let hydrated = snapshot.batch_lookup_nodes(label, &ids).await?;
-            let mut hydrated_by_id: std::collections::HashMap<NodeId, NodeValue> = ids
-                .into_iter()
-                .zip(hydrated)
-                .filter_map(|(id, view)| view.map(|view| (id, NodeValue::from(view))))
-                .collect();
-            for &(score, id) in batch {
-                if out.len() >= k {
-                    break 'batches;
-                }
+            let mut lookups = stream::iter(
+                chunk_ids
+                    .into_iter()
+                    .map(|ids| async move {
+                        if !ids.is_empty() {
+                            vector_routes::record_hydrate_call(ids.len());
+                        }
+                        let views = snapshot.batch_lookup_nodes(label, &ids).await;
+                        (ids, views)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .buffered(if pipelined { 2 } else { 1 });
+            for batch in window.chunks(chunk_len) {
                 crate::exec::limits::check_deadline()?;
-                let node_value = match rescored_views.remove(&id) {
-                    Some(nv) => nv,
-                    None => match hydrated_by_id.remove(&id) {
-                        Some(view) => view,
-                        None => {
-                            candidates_materialized_completely = false;
+                let (ids, hydrated) = lookups
+                    .next()
+                    .await
+                    .expect("one lookup per hydration chunk");
+                let hydrated = hydrated?;
+                let mut hydrated_by_id: std::collections::HashMap<NodeId, NodeValue> = ids
+                    .into_iter()
+                    .zip(hydrated)
+                    .filter_map(|(id, view)| view.map(|view| (id, NodeValue::from(view))))
+                    .collect();
+                for &(score, id) in batch {
+                    if out.len() >= k {
+                        break 'batches;
+                    }
+                    crate::exec::limits::check_deadline()?;
+                    let node_value = match rescored_views.remove(&id) {
+                        Some(nv) => nv,
+                        None => match hydrated_by_id.remove(&id) {
+                            Some(view) => view,
+                            None => {
+                                candidates_materialized_completely = false;
+                                continue;
+                            }
+                        },
+                    };
+                    let mut row = Row::new();
+                    row.set(alias.to_string(), RuntimeValue::Node(Box::new(node_value)));
+                    row.set(score_alias.to_string(), RuntimeValue::Float(score));
+                    // Fresh-delta rows already passed the source predicate
+                    // before scoring. Persisted hits still need the
+                    // authoritative residual check after hydration (native
+                    // postings may cover only part of the expression).
+                    if let Some(filter) = source_filter {
+                        if !delta_contains(&id)
+                            && evaluate(filter, &row, params)?.as_bool() != Some(true)
+                        {
                             continue;
                         }
-                    },
-                };
-                let mut row = Row::new();
-                row.set(alias.to_string(), RuntimeValue::Node(Box::new(node_value)));
-                row.set(score_alias.to_string(), RuntimeValue::Float(score));
-                // Fresh-delta rows already passed the source predicate before
-                // scoring. Persisted hits still need the authoritative residual
-                // check after hydration (native postings may cover only part of
-                // the expression).
-                if let Some(filter) = source_filter {
-                    if !delta_contains(&id)
-                        && evaluate(filter, &row, params)?.as_bool() != Some(true)
-                    {
-                        continue;
                     }
+                    out.push(row);
                 }
-                out.push(row);
             }
         }
 
@@ -12869,18 +13189,22 @@ async fn try_index_search(
             k,
             kprime,
             ef,
+            route = round_route.as_str(),
+            rounds = note.rounds,
             rows = out.len(),
             probe_ms,
             materialize_ms = round_started.elapsed().as_secs_f64() * 1e3 - probe_ms,
             "vector index round timing"
         );
         if out.len() >= k {
+            note.route = Some(round_route);
             return Ok(Some(out));
         }
         // Every persisted eligible vector plus every fresh delta/tombstone was
         // reconciled and hydrated successfully. Fewer than k rows now proves the
         // snapshot itself has a short exact page; a corpus scan cannot add one.
         if persisted_candidates_complete && candidates_materialized_completely {
+            note.route = Some(round_route);
             return Ok(Some(out));
         }
         // ANN exhaustion without the proof above (limited/disconnected search,
@@ -12908,6 +13232,7 @@ async fn try_index_search(
                 let selective = eligible.is_some();
                 *flat_eligible = Some(eligible);
                 if selective {
+                    note.route = Some(Route::SelectiveFlat);
                     return Ok(None);
                 }
             }
@@ -12924,12 +13249,14 @@ async fn try_index_search(
                 // Fresh writes are scored from the delta; their persisted
                 // versions are superseded, so they never take a slot here.
                 let admit = |id: &NodeId| membership.contains(id) && !delta_contains(id);
+                note.rounds += 1;
                 if let Some((hits, _point_count, complete)) = snapshot
                     .try_vector_search_members(&index_name, &qv, k, &admit)
                     .await?
                 {
                     VECTOR_MEMBER_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    member_round = Some((hits, complete));
+                    // Every persisted member was ranked: nothing wider exists.
+                    prepared_round = Some((hits, true, complete, Route::MemberScan));
                     continue;
                 }
             }

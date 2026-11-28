@@ -21,6 +21,7 @@ pub mod row;
 pub mod show;
 pub mod text_scoring;
 pub mod value;
+pub mod vector_routes;
 pub mod walker;
 pub mod writer;
 
