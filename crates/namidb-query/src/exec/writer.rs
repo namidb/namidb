@@ -80,6 +80,25 @@ pub struct WriteOutcome {
     /// Repeated lookup keys resolved from the statement-local scalar overlay
     /// instead of walking the writer's accumulated staged memtable.
     pub correlated_write_local_overlay_hits: u64,
+    /// Nodes this statement created (bounded). A relationship CREATE with an
+    /// endpoint in here cannot meet an existing relationship of the pair
+    /// outside the writer's staged batch, so it skips the committed probe.
+    #[doc(hidden)]
+    pub created_node_ids: std::collections::HashSet<NodeId>,
+    /// `(type, src, dst)` a MERGE just proved has no relationship row, for
+    /// the CREATE branch that follows.
+    #[doc(hidden)]
+    pub absent_edge_hint: Option<(String, NodeId, NodeId)>,
+}
+
+/// Most node ids one statement remembers in
+/// [`WriteOutcome::created_node_ids`] (about 8 MiB at the cap).
+const CREATED_NODE_IDS_MAX: usize = 1 << 18;
+
+fn note_created_node(outcome: &mut WriteOutcome, id: NodeId) {
+    if outcome.created_node_ids.len() < CREATED_NODE_IDS_MAX {
+        outcome.created_node_ids.insert(id);
+    }
 }
 
 /// Execute `plan` against `writer`, staging its mutations into the
@@ -301,7 +320,7 @@ fn execute_write_inner_mode<'a>(
                 };
                 for row in rows {
                     crate::exec::limits::check_deadline()?;
-                    let new_row = apply_removes(items, row, writer, outcome)?;
+                    let new_row = apply_removes(items, row, writer, outcome).await?;
                     if retain_output {
                         out.push(new_row);
                     }
@@ -1938,7 +1957,7 @@ fn exec_foreach_body_mode<'a>(
                     Vec::new()
                 };
                 for row in rows {
-                    let new_row = apply_removes(items, row, writer, outcome)?;
+                    let new_row = apply_removes(items, row, writer, outcome).await?;
                     if retain_output {
                         out.push(new_row);
                     }
@@ -2727,6 +2746,7 @@ async fn apply_create(
                     .upsert_node_with_labels(labels.iter().cloned(), id, &record)
                     .map_err(ExecError::from)?;
                 outcome.nodes_created += 1;
+                note_created_node(outcome, id);
                 let node_value = NodeValue {
                     id,
                     labels: labels.iter().cloned().collect(),
@@ -2786,8 +2806,17 @@ async fn apply_create(
                     properties: core_props,
                     schema_version: 1,
                 };
-                writer
-                    .upsert_edge(edge_type.clone(), src, dst, &record)
+                // CREATE always makes a new relationship: next to an existing
+                // one of the same type between the same nodes it gets the
+                // pair's next ordinal (NAMIDB_PARALLEL_EDGES=0: 3.5.5 replace).
+                let fresh_endpoint = outcome.created_node_ids.contains(&src)
+                    || outcome.created_node_ids.contains(&dst)
+                    || outcome.absent_edge_hint.as_ref().is_some_and(|(t, s, d)| {
+                        *s == src && *d == dst && t == edge_type
+                    });
+                let (_, ordinal) = writer
+                    .create_edge(edge_type, src, dst, &record, fresh_endpoint)
+                    .await
                     .map_err(ExecError::from)?;
                 outcome.edges_created += 1;
                 if let Some(name) = alias {
@@ -2796,6 +2825,7 @@ async fn apply_create(
                         src,
                         dst,
                         properties: runtime_props,
+                        ordinal,
                     };
                     row.set(name.clone(), RuntimeValue::Rel(Box::new(rel_value)));
                 }
@@ -2943,10 +2973,7 @@ fn synchronize_rel_bindings(row: &mut Row, updated: &RelValue) {
     for value in row.bindings.values_mut() {
         if matches!(
             value,
-            RuntimeValue::Rel(rel)
-                if rel.edge_type == updated.edge_type
-                    && rel.src == updated.src
-                    && rel.dst == updated.dst
+            RuntimeValue::Rel(rel) if rel.same_identity(updated)
         ) {
             *value = RuntimeValue::Rel(Box::new(updated.clone()));
         }
@@ -2981,7 +3008,7 @@ fn refresh_staged_write_target(
             }
         }
         Some(RuntimeValue::Rel(rel)) => match writer
-            .staged_edge(&rel.edge_type, rel.src, rel.dst)
+            .staged_edge_instance(&rel.edge_type, rel.src, rel.dst, rel.ordinal)
             .map_err(ExecError::from)?
         {
             StagedValue::Untouched => {}
@@ -3085,7 +3112,8 @@ async fn apply_set(
                         schema_version: 1,
                     };
                     writer
-                        .upsert_edge(r.edge_type.clone(), r.src, r.dst, &record)
+                        .update_edge_instance(&r.edge_type, r.src, r.dst, r.ordinal, &record)
+                        .await
                         .map_err(ExecError::from)?;
                     r.properties.insert(key.clone(), new_val);
                     outcome.properties_set += 1;
@@ -3289,7 +3317,8 @@ async fn apply_set_map(
                 schema_version: 1,
             };
             writer
-                .upsert_edge(r.edge_type.clone(), r.src, r.dst, &record)
+                .update_edge_instance(&r.edge_type, r.src, r.dst, r.ordinal, &record)
+                .await
                 .map_err(ExecError::from)?;
             outcome.properties_set += incoming.len() as u64;
             r.properties = final_runtime;
@@ -3312,19 +3341,19 @@ async fn apply_set_map(
 
 // ──────────────────────────── REMOVE ─────────────────────────────────
 
-fn apply_removes(
+async fn apply_removes(
     items: &[RemoveOp],
     mut row: Row,
     writer: &mut WriterSession,
     outcome: &mut WriteOutcome,
 ) -> Result<Row, ExecError> {
     for op in items {
-        row = apply_remove(op, row, writer, outcome)?;
+        row = apply_remove(op, row, writer, outcome).await?;
     }
     Ok(row)
 }
 
-fn apply_remove(
+async fn apply_remove(
     op: &RemoveOp,
     mut row: Row,
     writer: &mut WriterSession,
@@ -3370,7 +3399,8 @@ fn apply_remove(
                     schema_version: 1,
                 };
                 writer
-                    .upsert_edge(r.edge_type.clone(), r.src, r.dst, &record)
+                    .update_edge_instance(&r.edge_type, r.src, r.dst, r.ordinal, &record)
+                    .await
                     .map_err(ExecError::from)?;
                 r.properties.remove(key);
                 outcome.properties_set += 1;
@@ -3458,10 +3488,16 @@ async fn apply_delete(
                 outcome.nodes_deleted += 1;
             }
             RuntimeValue::Rel(r) => {
-                writer
-                    .tombstone_edge(r.edge_type.clone(), r.src, r.dst)
-                    .map_err(ExecError::from)?;
-                outcome.edges_deleted += 1;
+                // Exactly this relationship: a parallel one of the same pair
+                // survives (a type without parallel rows is a plain
+                // tombstone). Deleting one already gone counts nothing.
+                if writer
+                    .delete_edge_instance(&r.edge_type, r.src, r.dst, r.ordinal)
+                    .await
+                    .map_err(ExecError::from)?
+                {
+                    outcome.edges_deleted += 1;
+                }
             }
             RuntimeValue::Null => {
                 // Cypher: DELETE NULL is a no-op.
@@ -3770,7 +3806,7 @@ struct PreparedBoundRelationshipMerge {
 
 struct PreparedBoundRelationshipMergeBatch {
     rows: Vec<PreparedBoundRelationshipMerge>,
-    prefetched_edges: HashMap<EdgeMergeKey, Option<RelValue>>,
+    prefetched_edges: HashMap<EdgeMergeKey, Vec<RelValue>>,
 }
 
 /// Batch the loader's dominant `MATCH a, MATCH b, MERGE (a)-[:T]->(b)`
@@ -3846,7 +3882,7 @@ async fn prepare_bound_relationship_merge_batch(
 
     let views = writer
         .overlay_snapshot()
-        .batch_lookup_edges_via_sst(edge_type, &pairs)
+        .batch_lookup_edge_instances_via_sst(edge_type, &pairs)
         .await
         .map_err(ExecError::from)?;
     if views.len() != prepared.len() {
@@ -3858,7 +3894,10 @@ async fn prepare_bound_relationship_merge_batch(
     }
     let mut prefetched_edges = HashMap::with_capacity(prepared.len());
     for (expected, view) in prepared.iter().zip(views) {
-        prefetched_edges.insert(expected.key.clone(), view.map(RelValue::from));
+        prefetched_edges.insert(
+            expected.key.clone(),
+            view.into_iter().map(RelValue::from).collect(),
+        );
     }
     Ok(Some(PreparedBoundRelationshipMergeBatch {
         rows: prepared,
@@ -3878,7 +3917,7 @@ async fn apply_merge(
     prepared_node: Option<&MaterializedMergeNode>,
     mut prefetched_nodes: Option<&mut HashMap<NodeId, NodeValue>>,
     prepared_edge: Option<&PreparedBoundRelationshipMerge>,
-    mut prefetched_edges: Option<&mut HashMap<EdgeMergeKey, Option<RelValue>>>,
+    mut prefetched_edges: Option<&mut HashMap<EdgeMergeKey, Vec<RelValue>>>,
 ) -> Result<Vec<Row>, ExecError> {
     // v0: support a single Node pattern, or a Node-Rel-Node chain.
     let hints = MergeMatchHints {
@@ -3904,8 +3943,19 @@ async fn apply_merge(
         }
         Ok(out)
     } else {
-        // Create branch.
-        let created = apply_create(pattern, row, writer, params, outcome).await?;
+        // Create branch. When the batched probe saw no relationship at all
+        // for the bound pair, the CREATE needs no second committed probe.
+        outcome.absent_edge_hint = match (prepared_edge, prefetched_edges.as_deref()) {
+            (Some(expected), Some(prefetched))
+                if prefetched.get(&expected.key).is_some_and(Vec::is_empty) =>
+            {
+                Some(expected.key.clone())
+            }
+            _ => None,
+        };
+        let created = apply_create(pattern, row, writer, params, outcome).await;
+        outcome.absent_edge_hint = None;
+        let created = created?;
         let mut created = created;
         for op in on_create_sets {
             created = apply_set(op, created, writer, params, outcome).await?;
@@ -3923,7 +3973,7 @@ async fn apply_merge(
 fn refresh_prefetched_edge(
     writer: &WriterSession,
     expected: &PreparedBoundRelationshipMerge,
-    prefetched: &mut HashMap<EdgeMergeKey, Option<RelValue>>,
+    prefetched: &mut HashMap<EdgeMergeKey, Vec<RelValue>>,
 ) -> Result<(), ExecError> {
     let (edge_type, src, dst) = &expected.key;
     match writer
@@ -3932,10 +3982,15 @@ fn refresh_prefetched_edge(
     {
         StagedValue::Untouched => {}
         StagedValue::Tombstone => {
-            prefetched.insert(expected.key.clone(), None);
+            prefetched.insert(expected.key.clone(), Vec::new());
         }
         StagedValue::Upsert(view) => {
-            prefetched.insert(expected.key.clone(), Some(RelValue::from(view)));
+            let edges = namidb_storage::parallel_edges::expand_views(vec![view])
+                .map_err(ExecError::from)?;
+            prefetched.insert(
+                expected.key.clone(),
+                edges.into_iter().map(RelValue::from).collect(),
+            );
         }
     }
     Ok(())
@@ -3976,7 +4031,7 @@ struct MergeMatchHints<'a> {
     prepared_node: Option<&'a MaterializedMergeNode>,
     prefetched_nodes: Option<&'a HashMap<NodeId, NodeValue>>,
     prepared_edge: Option<&'a PreparedBoundRelationshipMerge>,
-    prefetched_edges: Option<&'a HashMap<EdgeMergeKey, Option<RelValue>>>,
+    prefetched_edges: Option<&'a HashMap<EdgeMergeKey, Vec<RelValue>>>,
 }
 
 #[allow(clippy::type_complexity)] // local BTreeMap of borrowed pattern slots
@@ -4150,14 +4205,26 @@ async fn find_merge_matches(
                 // relationship properties participate in the pattern. Avoid
                 // decoding the winning SST's property streams altogether.
                 if expected_rel_props.is_empty() && rel_alias.is_none() {
-                    let exists = match &prefetched_edge {
-                        Some(edge) => edge.is_some(),
-                        None => snap
-                            .contains_edge_via_sst(rel_edge_type, physical_src, physical_dst)
+                    // One row per matching relationship: parallel
+                    // relationships of the pair each match.
+                    let matched = match &prefetched_edge {
+                        Some(edges) => edges.len(),
+                        None if snap.edge_type_has_parallel_rows(rel_edge_type) => snap
+                            .lookup_edge_instances_via_sst(
+                                rel_edge_type,
+                                physical_src,
+                                physical_dst,
+                            )
                             .await
-                            .map_err(ExecError::from)?,
+                            .map_err(ExecError::from)?
+                            .len(),
+                        None => usize::from(
+                            snap.contains_edge_via_sst(rel_edge_type, physical_src, physical_dst)
+                                .await
+                                .map_err(ExecError::from)?,
+                        ),
                     };
-                    if !exists {
+                    if matched == 0 {
                         continue;
                     }
                     let mut new_row = source_row;
@@ -4165,35 +4232,38 @@ async fn find_merge_matches(
                         target_alias.to_string(),
                         RuntimeValue::Node(Box::new((**value).clone())),
                     );
+                    for _ in 1..matched {
+                        next.push(new_row.clone());
+                    }
                     next.push(new_row);
                     continue;
                 }
-                let rel_value = match prefetched_edge {
-                    Some(Some(edge)) => edge,
-                    Some(None) => continue,
-                    None => {
-                        let Some(edge) = snap
-                            .lookup_edge_via_sst(rel_edge_type, physical_src, physical_dst)
-                            .await
-                            .map_err(ExecError::from)?
-                        else {
-                            continue;
-                        };
-                        RelValue::from(edge)
-                    }
+                // Every relationship of the pair is a candidate: MERGE
+                // matches each parallel relationship the pattern accepts.
+                let candidates: Vec<RelValue> = match prefetched_edge {
+                    Some(edges) => edges,
+                    None => snap
+                        .lookup_edge_instances_via_sst(rel_edge_type, physical_src, physical_dst)
+                        .await
+                        .map_err(ExecError::from)?
+                        .into_iter()
+                        .map(RelValue::from)
+                        .collect(),
                 };
-                if !materialized_props_match(&expected_rel_props, &rel_value.properties) {
-                    continue;
+                for rel_value in candidates {
+                    if !materialized_props_match(&expected_rel_props, &rel_value.properties) {
+                        continue;
+                    }
+                    let mut new_row = source_row.clone();
+                    new_row.set(
+                        target_alias.to_string(),
+                        RuntimeValue::Node(Box::new((**value).clone())),
+                    );
+                    if let Some(name) = rel_alias {
+                        new_row.set(name.to_string(), RuntimeValue::Rel(Box::new(rel_value)));
+                    }
+                    next.push(new_row);
                 }
-                let mut new_row = source_row;
-                new_row.set(
-                    target_alias.to_string(),
-                    RuntimeValue::Node(Box::new((**value).clone())),
-                );
-                if let Some(name) = rel_alias {
-                    new_row.set(name.to_string(), RuntimeValue::Rel(Box::new(rel_value)));
-                }
-                next.push(new_row);
                 continue;
             }
 
@@ -4876,9 +4946,7 @@ fn runtime_values_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
                 })
         }
         (RuntimeValue::Node(x), RuntimeValue::Node(y)) => x.id == y.id,
-        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => {
-            x.edge_type == y.edge_type && x.src == y.src && x.dst == y.dst
-        }
+        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => x.same_identity(y),
         (x, y) => crate::exec::temporal::equals(x, y).unwrap_or(false),
     }
 }
@@ -4981,7 +5049,7 @@ fn as_stored(v: RuntimeValue, core: &CoreValue) -> RuntimeValue {
     }
 }
 
-fn runtime_value_to_core(v: &RuntimeValue) -> Result<CoreValue, String> {
+pub(crate) fn runtime_value_to_core(v: &RuntimeValue) -> Result<CoreValue, String> {
     match v {
         RuntimeValue::Null => Ok(CoreValue::Null),
         RuntimeValue::Bool(b) => Ok(CoreValue::Bool(*b)),

@@ -43,6 +43,7 @@ pub mod path_count;
 pub mod procedure_limit;
 pub mod projection_pushdown;
 pub mod pushdown;
+pub mod rel_index_seek;
 mod unique_lookup;
 #[cfg(feature = "vector-index")]
 pub mod vector_search;
@@ -108,6 +109,9 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         // point lookups even under a KNN, while non-unique posting lookups are
         // consumed by the vector rewrite below and become native pre-k filters.
         let unique_lookup = unique_lookup::apply_unique_property_lookup(current.clone(), catalog);
+        // A relationship-property index anchors a hop's start node on the
+        // index when the hop's relationship predicate is indexed.
+        let unique_lookup = rel_index_seek::apply_rel_index_seek(unique_lookup, catalog);
         // Anchor inversion (25tb-readiness item 36): a single-hop Expand from
         // a bare NodeScan whose TARGET is pinned by an index-answerable
         // equality re-anchors at the target and walks the edge inverted, so

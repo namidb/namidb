@@ -152,9 +152,10 @@ pub fn show_indexes_rows(manifest: &Manifest) -> Vec<Row> {
         ));
     }
     entries.sort();
-    entries
+    let mut rows: Vec<(String, Row)> = entries
         .into_iter()
         .map(|(name, kind, label, props)| {
+            let key = name.clone();
             let status = match kind {
                 "VECTOR" => index_status(manifest, SearchLsmKind::Vector, &name),
                 "FULLTEXT" => index_status(manifest, SearchLsmKind::Text, &name),
@@ -181,13 +182,41 @@ pub fn show_indexes_rows(manifest: &Manifest) -> Vec<Row> {
                 },
             };
             let round = |percent: f64| RuntimeValue::Float((percent * 10.0).round() / 10.0);
-            schema_row(name, kind, label, &props)
+            let row = schema_row(name, kind, label, &props)
                 .with("state", RuntimeValue::String(status.state.as_str().into()))
                 .with("populationPercent", round(status.percent))
                 .with(
                     "migrationPercent",
                     status.migration_percent.map_or(RuntimeValue::Null, round),
-                )
+                );
+            (key, row)
         })
-        .collect()
+        .collect();
+    // Relationship-property indexes: online once every forward SST of the
+    // type carries the sidecar (compaction builds it for older data).
+    for index in &manifest.relationship_indexes {
+        let population =
+            namidb_storage::rel_index::population(manifest, &index.edge_type, &index.property);
+        let state = if population >= 1.0 {
+            IndexState::Online
+        } else {
+            IndexState::Building
+        };
+        let row = schema_row(
+            index.name.clone(),
+            "RANGE",
+            index.edge_type.clone(),
+            std::slice::from_ref(&index.property),
+        )
+        .with("entityType", RuntimeValue::String("RELATIONSHIP".into()))
+        .with("state", RuntimeValue::String(state.as_str().into()))
+        .with(
+            "populationPercent",
+            RuntimeValue::Float(((population * 1000.0).round() / 10.0).min(100.0)),
+        )
+        .with("migrationPercent", RuntimeValue::Null);
+        rows.push((index.name.clone(), row));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, row)| row).collect()
 }

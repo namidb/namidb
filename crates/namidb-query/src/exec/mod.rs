@@ -23,6 +23,7 @@ pub mod plan_routes;
 pub(crate) mod procedure_apply;
 pub(crate) mod correlated_probe;
 pub(crate) mod rel_page;
+pub mod rel_index;
 pub mod row;
 pub mod show;
 pub mod spatial;

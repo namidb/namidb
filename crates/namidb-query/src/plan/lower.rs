@@ -783,7 +783,19 @@ fn optional_per_hop(m: &MatchClause, patterns: &[PatternPart], ctx: &LowerCtx) -
         && elem.head.labels.is_empty()
         && elem.head.properties.is_none()
         && target.properties.is_none()
+        && !(match_rel_properties_enabled() && elem.chain[0].0.properties.is_some())
         && !target.label_disjunction
+}
+
+/// `NAMIDB_MATCH_REL_PROPERTIES=0` restores the 3.5.5 behaviour of ignoring
+/// an inline property map on a MATCH relationship (`-[r:T {p: 1}]->`).
+fn match_rel_properties_enabled() -> bool {
+    !std::env::var("NAMIDB_MATCH_REL_PROPERTIES").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
 }
 
 /// Split a WHERE predicate into a SemiApply chain (for top-level
@@ -1550,7 +1562,36 @@ fn lower_rel_node(
             )
         }
     };
-    let rel_alias = rel.binding.as_ref().map(|b| b.name.clone());
+    // An inline property map on the relationship is a filter on it, so an
+    // anonymous relationship gets an internal binding to filter on.
+    let rel_filters: Vec<(ast::Identifier, Expression)> = match &rel.properties {
+        Some(_) if !match_rel_properties_enabled() => Vec::new(),
+        None => Vec::new(),
+        Some(PatternProperties::Literal(map)) => map
+            .entries
+            .iter()
+            .map(|(key, val)| (key.clone(), val.clone()))
+            .collect(),
+        Some(PatternProperties::Parameter { span, .. }) => {
+            return Err(LowerError::new(
+                LowerErrorKind::UnsupportedFeature,
+                "$params spread in a MATCH pattern is not supported yet; list the keys explicitly in WHERE",
+                *span,
+            ));
+        }
+    };
+    if !rel_filters.is_empty() && (rel.length.is_some() || optional) {
+        return Err(LowerError::new(
+            LowerErrorKind::UnsupportedFeature,
+            "an inline property map on a variable-length or OPTIONAL relationship is not supported yet; filter it in WHERE",
+            rel.span,
+        ));
+    }
+    let rel_alias = match (&rel.binding, rel_filters.is_empty()) {
+        (Some(b), _) => Some(b.name.clone()),
+        (None, true) => None,
+        (None, false) => Some(ctx.fresh_anon(rel.span).name),
+    };
     if let Some(name) = &rel_alias {
         ctx.introduce(name, rel.span)?;
     }
@@ -1620,6 +1661,14 @@ fn lower_rel_node(
         path_binding: None,
         unique_rels,
     };
+    if let Some(name) = plan_rel_alias(&plan) {
+        for (key, val) in &rel_filters {
+            plan = LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate: build_eq(&name, &key.name, val.clone(), rel.span),
+            };
+        }
+    }
     // Property checks on the target still ride as post-expand filters for the
     // non-OPTIONAL case (label checks are handled by the Expand above).
     if !optional {
@@ -1651,6 +1700,13 @@ fn lower_rel_node(
         }
     }
     Ok((plan, target_alias))
+}
+
+fn plan_rel_alias(plan: &LogicalPlan) -> Option<String> {
+    match plan {
+        LogicalPlan::Expand { rel_alias, .. } => rel_alias.clone(),
+        _ => None,
+    }
 }
 
 fn rel_type_names(rel: &RelationshipPattern) -> Vec<String> {

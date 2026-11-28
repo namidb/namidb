@@ -116,6 +116,44 @@ pub struct RelValue {
     pub src: NodeId,
     pub dst: NodeId,
     pub properties: BTreeMap<String, RuntimeValue>,
+    /// Which relationship of the `(edge_type, src, dst)` pair this is (0 for
+    /// the first). Part of the relationship's identity: parallel
+    /// relationships of one type between the same nodes differ only here.
+    pub ordinal: u32,
+}
+
+impl RelValue {
+    /// The `elementId(r)` / Bolt `element_id` string. The first relationship
+    /// of a pair keeps the 3.5.5 form `<type>-<src>-><dst>`; a parallel one
+    /// appends `#<ordinal>`.
+    pub fn element_id(&self) -> String {
+        if self.ordinal == 0 {
+            format!("{}-{}->{}", self.edge_type, self.src.0, self.dst.0)
+        } else {
+            format!(
+                "{}-{}->{}#{}",
+                self.edge_type, self.src.0, self.dst.0, self.ordinal
+            )
+        }
+    }
+
+    /// The legacy `id(r)` string: `<src>:<dst>`, plus `:<ordinal>` for a
+    /// parallel relationship.
+    pub fn legacy_id(&self) -> String {
+        if self.ordinal == 0 {
+            format!("{}:{}", self.src, self.dst)
+        } else {
+            format!("{}:{}:{}", self.src, self.dst, self.ordinal)
+        }
+    }
+
+    /// Same relationship (type, endpoints and ordinal).
+    pub fn same_identity(&self, other: &RelValue) -> bool {
+        self.ordinal == other.ordinal
+            && self.src == other.src
+            && self.dst == other.dst
+            && self.edge_type == other.edge_type
+    }
 }
 
 impl From<NodeView> for NodeValue {
@@ -184,6 +222,7 @@ impl From<EdgeView> for RelValue {
                 .into_iter()
                 .map(|(k, val)| (k, RuntimeValue::from(val)))
                 .collect(),
+            ordinal: v.ordinal,
         }
     }
 }

@@ -925,6 +925,10 @@ pub struct EdgeView {
     pub dst: NodeId,
     pub properties: BTreeMap<String, Value>,
     pub lsn: u64,
+    /// Which relationship of the `(edge_type, src, dst)` pair this is: 0 for
+    /// the first (and, without parallel relationships, only) one. See
+    /// [`crate::parallel_edges`].
+    pub ordinal: u32,
 }
 
 /// Collection of edges incident to a single key (src for forward, dst
@@ -1537,7 +1541,12 @@ impl<'mt> Snapshot<'mt> {
     /// staged overlay. `MemKey` is ordered by `(kind, edge_type, src, dst)`,
     /// so this is a tight range and never walks buffered node rows or other
     /// edge types.
-    fn edge_mem_entries_for_type<'a>(
+    /// Absolute object path of a manifest-relative sidecar path.
+    pub(crate) fn absolute_object_path(&self, relative: &str) -> String {
+        format!("{}/{}", self.paths.namespace_prefix().as_ref(), relative)
+    }
+
+    pub(crate) fn edge_mem_entries_for_type<'a>(
         &'a self,
         edge_type: &'a str,
     ) -> impl Iterator<Item = (&'a MemKey, &'a MemEntry)> + 'a {
@@ -6439,11 +6448,67 @@ impl<'mt> Snapshot<'mt> {
         src: NodeId,
         dst: NodeId,
     ) -> Result<Option<EdgeView>> {
+        let row = self.lookup_edge_row_raw(edge_type, src, dst).await?;
+        match row {
+            Some(view) => crate::parallel_edges::first_of(view),
+            None => Ok(None),
+        }
+    }
+
+    /// The stored `(edge_type, src, dst)` row exactly as written, the
+    /// parallel-relationship property included (the writer's
+    /// read-modify-write input).
+    pub(crate) async fn lookup_edge_row_raw(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+    ) -> Result<Option<EdgeView>> {
         Ok(self
             .batch_edge_point_lookup_via_sst(edge_type, &[(src, dst)], true)
             .await?
             .pop()
             .flatten())
+    }
+
+    /// Every live relationship of type `edge_type` from `src` to `dst`, in
+    /// ordinal order (empty when there is none). Unlike
+    /// [`Self::lookup_edge_via_sst`] this sees parallel relationships.
+    pub async fn lookup_edge_instances_via_sst(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+    ) -> Result<Vec<EdgeView>> {
+        match self.lookup_edge_row_raw(edge_type, src, dst).await? {
+            Some(view) => crate::parallel_edges::expand_views(vec![view]),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Batched [`Self::lookup_edge_instances_via_sst`], aligned with `pairs`.
+    pub async fn batch_lookup_edge_instances_via_sst(
+        &self,
+        edge_type: &str,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<Vec<Vec<EdgeView>>> {
+        let rows = self
+            .batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(match row {
+                Some(view) => crate::parallel_edges::expand_views(vec![view])?,
+                None => Vec::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Whether `edge_type` may hold parallel relationship rows at this
+    /// snapshot; topology-only routes cannot see their multiplicity.
+    pub fn edge_type_has_parallel_rows(&self, edge_type: &str) -> bool {
+        self.manifest.manifest.has_parallel_edges(edge_type)
     }
 
     /// Exact relationship existence probe without decoding property streams.
@@ -6470,8 +6535,18 @@ impl<'mt> Snapshot<'mt> {
         edge_type: &str,
         pairs: &[(NodeId, NodeId)],
     ) -> Result<Vec<Option<EdgeView>>> {
-        self.batch_edge_point_lookup_via_sst(edge_type, pairs, true)
-            .await
+        let rows = self
+            .batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await?;
+        if !self.edge_type_has_parallel_rows(edge_type) {
+            return Ok(rows);
+        }
+        rows.into_iter()
+            .map(|row| match row {
+                Some(view) => crate::parallel_edges::first_of(view),
+                None => Ok(None),
+            })
+            .collect()
     }
 
     /// Existence-only companion to [`Self::batch_lookup_edges_via_sst`].
@@ -6756,6 +6831,7 @@ impl<'mt> Snapshot<'mt> {
                     dst,
                     properties,
                     lsn,
+                    ordinal: 0,
                 }),
             );
         }
@@ -9235,6 +9311,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: *dst,
                         properties: rec.properties,
                         lsn: entry.lsn,
+                        ordinal: 0,
                     })
                 }
             };
@@ -9292,6 +9369,7 @@ impl<'mt> Snapshot<'mt> {
                         dst,
                         properties,
                         lsn: row.lsn,
+                        ordinal: 0,
                     })
                 };
                 if let Some(view) = view.as_ref().filter(|_| retained.active()) {
@@ -9301,7 +9379,11 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        Ok(latest.into_values().filter_map(|(_, v)| v).collect())
+        let edges: Vec<EdgeView> = latest.into_values().filter_map(|(_, v)| v).collect();
+        if self.edge_type_has_parallel_rows(edge_type) {
+            return crate::parallel_edges::expand_views(edges);
+        }
+        Ok(edges)
     }
 
     /// Count the live edges of `edge_type` visible at this snapshot.
@@ -9315,6 +9397,12 @@ impl<'mt> Snapshot<'mt> {
     /// place of `NodeScan + Expand + Aggregate`.
     #[instrument(skip(self), fields(edge_type = edge_type))]
     pub async fn count_edge_type(&self, edge_type: &str) -> Result<u64> {
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // Multiplicity lives in the row properties: count relationships,
+            // not rows.
+            crate::parallel_edges::note_topology_reroute();
+            return Ok(self.scan_edge_type(edge_type).await?.len() as u64);
+        }
         // Steady-state fast path (the 25 TB shape): one compacted forward
         // SST per type. The manifest already carries exact edge and
         // tombstone counts, and every memtable entry is newer than any
@@ -9436,6 +9524,16 @@ impl<'mt> Snapshot<'mt> {
     #[instrument(skip(self), fields(edge_type = edge_type))]
     pub async fn live_edge_pairs(&self, edge_type: &str) -> Result<Vec<(NodeId, NodeId)>> {
         const PAIR_BYTES: usize = 32;
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // One pair per relationship, so path counts keep multiplicity.
+            crate::parallel_edges::note_topology_reroute();
+            return Ok(self
+                .scan_edge_type(edge_type)
+                .await?
+                .into_iter()
+                .map(|edge| (edge.src, edge.dst))
+                .collect());
+        }
         let mut retained = crate::cancel::RetainMeter::new();
         let fwd: Vec<usize> = self
             .manifest
@@ -9800,6 +9898,10 @@ impl<'mt> Snapshot<'mt> {
         key: NodeId,
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
+        if self.edge_type_has_parallel_rows(edge_type) {
+            crate::parallel_edges::note_topology_reroute();
+            return self.edge_lookup_via_sst(edge_type, key, direction).await;
+        }
         if adjacency_enabled() {
             if let Some(cache) = self.adjacency_cache.clone() {
                 return self
@@ -9823,6 +9925,7 @@ impl<'mt> Snapshot<'mt> {
                     dst,
                     properties: BTreeMap::new(),
                     lsn: 0,
+                    ordinal: 0,
                 }
             })
             .collect();
@@ -9878,6 +9981,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: *d,
                         properties: rec.properties,
                         lsn: entry.lsn,
+                        ordinal: 0,
                     })
                 }
             };
@@ -9960,6 +10064,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: dst_id,
                         properties,
                         lsn,
+                        ordinal: 0,
                     })
                 };
                 update_partner_winner(&mut latest, *partner_id, lsn, view);
@@ -9972,6 +10077,11 @@ impl<'mt> Snapshot<'mt> {
             EdgeDirection::Forward => a.dst.cmp(&b.dst),
             EdgeDirection::Inverse => a.src.cmp(&b.src),
         });
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // The sort is stable and expansion keeps a row's relationships
+            // together in ordinal order.
+            edges = crate::parallel_edges::expand_views(edges)?;
+        }
         Ok(EdgeListView { edges })
     }
 
@@ -9990,6 +10100,13 @@ impl<'mt> Snapshot<'mt> {
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
         namidb_core::profile_scope!("Snapshot::edge_lookup_via_csr");
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // The CSR carries one entry per physical row; the property path
+            // sees every relationship of a parallel row.
+            crate::parallel_edges::note_topology_reroute();
+            let _ = cache;
+            return self.edge_lookup_via_sst(edge_type, key, direction).await;
+        }
         let key_bytes = *key.as_bytes();
 
         // 1. Resolve (build on miss) the CSR for this (manifest_version,
@@ -10061,6 +10178,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: *d,
                         properties: rec.properties,
                         lsn: entry.lsn,
+                        ordinal: 0,
                     })
                 }
             };
@@ -10089,6 +10207,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: dst_id,
                         properties: BTreeMap::new(),
                         lsn,
+                        ordinal: 0,
                     })
                 };
                 update_partner_winner(&mut latest, partner_id, lsn, view);
@@ -13220,7 +13339,7 @@ impl<'mt> Snapshot<'mt> {
     /// Open one immutable UUID sidecar through the shared generation-pinned
     /// RAM/NVMe page source. The manifest size, when available, is part of the
     /// integrity envelope rather than merely a cache-accounting hint.
-    async fn pinned_sidecar_source(
+    pub(crate) async fn pinned_sidecar_source(
         &self,
         absolute: &str,
         expected_size: Option<u64>,
@@ -13541,7 +13660,7 @@ fn append_limited_node_batch(
     Ok(examined)
 }
 
-fn optional_accelerator_fallback(error: &Error) -> bool {
+pub(crate) fn optional_accelerator_fallback(error: &Error) -> bool {
     matches!(
         error,
         Error::ObjectStore(

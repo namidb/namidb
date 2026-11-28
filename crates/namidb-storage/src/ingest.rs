@@ -312,6 +312,11 @@ pub struct WriterSession {
     /// O(1) companion to `pending_has_node_mutations()`. Avoids walking the
     /// growing pending history for every overlay/index probe.
     pending_node_mutations: bool,
+    /// Edge types this uncommitted batch wrote a parallel relationship row
+    /// for. The commit records them in the manifest (and raises its format
+    /// stamp) in the same CAS that makes the rows durable; the overlay sees
+    /// them at once. See [`crate::parallel_edges`].
+    pending_parallel_types: std::collections::BTreeSet<String>,
     /// CSR adjacency cache shared across every `Snapshot` this writer
     /// emits (RFC-018). By default the PROCESS-WIDE shared instance
     /// ([`crate::adjacency::shared_adjacency_cache`], keys embed the
@@ -1140,6 +1145,7 @@ impl WriterSession {
             pending_payloads: Vec::new(),
             staged_memtable: Memtable::new(),
             pending_node_mutations: false,
+            pending_parallel_types: std::collections::BTreeSet::new(),
             adjacency_cache,
             node_cache,
             sst_cache,
@@ -2090,6 +2096,7 @@ impl WriterSession {
                     dst,
                     properties: record.properties,
                     lsn: entry.lsn,
+                    ordinal: 0,
                 }))
             }
         }
@@ -2184,6 +2191,7 @@ impl WriterSession {
         self.pending_payloads.clear();
         self.staged_memtable = Memtable::new();
         self.pending_node_mutations = false;
+        self.pending_parallel_types.clear();
         // The unique-value index journals the pre-batch tuple for every
         // touched node. Restore those entries instead of dropping the whole
         // committed index: a timeout after a large write must not make the
@@ -2318,6 +2326,9 @@ impl WriterSession {
         // dict is a superset, so committed labels still resolve.
         let mut current = self.current.clone();
         current.manifest.label_dict = self.label_dict.clone();
+        for edge_type in &self.pending_parallel_types {
+            current.manifest.mark_parallel_edges(edge_type);
+        }
         let mut snap = Snapshot::new(
             current,
             &self.published_memtable,
@@ -2501,6 +2512,238 @@ impl WriterSession {
         };
         self.append_pending(entry, MemOp::Tombstone, lsn, key)?;
         Ok(lsn)
+    }
+
+    // ── Parallel relationships (3.6, see `crate::parallel_edges`) ──────────
+
+    /// Whether `edge_type` may already hold parallel relationship rows, in
+    /// the committed manifest or in this uncommitted batch.
+    pub fn edge_type_has_parallel_rows(&self, edge_type: &str) -> bool {
+        self.current.manifest.has_parallel_edges(edge_type)
+            || self.pending_parallel_types.contains(edge_type)
+    }
+
+    /// The stored row for `(edge_type, src, dst)` as committed + staged,
+    /// reserved property included. `staged_only` skips the committed
+    /// SSTs/memtable: the caller proved no committed row can exist (an
+    /// endpoint was created by this batch).
+    async fn edge_row_for_write(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+        staged_only: bool,
+    ) -> Result<Option<(BTreeMap<String, Value>, u64)>> {
+        if staged_only {
+            let key = MemKey::Edge {
+                edge_type: edge_type.to_string(),
+                src,
+                dst,
+            };
+            return match self.staged_memtable.get(&key).map(|entry| &entry.op) {
+                Some(MemOp::Upsert(payload)) => {
+                    let record = EdgeWriteRecord::decode(payload)?;
+                    Ok(Some((record.properties, record.schema_version)))
+                }
+                Some(MemOp::Tombstone) | None => Ok(None),
+            };
+        }
+        let snapshot = self.overlay_snapshot();
+        Ok(snapshot
+            .lookup_edge_row_raw(edge_type, src, dst)
+            .await?
+            .map(|view| (view.properties, 1)))
+    }
+
+    /// Stage a full physical row, or a tombstone once no relationship is left.
+    fn put_edge_row(
+        &mut self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+        row: crate::parallel_edges::ParallelRow,
+        schema_version: u64,
+    ) -> Result<u64> {
+        let parallel = row.is_parallel();
+        match row.into_properties() {
+            None => self.tombstone_edge(edge_type.to_string(), src, dst),
+            Some(properties) => {
+                if parallel {
+                    self.pending_parallel_types.insert(edge_type.to_string());
+                }
+                self.upsert_edge(
+                    edge_type.to_string(),
+                    src,
+                    dst,
+                    &EdgeWriteRecord {
+                        properties,
+                        schema_version,
+                    },
+                )
+            }
+        }
+    }
+
+    fn reject_reserved_edge_properties(record: &EdgeWriteRecord) -> Result<()> {
+        if record
+            .properties
+            .keys()
+            .any(|name| crate::parallel_edges::is_reserved_property(name))
+        {
+            return Err(Error::precondition(format!(
+                "relationship property name `{}` is reserved",
+                crate::parallel_edges::PARALLEL_PROPERTY
+            )));
+        }
+        Ok(())
+    }
+
+    /// `CREATE` one relationship. Returns `(lsn, ordinal)`.
+    ///
+    /// With parallel relationships on ([`crate::parallel_edges::enabled`],
+    /// the default) an existing relationship of the same type between the
+    /// same nodes is kept and the new one gets the next ordinal of the pair.
+    /// With them off this is [`Self::upsert_edge`] (the 3.5.5 replace).
+    /// `endpoint_created_in_batch`: an endpoint was created by this batch, so
+    /// only staged rows can exist for the pair and the committed point lookup
+    /// is skipped (bulk ingest of new nodes pays nothing extra).
+    pub async fn create_edge(
+        &mut self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+        record: &EdgeWriteRecord,
+        endpoint_created_in_batch: bool,
+    ) -> Result<(u64, u32)> {
+        Self::reject_reserved_edge_properties(record)?;
+        if !crate::parallel_edges::enabled() {
+            return Ok((
+                self.upsert_edge(edge_type.to_string(), src, dst, record)?,
+                0,
+            ));
+        }
+        let existing = self
+            .edge_row_for_write(edge_type, src, dst, endpoint_created_in_batch)
+            .await?;
+        let Some((properties, schema_version)) = existing else {
+            crate::parallel_edges::note_create(false);
+            return Ok((
+                self.upsert_edge(edge_type.to_string(), src, dst, record)?,
+                0,
+            ));
+        };
+        let mut row = crate::parallel_edges::ParallelRow::from_properties(properties)?;
+        let cap = crate::parallel_edges::max_per_pair();
+        if row.len() >= cap {
+            return Err(Error::precondition(format!(
+                "relationship limit reached: {cap} `{edge_type}` relationships already link \
+                 these two nodes (NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR)"
+            )));
+        }
+        if row.is_empty() {
+            // Unreachable for a live row; treat as a fresh pair.
+            return Ok((
+                self.upsert_edge(edge_type.to_string(), src, dst, record)?,
+                0,
+            ));
+        }
+        let ordinal = row.push(record.properties.clone())?;
+        crate::parallel_edges::note_create(true);
+        let lsn = self.put_edge_row(
+            edge_type,
+            src,
+            dst,
+            row,
+            schema_version.max(record.schema_version),
+        )?;
+        Ok((lsn, ordinal))
+    }
+
+    /// Replace the properties of relationship `ordinal` of the pair (`SET`,
+    /// `REMOVE`, `MERGE ... ON MATCH SET`), keeping every other relationship
+    /// of the pair. For an edge type that never held parallel rows this is
+    /// exactly [`Self::upsert_edge`].
+    pub async fn update_edge_instance(
+        &mut self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+        ordinal: u32,
+        record: &EdgeWriteRecord,
+    ) -> Result<u64> {
+        Self::reject_reserved_edge_properties(record)?;
+        if ordinal == 0 && !self.edge_type_has_parallel_rows(edge_type) {
+            return self.upsert_edge(edge_type.to_string(), src, dst, record);
+        }
+        let existing = self.edge_row_for_write(edge_type, src, dst, false).await?;
+        let Some((properties, schema_version)) = existing else {
+            if ordinal == 0 {
+                return self.upsert_edge(edge_type.to_string(), src, dst, record);
+            }
+            return Err(Error::precondition(
+                "the relationship was deleted earlier in this transaction",
+            ));
+        };
+        let mut row = crate::parallel_edges::ParallelRow::from_properties(properties)?;
+        if !row.set(ordinal, record.properties.clone()) {
+            return Err(Error::precondition(
+                "the relationship was deleted earlier in this transaction",
+            ));
+        }
+        self.put_edge_row(
+            edge_type,
+            src,
+            dst,
+            row,
+            schema_version.max(record.schema_version),
+        )
+    }
+
+    /// `DELETE r`: remove exactly relationship `ordinal` of the pair. Returns
+    /// whether it was live. For an edge type that never held parallel rows
+    /// this is exactly [`Self::tombstone_edge`].
+    pub async fn delete_edge_instance(
+        &mut self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+        ordinal: u32,
+    ) -> Result<bool> {
+        if !self.edge_type_has_parallel_rows(edge_type) {
+            self.tombstone_edge(edge_type.to_string(), src, dst)?;
+            return Ok(true);
+        }
+        let existing = self.edge_row_for_write(edge_type, src, dst, false).await?;
+        let Some((properties, schema_version)) = existing else {
+            return Ok(false);
+        };
+        let mut row = crate::parallel_edges::ParallelRow::from_properties(properties)?;
+        if !row.remove(ordinal) {
+            return Ok(false);
+        }
+        self.put_edge_row(edge_type, src, dst, row, schema_version)?;
+        Ok(true)
+    }
+
+    /// [`Self::staged_edge`] for one relationship of the pair.
+    pub fn staged_edge_instance(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+        ordinal: u32,
+    ) -> Result<StagedValue<EdgeView>> {
+        match self.staged_edge(edge_type, src, dst)? {
+            StagedValue::Upsert(view) => {
+                let mut out = Vec::new();
+                crate::parallel_edges::expand_into(view, &mut out)?;
+                Ok(match out.into_iter().find(|v| v.ordinal == ordinal) {
+                    Some(view) => StagedValue::Upsert(view),
+                    None => StagedValue::Tombstone,
+                })
+            }
+            other => Ok(other),
+        }
     }
 
     /// Durability boundary: seal the pending batch into a WAL segment,
@@ -2774,6 +3017,7 @@ impl WriterSession {
         }
         self.staged_memtable = Memtable::new();
         self.pending_node_mutations = false;
+        self.pending_parallel_types.clear();
         self.pending = WalSegment::new(committed_seq.saturating_add(1));
         self.durable_lsn = self.durable_lsn.max(last_lsn);
 
@@ -2862,6 +3106,11 @@ impl WriterSession {
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         // Persist any label names interned since the last commit.
         next.label_dict = self.label_dict.clone();
+        // Parallel relationship rows in this batch: flag their types and
+        // raise the format stamp in the same commit (see parallel_edges).
+        for edge_type in &self.pending_parallel_types {
+            next.mark_parallel_edges(edge_type);
+        }
         next.wal_segments.push(WalSegmentDescriptor {
             seq,
             path: segment_path.as_ref().to_string(),
@@ -4588,6 +4837,95 @@ impl WriterSession {
             properties: properties.to_vec(),
         });
         self.commit_schema_ddl(schema).await
+    }
+
+    /// `CREATE INDEX [name] [IF NOT EXISTS] FOR ()-[r:T]-() ON (r.p)`.
+    ///
+    /// Records the index in the manifest (raising its format stamp to
+    /// [`crate::rel_index::REL_INDEX_MIN_FORMAT`], so a 3.5.x binary refuses
+    /// the namespace) and returns the committed version. Flushes and
+    /// compactions build the posting sidecars from then on; forward edge SSTs
+    /// that predate the index are rewritten by the next compaction, and until
+    /// then lookups on the type decline to the scan.
+    pub async fn create_relationship_index_named(
+        &mut self,
+        name: Option<&str>,
+        edge_type: &str,
+        property: &str,
+        if_not_exists: bool,
+    ) -> Result<u64> {
+        self.fence.assert_alive(self.current.manifest.epoch)?;
+        if crate::parallel_edges::is_reserved_property(property) {
+            return Err(Error::precondition(format!(
+                "relationship property `{property}` is reserved"
+            )));
+        }
+        if let Some(existing) = self
+            .current
+            .manifest
+            .relationship_index(edge_type, property)
+        {
+            if if_not_exists {
+                return Ok(self.current.manifest.version);
+            }
+            return Err(Error::precondition(format!(
+                "index `{}` on ()-[:{edge_type}]-() ({property}) already exists",
+                existing.name
+            )));
+        }
+        let name = name
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::rel_index::default_name(edge_type, property));
+        let manifest = &self.current.manifest;
+        if manifest
+            .relationship_indexes
+            .iter()
+            .any(|index| index.name == name)
+            || manifest.schema.indexes.iter().any(|index| index.name == name)
+        {
+            return Err(Error::precondition(format!(
+                "an index named `{name}` already exists"
+            )));
+        }
+        let mut next = self.current.manifest.next_version(self.fence.writer_id);
+        next.relationship_indexes
+            .push(crate::manifest::RelationshipIndexDescriptor {
+                name,
+                edge_type: edge_type.to_string(),
+                property: property.to_string(),
+            });
+        next.require_format(crate::rel_index::REL_INDEX_MIN_FORMAT);
+        self.commit_manifest_metadata(next).await
+    }
+
+    /// `DROP INDEX name` for a relationship index: `Ok(None)` when no
+    /// relationship index has that name (the caller tries the other kinds).
+    /// The sidecars already written stay until their SSTs are compacted.
+    pub async fn drop_relationship_index(&mut self, name: &str) -> Result<Option<u64>> {
+        self.fence.assert_alive(self.current.manifest.epoch)?;
+        if !self
+            .current
+            .manifest
+            .relationship_indexes
+            .iter()
+            .any(|index| index.name == name)
+        {
+            return Ok(None);
+        }
+        let mut next = self.current.manifest.next_version(self.fence.writer_id);
+        next.relationship_indexes.retain(|index| index.name != name);
+        self.commit_manifest_metadata(next).await.map(Some)
+    }
+
+    async fn commit_manifest_metadata(&mut self, next: crate::manifest::Manifest) -> Result<u64> {
+        let committed = self
+            .manifest_store
+            .commit(&self.fence, &self.current, next)
+            .await?;
+        let version = committed.manifest.version;
+        self.current = committed;
+        self.refresh_published();
+        Ok(version)
     }
 
     /// Test-only: commit `schema` directly WITHOUT retiring signature-stale

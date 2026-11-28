@@ -235,7 +235,7 @@ fn node_to_bolt_owned(n: NodeValue, mode: ElementIdMode) -> Value {
 }
 
 fn rel_to_bolt(r: &RelValue, mode: ElementIdMode) -> Value {
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let (start_id, start_element_id) = uuid_to_bolt_ids(r.src.0);
     let (end_id, end_element_id) = uuid_to_bolt_ids(r.dst.0);
     let properties: BTreeMap<String, Value> = r
@@ -257,7 +257,7 @@ fn rel_to_bolt(r: &RelValue, mode: ElementIdMode) -> Value {
 }
 
 fn rel_to_bolt_owned(r: RelValue, mode: ElementIdMode) -> Value {
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let (start_id, start_element_id) = uuid_to_bolt_ids(r.src.0);
     let (end_id, end_element_id) = uuid_to_bolt_ids(r.dst.0);
     let properties = r
@@ -414,7 +414,7 @@ fn path_to_bolt_owned(items: Vec<RuntimeValue>, mode: ElementIdMode) -> Value {
 fn unbound_rel(r: &RelValue, mode: ElementIdMode) -> Value {
     // UnboundRelationship struct tag 0x72, v5 layout:
     //   { id, type, properties, element_id }
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let mut fields = vec![
         Value::Int(id),
         Value::String(r.edge_type.clone()),
@@ -435,7 +435,7 @@ fn unbound_rel(r: &RelValue, mode: ElementIdMode) -> Value {
 }
 
 fn unbound_rel_owned(r: RelValue, mode: ElementIdMode) -> Value {
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let mut fields = vec![
         Value::Int(id),
         Value::String(r.edge_type),
@@ -652,14 +652,25 @@ fn synthetic_edge_id(
     src: &namidb_core::id::NodeId,
     dst: &namidb_core::id::NodeId,
     edge_type: &str,
+    ordinal: u32,
 ) -> (i64, String) {
     use xxhash_rust::xxh3::xxh3_64;
-    let mut buf = Vec::with_capacity(16 + 16 + edge_type.len());
+    let mut buf = Vec::with_capacity(16 + 16 + edge_type.len() + 5);
     buf.extend_from_slice(src.as_bytes());
     buf.extend_from_slice(dst.as_bytes());
     buf.extend_from_slice(edge_type.as_bytes());
+    // A parallel relationship (ordinal > 0) gets its own id; the first of a
+    // pair keeps the 3.5.5 id and element id.
+    if ordinal != 0 {
+        buf.push(b'#');
+        buf.extend_from_slice(&ordinal.to_le_bytes());
+    }
     let h = xxh3_64(&buf) as i64;
-    let element_id = format!("{}-{}->{}", edge_type, src.0, dst.0);
+    let element_id = if ordinal == 0 {
+        format!("{}-{}->{}", edge_type, src.0, dst.0)
+    } else {
+        format!("{}-{}->{}#{}", edge_type, src.0, dst.0, ordinal)
+    };
     (h, element_id)
 }
 
@@ -925,6 +936,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            ordinal: 0,
         };
 
         let cases = vec![

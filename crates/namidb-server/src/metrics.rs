@@ -1240,6 +1240,7 @@ impl Metrics {
             );
         }
         render_memory_bound_counters(&mut out);
+        render_fedge_counters(&mut out);
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -2663,6 +2664,42 @@ fn render_graph_routes(out: &mut String) {
         out,
         "namidb_existence_proof_total{{kind=\"point_id\"}} {point_ids}"
     );
+}
+
+// 3.6 fedge
+fn render_fedge_counters(out: &mut String) {
+    use std::fmt::Write as _;
+    let (first, parallel, reroutes) = namidb_storage::parallel_edges::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_relationship_create_total Relationships created as the first of their \
+         (type, src, dst) pair (first) or next to an existing one (parallel)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_relationship_create_total counter");
+    for (kind, value) in [("first", first), ("parallel", parallel)] {
+        let _ = writeln!(out, "namidb_relationship_create_total{{kind=\"{kind}\"}} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_parallel_edge_reroute_total Topology-only reads of a type holding \
+         parallel relationships served from the edge rows instead."
+    );
+    let _ = writeln!(out, "# TYPE namidb_parallel_edge_reroute_total counter");
+    let _ = writeln!(out, "namidb_parallel_edge_reroute_total {reroutes}");
+    let (served, declined, built) = namidb_storage::rel_index::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_relationship_index_total Relationship-index lookups served (served) or \
+         declined to the scan (declined), and sidecars built (sidecar_built)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_relationship_index_total counter");
+    for (event, value) in [
+        ("served", served),
+        ("declined", declined),
+        ("sidecar_built", built),
+    ] {
+        let _ = writeln!(out, "namidb_relationship_index_total{{event=\"{event}\"}} {value}");
+    }
 }
 
 /// Counters of the bounded-memory maintenance and write paths (3.5.5).

@@ -39,6 +39,8 @@ pub struct StatsCatalog {
     /// composite-lookup rewrite matches a scan's equality conjuncts against
     /// these member lists (declaration order is the tuple key layout).
     composite_indexes: Vec<namidb_core::schema::IndexDef>,
+    /// Declared relationship-property indexes as `(edge_type, property)`.
+    relationship_indexes: Vec<(String, String)>,
 }
 
 /// Per-label aggregate stats.
@@ -123,7 +125,25 @@ impl StatsCatalog {
             total_edges: 0,
             vector_indexes: Vec::new(),
             composite_indexes: Vec::new(),
+            relationship_indexes: Vec::new(),
         }
+    }
+
+    /// Declare relationship indexes on a hand-built catalog (unit tests).
+    #[doc(hidden)]
+    pub fn with_relationship_indexes(mut self, indexes: &[(&str, &str)]) -> Self {
+        self.relationship_indexes = indexes
+            .iter()
+            .map(|(t, p)| ((*t).to_string(), (*p).to_string()))
+            .collect();
+        self
+    }
+
+    /// Whether `CREATE INDEX FOR ()-[r:edge_type]-() ON (r.property)` exists.
+    pub fn has_relationship_index(&self, edge_type: &str, property: &str) -> bool {
+        self.relationship_indexes
+            .iter()
+            .any(|(t, p)| t == edge_type && p == property)
     }
 
     /// Declare composite indexes on a hand-built catalog. Unit tests use
@@ -281,6 +301,11 @@ impl StatsCatalog {
             total_edges,
             vector_indexes: m.vector_indexes.clone(),
             composite_indexes: m.schema.indexes.clone(),
+            relationship_indexes: m
+                .relationship_indexes
+                .iter()
+                .map(|index| (index.edge_type.clone(), index.property.clone()))
+                .collect(),
         }
     }
 
@@ -790,6 +815,8 @@ mod tests {
             search_index_builds: Vec::new(),
             search_lsm: Vec::new(),
             storage_format: None,
+            parallel_edge_types: Vec::new(),
+            relationship_indexes: Vec::new(),
         };
         let cat = StatsCatalog::from_manifest(&m);
         let p = cat.label("Person").expect("Person seeded");
@@ -837,6 +864,8 @@ mod tests {
             search_index_builds: Vec::new(),
             search_lsm: Vec::new(),
             storage_format: None,
+            parallel_edge_types: Vec::new(),
+            relationship_indexes: Vec::new(),
         };
         let cat = StatsCatalog::from_manifest(&m);
         let p = cat.label("Person").unwrap();
@@ -895,6 +924,8 @@ mod tests {
             search_index_builds: Vec::new(),
             search_lsm: Vec::new(),
             storage_format: None,
+            parallel_edge_types: Vec::new(),
+            relationship_indexes: Vec::new(),
         };
         let cat = StatsCatalog::from_manifest(&m);
         let k = cat.edge_type("KNOWS").unwrap();
@@ -931,6 +962,8 @@ mod tests {
             search_index_builds: Vec::new(),
             search_lsm: Vec::new(),
             storage_format: None,
+            parallel_edge_types: Vec::new(),
+            relationship_indexes: Vec::new(),
         };
         let cat = StatsCatalog::from_manifest(&m);
         let u = cat.label("Unknown").unwrap();
@@ -962,6 +995,8 @@ mod tests {
             search_index_builds: Vec::new(),
             search_lsm: Vec::new(),
             storage_format: None,
+            parallel_edge_types: Vec::new(),
+            relationship_indexes: Vec::new(),
         };
         let cat = StatsCatalog::from_manifest(&m);
         let names: Vec<_> = cat.label_names().collect();
