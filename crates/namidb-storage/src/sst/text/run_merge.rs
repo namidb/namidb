@@ -68,6 +68,130 @@ impl MergeBudget {
     }
 }
 
+/// Smallest ranged GET a remote run reader issues.
+pub(crate) const MIN_REMOTE_WINDOW_BYTES: usize = 4 * 1024;
+
+/// A sorted run that lives in the object store (a checkpointed build chunk,
+/// see [`crate::search_build`]): read back with sequential ranged GETs
+/// instead of from a local spool file.
+#[derive(Clone)]
+pub(crate) struct RemoteRun {
+    pub(crate) store: std::sync::Arc<dyn object_store::ObjectStore>,
+    pub(crate) path: object_store::path::Path,
+    pub(crate) len: u64,
+    pub(crate) handle: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for RemoteRun {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteRun")
+            .field("path", &self.path)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl RemoteRun {
+    /// A blocking sequential reader holding at most two windows of
+    /// `window_bytes` (the one being consumed and the next, prefetched).
+    pub(crate) fn reader(&self, window_bytes: usize) -> RemoteRunReader {
+        RemoteRunReader {
+            run: self.clone(),
+            window: window_bytes.max(MIN_REMOTE_WINDOW_BYTES) as u64,
+            next_offset: 0,
+            current: bytes::Bytes::new(),
+            position: 0,
+            pending: None,
+        }
+    }
+}
+
+type PendingWindow = (
+    std::ops::Range<u64>,
+    tokio::task::JoinHandle<object_store::Result<bytes::Bytes>>,
+);
+
+/// [`std::io::Read`] over a [`RemoteRun`], for a blocking merge thread. Each
+/// refill waits for the window fetched in the background and starts the next,
+/// so the merge overlaps its CPU with the store's latency.
+pub(crate) struct RemoteRunReader {
+    run: RemoteRun,
+    window: u64,
+    next_offset: u64,
+    current: bytes::Bytes,
+    position: usize,
+    pending: Option<PendingWindow>,
+}
+
+impl RemoteRunReader {
+    fn spawn_next(&mut self) {
+        if self.pending.is_some() || self.next_offset >= self.run.len {
+            return;
+        }
+        let end = self
+            .next_offset
+            .saturating_add(self.window)
+            .min(self.run.len);
+        let range = self.next_offset..end;
+        self.next_offset = end;
+        let store = self.run.store.clone();
+        let path = self.run.path.clone();
+        let fetch = range.clone();
+        let task = self.run.handle.spawn(async move {
+            object_store::ObjectStoreExt::get_range(store.as_ref(), &path, fetch).await
+        });
+        self.pending = Some((range, task));
+    }
+
+    /// Load the next window; `false` at the end of the object.
+    fn refill(&mut self) -> std::io::Result<bool> {
+        self.spawn_next();
+        let Some((range, task)) = self.pending.take() else {
+            return Ok(false);
+        };
+        let handle = self.run.handle.clone();
+        let fetched = crate::background::idle(|| handle.block_on(task))
+            .map_err(|error| std::io::Error::other(format!("remote run fetch task: {error}")))?
+            // Keep the store error as the source: a caller tells a missing
+            // chunk (stale checkpoint) from a transient failure by it.
+            .map_err(std::io::Error::other)?;
+        if fetched.len() as u64 != range.end - range.start {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("remote run {} returned a short range", self.run.path),
+            ));
+        }
+        self.current = fetched;
+        self.position = 0;
+        self.spawn_next();
+        Ok(true)
+    }
+}
+
+impl std::io::Read for RemoteRunReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.position == self.current.len() && !self.refill()? {
+            return Ok(0);
+        }
+        let take = buf.len().min(self.current.len() - self.position);
+        buf[..take].copy_from_slice(&self.current[self.position..self.position + take]);
+        self.position += take;
+        Ok(take)
+    }
+}
+
+impl Drop for RemoteRunReader {
+    fn drop(&mut self) {
+        if let Some((_, task)) = self.pending.take() {
+            task.abort();
+        }
+    }
+}
+
 /// Remove the `count` shortest runs from `runs` (ties keep spill order).
 pub(super) fn take_smallest<R>(runs: &mut Vec<R>, count: usize, len: impl Fn(&R) -> u64) -> Vec<R> {
     runs.sort_by_key(|run| len(run));
@@ -208,6 +332,56 @@ mod tests {
         assert_eq!(tiny.fan_in(), 2);
         assert_eq!(tiny.reader_buffer_bytes(2), MIN_MERGE_READER_BUFFER_BYTES);
         assert_eq!(tiny.next_group(3), Some(2));
+    }
+
+    #[test]
+    fn remote_reader_streams_every_byte_across_windows() {
+        use std::io::Read;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let body = (0..100_003u32)
+            .map(|value| (value % 251) as u8)
+            .collect::<Vec<_>>();
+        let path = object_store::path::Path::from("b/run");
+        runtime
+            .block_on(object_store::ObjectStoreExt::put(
+                store.as_ref(),
+                &path,
+                object_store::PutPayload::from(body.clone()),
+            ))
+            .unwrap();
+        for window in [1usize, 4096, 7919, 1 << 20] {
+            let run = RemoteRun {
+                store: store.clone(),
+                path: path.clone(),
+                len: body.len() as u64,
+                handle: runtime.handle().clone(),
+            };
+            let mut reader = run.reader(window);
+            let mut read = Vec::new();
+            let mut chunk = vec![0u8; 3001];
+            loop {
+                let got = reader.read(&mut chunk).unwrap();
+                if got == 0 {
+                    break;
+                }
+                read.extend_from_slice(&chunk[..got]);
+            }
+            assert_eq!(read, body, "window {window}");
+        }
+        // A missing object surfaces as an I/O error, not a short stream.
+        let missing = RemoteRun {
+            store,
+            path: object_store::path::Path::from("b/missing"),
+            len: 10,
+            handle: runtime.handle().clone(),
+        };
+        assert!(missing.reader(4096).read(&mut [0u8; 4]).is_err());
     }
 
     #[test]

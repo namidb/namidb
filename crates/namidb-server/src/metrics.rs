@@ -1365,7 +1365,85 @@ impl Metrics {
         render_graph_routes(&mut out);
         // 3.6 v1
         render_vector_core(&mut out);
+        // 3.6 t2
+        render_search_build(&mut out);
         out
+    }
+}
+
+/// Resumable index build counters from [`namidb_storage::search_build`].
+pub(crate) fn render_search_build(out: &mut String) {
+    use namidb_storage::search_build::{counters, BuildKind};
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_build_checkpoints_total Durable checkpoints of node-corpus index \
+         builds, by outcome (failed: skipped, the build went on)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_build_checkpoints_total counter");
+    for kind in BuildKind::ALL {
+        let c = counters(kind);
+        let _ = writeln!(
+            out,
+            "namidb_search_build_checkpoints_total{{kind=\"{}\",outcome=\"written\"}} {}",
+            kind.label(),
+            c.checkpoints_written
+        );
+        let _ = writeln!(
+            out,
+            "namidb_search_build_checkpoints_total{{kind=\"{}\",outcome=\"failed\"}} {}",
+            kind.label(),
+            c.checkpoints_failed
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_build_checkpoint_bytes Bytes named by the checkpoints written."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_build_checkpoint_bytes counter");
+    for kind in BuildKind::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_search_build_checkpoint_bytes{{kind=\"{}\"}} {}",
+            kind.label(),
+            counters(kind).checkpoint_bytes
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_build_resumes_total Checkpointed index builds found at start, by \
+         outcome."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_build_resumes_total counter");
+    for kind in BuildKind::ALL {
+        let c = counters(kind);
+        for (outcome, value) in [
+            ("resumed", c.resumed),
+            ("discarded", c.discarded),
+            ("crashloop", c.crashloop),
+        ] {
+            let _ = writeln!(
+                out,
+                "namidb_search_build_resumes_total{{kind=\"{}\",outcome=\"{outcome}\"}} {value}",
+                kind.label()
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_build_jobs_completed_total Checkpointed index builds installed."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_search_build_jobs_completed_total counter"
+    );
+    for kind in BuildKind::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_search_build_jobs_completed_total{{kind=\"{}\"}} {}",
+            kind.label(),
+            counters(kind).completed
+        );
     }
 }
 
