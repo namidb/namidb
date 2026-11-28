@@ -245,13 +245,20 @@ async fn value_functions_table() {
             Ok(v) => {
                 let got = show(&v);
                 if got != *expected {
-                    failures.push(format!("{expr}\n    expected {expected}\n    got      {got}"));
+                    failures.push(format!(
+                        "{expr}\n    expected {expected}\n    got      {got}"
+                    ));
                 }
             }
             Err(e) => failures.push(format!("{expr}\n    error {e}")),
         }
     }
-    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[tokio::test]
@@ -264,15 +271,22 @@ async fn geographic_distance_is_haversine_metres() {
     )
     .await
     .unwrap();
-    let RuntimeValue::Float(d) = v else { panic!("{v:?}") };
-    assert!((d - 6_378_140.0 * std::f64::consts::PI / 180.0).abs() < 1e-6, "{d}");
+    let RuntimeValue::Float(d) = v else {
+        panic!("{v:?}")
+    };
+    assert!(
+        (d - 6_378_140.0 * std::f64::consts::PI / 180.0).abs() < 1e-6,
+        "{d}"
+    );
     let v = eval(
         &w,
         "point.distance(point({longitude: 12.78, latitude: 56.7}), point({longitude: 12.79, latitude: 56.71}))",
     )
     .await
     .unwrap();
-    let RuntimeValue::Float(d) = v else { panic!("{v:?}") };
+    let RuntimeValue::Float(d) = v else {
+        panic!("{v:?}")
+    };
     assert!((d - 1269.89).abs() < 0.05, "{d}");
 }
 
@@ -305,12 +319,16 @@ async fn stored_values_read_back_in_their_storable_forms() {
     let plan = lower(
         &parse(
             "CREATE (n:Item {d: duration('P1DT2H'), t: time('10:00+01:00'), \
-             p: point({x: 1, y: 2}), day: date('2026-11-25')})",
+             p: point({x: 1, y: 2}), day: date('2026-11-25')}) RETURN n.d AS d, n.p.srid AS srid",
         )
         .unwrap(),
     )
     .unwrap();
-    execute_write(&plan, &mut w, &Params::new()).await.unwrap();
+    let created = execute_write(&plan, &mut w, &Params::new()).await.unwrap();
+    // CREATE ... RETURN shows the stored form, exactly what a later MATCH reads.
+    assert_eq!(created.rows.len(), 1);
+    assert_eq!(show(created.rows[0].bindings.get("d").unwrap()), "P1DT2H");
+    assert_eq!(show(created.rows[0].bindings.get("srid").unwrap()), "7203");
     let query = "MATCH (n:Item) RETURN n.d AS d, n.t AS t, n.p.x AS px, \
                  date('2026-01-01') + duration(n.d) AS shifted, \
                  time(n.t).hour AS hour, \

@@ -336,7 +336,8 @@ fn duration_from_map(
                 ))
             }
         };
-        acc.add(unit, num).ok_or_else(|| overflow("duration()", span))?;
+        acc.add(unit, num)
+            .ok_or_else(|| overflow("duration()", span))?;
     }
     acc.finish()
         .map(|d| RuntimeValue::Duration(Box::new(d)))
@@ -549,10 +550,12 @@ pub fn parse_date_str(text: &str) -> Option<NaiveDate> {
             b'+' | b'-' => (&s[..1], &s[1..]),
             _ => ("", s),
         };
-        if body.len() < 4 || !digits_only(&body[..4]) {
+        // `get` keeps a multi-byte character from splitting the slice.
+        let (head, tail) = (body.get(..4)?, body.get(4..)?);
+        if !digits_only(head) {
             return None;
         }
-        (format!("{sign}{}", &body[..4]), &body[4..])
+        (format!("{sign}{head}"), tail)
     } else {
         return None;
     };
@@ -592,11 +595,9 @@ pub fn parse_date_str(text: &str) -> Option<NaiveDate> {
     match (compact.len(), rest.contains('-')) {
         (2, _) => NaiveDate::from_ymd_opt(year, compact.parse().ok()?, 1),
         (3, _) => NaiveDate::from_yo_opt(year, compact.parse().ok()?),
-        (4, _) => NaiveDate::from_ymd_opt(
-            year,
-            compact[..2].parse().ok()?,
-            compact[2..].parse().ok()?,
-        ),
+        (4, _) => {
+            NaiveDate::from_ymd_opt(year, compact[..2].parse().ok()?, compact[2..].parse().ok()?)
+        }
         _ => None,
     }
 }
@@ -710,13 +711,21 @@ fn now_micros() -> i64 {
 
 // ───────────────────────────── constructors ─────────────────────────────
 
-fn want_i64(map: &BTreeMap<String, RuntimeValue>, key: &str, what: &str, span: SourceSpan) -> Result<Option<i64>, EvalError> {
+fn want_i64(
+    map: &BTreeMap<String, RuntimeValue>,
+    key: &str,
+    what: &str,
+    span: SourceSpan,
+) -> Result<Option<i64>, EvalError> {
     match map.get(key) {
         None | Some(RuntimeValue::Null) => Ok(None),
         Some(RuntimeValue::Integer(n)) => Ok(Some(*n)),
         Some(RuntimeValue::Float(f)) if f.fract() == 0.0 && f.is_finite() => Ok(Some(*f as i64)),
         Some(other) => Err(EvalError::new(
-            format!("{what}: `{key}` must be an integer, got {}", other.type_name()),
+            format!(
+                "{what}: `{key}` must be an integer, got {}",
+                other.type_name()
+            ),
             span,
         )),
     }
@@ -728,6 +737,14 @@ fn lower_keys(map: &BTreeMap<String, RuntimeValue>) -> BTreeMap<String, RuntimeV
         .collect()
 }
 
+/// `ms`, `us`, `ns` fields as nanoseconds, saturating (user input may be
+/// arbitrarily large; the callers range-check or overflow-check the result).
+fn sub_second_nanos(ms: i64, us: i64, ns: i64) -> i64 {
+    ms.saturating_mul(1_000_000)
+        .saturating_add(us.saturating_mul(1_000))
+        .saturating_add(ns)
+}
+
 fn check_keys(
     map: &BTreeMap<String, RuntimeValue>,
     allowed: &[&str],
@@ -736,7 +753,10 @@ fn check_keys(
 ) -> Result<(), EvalError> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(EvalError::new(format!("{what}: unknown field `{key}`"), span));
+            return Err(EvalError::new(
+                format!("{what}: unknown field `{key}`"),
+                span,
+            ));
         }
     }
     Ok(())
@@ -833,9 +853,7 @@ fn time_part_from_map(
     let second = get("second")?.unwrap_or(base_secs % 60);
     let sub = match (get("millisecond")?, get("microsecond")?, get("nanosecond")?) {
         (None, None, None) => base % NANOS_PER_SECOND,
-        (ms, us, ns) => {
-            ms.unwrap_or(0) * 1_000_000 + us.unwrap_or(0) * 1_000 + ns.unwrap_or(0)
-        }
+        (ms, us, ns) => sub_second_nanos(ms.unwrap_or(0), us.unwrap_or(0), ns.unwrap_or(0)),
     };
     if !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
@@ -863,41 +881,64 @@ fn timezone_from_map(
             )
         }),
         Some(other) => Err(EvalError::new(
-            format!("{what}: `timezone` must be a string, got {}", other.type_name()),
+            format!(
+                "{what}: `timezone` must be a string, got {}",
+                other.type_name()
+            ),
             span,
         )),
     }
 }
 
-fn base_date(v: Option<&RuntimeValue>, what: &str, span: SourceSpan) -> Result<Option<NaiveDate>, EvalError> {
+fn base_date(
+    v: Option<&RuntimeValue>,
+    what: &str,
+    span: SourceSpan,
+) -> Result<Option<NaiveDate>, EvalError> {
     match v {
         None | Some(RuntimeValue::Null) => Ok(None),
         Some(RuntimeValue::Date(d)) => Ok(date_from_days(*d)),
         Some(RuntimeValue::DateTime(m)) => Ok(ndt_from_micros(*m).map(|n| n.date())),
         Some(other) => Err(EvalError::new(
-            format!("{what}: `date` must be a date or datetime, got {}", other.type_name()),
+            format!(
+                "{what}: `date` must be a date or datetime, got {}",
+                other.type_name()
+            ),
             span,
         )),
     }
 }
 
-fn base_time(v: Option<&RuntimeValue>, what: &str, span: SourceSpan) -> Result<Option<(i64, Option<i32>)>, EvalError> {
+fn base_time(
+    v: Option<&RuntimeValue>,
+    what: &str,
+    span: SourceSpan,
+) -> Result<Option<(i64, Option<i32>)>, EvalError> {
     match v {
         None | Some(RuntimeValue::Null) => Ok(None),
         Some(RuntimeValue::Time { nanos, offset }) => Ok(Some((*nanos, *offset))),
-        Some(RuntimeValue::DateTime(m)) => Ok(ndt_from_micros(*m).map(|n| (nanos_of_day(n.time()), Some(0)))),
+        Some(RuntimeValue::DateTime(m)) => {
+            Ok(ndt_from_micros(*m).map(|n| (nanos_of_day(n.time()), Some(0))))
+        }
         Some(other) => Err(EvalError::new(
-            format!("{what}: `time` must be a time or datetime, got {}", other.type_name()),
+            format!(
+                "{what}: `time` must be a time or datetime, got {}",
+                other.type_name()
+            ),
             span,
         )),
     }
 }
 
 fn nanos_of_day(t: NaiveTime) -> i64 {
-    t.num_seconds_from_midnight() as i64 * NANOS_PER_SECOND + (t.nanosecond() % 1_000_000_000) as i64
+    t.num_seconds_from_midnight() as i64 * NANOS_PER_SECOND
+        + (t.nanosecond() % 1_000_000_000) as i64
 }
 
-fn date_from_map(map: &BTreeMap<String, RuntimeValue>, span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn date_from_map(
+    map: &BTreeMap<String, RuntimeValue>,
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
     let what = "date()";
     let mut allowed: Vec<&str> = DATE_KEYS.to_vec();
     allowed.push("date");
@@ -907,16 +948,33 @@ fn date_from_map(map: &BTreeMap<String, RuntimeValue>, span: SourceSpan) -> Resu
     Ok(RuntimeValue::Date(days_of(date)))
 }
 
-fn datetime_from_map(map: &BTreeMap<String, RuntimeValue>, local: bool, span: SourceSpan) -> Result<RuntimeValue, EvalError> {
-    let what = if local { "localdatetime()" } else { "datetime()" };
+fn datetime_from_map(
+    map: &BTreeMap<String, RuntimeValue>,
+    local: bool,
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
+    let what = if local {
+        "localdatetime()"
+    } else {
+        "datetime()"
+    };
     let mut allowed: Vec<&str> = DATE_KEYS.iter().chain(TIME_KEYS).copied().collect();
-    allowed.extend(["date", "time", "datetime", "timezone", "epochseconds", "epochmillis"]);
+    allowed.extend([
+        "date",
+        "time",
+        "datetime",
+        "timezone",
+        "epochseconds",
+        "epochmillis",
+    ]);
     check_keys(map, &allowed, what, span)?;
     let get = |k: &str| want_i64(map, k, what, span);
     if let Some(secs) = get("epochseconds")? {
-        let sub = get("millisecond")?.unwrap_or(0) * 1_000_000
-            + get("microsecond")?.unwrap_or(0) * 1_000
-            + get("nanosecond")?.unwrap_or(0);
+        let sub = sub_second_nanos(
+            get("millisecond")?.unwrap_or(0),
+            get("microsecond")?.unwrap_or(0),
+            get("nanosecond")?.unwrap_or(0),
+        );
         return secs
             .checked_mul(1_000_000)
             .and_then(|m| m.checked_add(sub / 1_000))
@@ -924,7 +982,11 @@ fn datetime_from_map(map: &BTreeMap<String, RuntimeValue>, local: bool, span: So
             .ok_or_else(|| overflow(what, span));
     }
     if let Some(ms) = get("epochmillis")? {
-        let sub = get("microsecond")?.unwrap_or(0) * 1_000 + get("nanosecond")?.unwrap_or(0);
+        let sub = sub_second_nanos(
+            0,
+            get("microsecond")?.unwrap_or(0),
+            get("nanosecond")?.unwrap_or(0),
+        );
         return ms
             .checked_mul(1_000)
             .and_then(|m| m.checked_add(sub / 1_000))
@@ -937,7 +999,10 @@ fn datetime_from_map(map: &BTreeMap<String, RuntimeValue>, local: bool, span: So
         Some(RuntimeValue::Date(d)) => date_from_days(*d).and_then(|d| d.and_hms_opt(0, 0, 0)),
         Some(other) => {
             return Err(EvalError::new(
-                format!("{what}: `datetime` must be a datetime, got {}", other.type_name()),
+                format!(
+                    "{what}: `datetime` must be a datetime, got {}",
+                    other.type_name()
+                ),
                 span,
             ))
         }
@@ -948,9 +1013,21 @@ fn datetime_from_map(map: &BTreeMap<String, RuntimeValue>, local: bool, span: So
     let clock_base = time_base
         .map(|(n, off)| n - off.unwrap_or(0) as i64 * NANOS_PER_SECOND)
         .or(whole_base.map(|n| nanos_of_day(n.time())));
-    let nanos = time_part_from_map(map, clock_base.map(|n| n.rem_euclid(NANOS_PER_DAY)), what, span)?;
-    let offset = if local { None } else { timezone_from_map(map, what, span)? };
-    let midnight = micros_of(date.and_hms_opt(0, 0, 0).ok_or_else(|| overflow(what, span))?);
+    let nanos = time_part_from_map(
+        map,
+        clock_base.map(|n| n.rem_euclid(NANOS_PER_DAY)),
+        what,
+        span,
+    )?;
+    let offset = if local {
+        None
+    } else {
+        timezone_from_map(map, what, span)?
+    };
+    let midnight = micros_of(
+        date.and_hms_opt(0, 0, 0)
+            .ok_or_else(|| overflow(what, span))?,
+    );
     midnight
         .checked_add(nanos / 1_000)
         .and_then(|m| m.checked_sub(offset.unwrap_or(0) as i64 * 1_000_000))
@@ -958,7 +1035,11 @@ fn datetime_from_map(map: &BTreeMap<String, RuntimeValue>, local: bool, span: So
         .ok_or_else(|| overflow(what, span))
 }
 
-fn time_from_map(map: &BTreeMap<String, RuntimeValue>, local: bool, span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn time_from_map(
+    map: &BTreeMap<String, RuntimeValue>,
+    local: bool,
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
     let what = if local { "localtime()" } else { "time()" };
     let mut allowed: Vec<&str> = TIME_KEYS.to_vec();
     allowed.extend(["time", "timezone"]);
@@ -971,7 +1052,11 @@ fn time_from_map(map: &BTreeMap<String, RuntimeValue>, local: bool, span: Source
     let offset = if local {
         None
     } else {
-        Some(timezone_from_map(map, what, span)?.or(base.and_then(|(_, o)| o)).unwrap_or(0))
+        Some(
+            timezone_from_map(map, what, span)?
+                .or(base.and_then(|(_, o)| o))
+                .unwrap_or(0),
+        )
     };
     Ok(RuntimeValue::Time { nanos, offset })
 }
@@ -986,7 +1071,10 @@ fn now_time(local: bool) -> RuntimeValue {
 
 /// `date(...)` forms the base builtin does not cover: a map, a datetime, an
 /// extended ISO string. `None` means "not handled here".
-pub fn date_extended(args: &[RuntimeValue], span: SourceSpan) -> Option<Result<RuntimeValue, EvalError>> {
+pub fn date_extended(
+    args: &[RuntimeValue],
+    span: SourceSpan,
+) -> Option<Result<RuntimeValue, EvalError>> {
     if !value_functions_enabled() {
         return None;
     }
@@ -997,15 +1085,19 @@ pub fn date_extended(args: &[RuntimeValue], span: SourceSpan) -> Option<Result<R
                 .map(|n| RuntimeValue::Date(days_of(n.date())))
                 .ok_or_else(|| overflow("date()", span)),
         ),
-        [RuntimeValue::String(s)] => Some(match parse_date_str(s).or_else(|| {
-            parse_datetime_str(s).and_then(ndt_from_micros).map(|n| n.date())
-        }) {
-            Some(d) => Ok(RuntimeValue::Date(days_of(d))),
-            None => Err(EvalError::new(
-                format!("date(): could not parse `{s}` as an ISO-8601 date"),
-                span,
-            )),
-        }),
+        [RuntimeValue::String(s)] => Some(
+            match parse_date_str(s).or_else(|| {
+                parse_datetime_str(s)
+                    .and_then(ndt_from_micros)
+                    .map(|n| n.date())
+            }) {
+                Some(d) => Ok(RuntimeValue::Date(days_of(d))),
+                None => Err(EvalError::new(
+                    format!("date(): could not parse `{s}` as an ISO-8601 date"),
+                    span,
+                )),
+            },
+        ),
         _ => None,
     }
 }
@@ -1013,7 +1105,11 @@ pub fn date_extended(args: &[RuntimeValue], span: SourceSpan) -> Option<Result<R
 /// `datetime(...)` / `localdatetime(...)` forms the base builtin does not
 /// cover: a map, a date, an extended ISO string (fractional seconds, short
 /// clock, compact or week dates).
-pub fn datetime_extended(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Option<Result<RuntimeValue, EvalError>> {
+pub fn datetime_extended(
+    name: &str,
+    args: &[RuntimeValue],
+    span: SourceSpan,
+) -> Option<Result<RuntimeValue, EvalError>> {
     if !value_functions_enabled() {
         return None;
     }
@@ -1026,12 +1122,16 @@ pub fn datetime_extended(name: &str, args: &[RuntimeValue], span: SourceSpan) ->
                 .map(|n| RuntimeValue::DateTime(micros_of(n)))
                 .ok_or_else(|| overflow(name, span)),
         ),
-        [RuntimeValue::String(s)] => Some(parse_datetime_str(s).map(RuntimeValue::DateTime).ok_or_else(|| {
-            EvalError::new(
-                format!("{name}(): could not parse `{s}` as an ISO-8601 datetime"),
-                span,
-            )
-        })),
+        [RuntimeValue::String(s)] => Some(
+            parse_datetime_str(s)
+                .map(RuntimeValue::DateTime)
+                .ok_or_else(|| {
+                    EvalError::new(
+                        format!("{name}(): could not parse `{s}` as an ISO-8601 datetime"),
+                        span,
+                    )
+                }),
+        ),
         _ => None,
     }
 }
@@ -1040,7 +1140,11 @@ pub fn datetime_extended(name: &str, args: &[RuntimeValue], span: SourceSpan) ->
 
 /// Temporal functions added in 3.6. `None` means "not a function of this
 /// module" so the caller keeps its unknown-function error.
-pub fn call_function(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Option<Result<RuntimeValue, EvalError>> {
+pub fn call_function(
+    name: &str,
+    args: &[RuntimeValue],
+    span: SourceSpan,
+) -> Option<Result<RuntimeValue, EvalError>> {
     if !value_functions_enabled() {
         return None;
     }
@@ -1066,18 +1170,31 @@ pub fn call_function(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Opt
             match args {
                 [RuntimeValue::Null, _] | [_, RuntimeValue::Null] => Ok(RuntimeValue::Null),
                 [from, to] => duration_between(name, from, to, span),
-                _ => Err(EvalError::new(format!("{name}() takes two temporal values"), span)),
+                _ => Err(EvalError::new(
+                    format!("{name}() takes two temporal values"),
+                    span,
+                )),
             }
         }
-        "time" | "localtime" | "time.statement" | "time.transaction" | "time.realtime"
-        | "localtime.statement" | "localtime.transaction" | "localtime.realtime" => {
+        "time"
+        | "localtime"
+        | "time.statement"
+        | "time.transaction"
+        | "time.realtime"
+        | "localtime.statement"
+        | "localtime.transaction"
+        | "localtime.realtime" => {
             let local = name.starts_with("localtime");
             match args {
                 [] => Ok(now_time(local)),
                 [RuntimeValue::Null] => Ok(RuntimeValue::Null),
                 [RuntimeValue::Time { nanos, offset }] => Ok(RuntimeValue::Time {
                     nanos: *nanos,
-                    offset: if local { None } else { Some(offset.unwrap_or(0)) },
+                    offset: if local {
+                        None
+                    } else {
+                        Some(offset.unwrap_or(0))
+                    },
                 }),
                 [RuntimeValue::DateTime(m)] => ndt_from_micros(*m)
                     .map(|n| RuntimeValue::Time {
@@ -1088,7 +1205,11 @@ pub fn call_function(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Opt
                 [RuntimeValue::String(s)] => match parse_time_str(s) {
                     Some((nanos, offset)) => Ok(RuntimeValue::Time {
                         nanos,
-                        offset: if local { None } else { Some(offset.unwrap_or(0)) },
+                        offset: if local {
+                            None
+                        } else {
+                            Some(offset.unwrap_or(0))
+                        },
                     }),
                     None => Err(EvalError::new(
                         format!("{name}(): could not parse `{s}` as an ISO-8601 time"),
@@ -1103,16 +1224,20 @@ pub fn call_function(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Opt
             }
         }
         "date.statement" | "date.transaction" | "date.realtime" => match args {
-            [] => Ok(RuntimeValue::Date((now_micros().div_euclid(86_400_000_000)) as i32)),
+            [] => Ok(RuntimeValue::Date(
+                (now_micros().div_euclid(86_400_000_000)) as i32,
+            )),
             _ => Err(EvalError::new(format!("{name}() takes no arguments"), span)),
         },
-        "datetime.statement" | "datetime.transaction" | "datetime.realtime"
-        | "localdatetime.statement" | "localdatetime.transaction" | "localdatetime.realtime" => {
-            match args {
-                [] => Ok(RuntimeValue::DateTime(now_micros())),
-                _ => Err(EvalError::new(format!("{name}() takes no arguments"), span)),
-            }
-        }
+        "datetime.statement"
+        | "datetime.transaction"
+        | "datetime.realtime"
+        | "localdatetime.statement"
+        | "localdatetime.transaction"
+        | "localdatetime.realtime" => match args {
+            [] => Ok(RuntimeValue::DateTime(now_micros())),
+            _ => Err(EvalError::new(format!("{name}() takes no arguments"), span)),
+        },
         "datetime.fromepoch" => match args {
             [RuntimeValue::Null, _] | [_, RuntimeValue::Null] => Ok(RuntimeValue::Null),
             [RuntimeValue::Integer(s), RuntimeValue::Integer(n)] => s
@@ -1120,7 +1245,10 @@ pub fn call_function(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Opt
                 .and_then(|m| m.checked_add(n / 1_000))
                 .map(RuntimeValue::DateTime)
                 .ok_or_else(|| overflow(name, span)),
-            _ => Err(EvalError::new("datetime.fromepoch(seconds, nanoseconds) expects integers", span)),
+            _ => Err(EvalError::new(
+                "datetime.fromepoch(seconds, nanoseconds) expects integers",
+                span,
+            )),
         },
         "datetime.fromepochmillis" => match args {
             [RuntimeValue::Null] => Ok(RuntimeValue::Null),
@@ -1128,9 +1256,14 @@ pub fn call_function(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Opt
                 .checked_mul(1_000)
                 .map(RuntimeValue::DateTime)
                 .ok_or_else(|| overflow(name, span)),
-            _ => Err(EvalError::new("datetime.fromepochmillis(milliseconds) expects an integer", span)),
+            _ => Err(EvalError::new(
+                "datetime.fromepochmillis(milliseconds) expects an integer",
+                span,
+            )),
         },
-        "date.truncate" | "datetime.truncate" | "localdatetime.truncate" => truncate(name, args, span),
+        "date.truncate" | "datetime.truncate" | "localdatetime.truncate" => {
+            truncate(name, args, span)
+        }
         _ => return None,
     };
     Some(result)
@@ -1202,7 +1335,12 @@ fn nanos_between(a: NaiveDateTime, b: NaiveDateTime) -> i128 {
     delta.num_seconds() as i128 * NANOS_PER_SECOND as i128 + delta.subsec_nanos() as i128
 }
 
-fn duration_between(name: &str, from: &RuntimeValue, to: &RuntimeValue, span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn duration_between(
+    name: &str,
+    from: &RuntimeValue,
+    to: &RuntimeValue,
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
     let (Some(a), Some(b)) = (as_instant(from), as_instant(to)) else {
         return Err(EvalError::new(
             format!(
@@ -1218,11 +1356,17 @@ fn duration_between(name: &str, from: &RuntimeValue, to: &RuntimeValue, span: So
         (Instant::Dated(a), Instant::Dated(b)) => match name {
             "duration.inmonths" => {
                 let months = date_months_until(a.date(), adjusted_end_date(a, b));
-                CypherDuration { months, ..Default::default() }
+                CypherDuration {
+                    months,
+                    ..Default::default()
+                }
             }
             "duration.indays" => {
                 let days = (adjusted_end_date(a, b) - a.date()).num_days();
-                CypherDuration { days, ..Default::default() }
+                CypherDuration {
+                    days,
+                    ..Default::default()
+                }
             }
             "duration.inseconds" => {
                 CypherDuration::from_total_nanos(0, 0, nanos_between(a, b)).ok_or_else(fail)?
@@ -1232,7 +1376,8 @@ fn duration_between(name: &str, from: &RuntimeValue, to: &RuntimeValue, span: So
                 let mid = add_months_ndt(a, months).ok_or_else(fail)?;
                 let days = (adjusted_end_date(mid, b) - mid.date()).num_days();
                 let mid = add_days_ndt(mid, days).ok_or_else(fail)?;
-                CypherDuration::from_total_nanos(months, days, nanos_between(mid, b)).ok_or_else(fail)?
+                CypherDuration::from_total_nanos(months, days, nanos_between(mid, b))
+                    .ok_or_else(fail)?
             }
         },
         // Two times of day: only the clock difference (Neo4j: no date part).
@@ -1255,7 +1400,11 @@ fn duration_between(name: &str, from: &RuntimeValue, to: &RuntimeValue, span: So
     Ok(RuntimeValue::Duration(Box::new(d)))
 }
 
-fn truncate(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn truncate(
+    name: &str,
+    args: &[RuntimeValue],
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
     let (unit, value) = match args {
         [_, RuntimeValue::Null] | [_, RuntimeValue::Null, _] => return Ok(RuntimeValue::Null),
         [RuntimeValue::String(u), v] => (u, v),
@@ -1287,11 +1436,16 @@ fn truncate(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Result<Runti
         "century" => (ymd(floor_div(date.year(), 100), 1, 1), 0),
         "decade" => (ymd(floor_div(date.year(), 10), 1, 1), 0),
         "year" => (ymd(date.year(), 1, 1), 0),
-        "weekyear" => (NaiveDate::from_isoywd_opt(date.iso_week().year(), 1, chrono::Weekday::Mon), 0),
+        "weekyear" => (
+            NaiveDate::from_isoywd_opt(date.iso_week().year(), 1, chrono::Weekday::Mon),
+            0,
+        ),
         "quarter" => (ymd(date.year(), (date.month0() / 3) * 3 + 1, 1), 0),
         "month" => (ymd(date.year(), date.month(), 1), 0),
         "week" => (
-            date.checked_sub_days(chrono::Days::new(date.weekday().num_days_from_monday() as u64)),
+            date.checked_sub_days(chrono::Days::new(
+                date.weekday().num_days_from_monday() as u64
+            )),
             0,
         ),
         "day" => (Some(date), 0),
@@ -1317,7 +1471,11 @@ fn truncate(name: &str, args: &[RuntimeValue], span: SourceSpan) -> Result<Runti
     if name == "date.truncate" {
         return Ok(RuntimeValue::Date(days_of(new_date)));
     }
-    let midnight = micros_of(new_date.and_hms_opt(0, 0, 0).ok_or_else(|| overflow(name, span))?);
+    let midnight = micros_of(
+        new_date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| overflow(name, span))?,
+    );
     Ok(RuntimeValue::DateTime(midnight + clock / 1_000))
 }
 
@@ -1386,8 +1544,9 @@ pub fn property(v: &RuntimeValue, key: &str) -> Option<RuntimeValue> {
                     .or_else(|| offset_component(0, k))
             }),
         },
-        RuntimeValue::Time { nanos, offset } => clock_component(*nanos, k)
-            .or_else(|| offset.and_then(|o| offset_component(o, k))),
+        RuntimeValue::Time { nanos, offset } => {
+            clock_component(*nanos, k).or_else(|| offset.and_then(|o| offset_component(o, k)))
+        }
         RuntimeValue::Duration(d) => d.accessor(k),
         _ => return None,
     };
@@ -1435,7 +1594,9 @@ fn add_duration(v: &RuntimeValue, d: &CypherDuration) -> Option<Option<RuntimeVa
         RuntimeValue::Date(days) => add_to_date(*days, d),
         RuntimeValue::DateTime(m) => add_to_datetime(*m, d),
         RuntimeValue::Time { nanos, offset } => Some(add_to_time(*nanos, *offset, d)),
-        RuntimeValue::Duration(other) => other.checked_add(d).map(|r| RuntimeValue::Duration(Box::new(r))),
+        RuntimeValue::Duration(other) => other
+            .checked_add(d)
+            .map(|r| RuntimeValue::Duration(Box::new(r))),
         _ => return None,
     })
 }
@@ -1451,7 +1612,12 @@ fn as_f64(v: &RuntimeValue) -> Option<f64> {
 /// `+ - * /` with a DURATION operand. `None` when neither side is a duration
 /// (or the knob is off): the caller's numeric/string arithmetic applies.
 /// NULL operands are handled by the caller.
-pub fn binary(op: BinaryOp, a: &RuntimeValue, b: &RuntimeValue, span: SourceSpan) -> Option<Result<RuntimeValue, EvalError>> {
+pub fn binary(
+    op: BinaryOp,
+    a: &RuntimeValue,
+    b: &RuntimeValue,
+    span: SourceSpan,
+) -> Option<Result<RuntimeValue, EvalError>> {
     if !value_functions_enabled() {
         return None;
     }
@@ -1460,7 +1626,8 @@ pub fn binary(op: BinaryOp, a: &RuntimeValue, b: &RuntimeValue, span: SourceSpan
     }
     let range = || overflow("temporal arithmetic", span);
     let result = match (op, a, b) {
-        (BinaryOp::Add, RuntimeValue::Duration(d), other) | (BinaryOp::Add, other, RuntimeValue::Duration(d)) => {
+        (BinaryOp::Add, RuntimeValue::Duration(d), other)
+        | (BinaryOp::Add, other, RuntimeValue::Duration(d)) => {
             add_duration(other, d)?.ok_or_else(range)
         }
         (BinaryOp::Sub, other, RuntimeValue::Duration(d)) => {
@@ -1470,16 +1637,24 @@ pub fn binary(op: BinaryOp, a: &RuntimeValue, b: &RuntimeValue, span: SourceSpan
             };
             add_duration(other, &neg)?.ok_or_else(range)
         }
-        (BinaryOp::Mul, RuntimeValue::Duration(d), n) | (BinaryOp::Mul, n, RuntimeValue::Duration(d)) => {
-            match n {
-                RuntimeValue::Integer(k) => d.scale_int(*k).map(|r| RuntimeValue::Duration(Box::new(r))).ok_or_else(range),
-                RuntimeValue::Float(f) => d.scale_f64(*f).map(|r| RuntimeValue::Duration(Box::new(r))).ok_or_else(range),
-                _ => return None,
-            }
-        }
+        (BinaryOp::Mul, RuntimeValue::Duration(d), n)
+        | (BinaryOp::Mul, n, RuntimeValue::Duration(d)) => match n {
+            RuntimeValue::Integer(k) => d
+                .scale_int(*k)
+                .map(|r| RuntimeValue::Duration(Box::new(r)))
+                .ok_or_else(range),
+            RuntimeValue::Float(f) => d
+                .scale_f64(*f)
+                .map(|r| RuntimeValue::Duration(Box::new(r)))
+                .ok_or_else(range),
+            _ => return None,
+        },
         (BinaryOp::Div, RuntimeValue::Duration(d), n) => match as_f64(n) {
             Some(x) if x == 0.0 => Err(EvalError::new("division of a duration by zero", span)),
-            Some(x) => d.scale_f64(1.0 / x).map(|r| RuntimeValue::Duration(Box::new(r))).ok_or_else(range),
+            Some(x) => d
+                .scale_f64(1.0 / x)
+                .map(|r| RuntimeValue::Duration(Box::new(r)))
+                .ok_or_else(range),
             None => return None,
         },
         _ => return None,
@@ -1501,16 +1676,26 @@ pub fn negate(v: &RuntimeValue) -> Option<RuntimeValue> {
 
 /// Instant of a TIME on a common UTC clock (LOCALTIME compares as is).
 fn time_key(nanos: i64, offset: Option<i32>) -> (bool, i64) {
-    (offset.is_some(), nanos - offset.unwrap_or(0) as i64 * NANOS_PER_SECOND)
+    (
+        offset.is_some(),
+        nanos - offset.unwrap_or(0) as i64 * NANOS_PER_SECOND,
+    )
 }
 
 /// Equality for the 3.6 value kinds; `None` when neither side is one.
 pub fn equals(a: &RuntimeValue, b: &RuntimeValue) -> Option<bool> {
     match (a, b) {
         (RuntimeValue::Duration(x), RuntimeValue::Duration(y)) => Some(x == y),
-        (RuntimeValue::Time { nanos: n1, offset: o1 }, RuntimeValue::Time { nanos: n2, offset: o2 }) => {
-            Some(time_key(*n1, *o1) == time_key(*n2, *o2))
-        }
+        (
+            RuntimeValue::Time {
+                nanos: n1,
+                offset: o1,
+            },
+            RuntimeValue::Time {
+                nanos: n2,
+                offset: o2,
+            },
+        ) => Some(time_key(*n1, *o1) == time_key(*n2, *o2)),
         (RuntimeValue::Point(x), RuntimeValue::Point(y)) => Some(x == y),
         _ => None,
     }
@@ -1520,7 +1705,16 @@ pub fn equals(a: &RuntimeValue, b: &RuntimeValue) -> Option<bool> {
 /// Neo4j 5). `None` when not comparable.
 pub fn compare(a: &RuntimeValue, b: &RuntimeValue) -> Option<std::cmp::Ordering> {
     match (a, b) {
-        (RuntimeValue::Time { nanos: n1, offset: o1 }, RuntimeValue::Time { nanos: n2, offset: o2 }) => {
+        (
+            RuntimeValue::Time {
+                nanos: n1,
+                offset: o1,
+            },
+            RuntimeValue::Time {
+                nanos: n2,
+                offset: o2,
+            },
+        ) => {
             let (k1, k2) = (time_key(*n1, *o1), time_key(*n2, *o2));
             (k1.0 == k2.0).then(|| k1.1.cmp(&k2.1))
         }
@@ -1564,5 +1758,7 @@ mod tests {
         assert_eq!(d("2015-202").as_deref(), Some("2015-07-21"));
         assert_eq!(d("2015-Q3-21").as_deref(), Some("2015-07-21"));
         assert!(d("2015-13-01").is_none());
+        assert!(d("222\u{e9}").is_none());
+        assert!(d("2015-\u{e9}").is_none());
     }
 }

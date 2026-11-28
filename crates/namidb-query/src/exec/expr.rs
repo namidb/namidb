@@ -1073,9 +1073,8 @@ fn call_scalar_function(
             [RuntimeValue::Null] => Ok(RuntimeValue::Null),
             [RuntimeValue::Date(d)] => Ok(RuntimeValue::Date(*d)),
             // 3.6: extended ISO forms, maps and datetimes (temporal module).
-            [RuntimeValue::String(s)] => parse_iso_date(s, span).or_else(|error| {
-                super::temporal::date_extended(args, span).unwrap_or(Err(error))
-            }),
+            [RuntimeValue::String(s)] => parse_iso_date(s, span)
+                .or_else(|error| super::temporal::date_extended(args, span).unwrap_or(Err(error))),
             _ => super::temporal::date_extended(args, span).unwrap_or_else(|| {
                 Err(EvalError::new(
                     "date() takes no arguments or a single YYYY-MM-DD string",

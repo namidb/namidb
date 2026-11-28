@@ -92,7 +92,10 @@ fn round_decimal(x: f64, precision: i64, mode: RoundMode) -> f64 {
     } else if keep as usize >= digits.len() {
         (digits.clone(), Vec::new())
     } else {
-        (digits[..keep as usize].to_vec(), digits[keep as usize..].to_vec())
+        (
+            digits[..keep as usize].to_vec(),
+            digits[keep as usize..].to_vec(),
+        )
     };
     let first = dropped.first().copied().unwrap_or(0);
     let rest_nonzero = dropped.iter().skip(1).any(|d| *d != 0);

@@ -2108,6 +2108,7 @@ fn apply_spread_properties(
             continue;
         }
         let core = runtime_to_core(&v, spread_expr).map_err(ExecError::Runtime)?;
+        let v = as_stored(v, &core);
         core_props.insert(k.clone(), core);
         runtime_props.insert(k, v);
     }
@@ -2604,6 +2605,7 @@ async fn apply_create(
                         continue;
                     }
                     let core = runtime_to_core(&v, expr).map_err(ExecError::Runtime)?;
+                    let v = as_stored(v, &core);
                     core_props.insert(k.clone(), core);
                     runtime_props.insert(k.clone(), v);
                 }
@@ -2700,6 +2702,7 @@ async fn apply_create(
                     }
                     let v = evaluate(expr, &row, params)?;
                     let core = runtime_to_core(&v, expr).map_err(ExecError::Runtime)?;
+                    let v = as_stored(v, &core);
                     core_props.insert(k.clone(), core);
                     runtime_props.insert(k.clone(), v);
                 }
@@ -4259,6 +4262,7 @@ fn materialize_merge_node_pattern(
             continue;
         }
         let core = runtime_to_core(&value, expr).map_err(ExecError::Runtime)?;
+        let value = as_stored(value, &core);
         core_properties.insert(key.clone(), core);
         properties.insert(key.clone(), value);
     }
@@ -4301,6 +4305,7 @@ fn materialize_merge_rel_properties(
         // Run the same storability validation as the create branch even
         // though only runtime values are needed for the residual comparison.
         let core = runtime_to_core(&value, expr).map_err(ExecError::Runtime)?;
+        let value = as_stored(value, &core);
         core_properties.insert(key.clone(), core);
         runtime_properties.insert(key.clone(), value);
     }
@@ -4867,6 +4872,25 @@ fn node_runtime_props_to_core(
 /// the error to. Used when re-serialising a previously-bound node /
 /// rel's properties back to the writer (SET applied to a property
 /// that came from a Node value).
+/// The value a later read of the stored property returns. DURATION / TIME /
+/// POINT are stored as strings / maps, so CREATE ... RETURN and MERGE
+/// matching see the stored form, exactly as a subsequent MATCH does.
+fn as_stored(v: RuntimeValue, core: &CoreValue) -> RuntimeValue {
+    fn holds_value36(v: &RuntimeValue) -> bool {
+        match v {
+            RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => true,
+            RuntimeValue::List(items) => items.iter().any(holds_value36),
+            RuntimeValue::Map(m) => m.values().any(holds_value36),
+            _ => false,
+        }
+    }
+    if holds_value36(&v) {
+        RuntimeValue::from(core.clone())
+    } else {
+        v
+    }
+}
+
 fn runtime_value_to_core(v: &RuntimeValue) -> Result<CoreValue, String> {
     match v {
         RuntimeValue::Null => Ok(CoreValue::Null),

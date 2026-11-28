@@ -203,10 +203,7 @@ pub fn point_from_map(
         (flat(x), flat(y), flat(z))
     };
     let (Some(px), Some(py)) = (px, py) else {
-        return Err(err(
-            "needs x and y, or longitude and latitude",
-            span,
-        ));
+        return Err(err("needs x and y, or longitude and latitude", span));
     };
     let srid = match srid_from_crs.or(srid_given) {
         Some(s) => s,
@@ -236,8 +233,7 @@ pub fn point_from_map(
             span,
         ));
     }
-    if point.is_geographic() && (!(-90.0..=90.0).contains(&py) || !(-180.0..=180.0).contains(&px))
-    {
+    if point.is_geographic() && (!(-90.0..=90.0).contains(&py) || !(-180.0..=180.0).contains(&px)) {
         return Err(err(
             "latitude must be within [-90, 90] and longitude within [-180, 180]",
             span,

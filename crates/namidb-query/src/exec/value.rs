@@ -47,7 +47,10 @@ pub enum RuntimeValue {
     Duration(Box<crate::exec::temporal::CypherDuration>),
     /// Cypher TIME (`offset = Some(seconds)`) or LOCALTIME (`None`):
     /// nanoseconds since midnight. Stored as its ISO-8601 string.
-    Time { nanos: i64, offset: Option<i32> },
+    Time {
+        nanos: i64,
+        offset: Option<i32>,
+    },
     /// Cypher POINT (`point({x, y})`, `point({latitude, longitude})`).
     /// Stored as the map `{crs, srid, x, y[, z]}`.
     Point(Box<crate::exec::spatial::CypherPoint>),
@@ -87,7 +90,9 @@ impl RuntimeValue {
             RuntimeValue::Vector8 { .. } => "VECTOR",
             RuntimeValue::Path(_) => "PATH",
             RuntimeValue::Duration(_) => "DURATION",
-            RuntimeValue::Time { offset: Some(_), .. } => "TIME",
+            RuntimeValue::Time {
+                offset: Some(_), ..
+            } => "TIME",
             RuntimeValue::Time { offset: None, .. } => "LOCAL TIME",
             RuntimeValue::Point(_) => "POINT",
         }
