@@ -1308,6 +1308,11 @@ fn execute_operator<'a>(
                 .await?
                 {
                     Ok(rows)
+                } else if let Some(rows) =
+                    try_fused_scan_aggregate(input, group_by, aggregations, snapshot, params)
+                        .await?
+                {
+                    Ok(rows)
                 } else {
                     let rows =
                         execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
@@ -11808,54 +11813,19 @@ pub(crate) fn project_rows_owned(
     // output's growth, since the inputs' charge is still on the budget.
     let mut freed = 0usize;
     let mut values: Vec<Option<RuntimeValue>> = Vec::with_capacity(items.len());
-    for mut row in rows {
+    for row in rows {
         guard.tick()?;
         if meter.active() {
             freed = freed.saturating_add(crate::exec::memory::estimate_row_bytes(&row));
         }
-        values.clear();
-        match &moves {
-            Some(moves) => {
-                for (item, how) in items.iter().zip(moves) {
-                    values.push(match how {
-                        ProjectMove::Evaluate => Some(evaluate(&item.expression, &row, params)?),
-                        _ => None,
-                    });
-                }
-                for ((item, how), slot) in items.iter().zip(moves).zip(values.iter_mut()) {
-                    let taken = match how {
-                        ProjectMove::Evaluate => continue,
-                        ProjectMove::Binding(name) => row.bindings.remove(*name),
-                        ProjectMove::Property(name, key) => row
-                            .bindings
-                            .remove(*name)
-                            .map(|target| crate::exec::expr::property_take(target, key)),
-                    };
-                    *slot = Some(match taken {
-                        Some(value) => value,
-                        // Unbound: evaluate for the exact error.
-                        None => evaluate(&item.expression, &row, params)?,
-                    });
-                }
-            }
-            None => {
-                for item in items {
-                    values.push(Some(evaluate(&item.expression, &row, params)?));
-                }
-            }
-        }
-        let mut new_row = if discard_input_bindings {
-            Row::new()
-        } else {
-            row
-        };
-        for (item, value) in items.iter().zip(values.drain(..)) {
-            new_row.set(
-                item.alias.clone(),
-                value.expect("every projection item produced a value"),
-            );
-        }
-        out.push(new_row);
+        out.push(project_row_owned(
+            row,
+            items,
+            discard_input_bindings,
+            moves.as_deref(),
+            params,
+            &mut values,
+        )?);
         if out.len() % METER_STRIDE == 0 {
             meter.observe(&out)?;
             meter.release(std::mem::take(&mut freed));
@@ -11863,6 +11833,61 @@ pub(crate) fn project_rows_owned(
     }
     meter.observe(&out)?;
     Ok(out)
+}
+
+/// One row of [`project_rows_owned`]: `moves` from [`plan_project_moves`]
+/// (discarding projections only), `values` a reusable scratch buffer.
+fn project_row_owned(
+    mut row: Row,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    moves: Option<&[ProjectMove<'_>]>,
+    params: &Params,
+    values: &mut Vec<Option<RuntimeValue>>,
+) -> Result<Row, ExecError> {
+    values.clear();
+    match moves {
+        Some(moves) => {
+            for (item, how) in items.iter().zip(moves) {
+                values.push(match how {
+                    ProjectMove::Evaluate => Some(evaluate(&item.expression, &row, params)?),
+                    _ => None,
+                });
+            }
+            for ((item, how), slot) in items.iter().zip(moves).zip(values.iter_mut()) {
+                let taken = match how {
+                    ProjectMove::Evaluate => continue,
+                    ProjectMove::Binding(name) => row.bindings.remove(*name),
+                    ProjectMove::Property(name, key) => row
+                        .bindings
+                        .remove(*name)
+                        .map(|target| crate::exec::expr::property_take(target, key)),
+                };
+                *slot = Some(match taken {
+                    Some(value) => value,
+                    // Unbound: evaluate for the exact error.
+                    None => evaluate(&item.expression, &row, params)?,
+                });
+            }
+        }
+        None => {
+            for item in items {
+                values.push(Some(evaluate(&item.expression, &row, params)?));
+            }
+        }
+    }
+    let mut new_row = if discard_input_bindings {
+        Row::new()
+    } else {
+        row
+    };
+    for (item, value) in items.iter().zip(values.drain(..)) {
+        new_row.set(
+            item.alias.clone(),
+            value.expect("every projection item produced a value"),
+        );
+    }
+    Ok(new_row)
 }
 
 // ───────────────────────── Sort / Distinct ───────────────────────────
@@ -12611,22 +12636,142 @@ enum StreamAcc {
         int: i64,
         float: f64,
     },
+    // 3.6 r: folds with the exact arithmetic and tie rules of
+    // `aggregate_over`, so the row-retaining path is not needed for them.
+    CountDistinct {
+        n: i64,
+        seen: BTreeSet<String>,
+    },
+    /// `sum(DISTINCT ..)` (`seen` set) through `sum_values`' arithmetic.
+    SumExact {
+        seen: Option<BTreeSet<String>>,
+        sum: SumState,
+    },
+    Avg {
+        seen: Option<BTreeSet<String>>,
+        sum: SumState,
+        n: usize,
+    },
+    Min(Option<RuntimeValue>),
+    Max(Option<RuntimeValue>),
+    Collect {
+        seen: Option<BTreeSet<String>>,
+        items: Vec<RuntimeValue>,
+    },
+}
+
+/// Running state of [`sum_values`]: the same arithmetic, in the same order,
+/// with the same errors.
+#[derive(Default)]
+struct SumState {
+    is_float: bool,
+    int: i64,
+    float: f64,
+}
+
+impl SumState {
+    fn add(&mut self, v: &RuntimeValue) -> Result<(), ExecError> {
+        match v {
+            RuntimeValue::Integer(n) => {
+                if self.is_float {
+                    self.float += *n as f64;
+                } else {
+                    // Silent wrap-around would return a plausible wrong number
+                    // at exactly the corpus sizes where sums get large.
+                    self.int = self.int.checked_add(*n).ok_or_else(|| {
+                        ExecError::Runtime(
+                            "integer overflow in sum(); cast an operand with                              toFloat() to aggregate beyond 64-bit range"
+                                .into(),
+                        )
+                    })?;
+                }
+            }
+            RuntimeValue::Float(f) => {
+                if !self.is_float {
+                    self.float = self.int as f64;
+                    self.is_float = true;
+                }
+                self.float += *f;
+            }
+            _ => {
+                return Err(ExecError::Runtime(format!(
+                    "sum/avg requires numeric values, got {}",
+                    v.type_name()
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    fn value(&self) -> RuntimeValue {
+        if self.is_float {
+            RuntimeValue::Float(self.float)
+        } else {
+            RuntimeValue::Integer(self.int)
+        }
+    }
+}
+
+/// `true` when `v` was seen before (DISTINCT); records it otherwise and adds
+/// the bytes the set grew by to `grown`.
+fn seen_before(seen: &mut Option<BTreeSet<String>>, v: &RuntimeValue, grown: &mut usize) -> bool {
+    let Some(seen) = seen else {
+        return false;
+    };
+    let fp = fingerprint_value(v);
+    let bytes = fp.capacity().saturating_add(64);
+    if seen.insert(fp) {
+        *grown = grown.saturating_add(bytes);
+        false
+    } else {
+        true
+    }
 }
 
 impl StreamAcc {
     fn new(agg: &AggregateExpr) -> Self {
+        let seen = |distinct: bool| distinct.then(BTreeSet::new);
         match agg {
-            AggregateExpr::Sum { .. } => StreamAcc::Sum {
+            AggregateExpr::Sum {
+                distinct: false, ..
+            } => StreamAcc::Sum {
                 any: false,
                 is_float: false,
                 int: 0,
                 float: 0.0,
             },
+            AggregateExpr::Sum { distinct: true, .. } => StreamAcc::SumExact {
+                seen: seen(true),
+                sum: SumState::default(),
+            },
+            AggregateExpr::Count { distinct: true, .. } => StreamAcc::CountDistinct {
+                n: 0,
+                seen: BTreeSet::new(),
+            },
+            AggregateExpr::Avg { distinct, .. } => StreamAcc::Avg {
+                seen: seen(*distinct),
+                sum: SumState::default(),
+                n: 0,
+            },
+            AggregateExpr::Min { .. } => StreamAcc::Min(None),
+            AggregateExpr::Max { .. } => StreamAcc::Max(None),
+            AggregateExpr::Collect { distinct, .. } => StreamAcc::Collect {
+                seen: seen(*distinct),
+                items: Vec::new(),
+            },
             _ => StreamAcc::Count(0),
         }
     }
 
-    fn update(&mut self, agg: &AggregateExpr, row: &Row, params: &Params) -> Result<(), ExecError> {
+    /// Fold one row; returns the bytes of state it added (DISTINCT sets,
+    /// collected values, a new min / max).
+    fn update(
+        &mut self,
+        agg: &AggregateExpr,
+        row: &Row,
+        params: &Params,
+    ) -> Result<usize, ExecError> {
+        let mut grown = 0usize;
         match (self, agg) {
             (StreamAcc::Count(n), AggregateExpr::Count { arg, .. }) => {
                 let counted = match arg {
@@ -12680,18 +12825,81 @@ impl StreamAcc {
                     }
                 }
             }
+            (
+                StreamAcc::CountDistinct { n, seen },
+                AggregateExpr::Count { arg: Some(e), .. },
+            ) => {
+                let v = evaluate_agg_arg(e, row, params)?;
+                if !v.is_null() {
+                    let fp = fingerprint_value(&v);
+                    let bytes = fp.capacity().saturating_add(64);
+                    if seen.insert(fp) {
+                        *n += 1;
+                        grown = bytes;
+                    }
+                }
+            }
+            (StreamAcc::SumExact { seen, sum }, AggregateExpr::Sum { arg, .. }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                if !v.is_null() && !seen_before(seen, &v, &mut grown) {
+                    sum.add(&v)?;
+                }
+            }
+            (StreamAcc::Avg { seen, sum, n }, AggregateExpr::Avg { arg, .. }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                if !v.is_null() && !seen_before(seen, &v, &mut grown) {
+                    sum.add(&v)?;
+                    *n += 1;
+                }
+            }
+            (StreamAcc::Min(best), AggregateExpr::Min { arg }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                // `Iterator::min_by`: the kept value is replaced only when it
+                // compares Greater, so the first of equal minima wins.
+                if !v.is_null()
+                    && best
+                        .as_ref()
+                        .is_none_or(|kept| order_for_sort(kept, &v, false) == Ordering::Greater)
+                {
+                    let v = v.into_owned();
+                    grown = crate::exec::memory::estimate_value_bytes(&v);
+                    *best = Some(v);
+                }
+            }
+            (StreamAcc::Max(best), AggregateExpr::Max { arg }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                // `Iterator::max_by`: replaced unless the kept value compares
+                // Greater, so the last of equal maxima wins.
+                if !v.is_null()
+                    && best
+                        .as_ref()
+                        .is_none_or(|kept| order_for_sort(kept, &v, false) != Ordering::Greater)
+                {
+                    let v = v.into_owned();
+                    grown = crate::exec::memory::estimate_value_bytes(&v);
+                    *best = Some(v);
+                }
+            }
+            (StreamAcc::Collect { seen, items }, AggregateExpr::Collect { arg, .. }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                if !v.is_null() && !seen_before(seen, &v, &mut grown) {
+                    let v = v.into_owned();
+                    grown = grown.saturating_add(crate::exec::memory::estimate_value_bytes(&v));
+                    items.push(v);
+                }
+            }
             _ => {
                 return Err(ExecError::Runtime(
                     "streamed aggregate state mismatch".into(),
                 ))
             }
         }
-        Ok(())
+        Ok(grown)
     }
 
     fn finish(self) -> RuntimeValue {
         match self {
-            StreamAcc::Count(n) => RuntimeValue::Integer(n),
+            StreamAcc::Count(n) | StreamAcc::CountDistinct { n, .. } => RuntimeValue::Integer(n),
             StreamAcc::Sum { any: false, .. } => RuntimeValue::Integer(0),
             StreamAcc::Sum {
                 is_float: true,
@@ -12699,6 +12907,15 @@ impl StreamAcc {
                 ..
             } => RuntimeValue::Float(float),
             StreamAcc::Sum { int, .. } => RuntimeValue::Integer(int),
+            StreamAcc::SumExact { sum, .. } => sum.value(),
+            StreamAcc::Avg { n: 0, .. } => RuntimeValue::Null,
+            StreamAcc::Avg { sum, n, .. } => match sum.value() {
+                RuntimeValue::Integer(t) => RuntimeValue::Float(t as f64 / n as f64),
+                RuntimeValue::Float(f) => RuntimeValue::Float(f / n as f64),
+                _ => RuntimeValue::Null,
+            },
+            StreamAcc::Min(v) | StreamAcc::Max(v) => v.unwrap_or(RuntimeValue::Null),
+            StreamAcc::Collect { items, .. } => RuntimeValue::List(items),
         }
     }
 }
@@ -12736,6 +12953,25 @@ fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
                     distinct: false,
                     ..
                 }
+            )
+        })
+}
+
+/// Whether every aggregation has an exact streamed fold (3.6): `count`,
+/// `sum`, `avg`, `min`, `max` and `collect`, DISTINCT or not. Only with the
+/// row pipeline on; `stdev` and `percentile` keep the row-retaining path.
+fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
+    crate::exec::pipeline::row_pipeline_enabled()
+        && !aggregations.is_empty()
+        && aggregations.iter().all(|(_, a)| {
+            matches!(
+                a,
+                AggregateExpr::Count { .. }
+                    | AggregateExpr::Sum { .. }
+                    | AggregateExpr::Avg { .. }
+                    | AggregateExpr::Min { .. }
+                    | AggregateExpr::Max { .. }
+                    | AggregateExpr::Collect { .. }
             )
         })
 }
@@ -12799,8 +13035,12 @@ impl<'a> StreamFold<'a> {
                 entry.insert((key_vals, accs))
             }
         };
+        let mut grown = 0usize;
         for (acc, (_, agg)) in group.1.iter_mut().zip(self.aggregations) {
-            acc.update(agg, row, params)?;
+            grown = grown.saturating_add(acc.update(agg, row, params)?);
+        }
+        if grown > 0 {
+            self.meter.add(grown)?;
         }
         Ok(())
     }
@@ -12831,7 +13071,8 @@ impl<'a> StreamFold<'a> {
 }
 
 // 3.6 r (2c-i): fused UNWIND -> streamed aggregate.
-/// `... UNWIND list AS x RETURN <keys>, count(..)/sum(..)`: fold each element
+/// `... UNWIND list AS x RETURN <keys>, <aggregates>` (every aggregate with
+/// an exact streamed fold, see [`aggregations_fold`]): fold each element
 /// straight into the aggregate instead of materialising one row per element.
 /// The source row is bound once and the element written into it in place, so
 /// a list still read by the aggregate (`size(xs)`, `xs[i]`) is never copied
@@ -12847,7 +13088,7 @@ async fn try_fused_unwind_aggregate(
     outer: Option<&Row>,
     routing: &PlanRouting,
 ) -> Result<Option<Vec<Row>>, ExecError> {
-    if !crate::exec::pipeline::row_pipeline_enabled() || !aggregations_stream(aggregations) {
+    if !aggregations_fold(aggregations) {
         return Ok(None);
     }
     let LogicalPlan::Unwind {
@@ -12888,6 +13129,138 @@ async fn try_fused_unwind_aggregate(
     fold.finish().map(Some)
 }
 
+/// One stage of [`try_fused_scan_aggregate`], innermost first.
+enum ScanFoldStage<'p> {
+    Filter(&'p Expression),
+    Project {
+        items: &'p [ProjectionItem],
+        discard: bool,
+        moves: Option<Vec<ProjectMove<'p>>>,
+    },
+}
+
+// 3.6 r (2c-i): label scan -> WHERE / WITH chain -> streamed aggregate.
+/// `MATCH (a:L) [WHERE ..] [WITH <exprs> [WHERE ..]]* RETURN <keys>,
+/// <aggregates>` (see [`aggregations_fold`]): each scanned node runs
+/// through the filters and the (non-DISTINCT) projections and is folded
+/// into the aggregate at once, so
+/// neither the scanned rows nor any projected intermediate is materialised.
+/// With no pushed predicates the label is streamed from storage
+/// (`visit_label_with_projection`); otherwise the slim scan is consumed row
+/// by row. Same rows, row cap (the scan's rows are counted) and deadline as
+/// the operator-at-a-time path; with several failing rows the first error
+/// reported can differ. `None` when the shape does not fuse.
+async fn try_fused_scan_aggregate(
+    input: &LogicalPlan,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if !aggregations_fold(aggregations) {
+        return Ok(None);
+    }
+    let mut stages = Vec::new();
+    let mut current = input;
+    loop {
+        match current {
+            LogicalPlan::Filter { input, predicate } => {
+                stages.push(ScanFoldStage::Filter(predicate));
+                current = input;
+            }
+            LogicalPlan::Project {
+                input,
+                items,
+                distinct: false,
+                discard_input_bindings,
+            } => {
+                stages.push(ScanFoldStage::Project {
+                    items,
+                    discard: *discard_input_bindings,
+                    moves: if *discard_input_bindings {
+                        plan_project_moves(items)
+                    } else {
+                        None
+                    },
+                });
+                current = input;
+            }
+            _ => break,
+        }
+    }
+    let LogicalPlan::NodeScan {
+        label: Some(label),
+        alias,
+        predicates,
+        projection: Some(columns),
+    } = current
+    else {
+        return Ok(None);
+    };
+    stages.reverse();
+    namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::FusedScanAggregate);
+    let mut fold = StreamFold::new(group_by, aggregations, params);
+    let mut values: Vec<Option<RuntimeValue>> = Vec::new();
+    let mut scanned = 0usize;
+    let mut push = |view: namidb_storage::NodeView| -> Result<(), ExecError> {
+        if scanned % namidb_storage::cancel::CHECK_STRIDE == 0 {
+            crate::exec::limits::check_deadline()?;
+            crate::exec::limits::check_row_cap(scanned)?;
+        }
+        scanned += 1;
+        let mut row = Row::new().with(
+            alias.clone(),
+            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+        );
+        for stage in &stages {
+            match stage {
+                ScanFoldStage::Filter(predicate) => {
+                    if evaluate(predicate, &row, params)?.as_bool() != Some(true) {
+                        return Ok(());
+                    }
+                }
+                ScanFoldStage::Project {
+                    items,
+                    discard,
+                    moves,
+                } => {
+                    row = project_row_owned(
+                        row,
+                        items,
+                        *discard,
+                        moves.as_deref(),
+                        params,
+                        &mut values,
+                    )?;
+                }
+            }
+        }
+        fold.fold(&row)
+    };
+    if predicates.is_empty() {
+        snapshot
+            .visit_label_with_projection::<_, ExecError>(label, columns, &mut push)
+            .await?;
+    } else {
+        // Same scan limit as the plain NodeScan: past the row cap the scan
+        // stops at cap + 1 rows and the check below reports the cap.
+        let views = scan_node_views(
+            snapshot,
+            Some(label.as_str()),
+            predicates,
+            Some(columns.as_slice()),
+            row_cap_scan_limit(snapshot, Some(label.as_str())),
+        )
+        .await?;
+        for view in views {
+            push(view)?;
+        }
+    }
+    drop(push);
+    crate::exec::limits::check_row_cap(scanned)?;
+    fold.finish().map(Some)
+}
+
 pub(crate) fn execute_aggregate(
     rows: Vec<Row>,
     group_by: &[(Expression, String)],
@@ -12895,7 +13268,7 @@ pub(crate) fn execute_aggregate(
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     use std::collections::BTreeMap;
-    if aggregations_stream(aggregations) {
+    if aggregations_stream(aggregations) || aggregations_fold(aggregations) {
         return execute_aggregate_streaming(rows, group_by, aggregations, params);
     }
 
@@ -13195,50 +13568,16 @@ fn collect_non_null(
 }
 
 fn sum_values(vals: &[RuntimeValue]) -> Result<RuntimeValue, ExecError> {
-    let mut is_float = false;
-    let mut i_total: i64 = 0;
-    let mut f_total: f64 = 0.0;
+    let mut sum = SumState::default();
     for v in vals {
-        match v {
-            RuntimeValue::Integer(n) => {
-                if is_float {
-                    f_total += *n as f64;
-                } else {
-                    // Silent wrap-around would return a plausible wrong number
-                    // at exactly the corpus sizes where sums get large.
-                    i_total = i_total.checked_add(*n).ok_or_else(|| {
-                        ExecError::Runtime(
-                            "integer overflow in sum(); cast an operand with                              toFloat() to aggregate beyond 64-bit range"
-                                .into(),
-                        )
-                    })?;
-                }
-            }
-            RuntimeValue::Float(f) => {
-                if !is_float {
-                    f_total = i_total as f64;
-                    is_float = true;
-                }
-                f_total += *f;
-            }
-            _ => {
-                return Err(ExecError::Runtime(format!(
-                    "sum/avg requires numeric values, got {}",
-                    v.type_name()
-                )))
-            }
-        }
+        sum.add(v)?;
     }
     if vals.is_empty() {
         // openCypher: `sum` over zero rows is 0, unlike avg/min/max which are
         // NULL. `Avg` handles its own empty case before calling here.
         return Ok(RuntimeValue::Integer(0));
     }
-    if is_float {
-        Ok(RuntimeValue::Float(f_total))
-    } else {
-        Ok(RuntimeValue::Integer(i_total))
-    }
+    Ok(sum.value())
 }
 
 // ───────────────────────── NodeId conversion ─────────────────────────
@@ -14216,6 +14555,19 @@ fn execute_factor_operator<'a>(
                     {
                         return Ok(FactorRowSet::from_flat(rows));
                     }
+                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
+                        input,
+                        keys,
+                        snapshot,
+                        params,
+                        row_count_as_usize(skip),
+                        row_count_as_usize(limit),
+                        &routing.row_label_aliases,
+                    )
+                    .await?
+                    {
+                        return Ok(FactorRowSet::from_flat(rows));
+                    }
                 }
                 let input_set = if keys.is_empty() && limit != u64::MAX {
                     let cap = row_window_bound(skip, limit);
@@ -14491,6 +14843,11 @@ fn execute_factor_operator<'a>(
                 {
                     // Same fused fold as the flat arm (its source runs flat).
                     Ok(FactorRowSet::from_flat(rows))
+                } else if let Some(rows) =
+                    try_fused_scan_aggregate(input, group_by, aggregations, snapshot, params)
+                        .await?
+                {
+                    Ok(FactorRowSet::from_flat(rows))
                 } else {
                     let input_set =
                         execute_factor_inner_with_routing(input, snapshot, params, outer, routing)
@@ -14529,19 +14886,6 @@ fn execute_factor_operator<'a>(
                     let keep = if *negated { !matched } else { matched };
                     if keep {
                         out.push(row);
-                    }
-                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
-                        input,
-                        keys,
-                        snapshot,
-                        params,
-                        row_count_as_usize(skip),
-                        row_count_as_usize(limit),
-                        &routing.row_label_aliases,
-                    )
-                    .await?
-                    {
-                        return Ok(FactorRowSet::from_flat(rows));
                     }
                 }
                 Ok(FactorRowSet::from_flat(out))

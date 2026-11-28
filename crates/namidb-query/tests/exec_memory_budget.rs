@@ -409,7 +409,6 @@ async fn factorised_path_is_bounded_like_the_flat_path() {
     let limit = 64 * MIB;
     for cypher in [
         "UNWIND range(1, 600000) AS i RETURN i, toString(i) AS s",
-        "UNWIND range(1, 1000) AS i UNWIND range(1, 900) AS j RETURN collect(j)[0] AS n",
         "MATCH (a:Person), (b:Person) RETURN a.name, b.name",
         "UNWIND range(1, 120000) AS i RETURN i, toString(i) AS s ORDER BY s",
     ] {
@@ -443,6 +442,24 @@ async fn factorised_path_is_bounded_like_the_flat_path() {
         Some(&namidb_query::RuntimeValue::Integer(900_000))
     );
     assert!(budget.peak_bytes() < MIB, "peak {}", budget.peak_bytes());
+    // Same for a collect() over the nested UNWIND: 3.5.4 materialises the
+    // 900k rows first; the 3.6 fold keeps only the collected values (900k
+    // integers, well under the budget).
+    let cypher = "UNWIND range(1, 1000) AS i UNWIND range(1, 900) AS j RETURN collect(j)[0] AS n";
+    namidb_query::exec::pipeline::set_row_pipeline_for_tests(Some(false));
+    let budget = Arc::new(QueryMemoryBudget::new(limit));
+    let legacy = run_factor(&writer, cypher, Some(Arc::clone(&budget))).await;
+    namidb_query::exec::pipeline::set_row_pipeline_for_tests(None);
+    expect_query_scope(legacy.expect_err(cypher), limit);
+    let budget = Arc::new(QueryMemoryBudget::new(limit));
+    let rows = run_factor(&writer, cypher, Some(Arc::clone(&budget)))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0].get("n"),
+        Some(&namidb_query::RuntimeValue::Integer(1))
+    );
+    assert!(budget.peak_bytes() <= limit);
 
     let cypher = "MATCH (p:Person) WHERE p.name STARTS WITH 'person-1' \
                   UNWIND range(1, 10) AS i RETURN p.name AS name, i ORDER BY name, i";
