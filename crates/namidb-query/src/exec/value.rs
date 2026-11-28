@@ -42,6 +42,18 @@ pub enum RuntimeValue {
     /// by binding a pattern part `p = (a)-[r]->(b)`. RFC-009 §"Path
     /// binding (caso simple)". Variable-length paths land.
     Path(Vec<RuntimeValue>),
+    /// Cypher DURATION (`duration()`, `duration.between`). Boxed so the
+    /// enum stays small. Stored as its ISO-8601 string.
+    Duration(Box<crate::exec::temporal::CypherDuration>),
+    /// Cypher TIME (`offset = Some(seconds)`) or LOCALTIME (`None`):
+    /// nanoseconds since midnight. Stored as its ISO-8601 string.
+    Time {
+        nanos: i64,
+        offset: Option<i32>,
+    },
+    /// Cypher POINT (`point({x, y})`, `point({latitude, longitude})`).
+    /// Stored as the map `{crs, srid, x, y[, z]}`.
+    Point(Box<crate::exec::spatial::CypherPoint>),
 }
 
 impl RuntimeValue {
@@ -77,6 +89,12 @@ impl RuntimeValue {
             RuntimeValue::Vector(_) => "VECTOR",
             RuntimeValue::Vector8 { .. } => "VECTOR",
             RuntimeValue::Path(_) => "PATH",
+            RuntimeValue::Duration(_) => "DURATION",
+            RuntimeValue::Time {
+                offset: Some(_), ..
+            } => "TIME",
+            RuntimeValue::Time { offset: None, .. } => "LOCAL TIME",
+            RuntimeValue::Point(_) => "POINT",
         }
     }
 }

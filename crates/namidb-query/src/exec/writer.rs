@@ -2179,6 +2179,7 @@ fn apply_spread_properties(
             continue;
         }
         let core = runtime_to_core(&v, spread_expr).map_err(ExecError::Runtime)?;
+        let v = as_stored(v, &core);
         core_props.insert(k.clone(), core);
         runtime_props.insert(k, v);
     }
@@ -2675,6 +2676,7 @@ async fn apply_create(
                         continue;
                     }
                     let core = runtime_to_core(&v, expr).map_err(ExecError::Runtime)?;
+                    let v = as_stored(v, &core);
                     core_props.insert(k.clone(), core);
                     runtime_props.insert(k.clone(), v);
                 }
@@ -2771,6 +2773,7 @@ async fn apply_create(
                     }
                     let v = evaluate(expr, &row, params)?;
                     let core = runtime_to_core(&v, expr).map_err(ExecError::Runtime)?;
+                    let v = as_stored(v, &core);
                     core_props.insert(k.clone(), core);
                     runtime_props.insert(k.clone(), v);
                 }
@@ -4330,6 +4333,7 @@ fn materialize_merge_node_pattern(
             continue;
         }
         let core = runtime_to_core(&value, expr).map_err(ExecError::Runtime)?;
+        let value = as_stored(value, &core);
         core_properties.insert(key.clone(), core);
         properties.insert(key.clone(), value);
     }
@@ -4372,6 +4376,7 @@ fn materialize_merge_rel_properties(
         // Run the same storability validation as the create branch even
         // though only runtime values are needed for the residual comparison.
         let core = runtime_to_core(&value, expr).map_err(ExecError::Runtime)?;
+        let value = as_stored(value, &core);
         core_properties.insert(key.clone(), core);
         runtime_properties.insert(key.clone(), value);
     }
@@ -4855,7 +4860,7 @@ fn runtime_values_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
         (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => {
             x.edge_type == y.edge_type && x.src == y.src && x.dst == y.dst
         }
-        _ => false,
+        (x, y) => crate::exec::temporal::equals(x, y).unwrap_or(false),
     }
 }
 
@@ -4908,6 +4913,11 @@ fn runtime_to_core(v: &RuntimeValue, expr: &Expression) -> Result<CoreValue, Str
             }
             Ok(CoreValue::Map(out))
         }
+        // 3.6: no new storage type. DURATION / TIME store as their ISO-8601
+        // string, POINT as its `{crs, srid, x, y[, z]}` map.
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => {
+            runtime_value_to_core(v)
+        }
         other => Err(format!(
             "property value at `{}` is {} — only scalars, lists, and string-keyed maps are storable",
             expr,
@@ -4933,6 +4943,25 @@ fn node_runtime_props_to_core(
 /// the error to. Used when re-serialising a previously-bound node /
 /// rel's properties back to the writer (SET applied to a property
 /// that came from a Node value).
+/// The value a later read of the stored property returns. DURATION / TIME /
+/// POINT are stored as strings / maps, so CREATE ... RETURN and MERGE
+/// matching see the stored form, exactly as a subsequent MATCH does.
+fn as_stored(v: RuntimeValue, core: &CoreValue) -> RuntimeValue {
+    fn holds_value36(v: &RuntimeValue) -> bool {
+        match v {
+            RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => true,
+            RuntimeValue::List(items) => items.iter().any(holds_value36),
+            RuntimeValue::Map(m) => m.values().any(holds_value36),
+            _ => false,
+        }
+    }
+    if holds_value36(&v) {
+        RuntimeValue::from(core.clone())
+    } else {
+        v
+    }
+}
+
 fn runtime_value_to_core(v: &RuntimeValue) -> Result<CoreValue, String> {
     match v {
         RuntimeValue::Null => Ok(CoreValue::Null),
@@ -4962,6 +4991,12 @@ fn runtime_value_to_core(v: &RuntimeValue) -> Result<CoreValue, String> {
             }
             Ok(CoreValue::Map(out))
         }
+        // 3.6: no new storage type. DURATION / TIME store as their ISO-8601
+        // string, POINT as its `{crs, srid, x, y[, z]}` map.
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => Ok(CoreValue::Str(
+            crate::exec::temporal::render_iso(v).unwrap_or_default(),
+        )),
+        RuntimeValue::Point(p) => runtime_value_to_core(&RuntimeValue::Map(p.to_map())),
         other => Err(format!(
             "{} is not storable (only scalars, lists, and string-keyed maps round-trip)",
             other.type_name()

@@ -14,11 +14,14 @@ pub mod graph_routes;
 pub mod late_topn;
 pub mod leapfrog;
 pub mod limits;
+pub mod math_fns;
 pub mod memory;
 pub mod path_count;
 pub mod pipeline;
 pub mod row;
 pub mod show;
+pub mod spatial;
+pub mod temporal;
 pub mod text_scoring;
 pub mod value;
 pub mod walker;
@@ -39,6 +42,8 @@ pub use row::Row;
 pub use show::{
     show_constraints_rows, show_indexes_columns, show_indexes_rows, show_schema_columns,
 };
+pub use spatial::CypherPoint;
+pub use temporal::CypherDuration;
 pub use value::{NodeValue, RelValue, RuntimeValue};
 pub use walker::{
     cancel_filter_membership_carries, eligibility_cache_hits, execute, execute_factor_path,

@@ -1141,7 +1141,10 @@ pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
         | RuntimeValue::Integer(_)
         | RuntimeValue::Float(_)
         | RuntimeValue::Date(_)
-        | RuntimeValue::DateTime(_) => 0,
+        | RuntimeValue::DateTime(_)
+        | RuntimeValue::Time { .. } => 0,
+        RuntimeValue::Duration(_) => alloc(std::mem::size_of::<crate::exec::CypherDuration>()),
+        RuntimeValue::Point(_) => alloc(std::mem::size_of::<crate::exec::CypherPoint>()),
         RuntimeValue::String(s) => string_heap(s, s.capacity()),
         RuntimeValue::Bytes(b) => alloc(b.capacity()),
         RuntimeValue::Vector(v) => alloc(v.capacity().saturating_mul(4)),
@@ -1255,6 +1258,9 @@ pub fn estimate_value_text_bytes(value: &RuntimeValue) -> usize {
         RuntimeValue::Float(_) => 24,
         RuntimeValue::Date(_) => 12,
         RuntimeValue::DateTime(_) => 36,
+        RuntimeValue::Time { .. } => 24,
+        RuntimeValue::Duration(_) => 48,
+        RuntimeValue::Point(_) => 96,
         RuntimeValue::String(s) => 2 * s.len() + 2,
         RuntimeValue::Bytes(b) => b.len().div_ceil(3) * 4 + 2,
         RuntimeValue::Vector(v) => v.len().saturating_mul(25) + 2,
