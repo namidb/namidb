@@ -254,7 +254,9 @@ fn property_access(target: &RuntimeValue, key: &str) -> RuntimeValue {
             _ => r.properties.get(key).cloned().unwrap_or(RuntimeValue::Null),
         },
         RuntimeValue::Map(m) => m.get(key).cloned().unwrap_or(RuntimeValue::Null),
-        _ => RuntimeValue::Null,
+        other => super::temporal::property(other, key)
+            .or_else(|| super::spatial::property(other, key))
+            .unwrap_or(RuntimeValue::Null),
     }
 }
 
@@ -317,7 +319,7 @@ fn eval_unary(op: UnaryOp, v: &RuntimeValue) -> RuntimeValue {
         UnaryOp::Neg => match v {
             RuntimeValue::Integer(n) => RuntimeValue::Integer(-*n),
             RuntimeValue::Float(f) => RuntimeValue::Float(-*f),
-            _ => RuntimeValue::Null,
+            other => super::temporal::negate(other).unwrap_or(RuntimeValue::Null),
         },
         UnaryOp::Not => match v.as_bool() {
             Some(b) => RuntimeValue::Bool(!b),
@@ -351,6 +353,9 @@ fn eval_binary(
         _ => {
             if a.is_null() || b.is_null() {
                 return Ok(RuntimeValue::Null);
+            }
+            if let Some(result) = super::temporal::binary(op, a, b, span) {
+                return result;
             }
             match op {
                 BinaryOp::Add => arith(a, b, span, "+", |x, y| x + y, |x, y| x + y, true),
@@ -528,6 +533,8 @@ fn scalar_to_string(v: &RuntimeValue) -> Option<String> {
         }
         RuntimeValue::DateTime(micros) => chrono::DateTime::from_timestamp_micros(*micros)
             .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => super::temporal::render_iso(v),
+        RuntimeValue::Point(p) => Some(p.to_cypher_string()),
         _ => None,
     }
 }
@@ -553,7 +560,7 @@ pub(crate) fn is_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
         }
         (RuntimeValue::Date(x), RuntimeValue::Date(y)) => x == y,
         (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => x == y,
-        _ => false,
+        (x, y) => super::temporal::equals(x, y).unwrap_or(false),
     }
 }
 
@@ -579,7 +586,7 @@ fn compare(a: &RuntimeValue, b: &RuntimeValue) -> Option<Ordering> {
         (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => Some(x.cmp(y)),
         (RuntimeValue::Date(x), RuntimeValue::Date(y)) => Some(x.cmp(y)),
         (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => Some(x.cmp(y)),
-        _ => None,
+        (x, y) => super::temporal::compare(x, y),
     }
 }
 
@@ -883,7 +890,9 @@ fn call_scalar_function(
         }),
         // `round`/`floor`/`ceil`/`sqrt` always return a Float, matching
         // Neo4j; an integer argument is promoted first.
-        "round" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::round)),
+        "round" if args.len() <= 1 => {
+            single_arg(name, args, span).map(|v| num_to_float(&v, f64::round))
+        }
         "floor" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::floor)),
         "ceil" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::ceil)),
         "sqrt" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::sqrt)),
@@ -1044,11 +1053,16 @@ fn call_scalar_function(
             [] => Ok(RuntimeValue::DateTime(now_micros())),
             [RuntimeValue::Null] => Ok(RuntimeValue::Null),
             [RuntimeValue::DateTime(m)] => Ok(RuntimeValue::DateTime(*m)),
-            [RuntimeValue::String(s)] => parse_iso_datetime(s, span),
-            _ => Err(EvalError::new(
-                format!("{name}() takes no arguments or a single ISO-8601 string"),
-                span,
-            )),
+            // 3.6: extended ISO forms, maps and dates (temporal module).
+            [RuntimeValue::String(s)] => parse_iso_datetime(s, span).or_else(|error| {
+                super::temporal::datetime_extended(name, args, span).unwrap_or(Err(error))
+            }),
+            _ => super::temporal::datetime_extended(name, args, span).unwrap_or_else(|| {
+                Err(EvalError::new(
+                    format!("{name}() takes no arguments or a single ISO-8601 string"),
+                    span,
+                ))
+            }),
         },
 
         // `date()` — Cypher calendar date, days since the epoch
@@ -1058,17 +1072,28 @@ fn call_scalar_function(
             [] => Ok(RuntimeValue::Date((now_micros() / 86_400_000_000) as i32)),
             [RuntimeValue::Null] => Ok(RuntimeValue::Null),
             [RuntimeValue::Date(d)] => Ok(RuntimeValue::Date(*d)),
-            [RuntimeValue::String(s)] => parse_iso_date(s, span),
-            _ => Err(EvalError::new(
-                "date() takes no arguments or a single YYYY-MM-DD string",
-                span,
-            )),
+            // 3.6: extended ISO forms, maps and datetimes (temporal module).
+            [RuntimeValue::String(s)] => parse_iso_date(s, span).or_else(|error| {
+                super::temporal::date_extended(args, span).unwrap_or(Err(error))
+            }),
+            _ => super::temporal::date_extended(args, span).unwrap_or_else(|| {
+                Err(EvalError::new(
+                    "date() takes no arguments or a single YYYY-MM-DD string",
+                    span,
+                ))
+            }),
         },
 
-        _ => Err(EvalError::unsupported(
-            format!("function `{}` is not supported in v0", name),
-            span,
-        )),
+        // 3.6 value functions: durations / times, points, the numeric set.
+        _ => super::temporal::call_function(name, args, span)
+            .or_else(|| super::spatial::call_function(name, args, span))
+            .or_else(|| super::math_fns::call_function(name, args, span))
+            .unwrap_or_else(|| {
+                Err(EvalError::unsupported(
+                    format!("function `{}` is not supported in v0", name),
+                    span,
+                ))
+            }),
     }
 }
 

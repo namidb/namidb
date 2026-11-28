@@ -4784,7 +4784,7 @@ fn runtime_values_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
         (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => {
             x.edge_type == y.edge_type && x.src == y.src && x.dst == y.dst
         }
-        _ => false,
+        (x, y) => crate::exec::temporal::equals(x, y).unwrap_or(false),
     }
 }
 
@@ -4836,6 +4836,11 @@ fn runtime_to_core(v: &RuntimeValue, expr: &Expression) -> Result<CoreValue, Str
                 out.insert(k.clone(), runtime_to_core(v, expr)?);
             }
             Ok(CoreValue::Map(out))
+        }
+        // 3.6: no new storage type. DURATION / TIME store as their ISO-8601
+        // string, POINT as its `{crs, srid, x, y[, z]}` map.
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => {
+            runtime_value_to_core(v)
         }
         other => Err(format!(
             "property value at `{}` is {} — only scalars, lists, and string-keyed maps are storable",
@@ -4891,6 +4896,12 @@ fn runtime_value_to_core(v: &RuntimeValue) -> Result<CoreValue, String> {
             }
             Ok(CoreValue::Map(out))
         }
+        // 3.6: no new storage type. DURATION / TIME store as their ISO-8601
+        // string, POINT as its `{crs, srid, x, y[, z]}` map.
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => Ok(CoreValue::Str(
+            crate::exec::temporal::render_iso(v).unwrap_or_default(),
+        )),
+        RuntimeValue::Point(p) => runtime_value_to_core(&RuntimeValue::Map(p.to_map())),
         other => Err(format!(
             "{} is not storable (only scalars, lists, and string-keyed maps round-trip)",
             other.type_name()

@@ -12112,6 +12112,26 @@ fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
         RuntimeValue::DateTime(d) => {
             let _ = write!(out, "T{d};");
         }
+        // 3.6 value kinds. A TIME fingerprints by its UTC instant so values
+        // `=` calls equal group together.
+        RuntimeValue::Duration(d) => {
+            let _ = write!(out, "U{},{},{},{};", d.months, d.days, d.seconds, d.nanos);
+        }
+        RuntimeValue::Time { nanos, offset } => {
+            let utc = nanos - offset.unwrap_or(0) as i64 * 1_000_000_000;
+            let _ = write!(out, "H{}{utc};", if offset.is_some() { 'z' } else { 'l' });
+        }
+        RuntimeValue::Point(p) => {
+            let bits = |f: f64| if f == 0.0 { 0u64 } else { f.to_bits() };
+            let _ = write!(
+                out,
+                "G{}:{:016x}:{:016x}:{};",
+                p.srid,
+                bits(p.x),
+                bits(p.y),
+                p.z.map_or(String::new(), |z| format!("{:016x}", bits(z)))
+            );
+        }
         RuntimeValue::Path(items) => {
             let _ = write!(out, "P{}:", items.len());
             for it in items {
