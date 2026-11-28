@@ -104,9 +104,25 @@ pub struct QueryMemoryExceeded {
     pub required_bytes: usize,
     /// The limit that was exceeded, in bytes.
     pub limit_bytes: usize,
+    // 3.6 fpl: where the query stood when it was stopped, for an actionable
+    // message. Filled in by the executor as the error leaves an operator.
+    /// The operator that was running (EXPLAIN name), when known.
+    pub operator: Option<&'static str>,
+    /// Rows that operator had produced, when known.
+    pub rows: Option<usize>,
 }
 
 impl QueryMemoryExceeded {
+    /// The same refusal, attributed to `operator` (and its row count) unless
+    /// an inner operator already claimed it (3.6 fpl).
+    pub fn at_operator(mut self, operator: &'static str, rows: Option<usize>) -> Self {
+        if self.operator.is_none() {
+            self.operator = Some(operator);
+            self.rows = rows;
+        }
+        self
+    }
+
     /// `true` when a retry can succeed once other queries finish (`Shared`,
     /// `Process`); `false` for the deterministic per-query budget.
     pub fn is_transient(&self) -> bool {
@@ -117,13 +133,40 @@ impl QueryMemoryExceeded {
 impl fmt::Display for QueryMemoryExceeded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.scope {
-            QueryMemoryScope::Query => write!(
-                f,
-                "query exceeded its working-memory budget: it needs at least {} bytes, \
-                 the per-query limit (NAMIDB_QUERY_MEMORY_MAX_BYTES) is {} bytes; \
-                 return fewer or narrower rows (LIMIT, pagination, aggregation)",
-                self.required_bytes, self.limit_bytes
-            ),
+            QueryMemoryScope::Query => {
+                write!(f, "query exceeded its working-memory budget")?;
+                // 3.6 fpl: name the operator and its rows, so the statement
+                // can be fixed where it grows.
+                if let Some(operator) = self.operator {
+                    write!(f, " in {operator}")?;
+                    if let Some(rows) = self.rows {
+                        write!(f, " (after producing {rows} rows)")?;
+                    }
+                }
+                write!(
+                    f,
+                    ": it needs at least {} bytes ({}), the per-query limit \
+                     (NAMIDB_QUERY_MEMORY_MAX_BYTES) is {} bytes ({}); ",
+                    self.required_bytes,
+                    human_bytes(self.required_bytes),
+                    self.limit_bytes,
+                    human_bytes(self.limit_bytes)
+                )?;
+                match self.operator {
+                    Some("Aggregate") => write!(
+                        f,
+                        "collect() and DISTINCT aggregates keep every value they gather: \
+                         aggregate with count() / count(DISTINCT ...), collect fewer or \
+                         narrower values (a property instead of the whole node), page with \
+                         SKIP/LIMIT before collecting, or raise NAMIDB_QUERY_MEMORY_MAX_BYTES"
+                    ),
+                    _ => write!(
+                        f,
+                        "return fewer or narrower rows (LIMIT, pagination, aggregation) \
+                         or raise NAMIDB_QUERY_MEMORY_MAX_BYTES"
+                    ),
+                }
+            }
             QueryMemoryScope::Shared => write!(
                 f,
                 "query working memory unavailable: it needs {} bytes but concurrent \
@@ -326,6 +369,8 @@ impl QueryMemoryBudget {
             scope: QueryMemoryScope::Query,
             required_bytes: self.used_bytes().saturating_add(1),
             limit_bytes: self.limit,
+            operator: None,
+            rows: None,
         })
     }
 
@@ -364,6 +409,8 @@ impl QueryMemoryBudget {
                     scope: QueryMemoryScope::Process,
                     required_bytes: resident,
                     limit_bytes: max,
+                    operator: None,
+                    rows: None,
                 });
                 false
             }
@@ -393,6 +440,8 @@ impl QueryMemoryBudget {
                 scope: QueryMemoryScope::Query,
                 required_bytes: projected,
                 limit_bytes: self.limit,
+                operator: None,
+                rows: None,
             });
         }
         if let Some(pool) = &self.pool {
@@ -411,6 +460,8 @@ impl QueryMemoryBudget {
                         scope: QueryMemoryScope::Shared,
                         required_bytes: projected,
                         limit_bytes: pool.capacity_bytes(),
+                        operator: None,
+                        rows: None,
                     });
                 }
                 self.pool_held.fetch_add(need, Ordering::AcqRel);
@@ -428,6 +479,8 @@ impl QueryMemoryBudget {
                         scope: QueryMemoryScope::Process,
                         required_bytes: resident,
                         limit_bytes: max,
+                        operator: None,
+                        rows: None,
                     });
                 }
             }
@@ -541,6 +594,8 @@ pub(crate) fn scoped_memory_error() -> ExecError {
             scope: QueryMemoryScope::Process,
             required_bytes: 0,
             limit_bytes: 0,
+            operator: None,
+            rows: None,
         });
     ExecError::MemoryLimit(exceeded)
 }
@@ -570,6 +625,17 @@ pub(crate) fn hold_bytes(bytes: usize) -> Result<(), ExecError> {
     match outcome {
         Some(Err(exceeded)) => Err(ExecError::MemoryLimit(exceeded)),
         _ => Ok(()),
+    }
+}
+
+/// Attribute a memory stop to the operator it left (3.6 fpl): the innermost
+/// operator wins, other errors pass through unchanged.
+pub(crate) fn attribute(err: ExecError, operator: &'static str, rows: Option<usize>) -> ExecError {
+    match err {
+        ExecError::MemoryLimit(exceeded) => {
+            ExecError::MemoryLimit(exceeded.at_operator(operator, rows))
+        }
+        other => other,
     }
 }
 
@@ -1062,6 +1128,22 @@ const STRING_SIZE: usize = std::mem::size_of::<String>();
 const SLOT_SIZE: usize = std::mem::size_of::<Slot>();
 
 #[inline]
+/// `1.5 GiB`-style rendering for error messages (3.6 fpl).
+fn human_bytes(bytes: usize) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn round_up(value: usize, multiple: usize) -> usize {
     value.div_ceil(multiple).saturating_mul(multiple)
 }

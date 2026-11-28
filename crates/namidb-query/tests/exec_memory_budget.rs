@@ -115,6 +115,8 @@ fn err_message_names_the_knob(budget: &QueryMemoryBudget) -> bool {
         scope: QueryMemoryScope::Query,
         required_bytes: budget.limit_bytes() + 1,
         limit_bytes: budget.limit_bytes(),
+        operator: None,
+        rows: None,
     })
     .to_string();
     text.contains("working-memory budget") && text.contains("NAMIDB_QUERY_MEMORY_MAX_BYTES")

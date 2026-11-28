@@ -274,7 +274,10 @@ pub(crate) fn execute_inner_with_routing<'a>(
         // same collector to attribute stats per operator.
         let profile_start = crate::profile::collector_present().then(std::time::Instant::now);
         let mem_base = crate::exec::memory::frame_base();
-        let result = execute_operator(plan, snapshot, params, outer, routing).await;
+        // 3.6 fpl: a memory stop names the operator it happened in.
+        let result = execute_operator(plan, snapshot, params, outer, routing)
+            .await
+            .map_err(|e| crate::exec::memory::attribute(e, plan.operator_name(), None));
         // Row-cap guard: bound the rows any single operator hands up. This
         // covers every operator uniformly (NodeScan, Expand, CrossProduct,
         // HashJoin, Unwind, ...); the most explosive producers also fail
@@ -287,7 +290,9 @@ pub(crate) fn execute_inner_with_routing<'a>(
             // big producers already failed fast if the operator outgrew the
             // budget mid-flight; this boundary check covers every operator.
             if let Some(base) = mem_base {
-                crate::exec::memory::settle(base, rows, operator_output_kind(plan))?;
+                crate::exec::memory::settle(base, rows, operator_output_kind(plan)).map_err(
+                    |e| crate::exec::memory::attribute(e, plan.operator_name(), Some(rows.len())),
+                )?;
             }
         }
         if let Some(start) = profile_start {
@@ -317,8 +322,21 @@ fn operator_output_kind(plan: &LogicalPlan) -> crate::exec::memory::OutputKind {
         LogicalPlan::Project {
             distinct: false, ..
         } if crate::exec::pipeline::row_pipeline_enabled() => OutputKind::Replaced,
+        // 3.6 fpl: a streamed aggregate folds and drops each input row, so
+        // its peak is the larger of input and output, not their sum.
+        LogicalPlan::Aggregate { aggregations, .. }
+            if aggregate_accounting_enabled()
+                && (aggregations_stream(aggregations) || aggregations_fold(aggregations)) =>
+        {
+            OutputKind::Replaced
+        }
         _ => OutputKind::Additive,
     }
+}
+
+/// 3.6 fpl: [`crate::exec::plan_routes::Route::AggregateAccounting`].
+fn aggregate_accounting_enabled() -> bool {
+    crate::exec::plan_routes::enabled(crate::exec::plan_routes::Route::AggregateAccounting)
 }
 
 /// The operator dispatch behind [`execute_inner_with_routing`], kept apart so
@@ -1330,7 +1348,13 @@ fn execute_operator<'a>(
                 } else {
                     let rows =
                         execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                    execute_aggregate(rows, group_by, aggregations, params)
+                    // 3.6 fpl: the input was charged at its operator
+                    // boundary, and this operator settles its own output.
+                    if aggregations_stream(aggregations) || aggregations_fold(aggregations) {
+                        execute_aggregate_streaming(rows, group_by, aggregations, params, true)
+                    } else {
+                        execute_aggregate(rows, group_by, aggregations, params)
+                    }
                 }
             }
 
@@ -15304,10 +15328,26 @@ fn execute_aggregate_streaming(
     group_by: &[(Expression, String)],
     aggregations: &[(String, AggregateExpr)],
     params: &Params,
+    release_input: bool,
 ) -> Result<Vec<Row>, ExecError> {
     let mut fold = StreamFold::new(group_by, aggregations, params);
+    // 3.6 fpl: each folded row is dropped right away; stop charging it, so a
+    // `collect()` is not held to input plus output at once. Only where the
+    // rows were charged at an operator boundary that this operator settles.
+    let release = release_input && fold.meter.active() && aggregate_accounting_enabled();
+    let mut consumed = 0usize;
     for row in rows {
         fold.fold(&row)?;
+        if release {
+            consumed = consumed.saturating_add(crate::exec::memory::estimate_row_bytes(&row));
+            if consumed >= crate::exec::memory::METER_FLUSH_BYTES {
+                crate::exec::memory::exchange(std::mem::take(&mut consumed), 0)?;
+            }
+        }
+    }
+    if release {
+        crate::exec::memory::exchange(consumed, 0)?;
+        crate::exec::plan_routes::record_aggregate_input_released();
     }
     fold.finish()
 }
@@ -15437,6 +15477,12 @@ impl<'a> StreamFold<'a> {
                 row.set(alias.clone(), acc.finish());
             }
             out.push(row);
+        }
+        if aggregate_accounting_enabled() {
+            // 3.6 fpl: the groups' state was moved into `out`; count it
+            // once, as output, not once as state and again as output.
+            let state = self.meter.bytes();
+            self.meter.release(state);
         }
         self.meter.observe(&out)?;
         Ok(out)
@@ -15642,7 +15688,7 @@ pub(crate) fn execute_aggregate(
 ) -> Result<Vec<Row>, ExecError> {
     use std::collections::BTreeMap;
     if aggregations_stream(aggregations) || aggregations_fold(aggregations) {
-        return execute_aggregate_streaming(rows, group_by, aggregations, params);
+        return execute_aggregate_streaming(rows, group_by, aggregations, params, false);
     }
 
     let mut groups: BTreeMap<String, (Vec<RuntimeValue>, Vec<Row>)> = BTreeMap::new();
