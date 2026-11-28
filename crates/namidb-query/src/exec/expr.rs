@@ -225,7 +225,45 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
         ExpressionKind::Exists(_) | ExpressionKind::ExistsSubquery(_) => Err(
             EvalError::unsupported("EXISTS is not supported in this position", span),
         ),
+        // Lowering hoists COUNT/COLLECT subqueries out of the positions it
+        // supports; one that reaches evaluation sits elsewhere.
+        ExpressionKind::Subquery(_) => Err(EvalError::unsupported(
+            "COUNT { … } / COLLECT { … } is supported in WHERE, WITH, RETURN, \
+             ORDER BY, UNWIND and SET (not inside a list comprehension, \
+             quantifier or reduce body); compute it in a WITH first",
+            span,
+        )),
     }
+}
+
+/// `__map_project(target, include_all, {entries})`: the properties of
+/// `target` when `include_all`, overlaid with `entries` in order. A null
+/// target projects to null (Neo4j semantics).
+fn eval_map_projection(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+    let [target, include_all, RuntimeValue::Map(entries)] = args else {
+        return Err(EvalError::new("malformed map projection", span));
+    };
+    let base = match target {
+        RuntimeValue::Null => return Ok(RuntimeValue::Null),
+        RuntimeValue::Node(n) => &n.properties,
+        RuntimeValue::Rel(r) => &r.properties,
+        RuntimeValue::Map(m) => m,
+        _ => {
+            return Err(EvalError::new(
+                "a map projection needs a node, relationship or map",
+                span,
+            ))
+        }
+    };
+    let mut out = if matches!(include_all, RuntimeValue::Bool(true)) {
+        base.clone()
+    } else {
+        Default::default()
+    };
+    for (key, value) in entries {
+        out.insert(key.clone(), value.clone());
+    }
+    Ok(RuntimeValue::Map(out))
 }
 
 fn literal_to_runtime(l: &Literal) -> RuntimeValue {
@@ -723,6 +761,9 @@ fn call_scalar_function(
             RuntimeValue::Map(m) => RuntimeValue::Map(m.clone()),
             _ => RuntimeValue::Null,
         }),
+        // 3.6 fcy: map projection `n { .a, key: expr, .* }`, desugared by the
+        // parser to `__map_project(n, <include all>, {entries})`.
+        crate::parser::grammar::MAP_PROJECT_FN => eval_map_projection(args, span),
 
         // --- Path element functions (RFC-004). A path is the alternating
         // sequence `[Node, Rel, Node, Rel, ..., Node]`; `nodes` returns the node

@@ -522,6 +522,26 @@ fn collect_from_expr(expr: &Expression, req: &mut RequiredSet) {
         }
         ExpressionKind::IsNull { expr, .. } => collect_from_expr(expr, req),
         ExpressionKind::FunctionCall { name, args, .. } => {
+            // 3.6 fcy: a map projection without `.*` reads only the keys its
+            // entries name (each a `target.key` entry, visited below).
+            if let ([segment], [target, include_all, rest @ ..]) =
+                (name.segments.as_slice(), args.as_slice())
+            {
+                if segment.name == crate::parser::grammar::MAP_PROJECT_FN
+                    && matches!(
+                        include_all.kind,
+                        ExpressionKind::Literal(crate::parser::ast::Literal::Boolean(false))
+                    )
+                {
+                    if let ExpressionKind::Variable(id) = &target.kind {
+                        req.record_touch(&id.name);
+                        for a in rest {
+                            collect_from_expr(a, req);
+                        }
+                        return;
+                    }
+                }
+            }
             // `id(n)`, `elementId(n)` and `labels(n)` read no property.
             // `keys(n)` and `properties(n)` do, and stay `All` below.
             if let ([segment], [arg]) = (name.segments.as_slice(), args.as_slice()) {
@@ -560,6 +580,15 @@ fn collect_from_expr(expr: &Expression, req: &mut RequiredSet) {
             }
             if let Some(w) = &mc.where_ {
                 collect_from_expr(w, req);
+            }
+        }
+        // 3.6 fcy: hoisted by lowering, never in a lowered plan; if one
+        // were, every alias its body names is needed whole.
+        ExpressionKind::Subquery(sq) => {
+            let mut names = BTreeSet::new();
+            crate::optimize::visit_query_aliases(&sq.query, &mut names);
+            for n in names {
+                req.record_all(&n);
             }
         }
         ExpressionKind::List(xs) => {

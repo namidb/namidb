@@ -271,7 +271,14 @@ impl fmt::Display for ForeachClause {
 
 impl fmt::Display for CallSubqueryClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CALL {{ {} }}", self.query)
+        write!(f, "CALL {{ {} }}", self.query)?;
+        if let Some(itx) = &self.in_transactions {
+            f.write_str(" IN TRANSACTIONS")?;
+            if let Some(n) = &itx.batch_rows {
+                write!(f, " OF {n} ROWS")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -299,6 +306,9 @@ impl fmt::Display for CallClause {
                 if let Some(a) = &it.alias {
                     write!(f, " AS {a}")?;
                 }
+            }
+            if let Some(w) = &self.where_ {
+                write!(f, " WHERE {w}")?;
             }
         }
         Ok(())
@@ -589,6 +599,13 @@ impl fmt::Display for Expression {
             }
             ExpressionKind::Exists(p) => write!(f, "exists({})", p),
             ExpressionKind::ExistsSubquery(mc) => write!(f, "EXISTS {{ {mc} }}"),
+            ExpressionKind::Subquery(sq) => {
+                let word = match sq.kind {
+                    SubqueryKind::Count => "COUNT",
+                    SubqueryKind::Collect => "COLLECT",
+                };
+                write!(f, "{word} {{ {} }}", sq.query)
+            }
             ExpressionKind::List(items) => {
                 f.write_str("[")?;
                 write_list(f, items, ", ")?;

@@ -236,6 +236,8 @@ fn visit_expression(expr: &Expression, out: &mut BTreeSet<String>) {
                 visit_expression(w, out);
             }
         }
+        // 3.6 fcy: a COUNT/COLLECT body sees the outer scope.
+        ExpressionKind::Subquery(sq) => visit_query_aliases(&sq.query, out),
         ExpressionKind::List(xs) => {
             for x in xs {
                 visit_expression(x, out);
@@ -275,6 +277,57 @@ fn visit_expression(expr: &Expression, out: &mut BTreeSet<String>) {
             visit_expression(&pc.projection, out);
         }
         ExpressionKind::Literal(_) | ExpressionKind::Parameter(_) | ExpressionKind::Star => {}
+    }
+}
+
+/// Stands for "every alias" in an alias set: a subquery body clause this
+/// walk does not look inside (3.6 fcy).
+pub(crate) const OPAQUE_ALIAS: &str = "*";
+
+/// Every alias a subquery body names (3.6 fcy). A clause kind it does not
+/// analyse adds [`OPAQUE_ALIAS`], so callers fall back to "all of them".
+pub(crate) fn visit_query_aliases(q: &crate::parser::ast::Query, out: &mut BTreeSet<String>) {
+    use crate::parser::ast::Clause;
+    let clauses = q
+        .head
+        .clauses
+        .iter()
+        .chain(q.tail.iter().flat_map(|p| p.query.clauses.iter()));
+    for clause in clauses {
+        match clause {
+            Clause::Match(m) => {
+                out.extend(match_clause_aliases(&m.patterns, m.where_.as_ref()));
+            }
+            Clause::With(w) => {
+                for item in &w.items {
+                    visit_expression(&item.expression, out);
+                }
+                for key in &w.order_by {
+                    visit_expression(&key.expression, out);
+                }
+                for e in [&w.where_, &w.skip, &w.limit].into_iter().flatten() {
+                    visit_expression(e, out);
+                }
+            }
+            Clause::Return(r) => {
+                for item in &r.items {
+                    visit_expression(&item.expression, out);
+                }
+                for key in &r.order_by {
+                    visit_expression(&key.expression, out);
+                }
+                for e in [&r.skip, &r.limit].into_iter().flatten() {
+                    visit_expression(e, out);
+                }
+            }
+            Clause::Unwind(u) => {
+                visit_expression(&u.list, out);
+                out.insert(u.alias.name.clone());
+            }
+            _ => {
+                out.insert(OPAQUE_ALIAS.to_string());
+            }
+        }
     }
 }
 
