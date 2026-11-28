@@ -87,9 +87,11 @@ async fn statement_lifecycle() {
     // ── 1. A long write runs off the runtime: RETURN 1 is still answered.
     let cancelled_before = namidb_server::statement::writes_cancelled_on_disconnect();
     let endless = tokio::spawn(app.clone().oneshot(query(ENDLESS_WRITE)));
-    wait_for("the endless write to start", Duration::from_secs(10), || {
-        namidb_server::statement::running_off_runtime_writes() == 1
-    })
+    wait_for(
+        "the endless write to start",
+        Duration::from_secs(10),
+        || namidb_server::statement::running_off_runtime_writes() == 1,
+    )
     .await;
     let started = Instant::now();
     let (status, json) = tokio::time::timeout(
@@ -194,7 +196,10 @@ async fn statement_lifecycle() {
     assert_eq!(status, StatusCode::OK, "{json}");
     let rows = json["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "{json}");
-    assert_eq!(rows[0]["e"], rows[1]["e"], "packed and list spellings differ: {json}");
+    assert_eq!(
+        rows[0]["e"], rows[1]["e"],
+        "packed and list spellings differ: {json}"
+    );
     assert_eq!(rows[0]["e"], serde_json::json!(as_list), "{json}");
     // A malformed packed vector is a client error, not a stored map.
     let (status, json) = send(

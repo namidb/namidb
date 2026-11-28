@@ -112,7 +112,11 @@ fn schema_without(schema: &Schema, resolved: &Resolved) -> Schema {
     }
     if resolved.properties.len() == 1 {
         let still_unique = next
-            .constraint_matching(&resolved.label, &resolved.properties, ConstraintKind::Unique)
+            .constraint_matching(
+                &resolved.label,
+                &resolved.properties,
+                ConstraintKind::Unique,
+            )
             .is_some();
         if !still_unique {
             if let Some(def) = next.labels.get_mut(&resolved.label) {

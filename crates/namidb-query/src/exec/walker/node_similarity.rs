@@ -195,7 +195,9 @@ fn parse_options(args: &[Expression], params: &Params) -> Result<Options, ExecEr
             }
             "direction" | "orientation" => {
                 let RuntimeValue::String(s) = value else {
-                    return Err(bad("`direction` must be 'natural', 'reverse' or 'undirected'"));
+                    return Err(bad(
+                        "`direction` must be 'natural', 'reverse' or 'undirected'",
+                    ));
                 };
                 options.direction = match s.to_ascii_lowercase().as_str() {
                     "natural" | "outgoing" => AlgoDirection::Natural,
@@ -251,11 +253,7 @@ fn parse_options(args: &[Expression], params: &Params) -> Result<Options, ExecEr
                         RuntimeValue::String(s) => s.parse::<NodeId>().map_err(|_| {
                             bad(format_args!("`nodes` entry is not a valid node id: {s}"))
                         })?,
-                        _ => {
-                            return Err(bad(
-                                "`nodes` must be a list of nodes or node-id strings",
-                            ))
-                        }
+                        _ => return Err(bad("`nodes` must be a list of nodes or node-id strings")),
                     };
                     if seen.insert(id) {
                         nodes.push(id);
@@ -438,13 +436,7 @@ pub(super) async fn node_similarity_procedure(
     })?;
     let raw = pairs
         .into_iter()
-        .map(|(a, b, s)| {
-            vec![
-                node_runtime(a),
-                node_runtime(b),
-                RuntimeValue::Float(s),
-            ]
-        })
+        .map(|(a, b, s)| vec![node_runtime(a), node_runtime(b), RuntimeValue::Float(s)])
         .collect();
     project_proc_rows(PROC, &COLUMNS, raw, yield_items)
 }
@@ -471,7 +463,10 @@ impl Interner {
         account: &mut Account,
     ) -> Result<(), ExecError> {
         if self.sources.as_ref().is_some_and(|s| !s.contains(&owner))
-            || self.neighbors.as_ref().is_some_and(|n| !n.contains(&neighbor))
+            || self
+                .neighbors
+                .as_ref()
+                .is_some_and(|n| !n.contains(&neighbor))
         {
             return Ok(());
         }
@@ -561,7 +556,11 @@ async fn all_pairs(
     let owners = owner_ids.len();
     let mut kept = vec![false; owners];
     let mut inverted: Vec<Vec<u32>> = vec![Vec::new(); neighbor_count];
-    account.add(neighbor_count.saturating_mul(LIST_BYTES).saturating_add(owners))?;
+    account.add(
+        neighbor_count
+            .saturating_mul(LIST_BYTES)
+            .saturating_add(owners),
+    )?;
     for (o, list) in adjacency.iter_mut().enumerate() {
         probe.tick()?;
         list.sort_unstable();
@@ -616,7 +615,11 @@ async fn all_pairs(
             if similarity < options.cutoff {
                 continue;
             }
-            best.offer((Score(similarity), Reverse(owner_ids[b as usize]), Reverse(node1)));
+            best.offer((
+                Score(similarity),
+                Reverse(owner_ids[b as usize]),
+                Reverse(node1),
+            ));
         }
         for (node2, _, similarity) in best.into_sorted() {
             match &mut global {
@@ -641,7 +644,9 @@ async fn all_pairs(
         crate::exec::limits::check_row_cap(out.len())?;
     }
     // The working state is gone; only the rows stay charged.
-    let state = account.bytes.saturating_sub(out.len().saturating_mul(PAIR_BYTES));
+    let state = account
+        .bytes
+        .saturating_sub(out.len().saturating_mul(PAIR_BYTES));
     account.release(state);
     Ok(out)
 }
@@ -666,8 +671,14 @@ async fn pairwise(
         let edges = if edge_types.is_empty() {
             Vec::new()
         } else {
-            neighbours_of_any(snapshot, &edge_types, direction, node, EdgeReadMode::Topology)
-                .await?
+            neighbours_of_any(
+                snapshot,
+                &edge_types,
+                direction,
+                node,
+                EdgeReadMode::Topology,
+            )
+            .await?
         };
         let mut neighbors: Vec<NodeId> = edges
             .iter()
@@ -769,7 +780,11 @@ mod tests {
         best.offer((Score(0.9), Reverse(id(4)), Reverse(id(1))));
         best.offer((Score(0.5), Reverse(id(2)), Reverse(id(1))));
         best.offer((Score(0.1), Reverse(id(5)), Reverse(id(1))));
-        let kept: Vec<_> = best.into_sorted().into_iter().map(|(a, _, s)| (a, s)).collect();
+        let kept: Vec<_> = best
+            .into_sorted()
+            .into_iter()
+            .map(|(a, _, s)| (a, s))
+            .collect();
         assert_eq!(kept, vec![(id(4), 0.9), (id(2), 0.5)]);
     }
 }

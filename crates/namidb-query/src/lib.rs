@@ -35,7 +35,6 @@ pub use cost::{
     estimate, BindingMeta, Cardinality, EdgeTypeStats, LabelStats, PropStats, StatsCatalog,
 };
 // 3.6 fddl
-pub use exec::{merge_lookup_stats, MergeLookupStats};
 pub use exec::{
     cancel_filter_membership_carries, current_query_memory, eligibility_cache_hits,
     enforce_node_unique_constraints, evaluate, execute, execute_factor_path, execute_flat_path,
@@ -54,6 +53,7 @@ pub use exec::{
     QueryMemoryBudget, QueryMemoryExceeded, QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue,
     WriteOutcome,
 };
+pub use exec::{merge_lookup_stats, MergeLookupStats};
 // 3.6 l
 pub use exec::{
     filter_membership_seek_multi_value_lookups, filter_membership_speculation_skips,

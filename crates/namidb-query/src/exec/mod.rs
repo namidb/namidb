@@ -22,11 +22,11 @@ pub mod memory;
 pub mod path_count;
 pub mod pipeline;
 // 3.6 fpl
+pub(crate) mod correlated_probe;
 pub mod plan_routes;
 pub(crate) mod procedure_apply;
-pub(crate) mod correlated_probe;
-pub(crate) mod rel_page;
 pub mod rel_index;
+pub(crate) mod rel_page;
 pub mod row;
 pub mod show;
 pub mod spatial;
@@ -77,12 +77,12 @@ pub use walker::{
     FilterMembershipSpeculation, FilterMembershipSpeculationSkips,
 };
 // 3.6 fddl
-pub use writer::{merge_lookup_stats, MergeLookupStats};
 pub use writer::{
     enforce_node_unique_constraints, execute_write, execute_write_checked_with_deadline,
     execute_write_staged, execute_write_staged_with_deadline, execute_write_with_deadline,
     WriteOutcome,
 };
+pub use writer::{merge_lookup_stats, MergeLookupStats};
 // 3.6 fw2: progress-reporting write entry points.
 pub use writer::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
 // 3.6 fmw

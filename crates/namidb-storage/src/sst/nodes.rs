@@ -1668,11 +1668,9 @@ impl RangedNodeBatchStream {
         self.inner
             .next_row_group()
             .await
-            .map_err(|e| {
-                match crate::store_limit::interrupt_in_chain(&e) {
-                    Some(interrupt) => crate::range_cache::interrupt_error(interrupt),
-                    None => Error::invariant(format!("parquet ranged row group: {e}")),
-                }
+            .map_err(|e| match crate::store_limit::interrupt_in_chain(&e) {
+                Some(interrupt) => crate::range_cache::interrupt_error(interrupt),
+                None => Error::invariant(format!("parquet ranged row group: {e}")),
             })
     }
 
@@ -1949,9 +1947,7 @@ async fn ranged_scan_selected_row_groups(
     let mut stream = stream;
     let mut batches: Vec<RecordBatch> = Vec::new();
     while let Some(batch) = stream.next().await {
-        batches.push(
-            batch.map_err(|e| async_parquet_error("stream collect", &path, e))?,
-        );
+        batches.push(batch.map_err(|e| async_parquet_error("stream collect", &path, e))?);
         crate::cancel::check()?;
     }
     Ok((batches, md))

@@ -175,9 +175,9 @@ pub(super) async fn unkeyed_merge_candidates(
         .into_iter()
         .filter(|view| {
             expected.iter().all(|(property, value)| {
-                view.properties
-                    .get(property)
-                    .is_some_and(|stored| runtime_values_equal(&RuntimeValue::from(stored.clone()), value))
+                view.properties.get(property).is_some_and(|stored| {
+                    runtime_values_equal(&RuntimeValue::from(stored.clone()), value)
+                })
             })
         })
         .map(|view| view.id)

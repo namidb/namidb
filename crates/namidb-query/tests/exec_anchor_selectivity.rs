@@ -154,7 +154,11 @@ async fn corpus(name: &str) -> WriterSession {
         let id = NodeId::new();
         cities.push(id);
         writer
-            .upsert_node("City", id, &node(vec![("code", CoreValue::Str(format!("c{c}")))]))
+            .upsert_node(
+                "City",
+                id,
+                &node(vec![("code", CoreValue::Str(format!("c{c}")))]),
+            )
             .unwrap();
     }
     write_people(&mut writer, &cities, 0..PEOPLE - 6);
@@ -203,8 +207,7 @@ fn scans(plan: &LogicalPlan, label: &str) -> bool {
 }
 
 fn hash_joins(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::HashJoin { .. })
-        || plan.children().into_iter().any(hash_joins)
+    matches!(plan, LogicalPlan::HashJoin { .. }) || plan.children().into_iter().any(hash_joins)
 }
 
 /// A `NodeByPropertyValue` (or `NodeById`) binding `alias`; `correlated`

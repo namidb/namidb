@@ -91,7 +91,11 @@ async fn drop_constraint_listing_and_unkeyed_merge_over_http() {
     let base = boot().await;
 
     // DROP CONSTRAINT by name.
-    ok(&base, "CREATE CONSTRAINT uq_a_key FOR (n:A) REQUIRE n.key IS UNIQUE").await;
+    ok(
+        &base,
+        "CREATE CONSTRAINT uq_a_key FOR (n:A) REQUIRE n.key IS UNIQUE",
+    )
+    .await;
     ok(&base, "CREATE (:A {key: 'x'})").await;
     let (status, body) = cypher(&base, "CREATE (:A {key: 'x'})").await;
     assert_ne!(status, 200, "duplicate must be refused: {body}");
@@ -131,9 +135,17 @@ async fn drop_constraint_listing_and_unkeyed_merge_over_http() {
     assert!(!types.contains("GONE_REL"), "{types}");
 
     // MERGE without a constraint: match or create.
-    let body = ok(&base, "MERGE (n:Item {k: 'a'}) ON CREATE SET n.c = 1 RETURN n.c AS c").await;
+    let body = ok(
+        &base,
+        "MERGE (n:Item {k: 'a'}) ON CREATE SET n.c = 1 RETURN n.c AS c",
+    )
+    .await;
     assert!(body.contains("\"c\":1"), "{body}");
-    let body = ok(&base, "MERGE (n:Item {k: 'a'}) ON MATCH SET n.c = 2 RETURN n.c AS c").await;
+    let body = ok(
+        &base,
+        "MERGE (n:Item {k: 'a'}) ON MATCH SET n.c = 2 RETURN n.c AS c",
+    )
+    .await;
     assert!(body.contains("\"c\":2"), "{body}");
     assert!(ok(&base, "MATCH (n:Item) RETURN count(n) AS c")
         .await

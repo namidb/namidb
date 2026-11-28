@@ -53,9 +53,9 @@ impl Bookmark {
         let (namespace, version) = match rest.rsplit_once(':') {
             Some((namespace, version)) => {
                 let valid = !namespace.is_empty()
-                    && namespace
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+                    && namespace.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    });
                 if !valid {
                     return None;
                 }

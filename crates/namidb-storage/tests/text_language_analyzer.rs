@@ -78,7 +78,12 @@ fn hits(found: &Option<Vec<(NodeId, f64)>>) -> Vec<NodeId> {
 async fn namespace(
     name: &str,
     analyzer: TextAnalyzer,
-) -> (Arc<dyn ObjectStore>, NamespacePaths, WriterSession, Vec<NodeId>) {
+) -> (
+    Arc<dyn ObjectStore>,
+    NamespacePaths,
+    WriterSession,
+    Vec<NodeId>,
+) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     let mut writer = WriterSession::open(store.clone(), paths.clone())
@@ -142,15 +147,47 @@ async fn spanish_index_matches_inflections_accents_and_prefixes() {
         assert_eq!(hits(&found), want, "{what}");
     };
     // Singular / plural / accents / case.
-    check(search(&writer, TextAnalyzer::Spanish, "jubilación").await, &[0], "singular");
-    check(search(&writer, TextAnalyzer::Spanish, "JUBILACION").await, &[0], "no accent");
-    check(search(&writer, TextAnalyzer::Spanish, "pensiones").await, &[1], "plural");
-    check(search(&writer, TextAnalyzer::Spanish, "trabajador").await, &[0], "noun");
-    check(search(&writer, TextAnalyzer::Spanish, "beneficiaria").await, &[2], "gender");
-    check(search(&writer, TextAnalyzer::Spanish, "derecho").await, &[2], "plural doc");
+    check(
+        search(&writer, TextAnalyzer::Spanish, "jubilación").await,
+        &[0],
+        "singular",
+    );
+    check(
+        search(&writer, TextAnalyzer::Spanish, "JUBILACION").await,
+        &[0],
+        "no accent",
+    );
+    check(
+        search(&writer, TextAnalyzer::Spanish, "pensiones").await,
+        &[1],
+        "plural",
+    );
+    check(
+        search(&writer, TextAnalyzer::Spanish, "trabajador").await,
+        &[0],
+        "noun",
+    );
+    check(
+        search(&writer, TextAnalyzer::Spanish, "beneficiaria").await,
+        &[2],
+        "gender",
+    );
+    check(
+        search(&writer, TextAnalyzer::Spanish, "derecho").await,
+        &[2],
+        "plural doc",
+    );
     // Prefixes keep working, stemmed like the words they start.
-    check(search(&writer, TextAnalyzer::Spanish, "jubila*").await, &[0], "prefix");
-    check(search(&writer, TextAnalyzer::Spanish, "pensio*").await, &[1], "prefix 2");
+    check(
+        search(&writer, TextAnalyzer::Spanish, "jubila*").await,
+        &[0],
+        "prefix",
+    );
+    check(
+        search(&writer, TextAnalyzer::Spanish, "pensio*").await,
+        &[1],
+        "prefix 2",
+    );
     // An inflected phrase.
     check(
         search(&writer, TextAnalyzer::Spanish, "\"jubilación anticipada\"").await,
@@ -224,14 +261,18 @@ async fn folded_and_stopword_indexes() {
 
     // Stop words: a query of stop words alone matches nothing; the rest
     // still matches, and the descriptor records the choice.
-    let (_store, _paths, writer, ids) =
-        namespace("stop-ns", TextAnalyzer::SpanishStopwords).await;
+    let (_store, _paths, writer, ids) = namespace("stop-ns", TextAnalyzer::SpanishStopwords).await;
     let json = serde_json::to_value(&writer.current_manifest().text_indexes[0]).unwrap();
     assert_eq!(json["stopwords"], true);
     let back: TextIndexDescriptor = serde_json::from_value(json).unwrap();
     assert_eq!(back.analyzer, Some(TextAnalyzer::SpanishStopwords));
     let none = search(&writer, TextAnalyzer::SpanishStopwords, "de las").await;
     assert!(none.as_ref().is_none_or(|rows| rows.is_empty()));
-    let found = search(&writer, TextAnalyzer::SpanishStopwords, "\"pensión de vejez\"").await;
+    let found = search(
+        &writer,
+        TextAnalyzer::SpanishStopwords,
+        "\"pensión de vejez\"",
+    )
+    .await;
     assert_eq!(hits(&found), vec![ids[1]]);
 }

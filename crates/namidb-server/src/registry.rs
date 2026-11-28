@@ -1240,9 +1240,9 @@ impl NamespaceState {
                                     self.snapshot.store(writer.owned_snapshot());
                                     group.settle(&writer);
                                 }
-                                Err(e) => group.wake_all_err(crate::SharedCommitError(
-                                    Arc::new(namidb_query::exec::ExecError::Storage(e)),
-                                )),
+                                Err(e) => group.wake_all_err(crate::SharedCommitError(Arc::new(
+                                    namidb_query::exec::ExecError::Storage(e),
+                                ))),
                             }
                         }
                     }

@@ -40,7 +40,9 @@ pub(crate) fn drop_constraint_stats() -> (u64, u64, u64) {
 }
 
 /// The clause's target in owned form: `(name, label, properties)`.
-pub(crate) fn drop_target(c: &DropConstraintClause) -> (Option<String>, Option<String>, Vec<String>) {
+pub(crate) fn drop_target(
+    c: &DropConstraintClause,
+) -> (Option<String>, Option<String>, Vec<String>) {
     (
         c.name.as_ref().map(|n| n.name.clone()),
         c.label.as_ref().map(|l| l.name.clone()),

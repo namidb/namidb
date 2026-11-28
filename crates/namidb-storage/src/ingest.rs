@@ -3106,8 +3106,8 @@ impl WriterSession {
         limit: SearchSegmentLimit,
     ) -> Result<FlushOutcome> {
         self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
-        // Any off-lock flush cut before this one covers rows this flush is
-        // about to write; it must not install afterwards.
+                                        // Any off-lock flush cut before this one covers rows this flush is
+                                        // about to write; it must not install afterwards.
         self.flush_lineage = next_flush_lineage();
         let _ = self.commit_batch().await?;
         // An idle writer still owes the advisory of its last commit; every
@@ -4519,7 +4519,11 @@ impl WriterSession {
             .relationship_indexes
             .iter()
             .any(|index| index.name == name)
-            || manifest.schema.indexes.iter().any(|index| index.name == name)
+            || manifest
+                .schema
+                .indexes
+                .iter()
+                .any(|index| index.name == name)
         {
             return Err(Error::precondition(format!(
                 "an index named `{name}` already exists"

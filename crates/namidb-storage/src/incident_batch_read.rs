@@ -169,7 +169,13 @@ impl Snapshot<'_> {
                         continue;
                     }
                     let live = matches!(entry.op, MemOp::Upsert(_));
-                    offer(&mut latest, *dst.as_bytes(), *src.as_bytes(), entry.lsn, live);
+                    offer(
+                        &mut latest,
+                        *dst.as_bytes(),
+                        *src.as_bytes(),
+                        entry.lsn,
+                        live,
+                    );
                 }
             }
         }
@@ -244,7 +250,10 @@ impl Snapshot<'_> {
         crate::cancel::check()?;
         let desc = &self.manifest.manifest.ssts[idx];
         let admitted: Vec<[u8; 16]> = match self.bloom_filter(desc).await? {
-            Some(filter) => keys.into_iter().filter(|key| filter.contains(key)).collect(),
+            Some(filter) => keys
+                .into_iter()
+                .filter(|key| filter.contains(key))
+                .collect(),
             None => keys,
         };
         if admitted.is_empty() {
@@ -277,17 +286,15 @@ impl Snapshot<'_> {
         }
         SST_POINT_LOOKUPS.fetch_add(admitted.len() as u64, Ordering::Relaxed);
         let reader = &reader;
-        let lookups: Vec<(
-            [u8; 16],
-            Option<crate::sst::edges::reader::EdgeLookup>,
-        )> = stream::iter(admitted)
-            .map(|key| async move {
-                crate::cancel::check()?;
-                Ok::<_, crate::error::Error>((key, reader.lookup(&key).await?))
-            })
-            .buffer_unordered(POINT_LOOKUP_CONCURRENCY)
-            .try_collect()
-            .await?;
+        let lookups: Vec<([u8; 16], Option<crate::sst::edges::reader::EdgeLookup>)> =
+            stream::iter(admitted)
+                .map(|key| async move {
+                    crate::cancel::check()?;
+                    Ok::<_, crate::error::Error>((key, reader.lookup(&key).await?))
+                })
+                .buffer_unordered(POINT_LOOKUP_CONCURRENCY)
+                .try_collect()
+                .await?;
         for (key, lookup) in lookups {
             let Some(lookup) = lookup else {
                 continue;

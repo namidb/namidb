@@ -109,8 +109,12 @@ impl ObjectStore for RecordingStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.around("PUT", location, self.inner.put_opts(location, payload, opts))
-            .await
+        self.around(
+            "PUT",
+            location,
+            self.inner.put_opts(location, payload, opts),
+        )
+        .await
     }
 
     async fn put_multipart_opts(
@@ -285,7 +289,12 @@ fn assert_commit_is_two_round_trips(m: &Measured, what: &str) {
         .iter()
         .filter(|r| r.op == "PUT" && r.path.contains("/wal/"))
         .count();
-    assert_eq!(wal_puts, 1, "{what}: one WAL PUT per commit\n{}", summarize("commit", &m.commit));
+    assert_eq!(
+        wal_puts,
+        1,
+        "{what}: one WAL PUT per commit\n{}",
+        summarize("commit", &m.commit)
+    );
     assert_eq!(
         serial_round_trips(&m.commit),
         2,
@@ -321,7 +330,10 @@ async fn a_small_write_waits_for_few_round_trips() {
     )
     .await;
     let report = summarize("apply", &m.apply);
-    assert!(serial_round_trips(&m.apply) <= 2, "warm MERGE of a new key\n{report}");
+    assert!(
+        serial_round_trips(&m.apply) <= 2,
+        "warm MERGE of a new key\n{report}"
+    );
     assert_commit_is_two_round_trips(&m, "warm MERGE");
 
     // CREATE with a unique key the writer's index cannot answer: a point
@@ -380,7 +392,11 @@ async fn a_key_batch_costs_one_probe_pass_whatever_the_sst_count() {
         )
         .await;
         assert_commit_is_two_round_trips(&m, "UNWIND MERGE");
-        serial.push((generations, serial_round_trips(&m.apply), summarize("apply", &m.apply)));
+        serial.push((
+            generations,
+            serial_round_trips(&m.apply),
+            summarize("apply", &m.apply),
+        ));
 
         // A batch CREATE of new unique keys seeds them in one pass.
         let fresh: Vec<String> = (0..50).map(|i| format!("created-{i}")).collect();

@@ -41,7 +41,9 @@ use tracing::{debug, warn};
 
 use crate::cache::SstCache;
 use crate::error::{Error, Result};
-use crate::follower::{apply_full, apply_version, find_head, record_refresh, Applied, RefreshRoute};
+use crate::follower::{
+    apply_full, apply_version, find_head, record_refresh, Applied, RefreshRoute,
+};
 use crate::manifest::{LoadedManifest, ManifestStore};
 use crate::paths::NamespacePaths;
 use crate::pin::{RetentionPin, DEFAULT_PIN_TTL};
@@ -132,8 +134,10 @@ impl ReaderSession {
     /// it had and releases a lease the load already took.
     pub async fn refresh(&mut self) -> Result<bool> {
         let identity_due = self.released
-            || self.identity_checked_at.elapsed() >= crate::follower::DEFAULT_IDENTITY_CHECK_INTERVAL;
-        let (head, reset) = find_head(&self.manifest_store, &self.applied.manifest, identity_due).await?;
+            || self.identity_checked_at.elapsed()
+                >= crate::follower::DEFAULT_IDENTITY_CHECK_INTERVAL;
+        let (head, reset) =
+            find_head(&self.manifest_store, &self.applied.manifest, identity_due).await?;
         let advanced = head.is_some();
         if advanced || self.released {
             let head = head.unwrap_or_else(|| self.applied.manifest.clone());
@@ -141,8 +145,14 @@ impl ReaderSession {
             // to exist, and a replaced namespace shares nothing: replay in
             // full. Otherwise apply only the WAL difference.
             let prev = (!self.released && !reset).then_some(&self.applied);
-            let (current, pin, applied) =
-                load(&self.manifest_store, &self.wal_store, &self.cache, prev, head).await?;
+            let (current, pin, applied) = load(
+                &self.manifest_store,
+                &self.wal_store,
+                &self.cache,
+                prev,
+                head,
+            )
+            .await?;
             let old = std::mem::replace(&mut self.current, current);
             self.applied = applied;
             if let Some(old_pin) = std::mem::replace(&mut self.pin, pin) {

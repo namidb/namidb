@@ -330,7 +330,10 @@ fn index_ref<'v>(target: &'v RuntimeValue, index: &RuntimeValue) -> Option<&'v R
 /// `__map_project(target, include_all, {entries})`: the properties of
 /// `target` when `include_all`, overlaid with `entries` in order. A null
 /// target projects to null (Neo4j semantics).
-fn eval_map_projection(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn eval_map_projection(
+    args: &[&RuntimeValue],
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
     let [target, include_all, RuntimeValue::Map(entries)] = args else {
         return Err(EvalError::new("malformed map projection", span));
     };
@@ -831,9 +834,7 @@ fn distinct_in_keys(items: &[RuntimeValue]) -> Vec<RuntimeValue> {
             continue;
         }
         let fresh = match in_key(item) {
-            Some(key) => {
-                !unkeyed.iter().any(|&i| is_equal(&out[i], item)) && seen.insert(key)
-            }
+            Some(key) => !unkeyed.iter().any(|&i| is_equal(&out[i], item)) && seen.insert(key),
             None => !out.iter().any(|kept| is_equal(kept, item)),
         };
         if fresh {
@@ -1236,14 +1237,17 @@ fn call_scalar_function(
             [RuntimeValue::DateTime(m)] => Ok(RuntimeValue::DateTime(*m)),
             // 3.6: extended ISO forms, maps and dates (temporal module).
             [RuntimeValue::String(s)] => parse_iso_datetime(s, span).or_else(|error| {
-                super::temporal::datetime_extended(name, &owned_args(args), span).unwrap_or(Err(error))
+                super::temporal::datetime_extended(name, &owned_args(args), span)
+                    .unwrap_or(Err(error))
             }),
-            _ => super::temporal::datetime_extended(name, &owned_args(args), span).unwrap_or_else(|| {
-                Err(EvalError::new(
-                    format!("{name}() takes no arguments or a single ISO-8601 string"),
-                    span,
-                ))
-            }),
+            _ => super::temporal::datetime_extended(name, &owned_args(args), span).unwrap_or_else(
+                || {
+                    Err(EvalError::new(
+                        format!("{name}() takes no arguments or a single ISO-8601 string"),
+                        span,
+                    ))
+                },
+            ),
         },
 
         // `date()` — Cypher calendar date, days since the epoch
@@ -1254,10 +1258,9 @@ fn call_scalar_function(
             [RuntimeValue::Null] => Ok(RuntimeValue::Null),
             [RuntimeValue::Date(d)] => Ok(RuntimeValue::Date(*d)),
             // 3.6: extended ISO forms, maps and datetimes (temporal module).
-            [RuntimeValue::String(s)] => parse_iso_date(s, span)
-                .or_else(|error| {
-                    super::temporal::date_extended(&owned_args(args), span).unwrap_or(Err(error))
-                }),
+            [RuntimeValue::String(s)] => parse_iso_date(s, span).or_else(|error| {
+                super::temporal::date_extended(&owned_args(args), span).unwrap_or(Err(error))
+            }),
             _ => super::temporal::date_extended(&owned_args(args), span).unwrap_or_else(|| {
                 Err(EvalError::new(
                     "date() takes no arguments or a single YYYY-MM-DD string",

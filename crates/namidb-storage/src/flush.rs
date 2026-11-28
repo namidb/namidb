@@ -825,12 +825,8 @@ fn build_pending_ssts(
                 collector.observe(row)?;
             }
             let descriptor = &forward_pending.descriptor;
-            let (indices, bodies) = collector.finish(
-                paths,
-                descriptor.level.as_u32(),
-                &descriptor.id,
-                &edge_type,
-            )?;
+            let (indices, bodies) =
+                collector.finish(paths, descriptor.level.as_u32(), &descriptor.id, &edge_type)?;
             forward_pending.descriptor.equality_property_indices = indices;
             forward_pending.index_sidecars.extend(bodies);
         }

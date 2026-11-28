@@ -170,11 +170,15 @@ impl TextAnalyzer {
             (TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords, true) => {
                 TextAnalyzer::SpanishStopwords
             }
-            (TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords, false) => TextAnalyzer::Spanish,
+            (TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords, false) => {
+                TextAnalyzer::Spanish
+            }
             (TextAnalyzer::English | TextAnalyzer::EnglishStopwords, true) => {
                 TextAnalyzer::EnglishStopwords
             }
-            (TextAnalyzer::English | TextAnalyzer::EnglishStopwords, false) => TextAnalyzer::English,
+            (TextAnalyzer::English | TextAnalyzer::EnglishStopwords, false) => {
+                TextAnalyzer::English
+            }
             (other, false) => other,
             (_, true) => return None,
         })
@@ -1079,19 +1083,25 @@ mod tests {
     #[test]
     fn spanish_analyzer_conflates_inflections_and_accents() {
         // Singular / plural, with and without accents, any case.
-        for variant in [
-            "jubilación",
-            "jubilacion",
-            "JUBILACIONES",
-            "Jubilaciones",
-        ] {
+        for variant in ["jubilación", "jubilacion", "JUBILACIONES", "Jubilaciones"] {
             assert_eq!(spanish(variant), vec!["jubil"], "{variant}");
         }
         for group in [
             &["pensión", "pension", "pensiones", "PENSIONES"][..],
-            &["trabajar", "trabajando", "trabajadores", "trabajó", "trabajo"][..],
+            &[
+                "trabajar",
+                "trabajando",
+                "trabajadores",
+                "trabajó",
+                "trabajo",
+            ][..],
             &["ley", "leyes"][..],
-            &["beneficiario", "beneficiaria", "beneficiarios", "BENEFICIARIAS"][..],
+            &[
+                "beneficiario",
+                "beneficiaria",
+                "beneficiarios",
+                "BENEFICIARIAS",
+            ][..],
             &["artículo", "articulo", "artículos"][..],
         ] {
             let terms: Vec<Vec<String>> = group.iter().map(|w| spanish(w)).collect();
@@ -1101,7 +1111,10 @@ mod tests {
             );
         }
         // Numbers, mixed tokens and CJK pass through untouched.
-        assert_eq!(spanish("2024 covid19 東京"), vec!["2024", "covid19", "東京"]);
+        assert_eq!(
+            spanish("2024 covid19 東京"),
+            vec!["2024", "covid19", "東京"]
+        );
         // Streaming and counting agree with tokenize.
         let text = "Las pensiones de jubilación anticipada";
         let mut streamed = Vec::new();
@@ -1151,7 +1164,10 @@ mod tests {
         assert_eq!(q.prefixes, strs(&["de"]));
         // English.
         let english = |t| tokenize_with(TextAnalyzer::EnglishStopwords, t);
-        assert_eq!(english("The connections were connecting"), vec!["connect", "connect"]);
+        assert_eq!(
+            english("The connections were connecting"),
+            vec!["connect", "connect"]
+        );
         assert_eq!(
             tokenize_with(TextAnalyzer::English, "The Runners running"),
             vec!["the", "runner", "run"]

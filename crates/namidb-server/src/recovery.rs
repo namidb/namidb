@@ -527,14 +527,22 @@ mod tests {
             counting.heads.store(0, Ordering::SeqCst);
             probe_read_fence(&ms, &cell, &health, "fence-probe-head").await;
             assert!(!health.is_degraded());
-            assert_eq!(counting.heads.load(Ordering::SeqCst), 1, "one HEAD per idle tick");
+            assert_eq!(
+                counting.heads.load(Ordering::SeqCst),
+                1,
+                "one HEAD per idle tick"
+            );
         }
         let _b = WriterSession::open(inner.clone(), paths.clone())
             .await
             .unwrap();
         probe_read_fence(&ms, &cell, &health, "fence-probe-head").await;
         assert!(health.is_degraded(), "{:?}", health.degraded_reason());
-        assert_eq!(counting.lists.load(Ordering::SeqCst), 0, "the probe must not LIST");
+        assert_eq!(
+            counting.lists.load(Ordering::SeqCst),
+            0,
+            "the probe must not LIST"
+        );
     }
 
     /// Under `FencePolicy::Yield` a fenced writer stays degraded and leaves

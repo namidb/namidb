@@ -403,7 +403,10 @@ pub fn population(manifest: &crate::manifest::Manifest, edge_type: &str, propert
     if ssts.is_empty() {
         return 1.0;
     }
-    let covered = ssts.iter().filter(|desc| has_sidecar(desc, property)).count();
+    let covered = ssts
+        .iter()
+        .filter(|desc| has_sidecar(desc, property))
+        .count();
     covered as f64 / ssts.len() as f64
 }
 

@@ -22,7 +22,11 @@ use super::walker::ExecError;
 use crate::parser::Expression;
 
 fn text_arg(args: &[Expression], i: usize, params: &Params) -> Result<String, ExecError> {
-    match args.get(i).map(|a| evaluate(a, &Row::new(), params)).transpose()? {
+    match args
+        .get(i)
+        .map(|a| evaluate(a, &Row::new(), params))
+        .transpose()?
+    {
         Some(RuntimeValue::String(s)) => Ok(s),
         _ => Err(ExecError::Runtime(format!(
             "rel_index_endpoints: argument {i} must be a string"

@@ -143,9 +143,13 @@ async fn items(writer: &WriterSession) -> Vec<(String, Option<i64>)> {
 
 async fn count(writer: &WriterSession, text: &str) -> i64 {
     let snapshot = writer.snapshot();
-    let rows = execute(&lower(&parse(text).unwrap()).unwrap(), &snapshot, &Params::new())
-        .await
-        .unwrap();
+    let rows = execute(
+        &lower(&parse(text).unwrap()).unwrap(),
+        &snapshot,
+        &Params::new(),
+    )
+    .await
+    .unwrap();
     match rows[0].get("c") {
         Some(RuntimeValue::Integer(c)) => *c,
         other => panic!("count = {other:?}"),
@@ -289,8 +293,11 @@ async fn write_skew_is_impossible() {
 
     // A phantom: a lookup that found nothing conflicts with the insert of
     // what it looked for.
-    let (plan_seen, seen) =
-        on_fork(&writer, "MATCH (i:Item {k: 'q'}) CREATE (:Doc {key: 'saw-q'})").await;
+    let (plan_seen, seen) = on_fork(
+        &writer,
+        "MATCH (i:Item {k: 'q'}) CREATE (:Doc {key: 'saw-q'})",
+    )
+    .await;
     assert_eq!(seen.outcome.nodes_created, 0);
     let (plan_q, q) = on_fork(&writer, "CREATE (:Item {k: 'q', n: 0})").await;
     apply(&mut writer, &plan_q, q).await.unwrap();
@@ -298,8 +305,11 @@ async fn write_skew_is_impossible() {
         apply(&mut writer, &plan_seen, seen).await.unwrap_err(),
         ConcurrentConflict::Key
     );
-    let (plan_seen, seen) =
-        on_fork(&writer, "MATCH (i:Item {k: 'q'}) CREATE (:Doc {key: 'saw-q'})").await;
+    let (plan_seen, seen) = on_fork(
+        &writer,
+        "MATCH (i:Item {k: 'q'}) CREATE (:Doc {key: 'saw-q'})",
+    )
+    .await;
     assert_eq!(seen.outcome.nodes_created, 1);
     apply(&mut writer, &plan_seen, seen).await.unwrap();
 
@@ -368,7 +378,10 @@ async fn disjoint_statements_both_apply() {
     assert_eq!(got["a"], Some(1));
     assert_eq!(got["b"], Some(2));
     assert_eq!(got["c"], Some(3));
-    assert_eq!(count(&writer, "MATCH (d:Doc) RETURN count(d) AS c").await, 50);
+    assert_eq!(
+        count(&writer, "MATCH (d:Doc) RETURN count(d) AS c").await,
+        50
+    );
 }
 
 #[tokio::test]
@@ -403,7 +416,9 @@ async fn acknowledged_concurrent_writes_survive_a_reopen() {
     }
     let before = items(&writer).await;
     drop(writer);
-    let reopened = WriterSession::open(store, paths("cw-reopen")).await.unwrap();
+    let reopened = WriterSession::open(store, paths("cw-reopen"))
+        .await
+        .unwrap();
     assert_eq!(items(&reopened).await, before);
 }
 
@@ -424,7 +439,10 @@ fn concurrent_statement_classes() {
     }
     for (text, reason) in [
         ("MATCH (i:Item) SET i.n = 1", "label scan"),
-        ("MATCH (a:Item)-[:R]->(b) SET b.n = 1", "relationship traversal"),
+        (
+            "MATCH (a:Item)-[:R]->(b) SET b.n = 1",
+            "relationship traversal",
+        ),
     ] {
         assert_eq!(eligible(text), Some(reason), "{text}");
     }

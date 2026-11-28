@@ -56,7 +56,10 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 /// Parse, lower and optimize like the server does.
 fn plan(text: &str) -> namidb_query::LogicalPlan {
-    optimize(lower(&parse(text).unwrap()).unwrap(), &StatsCatalog::empty())
+    optimize(
+        lower(&parse(text).unwrap()).unwrap(),
+        &StatsCatalog::empty(),
+    )
 }
 
 fn set_route(batched: bool) {
@@ -243,9 +246,17 @@ async fn detach_delete_reads(name: &str, n: u64) -> (u64, namidb_query::WriteOut
     // R1 + R2 + R3 per Doc; R3 joins two deleted Docs but counts once.
     assert_eq!(outcome.edges_deleted, 3 * n, "{name}");
     for edge_type in ["R1", "R2", "R3"] {
-        assert_eq!(edge_count(&writer, edge_type).await, 0, "{name} {edge_type}");
+        assert_eq!(
+            edge_count(&writer, edge_type).await,
+            0,
+            "{name} {edge_type}"
+        );
     }
-    assert_eq!(edge_count(&writer, "U").await, n as usize, "{name} U survives");
+    assert_eq!(
+        edge_count(&writer, "U").await,
+        n as usize,
+        "{name} U survives"
+    );
     let snap = writer.snapshot();
     assert!(snap.scan_label("Doc").await.unwrap().is_empty(), "{name}");
     assert_eq!(snap.scan_label("Item").await.unwrap().len(), n as usize);
@@ -279,7 +290,10 @@ async fn detach_delete_reads_stay_constant_per_batch() {
     );
     // At most one object-store read per deleted node, all included (the
     // label scan that finds the nodes and the commit).
-    assert!(large <= 400, "batched delete issued {large} GETs for 400 nodes");
+    assert!(
+        large <= 400,
+        "batched delete issued {large} GETs for 400 nodes"
+    );
     assert!(
         per_row >= large * 10,
         "the per-row route should issue many more reads: per-row {per_row}, batched {large}"
@@ -307,7 +321,12 @@ async fn state(writer: &WriterSession) -> State {
     for edge_type in ["R", "S", "T"] {
         let mut set = BTreeSet::new();
         for e in snap.scan_edge_type(edge_type).await.unwrap() {
-            let end = |id: NodeId| names.get(&id).cloned().unwrap_or_else(|| format!("dangling {id}"));
+            let end = |id: NodeId| {
+                names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("dangling {id}"))
+            };
             set.insert((end(e.src), end(e.dst)));
         }
         edges.push(set);
@@ -436,7 +455,11 @@ async fn batched_delete_keeps_exact_semantics() {
     );
 
     // A connected node refuses a bare DELETE, and nothing is committed.
-    run(&mut writer, "CREATE (:Item {k: 'a'})-[:R]->(:Item {k: 'b'})").await;
+    run(
+        &mut writer,
+        "CREATE (:Item {k: 'a'})-[:R]->(:Item {k: 'b'})",
+    )
+    .await;
     let bare = plan("MATCH (n:Item {k: 'b'}) DELETE n");
     let error = execute_write(&bare, &mut writer, &Params::new())
         .await
@@ -448,7 +471,11 @@ async fn batched_delete_keeps_exact_semantics() {
 
     // Deleting the relationship and the node in one statement is allowed,
     // whichever order the targets are written in.
-    let o = run(&mut writer, "MATCH (a:Item {k: 'a'})-[r:R]->(b) DELETE a, r").await;
+    let o = run(
+        &mut writer,
+        "MATCH (a:Item {k: 'a'})-[r:R]->(b) DELETE a, r",
+    )
+    .await;
     assert_eq!((o.nodes_deleted, o.edges_deleted), (1, 1));
     assert_eq!(edge_count(&writer, "R").await, 0);
 
@@ -490,7 +517,10 @@ async fn batched_delete_keeps_exact_semantics() {
         .collect();
     assert_eq!(
         keys,
-        ["b", "seed", "x", "y"].into_iter().map(String::from).collect()
+        ["b", "seed", "x", "y"]
+            .into_iter()
+            .map(String::from)
+            .collect()
     );
     // And a duplicate is still refused.
     let duplicate = plan("CREATE (:Item {k: 'y'})");

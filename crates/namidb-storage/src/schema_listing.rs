@@ -212,7 +212,10 @@ impl Snapshot<'_> {
 
     /// Names of [`Self::listed_edge_types`].
     pub fn listed_edge_type_names(&self) -> Vec<String> {
-        self.listed_edge_types().into_iter().map(|t| t.name).collect()
+        self.listed_edge_types()
+            .into_iter()
+            .map(|t| t.name)
+            .collect()
     }
 
     /// The exact live count of `label` when this snapshot knows it without a
@@ -226,9 +229,10 @@ impl Snapshot<'_> {
         {
             return Some(count);
         }
-        if let (Some(cache), Some(generation)) =
-            (self.property_index_cache.as_ref(), self.property_index_generation)
-        {
+        if let (Some(cache), Some(generation)) = (
+            self.property_index_cache.as_ref(),
+            self.property_index_generation,
+        ) {
             if let Some(count) = cache.node_count_at(Some(label), generation) {
                 return Some(count);
             }
@@ -279,7 +283,9 @@ impl Snapshot<'_> {
             .index
             .node_descriptors()
             .into_iter()
-            .any(|idx| manifest.ssts[idx].row_count > 0 && node_sst_can_contain_label(manifest, idx, label))
+            .any(|idx| {
+                manifest.ssts[idx].row_count > 0 && node_sst_can_contain_label(manifest, idx, label)
+            })
     }
 
     /// Liveness of one relationship type from the memtable winners and the
@@ -296,7 +302,10 @@ impl Snapshot<'_> {
             {
                 continue;
             }
-            winners.insert((*src, *dst), (entry.lsn, matches!(entry.op, MemOp::Upsert(_))));
+            winners.insert(
+                (*src, *dst),
+                (entry.lsn, matches!(entry.op, MemOp::Upsert(_))),
+            );
         }
         if winners.values().any(|(_, live)| *live) {
             return NameLiveness::Live;

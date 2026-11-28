@@ -51,7 +51,11 @@ async fn unused_features_write_the_old_format_and_used_ones_gate_it() {
     let manifest = w.snapshot().manifest().manifest.clone();
     let format = manifest.storage_format.clone().unwrap();
     assert_eq!(
-        (format.version, format.min_reader_version, format.min_writer_version),
+        (
+            format.version,
+            format.min_reader_version,
+            format.min_writer_version
+        ),
         (2, 2, 2)
     );
     let json = serde_json::to_string(&manifest).unwrap();

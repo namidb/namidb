@@ -52,9 +52,7 @@ fn unique_claims(
         }
     }
     for constraint in schema.constraints() {
-        if constraint.kind != ConstraintKind::Unique
-            || !labels.contains(&constraint.label)
-        {
+        if constraint.kind != ConstraintKind::Unique || !labels.contains(&constraint.label) {
             continue;
         }
         // A composite tuple is covered by its first member: any node that

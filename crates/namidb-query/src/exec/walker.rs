@@ -4998,7 +4998,10 @@ async fn flat_call_procedure(
 
     // 3.6 ftxt: node similarity reads its own projection (source and
     // neighbour labels instead of an induced label filter).
-    if matches!(name, "nodeSimilarity" | "node_similarity" | "nodesimilarity") {
+    if matches!(
+        name,
+        "nodeSimilarity" | "node_similarity" | "nodesimilarity"
+    ) {
         return node_similarity::node_similarity_procedure(args, yield_items, snapshot, params)
             .await;
     }

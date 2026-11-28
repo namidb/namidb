@@ -18,11 +18,11 @@ use tracing::{debug, info, warn};
 use crate::budget::{MessageMemoryBudget, MessageMemoryLease, CONTROL_FRAME_MAX_BYTES};
 use crate::chunk::write_message;
 use crate::error::{BoltError, Result};
-use crate::message::{bookmarks_from_extra, Bookmark};
 use crate::handshake::{negotiate, read_offers, write_response, Version};
 use crate::mapping::{
     params_from_bolt_map_owned, runtime_to_bolt, runtime_to_bolt_owned, ElementIdMode,
 };
+use crate::message::{bookmarks_from_extra, Bookmark};
 use crate::message::{Request, Response, DEFAULT_POST_AUTH_MESSAGE_BYTES, PRE_AUTH_MESSAGE_BYTES};
 use crate::state::State;
 use crate::value::Value;
@@ -4535,10 +4535,7 @@ mod tests {
 
         async fn connect(
             backend: Arc<VersionedBackend>,
-        ) -> (
-            tokio::io::DuplexStream,
-            tokio::task::JoinHandle<Result<()>>,
-        ) {
+        ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
             let (mut client, server) = duplex(64 * 1024);
             let session = Session::new(
                 server,
@@ -4626,8 +4623,14 @@ mod tests {
         };
         assert_eq!(bookmark, "namidb:ns:v5");
         let summary = run_and_pull(&mut client, "MATCH (a) RETURN a", BTreeMap::new()).await;
-        assert!(!summary.contains_key("bookmark"), "a read emits no bookmark");
-        assert!(backend.awaited.lock().unwrap().is_empty(), "no bookmarks sent yet");
+        assert!(
+            !summary.contains_key("bookmark"),
+            "a read emits no bookmark"
+        );
+        assert!(
+            backend.awaited.lock().unwrap().is_empty(),
+            "no bookmarks sent yet"
+        );
         drop(client);
         let _ = task.await.expect("session task panicked");
 
@@ -4693,4 +4696,3 @@ mod tests {
         let _ = task.await.expect("session task panicked");
     }
 }
-

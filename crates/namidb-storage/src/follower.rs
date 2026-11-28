@@ -98,8 +98,7 @@ pub(crate) fn incremental_enabled() -> bool {
 /// `NAMIDB_FOLLOWER_HEAD_CHECK=list`: resolve the head through the pointer
 /// LIST on every refresh, as a 3.5 `ReaderSession` refresh did.
 pub(crate) fn head_check_lists() -> bool {
-    std::env::var("NAMIDB_FOLLOWER_HEAD_CHECK")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("list"))
+    std::env::var("NAMIDB_FOLLOWER_HEAD_CHECK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("list"))
 }
 
 /// `NAMIDB_FOLLOWER_CACHES=0`: follower snapshots carry no read caches, as a
@@ -236,7 +235,8 @@ fn wal_diff(old: &[WalSegmentDescriptor], new: &[WalSegmentDescriptor]) -> Optio
             return None;
         }
         retired += 1;
-        retired_through = Some(retired_through.map_or(segment.last_lsn, |x| x.max(segment.last_lsn)));
+        retired_through =
+            Some(retired_through.map_or(segment.last_lsn, |x| x.max(segment.last_lsn)));
     }
     debug_assert_eq!(kept + added.len(), new.len());
     Some(WalDiff {
@@ -253,7 +253,8 @@ pub(crate) async fn apply_full(
     wal_store: &WalStore,
     store: &Arc<dyn ObjectStore>,
 ) -> Result<(Applied, ApplyStats)> {
-    let recovered = recover_memtable_with_snapshot(&manifest.manifest, wal_store, Some(store)).await?;
+    let recovered =
+        recover_memtable_with_snapshot(&manifest.manifest, wal_store, Some(store)).await?;
     let mut segments = manifest.manifest.wal_segments.clone();
     segments.sort_by_key(|s| s.seq);
     let stats = ApplyStats {
@@ -333,8 +334,7 @@ pub(crate) async fn apply_version(
         let applied = apply_segment(&mut memtable, &desc, segment?, 0)?;
         stats.segments_fetched += 1;
         stats.records_applied += applied.records;
-        let ascending =
-            applied.ascending && applied.first_lsn.is_none_or(|first| first > max_lsn);
+        let ascending = applied.ascending && applied.first_lsn.is_none_or(|first| first > max_lsn);
         if !ascending {
             // LSNs did not continue past what is applied: the step cannot
             // prove which writes a retired segment covered. Start over.
@@ -576,8 +576,9 @@ impl Follower {
                     let lease_lapses_at = lease
                         .as_ref()
                         .map_or(0, |pin| lapse_instant(pin, options.lease_ttl));
-                    let lease_retry_at =
-                        lease.is_none().then(|| Instant::now() + options.lease_ttl / 2);
+                    let lease_retry_at = lease
+                        .is_none()
+                        .then(|| Instant::now() + options.lease_ttl / 2);
                     let (version_tx, _) = watch::channel(applied.version());
                     return Ok(Self {
                         manifest_store,
@@ -634,7 +635,9 @@ impl Follower {
 
     /// How long ago the head was last confirmed (the staleness clock).
     pub fn head_age(&self) -> Duration {
-        Duration::from_millis(now_ms().saturating_sub(self.head_confirmed_ms.load(Ordering::Relaxed)))
+        Duration::from_millis(
+            now_ms().saturating_sub(self.head_confirmed_ms.load(Ordering::Relaxed)),
+        )
     }
 
     /// Whether the next read should refresh before it is served: the
@@ -773,9 +776,13 @@ impl Follower {
             if needs_lease {
                 let floor = version.min(self.cell.retention_horizon());
                 let floor = if identity_reset { version } else { floor };
-                match acquire_lease(store.clone(), paths.clone(), floor, self.options.lease_ttl).await {
+                match acquire_lease(store.clone(), paths.clone(), floor, self.options.lease_ttl)
+                    .await
+                {
                     Some(pin) => replaced.0 = Some(pin),
-                    None => state.lease_retry_at = Some(Instant::now() + self.options.lease_ttl / 2),
+                    None => {
+                        state.lease_retry_at = Some(Instant::now() + self.options.lease_ttl / 2)
+                    }
                 }
             }
             // Sequential awaits rather than an inner `async` block: the
@@ -783,11 +790,7 @@ impl Follower {
             // the refresh is spawned.
             let confirmed = if replaced.0.is_some() {
                 let body = paths.manifest_version(version);
-                store
-                    .head(&body)
-                    .await
-                    .map(|_| ())
-                    .map_err(Error::from)
+                store.head(&body).await.map(|_| ()).map_err(Error::from)
             } else {
                 Ok(())
             };
@@ -808,7 +811,10 @@ impl Follower {
                         Error::ObjectStore(object_store::Error::NotFound { .. })
                             if attempt < LOAD_ATTEMPTS =>
                         {
-                            debug!(version, attempt, "follower refresh raced a sweep; reloading");
+                            debug!(
+                                version,
+                                attempt, "follower refresh raced a sweep; reloading"
+                            );
                             attempt += 1;
                             head = self.manifest_store.load_current().await?;
                             full = true;
@@ -841,8 +847,10 @@ impl Follower {
         }
         let old_lease = match replaced_lease {
             Some(pin) => {
-                self.lease_lapses_at
-                    .store(lapse_instant(&pin, self.options.lease_ttl), Ordering::Relaxed);
+                self.lease_lapses_at.store(
+                    lapse_instant(&pin, self.options.lease_ttl),
+                    Ordering::Relaxed,
+                );
                 state.lease_retry_at = None;
                 state.lease.replace(pin)
             }
@@ -875,13 +883,17 @@ impl Follower {
                 if !due {
                     return;
                 }
-                FOLLOWER_COUNTERS.lease_writes.fetch_add(1, Ordering::Relaxed);
+                FOLLOWER_COUNTERS
+                    .lease_writes
+                    .fetch_add(1, Ordering::Relaxed);
                 match pin.advance(horizon).await {
                     Ok(_) => self
                         .lease_lapses_at
                         .store(lapse_instant(pin, ttl), Ordering::Relaxed),
                     Err(e) => {
-                        FOLLOWER_COUNTERS.lease_failures.fetch_add(1, Ordering::Relaxed);
+                        FOLLOWER_COUNTERS
+                            .lease_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         warn!(error = %e, "follower could not renew its retention lease");
                     }
                 }
@@ -895,7 +907,14 @@ impl Follower {
                     return;
                 }
                 let paths = self.manifest_store.paths();
-                match acquire_lease(self.manifest_store.store().clone(), paths.clone(), horizon, ttl).await {
+                match acquire_lease(
+                    self.manifest_store.store().clone(),
+                    paths.clone(),
+                    horizon,
+                    ttl,
+                )
+                .await
+                {
                     Some(pin) => {
                         self.lease_lapses_at
                             .store(lapse_instant(&pin, ttl), Ordering::Relaxed);
@@ -910,7 +929,12 @@ impl Follower {
 
     /// The standing lease's floor version, `None` without a lease.
     pub async fn lease_version(&self) -> Option<u64> {
-        self.state.lock().await.lease.as_ref().map(RetentionPin::version)
+        self.state
+            .lock()
+            .await
+            .lease
+            .as_ref()
+            .map(RetentionPin::version)
     }
 }
 
@@ -991,8 +1015,7 @@ fn build_snapshot(
     options: &FollowerOptions,
     node_cache: Option<&Arc<NodeViewCache>>,
 ) -> Arc<OwnedSnapshot> {
-    let (property_index_cache, exact_node_counts, memtable_claimant_cell) = if options.read_caches
-    {
+    let (property_index_cache, exact_node_counts, memtable_claimant_cell) = if options.read_caches {
         let cache = Arc::new(PropertyIndexCache::for_follower_version(applied.version()));
         let (_, counts, claimants) = cache.snapshot_generation_and_cells();
         (Some(cache), Some(counts), Some(claimants))
@@ -1028,11 +1051,15 @@ async fn acquire_lease(
     version: u64,
     ttl: Duration,
 ) -> Option<RetentionPin> {
-    FOLLOWER_COUNTERS.lease_writes.fetch_add(1, Ordering::Relaxed);
+    FOLLOWER_COUNTERS
+        .lease_writes
+        .fetch_add(1, Ordering::Relaxed);
     match RetentionPin::acquire_scoped(store, &paths, version, PinScope::Floor, ttl).await {
         Ok(pin) => Some(pin),
         Err(e) => {
-            FOLLOWER_COUNTERS.lease_failures.fetch_add(1, Ordering::Relaxed);
+            FOLLOWER_COUNTERS
+                .lease_failures
+                .fetch_add(1, Ordering::Relaxed);
             warn!(error = %e, version, "follower could not write a retention lease");
             None
         }
@@ -1082,8 +1109,11 @@ mod tests {
 
     #[test]
     fn a_background_flush_retires_a_prefix() {
-        let diff = wal_diff(&[seg(1, 10), seg(2, 12), seg(3, 14)], &[seg(3, 14), seg(4, 20)])
-            .unwrap();
+        let diff = wal_diff(
+            &[seg(1, 10), seg(2, 12), seg(3, 14)],
+            &[seg(3, 14), seg(4, 20)],
+        )
+        .unwrap();
         assert_eq!(diff.added, vec![seg(4, 20)]);
         assert_eq!((diff.retired, diff.retired_through), (2, Some(12)));
         // A synchronous flush clears every segment.
@@ -1099,9 +1129,17 @@ mod tests {
         changed.xxh3 = Some(99);
         assert!(wal_diff(&[seg(1, 10)], &[changed]).is_none());
         // A hole retired in the middle.
-        assert!(wal_diff(&[seg(1, 10), seg(2, 12), seg(3, 14)], &[seg(1, 10), seg(3, 14)]).is_none());
+        assert!(wal_diff(
+            &[seg(1, 10), seg(2, 12), seg(3, 14)],
+            &[seg(1, 10), seg(3, 14)]
+        )
+        .is_none());
         // An added segment below the newest old one.
-        assert!(wal_diff(&[seg(1, 10), seg(5, 30)], &[seg(1, 10), seg(3, 20), seg(5, 30)]).is_none());
+        assert!(wal_diff(
+            &[seg(1, 10), seg(5, 30)],
+            &[seg(1, 10), seg(3, 20), seg(5, 30)]
+        )
+        .is_none());
         // Descriptors whose LSNs do not ascend with the seq.
         assert!(sorted_segments(&[seg(1, 10), seg(2, 9)]).is_none());
         assert!(sorted_segments(&[seg(2, 12), seg(1, 10)]).is_some());
@@ -1274,7 +1312,10 @@ mod tests {
 
     /// What a read sees: every Person (id, name, k), point lookups by name,
     /// and the label count.
-    async fn reads(snap: &OwnedSnapshot, names: &[String]) -> (Vec<(NodeId, String, i64)>, Vec<Option<NodeId>>, u64) {
+    async fn reads(
+        snap: &OwnedSnapshot,
+        names: &[String],
+    ) -> (Vec<(NodeId, String, i64)>, Vec<Option<NodeId>>, u64) {
         let view = snap.borrow();
         let mut people: Vec<_> = view
             .scan_label("Person")
@@ -1331,19 +1372,24 @@ mod tests {
     async fn incremental_refresh_matches_a_full_replay_across_writer_transitions() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let paths = paths("follow-diff");
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
         let mut ids = Vec::new();
         let mut names = Vec::new();
-        let put = |writer: &mut WriterSession, i: i64, ids: &mut Vec<NodeId>, names: &mut Vec<String>| {
-            let id = NodeId::from_uuid(Uuid::now_v7());
-            let name = format!("p{i}");
-            writer.upsert_node("Person", id, &person(&name, i)).unwrap();
-            ids.push(id);
-            names.push(name);
-        };
+        let put =
+            |writer: &mut WriterSession, i: i64, ids: &mut Vec<NodeId>, names: &mut Vec<String>| {
+                let id = NodeId::from_uuid(Uuid::now_v7());
+                let name = format!("p{i}");
+                writer.upsert_node("Person", id, &person(&name, i)).unwrap();
+                ids.push(id);
+                names.push(name);
+            };
         put(&mut writer, 0, &mut ids, &mut names);
         writer.commit_batch().await.unwrap();
-        let follower = Follower::open(store.clone(), paths.clone(), options()).await.unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
         assert_matches_full_replay(&follower, &store, &paths, &names).await;
 
         // Commits: one new segment each.
@@ -1352,7 +1398,9 @@ mod tests {
             writer.commit_batch().await.unwrap();
         }
         // An overwrite and a delete.
-        writer.upsert_node("Person", ids[1], &person("p1", 100)).unwrap();
+        writer
+            .upsert_node("Person", ids[1], &person("p1", 100))
+            .unwrap();
         writer.tombstone_node("Person", ids[2]).unwrap();
         writer.commit_batch().await.unwrap();
         let out = follower.refresh().await.unwrap();
@@ -1365,14 +1413,19 @@ mod tests {
         let flush = writer.begin_background_flush().await.unwrap().unwrap();
         let built = flush.build().await.unwrap();
         put(&mut writer, 4, &mut ids, &mut names);
-        writer.upsert_node("Person", ids[0], &person("p0", 50)).unwrap();
+        writer
+            .upsert_node("Person", ids[0], &person("p0", 50))
+            .unwrap();
         writer.commit_batch().await.unwrap();
         writer.install_background_flush(built).await.unwrap();
         let out = follower.refresh().await.unwrap();
         assert_eq!(out.route, RefreshRoute::Incremental);
         assert!(out.stats.segments_retired >= 1, "{out:?}");
         assert!(out.stats.entries_released >= 1, "{out:?}");
-        assert!(!follower.snapshot().memtable.is_empty(), "the late commit stays");
+        assert!(
+            !follower.snapshot().memtable.is_empty(),
+            "the late commit stays"
+        );
         assert_matches_full_replay(&follower, &store, &paths, &names).await;
 
         // Synchronous flush: every segment retired.
@@ -1400,7 +1453,10 @@ mod tests {
         put(&mut writer, 6, &mut ids, &mut names);
         writer.commit_batch().await.unwrap();
         follower.refresh().await.unwrap();
-        writer.create_property_index("Person", "name").await.unwrap();
+        writer
+            .create_property_index("Person", "name")
+            .await
+            .unwrap();
         let out = follower.refresh().await.unwrap();
         assert_eq!(out.route, RefreshRoute::SameWal);
         assert_matches_full_replay(&follower, &store, &paths, &names).await;
@@ -1408,7 +1464,9 @@ mod tests {
         // Another writer claims the namespace (epoch change) and keeps
         // committing from the same WAL tail.
         drop(writer);
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
         put(&mut writer, 7, &mut ids, &mut names);
         writer.commit_batch().await.unwrap();
         let out = follower.refresh().await.unwrap();
@@ -1426,10 +1484,16 @@ mod tests {
     async fn an_unexpected_wal_difference_replays_in_full() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let paths = paths("follow-anomaly");
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
         for i in 0..3 {
             writer
-                .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(&format!("a{i}"), i))
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(&format!("a{i}"), i),
+                )
                 .unwrap();
             writer.commit_batch().await.unwrap();
         }
@@ -1439,15 +1503,23 @@ mod tests {
         let (mut applied, _) = apply_full(head.clone(), &wal, &store).await.unwrap();
         // A kept segment that does not match what was applied.
         applied.segments[0].xxh3 = Some(0xdead);
-        let (rebuilt, route, _) = apply_version(Some(&applied), head.clone(), &wal, &store).await.unwrap();
+        let (rebuilt, route, _) = apply_version(Some(&applied), head.clone(), &wal, &store)
+            .await
+            .unwrap();
         assert_eq!(route, RefreshRoute::Full);
         let (full, _) = apply_full(head.clone(), &wal, &store).await.unwrap();
-        let collect = |m: &Memtable| m.iter().map(|(k, e)| (k.clone(), e.clone())).collect::<Vec<_>>();
+        let collect = |m: &Memtable| {
+            m.iter()
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(collect(&rebuilt.memtable), collect(&full.memtable));
         // A state whose LSNs were not proven ascending never steps.
         let (mut applied, _) = apply_full(head.clone(), &wal, &store).await.unwrap();
         applied.lsn_ascending = false;
-        let (_, route, _) = apply_version(Some(&applied), head, &wal, &store).await.unwrap();
+        let (_, route, _) = apply_version(Some(&applied), head, &wal, &store)
+            .await
+            .unwrap();
         assert_eq!(route, RefreshRoute::Full);
     }
 
@@ -1456,12 +1528,16 @@ mod tests {
         let counting = CountingStore::new();
         let store: Arc<dyn ObjectStore> = counting.clone();
         let paths = paths("follow-heads");
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
         writer
             .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person("a", 1))
             .unwrap();
         writer.commit_batch().await.unwrap();
-        let follower = Follower::open(store.clone(), paths.clone(), options()).await.unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
 
         // Idle: exactly one HEAD, nothing else.
         counting.reset();
@@ -1482,7 +1558,11 @@ mod tests {
         // 100 commits: O(log 100) HEADs, one GET per new segment.
         for i in 0..100 {
             writer
-                .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(&format!("c{i}"), i))
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(&format!("c{i}"), i),
+                )
                 .unwrap();
             writer.commit_batch().await.unwrap();
         }
@@ -1503,8 +1583,12 @@ mod tests {
         let counting = CountingStore::new();
         let store: Arc<dyn ObjectStore> = counting.clone();
         let paths = paths("follow-cancel");
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
-        let follower = Follower::open(store.clone(), paths.clone(), options()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
         let served = follower.manifest_version();
         writer
             .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person("a", 1))
@@ -1530,8 +1614,18 @@ mod tests {
             .unwrap();
         let mut out = Vec::new();
         for meta in metas {
-            let body = store.get(&meta.location).await.unwrap().bytes().await.unwrap();
-            out.push(serde_json::from_slice::<crate::PinLease>(&body).unwrap().version);
+            let body = store
+                .get(&meta.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            out.push(
+                serde_json::from_slice::<crate::PinLease>(&body)
+                    .unwrap()
+                    .version,
+            );
         }
         out
     }
@@ -1540,27 +1634,53 @@ mod tests {
     async fn one_standing_lease_advances_to_the_oldest_read_in_use() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let paths = paths("follow-lease");
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
-        let follower = Follower::open(store.clone(), paths.clone(), options()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
         let opened = follower.manifest_version();
         let held = follower.snapshot();
         for i in 0..10 {
             writer
-                .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(&format!("a{i}"), i))
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(&format!("a{i}"), i),
+                )
                 .unwrap();
             writer.commit_batch().await.unwrap();
             follower.refresh().await.unwrap();
         }
-        assert_eq!(pin_versions(&store, &paths).await, vec![opened], "one lease object");
+        assert_eq!(
+            pin_versions(&store, &paths).await,
+            vec![opened],
+            "one lease object"
+        );
 
         // Due for renewal while a read still holds the opening version.
-        follower.state.lock().await.lease.as_mut().unwrap().expires_at_unix = unix_now();
+        follower
+            .state
+            .lock()
+            .await
+            .lease
+            .as_mut()
+            .unwrap()
+            .expires_at_unix = unix_now();
         follower.maintain().await;
         assert_eq!(pin_versions(&store, &paths).await, vec![opened]);
 
         // That read is done: the floor moves up to the published version.
         drop(held);
-        follower.state.lock().await.lease.as_mut().unwrap().expires_at_unix = unix_now();
+        follower
+            .state
+            .lock()
+            .await
+            .lease
+            .as_mut()
+            .unwrap()
+            .expires_at_unix = unix_now();
         follower.maintain().await;
         assert_eq!(
             pin_versions(&store, &paths).await,
@@ -1586,16 +1706,24 @@ mod tests {
     async fn a_sweep_never_reclaims_a_version_an_in_flight_read_uses() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let paths = paths("follow-sweep");
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
         for name in ["a", "b"] {
             writer
-                .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(name, 1))
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(name, 1),
+                )
                 .unwrap();
             writer.commit_batch().await.unwrap();
             let schema = writer.snapshot().manifest().manifest.schema.clone();
             writer.flush(schema).await.unwrap();
         }
-        let follower = Follower::open(store.clone(), paths.clone(), options()).await.unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
         let in_flight = follower.snapshot();
         let schema = writer.snapshot().manifest().manifest.schema.clone();
         writer.compact_l0(&schema).await.unwrap();
@@ -1607,8 +1735,20 @@ mod tests {
                 .unwrap();
         };
         sweep().await;
-        assert_eq!(in_flight.borrow().scan_label("Person").await.unwrap().len(), 2);
-        assert_eq!(follower.snapshot().borrow().scan_label("Person").await.unwrap().len(), 2);
+        assert_eq!(
+            in_flight.borrow().scan_label("Person").await.unwrap().len(),
+            2
+        );
+        assert_eq!(
+            follower
+                .snapshot()
+                .borrow()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Once the read is done and the lease advanced, the old files go.
         let old_ssts: Vec<Path> = in_flight
@@ -1619,30 +1759,66 @@ mod tests {
             .map(|s| Path::from(format!("{}/{}", paths.namespace_prefix().as_ref(), s.path)))
             .collect();
         drop(in_flight);
-        follower.state.lock().await.lease.as_mut().unwrap().expires_at_unix = unix_now();
+        follower
+            .state
+            .lock()
+            .await
+            .lease
+            .as_mut()
+            .unwrap()
+            .expires_at_unix = unix_now();
         follower.maintain().await;
         sweep().await;
         for path in &old_ssts {
-            assert!(store.head(path).await.is_err(), "{path} outlived its readers");
+            assert!(
+                store.head(path).await.is_err(),
+                "{path} outlived its readers"
+            );
         }
-        assert_eq!(follower.snapshot().borrow().scan_label("Person").await.unwrap().len(), 2);
+        assert_eq!(
+            follower
+                .snapshot()
+                .borrow()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
     async fn a_dropped_and_recreated_namespace_is_detected() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let paths = paths("follow-recreate");
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
         for i in 0..4 {
             writer
-                .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(&format!("old{i}"), i))
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(&format!("old{i}"), i),
+                )
                 .unwrap();
             writer.commit_batch().await.unwrap();
         }
         let mut opts = options();
         opts.identity_check_interval = Duration::ZERO;
-        let follower = Follower::open(store.clone(), paths.clone(), opts).await.unwrap();
-        assert_eq!(follower.snapshot().borrow().scan_label("Person").await.unwrap().len(), 4);
+        let follower = Follower::open(store.clone(), paths.clone(), opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            follower
+                .snapshot()
+                .borrow()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
         drop(writer);
 
         // Drop every object of the namespace, then recreate it with less
@@ -1655,9 +1831,15 @@ mod tests {
         for meta in all {
             store.delete(&meta.location).await.unwrap();
         }
-        let mut writer = WriterSession::open(store.clone(), paths.clone()).await.unwrap();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
         writer
-            .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person("new", 9))
+            .upsert_node(
+                "Person",
+                NodeId::from_uuid(Uuid::now_v7()),
+                &person("new", 9),
+            )
             .unwrap();
         writer.commit_batch().await.unwrap();
         assert!(writer.manifest_version() < follower.manifest_version());
@@ -1678,7 +1860,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, Error::ObjectStore(object_store::Error::NotFound { .. })),
+            matches!(
+                err,
+                Error::ObjectStore(object_store::Error::NotFound { .. })
+            ),
             "{err:?}"
         );
         let left: Vec<_> = store.list(None).try_collect().await.unwrap();
@@ -1693,10 +1878,26 @@ mod tests {
             NodeId::from_uuid(Uuid::from_bytes(bytes))
         };
         let mut m = Memtable::new();
-        m.apply(MemKey::Node { id: id(1) }, 1, crate::memtable::MemOp::Tombstone);
-        m.apply(MemKey::Node { id: id(2) }, 2, crate::memtable::MemOp::Upsert(bytes::Bytes::from_static(b"x")));
-        m.apply(MemKey::Node { id: id(2) }, 5, crate::memtable::MemOp::Upsert(bytes::Bytes::from_static(b"y")));
-        m.apply(MemKey::Node { id: id(3) }, 3, crate::memtable::MemOp::Upsert(bytes::Bytes::from_static(b"z")));
+        m.apply(
+            MemKey::Node { id: id(1) },
+            1,
+            crate::memtable::MemOp::Tombstone,
+        );
+        m.apply(
+            MemKey::Node { id: id(2) },
+            2,
+            crate::memtable::MemOp::Upsert(bytes::Bytes::from_static(b"x")),
+        );
+        m.apply(
+            MemKey::Node { id: id(2) },
+            5,
+            crate::memtable::MemOp::Upsert(bytes::Bytes::from_static(b"y")),
+        );
+        m.apply(
+            MemKey::Node { id: id(3) },
+            3,
+            crate::memtable::MemOp::Upsert(bytes::Bytes::from_static(b"z")),
+        );
         assert_eq!(m.release_through_lsn(3), 2);
         let left: Vec<_> = m.iter().map(|(k, e)| (k.clone(), e.lsn)).collect();
         assert_eq!(left, vec![(MemKey::Node { id: id(2) }, 5)]);
@@ -1705,4 +1906,3 @@ mod tests {
         assert_eq!(m.bytes_estimate(), 0);
     }
 }
-

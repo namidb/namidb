@@ -139,7 +139,11 @@ async fn jaccard_and_overlap_on_a_small_graph() {
     .await;
     assert_eq!(
         rows,
-        vec![(a[0], a[3], 1.0), (a[1], a[0], two_thirds), (a[3], a[0], 1.0)]
+        vec![
+            (a[0], a[3], 1.0),
+            (a[1], a[0], two_thirds),
+            (a[3], a[0], 1.0)
+        ]
     );
     let rows = ok(
         &w,
@@ -218,7 +222,11 @@ async fn pairwise_form_reads_only_the_listed_nodes() {
     // Every pair once, in list order; a4 has no neighbours (degreeCutoff 1).
     assert_eq!(
         rows,
-        vec![(a[1], a[0], 2.0 / 3.0), (a[1], a[2], 0.0), (a[0], a[2], 0.0)]
+        vec![
+            (a[1], a[0], 2.0 / 3.0),
+            (a[1], a[2], 0.0),
+            (a[0], a[2], 0.0)
+        ]
     );
     let rows = triples(
         run(
@@ -232,7 +240,11 @@ async fn pairwise_form_reads_only_the_listed_nodes() {
         .await
         .unwrap(),
     );
-    assert_eq!(rows, vec![(a[1], a[0], 2.0 / 3.0)], "default cutoff drops zeros");
+    assert_eq!(
+        rows,
+        vec![(a[1], a[0], 2.0 / 3.0)],
+        "default cutoff drops zeros"
+    );
 }
 
 /// Brute force over the same projection.
@@ -286,14 +298,18 @@ async fn matches_brute_force_on_a_random_bipartite_graph() {
     for _ in 0..240 {
         let from = a[(next() % a.len() as u64) as usize];
         // Skewed: low B indices are hubs.
-        let to = b[((next() % b.len() as u64) * (next() % b.len() as u64) / b.len() as u64)
-            as usize];
+        let to =
+            b[((next() % b.len() as u64) * (next() % b.len() as u64) / b.len() as u64) as usize];
         w.upsert_edge("R", from, to, &edge()).unwrap();
         sets.entry(from).or_default().insert(to);
     }
     w.commit_batch().await.unwrap();
 
-    for (top_k, metric, overlap) in [(3, "JACCARD", false), (5, "OVERLAP", true), (100, "jaccard", false)] {
+    for (top_k, metric, overlap) in [
+        (3, "JACCARD", false),
+        (5, "OVERLAP", true),
+        (100, "jaccard", false),
+    ] {
         let rows = ok(
             &w,
             &format!(
@@ -302,7 +318,11 @@ async fn matches_brute_force_on_a_random_bipartite_graph() {
             ),
         )
         .await;
-        assert_eq!(rows, reference(&sets, top_k, overlap), "topK {top_k} {metric}");
+        assert_eq!(
+            rows,
+            reference(&sets, top_k, overlap),
+            "topK {top_k} {metric}"
+        );
     }
 }
 

@@ -861,11 +861,21 @@ impl HttpHost for MultiHost<'_> {
                 Some(flag) => {
                     namidb_storage::cancel::with_cancel_flag(
                         flag,
-                        crate::run_write_section_multi(ns, shared, plan, params, writer, write_timeout),
+                        crate::run_write_section_multi(
+                            ns,
+                            shared,
+                            plan,
+                            params,
+                            writer,
+                            write_timeout,
+                        ),
                     )
                     .await
                 }
-                None => crate::run_write_section_multi(ns, shared, plan, params, writer, write_timeout).await,
+                None => {
+                    crate::run_write_section_multi(ns, shared, plan, params, writer, write_timeout)
+                        .await
+                }
             }
         });
         match section.await {

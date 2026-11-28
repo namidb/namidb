@@ -157,7 +157,11 @@ async fn rows_staged_during_the_io_ride_the_next_single_wal_put() {
     let a_lsn = writer.staged_last_lsn().unwrap();
 
     gate.hold_wal.store(true, Ordering::SeqCst);
-    let wait = writer.seal_commit().await.unwrap().expect("a batch to seal");
+    let wait = writer
+        .seal_commit()
+        .await
+        .unwrap()
+        .expect("a batch to seal");
     assert_eq!(wait.last_lsn(), a_lsn);
     assert_eq!(writer.in_flight_last_lsn(), Some(a_lsn));
 
@@ -166,10 +170,18 @@ async fn rows_staged_during_the_io_ride_the_next_single_wal_put() {
     let c = NodeId::new();
     writer.upsert_node("Doc", b, &doc("b")).unwrap();
     writer.upsert_node("Doc", c, &doc("c")).unwrap();
-    assert!(staged(&writer, a), "the sealed row stays visible to stagers");
+    assert!(
+        staged(&writer, a),
+        "the sealed row stays visible to stagers"
+    );
     assert!(staged(&writer, b));
     // Readers do not see A before it is durable.
-    assert!(writer.snapshot().lookup_node("Doc", a).await.unwrap().is_none());
+    assert!(writer
+        .snapshot()
+        .lookup_node("Doc", a)
+        .await
+        .unwrap()
+        .is_none());
     assert!(writer.durable_lsn() < a_lsn);
 
     gate.release();
@@ -177,10 +189,23 @@ async fn rows_staged_during_the_io_ride_the_next_single_wal_put() {
         .await
         .unwrap();
     let outcome = writer.settle_in_flight().await.unwrap().expect("installed");
-    assert!(matches!(outcome, CommitOutcome::Committed { records: 1, .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { records: 1, .. }),
+        "{outcome:?}"
+    );
     assert_eq!(writer.durable_lsn(), a_lsn);
-    assert!(writer.snapshot().lookup_node("Doc", a).await.unwrap().is_some());
-    assert!(writer.snapshot().lookup_node("Doc", b).await.unwrap().is_none());
+    assert!(writer
+        .snapshot()
+        .lookup_node("Doc", a)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(writer
+        .snapshot()
+        .lookup_node("Doc", b)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(writer.pending_len(), 2, "B and C stay staged");
     assert!(staged(&writer, b) && !staged(&writer, a));
     assert_eq!(gate.wal_puts.load(Ordering::SeqCst), 1);
@@ -189,10 +214,16 @@ async fn rows_staged_during_the_io_ride_the_next_single_wal_put() {
     let wait = writer.seal_commit().await.unwrap().expect("B and C");
     wait.io_done().await;
     let outcome = writer.settle_in_flight().await.unwrap().unwrap();
-    assert!(matches!(outcome, CommitOutcome::Committed { records: 2, .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { records: 2, .. }),
+        "{outcome:?}"
+    );
     assert_eq!(gate.wal_puts.load(Ordering::SeqCst), 2);
     assert_eq!(writer.pending_len(), 0);
-    assert!(writer.seal_commit().await.unwrap().is_none(), "nothing left");
+    assert!(
+        writer.seal_commit().await.unwrap().is_none(),
+        "nothing left"
+    );
 
     for id in [a, b, c] {
         assert!(committed(&gate, &ns, id).await, "durable after reopen");
@@ -219,7 +250,11 @@ async fn a_failed_in_flight_commit_drops_every_staged_row() {
     let a_lsn = writer.in_flight_last_lsn().unwrap();
     assert!(writer.settle_in_flight().await.is_err());
     assert!(writer.rows_dropped_since(dropped_before, a_lsn));
-    assert_eq!(writer.pending_len(), 0, "B may have read A: it is dropped too");
+    assert_eq!(
+        writer.pending_len(),
+        0,
+        "B may have read A: it is dropped too"
+    );
     assert!(!staged(&writer, a) && !staged(&writer, b));
     assert!(writer.dropped_batches() > dropped_before);
     assert!(writer.in_flight_last_lsn().is_none());
@@ -279,7 +314,10 @@ async fn discard_and_commit_batch_respect_the_sealed_batch() {
         .unwrap();
     releaser.await.unwrap();
     wait.io_done().await;
-    assert!(matches!(outcome, CommitOutcome::Committed { records: 1, .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { records: 1, .. }),
+        "{outcome:?}"
+    );
     assert!(writer.in_flight_last_lsn().is_none());
     assert_eq!(writer.pending_len(), 0);
     assert!(committed(&gate, &ns, a).await);
@@ -298,7 +336,10 @@ async fn a_sealed_unique_key_is_still_claimed_for_later_stagers() {
     let key = CoreValue::Str("k1".into());
     // Populate the map before staging so its journal is exercised.
     assert!(matches!(
-        writer.unique_probe("Doc", &[("key", &key)], None).await.unwrap(),
+        writer
+            .unique_probe("Doc", &[("key", &key)], None)
+            .await
+            .unwrap(),
         namidb_storage::unique_index::UniqueProbe::NoConflict
     ));
     let a = NodeId::new();
@@ -318,7 +359,10 @@ async fn a_sealed_unique_key_is_still_claimed_for_later_stagers() {
     assert!(writer.settle_in_flight().await.is_err());
     assert!(
         matches!(
-            writer.unique_probe("Doc", &[("key", &key)], None).await.unwrap(),
+            writer
+                .unique_probe("Doc", &[("key", &key)], None)
+                .await
+                .unwrap(),
             namidb_storage::unique_index::UniqueProbe::NoConflict
         ),
         "the dropped claimant is forgotten"

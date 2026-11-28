@@ -158,7 +158,9 @@ pub(crate) fn observe_bookmarks(namespace: &str, bookmarks: &[Bookmark], current
         .fetch_add(bookmarks.len() as u64, Ordering::Relaxed);
     if let (Some(min), Some(current)) = (Bookmark::min_version_for(bookmarks, namespace), current) {
         if min > current {
-            COUNTERS.bolt_bookmarks_ahead.fetch_add(1, Ordering::Relaxed);
+            COUNTERS
+                .bolt_bookmarks_ahead
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -167,15 +169,30 @@ pub(crate) fn observe_bookmarks(namespace: &str, bookmarks: &[Bookmark], current
 pub(crate) fn counters() -> [(&'static str, u64); 7] {
     let c = &COUNTERS;
     [
-        ("http_version_sent", c.http_versions_sent.load(Ordering::Relaxed)),
-        ("http_min_version", c.http_min_version.load(Ordering::Relaxed)),
-        ("http_min_version_ahead", c.http_min_version_ahead.load(Ordering::Relaxed)),
+        (
+            "http_version_sent",
+            c.http_versions_sent.load(Ordering::Relaxed),
+        ),
+        (
+            "http_min_version",
+            c.http_min_version.load(Ordering::Relaxed),
+        ),
+        (
+            "http_min_version_ahead",
+            c.http_min_version_ahead.load(Ordering::Relaxed),
+        ),
         (
             "http_min_version_malformed",
             c.http_min_version_malformed.load(Ordering::Relaxed),
         ),
-        ("bolt_bookmark_received", c.bolt_bookmarks_received.load(Ordering::Relaxed)),
-        ("bolt_bookmark_ahead", c.bolt_bookmarks_ahead.load(Ordering::Relaxed)),
+        (
+            "bolt_bookmark_received",
+            c.bolt_bookmarks_received.load(Ordering::Relaxed),
+        ),
+        (
+            "bolt_bookmark_ahead",
+            c.bolt_bookmarks_ahead.load(Ordering::Relaxed),
+        ),
         (
             "bolt_auto_commit_bookmark",
             c.bolt_auto_commit_bookmarks.load(Ordering::Relaxed),

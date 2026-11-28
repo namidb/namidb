@@ -5337,9 +5337,11 @@ async fn run_write_section(
                     ),
                 )
                 .await
-                .and_then(|outcome| match charge_json_rows(budget.as_deref(), &outcome.rows) {
-                    Ok(()) => Ok(outcome),
-                    Err(e) => Err((e, namidb_query::WriteProgress::of(&outcome))),
+                .and_then(|outcome| {
+                    match charge_json_rows(budget.as_deref(), &outcome.rows) {
+                        Ok(()) => Ok(outcome),
+                        Err(e) => Err((e, namidb_query::WriteProgress::of(&outcome))),
+                    }
                 });
                 (writer, staged)
             }
@@ -5361,20 +5363,19 @@ async fn run_write_section(
                 .await;
                 drop(writer);
                 group.notify_committer();
-                let result = match bounded_group_ack(ack, statement::deadline_after(write_timeout))
-                    .await
-                {
-                    GroupAck::Committed => Ok(outcome),
-                    GroupAck::Shared(shared) => Err(WriteFailure::Shared(shared)),
-                    GroupAck::CoordinatorExited => {
-                        Err(WriteFailure::Own(namidb_query::exec::ExecError::Runtime(
-                            "group commit coordinator exited".into(),
-                        )))
-                    }
-                    GroupAck::Indeterminate => Err(WriteFailure::Own(
-                        namidb_query::exec::ExecError::Runtime(GROUP_ACK_INDETERMINATE.into()),
-                    )),
-                };
+                let result =
+                    match bounded_group_ack(ack, statement::deadline_after(write_timeout)).await {
+                        GroupAck::Committed => Ok(outcome),
+                        GroupAck::Shared(shared) => Err(WriteFailure::Shared(shared)),
+                        GroupAck::CoordinatorExited => {
+                            Err(WriteFailure::Own(namidb_query::exec::ExecError::Runtime(
+                                "group commit coordinator exited".into(),
+                            )))
+                        }
+                        GroupAck::Indeterminate => Err(WriteFailure::Own(
+                            namidb_query::exec::ExecError::Runtime(GROUP_ACK_INDETERMINATE.into()),
+                        )),
+                    };
                 (result, stall, None)
             }
             Err((e, progress)) => {
@@ -7652,9 +7653,11 @@ async fn run_write_section_multi(
                     ),
                 )
                 .await
-                .and_then(|outcome| match charge_json_rows(budget.as_deref(), &outcome.rows) {
-                    Ok(()) => Ok(outcome),
-                    Err(e) => Err((e, namidb_query::WriteProgress::of(&outcome))),
+                .and_then(|outcome| {
+                    match charge_json_rows(budget.as_deref(), &outcome.rows) {
+                        Ok(()) => Ok(outcome),
+                        Err(e) => Err((e, namidb_query::WriteProgress::of(&outcome))),
+                    }
                 });
                 (writer, staged)
             }
@@ -7680,20 +7683,19 @@ async fn run_write_section_multi(
                 .await;
                 drop(writer);
                 group.notify_committer();
-                let result = match bounded_group_ack(ack, statement::deadline_after(write_timeout))
-                    .await
-                {
-                    GroupAck::Committed => Ok(outcome),
-                    GroupAck::Shared(shared_err) => Err(WriteFailure::Shared(shared_err)),
-                    GroupAck::CoordinatorExited => {
-                        Err(WriteFailure::Own(namidb_query::exec::ExecError::Runtime(
-                            "group commit coordinator exited".into(),
-                        )))
-                    }
-                    GroupAck::Indeterminate => Err(WriteFailure::Own(
-                        namidb_query::exec::ExecError::Runtime(GROUP_ACK_INDETERMINATE.into()),
-                    )),
-                };
+                let result =
+                    match bounded_group_ack(ack, statement::deadline_after(write_timeout)).await {
+                        GroupAck::Committed => Ok(outcome),
+                        GroupAck::Shared(shared_err) => Err(WriteFailure::Shared(shared_err)),
+                        GroupAck::CoordinatorExited => {
+                            Err(WriteFailure::Own(namidb_query::exec::ExecError::Runtime(
+                                "group commit coordinator exited".into(),
+                            )))
+                        }
+                        GroupAck::Indeterminate => Err(WriteFailure::Own(
+                            namidb_query::exec::ExecError::Runtime(GROUP_ACK_INDETERMINATE.into()),
+                        )),
+                    };
                 (result, stall, None)
             }
             Err((e, progress)) => {
@@ -14385,4 +14387,3 @@ mod tests {
         assert!(none.is_none(), "errors carry no version");
     }
 }
-

@@ -90,7 +90,10 @@ async fn assert_two_parallel(w: &WriterSession) {
         2
     );
     assert_eq!(count(w, "MATCH ()-[r:R]->() RETURN count(*) AS c").await, 2);
-    assert_eq!(count(w, "MATCH (:B)<-[r:R]-(:A) RETURN count(*) AS c").await, 2);
+    assert_eq!(
+        count(w, "MATCH (:B)<-[r:R]-(:A) RETURN count(*) AS c").await,
+        2
+    );
     let ids = read(w, "MATCH (:A)-[r:R]->(:B) RETURN id(r) AS c", "c").await;
     let ids: BTreeSet<String> = ids.iter().map(|v| format!("{v:?}")).collect();
     assert_eq!(ids.len(), 2, "id(r) must tell parallel relationships apart");
@@ -158,7 +161,10 @@ async fn second_create_adds_a_parallel_relationship() {
     );
     let manifest = w.snapshot().manifest().manifest.clone();
     assert!(manifest.has_parallel_edges("R"));
-    assert_eq!(manifest.storage_format.as_ref().unwrap().min_reader_version, 3);
+    assert_eq!(
+        manifest.storage_format.as_ref().unwrap().min_reader_version,
+        3
+    );
     flush(&mut w).await;
     assert_two_parallel(&w).await;
     // A third, after a flush, lands next to the persisted pair.
@@ -197,19 +203,36 @@ async fn delete_and_set_touch_exactly_one_relationship() {
     // Deleting the last one leaves no relationship behind.
     let out = write(&mut w, "MATCH (:A)-[r:R]->(:B) DELETE r").await;
     assert_eq!(out.edges_deleted, 1);
-    assert_eq!(count(&w, "MATCH ()-[r:R]->() RETURN count(*) AS c").await, 0);
+    assert_eq!(
+        count(&w, "MATCH ()-[r:R]->() RETURN count(*) AS c").await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn merge_matches_and_detach_delete_removes_all() {
     let mut w = two_parallel("fedge-merge").await;
     let out = write(&mut w, "MATCH (a:A), (b:B) MERGE (a)-[r:R]->(b) RETURN r").await;
-    assert_eq!(out.edges_created, 0, "MERGE matches an existing relationship");
+    assert_eq!(
+        out.edges_created, 0,
+        "MERGE matches an existing relationship"
+    );
     assert_eq!(out.rows.len(), 2, "one row per matching relationship");
-    let out = write(&mut w, "MATCH (a:A), (b:B) MERGE (a)-[r:R {w: 2}]->(b) RETURN r").await;
+    let out = write(
+        &mut w,
+        "MATCH (a:A), (b:B) MERGE (a)-[r:R {w: 2}]->(b) RETURN r",
+    )
+    .await;
     assert_eq!((out.edges_created, out.rows.len()), (0, 1));
-    let out = write(&mut w, "MATCH (a:A), (b:B) MERGE (a)-[r:R {w: 9}]->(b) RETURN r").await;
-    assert_eq!(out.edges_created, 1, "no relationship with w = 9: MERGE creates");
+    let out = write(
+        &mut w,
+        "MATCH (a:A), (b:B) MERGE (a)-[r:R {w: 9}]->(b) RETURN r",
+    )
+    .await;
+    assert_eq!(
+        out.edges_created, 1,
+        "no relationship with w = 9: MERGE creates"
+    );
     assert_eq!(
         count(&w, "MATCH (:A)-[r:R]->(:B) RETURN count(r) AS c").await,
         3
@@ -217,7 +240,10 @@ async fn merge_matches_and_detach_delete_removes_all() {
     flush(&mut w).await;
     let out = write(&mut w, "MATCH (b:B) DETACH DELETE b").await;
     assert_eq!(out.nodes_deleted, 1);
-    assert_eq!(count(&w, "MATCH ()-[r:R]->() RETURN count(*) AS c").await, 0);
+    assert_eq!(
+        count(&w, "MATCH ()-[r:R]->() RETURN count(*) AS c").await,
+        0
+    );
     assert_eq!(count(&w, "MATCH (a:A)-[]-() RETURN count(*) AS c").await, 0);
 }
 
@@ -247,8 +273,14 @@ const NODES: i64 = 12;
 /// `NODES` A-nodes and B-nodes; A_i -[:R {w: i % 4}]-> B_j for j in i..i+3,
 /// plus a parallel second relationship with `w: 100 + i` on (A_i, B_i).
 async fn indexed_graph(w: &mut WriterSession) {
-    write(w, &format!("UNWIND range(0, {}) AS i CREATE (:A {{k: i}}), (:B {{k: i}})", NODES - 1))
-        .await;
+    write(
+        w,
+        &format!(
+            "UNWIND range(0, {}) AS i CREATE (:A {{k: i}}), (:B {{k: i}})",
+            NODES - 1
+        ),
+    )
+    .await;
     write(
         w,
         "MATCH (a:A), (b:B) WHERE b.k >= a.k AND b.k < a.k + 3 \
@@ -307,7 +339,10 @@ async fn relationship_index_answers_like_the_scan() {
         .await
         .unwrap();
     let manifest = w.snapshot().manifest().manifest.clone();
-    assert_eq!(manifest.storage_format.as_ref().unwrap().min_reader_version, 3);
+    assert_eq!(
+        manifest.storage_format.as_ref().unwrap().min_reader_version,
+        3
+    );
     indexed_graph(&mut w).await;
     assert!(uses_index(&w, INDEXED_QUERIES[0]));
     check_indexed_queries(&w).await;
@@ -315,11 +350,22 @@ async fn relationship_index_answers_like_the_scan() {
     let (served_before, _, _) = namidb_storage::rel_index::stats();
     check_indexed_queries(&w).await;
     let (served_after, _, _) = namidb_storage::rel_index::stats();
-    assert!(served_after > served_before, "the index must serve after a flush");
+    assert!(
+        served_after > served_before,
+        "the index must serve after a flush"
+    );
     // Maintained on write and delete.
-    write(&mut w, "MATCH (:A {k: 2})-[r:R {w: 2}]->(:B {k: 3}) SET r.w = 7").await;
+    write(
+        &mut w,
+        "MATCH (:A {k: 2})-[r:R {w: 2}]->(:B {k: 3}) SET r.w = 7",
+    )
+    .await;
     write(&mut w, "MATCH (:A {k: 6})-[r:R]->(:B {k: 6}) DELETE r").await;
-    write(&mut w, "MATCH (a:A {k: 0}), (b:B {k: 11}) CREATE (a)-[:R {w: 2}]->(b)").await;
+    write(
+        &mut w,
+        "MATCH (a:A {k: 0}), (b:B {k: 11}) CREATE (a)-[:R {w: 2}]->(b)",
+    )
+    .await;
     check_indexed_queries(&w).await;
     assert_eq!(
         count(&w, "MATCH ()-[r:R]->() WHERE r.w = 7 RETURN count(*) AS c").await,
@@ -330,8 +376,16 @@ async fn relationship_index_answers_like_the_scan() {
     compact(&mut w).await;
     check_indexed_queries(&w).await;
     // Dropped: the planner scans again.
-    assert!(w.drop_relationship_index("rix_tag").await.unwrap().is_some());
-    assert!(w.drop_relationship_index("rix_tag").await.unwrap().is_none());
+    assert!(w
+        .drop_relationship_index("rix_tag")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(w
+        .drop_relationship_index("rix_tag")
+        .await
+        .unwrap()
+        .is_none());
     assert!(!uses_index(&w, INDEXED_QUERIES[6]));
     check_indexed_queries(&w).await;
 }
@@ -360,7 +414,10 @@ async fn relationship_index_over_existing_data_is_backfilled_by_compaction() {
     };
     assert!(!has_sidecars(&w));
     compact(&mut w).await;
-    assert!(has_sidecars(&w), "compaction must build the missing sidecars");
+    assert!(
+        has_sidecars(&w),
+        "compaction must build the missing sidecars"
+    );
     let (served_before, _, _) = namidb_storage::rel_index::stats();
     check_indexed_queries(&w).await;
     assert!(namidb_storage::rel_index::stats().0 > served_before);

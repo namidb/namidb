@@ -1673,10 +1673,8 @@ fn for_each_token(
 ) -> Result<()> {
     match analyzer {
         crate::text::TextAnalyzer::Exact => for_each_exact_token(text, emit),
-        _ => {
-            crate::text::try_visit_tokens_with(analyzer, text, |token| emit(token.to_owned()))
-                .map(|_| ())
-        }
+        _ => crate::text::try_visit_tokens_with(analyzer, text, |token| emit(token.to_owned()))
+            .map(|_| ()),
     }
 }
 

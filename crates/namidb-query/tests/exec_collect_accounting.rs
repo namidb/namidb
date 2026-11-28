@@ -72,7 +72,8 @@ async fn corpus(name: &str) -> WriterSession {
     writer
 }
 
-const COLLECT: &str = "MATCH (h:Hub)-[:HAS]->(d:Doc) RETURN h.name AS hub, collect(d.body) AS bodies";
+const COLLECT: &str =
+    "MATCH (h:Hub)-[:HAS]->(d:Doc) RETURN h.name AS hub, collect(d.body) AS bodies";
 
 /// Rows and the budget's peak, with the accounting route on or off.
 async fn run(
@@ -121,9 +122,11 @@ async fn collect_is_charged_once() {
     );
     // A budget between the two now fits, and did not before.
     let between = (new_peak + old_peak) / 2;
-    assert!(run(&writer, Arc::new(QueryMemoryBudget::new(between)), true)
-        .await
-        .is_ok());
+    assert!(
+        run(&writer, Arc::new(QueryMemoryBudget::new(between)), true)
+            .await
+            .is_ok()
+    );
     assert!(matches!(
         run(&writer, Arc::new(QueryMemoryBudget::new(between)), false).await,
         Err(ExecError::MemoryLimit(_))

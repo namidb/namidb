@@ -299,9 +299,9 @@ impl DurableIo {
         // sweeps the orphan.
         let next = self.next(base_seq);
         let (wal_result, body_result) = tokio::join!(
-            self.wal_store.append_encoded(base_seq, self.segment.clone()),
-            self.manifest_store
-                .put_body(&self.fence, &self.base, &next),
+            self.wal_store
+                .append_encoded(base_seq, self.segment.clone()),
+            self.manifest_store.put_body(&self.fence, &self.base, &next),
         );
         // Inspect `wal_result` by value WITHOUT `?` so an orphan-WAL
         // `Precondition` routes to the retry instead of propagating.
@@ -1007,15 +1007,21 @@ impl WriterSession {
 
     /// Highest LSN of the batch whose durable commit is in flight, if any.
     pub fn in_flight_last_lsn(&self) -> Option<u64> {
-        self.fw1.in_flight.as_ref().map(|in_flight| in_flight.last_lsn)
+        self.fw1
+            .in_flight
+            .as_ref()
+            .map(|in_flight| in_flight.last_lsn)
     }
 
     /// [`Self::discard_batch`] while a batch is in flight: drop only the rows
     /// staged after the seal. Returns how many records were dropped.
     pub(super) fn discard_after_seal(&mut self) -> Option<usize> {
         let in_flight = self.fw1.in_flight.as_ref()?;
-        let (records, payloads, node_mutations) =
-            (in_flight.records, in_flight.payloads, in_flight.node_mutations);
+        let (records, payloads, node_mutations) = (
+            in_flight.records,
+            in_flight.payloads,
+            in_flight.node_mutations,
+        );
         let discarded = self.pending.records.len().saturating_sub(records);
         if discarded > 0 {
             let floor = in_flight.last_lsn;
@@ -1068,9 +1074,11 @@ impl WriterSession {
         // Boxed: keeps the layout of every caller's future (each unique check
         // of a write plan) shallow.
         let single = [value.to_string()];
-        Ok(Box::pin(self.seed_unique_string_candidates(label, property, &single))
-            .await?
-            .is_some())
+        Ok(
+            Box::pin(self.seed_unique_string_candidates(label, property, &single))
+                .await?
+                .is_some(),
+        )
     }
 
     /// Seed a batch of single-String unique keys before a statement checks
@@ -1094,11 +1102,7 @@ impl WriterSession {
             .iter()
             .filter(|value| {
                 crate::unique_index::encode_probe_key(&[&Value::Str((*value).clone())])
-                    .is_some_and(|key| {
-                        self.unique_index
-                            .probe(label, &names, &key, None)
-                            .is_none()
-                    })
+                    .is_some_and(|key| self.unique_index.probe(label, &names, &key, None).is_none())
             })
             .cloned()
             .collect();

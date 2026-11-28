@@ -170,7 +170,12 @@ async fn call_inside_a_correlated_subquery() {
 #[tokio::test]
 async fn an_uncorrelated_call_after_match_is_a_product() {
     let writer = corpus("fpl-call-product").await;
-    let components = run(&writer, "CALL algo.wcc() YIELD node_id, component RETURN node_id", &Params::new()).await;
+    let components = run(
+        &writer,
+        "CALL algo.wcc() YIELD node_id, component RETURN node_id",
+        &Params::new(),
+    )
+    .await;
     let got = run(
         &writer,
         "MATCH (d:Doc) WHERE d.title IN ['t1', 't2'] \

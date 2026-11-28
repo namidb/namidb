@@ -78,10 +78,12 @@ impl ProbeMemo {
         };
         if !enabled() || matches!(value, RuntimeValue::String(_)) || value.is_null() {
             return if first_only {
-                Ok(lookup_node_by_property_via_scan(snapshot, label, property, value)
-                    .await?
-                    .into_iter()
-                    .collect())
+                Ok(
+                    lookup_node_by_property_via_scan(snapshot, label, property, value)
+                        .await?
+                        .into_iter()
+                        .collect(),
+                )
             } else {
                 lookup_nodes_by_property_via_scan(snapshot, label, property, value).await
             };
@@ -95,12 +97,9 @@ impl ProbeMemo {
                 if label.is_empty() {
                     for id in ids {
                         if let Some(view) = snapshot.lookup_node_by_id(id).await? {
-                            let matches = view
-                                .properties
-                                .get(property)
-                                .is_some_and(|stored| {
-                                    is_equal(&RuntimeValue::from(stored.clone()), value)
-                                });
+                            let matches = view.properties.get(property).is_some_and(|stored| {
+                                is_equal(&RuntimeValue::from(stored.clone()), value)
+                            });
                             if matches {
                                 out.push(view);
                                 if first_only {
@@ -222,7 +221,11 @@ async fn scan_values(
             continue;
         }
         match probe_key(&stored) {
-            Some(key) => scanned.by_key.entry(key).or_default().push((view.id, stored)),
+            Some(key) => scanned
+                .by_key
+                .entry(key)
+                .or_default()
+                .push((view.id, stored)),
             None => scanned.unkeyed.push((view.id, stored)),
         }
     }

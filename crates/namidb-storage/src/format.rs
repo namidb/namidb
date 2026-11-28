@@ -214,12 +214,9 @@ pub fn ensure_feature_formats_stamped(manifest: &Manifest) -> Result<()> {
     if required == 0 {
         return Ok(());
     }
-    let covered = manifest
-        .storage_format
-        .as_ref()
-        .is_some_and(|stamp| {
-            stamp.min_reader_version >= required && stamp.min_writer_version >= required
-        });
+    let covered = manifest.storage_format.as_ref().is_some_and(|stamp| {
+        stamp.min_reader_version >= required && stamp.min_writer_version >= required
+    });
     if covered {
         Ok(())
     } else {

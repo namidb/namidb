@@ -737,7 +737,10 @@ impl UniqueConstraintIndex {
     pub(crate) fn seal_staged(&self) {
         let mut state = self.state.lock().expect("unique index lock");
         debug_assert!(state.request_undo.is_none(), "seal inside a request scope");
-        debug_assert!(state.sealed_undo.is_none(), "a sealed batch is already in flight");
+        debug_assert!(
+            state.sealed_undo.is_none(),
+            "a sealed batch is already in flight"
+        );
         let undo = std::mem::take(&mut state.undo);
         state.sealed_undo = Some(undo);
     }

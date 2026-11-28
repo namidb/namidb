@@ -2686,7 +2686,10 @@ fn render_fedge_counters(out: &mut String) {
     );
     let _ = writeln!(out, "# TYPE namidb_relationship_create_total counter");
     for (kind, value) in [("first", first), ("parallel", parallel)] {
-        let _ = writeln!(out, "namidb_relationship_create_total{{kind=\"{kind}\"}} {value}");
+        let _ = writeln!(
+            out,
+            "namidb_relationship_create_total{{kind=\"{kind}\"}} {value}"
+        );
     }
     let _ = writeln!(
         out,
@@ -2707,7 +2710,10 @@ fn render_fedge_counters(out: &mut String) {
         ("declined", declined),
         ("sidecar_built", built),
     ] {
-        let _ = writeln!(out, "namidb_relationship_index_total{{event=\"{event}\"}} {value}");
+        let _ = writeln!(
+            out,
+            "namidb_relationship_index_total{{event=\"{event}\"}} {value}"
+        );
     }
 }
 

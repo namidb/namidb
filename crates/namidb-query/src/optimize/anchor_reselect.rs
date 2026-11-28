@@ -45,8 +45,8 @@ use crate::parser::RelationshipDirection;
 use crate::plan::{LogicalPlan, ShortestMode};
 
 use super::anchor_choice::{id_anchor_wins, id_rows, invert, CostHop};
-use super::unique_lookup::{extract_indexed_conjunct, extract_node_id_conjunct, id_seek};
 use super::and_chain;
+use super::unique_lookup::{extract_indexed_conjunct, extract_node_id_conjunct, id_seek};
 
 pub fn apply_anchor_reselect(mut plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
     if !crate::exec::plan_routes::enabled(crate::exec::plan_routes::Route::AnchorSelectivity) {
@@ -188,7 +188,10 @@ fn try_reselect(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<LogicalPla
     }
     // Relationship uniqueness must stay among the tree's own hops (or the
     // earlier pattern's, which stay bound before every hop).
-    let tree_rels: BTreeSet<&String> = hops.iter().filter_map(|(_, h)| h.rel_alias.as_ref()).collect();
+    let tree_rels: BTreeSet<&String> = hops
+        .iter()
+        .filter_map(|(_, h)| h.rel_alias.as_ref())
+        .collect();
     if hops.iter().any(|(_, h)| {
         h.unique_rels
             .iter()
@@ -352,7 +355,10 @@ fn sink_and_reselect(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<Logic
             _ => return None,
         }
     };
-    if !ops.iter().any(|op| matches!(op, LogicalPlan::Expand { .. })) {
+    if !ops
+        .iter()
+        .any(|op| matches!(op, LogicalPlan::Expand { .. }))
+    {
         return None;
     }
     for sink_right in [true, false] {
@@ -606,7 +612,11 @@ fn choose_anchor(
                 }
                 stats
                     .and_then(|s| {
-                        let ndv = s.properties.get(&indexed.property)?.ndv.filter(|n| *n > 0)?;
+                        let ndv = s
+                            .properties
+                            .get(&indexed.property)?
+                            .ndv
+                            .filter(|n| *n > 0)?;
                         Some((s.node_count / ndv).max(1) as f64)
                     })
                     .unwrap_or(1.0)

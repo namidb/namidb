@@ -2994,9 +2994,10 @@ async fn apply_create(
                 // pair's next ordinal (NAMIDB_PARALLEL_EDGES=0: 3.5.5 replace).
                 let fresh_endpoint = outcome.created_node_ids.contains(&src)
                     || outcome.created_node_ids.contains(&dst)
-                    || outcome.absent_edge_hint.as_ref().is_some_and(|(t, s, d)| {
-                        *s == src && *d == dst && t == edge_type
-                    });
+                    || outcome
+                        .absent_edge_hint
+                        .as_ref()
+                        .is_some_and(|(t, s, d)| *s == src && *d == dst && t == edge_type);
                 let (_, ordinal) = writer
                     .create_edge(edge_type, src, dst, &record, fresh_endpoint)
                     .await

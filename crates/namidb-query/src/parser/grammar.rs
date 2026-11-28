@@ -4376,7 +4376,9 @@ mod tests {
         assert!(q.as_drop_constraint().unwrap().if_exists);
 
         assert_eq!(err_code("DROP CONSTRAINT"), ErrorCode::UnexpectedEof);
-        assert!(ok("DROP CONSTRAINT c RETURN 1").as_drop_constraint().is_none());
+        assert!(ok("DROP CONSTRAINT c RETURN 1")
+            .as_drop_constraint()
+            .is_none());
         for src in [
             "DROP CONSTRAINT uq",
             "DROP CONSTRAINT uq IF EXISTS",

@@ -7020,12 +7020,11 @@ impl<'mt> Snapshot<'mt> {
             // once the SST's rows were visited.
             let views = match charged.then(|| crate::cancel::TransientCharge::new(0)) {
                 Some(Err(error)) => Err(error),
-                Some(Ok(charge)) => self
-                    .projected_sst_views(idx, label, projection, Some(charge))
-                    .await,
-                None => self
-                    .projected_sst_views(idx, label, projection, None)
-                    .await,
+                Some(Ok(charge)) => {
+                    self.projected_sst_views(idx, label, projection, Some(charge))
+                        .await
+                }
+                None => self.projected_sst_views(idx, label, projection, None).await,
             };
             (idx, views)
         }))
