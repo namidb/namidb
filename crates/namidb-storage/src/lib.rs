@@ -107,6 +107,8 @@ pub use format::{
     inspect_storage_format, FormatInspection, FormatUpgrade, NodeSstLayout, StorageFormat,
     LEGACY_STORAGE_FORMAT_VERSION, STORAGE_FORMAT_VERSION,
 };
+// 3.6 fddl
+pub use ingest::DropConstraintTarget;
 pub use ingest::{
     clear_shared_caches, prune_shared_caches, AutoIndexOutcome, BackgroundFlush,
     BackgroundFlushInstall, BuiltBackgroundFlush, CommitOutcome, HintedDdlOutcome,

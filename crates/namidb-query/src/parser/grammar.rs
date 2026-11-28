@@ -454,6 +454,11 @@ impl<'src> Parser<'src> {
                     Some(Token::Ident(n)) if n.eq_ignore_ascii_case("VECTOR")
                 ) {
                     self.parse_drop_vector_index().map(Clause::DropVectorIndex)
+                } else if matches!(
+                    self.peek_at(1),
+                    Some(Token::Ident(n)) if n.eq_ignore_ascii_case("CONSTRAINT")
+                ) {
+                    self.parse_drop_constraint().map(Clause::DropConstraint)
                 } else {
                     self.parse_drop_fulltext_index()
                         .map(Clause::DropFulltextIndex)
@@ -1072,6 +1077,62 @@ impl<'src> Parser<'src> {
             .unwrap_or(start);
         Ok(DropFulltextIndexClause {
             name,
+            if_exists,
+            span: SourceSpan::new(start, end),
+        })
+    }
+
+    /// `DROP CONSTRAINT name [IF EXISTS]` or, by definition,
+    /// `DROP CONSTRAINT [name] [IF EXISTS] ON (n:L) ASSERT <props> IS UNIQUE`
+    /// (Neo4j 4) / `… FOR (n:L) REQUIRE <props> IS UNIQUE`. `IF EXISTS` is also
+    /// accepted right after `CONSTRAINT` and at the end. Never reaches the
+    /// lowerer; the server intercepts it via `Query::as_drop_constraint`.
+    fn parse_drop_constraint(&mut self) -> Result<DropConstraintClause, ParseError> {
+        let start = self.peek_span().start;
+        self.expect_soft_keyword("DROP")?;
+        self.expect_soft_keyword("CONSTRAINT")?;
+        let mut if_exists = self.parse_if_exists()?;
+        let name = self.parse_optional_ddl_name();
+        if_exists |= self.parse_if_exists()?;
+        let mut label = None;
+        let mut properties = Vec::new();
+        let assert_kw = if self.eat(&Token::On).is_some() {
+            Some("ASSERT")
+        } else if matches!(self.peek(), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("FOR")) {
+            self.bump();
+            Some("REQUIRE")
+        } else {
+            None
+        };
+        if let Some(assert_kw) = assert_kw {
+            label = Some(self.parse_ddl_node_target()?);
+            // Accept either spelling after either target keyword.
+            if matches!(self.peek(), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("ASSERT") || n.eq_ignore_ascii_case("REQUIRE"))
+            {
+                self.bump();
+            } else {
+                self.expect_soft_keyword(assert_kw)?;
+            }
+            properties = self.parse_ddl_property_refs()?;
+            self.expect_in(&Token::Is, "constraint requires `IS UNIQUE`")?;
+            self.expect_soft_keyword("UNIQUE")?;
+            if_exists |= self.parse_if_exists()?;
+        } else if name.is_none() {
+            return Err(ParseError::new(
+                ErrorCode::UnexpectedEof,
+                "DROP CONSTRAINT needs a constraint name or `ON (n:Label) ASSERT n.p IS UNIQUE`",
+                self.peek_span(),
+            ));
+        }
+        let end = self
+            .tokens
+            .get(self.pos.wrapping_sub(1))
+            .map(|s| s.span.end)
+            .unwrap_or(start);
+        Ok(DropConstraintClause {
+            name,
+            label,
+            properties,
             if_exists,
             span: SourceSpan::new(start, end),
         })
@@ -4147,6 +4208,50 @@ mod tests {
                 format!("{}", q2),
                 "round-trip diverged for {src:?}"
             );
+        }
+    }
+
+    #[test]
+    fn drop_constraint_by_name_and_by_definition() {
+        let q = ok("DROP CONSTRAINT uq_a_key");
+        let c = q.as_drop_constraint().expect("standalone DROP CONSTRAINT");
+        assert_eq!(c.name.as_ref().unwrap().name, "uq_a_key");
+        assert!(c.label.is_none() && !c.if_exists);
+        assert_eq!(c.to_string(), "DROP CONSTRAINT uq_a_key");
+
+        let q = ok("DROP CONSTRAINT uq_a_key IF EXISTS");
+        assert!(q.as_drop_constraint().unwrap().if_exists);
+        let q = ok("DROP CONSTRAINT IF EXISTS uq_a_key");
+        assert!(q.as_drop_constraint().unwrap().if_exists);
+
+        let q = ok("DROP CONSTRAINT ON (n:A) ASSERT n.key IS UNIQUE");
+        let c = q.as_drop_constraint().unwrap();
+        assert!(c.name.is_none());
+        assert_eq!(c.label.as_ref().unwrap().name, "A");
+        assert_eq!(c.properties.len(), 1);
+        assert_eq!(
+            c.to_string(),
+            "DROP CONSTRAINT FOR (n:A) REQUIRE n.key IS UNIQUE"
+        );
+
+        let q = ok("DROP CONSTRAINT c IF EXISTS FOR (x:A) REQUIRE (x.a, x.b) IS UNIQUE");
+        let c = q.as_drop_constraint().unwrap();
+        assert!(c.if_exists);
+        assert_eq!(c.name.as_ref().unwrap().name, "c");
+        assert_eq!(c.properties.len(), 2);
+        let q = ok("DROP CONSTRAINT ON (n:A) REQUIRE n.key IS UNIQUE IF EXISTS");
+        assert!(q.as_drop_constraint().unwrap().if_exists);
+
+        assert_eq!(err_code("DROP CONSTRAINT"), ErrorCode::UnexpectedEof);
+        assert!(ok("DROP CONSTRAINT c RETURN 1").as_drop_constraint().is_none());
+        for src in [
+            "DROP CONSTRAINT uq",
+            "DROP CONSTRAINT uq IF EXISTS",
+            "DROP CONSTRAINT FOR (n:A) REQUIRE n.key IS UNIQUE",
+            "DROP CONSTRAINT uq IF EXISTS FOR (n:A) REQUIRE (n.a, n.b) IS UNIQUE",
+        ] {
+            let printed = ok(src).to_string();
+            assert_eq!(ok(&printed).to_string(), printed, "{src}");
         }
     }
 

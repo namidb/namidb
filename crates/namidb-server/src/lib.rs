@@ -12,6 +12,8 @@ mod auto_index;
 pub mod bolt;
 // 3.6 fcy: CALL { } IN TRANSACTIONS and multi-statement requests.
 mod in_transactions;
+// 3.6 fddl
+mod drop_constraint;
 mod introspect;
 mod isolate;
 mod multi_statement;
@@ -5275,6 +5277,21 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         )
         .await;
     }
+    // 3.6 fddl: `DROP CONSTRAINT` is schema DDL: intercept pre-plan.
+    if let Some(c) = parsed.as_drop_constraint() {
+        return drop_constraint::run_drop_constraint(
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            None,
+            &state.authz,
+            c,
+            principal,
+            started,
+        )
+        .await;
+    }
     if let Some(c) = parsed.as_create_index() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
         return run_create_property_ddl(
@@ -7457,6 +7474,21 @@ async fn run_cypher_multi(
             &properties,
             true,
             c.if_not_exists,
+            principal,
+            started,
+        )
+        .await;
+    }
+    // 3.6 fddl: `DROP CONSTRAINT` is schema DDL: intercept pre-plan.
+    if let Some(c) = parsed.as_drop_constraint() {
+        return drop_constraint::run_drop_constraint(
+            &ns_state.writer,
+            &ns_state.snapshot,
+            &ns_state.writer_health,
+            &ns_state.namespace,
+            Some(ns_state),
+            &shared.authz,
+            c,
             principal,
             started,
         )

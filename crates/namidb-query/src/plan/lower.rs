@@ -324,6 +324,14 @@ fn lower_clause_seq(
                     clause.span(),
                 ));
             }
+            Clause::DropConstraint(_) => {
+                return Err(LowerError::new(
+                    LowerErrorKind::UnsupportedFeature,
+                    "DROP CONSTRAINT is a schema command and must be the sole \
+                     statement; it cannot be lowered to a query plan",
+                    clause.span(),
+                ));
+            }
             Clause::CreateIndex(_) => {
                 return Err(LowerError::new(
                     LowerErrorKind::UnsupportedFeature,

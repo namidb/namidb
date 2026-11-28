@@ -555,6 +555,104 @@ impl ServerBackend {
         }
     }
 
+    /// Bolt shape for `DROP CONSTRAINT` (3.6 fddl; mirrors
+    /// `run_drop_fulltext_index`).
+    async fn run_drop_constraint(
+        &self,
+        clause: &namidb_query::parser::ast::DropConstraintClause,
+        started: std::time::Instant,
+    ) -> RunObservation {
+        if let Some(err) = self.write_forbidden() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(err),
+            };
+        }
+        let (name, label, properties) = crate::drop_constraint::drop_target(clause);
+        let op = crate::authz::SchemaOp::DropConstraint {
+            name: name.as_deref(),
+            label: label.as_deref(),
+            properties: &properties,
+        };
+        if let Err(denied) = self
+            .state
+            .authz
+            .check_schema(&self.principal(), &self.state.namespace, op)
+            .await
+        {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Forbidden(denied.to_string())),
+            };
+        }
+        if let Some(reason) = self.state.writer_health.persistence_degraded_reason() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(persistence_degraded_error(&reason)),
+            };
+        }
+        let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let result = crate::drop_constraint::apply_drop_constraint(
+            &mut writer,
+            &self.state.snapshot,
+            name.as_deref(),
+            label.as_deref(),
+            &properties,
+            clause.if_exists,
+        )
+        .await;
+        if let Err(e) = &result {
+            crate::recovery::recover_writer_if_needed(
+                &mut writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                e,
+            )
+            .await;
+        }
+        drop(writer);
+        let elapsed = started.elapsed();
+        match result {
+            Ok(_) => RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed,
+                result: Ok(RunOutcome {
+                    fields: vec![],
+                    rows: vec![],
+                    statement_type: StatementType::Schema,
+                    counters: BTreeMap::new(),
+                    retained: None,
+                }),
+            },
+            Err(e) => {
+                let is_user = matches!(
+                    &e,
+                    namidb_storage::Error::Precondition(_) | namidb_storage::Error::Invariant(_)
+                );
+                let err = if is_user {
+                    BackendError::Semantic(e.to_string())
+                } else {
+                    map_storage_err(e)
+                };
+                RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed,
+                    result: Err(err),
+                }
+            }
+        }
+    }
+
     /// Bolt shape for `CREATE CONSTRAINT`/`CREATE INDEX` (always-on schema DDL).
     async fn run_create_property_ddl(
         &self,
@@ -790,6 +888,10 @@ impl ServerBackend {
                     started,
                 )
                 .await;
+        }
+        // 3.6 fddl: `DROP CONSTRAINT`: schema DDL, intercept pre-plan.
+        if let Some(c) = parsed.as_drop_constraint() {
+            return self.run_drop_constraint(c, started).await;
         }
         if let Some(c) = parsed.as_create_index() {
             let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
@@ -1402,6 +1504,15 @@ impl ServerBackend {
                 elapsed: started.elapsed(),
                 result: Err(BackendError::Unsupported(
                     "DROP INDEX cannot run inside a transaction".into(),
+                )),
+            };
+        }
+        if parsed.as_drop_constraint().is_some() {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Unsupported(
+                    "DROP CONSTRAINT cannot run inside a transaction".into(),
                 )),
             };
         }

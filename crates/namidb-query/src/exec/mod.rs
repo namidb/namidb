@@ -63,6 +63,8 @@ pub use walker::{
     set_filter_membership_seek_multi_value_for_tests, set_filter_membership_speculation_for_tests,
     FilterMembershipSpeculation, FilterMembershipSpeculationSkips,
 };
+// 3.6 fddl
+pub use writer::{merge_lookup_stats, MergeLookupStats};
 pub use writer::{
     enforce_node_unique_constraints, execute_write, execute_write_checked_with_deadline,
     execute_write_staged, execute_write_staged_with_deadline, execute_write_with_deadline,

@@ -34,6 +34,8 @@ pub use profile::{profile_query_tree, ProfileError};
 pub use cost::{
     estimate, BindingMeta, Cardinality, EdgeTypeStats, LabelStats, PropStats, StatsCatalog,
 };
+// 3.6 fddl
+pub use exec::{merge_lookup_stats, MergeLookupStats};
 pub use exec::{
     cancel_filter_membership_carries, current_query_memory, eligibility_cache_hits,
     enforce_node_unique_constraints, evaluate, execute, execute_factor_path, execute_flat_path,
