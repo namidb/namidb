@@ -126,9 +126,16 @@ async fn negative_zero_cosine_query_matches_the_zero_query_on_both_routes() {
     assert!(titles(&indexed, COSINE_TOP3, zero.clone()).await.is_empty());
     let flat_zero = sorted(titles(&flat, COSINE_TOP3, zero.clone()).await);
     for query in [vec![-0.0f32; 4], vec![-0.0, 0.0, -0.0, 0.0]] {
-        assert!(titles(&indexed, COSINE_TOP3, query.clone()).await.is_empty());
-        assert!(titles(&indexed, SEARCH_TOP3, query.clone()).await.is_empty());
-        assert_eq!(sorted(titles(&flat, COSINE_TOP3, query.clone()).await), flat_zero);
+        assert!(titles(&indexed, COSINE_TOP3, query.clone())
+            .await
+            .is_empty());
+        assert!(titles(&indexed, SEARCH_TOP3, query.clone())
+            .await
+            .is_empty());
+        assert_eq!(
+            sorted(titles(&flat, COSINE_TOP3, query.clone()).await),
+            flat_zero
+        );
     }
 }
 
@@ -143,8 +150,14 @@ async fn subnormal_norm_cosine_query_ranks_like_its_direction() {
     let unit = vec![1.0, 0.0, 0.0, 0.0];
     let expected = titles(&flat, COSINE_TOP3, unit.clone()).await;
     assert_eq!(expected, ["a", "c", "b"]);
-    assert_eq!(titles(&flat, COSINE_TOP3, subnormal.clone()).await, expected);
-    assert_eq!(titles(&indexed, COSINE_TOP3, subnormal.clone()).await, expected);
+    assert_eq!(
+        titles(&flat, COSINE_TOP3, subnormal.clone()).await,
+        expected
+    );
+    assert_eq!(
+        titles(&indexed, COSINE_TOP3, subnormal.clone()).await,
+        expected
+    );
     assert_eq!(titles(&indexed, SEARCH_TOP3, subnormal).await, expected);
 }
 

@@ -2543,13 +2543,12 @@ impl PinnedObjectRangeSource {
                     detail: "coalesced fine read lost a page".into(),
                 })?;
             let value = |slot: usize| {
-                values
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| crate::error::Error::Corrupted {
+                values.get(slot).and_then(Option::as_ref).ok_or_else(|| {
+                    crate::error::Error::Corrupted {
                         path: self.meta.location.to_string(),
                         detail: "coalesced fine read returned too few pages".into(),
-                    })
+                    }
+                })
             };
             let page_start = starts[first];
             let bytes = if range.end <= page_start + page_size {
@@ -2608,7 +2607,8 @@ impl PinnedObjectRangeSource {
                 .shared()
         };
         let slice = |bytes: &Bytes, page: &Range<u64>| {
-            let start = usize::try_from(page.start - span.start).expect("validated range fits usize");
+            let start =
+                usize::try_from(page.start - span.start).expect("validated range fits usize");
             let end = usize::try_from(page.end - span.start).expect("validated range fits usize");
             bytes.slice(start..end)
         };
@@ -4434,7 +4434,11 @@ mod tests {
         let slice = |range: &Range<u64>| body.slice(range.start as usize..range.end as usize);
 
         // Three rows in three adjacent pages: one GET.
-        let rows = vec![10 * P + 100..10 * P + 4196, 11 * P..11 * P + 4096, 12 * P + 5..13 * P];
+        let rows = vec![
+            10 * P + 100..10 * P + 4196,
+            11 * P..11 * P + 4096,
+            12 * P + 5..13 * P,
+        ];
         let read = source.read_fine_coalesced(&rows).await.unwrap();
         assert_eq!(gets(), 1);
         for (range, bytes) in rows.iter().zip(&read) {
@@ -4454,7 +4458,11 @@ mod tests {
             .await
             .unwrap();
         let before = gets();
-        let around = vec![20 * P..20 * P + 10, 22 * P + 1..22 * P + 9, 23 * P + 3..23 * P + 9];
+        let around = vec![
+            20 * P..20 * P + 10,
+            22 * P + 1..22 * P + 9,
+            23 * P + 3..23 * P + 9,
+        ];
         let read = source.read_fine_coalesced(&around).await.unwrap();
         assert_eq!(gets() - before, 1, "a gap of two pages reads through");
         for (range, bytes) in around.iter().zip(&read) {
@@ -4553,11 +4561,9 @@ mod tests {
                 "{granularity:?}: {expired:?}"
             );
             let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let cancelled = crate::cancel::with_cancel_flag(
-                flag,
-                source.read_range_as(0..10, granularity),
-            )
-            .await;
+            let cancelled =
+                crate::cancel::with_cancel_flag(flag, source.read_range_as(0..10, granularity))
+                    .await;
             assert!(matches!(cancelled, Err(crate::error::Error::Cancelled)));
         }
         assert_eq!(store.gets.load(AtomicOrdering::Relaxed), 0);

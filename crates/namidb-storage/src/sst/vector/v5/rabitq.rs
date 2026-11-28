@@ -1823,8 +1823,7 @@ impl VectorV5Reader {
                     .iter()
                     .map(|count| *count as usize)
                     .sum();
-                eligible_rows_seen >= rerank_k
-                    && far_improved < super::adaptive_step_need(final_k)
+                eligible_rows_seen >= rerank_k && far_improved < super::adaptive_step_need(final_k)
             } else {
                 eligible_rows_seen >= k
             };
@@ -2323,8 +2322,7 @@ impl VectorV5Reader {
                 }
                 if consistent {
                     if *speculative {
-                        self.raw_pages[page.page as usize]
-                            .store(RAW_YES, AtomicOrdering::Relaxed);
+                        self.raw_pages[page.page as usize].store(RAW_YES, AtomicOrdering::Relaxed);
                     }
                     for (id, score, exact_quality) in scored {
                         exact_hits.insert(self.metric, id, score);
@@ -2340,7 +2338,11 @@ impl VectorV5Reader {
         if !retry.is_empty() {
             let ranges = retry
                 .iter()
-                .map(|slot| self.footer.pages[wave.pages[*slot].page as usize].exact.range())
+                .map(|slot| {
+                    self.footer.pages[wave.pages[*slot].page as usize]
+                        .exact
+                        .range()
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let wires = self.source.read_ranges(&ranges).await?;
             if wires.len() != ranges.len() {
@@ -3360,36 +3362,48 @@ mod tests {
                 "deadline" => matches!(result, Err(Error::Timeout)),
                 _ => matches!(result, Err(Error::Cancelled)),
             };
-            let rabitq = guarded(interrupt, Box::pin(async {
-                reader
-                    .search_filter_groups(&query, 10, options, &[])
-                    .await
-                    .map(|_| ())
-            }))
+            let rabitq = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_filter_groups(&query, 10, options, &[])
+                        .await
+                        .map(|_| ())
+                }),
+            )
             .await;
             assert!(expected(&rabitq), "{interrupt}: {rabitq:?}");
-            let int8 = guarded(interrupt, Box::pin(async {
-                reader
-                    .search_filter_groups_int8(&query, 10, options, &[])
-                    .await
-                    .map(|_| ())
-            }))
+            let int8 = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_filter_groups_int8(&query, 10, options, &[])
+                        .await
+                        .map(|_| ())
+                }),
+            )
             .await;
             assert!(expected(&int8), "{interrupt}: {int8:?}");
-            let members_scan = guarded(interrupt, Box::pin(async {
-                reader
-                    .search_members(&query, 10, 8, &every)
-                    .await
-                    .map(|_| ())
-            }))
+            let members_scan = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_members(&query, 10, 8, &every)
+                        .await
+                        .map(|_| ())
+                }),
+            )
             .await;
             assert!(expected(&members_scan), "{interrupt}: {members_scan:?}");
-            let exact = guarded(interrupt, Box::pin(async {
-                reader
-                    .search_exact_filter_groups(&query, 10, &[])
-                    .await
-                    .map(|_| ())
-            }))
+            let exact = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_exact_filter_groups(&query, 10, &[])
+                        .await
+                        .map(|_| ())
+                }),
+            )
             .await;
             assert!(expected(&exact), "{interrupt}: {exact:?}");
         }
@@ -3474,7 +3488,10 @@ mod tests {
             .await
             .unwrap()
             .hits;
-        all.into_iter().filter(|(id, _)| admit(id)).take(k).collect()
+        all.into_iter()
+            .filter(|(id, _)| admit(id))
+            .take(k)
+            .collect()
     }
 
     fn all_pages(reader: &VectorV5Reader, rerank_factor: usize) -> VectorV5SearchOptions {
@@ -3567,7 +3584,12 @@ mod tests {
     #[tokio::test]
     async fn a_cut_rerank_still_returns_k_sorted_exact_hits() {
         let members = clustered(6_000, 32, 12, 43);
-        let body = build(VectorMetric::Dot, &members, true, VectorFilterPostings::new());
+        let body = build(
+            VectorMetric::Dot,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
         let reader = open(&body).await;
         let options = all_pages(&reader, 8);
         let k = 200;
@@ -3607,12 +3629,16 @@ mod tests {
     #[tokio::test]
     async fn member_probe_matches_exact_when_exhaustive() {
         let rows = clustered(4_000, 48, 16, 47);
-        let body = build(VectorMetric::Cosine, &rows, true, VectorFilterPostings::new());
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
         let reader = open(&body).await;
         for permille in [1u32, 10, 80, 500] {
-            let member = move |id: &[u8; 16]| {
-                (row_of(id).wrapping_mul(2_654_435_761) % 1000) < permille
-            };
+            let member =
+                move |id: &[u8; 16]| (row_of(id).wrapping_mul(2_654_435_761) % 1000) < permille;
             for (_, query) in rows.iter().step_by(797) {
                 let truth = exact_top(&reader, query, 10, member).await;
                 let probed = reader
@@ -3641,7 +3667,12 @@ mod tests {
         let dim = 48;
         let clusters = 16;
         let rows = clustered(8_000, dim, clusters, 53);
-        let body = build(VectorMetric::Cosine, &rows, true, VectorFilterPostings::new());
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
         let reader = open(&body).await;
         let pages = reader.page_count();
         let options = VectorV5SearchOptions {
@@ -3661,7 +3692,10 @@ mod tests {
         let mut widened = false;
         for (_, query) in rows.iter().step_by(613) {
             for (set, (name, admit)) in [
-                ("spread", &spread as &(dyn Fn(&[u8; 16]) -> bool + Send + Sync)),
+                (
+                    "spread",
+                    &spread as &(dyn Fn(&[u8; 16]) -> bool + Send + Sync),
+                ),
                 ("remote", &in_remote),
             ]
             .into_iter()
@@ -3677,10 +3711,17 @@ mod tests {
                 assert!(result.probed_pages >= options.nprobe);
                 widened |= result.probed_pages > options.nprobe;
                 if result.probed_pages < pages {
-                    assert!(result.eligible_rows_seen >= 80, "{name}: widened too little");
+                    assert!(
+                        result.eligible_rows_seen >= 80,
+                        "{name}: widened too little"
+                    );
                 }
                 let ids: HashSet<[u8; 16]> = truth.iter().map(|(id, _)| *id).collect();
-                found[set] += result.hits.iter().filter(|(id, _)| ids.contains(id)).count();
+                found[set] += result
+                    .hits
+                    .iter()
+                    .filter(|(id, _)| ids.contains(id))
+                    .count();
                 wanted[set] += truth.len();
             }
         }
@@ -3709,10 +3750,7 @@ mod tests {
         let reader = open(&body).await;
         let groups = vec![("flag".to_string(), vec![Value::Bool(true)])];
         assert!(reader.supports_filter_groups(&groups));
-        assert!(!reader.supports_filter_groups(&[(
-            "other".to_string(),
-            vec![Value::Bool(true)]
-        )]));
+        assert!(!reader.supports_filter_groups(&[("other".to_string(), vec![Value::Bool(true)])]));
         assert!(!reader.supports_filter_groups(&[("flag".to_string(), vec![Value::I64(1)])]));
         let member = |id: &[u8; 16]| row_of(id) % 3 == 0;
         for (_, query) in rows.iter().step_by(541) {
@@ -3833,7 +3871,12 @@ mod tests {
     #[tokio::test]
     async fn the_engine_ef_dial_widens_the_probe() {
         let rows = clustered(40_000, 8, 32, 67);
-        let body = build(VectorMetric::Cosine, &rows, true, VectorFilterPostings::new());
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
         let reader = open(&body).await;
         let at = |ef| VectorV5SearchOptions::engine(&reader, ef);
         assert_eq!(at(64).nprobe, at(400).nprobe.min(at(64).nprobe));
@@ -3864,7 +3907,12 @@ mod tests {
     #[tokio::test]
     async fn adaptive_probe_extends_only_while_leaves_contribute() {
         let rows = clustered(20_000, 32, 40, 71);
-        let body = build(VectorMetric::Cosine, &rows, true, VectorFilterPostings::new());
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
         let reader = open(&body).await;
         let fixed = VectorV5SearchOptions {
             nprobe: 4,
@@ -3919,12 +3967,16 @@ mod tests {
                 assert_eq!(again.hits, b.hits);
                 assert_eq!(again.probed_pages, b.probed_pages);
             }
-            let count = |hits: &[([u8; 16], f32)]| hits.iter().filter(|(id, _)| truth.contains(id)).count();
+            let count =
+                |hits: &[([u8; 16], f32)]| hits.iter().filter(|(id, _)| truth.contains(id)).count();
             fixed_found += count(&a.hits);
             adaptive_found += count(&b.hits);
             wanted += truth.len();
         }
-        assert!(adaptive_found >= fixed_found, "{adaptive_found} < {fixed_found}");
+        assert!(
+            adaptive_found >= fixed_found,
+            "{adaptive_found} < {fixed_found}"
+        );
         assert!(adaptive_found as f64 / wanted as f64 >= 0.95);
         assert_eq!(super::super::adaptive_step_need(10), 1);
         assert_eq!(super::super::adaptive_step_need(5_000), 50);

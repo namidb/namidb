@@ -1463,8 +1463,14 @@ fn render_vector_core(out: &mut String) {
         "# HELP namidb_search_workspace_interrupted_total Search-workspace reservations a \
          query's deadline or cancel ended while it waited."
     );
-    let _ = writeln!(out, "# TYPE namidb_search_workspace_interrupted_total counter");
-    let _ = writeln!(out, "namidb_search_workspace_interrupted_total {interrupted}");
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_search_workspace_interrupted_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_search_workspace_interrupted_total {interrupted}"
+    );
     let counters: [(&str, &str, &[(&str, u64)]); 5] = [
         (
             "namidb_vector_member_probes_total",

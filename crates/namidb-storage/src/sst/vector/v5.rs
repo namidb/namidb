@@ -278,10 +278,7 @@ impl VectorV5SearchOptions {
         if probe_rows_enabled() {
             let points = usize::try_from(reader.point_count()).unwrap_or(usize::MAX);
             if reader.has_rabitq() && adaptive_probe_enabled() {
-                options.step_rows = ef
-                    .saturating_mul(8)
-                    .max(ADAPTIVE_STEP_ROWS_MIN)
-                    .min(points);
+                options.step_rows = ef.saturating_mul(8).max(ADAPTIVE_STEP_ROWS_MIN).min(points);
             }
             let floor_rows = floor * PROBE_FLOOR_ROWS_PER_PAGE;
             let per_ef = probe_rows_per_ef(reader.has_rabitq());
@@ -1278,8 +1275,8 @@ impl VectorV5Reader {
             .min(self.footer.pages.len());
         let point_count = usize::try_from(self.footer.point_count)
             .map_err(|_| Error::invariant("vector v5 point count does not fit usize"))?;
-        let rerank_k = int8_rerank_pool(k, options.rerank_factor, rerank_waves_enabled())
-            .min(point_count);
+        let rerank_k =
+            int8_rerank_pool(k, options.rerank_factor, rerank_waves_enabled()).min(point_count);
         let final_k = k.min(rerank_k);
         let workspace_plan = vector_workspace_plan(
             &self.footer,
@@ -1297,11 +1294,12 @@ impl VectorV5Reader {
             namidb_core::profile_scope!("v5.rank_leaves");
             self.rank_leaf_pages(query)?
         };
-        let initial_nprobe =
-            self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows);
-        let max_nprobe = max_nprobe
-            .max(initial_nprobe)
-            .max(self.probe_extent(&leaf_order, 0, options.max_probe_rows));
+        let initial_nprobe = self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows);
+        let max_nprobe = max_nprobe.max(initial_nprobe).max(self.probe_extent(
+            &leaf_order,
+            0,
+            options.max_probe_rows,
+        ));
 
         let mut approximate = BoundedApproxCandidates::new(rerank_k);
         let mut eligible_rows_seen = 0usize;

@@ -4074,14 +4074,24 @@ mod tests {
                 eligible_count,
                 ..
             }) = snapshot
-                .try_vector_search_where("law_vec", &[1.0, 0.0], 10, 64, &[], Some(&admit), exhaustive)
+                .try_vector_search_where(
+                    "law_vec",
+                    &[1.0, 0.0],
+                    10,
+                    64,
+                    &[],
+                    Some(&admit),
+                    exhaustive,
+                )
                 .await
                 .unwrap()
             else {
                 panic!("member search applies");
             };
             assert_eq!(
-                hits.iter().map(|(id, _)| id.0.as_u128()).collect::<Vec<_>>(),
+                hits.iter()
+                    .map(|(id, _)| id.0.as_u128())
+                    .collect::<Vec<_>>(),
                 [4, 3, 1],
                 "deleted 2 and stale versions never surface"
             );
@@ -4102,7 +4112,9 @@ mod tests {
                 panic!("native groups apply with members");
             };
             assert_eq!(
-                hits.iter().map(|(id, _)| id.0.as_u128()).collect::<Vec<_>>(),
+                hits.iter()
+                    .map(|(id, _)| id.0.as_u128())
+                    .collect::<Vec<_>>(),
                 [4, 1]
             );
             assert!(matches!(
