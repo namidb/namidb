@@ -3224,7 +3224,7 @@ fn statement_interrupt_or(error: crate::error::Error) -> crate::error::Error {
     }
 }
 
-fn interrupt_error(interrupt: crate::cancel::Interrupt) -> crate::error::Error {
+pub(crate) fn interrupt_error(interrupt: crate::cancel::Interrupt) -> crate::error::Error {
     match interrupt {
         crate::cancel::Interrupt::Timeout => crate::error::Error::Timeout,
         crate::cancel::Interrupt::Cancelled => crate::error::Error::Cancelled,
