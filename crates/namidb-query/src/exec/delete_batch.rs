@@ -1,0 +1,266 @@
+//! Batched `DELETE` / `DETACH DELETE` (3.6).
+//!
+//! The per-row route deleted each node on its own: for every row it listed
+//! the observed edge types (a walk over the whole memtable and the staged
+//! batch), and for each type and direction took a fresh read-your-own-writes
+//! snapshot and ran a full `out_edges` / `in_edges` lookup that hydrated the
+//! properties of every edge it found. An inverse probe also walked every
+//! memtable edge of the type, including the tombstones the delete itself had
+//! staged, so a large delete grew quadratically.
+//!
+//! This route evaluates every row first, stages the relationship targets,
+//! and then resolves the incident edges of up to `NAMIDB_DELETE_BATCH_NODES`
+//! nodes at a time with one identity-only
+//! [`namidb_storage::Snapshot::batch_incident_edges`] call per edge type and
+//! direction, before staging the edge and node tombstones in bulk.
+//!
+//! Semantics kept: a node that still has relationships is refused without
+//! DETACH (same error, same edge-type order); counts are exact (a node or
+//! relationship reached by several rows, or a self-loop, counts once); node
+//! tombstones go through `tombstone_node`, which releases unique keys in
+//! the same statement. Relationship targets are staged before the node
+//! check, as in Neo4j, which validates at the end of the statement:
+//! `MATCH (a)-[r]->() DELETE a, r` deletes both.
+//!
+//! `NAMIDB_DELETE_BATCH=0` restores the 3.5.5 per-row route.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use namidb_core::id::NodeId;
+use namidb_storage::{EdgeDirection, WriterSession};
+
+use super::expr::{evaluate, Params};
+use super::row::Row;
+use super::value::RuntimeValue;
+use super::walker::ExecError;
+use super::writer::WriteOutcome;
+use crate::parser::{Expression, ExpressionKind};
+
+const ENABLED_ENV: &str = "NAMIDB_DELETE_BATCH";
+const BATCH_NODES_ENV: &str = "NAMIDB_DELETE_BATCH_NODES";
+const DEFAULT_BATCH_NODES: usize = 1024;
+const MAX_BATCH_NODES: usize = 16_384;
+/// Discovered edge identities held at once. Past it they are tombstoned and
+/// the next passes run on a fresh snapshot, which sees those tombstones.
+const FLUSH_EDGES: usize = 262_144;
+/// Bytes a held edge identity is charged: type index + two ids + slack.
+const EDGE_IDENTITY_BYTES: usize = 48;
+
+static STATEMENTS: AtomicU64 = AtomicU64::new(0);
+static NODES: AtomicU64 = AtomicU64::new(0);
+static EDGES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counters of the batched delete route.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeleteBatchStats {
+    /// DELETE operators executed by the batched route.
+    pub operators: u64,
+    /// Nodes it tombstoned.
+    pub nodes: u64,
+    /// Relationships it tombstoned (targets and detached edges).
+    pub edges: u64,
+}
+
+/// Current values of the batched delete counters.
+pub fn delete_batch_stats() -> DeleteBatchStats {
+    DeleteBatchStats {
+        operators: STATEMENTS.load(Ordering::Relaxed),
+        nodes: NODES.load(Ordering::Relaxed),
+        edges: EDGES.load(Ordering::Relaxed),
+    }
+}
+
+/// Whether DELETE takes the batched route (`NAMIDB_DELETE_BATCH`, default
+/// on; `0`, `false`, `off` or `no` select the 3.5.5 per-row route).
+pub(crate) fn enabled() -> bool {
+    std::env::var(ENABLED_ENV).map_or(true, |value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+fn batch_nodes() -> usize {
+    std::env::var(BATCH_NODES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_BATCH_NODES)
+        .min(MAX_BATCH_NODES)
+}
+
+fn bad_target(value: &RuntimeValue) -> ExecError {
+    ExecError::Runtime(format!(
+        "DELETE target must be a Node, Relationship or NULL, got {}",
+        value.type_name()
+    ))
+}
+
+/// Apply `DELETE targets` (or `DETACH DELETE`) for every row of `rows`.
+pub(crate) async fn apply_delete_rows(
+    targets: &[Expression],
+    detach: bool,
+    rows: &[Row],
+    writer: &mut WriterSession,
+    params: &Params,
+    outcome: &mut WriteOutcome,
+) -> Result<(), ExecError> {
+    STATEMENTS.fetch_add(1, Ordering::Relaxed);
+    // 1. Evaluate every target. Relationships are staged at once (a memtable
+    // insert each); nodes are collected, distinct, in first-seen order.
+    let mut nodes: Vec<NodeId> = Vec::new();
+    let mut seen_nodes: HashSet<NodeId> = HashSet::new();
+    let mut seen_rels: HashSet<(String, NodeId, NodeId)> = HashSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
+            crate::exec::limits::check_deadline()?;
+        }
+        for target in targets {
+            // A bare variable is read in place: cloning the bound node would
+            // copy its whole property map just to read its id.
+            let owned;
+            let value = match &target.kind {
+                ExpressionKind::Variable(id) if row.get(&id.name).is_some() => {
+                    row.get(&id.name).expect("checked above")
+                }
+                _ => {
+                    owned = evaluate(target, row, params)?;
+                    &owned
+                }
+            };
+            match value {
+                RuntimeValue::Node(n) => {
+                    if seen_nodes.insert(n.id) {
+                        nodes.push(n.id);
+                    }
+                }
+                RuntimeValue::Rel(r) => {
+                    if seen_rels.insert((r.edge_type.clone(), r.src, r.dst)) {
+                        writer
+                            .tombstone_edge(r.edge_type.clone(), r.src, r.dst)
+                            .map_err(ExecError::from)?;
+                        outcome.edges_deleted += 1;
+                        EDGES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // Cypher: DELETE NULL is a no-op.
+                RuntimeValue::Null => {}
+                other => return Err(bad_target(other)),
+            }
+        }
+    }
+    drop(seen_rels);
+    drop(seen_nodes);
+    if nodes.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Nodes, a batch at a time: resolve their incident edges in one pass
+    // per edge type and direction, then stage the tombstones.
+    let edge_types = writer.observed_edge_types();
+    for chunk in nodes.chunks(batch_nodes()) {
+        crate::exec::limits::check_deadline()?;
+        let mut keys = chunk.to_vec();
+        keys.sort_unstable();
+        resolve_incident_edges(&keys, &edge_types, detach, writer, outcome).await?;
+        for (index, id) in chunk.iter().enumerate() {
+            if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                crate::exec::limits::check_deadline()?;
+            }
+            // The label argument is vestigial: a tombstone is keyed by id.
+            writer
+                .tombstone_node(String::new(), *id)
+                .map_err(ExecError::from)?;
+            outcome.nodes_deleted += 1;
+        }
+        NODES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// With `detach`, stage a tombstone for every live edge incident to `keys`;
+/// without it, refuse the delete if there is one.
+async fn resolve_incident_edges(
+    keys: &[NodeId],
+    edge_types: &[String],
+    detach: bool,
+    writer: &mut WriterSession,
+    outcome: &mut WriteOutcome,
+) -> Result<(), ExecError> {
+    let passes: Vec<(usize, EdgeDirection)> = (0..edge_types.len())
+        .flat_map(|t| [(t, EdgeDirection::Forward), (t, EdgeDirection::Inverse)])
+        .collect();
+    let mut next = 0;
+    while next < passes.len() {
+        let mut found: Vec<(usize, NodeId, NodeId)> = Vec::new();
+        {
+            // One snapshot for as many passes as fit. An edge between two
+            // nodes of the batch shows up from both ends (and a self-loop
+            // from both directions); the sort + dedup below removes those
+            // repeats, and a pass after a flush runs on a snapshot that
+            // already sees the flushed tombstones.
+            let snapshot = writer.overlay_snapshot();
+            while next < passes.len() && found.len() < FLUSH_EDGES {
+                crate::exec::limits::check_deadline()?;
+                let (t, direction) = passes[next];
+                next += 1;
+                let pairs = snapshot
+                    .batch_incident_edges(&edge_types[t], keys, direction)
+                    .await
+                    .map_err(ExecError::from)?;
+                if pairs.is_empty() {
+                    continue;
+                }
+                if !detach {
+                    // openCypher/Neo4j contract: deleting a connected node
+                    // without DETACH is the caller's error (409 /
+                    // ConstraintValidationFailed), never a silent commit of
+                    // dangling edges.
+                    return Err(ExecError::Constraint(format!(
+                        "cannot DELETE a node that still has relationships \
+                         (found {}); use DETACH DELETE to remove the \
+                         node and its relationships",
+                        edge_types[t]
+                    )));
+                }
+                crate::exec::memory::check_transient(
+                    (found.len() + pairs.len()).saturating_mul(EDGE_IDENTITY_BYTES),
+                )?;
+                found.extend(pairs.into_iter().map(|(src, dst)| (t, src, dst)));
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        for (index, (t, src, dst)) in found.into_iter().enumerate() {
+            if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                crate::exec::limits::check_deadline()?;
+            }
+            writer
+                .tombstone_edge(edge_types[t].clone(), src, dst)
+                .map_err(ExecError::from)?;
+            outcome.edges_deleted += 1;
+            EDGES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+/// The aliases a `DELETE` names as bare variables, anywhere in `plan`. They
+/// read only the bound value's identity (a node or relationship id).
+pub(crate) fn collect_bare_delete_targets(
+    plan: &crate::plan::logical::LogicalPlan,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    if let crate::plan::logical::LogicalPlan::Delete { targets, .. } = plan {
+        for target in targets {
+            if let ExpressionKind::Variable(id) = &target.kind {
+                out.insert(id.name.clone());
+            }
+        }
+    }
+    for child in plan.children() {
+        collect_bare_delete_targets(child, out);
+    }
+}

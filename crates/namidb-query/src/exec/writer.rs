@@ -380,6 +380,14 @@ fn execute_write_inner_mode<'a>(
                 detach,
             } => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
+                // 3.6 fd: one batched pass for all rows (NAMIDB_DELETE_BATCH).
+                if crate::exec::delete_batch::enabled() {
+                    crate::exec::delete_batch::apply_delete_rows(
+                        targets, *detach, &rows, writer, params, outcome,
+                    )
+                    .await?;
+                    return Ok(if retain_output { rows } else { Vec::new() });
+                }
                 let mut out = if retain_output {
                     Vec::with_capacity(rows.len())
                 } else {
@@ -2010,8 +2018,15 @@ fn exec_foreach_body_mode<'a>(
                 detach,
             } => {
                 let rows = exec_foreach_body(input, writer, params, outcome, seed).await?;
-                for row in &rows {
-                    apply_delete(targets, *detach, row, writer, params, outcome).await?;
+                if crate::exec::delete_batch::enabled() {
+                    crate::exec::delete_batch::apply_delete_rows(
+                        targets, *detach, &rows, writer, params, outcome,
+                    )
+                    .await?;
+                } else {
+                    for row in &rows {
+                        apply_delete(targets, *detach, row, writer, params, outcome).await?;
+                    }
                 }
                 if retain_output {
                     Ok(rows)

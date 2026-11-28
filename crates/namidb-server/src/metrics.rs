@@ -1355,6 +1355,8 @@ impl Metrics {
         render_commit_path(&mut out);
         // 3.6 fw2
         render_statement_lifecycle(&mut out);
+        // 3.6 fd
+        render_delete_batch(&mut out);
         out
     }
 }
@@ -1399,6 +1401,44 @@ fn render_commit_path(out: &mut String) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
+    }
+}
+
+// 3.6 fd
+/// Counters of the batched DELETE / DETACH DELETE route.
+fn render_delete_batch(out: &mut String) {
+    use std::fmt::Write as _;
+    let delete = namidb_query::exec::delete_batch_stats();
+    let incident = namidb_storage::read::incident_batch_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_delete_batch_total DELETE operators run by the batched route, and the \
+         nodes and relationships they deleted."
+    );
+    let _ = writeln!(out, "# TYPE namidb_delete_batch_total counter");
+    for (kind, value) in [
+        ("operators", delete.operators),
+        ("nodes", delete.nodes),
+        ("relationships", delete.edges),
+    ] {
+        let _ = writeln!(out, "namidb_delete_batch_total{{kind=\"{kind}\"}} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_delete_incident_lookups_total Batched incident-edge discovery: calls, \
+         keys covered, SSTs answered by one scan, and per-key SST lookups."
+    );
+    let _ = writeln!(out, "# TYPE namidb_delete_incident_lookups_total counter");
+    for (kind, value) in [
+        ("calls", incident.calls),
+        ("keys", incident.keys),
+        ("sst_scans", incident.sst_scans),
+        ("sst_point_lookups", incident.sst_point_lookups),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_delete_incident_lookups_total{{kind=\"{kind}\"}} {value}"
+        );
     }
 }
 

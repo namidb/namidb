@@ -11530,9 +11530,15 @@ fn collect_identity_only_aliases(
     // suppressed; `identity` is just those counts. An alias qualifies only if
     // it appears in the second and never in the first.
     let mut full: BTreeSet<String> = BTreeSet::new();
-    collect_plan_references(plan, &mut full, true, true, false);
+    // 3.6 fd: a bare `DELETE x` reads only x's identity, so a deleted Expand
+    // target binds as a stub instead of hydrating every property first.
+    let delete_identity = crate::exec::delete_batch::enabled();
+    collect_plan_references(plan, &mut full, !delete_identity, true, false);
     let mut identity: BTreeSet<String> = BTreeSet::new();
     collect_identity_count_args(plan, &mut identity);
+    if delete_identity {
+        crate::exec::delete_batch::collect_bare_delete_targets(plan, &mut identity);
+    }
     // Referenced, seen at least once in an identity-only position, and never
     // anywhere else.
     identity

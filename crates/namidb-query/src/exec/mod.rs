@@ -7,6 +7,7 @@
 //! §"API del executor".
 
 pub mod auto_index;
+pub mod delete_batch;
 pub mod expr;
 pub mod factor;
 pub mod fusion;
@@ -23,6 +24,7 @@ pub mod writer;
 pub(crate) mod write_preseed;
 
 pub use auto_index::{with_auto_index_hints, AutoIndexHints};
+pub use delete_batch::{delete_batch_stats, DeleteBatchStats};
 pub use expr::{evaluate, EvalError, Params};
 pub use factor::{
     factorize_enabled, FactorArena, FactorIdx, FactorNode, FactorRowSet, Slot, FACTOR_ROOT,
