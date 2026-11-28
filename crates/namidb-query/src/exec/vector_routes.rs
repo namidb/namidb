@@ -1,4 +1,5 @@
-//! Switches and route counters of the 3.6 filtered vector and hybrid paths.
+//! Switches and route counters of the 3.6 filtered vector and hybrid paths
+//! (and of the filtered text leg's fallbacks).
 //!
 //! A filtered vector search (`search.vector` / `search.hybrid` with a
 //! `filter`, or `MATCH ... WHERE ... ORDER BY similarity LIMIT k`) can be
@@ -47,16 +48,21 @@ pub enum Switch {
     /// scores (every clustered base and Search-LSM delta) is not re-scored
     /// from hydrated nodes (`NAMIDB_VECTOR_SKIP_EXACT_RESCORE`).
     SkipExactRescore = 5,
+    /// A filtered text ranking that reached its candidate cap scores the
+    /// filter's members exactly instead of scanning the label
+    /// (`NAMIDB_TEXT_FILTER_MEMBER_SCORE`).
+    TextMemberScore = 6,
 }
 
 impl Switch {
-    pub const ALL: [Switch; 6] = [
+    pub const ALL: [Switch; 7] = [
         Switch::NativeCheck,
         Switch::BlindSizing,
         Switch::ExactSet,
         Switch::MemberProbe,
         Switch::HydratePipeline,
         Switch::SkipExactRescore,
+        Switch::TextMemberScore,
     ];
 
     fn env_name(self) -> &'static str {
@@ -67,6 +73,7 @@ impl Switch {
             Switch::MemberProbe => "NAMIDB_VECTOR_MEMBER_PROBE",
             Switch::HydratePipeline => "NAMIDB_VECTOR_HYDRATE_PIPELINE",
             Switch::SkipExactRescore => "NAMIDB_VECTOR_SKIP_EXACT_RESCORE",
+            Switch::TextMemberScore => "NAMIDB_TEXT_FILTER_MEMBER_SCORE",
         }
     }
 
@@ -128,7 +135,7 @@ pub fn enabled(switch: Switch) -> bool {
 }
 
 /// Mask with every switch on.
-pub const ALL_ON: u32 = 0x3f;
+pub const ALL_ON: u32 = 0x7f;
 /// Mask with every switch off: the 3.5.5 paths.
 pub const ALL_OFF: u32 = 0;
 
@@ -148,6 +155,15 @@ pub fn set_switches_for_tests(mask: Option<u32>) {
 /// thread override still wins.
 pub fn set_process_switches_for_tests(mask: Option<u32>) {
     PROCESS_TEST_MASK.store(mask.unwrap_or(u32::MAX), Ordering::Relaxed);
+}
+
+/// Whether a filtered text ranking that reached its candidate cap may score
+/// the filter's members exactly instead of scanning the label
+/// (`NAMIDB_TEXT_FILTER_MEMBER_SCORE`, default on; also off with the
+/// selective route, `NAMIDB_HYBRID_TEXT_FILTER_SELECTIVE_CAP=0`, and with
+/// `NAMIDB_VECTOR_FILTER_LEGACY=1`).
+pub fn text_member_score_enabled() -> bool {
+    enabled(Switch::TextMemberScore)
 }
 
 /// Default of [`exact_set_cap`]: the flat route reads whole nodes, so the
@@ -252,14 +268,18 @@ pub enum TextFallback {
     Building = 2,
     /// No index served the label, or its answer was unusable.
     NoIndex = 3,
+    /// Not a scan: the candidate cap was reached and the filter's members
+    /// (a small share of the label) were scored exactly instead.
+    MemberScored = 4,
 }
 
 impl TextFallback {
-    pub const ALL: [TextFallback; 4] = [
+    pub const ALL: [TextFallback; 5] = [
         TextFallback::CandidateCap,
         TextFallback::MissingNode,
         TextFallback::Building,
         TextFallback::NoIndex,
+        TextFallback::MemberScored,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -268,6 +288,7 @@ impl TextFallback {
             TextFallback::MissingNode => "missing_node",
             TextFallback::Building => "building",
             TextFallback::NoIndex => "no_index",
+            TextFallback::MemberScored => "member_scored",
         }
     }
 }
@@ -275,7 +296,7 @@ impl TextFallback {
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static ROUTES: [AtomicU64; 10] = [ZERO; 10];
-static TEXT_FALLBACKS: [AtomicU64; 4] = [ZERO; 4];
+static TEXT_FALLBACKS: [AtomicU64; 5] = [ZERO; 5];
 static FILTERED_STATEMENTS: AtomicU64 = AtomicU64::new(0);
 static FILTERED_ROUNDS: AtomicU64 = AtomicU64::new(0);
 static HYDRATE_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -287,7 +308,7 @@ thread_local! {
     static THREAD_ROUNDS: Cell<u64> = const { Cell::new(0) };
     static THREAD_HYDRATE_CALLS: Cell<u64> = const { Cell::new(0) };
     static THREAD_HYDRATE_IDS: Cell<u64> = const { Cell::new(0) };
-    static THREAD_TEXT_FALLBACKS: [Cell<u64>; 4] = const { [const { Cell::new(0) }; 4] };
+    static THREAD_TEXT_FALLBACKS: [Cell<u64>; 5] = const { [const { Cell::new(0) }; 5] };
 }
 
 /// One filtered statement answered by `route` after `rounds` index probes.
@@ -330,7 +351,7 @@ pub(crate) fn record_text_fallback(reason: TextFallback) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VectorRouteCounters {
     routes: [u64; 10],
-    text_fallbacks: [u64; 4],
+    text_fallbacks: [u64; 5],
     /// Filtered vector statements that recorded a route.
     pub filtered_statements: u64,
     /// Index probes those statements made.
@@ -377,7 +398,7 @@ pub fn counters() -> VectorRouteCounters {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadRouteCounts {
     routes: [u64; 10],
-    text_fallbacks: [u64; 4],
+    text_fallbacks: [u64; 5],
     /// Index probes made by filtered statements.
     pub rounds: u64,
     /// `batch_lookup_nodes` calls made to hydrate or re-score index hits.

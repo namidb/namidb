@@ -2998,12 +2998,17 @@ fn render_vector_filter_routes(out: &mut String) {
         ("ids", c.hydrate_ids),
         ("rescore_skipped", c.rescore_skipped),
     ] {
-        let _ = writeln!(out, "namidb_vector_hydrate_total{{kind=\"{kind}\"}} {value}");
+        let _ = writeln!(
+            out,
+            "namidb_vector_hydrate_total{{kind=\"{kind}\"}} {value}"
+        );
     }
     let _ = writeln!(
         out,
         "# HELP namidb_text_filter_fallback_total Filtered text rankings (search.bm25 with a \
-         filter, hybrid sparse legs) that fell back to the exact scan of the label, by reason."
+         filter, hybrid sparse legs) that fell back to the exact scan of the label, by reason \
+         (member_scored: the candidate cap was reached and the filter's members were scored \
+         exactly instead of scanning the label)."
     );
     let _ = writeln!(out, "# TYPE namidb_text_filter_fallback_total counter");
     for reason in TextFallback::ALL {

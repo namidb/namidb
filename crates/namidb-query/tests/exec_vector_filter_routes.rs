@@ -433,8 +433,16 @@ async fn pipelined_hydration_returns_identical_rows_with_fewer_calls() {
         assert_eq!(pipelined, serial, "k={k}: rows and order");
         let rows = k.min(LIVE);
         assert_eq!(pipelined.len(), rows, "k={k}");
-        assert_eq!(on.hydrate_calls as usize, rows.div_ceil(1024), "k={k}: {on:?}");
-        assert_eq!(off.hydrate_calls as usize, rows.div_ceil(64), "k={k}: {off:?}");
+        assert_eq!(
+            on.hydrate_calls as usize,
+            rows.div_ceil(1024),
+            "k={k}: {on:?}"
+        );
+        assert_eq!(
+            off.hydrate_calls as usize,
+            rows.div_ceil(64),
+            "k={k}: {off:?}"
+        );
     }
 
     // A filter that has to read the node (no member set): the windows grow

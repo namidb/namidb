@@ -1253,7 +1253,9 @@ mod member_scan {
 
     impl MemberProbeOff {
         fn new() -> Self {
-            use namidb_query::exec::vector_routes::{all_but, set_process_switches_for_tests, Switch};
+            use namidb_query::exec::vector_routes::{
+                all_but, set_process_switches_for_tests, Switch,
+            };
             set_process_switches_for_tests(Some(all_but(&[Switch::MemberProbe])));
             MemberProbeOff
         }

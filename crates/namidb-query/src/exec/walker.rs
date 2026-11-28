@@ -6655,6 +6655,36 @@ async fn bm25_ranked_filtered(
                 }
                 fetch = widened;
             }
+            // The capped prefix of the ranking did not hold `target`
+            // members (the text and the filter are anti-correlated). A
+            // known member set that is a small share of the label is
+            // scored exactly instead of scanning every document twice.
+            if fallback == super::vector_routes::TextFallback::CandidateCap
+                && super::vector_routes::text_member_score_enabled()
+                && hybrid_text_filter_selective_cap() > 0
+            {
+                if let Some(membership) = membership.as_ref().filter(|membership| {
+                    membership.ids.len().saturating_mul(4) <= membership.visited
+                }) {
+                    if let Some(hits) = bm25_score_admitted(
+                        snapshot,
+                        label,
+                        &props,
+                        &parsed,
+                        &index_name,
+                        target,
+                        (filter, params),
+                        &membership.ids,
+                    )
+                    .await?
+                    {
+                        super::vector_routes::record_text_fallback(
+                            super::vector_routes::TextFallback::MemberScored,
+                        );
+                        return Ok(hits);
+                    }
+                }
+            }
         }
     }
 
@@ -6693,11 +6723,6 @@ async fn bm25_selective_filtered(
     filter: (&Expression, &Params),
     native_groups: &[(String, Vec<CoreValue>)],
 ) -> Result<Option<Vec<(NodeId, f64)>>, ExecError> {
-    use crate::exec::text_scoring::{bm25_idf, bm25_term_score};
-    use futures::stream::{self, StreamExt, TryStreamExt};
-    use namidb_storage::search_workspace::bm25_max_document_bytes;
-    use std::collections::BTreeMap;
-
     let (filter, params) = filter;
     let cap = hybrid_text_filter_selective_cap();
     if cap == 0 {
@@ -6713,6 +6738,46 @@ async fn bm25_selective_filtered(
         return Ok(None);
     }
     if eligible.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    bm25_score_admitted(
+        snapshot,
+        label,
+        props,
+        parsed,
+        index_name,
+        target,
+        (filter, params),
+        &eligible,
+    )
+    .await
+}
+
+/// Score exactly the nodes `ids` (a superset of what `filter` admits; the
+/// filter is re-evaluated on each) with the index's corpus-wide statistics:
+/// the same scores the index and the exact scan give. Streams the ids in
+/// batches and keeps at most a few times `target` candidates, so memory is
+/// bounded whatever the set's size. `None` when the index cannot supply the
+/// statistics.
+#[cfg(feature = "text-index")]
+#[allow(clippy::too_many_arguments)]
+async fn bm25_score_admitted(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    props: &[String],
+    parsed: &crate::exec::text_scoring::TextQuery,
+    index_name: &str,
+    target: usize,
+    filter: (&Expression, &Params),
+    ids: &[NodeId],
+) -> Result<Option<Vec<(NodeId, f64)>>, ExecError> {
+    use crate::exec::text_scoring::{bm25_idf, bm25_term_score};
+    use futures::stream::{self, StreamExt};
+    use namidb_storage::search_workspace::bm25_max_document_bytes;
+    use std::collections::BTreeMap;
+
+    let (filter, params) = filter;
+    if ids.is_empty() || target == 0 {
         return Ok(Some(Vec::new()));
     }
     let Some((expanded, stats)) = snapshot
@@ -6738,54 +6803,62 @@ async fn bm25_selective_filtered(
 
     const SCORE_BATCH: usize = 256;
     const SCORE_FANOUT: usize = 4;
-    let batches: Vec<Vec<Option<namidb_storage::NodeView>>> = stream::iter(
-        eligible
-            .chunks(SCORE_BATCH)
+    let mut batches = stream::iter(
+        ids.chunks(SCORE_BATCH)
             .map(|chunk| snapshot.batch_lookup_nodes(label, chunk))
             .collect::<Vec<_>>(),
     )
-    .buffered(SCORE_FANOUT)
-    .try_collect()
-    .await?;
+    .buffered(SCORE_FANOUT);
     let mut ranked: Vec<(NodeId, f64)> = Vec::new();
-    for view in batches.into_iter().flatten().flatten() {
-        crate::exec::limits::check_deadline()?;
-        if bm25_document_bytes(&view, props, max_document_bytes)?.is_none() {
-            continue;
+    // Ranking is a total order (score, then id), so cutting the candidates
+    // to the best `target` now and then keeps the final top-`target` exact.
+    let keep = target.saturating_mul(4).max(1024);
+    while let Some(views) = batches.next().await {
+        let views = views?;
+        if ranked.len() > keep {
+            sort_bm25_hits(&mut ranked);
+            ranked.truncate(target);
         }
-        let id = view.id;
-        let mut row = Row::new();
-        row.set(
-            "node".to_string(),
-            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-        );
-        if evaluate(filter, &row, params)?.as_bool() != Some(true) {
-            continue;
+        for view in views.into_iter().flatten() {
+            crate::exec::limits::check_deadline()?;
+            if bm25_document_bytes(&view, props, max_document_bytes)?.is_none() {
+                continue;
+            }
+            let id = view.id;
+            let mut row = Row::new();
+            row.set(
+                "node".to_string(),
+                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+            );
+            if evaluate(filter, &row, params)?.as_bool() != Some(true) {
+                continue;
+            }
+            let Some(RuntimeValue::Node(node)) = row.get("node") else {
+                unreachable!("the residual-filter row always contains its node");
+            };
+            let Some(analysis) = analyse_bm25_document(
+                parsed.analyzer,
+                node.as_ref(),
+                props,
+                max_document_bytes,
+                &phrase_plan,
+            )?
+            else {
+                continue;
+            };
+            if !analysis.phrases_match {
+                continue;
+            }
+            let mut score = 0.0;
+            for (term, idf) in &scored_terms {
+                let tf = analysis.counts.get(term.as_str()).copied().unwrap_or(0);
+                score += bm25_term_score(*idf, tf, analysis.document_len, avg_len);
+            }
+            if score > 0.0 {
+                ranked.push((id, score));
+            }
         }
-        let Some(RuntimeValue::Node(node)) = row.get("node") else {
-            unreachable!("the residual-filter row always contains its node");
-        };
-        let Some(analysis) = analyse_bm25_document(
-            parsed.analyzer,
-            node.as_ref(),
-            props,
-            max_document_bytes,
-            &phrase_plan,
-        )?
-        else {
-            continue;
-        };
-        if !analysis.phrases_match {
-            continue;
-        }
-        let mut score = 0.0;
-        for (term, idf) in &scored_terms {
-            let tf = analysis.counts.get(term.as_str()).copied().unwrap_or(0);
-            score += bm25_term_score(*idf, tf, analysis.document_len, avg_len);
-        }
-        if score > 0.0 {
-            ranked.push((id, score));
-        }
+        crate::exec::memory::release_storage_rows();
     }
     sort_bm25_hits(&mut ranked);
     ranked.truncate(target);
@@ -12697,16 +12770,14 @@ async fn try_index_search(
     // Whether the index can apply every equality group natively, asked from
     // its metadata before any probe: `Some(false)` skips the native probe a
     // legacy base would only refuse after running it whole.
-    let groups_native = if widen
-        && !filter_groups.is_empty()
-        && vector_routes::enabled(Switch::NativeCheck)
-    {
-        snapshot
-            .vector_filter_groups_native(&index_name, filter_groups)
-            .await?
-    } else {
-        None
-    };
+    let groups_native =
+        if widen && !filter_groups.is_empty() && vector_routes::enabled(Switch::NativeCheck) {
+            snapshot
+                .vector_filter_groups_native(&index_name, filter_groups)
+                .await?
+        } else {
+            None
+        };
     // The filter is exactly its native groups: the index's own postings
     // decide it, so neither the exact member set nor a member probe can do
     // better than the native probe.
@@ -12729,8 +12800,7 @@ async fn try_index_search(
             // would dilute below `k` and only widen afterwards: start at the
             // first widening step that reaches the sized fetch, with the
             // rounds left from there (the final beam never narrows).
-            let (step, rounds) =
-                vector_routes::first_blind_step_at_least(sized.min(1e9) as usize);
+            let (step, rounds) = vector_routes::first_blind_step_at_least(sized.min(1e9) as usize);
             max_rounds = rounds;
             step.max(floor)
         } else {
@@ -12746,15 +12816,17 @@ async fn try_index_search(
     // `None` means the first v4 posting probe has not happened; `Some(true)`
     // means repeat it as `ef` widens; `Some(false)` skips straight to the lazy
     // capped-sidecar/unfiltered fallback on later rounds.
-    let mut native_groups_supported = if filter_groups.is_empty() || groups_native == Some(false)
-    {
+    let mut native_groups_supported = if filter_groups.is_empty() || groups_native == Some(false) {
         Some(false)
     } else {
         None
     };
 
     // A filter with a known member set the index does not decide on its own.
-    if let Some(membership) = membership.as_ref().filter(|_| widen && !index_decides_filter) {
+    if let Some(membership) = membership
+        .as_ref()
+        .filter(|_| widen && !index_decides_filter)
+    {
         let exact_cap = vector_routes::exact_set_cap();
         if exact_cap > 0 && flat_eligible.is_none() {
             // The set is exact and includes unflushed writes: no member,
@@ -13260,6 +13332,11 @@ async fn try_index_search(
                     continue;
                 }
             }
+        }
+        // An under-filled member probe used none of the widening rounds:
+        // the first (sized) round still runs at its own width.
+        if round_route == Route::MemberProbe {
+            continue;
         }
         mult = mult.saturating_mul(WIDEN_GROWTH);
         rounds_left -= 1;
