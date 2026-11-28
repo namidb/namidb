@@ -95,7 +95,11 @@ pub struct MemEntry {
 /// moment (commit_batch / flush) and shared via `Arc` so multiple
 /// concurrent reads see the same point-in-time view without holding
 /// any writer lock. See RFC-021.
-#[derive(Debug, Default)]
+///
+/// `Clone` is O(1) (persistent map): a read-only follower forks the memtable
+/// it serves, applies a refresh to the fork, and publishes it only once the
+/// whole refresh succeeded.
+#[derive(Debug, Default, Clone)]
 pub struct Memtable {
     inner: OrdMap<MemKey, MemEntry>,
     bytes: usize,
@@ -240,6 +244,36 @@ impl Memtable {
             self.bytes = 0;
         }
         released
+    }
+
+    /// Drop every entry whose latest write carries an LSN at or below `lsn`,
+    /// returning how many were dropped.
+    ///
+    /// For a read-only follower that mirrors the writer's memtable from the
+    /// WAL: once a flush retires the WAL segments up to `lsn` from the
+    /// manifest, every entry whose newest write sits in one of them is held
+    /// by an SST of that same manifest, exactly as the writer's own
+    /// [`release_flushed`](Self::release_flushed) drops them. An entry
+    /// written again later (a higher LSN, in a kept segment) stays. LSNs
+    /// ascend with the WAL segment sequence, which the caller checks.
+    /// O(entries), once per flush the follower observes, no I/O.
+    pub fn release_through_lsn(&mut self, lsn: u64) -> usize {
+        let doomed: Vec<MemKey> = self
+            .inner
+            .iter()
+            .filter(|(_, entry)| entry.lsn <= lsn)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &doomed {
+            if let Some(removed) = self.inner.remove(key) {
+                let bytes = key.approx_bytes() + removed.op.approx_bytes() + 24;
+                self.bytes = self.bytes.saturating_sub(bytes);
+            }
+        }
+        if self.inner.is_empty() {
+            self.bytes = 0;
+        }
+        doomed.len()
     }
 
     /// Restore a previously [`freeze`](Self::freeze)d batch back into the live

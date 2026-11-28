@@ -213,6 +213,27 @@ impl RetentionPin {
         Ok(())
     }
 
+    /// Move the lease forward to `version` in place (the same object) and
+    /// renew its expiry. A version below the one already named is ignored:
+    /// a floor never moves back, since a sweep may already have reclaimed
+    /// what lies below it. Returns whether the named version changed.
+    ///
+    /// For a long-lived holder that follows a namespace (a read-only
+    /// follower): one standing lease whose floor is the oldest version its
+    /// reads still use, instead of a new lease object per version. Safe
+    /// against a sweep in flight: the sweep honours a floor lease rewritten
+    /// to a higher version as covering the one it listed, and the holder only
+    /// ever raises the floor to a version no read of its own is below.
+    ///
+    /// On a failed write the in-memory version still moves (the PUT may have
+    /// landed), so a later renewal can never lower the stored floor.
+    pub async fn advance(&mut self, version: u64) -> Result<bool> {
+        let previous = self.version;
+        self.version = previous.max(version);
+        self.write_lease().await?;
+        Ok(self.version != previous)
+    }
+
     /// Whether the lease may already have expired: the written expiry is
     /// less than a quarter of the TTL away, the clock skew budget. A sweep
     /// may have ignored a lapsed lease, so renewing it does not show that

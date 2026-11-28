@@ -108,6 +108,10 @@ pub struct RecoveredMemtable {
     /// record because a memtable snapshot already covered it.
     /// Diagnostic only — surfaced for benchmark assertions.
     pub used_snapshot: bool,
+    /// Every replayed record carried a higher LSN than the one replayed
+    /// before it (in segment order). The read-only follower refreshes
+    /// incrementally only from a state where this held.
+    pub lsn_ascending: bool,
 }
 
 /// Checkpoint of the memtable persisted to `paths.memtable_snapshot()`.
@@ -533,6 +537,7 @@ pub async fn recover_memtable_with_snapshot(
             max_lsn,
             records_replayed,
             used_snapshot,
+            lsn_ascending: true,
         });
     }
 
@@ -563,45 +568,23 @@ pub async fn recover_memtable_with_snapshot(
         }));
     }
     let mut bodies = futures::stream::iter(reads).buffered(RECOVERY_SEGMENT_READ_AHEAD);
+    let mut lsn_ascending = true;
+    let mut last_applied: Option<u64> = None;
     while let Some((seg_desc, segment)) = bodies.next().await {
-        let segment = segment?;
-        let actual_last_lsn = segment.last_lsn();
-        if actual_last_lsn != seg_desc.last_lsn {
-            // Asymmetric semantics matter here: `actual > declared` means
-            // the writer raced the manifest (a record landed after the
-            // descriptor was prepared); `actual < declared` means the
-            // segment body was truncated between writer ack and now.
-            // Both leave the namespace in an inconsistent state we must
-            // refuse to read past — the manifest is the source of truth
-            // for "what should have been durable" and the segment body
-            // is the source of truth for "what actually is durable".
-            return Err(Error::Corrupted {
-                path: seg_desc.path.clone(),
-                detail: format!(
-                    "wal segment {} declared last_lsn={} in manifest but body carries last_lsn={}",
-                    seg_desc.seq, seg_desc.last_lsn, actual_last_lsn
-                ),
-            });
+        let applied = apply_segment(&mut memtable, seg_desc, segment?, snapshot_floor)?;
+        if !applied.ascending
+            || applied
+                .first_lsn
+                .zip(last_applied)
+                .is_some_and(|(first, last)| first <= last)
+        {
+            lsn_ascending = false;
         }
-        for record in segment.records {
-            if record.lsn <= snapshot_floor {
-                continue;
-            }
-            let entry = WalEntry::decode(&record.payload)?;
-            if entry.lsn != record.lsn {
-                return Err(Error::Corrupted {
-                    path: seg_desc.path.clone(),
-                    detail: format!(
-                        "wal segment {}: WalEntry.lsn={} differs from WalRecord.lsn={}",
-                        seg_desc.seq, entry.lsn, record.lsn
-                    ),
-                });
-            }
-            let (key, lsn, op) = entry.into_memtable_apply();
-            memtable.apply(key, lsn, op);
-            max_lsn = max_lsn.max(lsn);
-            records_replayed += 1;
+        if applied.records > 0 {
+            last_applied = Some(applied.max_lsn);
         }
+        max_lsn = max_lsn.max(applied.max_lsn);
+        records_replayed += applied.records;
     }
 
     Ok(RecoveredMemtable {
@@ -609,7 +592,80 @@ pub async fn recover_memtable_with_snapshot(
         max_lsn,
         records_replayed,
         used_snapshot,
+        lsn_ascending,
     })
+}
+
+/// What [`apply_segment`] applied.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SegmentApplied {
+    /// Records applied (those at or below the floor are skipped).
+    pub records: usize,
+    /// LSN of the first applied record.
+    pub first_lsn: Option<u64>,
+    /// Highest applied LSN, `0` when nothing was applied.
+    pub max_lsn: u64,
+    /// Every applied record carried a higher LSN than the one before it.
+    pub ascending: bool,
+}
+
+/// Replay one WAL segment body into `memtable`, skipping records at or below
+/// `floor` (already covered by a memtable checkpoint). Refuses a body whose
+/// high-water LSN differs from its manifest descriptor or whose entry and
+/// record LSNs disagree. Shared by recovery and the read-only follower's
+/// incremental refresh, so both apply exactly the same checks.
+pub(crate) fn apply_segment(
+    memtable: &mut Memtable,
+    seg_desc: &crate::manifest::WalSegmentDescriptor,
+    segment: crate::wal::WalSegment,
+    floor: u64,
+) -> Result<SegmentApplied> {
+    let actual_last_lsn = segment.last_lsn();
+    if actual_last_lsn != seg_desc.last_lsn {
+        // Asymmetric semantics matter here: `actual > declared` means
+        // the writer raced the manifest (a record landed after the
+        // descriptor was prepared); `actual < declared` means the
+        // segment body was truncated between writer ack and now.
+        // Both leave the namespace in an inconsistent state we must
+        // refuse to read past — the manifest is the source of truth
+        // for "what should have been durable" and the segment body
+        // is the source of truth for "what actually is durable".
+        return Err(Error::Corrupted {
+            path: seg_desc.path.clone(),
+            detail: format!(
+                "wal segment {} declared last_lsn={} in manifest but body carries last_lsn={}",
+                seg_desc.seq, seg_desc.last_lsn, actual_last_lsn
+            ),
+        });
+    }
+    let mut applied = SegmentApplied {
+        ascending: true,
+        ..SegmentApplied::default()
+    };
+    for record in segment.records {
+        if record.lsn <= floor {
+            continue;
+        }
+        let entry = WalEntry::decode(&record.payload)?;
+        if entry.lsn != record.lsn {
+            return Err(Error::Corrupted {
+                path: seg_desc.path.clone(),
+                detail: format!(
+                    "wal segment {}: WalEntry.lsn={} differs from WalRecord.lsn={}",
+                    seg_desc.seq, entry.lsn, record.lsn
+                ),
+            });
+        }
+        let (key, lsn, op) = entry.into_memtable_apply();
+        if applied.records > 0 && lsn <= applied.max_lsn {
+            applied.ascending = false;
+        }
+        applied.first_lsn.get_or_insert(lsn);
+        memtable.apply(key, lsn, op);
+        applied.max_lsn = applied.max_lsn.max(lsn);
+        applied.records += 1;
+    }
+    Ok(applied)
 }
 
 #[cfg(test)]
