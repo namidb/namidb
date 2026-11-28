@@ -1373,6 +1373,8 @@ impl Metrics {
         render_fcy(&mut out);
         // 3.6 fddl
         render_fddl(&mut out);
+        // 3.6 ftxt
+        render_ftxt(&mut out);
         out
     }
 }
@@ -1901,6 +1903,41 @@ fn render_fcy(out: &mut String) {
         "# TYPE namidb_http_multi_statement_stopped_total counter"
     );
     let _ = writeln!(out, "namidb_http_multi_statement_stopped_total {failed}");
+}
+
+// 3.6 ftxt
+/// Full-text language analyzers and `algo.nodeSimilarity`.
+fn render_ftxt(out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_language_analyzer_queries_total Full-text queries parsed with a \
+         language (stemming) analyzer."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_text_language_analyzer_queries_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_text_language_analyzer_queries_total {}",
+        namidb_storage::text::language_analyzer_queries()
+    );
+    let (calls, memory_stops) = namidb_query::exec::walker::node_similarity::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_algo_node_similarity_total algo.nodeSimilarity calls, and those stopped \
+         by a memory limit."
+    );
+    let _ = writeln!(out, "# TYPE namidb_algo_node_similarity_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_algo_node_similarity_total{{outcome=\"called\"}} {calls}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_algo_node_similarity_total{{outcome=\"memory_limit\"}} {memory_stops}"
+    );
 }
 
 /// Load-signal gauges from [`namidb_storage::load`].

@@ -956,15 +956,30 @@ impl<'src> Parser<'src> {
         if !matches!(self.peek(), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("OPTIONS")) {
             return Ok(None);
         }
-        self.bump(); // OPTIONS
+        let options_span = self.bump().map(|token| token.span); // OPTIONS
         let mut analyzer = None;
-        self.parse_fulltext_options_map(&mut analyzer, 0)?;
+        let mut stopwords = None;
+        self.parse_fulltext_options_map(&mut analyzer, &mut stopwords, 0)?;
+        // `stopwords: true` selects the stop-word variant of a language
+        // analyzer; it has no meaning for the others.
+        if let Some(on) = stopwords {
+            let base = analyzer.unwrap_or_default();
+            analyzer = Some(base.with_stopwords(on).ok_or_else(|| {
+                ParseError::new(
+                    ErrorCode::UnexpectedToken,
+                    "full-text option `stopwords` needs a language analyzer \
+                     ('spanish' or 'english')",
+                    options_span.unwrap_or_else(|| SourceSpan::point(self.src.len())),
+                )
+            })?);
+        }
         Ok(analyzer)
     }
 
     fn parse_fulltext_options_map(
         &mut self,
         analyzer: &mut Option<TextAnalyzer>,
+        stopwords: &mut Option<bool>,
         depth: usize,
     ) -> Result<(), ParseError> {
         self.expect(&Token::LBrace)?;
@@ -974,13 +989,29 @@ impl<'src> Parser<'src> {
         loop {
             let key = self.parse_vector_option_key()?;
             match key.name.to_ascii_lowercase().as_str() {
-                "indexconfig" if depth == 0 => self.parse_fulltext_options_map(analyzer, 1)?,
+                "indexconfig" if depth == 0 => {
+                    self.parse_fulltext_options_map(analyzer, stopwords, 1)?
+                }
+                "stopwords" | "fulltext.stopwords" => {
+                    let next = self.bump();
+                    *stopwords = Some(match next.as_ref().map(|token| &token.value) {
+                        Some(Token::True) => true,
+                        Some(Token::False) => false,
+                        _ => {
+                            return Err(ParseError::new(
+                                ErrorCode::UnexpectedToken,
+                                "full-text option `stopwords` must be true or false",
+                                next.map(|token| token.span).unwrap_or(key.span),
+                            ));
+                        }
+                    });
+                }
                 "analyzer" | "fulltext.analyzer" => {
                     let next = self.bump().ok_or_else(|| {
                         ParseError::new(
                             ErrorCode::UnexpectedEof,
-                            "expected a full-text analyzer name ('folded' or 'exact'), found \
-                             end of input",
+                            "expected a full-text analyzer name ('folded', 'exact', \
+                             'spanish' or 'english'), found end of input",
                             SourceSpan::point(self.src.len()),
                         )
                     })?;
@@ -1019,8 +1050,8 @@ impl<'src> Parser<'src> {
                         ErrorCode::UnexpectedToken,
                         format!(
                             "unknown full-text index option `{other}` (expected analyzer, \
-                             indexConfig, fulltext.analyzer, or \
-                             fulltext.eventually_consistent)"
+                             stopwords, indexConfig, fulltext.analyzer, fulltext.stopwords, \
+                             or fulltext.eventually_consistent)"
                         ),
                         key.span,
                     ));
@@ -4076,11 +4107,73 @@ mod tests {
     }
 
     #[test]
+    fn create_fulltext_index_language_analyzer_options() {
+        let analyzer = |src: &str| match &ok(src).head.clauses[0] {
+            Clause::CreateFulltextIndex(c) => c.analyzer,
+            other => panic!("expected CreateFulltextIndex, got {other:?}"),
+        };
+        assert_eq!(
+            analyzer("CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'spanish'}"),
+            Some(TextAnalyzer::Spanish)
+        );
+        assert_eq!(
+            analyzer("CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'standard'}"),
+            Some(TextAnalyzer::Folded)
+        );
+        assert_eq!(
+            analyzer(
+                "CREATE FULLTEXT INDEX ix ON :Doc(body) \
+                 OPTIONS {analyzer: 'spanish', stopwords: true}"
+            ),
+            Some(TextAnalyzer::SpanishStopwords)
+        );
+        assert_eq!(
+            analyzer(
+                "CREATE FULLTEXT INDEX ix FOR (d:Doc) ON EACH [d.body] \
+                 OPTIONS {indexConfig: {`fulltext.analyzer`: 'english', \
+                 `fulltext.stopwords`: true}}"
+            ),
+            Some(TextAnalyzer::EnglishStopwords)
+        );
+        assert_eq!(
+            analyzer(
+                "CREATE FULLTEXT INDEX ix ON :Doc(body) \
+                 OPTIONS {analyzer: 'english', stopwords: false}"
+            ),
+            Some(TextAnalyzer::English)
+        );
+        // Stop words without a language, or a non-boolean, are errors.
+        for src in [
+            "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {stopwords: true}",
+            "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'exact', stopwords: true}",
+            "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'spanish', stopwords: 1}",
+            "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'french'}",
+        ] {
+            assert!(parse(src).is_err(), "{src}");
+        }
+        // Display round-trips the stop-word variant.
+        let clause = match &ok(
+            "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'spanish', stopwords: true}",
+        )
+        .head
+        .clauses[0]
+        {
+            Clause::CreateFulltextIndex(c) => c.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            analyzer(&clause.to_string()),
+            Some(TextAnalyzer::SpanishStopwords)
+        );
+    }
+
+    #[test]
     fn create_fulltext_index_rejects_unknown_analyzer_options() {
         for (src, needle) in [
             (
-                "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'english'}",
-                "unknown full-text analyzer `english` (expected one of: folded, exact)",
+                "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyzer: 'klingon'}",
+                "unknown full-text analyzer `klingon` (expected one of: folded, standard, exact, \
+                 spanish, english)",
             ),
             (
                 "CREATE FULLTEXT INDEX ix ON :Doc(body) OPTIONS {analyser: 'exact'}",

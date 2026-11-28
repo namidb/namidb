@@ -452,7 +452,8 @@ pub struct CreateFulltextIndexClause {
     /// `CREATE FULLTEXT INDEX <name> IF NOT EXISTS …` — a duplicate is a no-op
     /// success instead of an "already exists" error.
     pub if_not_exists: bool,
-    /// `OPTIONS {analyzer: 'exact' | 'folded'}` (or the Neo4j spelling
+    /// `OPTIONS {analyzer: 'exact' | 'folded' | 'standard' | 'spanish' |
+    /// 'english', stopwords: <bool>}` (or the Neo4j spelling
     /// `OPTIONS {indexConfig: {`fulltext.analyzer`: …}}`). `None` means the
     /// default, accent-folding analyzer.
     #[serde(default)]

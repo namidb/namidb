@@ -3843,6 +3843,9 @@ struct VersionResponse {
     /// `namidb_storage::format`). A namespace whose manifest stamp needs a
     /// newer `min_reader_version` is refused with 409.
     storage_format: u32,
+    /// Newest storage format this build reads (a namespace raises its stamp
+    /// to a feature format only once it uses that feature).
+    newest_storage_format: u32,
 }
 
 async fn version() -> impl IntoResponse {
@@ -3850,6 +3853,7 @@ async fn version() -> impl IntoResponse {
         version: env!("CARGO_PKG_VERSION"),
         build_target: env!("CARGO_PKG_NAME"),
         storage_format: namidb_storage::STORAGE_FORMAT_VERSION,
+        newest_storage_format: namidb_storage::format::NEWEST_STORAGE_FORMAT_VERSION,
     })
 }
 
