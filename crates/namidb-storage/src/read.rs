@@ -16708,10 +16708,20 @@ mod tests {
             "SKIP/LIMIT prefix should hydrate bounded candidates, got {}",
             cache.ordered_prefix_candidates_iterated()
         );
-        assert_eq!(
-            cache.ordered_prefix_candidates_iterated(),
+        // 3.6: a candidate is hydrated, proven light (label membership and
+        // no newer version) or remembered from an earlier widening pass, so
+        // the hydrated ones are at most the iterated ones (3.5.5 hydrated
+        // every candidate it iterated).
+        assert!(
             cache.ordered_prefix_confirmation_candidates()
+                + cache.ordered_prefix_light_confirmations()
+                <= cache.ordered_prefix_candidates_iterated(),
+            "hydrated {} + light {} must not exceed iterated {}",
+            cache.ordered_prefix_confirmation_candidates(),
+            cache.ordered_prefix_light_confirmations(),
+            cache.ordered_prefix_candidates_iterated()
         );
+        assert!(cache.ordered_prefix_confirmation_candidates() > 0);
         assert!(
             cache.ordered_prefix_index_bytes_read() > 0,
             "the ordered path must use range-readable sidecar prefixes"

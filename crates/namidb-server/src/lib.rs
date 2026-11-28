@@ -13323,7 +13323,7 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(ct.starts_with("text/plain"), "content-type was {ct}");
-        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("namidb_build_info{version="));
         assert!(text.contains("namidb_queries_total{protocol=\"http\",status=\"ok\"}"));
@@ -13362,7 +13362,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let body = to_bytes(scrape.into_body(), 64 * 1024).await.unwrap();
+        let body = to_bytes(scrape.into_body(), 1024 * 1024).await.unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(
             text.contains("namidb_queries_total{protocol=\"http\",status=\"ok\"} 1"),

@@ -17,6 +17,15 @@
 //! dependent object-store round trips on its critical path (GETs in flight
 //! together count once), whatever the machine's speed. The rows are compared
 //! with the 3.5.5 paths (`NAMIDB_TRAVERSAL_BATCH=0`, `NAMIDB_REL_PAGE_LATE=0`).
+//!
+//! The tests run one at a time ([`serial`]): flushes share a process-wide
+//! build gate whose bounded wait a paused clock would skip straight past,
+//! and the object-store read limit is process-wide too, so a concurrent
+//! test would add its requests to another's round count.
+
+// Each test runs on its own current-thread runtime; the serialising std
+// mutex guard only orders whole tests.
+#![allow(clippy::await_holding_lock)]
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -41,6 +50,12 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Counts GETs; every GET waits `delay_ms` of (paused, virtual) time.
 #[derive(Debug)]
@@ -379,6 +394,7 @@ async fn run(f: &Fixture, query: &str, on: bool, ordered: bool) -> (Vec<String>,
 
 #[tokio::test(start_paused = true)]
 async fn two_hop_neighbourhood_is_batched_per_level() {
+    let _serial = serial();
     let f = two_hop_fixture(false).await;
     let shapes = [
         "MATCH (a:A {key: $x})-[:R]-(b)-[:S]-(c) RETURN c.key AS c",
@@ -438,6 +454,7 @@ async fn two_hop_neighbourhood_is_batched_per_level() {
 
 #[tokio::test(start_paused = true)]
 async fn skip_over_relationships_hydrates_only_the_page() {
+    let _serial = serial();
     let f = rel_page_fixture().await;
     let shapes = [
         (
@@ -484,6 +501,7 @@ async fn skip_over_relationships_hydrates_only_the_page() {
 
 #[tokio::test(start_paused = true)]
 async fn two_hop_over_memtable_relationships_batches_the_endpoints() {
+    let _serial = serial();
     let f = two_hop_fixture(true).await;
     for q in [
         "MATCH (a:A {key: $x})-[:R]-(b)-[:S]-(c) RETURN c.key AS c",
@@ -513,6 +531,7 @@ async fn two_hop_over_memtable_relationships_batches_the_endpoints() {
 
 #[tokio::test(start_paused = true)]
 async fn late_page_counts_its_route() {
+    let _serial = serial();
     let f = rel_page_fixture().await;
     let before = traversal_work::counters();
     let q = "MATCH (a:A {key: $x})-[r:R]->(b:B) RETURN b.key AS k SKIP 10 LIMIT 5";
