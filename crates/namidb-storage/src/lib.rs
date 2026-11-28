@@ -19,6 +19,7 @@ pub mod backup;
 pub mod cache;
 pub mod cache_budget;
 pub mod cancel;
+pub mod cold_path; // 3.6 fcold
 pub mod compact;
 pub mod error;
 pub mod fence;
@@ -49,6 +50,7 @@ pub mod search_progress;
 pub mod search_workspace;
 pub(crate) mod spooled_object;
 pub mod sst;
+pub mod store_keepalive; // 3.6 fcold
 pub mod store_limit;
 #[cfg(test)]
 pub(crate) mod test_support;

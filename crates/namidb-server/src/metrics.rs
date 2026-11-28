@@ -1379,6 +1379,8 @@ impl Metrics {
         render_plan_routes(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
+        // 3.6 fcold
+        render_cold_path(&mut out);
         out
     }
 }
@@ -2805,6 +2807,104 @@ fn render_memory_bound_counters(out: &mut String) {
         "namidb_prefetch_pressure_stops_total {}",
         namidb_storage::read::prefetch_pressure_stops()
     );
+}
+
+// 3.6 fcold: cold-path routes (concurrent full-text segment scoring and
+// sidecar probes), the published-state warm-up and the object-store
+// keep-alive.
+fn render_cold_path(out: &mut String) {
+    use std::fmt::Write as _;
+    let cold = namidb_storage::cold_path::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_segment_search_total Multi-segment full-text searches by how their \
+         segments were scored: concurrent (first round together) or serial."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_segment_search_total counter");
+    for (mode, value) in [
+        ("concurrent", cold.text_search_concurrent),
+        ("serial", cold.text_search_serial),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_segment_search_total{{mode=\"{mode}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_lookup_sidecar_probes_total Property lookups over several node SSTs by how \
+         their sidecars were probed: concurrent or serial."
+    );
+    let _ = writeln!(out, "# TYPE namidb_lookup_sidecar_probes_total counter");
+    for (mode, value) in [
+        ("concurrent", cold.lookup_probes_concurrent),
+        ("serial", cold.lookup_probes_serial),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_lookup_sidecar_probes_total{{mode=\"{mode}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_published_warm_passes_total Warm-up passes over what a flush or compaction \
+         published (outcome warmed or failed)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_published_warm_passes_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_published_warm_passes_total{{outcome=\"warmed\"}} {}",
+        cold.published_passes
+    );
+    let _ = writeln!(
+        out,
+        "namidb_published_warm_passes_total{{outcome=\"failed\"}} {}",
+        cold.published_failed
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_published_warm_objects_total Objects the published-state warm-up read, by kind."
+    );
+    let _ = writeln!(out, "# TYPE namidb_published_warm_objects_total counter");
+    for (kind, value) in [
+        ("node_sst", cold.published_node_ssts),
+        ("edge_sst", cold.published_edge_ssts),
+        ("text_segment", cold.published_text_segments),
+        ("vector_base", cold.published_vector_bases),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_published_warm_objects_total{{kind=\"{kind}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_published_warm_bytes_total Bulk bytes (full-text metadata and heads, vector \
+         codes) the published-state warm-up loaded."
+    );
+    let _ = writeln!(out, "# TYPE namidb_published_warm_bytes_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_published_warm_bytes_total {}",
+        cold.published_bytes
+    );
+    let keepalive = namidb_storage::store_keepalive::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_keepalive_pings_total Object-store keep-alive pings: ok (any answer, \
+         404 included), failed, or skipped_idle (ticks with no statement in the active window)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_keepalive_pings_total counter");
+    for (outcome, value) in [
+        ("ok", keepalive.pings_ok),
+        ("failed", keepalive.pings_failed),
+        ("skipped_idle", keepalive.ticks_skipped_idle),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_store_keepalive_pings_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
 }
 
 #[cfg(test)]

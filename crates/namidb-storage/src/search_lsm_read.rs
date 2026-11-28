@@ -786,6 +786,56 @@ pub(super) async fn prefetch_search_metadata(
     Ok((vectors, texts, not_active))
 }
 
+/// The FT4 readers of `index_name`'s active generation whose segment is one
+/// of `segment_ids`, opened as a query opens them (kept by the reader
+/// cache): what [`super::Snapshot::prefetch_published_metadata`] warms after
+/// a flush or compaction published those segments.
+#[cfg(feature = "text-index")]
+pub(super) async fn published_text_readers(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    segment_ids: &std::collections::HashSet<Uuid>,
+) -> Result<Vec<Arc<crate::sst::text::v4::TextV4Reader>>> {
+    let ActiveSearch::Ready(generation) = open_text_generation(snapshot, index_name).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(generation
+        .segments
+        .iter()
+        .filter(|segment| segment_ids.contains(&segment.segment.sst_id))
+        .filter_map(|segment| match &segment.reader {
+            OpenedTextReader::V4(reader) => Some(reader.clone()),
+            OpenedTextReader::V3Base(_) => None,
+        })
+        .collect())
+}
+
+/// The V5 bases of `index_name`'s active vector generation whose segment is
+/// one of `segment_ids` (see [`published_text_readers`]).
+#[cfg(feature = "vector-index")]
+pub(super) async fn published_vector_bases(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    segment_ids: &std::collections::HashSet<Uuid>,
+) -> Result<Vec<Arc<crate::sst::vector::v5::VectorV5Reader>>> {
+    let ActiveSearch::Ready(generation) = open_vector_generation(snapshot, index_name).await?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(generation
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            OpenedVectorSegment::V5Base { segment, reader }
+                if segment_ids.contains(&segment.sst_id) =>
+            {
+                Some(reader.clone())
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 #[cfg(feature = "text-index")]
 async fn open_text_generation(
     snapshot: &Snapshot<'_>,
@@ -2663,7 +2713,38 @@ pub(super) async fn text_search(
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
         ActiveSearch::Ready(generation) => generation,
     };
-    let shadowed = match shadowed_text_docs(snapshot, &generation, index_name, fresh).await {
+    // Resolving the shadowed ids (version probes, then their persisted
+    // text) and expanding the query with its corpus statistics (dictionary
+    // reads) are independent: overlap them. Each outcome is still examined
+    // in the serial order below, so the result and the error that surfaces
+    // are the serial ones; only work the serial order would skip may run.
+    let overlap = !fresh.shadowed.is_empty()
+        && !query.is_empty()
+        && k != Some(0)
+        && crate::cold_path::text_segment_search_concurrent();
+    let (shadowed, mut early_stats) = if overlap {
+        let stats = async {
+            let expanded = globally_expanded_text_query(&generation, query).await;
+            let global = match &expanded {
+                Ok(Some(expanded)) if !expanded.is_empty() => {
+                    Some(global_text_stats(&generation, expanded).await)
+                }
+                _ => None,
+            };
+            (expanded, global)
+        };
+        let (shadowed, stats) = futures::join!(
+            shadowed_text_docs(snapshot, &generation, index_name, fresh),
+            stats
+        );
+        (shadowed, Some(stats))
+    } else {
+        (
+            shadowed_text_docs(snapshot, &generation, index_name, fresh).await,
+            None,
+        )
+    };
+    let shadowed = match shadowed {
         Ok(Some(shadowed)) => shadowed,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
         Err(error) if optional_accelerator_fallback(&error) => {
@@ -2686,7 +2767,11 @@ pub(super) async fn text_search(
     if query.is_empty() || k == Some(0) || (!merging && generation.document_count == 0) {
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
-    let expanded = match globally_expanded_text_query(&generation, query).await {
+    let (expanded, early_global) = match early_stats.take() {
+        Some((expanded, global)) => (expanded, global),
+        None => (globally_expanded_text_query(&generation, query).await, None),
+    };
+    let expanded = match expanded {
         Ok(Some(query)) => query,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
         Err(error) if optional_accelerator_fallback(&error) => {
@@ -2702,7 +2787,11 @@ pub(super) async fn text_search(
         }
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
-    let global = match global_text_stats(&generation, &expanded).await {
+    let global = match early_global {
+        Some(global) => global,
+        None => global_text_stats(&generation, &expanded).await,
+    };
+    let global = match global {
         Ok(Some(stats)) => stats,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
         Err(error) if optional_accelerator_fallback(&error) => {
@@ -2834,6 +2923,89 @@ fn unbounded_union_within_cap(
     })
 }
 
+/// One scoring round of one segment in [`search_text_generation`]: its local
+/// top-`segment_limit` under `global` statistics, then the reconciliation of
+/// those candidates against the whole generation. Returns how many
+/// candidates the segment produced and the ones that survive, or `None` when
+/// the generation cannot serve the query (the caller takes the exact path).
+#[cfg(feature = "text-index")]
+async fn text_segment_round(
+    generation: &OpenedTextGeneration,
+    segment: &OpenedTextSegment,
+    index_name: &str,
+    expanded: &crate::text::TextQuery,
+    global: &crate::sst::text::v4::TextV4GlobalStats,
+    segment_limit: usize,
+    canonical_groups: &[(String, Vec<SearchFilterValue>)],
+) -> Result<Option<(usize, Vec<TextCandidate>)>> {
+    let searched = match &segment.reader {
+        // Block-max / MaxScore over this segment's own blocks: the
+        // same local top-`segment_limit` as the exhaustive scorer,
+        // without reading the posting blocks that cannot reach it.
+        OpenedTextReader::V4(reader) => reader
+            .search_query_segment_block_max_exact(expanded, global, segment_limit, canonical_groups)
+            .await
+            .map(|result| {
+                if result.applied_filter_groups != canonical_groups.len()
+                    && !(result.hits.is_empty() && result.applied_filter_groups == 0)
+                {
+                    return None;
+                }
+                Some(
+                    result
+                        .hits
+                        .into_iter()
+                        .map(|hit| TextCandidate {
+                            node_id: hit.node_id,
+                            version: TextCandidateVersion::Versioned {
+                                lsn: hit.lsn,
+                                fingerprint: hit.payload_fingerprint,
+                            },
+                            score: hit.score,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        // Filter groups never reach a V3 base: it advertises no
+        // filter property, so a filtered query was refused above.
+        OpenedTextReader::V3Base(reader) if canonical_groups.is_empty() => reader
+            .search_query_global(expanded, global, segment_limit)
+            .await
+            .map(|hits| {
+                Some(
+                    hits.into_iter()
+                        .map(|(node_id, score)| TextCandidate {
+                            node_id,
+                            version: TextCandidateVersion::V3Base,
+                            score,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        OpenedTextReader::V3Base(_) => Ok(None),
+    };
+    let candidates = match searched {
+        Ok(Some(candidates)) => candidates,
+        Ok(None) => return Ok(None),
+        Err(error) if optional_accelerator_fallback(&error) => {
+            tracing::warn!(
+                index = index_name,
+                segment = %segment.segment.sst_id,
+                error = %error,
+                "Search-LSM text segment query failed; falling back atomically"
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    match reconcile_text_candidates(generation, &candidates).await {
+        Ok(Some(accepted)) => Ok(Some((candidates.len(), accepted))),
+        Ok(None) => Ok(None),
+        Err(error) if optional_accelerator_fallback(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The ranked search of the generation itself under `global` statistics.
 #[cfg(feature = "text-index")]
 async fn search_text_generation(
@@ -2928,11 +3100,65 @@ async fn search_text_generation(
         return Ok(ActiveSearch::Ready(hits));
     }
     let mut ranked = BoundedTextResults::new(retained);
+    // Every segment's first scoring round (search, then reconciliation) is
+    // independent of the others and of the heap: issue them together, then
+    // consume them in segment order, so the pushes, the refills and the
+    // first outcome that ends the search are the serial loop's. Unbounded
+    // or large searches keep the serial loop (bounded candidates held).
+    let first_round_limit = retained.saturating_mul(TEXT_SEGMENT_OVERFETCH);
+    let concurrent = generation.segments.len() > 1
+        && first_round_limit <= crate::cold_path::TEXT_CONCURRENT_ROUND_MAX_CANDIDATES
+        && crate::cold_path::text_segment_search_concurrent();
+    if generation.segments.len() > 1 {
+        crate::cold_path::note_text_segment_search(concurrent);
+    }
+    let mut first_rounds = if concurrent {
+        use futures::StreamExt as _;
+        // Collected eagerly: see `probe_winners` for why no closure may sit
+        // in the stream type.
+        let rounds = generation
+            .segments
+            .iter()
+            .filter(|segment| segment.local_document_count() > 0)
+            .map(|segment| {
+                let local_documents =
+                    usize::try_from(segment.local_document_count()).unwrap_or(usize::MAX);
+                let segment_limit = first_round_limit
+                    .min(local_documents.min(segment_limit_cap).max(1))
+                    .max(1);
+                text_segment_round(
+                    generation,
+                    segment,
+                    index_name,
+                    expanded,
+                    global,
+                    segment_limit,
+                    canonical_groups,
+                )
+            })
+            .collect::<Vec<_>>();
+        // Driven to completion before the ordered walk below: a refill that
+        // walk awaits never leaves half-polled rounds holding store permits.
+        // At most one bounded first round per segment is held.
+        let rounds: Vec<_> = futures::stream::iter(rounds)
+            .buffered(SEARCH_SEGMENT_FANOUT)
+            .collect()
+            .await;
+        Some(rounds.into_iter())
+    } else {
+        None
+    };
     for segment in &generation.segments {
         let local_documents = usize::try_from(segment.local_document_count()).unwrap_or(usize::MAX);
         if local_documents == 0 {
             continue;
         }
+        let mut prefetched = match first_rounds.as_mut() {
+            Some(rounds) => Some(rounds.next().ok_or_else(|| {
+                Error::invariant("Search-LSM text first round missing for a segment")
+            })?),
+            None => None,
+        };
         // Asking every segment for its complete match set made a `LIMIT 10`
         // query materialise hundreds of thousands of hits per segment. Scores
         // come from reconciled global statistics, so they are comparable across
@@ -2946,81 +3172,26 @@ async fn search_text_generation(
             .min(segment_ceiling)
             .max(1);
         loop {
-            let searched = match &segment.reader {
-                // Block-max / MaxScore over this segment's own blocks: the
-                // same local top-`segment_limit` as the exhaustive scorer,
-                // without reading the posting blocks that cannot reach it.
-                OpenedTextReader::V4(reader) => reader
-                    .search_query_segment_block_max_exact(
+            let round = match prefetched.take() {
+                Some(round) => round,
+                None => {
+                    text_segment_round(
+                        generation,
+                        segment,
+                        index_name,
                         expanded,
                         global,
                         segment_limit,
                         canonical_groups,
                     )
                     .await
-                    .map(|result| {
-                        if result.applied_filter_groups != canonical_groups.len()
-                            && !(result.hits.is_empty() && result.applied_filter_groups == 0)
-                        {
-                            return None;
-                        }
-                        Some(
-                            result
-                                .hits
-                                .into_iter()
-                                .map(|hit| TextCandidate {
-                                    node_id: hit.node_id,
-                                    version: TextCandidateVersion::Versioned {
-                                        lsn: hit.lsn,
-                                        fingerprint: hit.payload_fingerprint,
-                                    },
-                                    score: hit.score,
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    }),
-                // Filter groups never reach a V3 base: it advertises no
-                // filter property, so a filtered query was refused above.
-                OpenedTextReader::V3Base(reader) if canonical_groups.is_empty() => reader
-                    .search_query_global(expanded, global, segment_limit)
-                    .await
-                    .map(|hits| {
-                        Some(
-                            hits.into_iter()
-                                .map(|(node_id, score)| TextCandidate {
-                                    node_id,
-                                    version: TextCandidateVersion::V3Base,
-                                    score,
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    }),
-                OpenedTextReader::V3Base(_) => Ok(None),
-            };
-            let candidates = match searched {
-                Ok(Some(candidates)) => candidates,
-                Ok(None) => return Ok(ActiveSearch::Unavailable),
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    tracing::warn!(
-                        index = index_name,
-                        segment = %segment.segment.sst_id,
-                        error = %error,
-                        "Search-LSM text segment query failed; falling back atomically"
-                    );
-                    return Ok(ActiveSearch::Unavailable);
                 }
-                Err(error) => return Err(error),
+            };
+            let Some((candidates_len, accepted)) = round? else {
+                return Ok(ActiveSearch::Unavailable);
             };
             let matching_exhausted =
-                local_documents <= segment_limit || candidates.len() < segment_limit;
-            let accepted = match reconcile_text_candidates(generation, &candidates).await {
-                Ok(Some(accepted)) => accepted,
-                Ok(None) => return Ok(ActiveSearch::Unavailable),
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    return Ok(ActiveSearch::Unavailable);
-                }
-                Err(error) => return Err(error),
-            };
+                local_documents <= segment_limit || candidates_len < segment_limit;
             let accepted_len = accepted.len();
             // Re-pushing a superset is safe: the heap deduplicates by node id.
             for candidate in accepted {
@@ -5178,5 +5349,143 @@ mod text_open_tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         crate::warm::set_yield_enabled_for_tests(None);
         crate::warm::set_max_defer_for_tests(None);
+    }
+
+    // 3.6 fcold: the segments of a generation are scored concurrently,
+    // with the serial loop's answers.
+    #[tokio::test]
+    async fn concurrent_segment_scoring_matches_serial_and_overlaps_reads() {
+        let _serial = crate::cold_path::TEST_SERIAL.lock().await;
+        const SEGMENTS: usize = 8;
+        let latency = Duration::from_millis(30);
+        let mut costs = Vec::new();
+        let mut results = Vec::new();
+        let before = crate::cold_path::stats();
+        for (round, concurrent) in [false, true].into_iter().enumerate() {
+            crate::cold_path::set_text_segment_search_concurrent_for_tests(Some(concurrent));
+            let store = SlowStore::new(latency);
+            let fixture =
+                build_fixture(store.clone(), &format!("fcold-score-{round}"), SEGMENTS).await;
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            let ActiveSearch::Ready(generation) = open_mode(&snapshot, FANOUT).await else {
+                panic!("generation must open");
+            };
+            // Statistics first (shared by both modes), then only scoring is
+            // measured: a top-10 over every segment.
+            let query = crate::text::parse_query("alpha common0");
+            let expanded = globally_expanded_text_query(&generation, &query)
+                .await
+                .unwrap()
+                .unwrap();
+            let global = global_text_stats(&generation, &expanded)
+                .await
+                .unwrap()
+                .unwrap();
+            store.reset();
+            let started = std::time::Instant::now();
+            let hits =
+                search_text_generation(&generation, INDEX, &expanded, &global, Some(10), &[])
+                    .await
+                    .unwrap();
+            let elapsed = started.elapsed();
+            let ActiveSearch::Ready(hits) = hits else {
+                panic!("the generation serves the search");
+            };
+            assert!(!hits.is_empty());
+            costs.push((
+                elapsed.as_secs_f64() / latency.as_secs_f64(),
+                store.gets.load(AtomicOrdering::SeqCst),
+                store.max_in_flight.load(AtomicOrdering::SeqCst),
+            ));
+            // Every query and k through the public path, both modes.
+            let mut all = vec![Some(hits)];
+            all.extend(answers(&snapshot, FANOUT, None).await);
+            for text in QUERIES {
+                let query = crate::text::parse_query(text);
+                for k in [Some(2), Some(10), Some(1_000)] {
+                    all.push(
+                        TEST_TEXT_OPEN
+                            .scope(
+                                (FANOUT, None),
+                                snapshot.text_search(INDEX, "Doc", &query, k),
+                            )
+                            .await
+                            .unwrap(),
+                    );
+                }
+            }
+            results.push(all);
+        }
+        crate::cold_path::set_text_segment_search_concurrent_for_tests(None);
+        let after = crate::cold_path::stats();
+        assert_eq!(
+            results[0], results[1],
+            "concurrent scoring changes no answer"
+        );
+        let ((serial_rounds, serial_gets, serial_peak), (rounds, gets, peak)) =
+            (costs[0], costs[1]);
+        eprintln!(
+            "text scoring: serial {serial_rounds:.1} rounds {serial_gets} GETs peak {serial_peak}; \
+             concurrent {rounds:.1} rounds {gets} GETs peak {peak}"
+        );
+        assert!(gets <= serial_gets, "no extra requests");
+        assert!(peak > serial_peak, "segments overlap");
+        assert!(
+            rounds * 2.0 <= serial_rounds,
+            "serial {serial_rounds:.1} rounds, concurrent {rounds:.1}"
+        );
+        assert!(after.text_search_concurrent > before.text_search_concurrent);
+        assert!(after.text_search_serial > before.text_search_serial);
+    }
+
+    // 3.6 fcold: a published-state pass warms only the segments the
+    // previous snapshot did not have, and leaves their readers cached.
+    #[tokio::test]
+    async fn published_warm_opens_only_new_segments() {
+        let fixture = build_fixture(Arc::new(InMemory::new()), "fcold-published", 4).await;
+        let cache = crate::cache::SstCache::new(1 << 24);
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let newest = fixture
+            .loaded
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.index_name == INDEX)
+            .unwrap()
+            .segments
+            .last()
+            .unwrap()
+            .sst_id;
+        let all = crate::read::warm_published::manifest_sst_ids(&fixture.loaded.manifest);
+        let mut known = all.clone();
+        known.remove(&newest);
+        let snapshot = Snapshot::new(
+            fixture.loaded,
+            &view,
+            fixture.store.clone(),
+            fixture.paths.clone(),
+        )
+        .with_cache(cache.clone());
+        // Nothing new: nothing read.
+        let nothing = snapshot.prefetch_published_metadata(&all).await.unwrap();
+        assert!(nothing.is_empty(), "{nothing:?}");
+        let summary = snapshot.prefetch_published_metadata(&known).await.unwrap();
+        assert_eq!(summary.text_segments, 1, "{summary:?}");
+        assert_eq!((summary.node_ssts, summary.edge_ssts), (0, 0));
+        if crate::range_cache::shared_range_cache_snapshot().is_some() {
+            assert!(summary.bulk_bytes > 0, "{summary:?}");
+        }
+        // The next statement finds every reader cached, the new one included.
+        let before = crate::warm::stats();
+        let ActiveSearch::Ready(generation) = open_mode(&snapshot, CACHED).await else {
+            panic!("open");
+        };
+        let after = crate::warm::stats();
+        assert_eq!(generation.segments.len(), 4);
+        assert!(after.text_reader_hits >= before.text_reader_hits + 4);
     }
 }

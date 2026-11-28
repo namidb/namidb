@@ -120,9 +120,13 @@ pub use overlap_prefix_read::NodeScanCursor;
 #[path = "schema_listing.rs"]
 mod schema_listing;
 pub use schema_listing::{schema_listing_stats, ListedName, NameLiveness};
+#[path = "cold_lookup.rs"]
+mod cold_lookup;
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 #[path = "search_lsm_read.rs"]
 mod search_lsm_read;
+#[path = "warm_published.rs"]
+pub mod warm_published;
 // 3.6 r
 #[path = "ordered_prefix_read.rs"]
 mod ordered_prefix_read;
@@ -3367,79 +3371,19 @@ impl<'mt> Snapshot<'mt> {
             // SST sidecar pass: bincode-decode each `(value → NodeId)` map and
             // retain every claimant. Confirmation below resolves tombstones,
             // renames, relabels, and cross-SST last-write-wins by id.
-            let mut sidecars_available = true;
-            for sidecar in sidecars {
-                match sidecar {
-                    StringPropertySidecar::Unique(sidecar_desc) => {
-                        let absolute = format!(
-                            "{}/{}",
-                            self.paths.namespace_prefix().as_ref(),
-                            sidecar_desc.path
-                        );
-                        let map = match self
-                            .probe_unique_property_sidecar(
-                                sidecar_desc,
-                                &absolute,
-                                &[value.to_string()],
-                            )
-                            .await
-                        {
-                            Ok(map) => map,
-                            Err(error) if optional_accelerator_fallback(&error) => {
-                                tracing::warn!(
-                                    path = %sidecar_desc.path,
-                                    error = %error,
-                                    "unique property accelerator unavailable; falling back to exact label scan"
-                                );
-                                sidecars_available = false;
-                                break;
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        if let Some(id_bytes) = map.get(value) {
-                            candidates.insert(NodeId::from_uuid(Uuid::from_bytes(*id_bytes)));
-                        }
-                    }
-                    StringPropertySidecar::Equality(sidecar_desc) => {
-                        let absolute = format!(
-                            "{}/{}",
-                            self.paths.namespace_prefix().as_ref(),
-                            sidecar_desc.path
-                        );
-                        let probe = equality_sidecar_key(
-                            sidecar_desc.key_encoding,
-                            &Value::Str(value.to_string()),
-                        )
-                        .expect("String sidecar compatibility checked during coverage");
-                        let map = match self
-                            .probe_equality_property_sidecar(
-                                sidecar_desc,
-                                &absolute,
-                                std::slice::from_ref(&probe),
-                            )
-                            .await
-                        {
-                            Ok(map) => map,
-                            Err(error) if optional_accelerator_fallback(&error) => {
-                                tracing::warn!(
-                                    path = %sidecar_desc.path,
-                                    error = %error,
-                                    "equality property accelerator unavailable; falling back to exact label scan"
-                                );
-                                sidecars_available = false;
-                                break;
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        if let Some(ids) = map.get(&probe) {
-                            candidates.extend(
-                                ids.iter()
-                                    .map(|id| NodeId::from_uuid(Uuid::from_bytes(*id))),
-                            );
-                        }
-                    }
+            // SST sidecar probes run concurrently and are consumed in SST
+            // order (see `cold_lookup`); `None` is the serial loop's first
+            // unavailable sidecar.
+            let sidecars_available = match self
+                .probe_string_sidecars_for_value(&sidecars, value)
+                .await?
+            {
+                Some(ids) => {
+                    candidates.extend(ids);
+                    true
                 }
-            }
+                None => false,
+            };
 
             if sidecars_available {
                 crate::route_telemetry::record_property(true);
@@ -3449,8 +3393,8 @@ impl<'mt> Snapshot<'mt> {
                 // NodeId, rather than depending on manifest/SST iteration
                 // order.
                 let mut confirmed: Option<NodeView> = None;
-                for id in candidates {
-                    let Some(view) = self.lookup_node(label, id).await? else {
+                for view in self.lookup_candidates_in_order(label, candidates).await? {
+                    let Some(view) = view else {
                         continue;
                     };
                     if !matches!(view.properties.get(property),
@@ -3616,78 +3560,25 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        for sidecar in sidecars.unwrap_or_default() {
-            match sidecar {
-                StringPropertySidecar::Unique(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let index = match self
-                        .probe_unique_property_sidecar(sidecar, &absolute, values)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "unique property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return self.batch_unique_from_scan(label, property, values, views);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        if let Some(id) = index.get(value) {
-                            ids_out.insert(NodeId::from_uuid(Uuid::from_bytes(*id)));
-                        }
-                    }
-                }
-                StringPropertySidecar::Equality(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let probes: Vec<String> = values
-                        .iter()
-                        .map(|value| {
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage")
-                        })
-                        .collect();
-                    let index = match self
-                        .probe_equality_property_sidecar(sidecar, &absolute, &probes)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "equality property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return self.batch_unique_from_scan(label, property, values, views);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        let probe =
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage");
-                        if let Some(ids) = index.get(&probe) {
-                            ids_out.extend(
-                                ids.iter()
-                                    .map(|id| NodeId::from_uuid(Uuid::from_bytes(*id))),
-                            );
-                        }
-                    }
+        // Sidecar probes run concurrently, consumed in SST order (see
+        // `cold_lookup`); the first unavailable one sends the batch to its
+        // exact scan, as the serial loop did.
+        let probed = self
+            .probe_string_sidecars_for_values(
+                &sidecars.unwrap_or_default(),
+                values,
+                "one exact batch label scan",
+            )
+            .await?;
+        let Some(per_sidecar) = probed else {
+            crate::route_telemetry::record_property(false);
+            let views = self.scan_label(label).await?;
+            return self.batch_unique_from_scan(label, property, values, views);
+        };
+        for found in per_sidecar {
+            for (value, ids) in found {
+                if let Some(ids_out) = candidates.get_mut(&value) {
+                    ids_out.extend(ids);
                 }
             }
         }
@@ -3969,83 +3860,25 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        for sidecar in sidecars.unwrap_or_default() {
-            match sidecar {
-                StringPropertySidecar::Unique(sidecar) => {
-                    // A legacy label-scoped unique map: at most one holder
-                    // per value from that generation — still a valid
-                    // candidate source (the property was unique when the
-                    // SST was written); newer duplicates live in newer
-                    // generations or the memtable.
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let index = match self
-                        .probe_unique_property_sidecar(sidecar, &absolute, values)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "unique property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return Ok(Self::group_multi_from_scan(property, values, views));
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        if let Some(id) = index.get(value) {
-                            ids_out.insert(NodeId::from_uuid(Uuid::from_bytes(*id)));
-                        }
-                    }
-                }
-                StringPropertySidecar::Equality(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let probes: Vec<String> = values
-                        .iter()
-                        .map(|value| {
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage")
-                        })
-                        .collect();
-                    let index = match self
-                        .probe_equality_property_sidecar(sidecar, &absolute, &probes)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "equality property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return Ok(Self::group_multi_from_scan(property, values, views));
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        let probe =
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage");
-                        if let Some(ids) = index.get(&probe) {
-                            ids_out.extend(
-                                ids.iter()
-                                    .map(|id| NodeId::from_uuid(Uuid::from_bytes(*id))),
-                            );
-                        }
-                    }
+        // Sidecar probes run concurrently, consumed in SST order (see
+        // `cold_lookup`); the first unavailable one sends the batch to its
+        // exact scan, as the serial loop did.
+        let probed = self
+            .probe_string_sidecars_for_values(
+                &sidecars.unwrap_or_default(),
+                values,
+                "one exact batch label scan",
+            )
+            .await?;
+        let Some(per_sidecar) = probed else {
+            crate::route_telemetry::record_property(false);
+            let views = self.scan_label(label).await?;
+            return Ok(Self::group_multi_from_scan(property, values, views));
+        };
+        for found in per_sidecar {
+            for (value, ids) in found {
+                if let Some(ids_out) = candidates.get_mut(&value) {
+                    ids_out.extend(ids);
                 }
             }
         }
@@ -4251,53 +4084,33 @@ impl<'mt> Snapshot<'mt> {
                 candidates.insert(*id);
             }
         }
-        for idx in &sst_idxs {
-            let desc = &self.manifest.manifest.ssts[*idx];
-            let sidecar_desc = desc
-                .equality_property_indices
-                .iter()
-                .find(|d| d.property == property && d.mixed_type_complete)
-                .expect("all_have_sidecar guard");
-            let absolute = format!(
-                "{}/{}",
-                self.paths.namespace_prefix().as_ref(),
-                sidecar_desc.path
-            );
-            let probe =
-                equality_sidecar_key(sidecar_desc.key_encoding, &Value::Str(value.to_string()))
-                    .expect("String values are supported by every equality encoding");
-            let map = match self
-                .probe_equality_property_sidecar(
-                    sidecar_desc,
-                    &absolute,
-                    std::slice::from_ref(&probe),
-                )
-                .await
-            {
-                Ok(map) => map,
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    tracing::warn!(
-                        path = %sidecar_desc.path,
-                        error = %error,
-                        "equality property accelerator unavailable; falling back to exact label scan"
-                    );
-                    let all_nodes = self.scan_label(label).await?;
-                    return Ok(all_nodes
-                        .into_iter()
-                        .filter(|view| {
-                            matches!(view.properties.get(property),
-                                Some(namidb_core::Value::Str(current)) if current == value)
-                        })
-                        .collect());
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some(ids) = map.get(&probe) {
-                for id_bytes in ids {
-                    candidates.insert(namidb_core::id::NodeId::from_uuid(Uuid::from_bytes(
-                        *id_bytes,
-                    )));
-                }
+        // Sidecar probes run concurrently, consumed in SST order (see
+        // `cold_lookup`); an unavailable one sends the lookup to the exact
+        // label scan, as the serial loop did.
+        let sidecar_descs = sst_idxs
+            .iter()
+            .map(|idx| {
+                self.manifest.manifest.ssts[*idx]
+                    .equality_property_indices
+                    .iter()
+                    .find(|d| d.property == property && d.mixed_type_complete)
+                    .expect("all_have_sidecar guard")
+            })
+            .collect::<Vec<_>>();
+        match self
+            .probe_equality_sidecars_for_value(&sidecar_descs, value)
+            .await?
+        {
+            Some(ids) => candidates.extend(ids),
+            None => {
+                let all_nodes = self.scan_label(label).await?;
+                return Ok(all_nodes
+                    .into_iter()
+                    .filter(|view| {
+                        matches!(view.properties.get(property),
+                            Some(namidb_core::Value::Str(current)) if current == value)
+                    })
+                    .collect());
             }
         }
 
@@ -11589,12 +11402,27 @@ impl<'mt> Snapshot<'mt> {
         let warm_before = crate::warm::stats();
         let (vector_code_bytes, (text_meta_bytes, text_head_bytes)) =
             crate::warm::background_scope(async {
+                // Full-text metadata first (`NAMIDB_WARM_TEXT_FIRST`, 3.6):
+                // every full-text statement reads it before its first
+                // posting, and it is far smaller than a vector base's codes,
+                // which used to delay it by the whole code warm-up.
+                #[cfg(feature = "text-index")]
+                let text_first = crate::cold_path::warm_text_first();
+                #[cfg(feature = "text-index")]
+                let early_text = if text_first {
+                    Some(self.prefetch_text_metadata(&text_segments).await?)
+                } else {
+                    None
+                };
                 #[cfg(feature = "vector-index")]
                 let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
                 #[cfg(not(feature = "vector-index"))]
                 let vector_code_bytes = 0;
                 #[cfg(feature = "text-index")]
-                let text = self.prefetch_text_metadata(&text_segments).await?;
+                let text = match early_text {
+                    Some(text) => text,
+                    None => self.prefetch_text_metadata(&text_segments).await?,
+                };
                 #[cfg(not(feature = "text-index"))]
                 let text = (0, 0);
                 Ok::<_, Error>((vector_code_bytes, text))

@@ -159,6 +159,7 @@ pub struct AdmittedRead(());
 impl AdmittedRead {
     pub fn enter() -> Self {
         ADMITTED_READS.fetch_add(1, Ordering::Relaxed);
+        crate::store_keepalive::note_foreground(); // 3.6 fcold
         Self(())
     }
 }
