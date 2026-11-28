@@ -23,6 +23,8 @@ pub mod compact;
 pub mod error;
 pub mod fence;
 pub mod flush;
+// 3.6 p2
+pub mod follower;
 pub mod format;
 pub mod ingest;
 pub mod janitor;
@@ -153,6 +155,12 @@ pub use read::{
     set_equality_sidecar_probe_concurrency_for_tests, PostingBound,
 };
 pub use reader::ReaderSession;
+// 3.6 p2
+pub use follower::{
+    follower_counters, ApplyStats, Follower, FollowerCountersSnapshot, FollowerOptions,
+    RefreshOutcome, RefreshRoute,
+};
+pub use manifest::newer_pointer_counts;
 pub use recovery::{
     recover_memtable, recover_memtable_with_snapshot, write_memtable_snapshot,
     MemtableSnapshotEntry, MemtableSnapshotFile, RecoveredMemtable, WalEntry, WalOp,

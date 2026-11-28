@@ -20,6 +20,13 @@
 //! version nobody pinned can be gone), so an idle reader cannot hold back the
 //! writer's cleanup indefinitely.
 //!
+//! A refresh checks the head with HEAD requests only
+//! ([`ManifestStore::newer_pointer`], no LIST of the pointer family) and,
+//! when the new manifest's WAL tail extends the one already replayed, forks
+//! the memtable and applies only the difference (the
+//! [`crate::follower`] core). [`crate::Follower`] is the long-lived form whose
+//! reads never wait for a refresh.
+//!
 //! Writer-local caches (node views, adjacency, property-index generations,
 //! exact counts) are left off. They are keyed by the writer's own
 //! generations, and a reader that refreshes would serve stale rows from
@@ -34,11 +41,11 @@ use tracing::{debug, warn};
 
 use crate::cache::SstCache;
 use crate::error::{Error, Result};
+use crate::follower::{apply_full, apply_version, find_head, record_refresh, Applied, RefreshRoute};
 use crate::manifest::{LoadedManifest, ManifestStore};
 use crate::paths::NamespacePaths;
 use crate::pin::{RetentionPin, DEFAULT_PIN_TTL};
 use crate::read::{OwnedSnapshot, RangedMode, DEFAULT_RANGED_THRESHOLD_BYTES};
-use crate::recovery::recover_memtable_with_snapshot;
 use crate::wal::WalStore;
 
 /// How many times a load re-reads the manifest when an object it references
@@ -58,6 +65,9 @@ pub struct ReaderSession {
     wal_store: WalStore,
     cache: Option<SstCache>,
     current: Arc<OwnedSnapshot>,
+    /// What `current` was built from, the base of the next incremental
+    /// refresh.
+    applied: Applied,
     pin: Option<RetentionPin>,
     /// Versions a refresh moved past while a read still held their snapshot.
     /// Each pin is released once its snapshot has no other holder.
@@ -67,6 +77,9 @@ pub struct ReaderSession {
     /// [`Self::release`] dropped the leases; the next read reloads with a
     /// fresh one rather than serve files nothing protects.
     released: bool,
+    /// When the served pointer's e-tag was last compared with the one
+    /// loaded (a namespace dropped and recreated under the same name).
+    identity_checked_at: Instant,
 }
 
 impl ReaderSession {
@@ -81,18 +94,21 @@ impl ReaderSession {
         let manifest_store = ManifestStore::new(store.clone(), paths.clone());
         let wal_store = WalStore::new(store, paths);
         // A missing pointer means the namespace does not exist; that is not a
-        // race, so it is never retried.
-        let head = manifest_store.load_current().await?;
-        let (current, pin) = load(&manifest_store, &wal_store, &cache, head).await?;
+        // race, so it is never retried. The first load takes the advisory
+        // route (two dependent round trips, no LIST) when it can.
+        let head = manifest_store.load_current_fast().await?;
+        let (current, pin, applied) = load(&manifest_store, &wal_store, &cache, None, head).await?;
         Ok(Self {
             manifest_store,
             wal_store,
             cache,
             current,
+            applied,
             pin,
             retired: Vec::new(),
             checked_at: Instant::now(),
             released: false,
+            identity_checked_at: Instant::now(),
         })
     }
 
@@ -115,16 +131,30 @@ impl ReaderSession {
     /// Cancel-safe: dropped part way, it leaves the session on the version
     /// it had and releases a lease the load already took.
     pub async fn refresh(&mut self) -> Result<bool> {
-        let head = self.manifest_store.load_current().await?;
-        let advanced = head.manifest.version != self.manifest_version();
+        let identity_due = self.released
+            || self.identity_checked_at.elapsed() >= crate::follower::DEFAULT_IDENTITY_CHECK_INTERVAL;
+        let (head, reset) = find_head(&self.manifest_store, &self.applied.manifest, identity_due).await?;
+        let advanced = head.is_some();
         if advanced || self.released {
-            let (current, pin) =
-                load(&self.manifest_store, &self.wal_store, &self.cache, head).await?;
+            let head = head.unwrap_or_else(|| self.applied.manifest.clone());
+            // After a release the files of the served version are not known
+            // to exist, and a replaced namespace shares nothing: replay in
+            // full. Otherwise apply only the WAL difference.
+            let prev = (!self.released && !reset).then_some(&self.applied);
+            let (current, pin, applied) =
+                load(&self.manifest_store, &self.wal_store, &self.cache, prev, head).await?;
             let old = std::mem::replace(&mut self.current, current);
+            self.applied = applied;
             if let Some(old_pin) = std::mem::replace(&mut self.pin, pin) {
                 self.retired.push((old, old_pin));
             }
             self.released = false;
+            if reset {
+                crate::follower::record_identity_reset();
+            }
+        }
+        if identity_due {
+            self.identity_checked_at = Instant::now();
         }
         self.checked_at = Instant::now();
         self.renew_pins().await;
@@ -199,21 +229,25 @@ impl ReaderSession {
     }
 }
 
+type Loaded = (Arc<OwnedSnapshot>, Option<RetentionPin>, Applied);
+
 async fn load(
     manifest_store: &ManifestStore,
     wal_store: &WalStore,
     cache: &Option<SstCache>,
+    mut prev: Option<&Applied>,
     mut current: LoadedManifest,
-) -> Result<(Arc<OwnedSnapshot>, Option<RetentionPin>)> {
+) -> Result<Loaded> {
     let mut attempt = 1;
     loop {
         let version = current.manifest.version;
-        match load_version(manifest_store, wal_store, cache, current).await {
+        match load_version(manifest_store, wal_store, cache, prev, current).await {
             Err(Error::ObjectStore(object_store::Error::NotFound { .. }))
                 if attempt < LOAD_ATTEMPTS =>
             {
                 debug!(version, attempt, "reader load raced a sweep; reloading");
                 attempt += 1;
+                prev = None;
                 current = manifest_store.load_current().await?;
             }
             other => return other,
@@ -225,8 +259,9 @@ async fn load_version(
     manifest_store: &ManifestStore,
     wal_store: &WalStore,
     cache: &Option<SstCache>,
+    prev: Option<&Applied>,
     current: LoadedManifest,
-) -> Result<(Arc<OwnedSnapshot>, Option<RetentionPin>)> {
+) -> Result<Loaded> {
     let store = manifest_store.store().clone();
     let paths = manifest_store.paths();
     let version = current.manifest.version;
@@ -244,10 +279,15 @@ async fn load_version(
     // this version's closure.
     let recovered = async {
         store.head(&paths.manifest_version(version)).await?;
-        recover_memtable_with_snapshot(&current.manifest, wal_store, Some(&store)).await
+        match prev {
+            Some(prev) => apply_version(Some(prev), current, wal_store, &store).await,
+            None => apply_full(current, wal_store, &store)
+                .await
+                .map(|(applied, stats)| (applied, RefreshRoute::Full, stats)),
+        }
     }
     .await;
-    let recovered = match recovered {
+    let (applied, route, stats) = match recovered {
         Ok(r) => r,
         Err(e) => {
             if let Some(pin) = pin.0.take() {
@@ -256,9 +296,10 @@ async fn load_version(
             return Err(e);
         }
     };
+    record_refresh(route, &stats);
     let snapshot = OwnedSnapshot {
-        manifest: current,
-        memtable: Arc::new(recovered.memtable.snapshot_view()),
+        manifest: applied.manifest.clone(),
+        memtable: Arc::new(applied.memtable.snapshot_view()),
         store,
         paths: paths.clone(),
         cache: cache.clone(),
@@ -271,7 +312,7 @@ async fn load_version(
         exact_node_counts: None,
         memtable_claimant_cell: None,
     };
-    Ok((Arc::new(snapshot), pin.0.take()))
+    Ok((Arc::new(snapshot), pin.0.take(), applied))
 }
 
 /// The pin of a load in progress. A load dropped part way (a read that
