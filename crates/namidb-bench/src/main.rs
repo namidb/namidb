@@ -281,6 +281,10 @@ enum Cmd {
         clusters: usize,
         #[arg(short = 'S', long, default_value_t = 42)]
         seed: u64,
+        /// Restrict searches to this many rows per thousand (member probe
+        /// vs exhaustive member scan); 0 is off.
+        #[arg(long, default_value_t = 0)]
+        member_permille: u32,
     },
     /// Gate V5/FT3, incremental VG6/FT4 and paged forward/inverse graph SSTs.
     ///
@@ -820,6 +824,7 @@ async fn main() -> Result<()> {
             synthetic,
             clusters,
             seed,
+            member_permille,
         } => {
             let epsilons = epsilons
                 .split(',')
@@ -849,6 +854,7 @@ async fn main() -> Result<()> {
                 synthetic,
                 clusters,
                 seed,
+                member_permille,
             })
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);

@@ -797,6 +797,7 @@ async fn run_vector_metric(
         nprobe: config.nprobe.min(page_count).max(1),
         max_nprobe: config.max_nprobe.min(page_count).max(1),
         rerank_factor: config.rerank_factor,
+        ..VectorV5SearchOptions::default()
     };
 
     let mut query_vectors = Vec::with_capacity(config.queries);
