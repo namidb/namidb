@@ -771,16 +771,19 @@ impl HttpHost for crate::AppState {
         // a definite outcome even if the client leaves mid-commit.
         let cancel_flag = namidb_storage::cancel::current_cancel_flag();
         let state = self.clone();
+        // 3.6 fw2 + fcy: each batch is its own transaction under the
+        // engine write timeout.
+        let write_timeout = state.write_timeout;
         let section = tokio::spawn(async move {
             match cancel_flag {
                 Some(flag) => {
                     namidb_storage::cancel::with_cancel_flag(
                         flag,
-                        crate::run_write_section(state, plan, params, writer),
+                        crate::run_write_section(state, plan, params, writer, write_timeout),
                     )
                     .await
                 }
-                None => crate::run_write_section(state, plan, params, writer).await,
+                None => crate::run_write_section(state, plan, params, writer, write_timeout).await,
             }
         });
         match section.await {
@@ -850,16 +853,19 @@ impl HttpHost for MultiHost<'_> {
         let cancel_flag = namidb_storage::cancel::current_cancel_flag();
         let ns = Arc::clone(self.ns);
         let shared = self.shared.clone();
+        // 3.6 fw2 + fcy: each batch is its own transaction under the
+        // engine write timeout.
+        let write_timeout = shared.write_timeout;
         let section = tokio::spawn(async move {
             match cancel_flag {
                 Some(flag) => {
                     namidb_storage::cancel::with_cancel_flag(
                         flag,
-                        crate::run_write_section_multi(ns, shared, plan, params, writer),
+                        crate::run_write_section_multi(ns, shared, plan, params, writer, write_timeout),
                     )
                     .await
                 }
-                None => crate::run_write_section_multi(ns, shared, plan, params, writer).await,
+                None => crate::run_write_section_multi(ns, shared, plan, params, writer, write_timeout).await,
             }
         });
         match section.await {

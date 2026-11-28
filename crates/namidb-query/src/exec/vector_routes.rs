@@ -325,6 +325,7 @@ pub(crate) fn record_route(route: Route, rounds: usize) {
 
 /// One `batch_lookup_nodes` call of `ids` nodes made to hydrate (or
 /// re-score) index hits.
+#[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub(crate) fn record_hydrate_call(ids: usize) {
     HYDRATE_CALLS.fetch_add(1, Ordering::Relaxed);
     HYDRATE_IDS.fetch_add(ids as u64, Ordering::Relaxed);
@@ -334,6 +335,7 @@ pub(crate) fn record_hydrate_call(ids: usize) {
 
 /// A search on an int8-described index whose scores were already exact
 /// skipped its re-score hydration.
+#[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub(crate) fn record_rescore_skipped() {
     RESCORE_SKIPPED.fetch_add(1, Ordering::Relaxed);
 }
@@ -458,6 +460,7 @@ pub fn thread_counts() -> ThreadRouteCounts {
 /// Smallest widening step of the filtered vector search (x8, x32, x128,
 /// x512) that reaches `sized`, with the number of rounds left from it
 /// (so the x512 ceiling of the widening loop still holds).
+#[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub(crate) fn first_blind_step_at_least(sized: usize) -> (usize, usize) {
     const STEPS: [usize; 4] = [8, 32, 128, 512];
     for (position, step) in STEPS.iter().enumerate() {

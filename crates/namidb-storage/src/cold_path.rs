@@ -159,6 +159,10 @@ static PUBLISHED_VECTOR_BASES: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_FAILED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(
+    not(any(feature = "text-index", feature = "vector-index")),
+    allow(dead_code)
+)]
 pub(crate) fn note_text_segment_search(concurrent: bool) {
     if concurrent {
         TEXT_SEARCH_CONCURRENT.fetch_add(1, Ordering::Relaxed);

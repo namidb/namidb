@@ -138,6 +138,7 @@ fn key_columns(expr: &Expression, alias: &str, cols: &mut BTreeSet<String>) -> b
         | ExpressionKind::ListComprehension(_)
         | ExpressionKind::Exists(_)
         | ExpressionKind::ExistsSubquery(_)
+        | ExpressionKind::Subquery(_)
         | ExpressionKind::PatternComprehension(_)
         | ExpressionKind::Star => false,
     }

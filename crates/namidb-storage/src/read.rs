@@ -14355,20 +14355,6 @@ enum StringPropertySidecar<'a> {
     Equality(&'a EqualityIndexDescriptor),
 }
 
-/// One SST's String-property sidecar probe result, tagged with the sidecar it
-/// came from (3.6 fw1: produced concurrently by
-/// [`Snapshot::probe_string_sidecar`] through [`crate::sidecar_fanout`]).
-enum StringSidecarProbe<'a> {
-    Unique(
-        &'a UniquePropertyIndexDescriptor,
-        Result<Arc<crate::cache::UniquePropertySidecar>>,
-    ),
-    Equality(
-        &'a EqualityIndexDescriptor,
-        Result<Arc<crate::cache::EqualityPropertySidecar>>,
-    ),
-}
-
 impl Snapshot<'_> {
     /// Whether every node SST that can hold `label` carries a String sidecar
     /// for `property`, so [`Self::batch_lookup_nodes_by_property`] answers by
@@ -14383,48 +14369,6 @@ impl Snapshot<'_> {
                 string_property_sidecar(&self.manifest.manifest.ssts[idx], label, property)
                     .is_some()
             })
-    }
-
-    /// Probe one SST's String-property sidecar for `values` (the unique map
-    /// or the equality postings, whichever the SST carries).
-    async fn probe_string_sidecar<'s>(
-        &self,
-        sidecar: StringPropertySidecar<'s>,
-        values: &[String],
-    ) -> StringSidecarProbe<'s> {
-        match sidecar {
-            StringPropertySidecar::Unique(descriptor) => {
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    descriptor.path
-                );
-                StringSidecarProbe::Unique(
-                    descriptor,
-                    self.probe_unique_property_sidecar(descriptor, &absolute, values)
-                        .await,
-                )
-            }
-            StringPropertySidecar::Equality(descriptor) => {
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    descriptor.path
-                );
-                let probes: Vec<String> = values
-                    .iter()
-                    .map(|value| {
-                        equality_sidecar_key(descriptor.key_encoding, &Value::Str(value.clone()))
-                            .expect("String sidecar compatibility checked during coverage")
-                    })
-                    .collect();
-                StringSidecarProbe::Equality(
-                    descriptor,
-                    self.probe_equality_property_sidecar(descriptor, &absolute, &probes)
-                        .await,
-                )
-            }
-        }
     }
 }
 

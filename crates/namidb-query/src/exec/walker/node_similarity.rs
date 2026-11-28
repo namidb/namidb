@@ -320,6 +320,8 @@ impl Account {
                 scope: QueryMemoryScope::Query,
                 required_bytes: self.bytes,
                 limit_bytes: self.cap,
+                operator: Some("NodeSimilarity"),
+                rows: None,
             }));
         }
         self.meter.add(bytes)

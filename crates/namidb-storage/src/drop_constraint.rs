@@ -141,6 +141,8 @@ impl WriterSession {
         target: DropConstraintTarget<'_>,
         if_exists: bool,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let schema = &self.current.manifest.schema;
         let by_name = target.name.map(|name| resolve_by_name(schema, name));

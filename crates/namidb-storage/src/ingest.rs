@@ -4490,6 +4490,8 @@ impl WriterSession {
         property: &str,
         if_not_exists: bool,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if crate::parallel_edges::is_reserved_property(property) {
             return Err(Error::precondition(format!(
@@ -4538,6 +4540,8 @@ impl WriterSession {
     /// relationship index has that name (the caller tries the other kinds).
     /// The sidecars already written stay until their SSTs are compacted.
     pub async fn drop_relationship_index(&mut self, name: &str) -> Result<Option<u64>> {
+        self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if !self
             .current

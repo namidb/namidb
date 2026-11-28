@@ -1500,8 +1500,13 @@ impl ServerBackend {
                 // The shared write section: lock, stage, commit (grouped or
                 // inline), recover; on its own task so a disconnect cannot
                 // cut a commit in flight.
-                let section =
-                    tokio::spawn(crate::run_write_section(state.clone(), plan, params, None));
+                let section = tokio::spawn(crate::run_write_section(
+                    state.clone(),
+                    plan,
+                    params,
+                    None,
+                    state.write_timeout,
+                ));
                 match section.await {
                     Ok(crate::WriteSection::Done { result, stall, .. }) => {
                         if let Some(delay) = stall {

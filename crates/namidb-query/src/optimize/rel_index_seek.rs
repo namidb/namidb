@@ -150,6 +150,8 @@ fn try_seek(
         name: PROC_NAME.to_string(),
         args,
         yield_items: vec![("node_id".to_string(), slot.clone())],
+        limit_hint: None,
+        node_projection: Default::default(),
     };
     let anchor = LogicalPlan::NodeById {
         input: Box::new(procedure),

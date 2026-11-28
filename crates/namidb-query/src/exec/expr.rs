@@ -1978,6 +1978,7 @@ pub(crate) fn collect_free_names<'e>(expr: &'e Expression, out: &mut Vec<&'e str
         }
         ExpressionKind::Exists(_)
         | ExpressionKind::ExistsSubquery(_)
+        | ExpressionKind::Subquery(_)
         | ExpressionKind::PatternComprehension(_)
         | ExpressionKind::Star => false,
     }

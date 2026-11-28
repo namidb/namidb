@@ -87,6 +87,10 @@ pub(crate) struct CypherEnvelope {
     params: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     statements: Option<Vec<StatementItem>>,
+    /// 3.6 fw2: per-request statement timeout (ms); in a list, the default
+    /// of every statement that does not carry its own.
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +102,8 @@ enum StatementItem {
         query: String,
         #[serde(default, alias = "parameters")]
         params: Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
 }
 
@@ -123,6 +129,7 @@ impl CypherEnvelope {
             (Some(query), None) => Ok(Requests::One(CypherRequest {
                 query,
                 params: defaults,
+                timeout_ms: self.timeout_ms,
             })),
             (None, Some(list)) => {
                 if !enabled() {
@@ -154,10 +161,16 @@ impl CypherEnvelope {
                             StatementItem::Text(query) => CypherRequest {
                                 query,
                                 params: defaults.clone(),
+                                timeout_ms: self.timeout_ms,
                             },
-                            StatementItem::Full { query, params } => CypherRequest {
+                            StatementItem::Full {
+                                query,
+                                params,
+                                timeout_ms,
+                            } => CypherRequest {
                                 query,
                                 params: params.unwrap_or_else(|| defaults.clone()),
+                                timeout_ms: timeout_ms.or(self.timeout_ms),
                             },
                         })
                         .collect(),

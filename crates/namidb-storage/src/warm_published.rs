@@ -22,6 +22,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
 use std::sync::Arc;
 
 use futures::StreamExt as _;

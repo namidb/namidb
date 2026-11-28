@@ -3625,7 +3625,7 @@ struct LevelSeed {
     row: Row,
     /// `None`: the source is NULL (an OPTIONAL MATCH above padded it).
     starting: Option<NodeId>,
-    bound_rels: Vec<(String, NodeId, NodeId)>,
+    bound_rels: Vec<EdgeIdentity>,
     existing_target_id: Option<NodeId>,
     bound_target_matches_labels: bool,
     results: Vec<Row>,
