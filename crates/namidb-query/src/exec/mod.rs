@@ -7,6 +7,8 @@
 //! §"API del executor".
 
 pub mod auto_index;
+// 3.6 fmw: concurrent write statements.
+pub mod concurrent;
 pub mod delete_batch;
 pub mod expr;
 pub mod factor;
@@ -20,8 +22,8 @@ pub mod show;
 pub mod text_scoring;
 pub mod value;
 pub mod walker;
-pub mod writer;
 pub(crate) mod write_preseed;
+pub mod writer;
 
 pub use auto_index::{with_auto_index_hints, AutoIndexHints};
 pub use delete_batch::{delete_batch_stats, DeleteBatchStats};
@@ -58,3 +60,5 @@ pub use writer::{
 };
 // 3.6 fw2: progress-reporting write entry points.
 pub use writer::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
+// 3.6 fmw
+pub use writer::execute_write_checked_prepared;
