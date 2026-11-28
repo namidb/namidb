@@ -98,6 +98,10 @@ pub enum Clause {
     /// constraint. Always a variant; intercepted out-of-band by the server via
     /// [`Query::as_create_constraint`] (never lowered).
     CreateConstraint(CreateConstraintClause),
+    /// `DROP CONSTRAINT name [IF EXISTS]` / `DROP CONSTRAINT ON (n:L) ASSERT
+    /// n.p IS UNIQUE` — the undo of `CREATE CONSTRAINT`. Intercepted
+    /// out-of-band via [`Query::as_drop_constraint`] (never lowered).
+    DropConstraint(DropConstraintClause),
     /// `CREATE INDEX … ON …` — schema DDL declaring a secondary (equality)
     /// index. Intercepted via [`Query::as_create_index`].
     CreateIndex(CreateIndexClause),
@@ -137,6 +141,7 @@ impl Clause {
             Clause::DropVectorIndex(c) => c.span,
             Clause::DropFulltextIndex(c) => c.span,
             Clause::CreateConstraint(c) => c.span,
+            Clause::DropConstraint(c) => c.span,
             Clause::CreateIndex(c) => c.span,
             Clause::ShowSchema(c) => c.span,
             Clause::Foreach(c) => c.span,
@@ -206,6 +211,17 @@ impl Query {
     pub fn as_create_constraint(&self) -> Option<&CreateConstraintClause> {
         if self.tail.is_empty() && !self.explain && self.head.clauses.len() == 1 {
             if let Clause::CreateConstraint(c) = &self.head.clauses[0] {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// `DROP CONSTRAINT` interception hook: `Some` only when the DDL is the
+    /// sole statement.
+    pub fn as_drop_constraint(&self) -> Option<&DropConstraintClause> {
+        if self.tail.is_empty() && !self.explain && self.head.clauses.len() == 1 {
+            if let Clause::DropConstraint(c) = &self.head.clauses[0] {
                 return Some(c);
             }
         }
@@ -457,6 +473,22 @@ pub struct CreateConstraintClause {
     pub label: Identifier,
     pub properties: Vec<Identifier>,
     pub if_not_exists: bool,
+    pub span: SourceSpan,
+}
+
+/// `DROP CONSTRAINT name [IF EXISTS]`, or by definition:
+/// `DROP CONSTRAINT [name] [IF EXISTS] ON (n:Label) ASSERT n.p IS UNIQUE`
+/// (also `FOR … REQUIRE …`, and a parenthesized composite list). A standalone
+/// schema command executed out-of-band by the server (see
+/// [`Query::as_drop_constraint`]). `label` is `None` (and `properties` empty)
+/// for the by-name form; with both a name and a target they must agree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DropConstraintClause {
+    pub name: Option<Identifier>,
+    pub label: Option<Identifier>,
+    pub properties: Vec<Identifier>,
+    /// A missing constraint is a no-op success instead of an error.
+    pub if_exists: bool,
     pub span: SourceSpan,
 }
 

@@ -62,6 +62,7 @@ impl fmt::Display for Clause {
             Clause::DropVectorIndex(c) => fmt::Display::fmt(c, f),
             Clause::DropFulltextIndex(c) => fmt::Display::fmt(c, f),
             Clause::CreateConstraint(c) => fmt::Display::fmt(c, f),
+            Clause::DropConstraint(c) => fmt::Display::fmt(c, f),
             Clause::CreateIndex(c) => fmt::Display::fmt(c, f),
             Clause::ShowSchema(c) => fmt::Display::fmt(c, f),
             Clause::Foreach(c) => fmt::Display::fmt(c, f),
@@ -230,6 +231,32 @@ impl fmt::Display for CreateConstraintClause {
         } else {
             write!(f, "FOR (n:{}) REQUIRE ({props}) IS UNIQUE", self.label)
         }
+    }
+}
+
+impl fmt::Display for DropConstraintClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DROP CONSTRAINT")?;
+        if let Some(n) = &self.name {
+            write!(f, " {n}")?;
+        }
+        if self.if_exists {
+            f.write_str(" IF EXISTS")?;
+        }
+        if let Some(label) = &self.label {
+            let props = self
+                .properties
+                .iter()
+                .map(|p| format!("n.{p}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.properties.len() == 1 {
+                write!(f, " FOR (n:{label}) REQUIRE {props} IS UNIQUE")?;
+            } else {
+                write!(f, " FOR (n:{label}) REQUIRE ({props}) IS UNIQUE")?;
+            }
+        }
+        Ok(())
     }
 }
 

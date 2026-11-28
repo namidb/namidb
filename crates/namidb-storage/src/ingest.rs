@@ -84,6 +84,11 @@ use crate::recovery::{
 use crate::search_lsm_flush::SearchSegmentLimit;
 use crate::wal::{WalRecord, WalSegment, WalStore};
 
+// 3.6 fddl: `DROP CONSTRAINT` (field item F1).
+#[path = "drop_constraint.rs"]
+mod drop_constraint;
+pub use drop_constraint::DropConstraintTarget;
+
 /// Default number of commits between automatic memtable snapshots.
 /// Zero disables auto-snapshotting; callers can still drive it manually
 /// via [`WriterSession::write_memtable_snapshot_now`].
