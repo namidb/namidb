@@ -1092,30 +1092,209 @@ impl ManifestStore {
     /// Resolve the current pointer, then read the manifest it points at.
     #[instrument(skip(self), fields(namespace = %self.paths.namespace()))]
     pub async fn load_current(&self) -> Result<LoadedManifest> {
-        let (pointer, pointer_etag, pointer_version) = self.load_pointer().await?;
+        Ok(self.load_current_reported().await?.0)
+    }
 
+    /// [`Self::load_current`] that also reports where the time went (see
+    /// [`LoadReport`]). Resolves the pointer through the LIST of the pointer
+    /// family.
+    pub async fn load_current_reported(&self) -> Result<(LoadedManifest, LoadReport)> {
+        let started = std::time::Instant::now();
+        let (pointer, pointer_etag, pointer_version) = self.load_pointer().await?;
+        let resolve = started.elapsed();
+        record_pointer_resolve(PointerResolveRoute::List);
+
+        let body_started = std::time::Instant::now();
         let manifest_path = Path::from(pointer.manifest_path.clone());
         let manifest_res = self.store.get(&manifest_path).await?;
         let manifest_body = manifest_res.bytes().await?;
-        let manifest: Manifest = serde_json::from_slice(&manifest_body)?;
-        crate::format::ensure_readable(&manifest)?;
-
-        if manifest.version != pointer.version {
-            return Err(Error::Corrupted {
-                path: manifest_path.as_ref().to_string(),
-                detail: format!(
-                    "manifest version {} does not match pointer version {}",
-                    manifest.version, pointer.version
-                ),
-            });
-        }
-
-        Ok(LoadedManifest::new(
+        let body = body_started.elapsed();
+        let parse_started = std::time::Instant::now();
+        let loaded = decode_loaded_manifest(
+            &manifest_path,
+            &manifest_body,
             pointer,
             pointer_etag,
             pointer_version,
-            manifest,
+        )?;
+        Ok((
+            loaded,
+            LoadReport {
+                route: PointerResolveRoute::List,
+                resolve,
+                body,
+                parse: parse_started.elapsed(),
+            },
         ))
+    }
+
+    /// [`Self::load_current`] in two dependent round trips instead of a LIST
+    /// of the pointer family, a forward HEAD and two GETs. For the first load
+    /// of an open (a writer's or a reader's); every later load, and every
+    /// reload after a lost CAS, keeps the LIST route.
+    ///
+    /// 1. GET the advisory `current.json`, which names a pointer version `v`.
+    /// 2. In parallel: HEAD `p<v+1>`, GET `p<v>` and GET the manifest body the
+    ///    advisory names.
+    ///
+    /// When `p<v+1>` does not exist and `p<v>` names the same body, `v` is
+    /// current: the janitor keeps every pointer at or above the version the
+    /// advisory names and the family contiguous up to current, and a HEAD of
+    /// a specific key is read-after-write consistent on every supported store
+    /// (S3, GCS, Azure, R2, MinIO, local, memory). An advisory one or more
+    /// versions behind (its PUT is deferred after commits) is followed by the
+    /// forward probe. Anything else (no advisory, an unreadable one, a pointer
+    /// it names that does not exist, as in a legacy namespace whose
+    /// `current.json` is the only pointer) falls back to [`Self::load_current`].
+    /// `NAMIDB_POINTER_RESOLVE=list` always takes the LIST route (3.5
+    /// behaviour).
+    pub async fn load_current_fast(&self) -> Result<LoadedManifest> {
+        Ok(self.load_current_fast_reported().await?.0)
+    }
+
+    /// [`Self::load_current_fast`] that also reports where the time went.
+    pub async fn load_current_fast_reported(&self) -> Result<(LoadedManifest, LoadReport)> {
+        if !fast_pointer_resolve_enabled() {
+            return self.load_current_reported().await;
+        }
+        let started = std::time::Instant::now();
+        match self.try_load_from_advisory(started).await? {
+            Some(found) => Ok(found),
+            None => {
+                record_pointer_resolve(PointerResolveRoute::Fallback);
+                let (loaded, mut report) = self.load_current_reported().await?;
+                report.route = PointerResolveRoute::Fallback;
+                report.resolve = started.elapsed().saturating_sub(report.body + report.parse);
+                Ok((loaded, report))
+            }
+        }
+    }
+
+    /// The advisory route of [`Self::load_current_fast`]; `Ok(None)` means
+    /// "use the LIST route". Only transient store errors on the advisory
+    /// route's own requests are returned as errors.
+    async fn try_load_from_advisory(
+        &self,
+        started: std::time::Instant,
+    ) -> Result<Option<(LoadedManifest, LoadReport)>> {
+        let advisory = match self.store.get(&self.paths.current_pointer()).await {
+            Ok(res) => res.bytes().await?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(Error::ObjectStore(e)),
+        };
+        let Ok(named) = serde_json::from_slice::<ManifestPointer>(&advisory) else {
+            return Ok(None);
+        };
+        let next_path = self.paths.pointer_version(named.version.saturating_add(1));
+        let pointer_path = self.paths.pointer_version(named.version);
+        let body_path = Path::from(named.manifest_path.clone());
+        let next = async {
+            match self.store.head(&next_path).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(e) => Err(Error::ObjectStore(e)),
+            }
+        };
+        let pointer = async {
+            match self.store.get(&pointer_path).await {
+                Ok(res) => {
+                    let etag = res.meta.e_tag.clone();
+                    let version = res.meta.version.clone();
+                    Ok(Some((res.bytes().await?, etag, version)))
+                }
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(Error::ObjectStore(e)),
+            }
+        };
+        let body = async {
+            let body_started = std::time::Instant::now();
+            // A body below the retention horizon may be gone while its pointer
+            // stays (a lagging advisory); that only matters when `v` is
+            // current, and the current body is never reclaimed.
+            let body = match self.store.get(&body_path).await {
+                Ok(res) => Some(res.bytes().await),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(e) => Some(Err(e)),
+            };
+            (body, body_started.elapsed())
+        };
+        let (next, pointer, (body, body_elapsed)) = futures::join!(next, pointer, body);
+        let next_exists = next?;
+        let Some((pointer_bytes, pointer_etag, pointer_version)) = pointer? else {
+            // No pointer at the version the advisory names: a legacy
+            // namespace (current.json is its pointer) or a reclaimed family.
+            return Ok(None);
+        };
+        let Ok(pointer) = serde_json::from_slice::<ManifestPointer>(&pointer_bytes) else {
+            return Ok(None);
+        };
+        if pointer.version != named.version {
+            return Ok(None);
+        }
+        if next_exists {
+            // The advisory lags (its PUT was deferred, or is in flight): walk
+            // forward from it, then read the pointer and body it ends at.
+            let n = self
+                .probe_pointer_forward(named.version.saturating_add(1))
+                .await?;
+            let res = self.store.get(&self.paths.pointer_version(n)).await?;
+            let pointer_etag = res.meta.e_tag.clone();
+            let pointer_version = res.meta.version.clone();
+            let pointer: ManifestPointer = serde_json::from_slice(&res.bytes().await?)?;
+            let resolve = started.elapsed();
+            let body_started = std::time::Instant::now();
+            let manifest_path = Path::from(pointer.manifest_path.clone());
+            let manifest_body = self.store.get(&manifest_path).await?.bytes().await?;
+            let body = body_started.elapsed();
+            let parse_started = std::time::Instant::now();
+            let loaded = decode_loaded_manifest(
+                &manifest_path,
+                &manifest_body,
+                pointer,
+                pointer_etag,
+                pointer_version,
+            )?;
+            record_pointer_resolve(PointerResolveRoute::AdvisoryForward);
+            return Ok(Some((
+                loaded,
+                LoadReport {
+                    route: PointerResolveRoute::AdvisoryForward,
+                    resolve,
+                    body,
+                    parse: parse_started.elapsed(),
+                },
+            )));
+        }
+        if pointer.manifest_path != named.manifest_path {
+            // The advisory and the pointer disagree on the body; never guess.
+            return Ok(None);
+        }
+        let resolve = started.elapsed();
+        let manifest_body = match body {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => return Err(Error::ObjectStore(e)),
+            // The current pointer names a missing body: let the LIST route
+            // report it the way it always has.
+            None => return Ok(None),
+        };
+        let parse_started = std::time::Instant::now();
+        let loaded = decode_loaded_manifest(
+            &body_path,
+            &manifest_body,
+            pointer,
+            pointer_etag,
+            pointer_version,
+        )?;
+        record_pointer_resolve(PointerResolveRoute::Advisory);
+        Ok(Some((
+            loaded,
+            LoadReport {
+                route: PointerResolveRoute::Advisory,
+                resolve,
+                body: body_elapsed,
+                parse: parse_started.elapsed(),
+            },
+        )))
     }
 
     /// Resolve the current [`ManifestPointer`] and the e-tag/version of the
@@ -1532,7 +1711,37 @@ impl ManifestStore {
     pub async fn claim_writer_from(
         &self,
         mine: Option<Epoch>,
+        loaded: Option<LoadedManifest>,
+    ) -> Result<(LoadedManifest, WriterFence)> {
+        let (claimed, fence, _) = self.claim_writer_reported(mine, loaded).await?;
+        Ok((claimed, fence))
+    }
+
+    /// [`Self::claim_writer_from`] that also reports where the claim spent
+    /// its time (see [`ClaimReport`]).
+    pub async fn claim_writer_reported(
+        &self,
+        mine: Option<Epoch>,
+        loaded: Option<LoadedManifest>,
+    ) -> Result<(LoadedManifest, WriterFence, ClaimReport)> {
+        let mut report = ClaimReport::default();
+        self.claim_writer_as(mine, loaded, Uuid::now_v7(), &mut report)
+            .await
+            .map(|(claimed, fence)| (claimed, fence, report))
+    }
+
+    /// The claim loop behind [`Self::claim_writer_reported`], committing as
+    /// `writer_id`. The id is fixed for the whole claim: the claim manifest,
+    /// the returned fence and every later commit of the session carry it, so
+    /// the lineage a claim starts survives the session's first commit, and a
+    /// claim whose pointer create landed although its response was lost
+    /// recognises its own version on the reload.
+    pub async fn claim_writer_as(
+        &self,
+        mine: Option<Epoch>,
         mut loaded: Option<LoadedManifest>,
+        writer_id: Uuid,
+        report: &mut ClaimReport,
     ) -> Result<(LoadedManifest, WriterFence)> {
         // A genuine concurrent claim resolves quickly: the winner advances
         // the pointer, so a reloaded base sees a higher version within a
@@ -1571,9 +1780,10 @@ impl ManifestStore {
                     });
                 }
             }
-            let mut new_manifest = base.manifest.next_version(Uuid::now_v7());
-            new_manifest.epoch = base.manifest.epoch.next();
-            let fence = WriterFence::new(new_manifest.epoch);
+            let fence = WriterFence::with_writer_id(base.manifest.epoch.next(), writer_id);
+            let mut new_manifest = base.manifest.next_version(fence.writer_id);
+            new_manifest.epoch = fence.epoch;
+            let claim_version = new_manifest.version;
             // We claim the epoch with `fence.epoch == new_manifest.epoch`, so
             // the alive check inside `commit` happens against the *base*
             // epoch which is one less — that always passes.
@@ -1581,8 +1791,29 @@ impl ManifestStore {
                 epoch: base.manifest.epoch,
                 writer_id: fence.writer_id,
             };
-            match self.commit(&pretend, &base, new_manifest).await {
+            report.rounds += 1;
+            match self
+                .commit_claim(&pretend, &base, new_manifest, report)
+                .await
+            {
                 Ok(loaded) => return Ok((loaded, fence)),
+                // The pointer create reports a competitor (`AlreadyExists`,
+                // surfacing as a fence at the claimed epoch) also when the
+                // pointer is ours: an earlier attempt landed but its response
+                // was lost. Only this claim can have committed this writer id
+                // at this epoch and version, so adopt it; a peer's claim at
+                // the same epoch stays a fence.
+                Err(Error::Fenced { current, .. }) if current == fence.epoch.as_u64() => {
+                    match self.own_claim_landed(&fence, claim_version).await? {
+                        Some(claimed) => return Ok((claimed, fence)),
+                        None => {
+                            return Err(Error::Fenced {
+                                mine: base.manifest.epoch.as_u64(),
+                                current,
+                            })
+                        }
+                    }
+                }
                 Err(Error::ManifestCommitCas { .. }) => {
                     // Reload and retry while we keep making progress (the
                     // pointer version advances). If it stalls at the same
@@ -1609,6 +1840,49 @@ impl ManifestStore {
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// The current manifest when it is the claim `fence` attempted at
+    /// `version` (same writer id and epoch), i.e. that claim landed.
+    async fn own_claim_landed(
+        &self,
+        fence: &WriterFence,
+        version: u64,
+    ) -> Result<Option<LoadedManifest>> {
+        let current = self.load_current().await?;
+        let ours = current.manifest.version == version
+            && current.manifest.epoch == fence.epoch
+            && current.manifest.writer_id == fence.writer_id;
+        Ok(ours.then_some(current))
+    }
+
+    /// [`Self::commit`] for a claim, timing its body PUT, pointer create and
+    /// advisory PUT into `report`.
+    async fn commit_claim(
+        &self,
+        fence: &WriterFence,
+        base: &LoadedManifest,
+        new_manifest: Manifest,
+        report: &mut ClaimReport,
+    ) -> Result<LoadedManifest> {
+        let started = std::time::Instant::now();
+        let pointer = self.put_body(fence, base, &new_manifest).await?;
+        report.body_put = started.elapsed();
+        let started = std::time::Instant::now();
+        let claimed = self
+            .cas_pointer_deferring_advisory(fence, base, new_manifest, pointer)
+            .await?;
+        report.pointer_put = started.elapsed();
+        report.advisory = std::time::Duration::ZERO;
+        report.advisory_deferred = claim_defers_advisory();
+        if !report.advisory_deferred {
+            // The 3.5 claim: the advisory is written before the claim
+            // returns, and its failure fails the claim.
+            let started = std::time::Instant::now();
+            self.publish_pending_advisory_unchecked().await?;
+            report.advisory = started.elapsed();
+        }
+        Ok(claimed)
     }
 
     /// Repair a stalled commit at `base.pointer.version + 1`: a manifest
@@ -2010,6 +2284,141 @@ impl ManifestStore {
             advisory.pending = None;
         }
     }
+}
+
+/// Decode a manifest body read for `pointer`: parse, check that this build
+/// can read its storage format and that it is the version the pointer names,
+/// and build the descriptor index.
+fn decode_loaded_manifest(
+    manifest_path: &Path,
+    manifest_body: &[u8],
+    pointer: ManifestPointer,
+    pointer_etag: Option<String>,
+    pointer_version: Option<String>,
+) -> Result<LoadedManifest> {
+    let manifest: Manifest = serde_json::from_slice(manifest_body)?;
+    crate::format::ensure_readable(&manifest)?;
+    if manifest.version != pointer.version {
+        return Err(Error::Corrupted {
+            path: manifest_path.as_ref().to_string(),
+            detail: format!(
+                "manifest version {} does not match pointer version {}",
+                manifest.version, pointer.version
+            ),
+        });
+    }
+    Ok(LoadedManifest::new(
+        pointer,
+        pointer_etag,
+        pointer_version,
+        manifest,
+    ))
+}
+
+/// Whether a writer claim leaves its advisory `current.json` PUT owed instead
+/// of waiting a third round trip for it, as `commit_batch` does. The owed PUT
+/// is sent by the next commit or by every flush tick (even with nothing to
+/// flush); until then readers, the janitor and the forward probe treat an
+/// advisory one version behind as they always have.
+/// `NAMIDB_CLAIM_ADVISORY=inline` writes it inside the claim (3.5 behaviour).
+fn claim_defers_advisory() -> bool {
+    !std::env::var("NAMIDB_CLAIM_ADVISORY")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("inline"))
+}
+
+/// `NAMIDB_POINTER_RESOLVE=list` keeps the first load of an open on the LIST
+/// route (3.5 behaviour); anything else (default `advisory`) uses
+/// [`ManifestStore::load_current_fast`].
+fn fast_pointer_resolve_enabled() -> bool {
+    !std::env::var("NAMIDB_POINTER_RESOLVE")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("list"))
+}
+
+/// How a load found the current manifest pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerResolveRoute {
+    /// LIST of the pointer family, then a forward probe and the pointer GET
+    /// (the only route before 3.6, and `NAMIDB_POINTER_RESOLVE=list`).
+    #[default]
+    List,
+    /// The advisory `current.json` named the newest pointer: two dependent
+    /// round trips.
+    Advisory,
+    /// The advisory lagged: a forward probe from the version it names.
+    AdvisoryForward,
+    /// The advisory could not be used (missing, unreadable, or naming a
+    /// pointer that does not exist, as in a legacy namespace) and the load
+    /// fell back to the LIST route.
+    Fallback,
+}
+
+impl PointerResolveRoute {
+    pub const ALL: [PointerResolveRoute; 4] = [
+        PointerResolveRoute::List,
+        PointerResolveRoute::Advisory,
+        PointerResolveRoute::AdvisoryForward,
+        PointerResolveRoute::Fallback,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PointerResolveRoute::List => "list",
+            PointerResolveRoute::Advisory => "advisory",
+            PointerResolveRoute::AdvisoryForward => "advisory_forward",
+            PointerResolveRoute::Fallback => "fallback",
+        }
+    }
+}
+
+static POINTER_RESOLVES: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+fn record_pointer_resolve(route: PointerResolveRoute) {
+    POINTER_RESOLVES[route as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Process-wide count of manifest loads per [`PointerResolveRoute`], in
+/// [`PointerResolveRoute::ALL`] order. A fallback load counts once as
+/// `Fallback` and once as `List`.
+pub fn pointer_resolve_counts() -> [(PointerResolveRoute, u64); 4] {
+    PointerResolveRoute::ALL.map(|route| {
+        (
+            route,
+            POINTER_RESOLVES[route as usize].load(std::sync::atomic::Ordering::Relaxed),
+        )
+    })
+}
+
+/// Where a manifest load spent its time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadReport {
+    pub route: PointerResolveRoute,
+    /// Until the current pointer was known.
+    pub resolve: std::time::Duration,
+    /// Reading the manifest body. On the advisory route the body GET runs
+    /// beside the pointer checks, so it overlaps `resolve`.
+    pub body: std::time::Duration,
+    /// Decoding the body and building its descriptor index.
+    pub parse: std::time::Duration,
+}
+
+/// Where a writer claim spent its time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClaimReport {
+    /// Claim attempts (1 unless the base went stale or a stall was repaired).
+    pub rounds: u32,
+    /// The claim manifest body PUT (last round).
+    pub body_put: std::time::Duration,
+    /// The pointer create (last round).
+    pub pointer_put: std::time::Duration,
+    /// The advisory `current.json` PUT when sent inline; zero when deferred.
+    pub advisory: std::time::Duration,
+    /// Whether the advisory PUT was left owed to the next flush or commit.
+    pub advisory_deferred: bool,
 }
 
 /// Parse `N` out of a `p<16-hex>.json` pointer filename (RFC-029). Returns

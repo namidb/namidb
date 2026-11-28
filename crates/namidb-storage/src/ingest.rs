@@ -382,6 +382,170 @@ pub struct WriterSession {
     /// extended as `upsert_node*` interns new label names; stamped onto every
     /// committed manifest so a node's on-row `LabelId`s always resolve to names.
     label_dict: LabelDictionary,
+    /// Where the open that created this session spent its time.
+    open_report: OpenReport,
+    /// Whether this session holds the writer claim (see
+    /// [`Self::open_prepared`]).
+    claim: ClaimState,
+}
+
+/// Whether a [`WriterSession`] holds the writer claim of its namespace.
+enum ClaimState {
+    /// Claimed: the session's epoch fences every earlier writer.
+    Claimed,
+    /// Opened by [`WriterSession::open_prepared`] and not claimed yet. The
+    /// session serves the loaded manifest and its WAL closure; the first
+    /// mutating call claims first.
+    Pending(Box<PendingClaim>),
+    /// The caller gave up on the claim ([`WriterSession::abandon_claim`]);
+    /// the session refuses every mutation and every reopen.
+    Abandoned,
+}
+
+/// What [`WriterSession::complete_claim`] needs, kept from the open.
+struct PendingClaim {
+    yield_above: Option<crate::fence::Epoch>,
+    /// Drawn at open, so a claim retried after a failure keeps its id.
+    writer_id: Uuid,
+    /// Open start, for [`OpenReport::total`].
+    started: std::time::Instant,
+    /// A claim that landed whose WAL listing then failed: the retry only
+    /// lists again.
+    landed: Option<(LoadedManifest, WriterFence, crate::manifest::ClaimReport)>,
+}
+
+/// Everything [`WriterSession::assemble`] builds a session from.
+struct OpenParts {
+    store: Arc<dyn ObjectStore>,
+    manifest_store: ManifestStore,
+    wal_store: WalStore,
+    caches: SessionCaches,
+    current: LoadedManifest,
+    fence: WriterFence,
+    recovered: crate::recovery::RecoveredMemtable,
+    next_wal_seq: u64,
+    property_index_generation: u64,
+    report: OpenReport,
+    claim: ClaimState,
+}
+
+/// The first WAL sequence above every listed segment (orphans included).
+fn next_wal_seq_after(listed: &[crate::wal::WalSegmentRef]) -> u64 {
+    listed.last().map(|r| r.seq.saturating_add(1)).unwrap_or(1)
+}
+
+/// The refusal a session without a usable claim gives a mutation.
+fn claim_refusal(state: &ClaimState) -> Error {
+    match state {
+        ClaimState::Abandoned => Error::precondition(
+            "the writer claim of this namespace session was abandoned; open the namespace again",
+        ),
+        _ => Error::precondition(
+            "the writer claim of this namespace session is still pending; retry the write",
+        ),
+    }
+}
+
+/// Whether an open may create a namespace that has no manifest yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenBootstrap {
+    /// Bootstrap an empty namespace (`manifest/v0.json`, `p0`).
+    Create,
+    /// Report the namespace as absent and write nothing.
+    Never,
+}
+
+/// The session of an [`OpenBootstrap::Create`] open, which always yields one.
+fn created(opened: Result<Option<WriterSession>>) -> Result<WriterSession> {
+    opened?.ok_or_else(|| Error::invariant("a bootstrapping open returned no session"))
+}
+
+/// Where a namespace open spent its time, step by step. Logged with
+/// "opened namespace writer" and exported by the server as
+/// `namidb_namespace_open_seconds{phase}`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenReport {
+    /// How the current manifest pointer was found.
+    pub route: crate::manifest::PointerResolveRoute,
+    /// Until the current pointer was known.
+    pub resolve: std::time::Duration,
+    /// Reading the manifest body (overlaps `resolve` on the advisory route).
+    pub body: std::time::Duration,
+    /// Decoding the manifest body.
+    pub parse: std::time::Duration,
+    /// Memtable recovery: snapshot read and WAL replay.
+    pub recover: std::time::Duration,
+    /// The writer claim: format check, claim body PUT, pointer create and
+    /// (inline) advisory PUT, over every claim round.
+    pub claim: std::time::Duration,
+    pub claim_body_put: std::time::Duration,
+    pub claim_pointer_put: std::time::Duration,
+    pub claim_advisory: std::time::Duration,
+    pub claim_rounds: u32,
+    pub claim_advisory_deferred: bool,
+    /// LIST of the WAL directory after the claim.
+    pub wal_list: std::time::Duration,
+    /// From the start of the open until the session could serve reads.
+    pub ready: std::time::Duration,
+    /// From the start of the open until the writer claim landed.
+    pub total: std::time::Duration,
+    /// A fresh namespace was created instead of loaded.
+    pub bootstrapped: bool,
+    /// The session served reads before its claim (see
+    /// [`WriterSession::open_prepared`]).
+    pub deferred_claim: bool,
+}
+
+impl OpenReport {
+    fn record_load(&mut self, load: &crate::manifest::LoadReport) {
+        self.route = load.route;
+        self.resolve = load.resolve;
+        self.body = load.body;
+        self.parse = load.parse;
+    }
+
+    fn record_claim(&mut self, claim: &crate::manifest::ClaimReport, elapsed: std::time::Duration) {
+        self.claim = elapsed;
+        self.claim_body_put = claim.body_put;
+        self.claim_pointer_put = claim.pointer_put;
+        self.claim_advisory = claim.advisory;
+        self.claim_rounds = claim.rounds;
+        self.claim_advisory_deferred = claim.advisory_deferred;
+    }
+
+    fn log_opened(
+        &self,
+        paths: &NamespacePaths,
+        wal_segments: usize,
+        records_replayed: usize,
+        used_snapshot: bool,
+    ) {
+        let ms = |d: std::time::Duration| d.as_millis() as u64;
+        tracing::info!(
+            namespace = %paths.namespace(),
+            load_ms = ms(self.resolve.max(self.body) + self.parse),
+            total_ms = ms(self.total),
+            ready_ms = ms(self.ready),
+            pointer_resolve = self.route.as_str(),
+            resolve_ms = ms(self.resolve),
+            body_ms = ms(self.body),
+            parse_ms = ms(self.parse),
+            recover_ms = ms(self.recover),
+            claim_ms = ms(self.claim),
+            claim_body_put_ms = ms(self.claim_body_put),
+            claim_pointer_put_ms = ms(self.claim_pointer_put),
+            claim_advisory_ms = ms(self.claim_advisory),
+            claim_advisory_deferred = self.claim_advisory_deferred,
+            claim_rounds = self.claim_rounds,
+            wal_list_ms = ms(self.wal_list),
+            deferred_claim = self.deferred_claim,
+            bootstrapped = self.bootstrapped,
+            wal_segments,
+            records_replayed,
+            used_snapshot,
+            "opened namespace writer"
+        );
+    }
 }
 
 impl std::fmt::Debug for WriterSession {
@@ -477,14 +641,291 @@ impl WriterSession {
         paths: NamespacePaths,
         caches: SessionCaches,
     ) -> Result<Self> {
+        created(
+            Self::open_claiming(
+                store,
+                paths,
+                caches,
+                None,
+                crate::format::FormatUpgrade::Allow,
+                OpenBootstrap::Create,
+            )
+            .await,
+        )
+    }
+
+    /// [`Self::open_with_caches`] for a namespace that may not exist: `None`
+    /// when it has no manifest, in which case nothing is written (no
+    /// bootstrap). The existence check is the open's own first read, so an
+    /// existing namespace pays nothing extra for it.
+    pub async fn open_if_exists(
+        store: Arc<dyn ObjectStore>,
+        paths: NamespacePaths,
+        caches: SessionCaches,
+    ) -> Result<Option<Self>> {
         Self::open_claiming(
             store,
             paths,
             caches,
             None,
             crate::format::FormatUpgrade::Allow,
+            OpenBootstrap::Never,
         )
         .await
+    }
+
+    /// Open a namespace for reading now and claim it later: load the manifest
+    /// and recover its WAL closure, but do not claim the writer epoch. The
+    /// returned session serves reads at once (its snapshot is a committed
+    /// manifest plus its WAL tail, exactly what [`crate::ReaderSession`]
+    /// serves); [`Self::complete_claim`] then claims the namespace. Until it
+    /// has, the session is pending: every mutating async call claims first,
+    /// and staging a write is refused.
+    ///
+    /// A namespace without a manifest is bootstrapped (and so claimed) with
+    /// [`OpenBootstrap::Create`], or reported as `None` with
+    /// [`OpenBootstrap::Never`]. A namespace this build may read but not
+    /// write fails here, before serving anything, as [`Self::open`] fails.
+    ///
+    /// Reads never need the fence, so the claim is off the read path: on a
+    /// remote store it saves the claim body PUT, the pointer create and the
+    /// WAL listing before the first statement. If another writer commits
+    /// between this load and the claim, reads served meanwhile are a
+    /// consistent older version and the claim moves the session forward.
+    #[instrument(skip(store, paths, caches), fields(namespace = %paths.namespace()))]
+    pub async fn open_prepared(
+        store: Arc<dyn ObjectStore>,
+        paths: NamespacePaths,
+        caches: SessionCaches,
+        upgrade: crate::format::FormatUpgrade,
+        bootstrap: OpenBootstrap,
+    ) -> Result<Option<Self>> {
+        let manifest_store = ManifestStore::new(store.clone(), paths.clone());
+        let wal_store = WalStore::new(store.clone(), paths.clone());
+        let started = std::time::Instant::now();
+        let mut report = OpenReport {
+            deferred_claim: true,
+            ..OpenReport::default()
+        };
+        let loaded = match manifest_store.load_current_fast_reported().await {
+            Ok((loaded, load)) => {
+                report.record_load(&load);
+                loaded
+            }
+            Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+                if bootstrap == OpenBootstrap::Never {
+                    return Ok(None);
+                }
+                // Nothing to read before a claim: bootstrapping claims.
+                return Self::open_claiming(
+                    store,
+                    paths,
+                    caches,
+                    None,
+                    upgrade,
+                    OpenBootstrap::Create,
+                )
+                .await;
+            }
+            Err(other) => return Err(other),
+        };
+        // Refuse a namespace this build must not write before serving it, as
+        // an inline claim would.
+        crate::format::check_upgrade(&store, &paths, &loaded.manifest, upgrade).await?;
+        let recover_started = std::time::Instant::now();
+        let recovered =
+            recover_memtable_with_snapshot(&loaded.manifest, &wal_store, Some(&store)).await?;
+        report.recover = recover_started.elapsed();
+        report.ready = started.elapsed();
+        tracing::info!(
+            namespace = %paths.namespace(),
+            ready_ms = report.ready.as_millis() as u64,
+            pointer_resolve = report.route.as_str(),
+            resolve_ms = report.resolve.as_millis() as u64,
+            body_ms = report.body.as_millis() as u64,
+            parse_ms = report.parse.as_millis() as u64,
+            recover_ms = report.recover.as_millis() as u64,
+            wal_segments = loaded.manifest.wal_segments.len(),
+            records_replayed = recovered.records_replayed,
+            used_snapshot = recovered.used_snapshot,
+            "prepared namespace for reads; writer claim pending"
+        );
+        let writer_id = Uuid::now_v7();
+        // A placeholder fence at the loaded epoch. It never commits: every
+        // mutation claims first, which replaces it.
+        let fence = WriterFence::with_writer_id(loaded.manifest.epoch, writer_id);
+        // The claim commits `loaded + 1`; seeding the logical node generation
+        // there now keeps it strictly above any older session's of this
+        // namespace in this process (as an inline claim does) and unchanged
+        // when the claim lands on this base.
+        let property_index_generation = loaded.manifest.version.saturating_add(1);
+        Self::assemble(OpenParts {
+            store,
+            manifest_store,
+            wal_store,
+            caches,
+            current: loaded,
+            fence,
+            recovered,
+            // Unknown until the claim lists the WAL; staging is refused until
+            // then.
+            next_wal_seq: 0,
+            property_index_generation,
+            report,
+            claim: ClaimState::Pending(Box::new(PendingClaim {
+                yield_above: None,
+                writer_id,
+                started,
+                landed: None,
+            })),
+        })
+        .map(Some)
+    }
+
+    /// Whether this session holds its namespace's writer claim.
+    pub fn is_claimed(&self) -> bool {
+        matches!(self.claim, ClaimState::Claimed)
+    }
+
+    /// Claim the namespace for a session from [`Self::open_prepared`]: commit
+    /// the claim (a new epoch fencing every earlier writer), list the WAL to
+    /// pick the next segment sequence, and when the claim had to land on a
+    /// newer manifest than the one loaded (another writer committed in
+    /// between), recover that manifest's WAL closure and rebuild the session
+    /// on it. A no-op for a claimed session.
+    ///
+    /// On failure the session stays pending and the call may be retried
+    /// (the writer id drawn at open is kept); [`Self::abandon_claim`] gives up.
+    /// Callers publish [`Self::owned_snapshot`] again afterwards: the
+    /// snapshot now carries the claimed manifest.
+    pub async fn complete_claim(&mut self) -> Result<()> {
+        let (yield_above, writer_id, started, landed) = match &mut self.claim {
+            ClaimState::Claimed => return Ok(()),
+            ClaimState::Abandoned => return Err(claim_refusal(&self.claim)),
+            ClaimState::Pending(pending) => (
+                pending.yield_above,
+                pending.writer_id,
+                pending.started,
+                pending.landed.take(),
+            ),
+        };
+        let mut report = self.open_report;
+        let (claimed, fence, claim) = match landed {
+            Some(landed) => landed,
+            None => {
+                let claim_started = std::time::Instant::now();
+                let mut claim = crate::manifest::ClaimReport::default();
+                let (claimed, fence) = self
+                    .manifest_store
+                    .claim_writer_as(
+                        yield_above,
+                        Some(self.current.clone()),
+                        writer_id,
+                        &mut claim,
+                    )
+                    .await?;
+                report.record_claim(&claim, claim_started.elapsed());
+                (claimed, fence, claim)
+            }
+        };
+        let list_started = std::time::Instant::now();
+        let listed = match self.wal_store.list_segments().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                if let ClaimState::Pending(pending) = &mut self.claim {
+                    pending.landed = Some((claimed, fence, claim));
+                }
+                return Err(error);
+            }
+        };
+        report.wal_list = list_started.elapsed();
+        let next_wal_seq = next_wal_seq_after(&listed);
+        let records_replayed;
+        let used_snapshot;
+        if claimed.manifest.version == self.current.manifest.version.saturating_add(1) {
+            // The claim landed on the loaded manifest: same SSTs, same WAL
+            // closure, so the recovered memtable, the caches and the logical
+            // generation seeded at open all carry over.
+            records_replayed = 0;
+            used_snapshot = false;
+            self.fence = fence;
+            self.current = claimed;
+            self.next_wal_seq = next_wal_seq;
+            self.pending = WalSegment::new(next_wal_seq);
+            self.claim = ClaimState::Claimed;
+        } else {
+            // Another writer committed between the load and the claim: open
+            // again on the claimed manifest, as an inline claim that retried
+            // would have.
+            let recover_started = std::time::Instant::now();
+            let recovered = recover_memtable_with_snapshot(
+                &claimed.manifest,
+                &self.wal_store,
+                Some(&self.store),
+            )
+            .await?;
+            report.recover += recover_started.elapsed();
+            records_replayed = recovered.records_replayed;
+            used_snapshot = recovered.used_snapshot;
+            let property_index_generation = claimed.manifest.version;
+            let dropped_batches = self.dropped_batches;
+            let mut rebuilt = Self::assemble(OpenParts {
+                store: Arc::clone(&self.store),
+                manifest_store: self.manifest_store.clone(),
+                wal_store: self.wal_store.clone(),
+                caches: SessionCaches {
+                    sst_cache: self.sst_cache.clone(),
+                    node_cache: self.node_cache.clone(),
+                    adjacency_cache: self.adjacency_cache.clone(),
+                },
+                current: claimed,
+                fence,
+                recovered,
+                next_wal_seq,
+                property_index_generation,
+                report,
+                claim: ClaimState::Claimed,
+            })?;
+            rebuilt.dropped_batches = dropped_batches;
+            *self = rebuilt;
+        }
+        report.total = started.elapsed();
+        self.open_report = report;
+        self.open_report.log_opened(
+            self.manifest_store.paths(),
+            self.current.manifest.wal_segments.len(),
+            records_replayed,
+            used_snapshot,
+        );
+        Ok(())
+    }
+
+    /// Give up on a pending claim: the session keeps serving its snapshot but
+    /// refuses every mutation and [`Self::reopen`] from now on. For a host
+    /// that retires this session and opens the namespace afresh instead.
+    pub fn abandon_claim(&mut self) {
+        if !self.is_claimed() {
+            self.claim = ClaimState::Abandoned;
+        }
+    }
+
+    /// Claim first when the session is pending (see [`Self::open_prepared`]).
+    /// Every mutating async entry point starts with this.
+    async fn ensure_claimed(&mut self) -> Result<()> {
+        match self.claim {
+            ClaimState::Claimed => Ok(()),
+            ClaimState::Pending(_) => self.complete_claim().await,
+            ClaimState::Abandoned => Err(claim_refusal(&self.claim)),
+        }
+    }
+
+    /// Staging needs the WAL sequence the claim picks; refuse it before.
+    fn ensure_claimed_for_staging(&self) -> Result<()> {
+        if self.is_claimed() {
+            Ok(())
+        } else {
+            Err(claim_refusal(&self.claim))
+        }
     }
 
     /// [`Self::open_with_caches`] that applies `upgrade` to a namespace in an
@@ -499,11 +940,14 @@ impl WriterSession {
         caches: SessionCaches,
         upgrade: crate::format::FormatUpgrade,
     ) -> Result<Self> {
-        Self::open_claiming(store, paths, caches, None, upgrade).await
+        created(
+            Self::open_claiming(store, paths, caches, None, upgrade, OpenBootstrap::Create).await,
+        )
     }
 
     /// The open behind [`Self::open_with_caches`]; `yield_above` goes to
-    /// [`ManifestStore::claim_writer_unless_newer`].
+    /// [`ManifestStore::claim_writer_unless_newer`]. `None` only with
+    /// [`OpenBootstrap::Never`] for a namespace without a manifest.
     #[instrument(skip(store, paths, caches), fields(namespace = %paths.namespace()))]
     async fn open_claiming(
         store: Arc<dyn ObjectStore>,
@@ -511,16 +955,19 @@ impl WriterSession {
         caches: SessionCaches,
         yield_above: Option<crate::fence::Epoch>,
         upgrade: crate::format::FormatUpgrade,
-    ) -> Result<Self> {
+        bootstrap: OpenBootstrap,
+    ) -> Result<Option<Self>> {
         let manifest_store = ManifestStore::new(store.clone(), paths.clone());
         let wal_store = WalStore::new(store.clone(), paths.clone());
 
         let started = std::time::Instant::now();
-        let mut load_ms = 0u128;
+        let mut report = OpenReport::default();
         let mut recovered_early = None;
-        let ((current, fence), listed) = match manifest_store.load_current().await {
-            Ok(loaded) => {
-                load_ms = started.elapsed().as_millis();
+        // The first load of an open resolves the pointer from the advisory
+        // (two round trips); reloads after a lost claim CAS keep the LIST.
+        let ((current, fence), listed) = match manifest_store.load_current_fast_reported().await {
+            Ok((loaded, load)) => {
+                report.record_load(&load);
                 // The claim (a manifest commit) and the memtable recovery
                 // (snapshot and WAL reads) only share the manifest's WAL
                 // closure, so they run together on the loaded manifest. A
@@ -531,27 +978,54 @@ impl WriterSession {
                 // segment final.
                 let loaded_manifest = loaded.manifest.clone();
                 let claim = async {
+                    let claim_started = std::time::Instant::now();
                     crate::format::check_upgrade(&store, &paths, &loaded.manifest, upgrade).await?;
-                    let claimed = manifest_store
-                        .claim_writer_from(yield_above, Some(loaded))
+                    let (claimed, fence, claim) = manifest_store
+                        .claim_writer_reported(yield_above, Some(loaded))
                         .await?;
+                    let claim_elapsed = claim_started.elapsed();
+                    let list_started = std::time::Instant::now();
                     let listed = wal_store.list_segments().await?;
-                    Ok::<_, Error>((claimed, listed))
+                    Ok::<_, Error>((
+                        (claimed, fence),
+                        listed,
+                        claim,
+                        claim_elapsed,
+                        list_started.elapsed(),
+                    ))
                 };
-                let recover =
-                    recover_memtable_with_snapshot(&loaded_manifest, &wal_store, Some(&store));
-                let (claimed, recovered) = futures::join!(claim, recover);
-                let claimed = claimed?;
-                if claimed.0 .0.manifest.wal_segments == loaded_manifest.wal_segments {
+                let recover = async {
+                    let recover_started = std::time::Instant::now();
+                    let recovered =
+                        recover_memtable_with_snapshot(&loaded_manifest, &wal_store, Some(&store))
+                            .await;
+                    (recovered, recover_started.elapsed())
+                };
+                let (claimed, (recovered, recover_elapsed)) = futures::join!(claim, recover);
+                let (claimed, listed, claim, claim_elapsed, wal_list) = claimed?;
+                report.record_claim(&claim, claim_elapsed);
+                report.wal_list = wal_list;
+                if claimed.0.manifest.wal_segments == loaded_manifest.wal_segments {
                     recovered_early = Some(recovered?);
+                    report.recover = recover_elapsed;
                 }
-                claimed
+                (claimed, listed)
+            }
+            Err(Error::ObjectStore(object_store::Error::NotFound { .. }))
+                if bootstrap == OpenBootstrap::Never =>
+            {
+                return Ok(None);
             }
             Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+                report.bootstrapped = true;
+                // One writer id for the bootstrap body and the fence, so the
+                // session's later commits continue the bootstrap's lineage.
                 let writer_id = Uuid::now_v7();
                 let loaded = manifest_store.bootstrap(writer_id).await?;
-                let fence = WriterFence::new(loaded.manifest.epoch);
+                let fence = WriterFence::with_writer_id(loaded.manifest.epoch, writer_id);
+                let list_started = std::time::Instant::now();
                 let listed = wal_store.list_segments().await?;
+                report.wal_list = list_started.elapsed();
                 ((loaded, fence), listed)
             }
             Err(other) => return Err(other),
@@ -563,18 +1037,63 @@ impl WriterSession {
         let recovered = match recovered_early {
             Some(recovered) => recovered,
             None => {
-                recover_memtable_with_snapshot(&current.manifest, &wal_store, Some(&store)).await?
+                let recover_started = std::time::Instant::now();
+                let recovered =
+                    recover_memtable_with_snapshot(&current.manifest, &wal_store, Some(&store))
+                        .await?;
+                report.recover += recover_started.elapsed();
+                recovered
             }
         };
-        tracing::info!(
-            namespace = %paths.namespace(),
-            load_ms = load_ms as u64,
-            total_ms = started.elapsed().as_millis() as u64,
-            wal_segments = current.manifest.wal_segments.len(),
-            records_replayed = recovered.records_replayed,
-            used_snapshot = recovered.used_snapshot,
-            "opened namespace writer"
+        report.ready = started.elapsed();
+        report.total = report.ready;
+        report.log_opened(
+            &paths,
+            current.manifest.wal_segments.len(),
+            recovered.records_replayed,
+            recovered.used_snapshot,
         );
+        // Pick a WAL seq strictly greater than every segment we can see
+        // in the object store, not just those the manifest references.
+        // Orphan segments (PUT but never committed) must not be
+        // re-used because `PutMode::Create` would still refuse them.
+        let next_wal_seq = next_wal_seq_after(&listed);
+        // Seed the writer-local logical node generation from durable state.
+        // A reopen therefore cannot collide in the process-wide NodeView cache
+        // with an older session that started its counter at zero.
+        let property_index_generation = current.manifest.version;
+        Self::assemble(OpenParts {
+            store,
+            manifest_store,
+            wal_store,
+            caches,
+            current,
+            fence,
+            recovered,
+            next_wal_seq,
+            property_index_generation,
+            report,
+            claim: ClaimState::Claimed,
+        })
+        .map(Some)
+    }
+
+    /// Build a session from an open's parts: LSN and WAL-sequence counters,
+    /// read caches, and the recovered memtable.
+    fn assemble(parts: OpenParts) -> Result<Self> {
+        let OpenParts {
+            store,
+            manifest_store,
+            wal_store,
+            caches,
+            current,
+            fence,
+            recovered,
+            next_wal_seq,
+            property_index_generation,
+            report,
+            claim,
+        } = parts;
         // Rebase the LSN counter past the highest LSN durably held in any
         // SST, not just what recovery saw in the WAL + memtable snapshot.
         // Once a namespace flushes all its WAL into SSTs, `recovered.max_lsn`
@@ -593,22 +1112,12 @@ impl WriterSession {
             .unwrap_or(0);
         let next_lsn = recovered.max_lsn.max(max_sst_lsn).saturating_add(1).max(1);
 
-        // Pick a WAL seq strictly greater than every segment we can see
-        // in the object store, not just those the manifest references.
-        // Orphan segments (PUT but never committed) must not be
-        // re-used because `PutMode::Create` would still refuse them.
-        let next_wal_seq = listed.last().map(|r| r.seq.saturating_add(1)).unwrap_or(1);
-
         let SessionCaches {
             sst_cache,
             node_cache,
             adjacency_cache,
         } = caches;
 
-        // Seed the writer-local logical node generation from durable state.
-        // A reopen therefore cannot collide in the process-wide NodeView cache
-        // with an older session that started its counter at zero.
-        let property_index_generation = current.manifest.version;
         let published_memtable = Arc::new(recovered.memtable.snapshot_view());
         let mut session = Self {
             manifest_store,
@@ -642,6 +1151,8 @@ impl WriterSession {
             flush_lineage: next_flush_lineage(),
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
             pending_types: PendingTypes::default(),
+            open_report: report,
+            claim,
         };
         session.observe_recovered_pending_types()?;
         session.seed_exact_node_counts_from_metadata();
@@ -1397,6 +1908,11 @@ impl WriterSession {
         self.dropped_batches
     }
 
+    /// Where the open that created this session spent its time.
+    pub fn open_report(&self) -> &OpenReport {
+        &self.open_report
+    }
+
     /// The manifest store this writer commits through (its object store and
     /// namespace paths). Lets callers read the namespace's committed history
     /// without taking the writer lock.
@@ -1615,6 +2131,11 @@ impl WriterSession {
     }
 
     async fn reopen_claiming(&mut self, yield_above: Option<crate::fence::Epoch>) -> Result<()> {
+        if matches!(self.claim, ClaimState::Abandoned) {
+            // Its host retired this session (and may have opened the
+            // namespace again elsewhere); claiming now would fence that.
+            return Err(claim_refusal(&self.claim));
+        }
         let store = Arc::clone(&self.store);
         let paths = self.manifest_store.paths().clone();
         // Keep whatever caches this session was opened with — a session
@@ -1626,14 +2147,17 @@ impl WriterSession {
             adjacency_cache: self.adjacency_cache.clone(),
         };
         let dropped_batches = self.dropped_batches.saturating_add(1);
-        *self = Self::open_claiming(
-            store,
-            paths,
-            caches,
-            yield_above,
-            crate::format::FormatUpgrade::Allow,
-        )
-        .await?;
+        *self = created(
+            Self::open_claiming(
+                store,
+                paths,
+                caches,
+                yield_above,
+                crate::format::FormatUpgrade::Allow,
+                OpenBootstrap::Create,
+            )
+            .await,
+        )?;
         self.dropped_batches = dropped_batches;
         Ok(())
     }
@@ -1871,6 +2395,7 @@ impl WriterSession {
     where
         I: IntoIterator<Item = String>,
     {
+        self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let mut label_ids: Vec<u32> = labels
             .into_iter()
@@ -1912,6 +2437,7 @@ impl WriterSession {
     /// from every label scan regardless of which labels it carried, so the
     /// `label` argument is vestigial (kept for call-site compatibility).
     pub fn tombstone_node(&mut self, _label: impl Into<String>, id: NodeId) -> Result<u64> {
+        self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let key = MemKey::Node { id };
         let entry = WalEntry {
@@ -1932,6 +2458,7 @@ impl WriterSession {
         dst: NodeId,
         record: &EdgeWriteRecord,
     ) -> Result<u64> {
+        self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let key = MemKey::Edge {
             edge_type: edge_type.into(),
@@ -1955,6 +2482,7 @@ impl WriterSession {
         src: NodeId,
         dst: NodeId,
     ) -> Result<u64> {
+        self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let key = MemKey::Edge {
             edge_type: edge_type.into(),
@@ -2030,6 +2558,7 @@ impl WriterSession {
  pending = self.pending.records.len(),
  ))]
     pub async fn commit_batch(&mut self) -> Result<CommitOutcome> {
+        self.ensure_claimed().await?;
         // A terminal commit failure poisons the session: the single-writer
         // contract is to drop it and reopen. Enforce that here so a
         // contract-violating retry issues no further object-store writes
@@ -2463,6 +2992,7 @@ impl WriterSession {
     /// themselves (cloud worker policies, CLI maintenance commands)
     /// can request a snapshot independently of the auto-tick.
     pub async fn write_memtable_snapshot_now(&mut self) -> Result<()> {
+        self.ensure_claimed().await?;
         self.write_memtable_snapshot_inner().await?;
         self.commits_since_snapshot = 0;
         Ok(())
@@ -2496,6 +3026,7 @@ impl WriterSession {
  manifest_version = self.current.manifest.version,
  ))]
     pub async fn compact_l0(&mut self, schema: &Schema) -> Result<CompactionOutcome> {
+        self.ensure_claimed().await?;
         let prepared =
             prepare_compaction(&self.manifest_store, &self.fence, &self.current, schema).await?;
         self.install_prepared_compaction(prepared).await
@@ -2532,6 +3063,7 @@ impl WriterSession {
         &mut self,
         prepared: PreparedCompaction,
     ) -> Result<CompactionOutcome> {
+        self.ensure_claimed().await?;
         let outcome =
             install_prepared(&self.manifest_store, &self.fence, &self.current, prepared).await?;
         self.current = outcome.committed.clone();
@@ -2549,6 +3081,7 @@ impl WriterSession {
         &mut self,
         prepared: crate::PreparedTextReanalysis,
     ) -> Result<CompactionOutcome> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let outcome = crate::compact::install_text_reanalysis(
             &self.manifest_store,
@@ -2623,6 +3156,7 @@ impl WriterSession {
  wal_segments = self.current.manifest.wal_segments.len(),
  ))]
     pub async fn maybe_flush(&mut self, max_wal_segments: usize) -> Result<bool> {
+        self.ensure_claimed().await?;
         // `0` is the sentinel for "auto-flush disabled" so the caller can
         // express that in config without a `None`-wrapping ceremony.
         if max_wal_segments == 0 || self.current.manifest.wal_segments.len() < max_wal_segments {
@@ -2640,6 +3174,7 @@ impl WriterSession {
  manifest_version = self.current.manifest.version,
  ))]
     pub async fn flush(&mut self, schema: Schema) -> Result<FlushOutcome> {
+        self.ensure_claimed().await?;
         match self
             .flush_once(schema.clone(), SearchSegmentLimit::Configured)
             .await
@@ -2674,6 +3209,7 @@ impl WriterSession {
     /// Run one delta-run-only search compaction pass
     /// ([`CompactionBasis::prepare_search_deltas`]) and install it.
     pub async fn compact_search_deltas(&mut self) -> Result<CompactionOutcome> {
+        self.ensure_claimed().await?;
         let basis = self.compaction_basis();
         let schema = basis.schema().clone();
         let prepared = basis.prepare_search_deltas(&schema).await?;
@@ -2683,6 +3219,7 @@ impl WriterSession {
     /// Run one search-only compaction pass ([`CompactionBasis::prepare_search_only`])
     /// against the current manifest and install it.
     pub async fn compact_search_segments(&mut self) -> Result<CompactionOutcome> {
+        self.ensure_claimed().await?;
         let basis = self.compaction_basis();
         let schema = basis.schema().clone();
         let prepared = basis.prepare_search_only(&schema).await?;
@@ -2696,6 +3233,7 @@ impl WriterSession {
     /// and only there fails with [`Error::is_search_segment_cap`], changing
     /// nothing. The caller schedules the compaction.
     pub async fn try_flush(&mut self, schema: Schema) -> Result<FlushOutcome> {
+        self.ensure_claimed().await?;
         self.flush_once(schema, SearchSegmentLimit::ProtocolCeiling)
             .await
     }
@@ -2786,6 +3324,7 @@ impl WriterSession {
     /// [`crate::search_lsm_flush::idle_building_generations`]), so an idle
     /// namespace activates it too. Returns whether a manifest was committed.
     pub async fn start_idle_search_generations(&mut self) -> Result<bool> {
+        self.ensure_claimed().await?;
         let store = self.manifest_store.store().clone();
         let paths = self.manifest_store.paths().clone();
         let (states, descriptors) = crate::search_lsm_flush::idle_building_generations(
@@ -2840,6 +3379,7 @@ impl WriterSession {
     /// flush, a reopen): the rows simply stay in the memtable for the next
     /// flush, and the orphaned objects are swept by the janitor.
     pub async fn begin_background_flush(&mut self) -> Result<Option<BackgroundFlush>> {
+        self.ensure_claimed().await?;
         let _ = self.commit_batch().await?;
         if let Err(error) = self.manifest_store.publish_pending_advisory().await {
             tracing::warn!(error = %error, "advisory current.json PUT failed; still owed");
@@ -2873,6 +3413,7 @@ impl WriterSession {
         &mut self,
         built: BuiltBackgroundFlush,
     ) -> Result<BackgroundFlushInstall> {
+        self.ensure_claimed().await?;
         let BuiltBackgroundFlush {
             base,
             frozen,
@@ -2980,6 +3521,7 @@ impl WriterSession {
         built: Vec<crate::flush::builder::BuiltSst>,
         schema: Schema,
     ) -> Result<FlushOutcome> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if !self.current.manifest.ssts.is_empty() || !self.current.manifest.wal_segments.is_empty()
         {
@@ -3146,6 +3688,7 @@ impl WriterSession {
         desc: VectorIndexDescriptor,
         if_not_exists: bool,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         // int8 quantization is cosine-only (the scale-invariant Int8Space).
         // Reject the misconfiguration here — fail-fast — rather than committing a
@@ -3220,6 +3763,7 @@ impl WriterSession {
         desc: TextIndexDescriptor,
         if_not_exists: bool,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         for existing in &self.current.manifest.text_indexes {
             if existing.name == desc.name {
@@ -3279,6 +3823,7 @@ impl WriterSession {
     /// the new manifest version. Error contract mirrors
     /// [`register_vector_index`](Self::register_vector_index).
     pub async fn drop_vector_index(&mut self, name: &str, if_exists: bool) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if !self
             .current
@@ -3331,6 +3876,7 @@ impl WriterSession {
     /// an error, or a no-op success with `if_exists`. Returns the new manifest
     /// version.
     pub async fn drop_text_index(&mut self, name: &str, if_exists: bool) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if !self
             .current
@@ -3378,6 +3924,7 @@ impl WriterSession {
     /// violated constraint. A metadata-only schema commit; the next flush emits
     /// the unique sidecar.
     pub async fn create_unique_constraint(&mut self, label: &str, property: &str) -> Result<u64> {
+        self.ensure_claimed().await?;
         let props = [property.to_string()];
         self.create_unique_constraint_named(None, label, &props, false)
             .await
@@ -3400,6 +3947,7 @@ impl WriterSession {
         properties: &[String],
         if_not_exists: bool,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
 
         if properties.is_empty() {
@@ -3557,6 +4105,7 @@ impl WriterSession {
     /// `MATCH (n:Label {prop: …})`). Non-unique; no data validation. A
     /// metadata-only schema commit.
     pub async fn create_property_index(&mut self, label: &str, property: &str) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.create_property_index_named(None, label, property, false)
             .await
     }
@@ -3573,6 +4122,7 @@ impl WriterSession {
         property: &str,
         if_not_exists: bool,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let already = self
             .current
@@ -3628,6 +4178,7 @@ impl WriterSession {
         if_not_exists: bool,
         hint: &PropertyTypeHint,
     ) -> Result<HintedDdlOutcome> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if hint.label != label || hint.property != property {
             return Err(Error::invariant(
@@ -3663,6 +4214,7 @@ impl WriterSession {
         label: &str,
         property: &str,
     ) -> Result<AutoIndexOutcome> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let existing = self
             .current
@@ -3926,6 +4478,7 @@ impl WriterSession {
         properties: &[String],
         if_not_exists: bool,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
         use namidb_core::schema::IndexDef;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if properties.len() < 2 {
@@ -4029,6 +4582,7 @@ impl WriterSession {
         &mut self,
         schema: namidb_core::Schema,
     ) -> Result<u64> {
+        self.ensure_claimed().await?;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         next.schema = schema;

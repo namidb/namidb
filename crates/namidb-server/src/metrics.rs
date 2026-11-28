@@ -1353,6 +1353,8 @@ impl Metrics {
         render_load(&mut out);
         // 3.6 l
         render_load_aware_reads(&mut out);
+        // 3.6 o
+        render_namespace_open(&mut out);
         out
     }
 }
@@ -1518,6 +1520,175 @@ fn render_load(out: &mut String) {
     );
     let _ = writeln!(out, "# TYPE namidb_load_aware_enabled gauge");
     let _ = writeln!(out, "namidb_load_aware_enabled {}", u8::from(load.enabled));
+}
+
+// 3.6 o: namespace open phases, pointer resolve routes and writer claims.
+
+/// One phase of a namespace open (see `namidb_storage::ingest::OpenReport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceOpenPhase {
+    /// Until the current manifest pointer was known.
+    Resolve,
+    /// Manifest body read.
+    Body,
+    /// Manifest body decode.
+    Parse,
+    /// Memtable snapshot read and WAL replay.
+    Recover,
+    /// Writer claim (format check, claim commit).
+    Claim,
+    /// WAL directory LIST after the claim.
+    WalList,
+    /// Open start until the namespace serves reads.
+    Ready,
+    /// Open start until the writer claim landed.
+    Total,
+}
+
+impl NamespaceOpenPhase {
+    pub const ALL: [NamespaceOpenPhase; 8] = [
+        NamespaceOpenPhase::Resolve,
+        NamespaceOpenPhase::Body,
+        NamespaceOpenPhase::Parse,
+        NamespaceOpenPhase::Recover,
+        NamespaceOpenPhase::Claim,
+        NamespaceOpenPhase::WalList,
+        NamespaceOpenPhase::Ready,
+        NamespaceOpenPhase::Total,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NamespaceOpenPhase::Resolve => "resolve",
+            NamespaceOpenPhase::Body => "body",
+            NamespaceOpenPhase::Parse => "parse",
+            NamespaceOpenPhase::Recover => "recover",
+            NamespaceOpenPhase::Claim => "claim",
+            NamespaceOpenPhase::WalList => "wal_list",
+            NamespaceOpenPhase::Ready => "ready",
+            NamespaceOpenPhase::Total => "total",
+        }
+    }
+}
+
+/// How a writer claim ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceClaimOutcome {
+    /// Claimed inside the open, before the namespace served anything.
+    Inline,
+    /// Claimed in the background after the namespace started serving reads.
+    Deferred,
+    /// A background claim that failed; the namespace incarnation was retired.
+    Failed,
+    /// A background claim skipped because the namespace was evicted first.
+    Skipped,
+}
+
+impl NamespaceClaimOutcome {
+    pub const ALL: [NamespaceClaimOutcome; 4] = [
+        NamespaceClaimOutcome::Inline,
+        NamespaceClaimOutcome::Deferred,
+        NamespaceClaimOutcome::Failed,
+        NamespaceClaimOutcome::Skipped,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NamespaceClaimOutcome::Inline => "inline",
+            NamespaceClaimOutcome::Deferred => "deferred",
+            NamespaceClaimOutcome::Failed => "failed",
+            NamespaceClaimOutcome::Skipped => "skipped",
+        }
+    }
+}
+
+struct NamespaceOpenMetrics {
+    phases: [Histogram; NamespaceOpenPhase::ALL.len()],
+    claims: [AtomicU64; NamespaceClaimOutcome::ALL.len()],
+}
+
+static NAMESPACE_OPEN: std::sync::LazyLock<NamespaceOpenMetrics> =
+    std::sync::LazyLock::new(|| NamespaceOpenMetrics {
+        phases: std::array::from_fn(|_| Histogram::new()),
+        claims: std::array::from_fn(|_| AtomicU64::new(0)),
+    });
+
+/// Record one namespace open phase (process-wide).
+pub fn observe_namespace_open(phase: NamespaceOpenPhase, elapsed: Duration) {
+    NAMESPACE_OPEN.phases[phase as usize].observe(elapsed);
+}
+
+/// Count one writer claim by outcome (process-wide).
+pub fn count_namespace_claim(outcome: NamespaceClaimOutcome) {
+    NAMESPACE_OPEN.claims[outcome as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count of claims with `outcome` so far (tests and diagnostics).
+pub fn namespace_claims(outcome: NamespaceClaimOutcome) -> u64 {
+    NAMESPACE_OPEN.claims[outcome as usize].load(Ordering::Relaxed)
+}
+
+fn render_namespace_open(out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_namespace_open_seconds Namespace open wall-clock by phase (ready: until \
+         reads are served; total: until the writer claim landed)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_namespace_open_seconds histogram");
+    for phase in NamespaceOpenPhase::ALL {
+        NAMESPACE_OPEN.phases[phase as usize].render_into(
+            out,
+            "namidb_namespace_open_seconds",
+            &format!("phase=\"{}\"", phase.as_str()),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_manifest_pointer_resolves_total Manifest loads by how the current pointer \
+         was found (a fallback also counts as list)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_manifest_pointer_resolves_total counter");
+    for (route, count) in namidb_storage::manifest::pointer_resolve_counts() {
+        let _ = writeln!(
+            out,
+            "namidb_manifest_pointer_resolves_total{{route=\"{}\"}} {count}",
+            route.as_str()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_namespace_claims_total Writer claims of opened namespaces by outcome."
+    );
+    let _ = writeln!(out, "# TYPE namidb_namespace_claims_total counter");
+    for outcome in NamespaceClaimOutcome::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_namespace_claims_total{{outcome=\"{}\"}} {}",
+            outcome.as_str(),
+            NAMESPACE_OPEN.claims[outcome as usize].load(Ordering::Relaxed)
+        );
+    }
+}
+
+/// Record every phase of a finished open (see
+/// `namidb_storage::ingest::OpenReport`). Phases an open did not run (no
+/// claim on a bootstrap, no recovery replayed inline) are recorded only when
+/// they took time, so their histograms count real work.
+pub fn observe_open_report(report: &namidb_storage::ingest::OpenReport) {
+    let phases = [
+        (NamespaceOpenPhase::Resolve, report.resolve),
+        (NamespaceOpenPhase::Body, report.body),
+        (NamespaceOpenPhase::Parse, report.parse),
+        (NamespaceOpenPhase::Recover, report.recover),
+        (NamespaceOpenPhase::Claim, report.claim),
+        (NamespaceOpenPhase::WalList, report.wal_list),
+    ];
+    for (phase, elapsed) in phases {
+        if !elapsed.is_zero() {
+            observe_namespace_open(phase, elapsed);
+        }
+    }
 }
 
 /// RAII guard returned by [`Metrics::track_in_flight`]; decrements the

@@ -54,6 +54,14 @@ impl WriterFence {
         }
     }
 
+    /// A fence for `epoch` held by an already-chosen `writer_id`. A claim
+    /// draws its id once and keeps it across retries, so the manifest it
+    /// commits, the fence it returns and every later commit of the session
+    /// name the same writer.
+    pub fn with_writer_id(epoch: Epoch, writer_id: Uuid) -> Self {
+        Self { epoch, writer_id }
+    }
+
     /// Returns `Err(Error::Fenced)` when `current` has surpassed our epoch.
     /// Callers should propagate this and drop any in-flight writes.
     pub fn assert_alive(&self, current: Epoch) -> Result<()> {
