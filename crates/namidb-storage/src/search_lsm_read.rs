@@ -30,6 +30,24 @@ use crate::sst::search_delta::{
 use crate::sst::vector::v5::VectorMemberFilter;
 
 const WINNER_PROBE_BATCH: usize = 512;
+/// Version-table probe chunks one vector reconciliation keeps in flight.
+#[cfg(feature = "vector-index")]
+const RECONCILE_FANOUT: usize = 4;
+
+/// [`RECONCILE_FANOUT`], or `NAMIDB_VECTOR_RECONCILE_FANOUT` (1 probes the
+/// chunks one after another, as 3.5.4 did).
+#[cfg(feature = "vector-index")]
+fn reconcile_fanout() -> usize {
+    static FANOUT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FANOUT.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_RECONCILE_FANOUT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|fanout| *fanout > 0)
+            .unwrap_or(RECONCILE_FANOUT)
+            .min(16)
+    })
+}
 /// Segment lookups inside one query are independent object-store reads. Issuing
 /// them serially turns a generation of N segments into N dependent round trips
 /// before anything can be scored, which dominates cold latency far more than
@@ -1372,23 +1390,68 @@ async fn search_vector_segment(
     value_groups: &[(String, Vec<Value>)],
     canonical_groups: &[(String, Vec<SearchFilterValue>)],
     members: Option<&VectorMemberFilter<'_>>,
+    exhaustive: bool,
 ) -> Result<SegmentVectorCandidates> {
     match segment {
-        OpenedVectorSegment::V5Base { reader, .. } if members.is_some() => {
+        OpenedVectorSegment::V5Base { reader, .. } if members.is_some() && !exhaustive => {
             let members = members.expect("guarded above");
-            // Every page is scored, so the probe is exhaustive by
-            // construction. The caller checked every base has RaBitQ codes.
+            // An ordinary probe that offers only admitted rows; it widens to
+            // every page while the admitted rows it saw are fewer than a
+            // re-rank pool. The caller checked every base has RaBitQ codes.
+            let pages = reader.page_count();
             let result = reader
-                .search_members(
+                .search_members_probed(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef).rerank_factor,
+                    super::vector_v5_search_options(reader, ef),
+                    value_groups,
                     members,
                 )
                 .await?
                 .ok_or_else(|| {
                     Error::invariant("Search-LSM V5 base cannot restrict a search to members")
                 })?;
+            if result.applied_filter_groups != value_groups.len() {
+                return Err(Error::invariant(
+                    "Search-LSM V5 base did not apply every native filter",
+                ));
+            }
+            crate::vector_telemetry::record_member_probe(result.probed_pages >= pages);
+            Ok(SegmentVectorCandidates {
+                hits: result
+                    .hits
+                    .into_iter()
+                    .map(|(node_id, score)| VectorCandidate {
+                        node_id,
+                        score,
+                        version: VectorCandidateVersion::V5Base,
+                    })
+                    .collect(),
+                eligible_rows_seen: result.eligible_rows_seen,
+                probed_all_pages: result.probed_pages >= pages,
+            })
+        }
+        OpenedVectorSegment::V5Base { reader, .. } if members.is_some() => {
+            let members = members.expect("guarded above");
+            // Every page is scored, so the probe is exhaustive by
+            // construction. The caller checked every base has RaBitQ codes.
+            let result = reader
+                .search_members_grouped(
+                    query,
+                    limit,
+                    super::vector_v5_search_options(reader, ef).rerank_factor,
+                    value_groups,
+                    members,
+                )
+                .await?
+                .ok_or_else(|| {
+                    Error::invariant("Search-LSM V5 base cannot restrict a search to members")
+                })?;
+            if result.applied_filter_groups != value_groups.len() {
+                return Err(Error::invariant(
+                    "Search-LSM V5 base did not apply every native filter",
+                ));
+            }
             Ok(SegmentVectorCandidates {
                 hits: result
                     .hits
@@ -1505,22 +1568,38 @@ async fn reconcile_vector_candidates(
     generation: &OpenedVectorGeneration,
     candidates: &[VectorCandidate],
 ) -> Result<Option<Vec<VectorCandidate>>> {
+    use futures::StreamExt as _;
+
     let mut accepted = Vec::with_capacity(candidates.len());
-    for chunk in candidates.chunks(WINNER_PROBE_BATCH) {
-        crate::cancel::check()?;
-        let node_ids = chunk
-            .iter()
-            .map(|candidate| candidate.node_id)
-            .collect::<Vec<_>>();
-        let winners = probe_winners(
-            generation
-                .segments
-                .iter()
-                .rev()
-                .filter_map(OpenedVectorSegment::version_reader),
-            &node_ids,
-        )
-        .await?;
+    let readers: Vec<&SearchVersionTableReader> = generation
+        .segments
+        .iter()
+        .rev()
+        .filter_map(OpenedVectorSegment::version_reader)
+        .collect();
+    // Chunks are independent version-table probes: a few in flight turn a
+    // large `k`'s serial chain of round trips into a short one. Ordered, so
+    // the accepted candidates and any conflict verdict are those of the
+    // serial loop. Built as a Vec of futures first (see `probe_winners`).
+    let probes = candidates
+        .chunks(WINNER_PROBE_BATCH)
+        .map(|chunk| {
+            let readers = readers.clone();
+            async move {
+                crate::cancel::check()?;
+                let node_ids = chunk
+                    .iter()
+                    .map(|candidate| candidate.node_id)
+                    .collect::<Vec<_>>();
+                probe_winners(readers, &node_ids)
+                    .await
+                    .map(|winners| (chunk, winners))
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut probes = futures::stream::iter(probes).buffered(reconcile_fanout());
+    while let Some(probed) = probes.next().await {
+        let (chunk, winners) = probed?;
         if winners.conflict {
             tracing::warn!(
                 index = %generation.state.index_name,
@@ -1544,6 +1623,42 @@ async fn reconcile_vector_candidates(
     Ok(Some(accepted))
 }
 
+/// Whether every segment of `generation` applies every one of `groups`
+/// natively: each value has a native filter form and each property is a
+/// complete filter property of every segment. The same rule
+/// [`vector_search_where`] answers `Unsupported` by, decided from metadata.
+#[cfg(feature = "vector-index")]
+fn vector_generation_supports_groups(
+    generation: &OpenedVectorGeneration,
+    groups: &[(String, Vec<Value>)],
+) -> bool {
+    canonical_search_filter_groups(groups).is_some()
+        && groups.iter().all(|(property, _)| {
+            generation
+                .segments
+                .iter()
+                .all(|segment| segment.supports_filter_property(property))
+        })
+}
+
+/// [`vector_generation_supports_groups`] for the active generation of
+/// `index_name`, opening it the way a search would (segment readers are
+/// cached, so a warm process reads nothing).
+#[cfg(feature = "vector-index")]
+pub(super) async fn vector_filter_groups_native(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    groups: &[(String, Vec<Value>)],
+) -> Result<ActiveSearch<bool>> {
+    Ok(match open_vector_generation(snapshot, index_name).await? {
+        ActiveSearch::NotActive => ActiveSearch::NotActive,
+        ActiveSearch::Unavailable => ActiveSearch::Unavailable,
+        ActiveSearch::Ready(generation) => {
+            ActiveSearch::Ready(vector_generation_supports_groups(&generation, groups))
+        }
+    })
+}
+
 #[cfg(feature = "vector-index")]
 pub(super) async fn vector_search(
     snapshot: &Snapshot<'_>,
@@ -1553,16 +1668,23 @@ pub(super) async fn vector_search(
     ef: usize,
     groups: &[(String, Vec<Value>)],
 ) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
-    vector_search_where(snapshot, index_name, query, k, ef, groups, None).await
+    vector_search_where(snapshot, index_name, query, k, ef, groups, None, true).await
 }
 
 /// [`vector_search`], optionally restricted to the rows whose NodeId
-/// `members` admits. A restricted search scores every row of every segment
-/// (a V5 base from its RaBitQ codes, re-ranked exactly; a VG6 delta exactly)
-/// and reconciles versions like any other, so an `Applied` result with an
-/// exact eligible count is the exact top-`k` of the admitted rows. A
-/// generation with a base that has no RaBitQ codes is `Unavailable`.
+/// `members` admits. With `exhaustive`, a restricted search scores every
+/// row of every segment (a V5 base from its RaBitQ codes, re-ranked
+/// exactly; a VG6 delta exactly) and reconciles versions like any other,
+/// so an `Applied` result with an exact eligible count is the exact top-`k`
+/// of the admitted rows. Without it, a V5 base is probed like an
+/// unfiltered search that offers only admitted rows
+/// ([`crate::sst::vector::v5::VectorV5Reader::search_members_probed`]);
+/// VG6 deltas are still scored exactly, and the eligible count is exact
+/// only when the probe ended on every page. A generation with a base that
+/// has no RaBitQ codes is `Unavailable` for either. `exhaustive` means
+/// nothing without `members`.
 #[cfg(feature = "vector-index")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn vector_search_where(
     snapshot: &Snapshot<'_>,
     index_name: &str,
@@ -1571,6 +1693,7 @@ pub(super) async fn vector_search_where(
     ef: usize,
     groups: &[(String, Vec<Value>)],
     members: Option<&VectorMemberFilter<'_>>,
+    exhaustive: bool,
 ) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
     let generation = match open_vector_generation(snapshot, index_name).await? {
         ActiveSearch::NotActive => return Ok(ActiveSearch::NotActive),
@@ -1590,12 +1713,7 @@ pub(super) async fn vector_search_where(
             CoordinatedVectorFilterResult::Unsupported,
         ));
     };
-    if groups.iter().any(|(property, _)| {
-        generation
-            .segments
-            .iter()
-            .any(|segment| !segment.supports_filter_property(property))
-    }) {
+    if !vector_generation_supports_groups(&generation, groups) {
         return Ok(ActiveSearch::Ready(
             CoordinatedVectorFilterResult::Unsupported,
         ));
@@ -1663,6 +1781,7 @@ pub(super) async fn vector_search_where(
                         groups,
                         canonical_groups,
                         members,
+                        exhaustive,
                     )
                     .await,
                 )
@@ -3891,6 +4010,126 @@ mod tests {
                 .map(Uuid::from_u128)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Native applicability is decided per segment from metadata: a group
+    /// every segment materialises is native, an unknown property or a
+    /// value without a native form (null) is not; scores of a Search-LSM
+    /// generation are exact.
+    #[cfg(feature = "vector-index")]
+    #[tokio::test]
+    async fn vector_filter_groups_native_reports_per_segment() {
+        let fixture = vector_fixture().await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        let native = |groups: Vec<(String, Vec<Value>)>| {
+            let snapshot = &snapshot;
+            async move {
+                snapshot
+                    .vector_filter_groups_native("law_vec", &groups)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(native(vec![]).await, Some(true));
+        assert_eq!(
+            native(vec![("vigente".into(), vec![Value::Bool(true)])]).await,
+            Some(true)
+        );
+        assert_eq!(
+            native(vec![("missing".into(), vec![Value::Bool(true)])]).await,
+            Some(false)
+        );
+        assert_eq!(
+            native(vec![("vigente".into(), vec![Value::Null])]).await,
+            Some(false)
+        );
+        assert_eq!(
+            snapshot
+                .vector_filter_groups_native("no_such_index", &[("vigente".into(), vec![])])
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(snapshot.vector_scores_exact("law_vec").await.unwrap());
+        assert!(!snapshot.vector_scores_exact("no_such_index").await.unwrap());
+    }
+
+    /// A member-restricted search returns only admitted rows, reconciles
+    /// versions like every route, applies native groups with the members,
+    /// and proves completeness when every admitted row was considered.
+    #[cfg(feature = "vector-index")]
+    #[tokio::test]
+    async fn member_restricted_search_reconciles_and_applies_groups() {
+        let fixture = vector_fixture().await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        // Live rows: 1 (moved to -x), 3 (flag off), 4, 5; 2 was deleted.
+        let admit = |id: &NodeId| [1u128, 2, 3, 4].contains(&id.0.as_u128());
+        for exhaustive in [false, true] {
+            let Some(super::super::VectorFilterSearch::Applied {
+                hits,
+                eligible_count,
+                ..
+            }) = snapshot
+                .try_vector_search_where("law_vec", &[1.0, 0.0], 10, 64, &[], Some(&admit), exhaustive)
+                .await
+                .unwrap()
+            else {
+                panic!("member search applies");
+            };
+            assert_eq!(
+                hits.iter().map(|(id, _)| id.0.as_u128()).collect::<Vec<_>>(),
+                [4, 3, 1],
+                "deleted 2 and stale versions never surface"
+            );
+            assert_eq!(eligible_count, 3);
+            let Some(super::super::VectorFilterSearch::Applied { hits, .. }) = snapshot
+                .try_vector_search_where(
+                    "law_vec",
+                    &[1.0, 0.0],
+                    10,
+                    64,
+                    &[("vigente".into(), vec![Value::Bool(true)])],
+                    Some(&admit),
+                    exhaustive,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("native groups apply with members");
+            };
+            assert_eq!(
+                hits.iter().map(|(id, _)| id.0.as_u128()).collect::<Vec<_>>(),
+                [4, 1]
+            );
+            assert!(matches!(
+                snapshot
+                    .try_vector_search_where(
+                        "law_vec",
+                        &[1.0, 0.0],
+                        10,
+                        64,
+                        &[("missing".into(), vec![Value::Bool(true)])],
+                        Some(&admit),
+                        exhaustive,
+                    )
+                    .await
+                    .unwrap(),
+                Some(super::super::VectorFilterSearch::Unsupported)
+            ));
+        }
+        // Without members it is the filter-group search.
+        let Some(super::super::VectorFilterSearch::Applied { hits, .. }) = snapshot
+            .try_vector_search_where("law_vec", &[1.0, 0.0], 10, 64, &[], None, false)
+            .await
+            .unwrap()
+        else {
+            panic!("plain search applies");
+        };
+        assert_eq!(hits.len(), 4);
     }
 
     #[cfg(feature = "vector-index")]

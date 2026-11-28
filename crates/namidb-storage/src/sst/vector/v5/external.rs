@@ -1943,6 +1943,7 @@ mod tests {
                         nprobe: external_reader.page_count(),
                         max_nprobe: external_reader.page_count(),
                         rerank_factor: 32,
+                        ..VectorV5SearchOptions::default()
                     },
                 )
                 .await
@@ -1955,6 +1956,7 @@ mod tests {
                         nprobe: memory_reader.page_count(),
                         max_nprobe: memory_reader.page_count(),
                         rerank_factor: 32,
+                        ..VectorV5SearchOptions::default()
                     },
                 )
                 .await
@@ -2023,6 +2025,7 @@ mod tests {
                 nprobe: 1,
                 max_nprobe: 1,
                 rerank_factor: 8,
+                ..VectorV5SearchOptions::default()
             };
             let filtered = reader
                 .search_filter_groups(&vector, 4, options, &groups)
@@ -2107,6 +2110,7 @@ mod tests {
                     nprobe: 1,
                     max_nprobe: reader.page_count(),
                     rerank_factor: 16,
+                    ..VectorV5SearchOptions::default()
                 },
                 &[
                     ("color".to_string(), vec![Value::Str("red".to_string())]),
@@ -2246,6 +2250,7 @@ mod tests {
                     nprobe: reader.page_count(),
                     max_nprobe: reader.page_count(),
                     rerank_factor: 32,
+                    ..VectorV5SearchOptions::default()
                 },
             )
             .await

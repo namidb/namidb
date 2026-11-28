@@ -1363,7 +1363,81 @@ impl Metrics {
         render_row_routes(&mut out);
         // 3.6 g
         render_graph_routes(&mut out);
+        // 3.6 v1
+        render_vector_core(&mut out);
         out
+    }
+}
+
+// 3.6 v1
+/// Vector search core counters from [`namidb_storage::vector_telemetry`] and
+/// search-workspace reservations a deadline or cancel ended.
+fn render_vector_core(out: &mut String) {
+    use std::fmt::Write as _;
+    let core = namidb_storage::vector_telemetry::counters();
+    let interrupted = namidb_storage::search_workspace::search_workspace_metrics()
+        .map(|metrics| metrics.interrupted_reservations)
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_workspace_interrupted_total Search-workspace reservations a \
+         query's deadline or cancel ended while it waited."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_workspace_interrupted_total counter");
+    let _ = writeln!(out, "namidb_search_workspace_interrupted_total {interrupted}");
+    let counters: [(&str, &str, &[(&str, u64)]); 5] = [
+        (
+            "namidb_vector_member_probes_total",
+            "Member-restricted vector probes by how they ended.",
+            &[
+                ("outcome=\"partial\"", core.member_probe_partial),
+                ("outcome=\"exhaustive\"", core.member_probe_exhaustive),
+            ],
+        ),
+        (
+            "namidb_vector_rerank_total",
+            "Exact vector re-rank work: searches, dependent I/O waves, rows, budget cuts.",
+            &[
+                ("kind=\"searches\"", core.rerank_searches),
+                ("kind=\"waves\"", core.rerank_waves),
+                ("kind=\"rows\"", core.rerank_rows),
+                ("kind=\"budget_cuts\"", core.rerank_budget_cuts),
+            ],
+        ),
+        (
+            "namidb_vector_fine_coalesced_total",
+            "Coalesced fine-page reads: reads, fetch runs, pages needed, pages already cached.",
+            &[
+                ("kind=\"reads\"", core.fine_coalesced_reads),
+                ("kind=\"runs\"", core.fine_coalesced_runs),
+                ("kind=\"pages\"", core.fine_coalesced_pages),
+                ("kind=\"hit_pages\"", core.fine_coalesced_hit_pages),
+            ],
+        ),
+        (
+            "namidb_vector_probe_total",
+            "Clustered-base vector probes and the rows they scored.",
+            &[
+                ("kind=\"searches\"", core.probe_searches),
+                ("kind=\"rows\"", core.probed_rows),
+            ],
+        ),
+        (
+            "namidb_vector_probe_adaptive_extensions_total",
+            "Vector probes adaptive termination extended past their minimum.",
+            &[("", core.adaptive_extensions)],
+        ),
+    ];
+    for (name, help, series) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        for (labels, value) in series {
+            if labels.is_empty() {
+                let _ = writeln!(out, "{name} {value}");
+            } else {
+                let _ = writeln!(out, "{name}{{{labels}}} {value}");
+            }
+        }
     }
 }
 
@@ -2464,6 +2538,23 @@ mod tests {
         assert!(with_memory.contains("namidb_search_workspace_bytes{kind=\"reserved\"} "));
         assert!(with_memory
             .contains("namidb_search_workspace_reservations_total{outcome=\"rejected\"} "));
+    }
+
+    // 3.6 v1
+    #[test]
+    fn vector_core_counters_are_exported() {
+        let mut out = String::new();
+        render_vector_core(&mut out);
+        for series in [
+            "namidb_search_workspace_interrupted_total ",
+            "namidb_vector_member_probes_total{outcome=\"partial\"} ",
+            "namidb_vector_rerank_total{kind=\"budget_cuts\"} ",
+            "namidb_vector_fine_coalesced_total{kind=\"runs\"} ",
+            "namidb_vector_probe_total{kind=\"rows\"} ",
+            "namidb_vector_probe_adaptive_extensions_total ",
+        ] {
+            assert!(out.contains(series), "{series} missing");
+        }
     }
 
     #[test]

@@ -1090,6 +1090,19 @@ impl VectorGraphIndex {
         self.search_filtered_ordinals(query, k, ef, |_, id| is_allowed(id))
     }
 
+    /// Whether [`Self::search_filter_groups`] applies every one of
+    /// `groups` from this body's postings: each property has postings and
+    /// each value is a String or Bool equality. (A search skips a group it
+    /// cannot apply; this answers whether none would be skipped.)
+    pub(crate) fn supports_filter_groups(&self, groups: &[(String, Vec<Value>)]) -> bool {
+        groups.iter().all(|(property, alternatives)| {
+            self.filter_postings.contains_key(property)
+                && alternatives
+                    .iter()
+                    .all(|value| encode_vector_filter_value(value).is_some())
+        })
+    }
+
     /// Native metadata-filtered search. Each group is `(property, OR-values)`;
     /// groups AND-combine. Unsupported properties are left to the executor's
     /// residual predicate, while every materialised group narrows an ordinal
@@ -1406,6 +1419,37 @@ mod tests {
 
         let hits = idx.search(&query, usize::MAX, usize::MAX);
         assert_eq!(hits.len(), 12);
+    }
+
+    /// Whether a legacy body could apply every group is answered from its
+    /// postings alone, so a caller can decline without walking the graph.
+    #[test]
+    fn legacy_supports_filter_groups_only_with_postings_and_encodable_values() {
+        let mut members = Vec::new();
+        let mut postings =
+            VectorFilterPostingsBuilder::new(["b".to_string()], VectorFilterLimits::default());
+        for i in 0..6u64 {
+            let mut id = [0u8; 16];
+            id[0..8].copy_from_slice(&i.to_be_bytes());
+            members.push((id, vec![1.0, i as f32 * 0.01, 0.0, 0.0]));
+            postings.observe(
+                i as u32,
+                &BTreeMap::from([("b".into(), Value::Bool(i % 2 == 0))]),
+            );
+        }
+        let d = desc("legacy-supports", VectorMetric::Cosine, 4);
+        let (body, _) = build_body_with_filter_postings(&d, members, postings.finish())
+            .unwrap()
+            .unwrap();
+        let idx = VectorGraphIndex::decode(&body).unwrap();
+        assert!(idx.supports_filter_groups(&[]));
+        assert!(idx.supports_filter_groups(&[("b".into(), vec![Value::Bool(true)])]));
+        assert!(!idx.supports_filter_groups(&[("a".into(), vec![Value::Bool(true)])]));
+        assert!(!idx.supports_filter_groups(&[("b".into(), vec![Value::I64(1)])]));
+        assert!(!idx.supports_filter_groups(&[
+            ("b".into(), vec![Value::Bool(true)]),
+            ("a".into(), vec![Value::Str("x".into())]),
+        ]));
     }
 
     #[test]

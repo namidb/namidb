@@ -71,6 +71,13 @@ const COALESCED_MAX_GAP_BYTES: u64 = 512 * 1024;
 
 /// Page of [`ReadGranularity::Fine`] reads.
 pub const FINE_RANGE_PAGE_BYTES: u64 = 16 * 1024;
+/// Largest run [`PinnedObjectRangeSource::read_fine_coalesced`] fetches
+/// with one GET: at object-store bandwidth a MiB is a few milliseconds,
+/// one more dependent request tens.
+pub const FINE_COALESCE_MAX_SPAN_BYTES: u64 = 1024 * 1024;
+/// Cached or unneeded fine pages a coalesced run reads through rather than
+/// split into two requests.
+pub const FINE_COALESCE_MAX_GAP_PAGES: u64 = 2;
 
 /// How a range read maps onto cache entries and authoritative GETs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1653,6 +1660,28 @@ pub async fn background_reads<F: std::future::Future>(work: F) -> F::Output {
     BACKGROUND_READ.scope((), work).await
 }
 
+/// `NAMIDB_RANGE_READ_INTERRUPTIBLE=0`: start pinned range reads whatever
+/// the reading query's deadline or cancel flag says (3.5.4 behaviour).
+fn range_read_interruptible() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_RANGE_READ_INTERRUPTIBLE").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
+/// `Err` with the query's interrupt (timeout, cancel, memory) when a guard
+/// in scope on this task has fired and interruptible reads are on.
+#[inline]
+fn check_read_interrupt() -> crate::error::Result<()> {
+    if crate::cancel::interrupted().is_none() || !range_read_interruptible() {
+        return Ok(());
+    }
+    crate::cancel::check()
+}
+
 #[derive(Clone)]
 pub struct PinnedObjectRangeSource {
     store: Arc<dyn ObjectStore>,
@@ -1854,6 +1883,11 @@ impl PinnedObjectRangeSource {
         range: Range<u64>,
         granularity: ReadGranularity,
     ) -> crate::error::Result<Bytes> {
+        // A query past its deadline (or cancelled) starts no more reads.
+        // Checked here, per range, and never inside the single-flight
+        // fetch below: other queries waiting on the same entry must not
+        // inherit this query's interrupt.
+        check_read_interrupt()?;
         let _background = match BACKGROUND_READ.try_with(|_| ()) {
             Ok(()) if BACKGROUND_READ_AWAITED.load(Ordering::Relaxed) == 0 => Some(
                 background_read_gate()
@@ -1952,6 +1986,291 @@ impl PinnedObjectRangeSource {
             .buffered(concurrency)
             .try_collect()
             .await
+    }
+
+    /// [`Self::read_ranges_as`] with [`ReadGranularity::Fine`], fetching
+    /// the missing fine pages in runs: every distinct fine page the ranges
+    /// touch is looked up first; the missing ones are grouped into runs of
+    /// neighbouring pages (gaps of at most `FINE_COALESCE_MAX_GAP_PAGES`
+    /// pages, at most `FINE_COALESCE_MAX_SPAN_BYTES` per run), one GET per
+    /// run, and each page is admitted as the ordinary Fine entry a later
+    /// read finds. Pages inside a run go through the cache's single-flight
+    /// read, so a page another reader is fetching is awaited, not read
+    /// again, and a run whose pages all turned up meanwhile issues no GET.
+    /// Scattered row reads that cost one request per 16 KiB page (several
+    /// thousand for a large exact re-rank) cost one per run. Gap pages a run
+    /// reads through are not admitted. Without a range cache this is
+    /// [`Self::read_ranges_as`].
+    pub async fn read_fine_coalesced(
+        &self,
+        ranges: &[Range<u64>],
+    ) -> crate::error::Result<Vec<Bytes>> {
+        self.read_fine_coalesced_with(
+            ranges,
+            FINE_COALESCE_MAX_SPAN_BYTES,
+            FINE_COALESCE_MAX_GAP_PAGES,
+        )
+        .await
+    }
+
+    /// [`Self::read_fine_coalesced`] with explicit run limits.
+    pub async fn read_fine_coalesced_with(
+        &self,
+        ranges: &[Range<u64>],
+        max_span: u64,
+        max_gap_pages: u64,
+    ) -> crate::error::Result<Vec<Bytes>> {
+        let Some(cache) = self.range_cache.clone() else {
+            return self.read_ranges_as(ranges, ReadGranularity::Fine).await;
+        };
+        for range in ranges {
+            self.validate_range(range)?;
+        }
+        check_read_interrupt()?;
+        let _background = match BACKGROUND_READ.try_with(|_| ()) {
+            Ok(()) if BACKGROUND_READ_AWAITED.load(Ordering::Relaxed) == 0 => Some(
+                background_read_gate()
+                    .acquire()
+                    .await
+                    .expect("background read gate is never closed"),
+            ),
+            _ => None,
+        };
+        let result = self
+            .read_fine_coalesced_inner(&cache, ranges, max_span, max_gap_pages)
+            .await;
+        if result.is_err() {
+            forget_create_only_head(&self.store, &self.meta.location);
+        }
+        result
+    }
+
+    async fn read_fine_coalesced_inner(
+        &self,
+        cache: &ImmutableRangeCache,
+        ranges: &[Range<u64>],
+        max_span: u64,
+        max_gap_pages: u64,
+    ) -> crate::error::Result<Vec<Bytes>> {
+        let page_size = FINE_RANGE_PAGE_BYTES
+            .min(cache.config().page_size_bytes as u64)
+            .max(1);
+        let size = self.meta.size;
+        let page_of = |start: u64| start..start.saturating_add(page_size).min(size);
+        let mut starts: Vec<u64> = ranges
+            .iter()
+            .filter(|range| !range.is_empty())
+            .flat_map(|range| {
+                (range.start / page_size..range.end.div_ceil(page_size)).map(|p| p * page_size)
+            })
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let token = format!(
+            "{}@{}",
+            self.generation
+                .cache_token()
+                .map_err(|error| pinned_range_cache_error(&self.meta.location, error))?,
+            cache_store_token(&self.store)
+        );
+        let path = self.meta.location.to_string();
+        let mut values: Vec<Option<Bytes>> = vec![None; starts.len()];
+        for (slot, start) in values.iter_mut().zip(&starts) {
+            let page = page_of(*start);
+            // A local cache failure is only a miss here.
+            if let Ok(Some(bytes)) = cache.get(&path, &token, page.clone()).await {
+                if bytes.len() as u64 == page.end - page.start {
+                    *slot = Some(bytes);
+                }
+            }
+        }
+        let hits = values.iter().filter(|value| value.is_some()).count();
+        // Runs of missing pages: `(first slot, end slot)` over `starts`.
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for (slot, start) in starts.iter().enumerate() {
+            if values[slot].is_some() {
+                continue;
+            }
+            let joins = runs.last().is_some_and(|run| {
+                let first = starts[*run.first().expect("runs are never empty")];
+                let last = starts[*run.last().expect("runs are never empty")];
+                start - last <= (max_gap_pages + 1) * page_size
+                    && page_of(*start).end - first <= max_span.max(page_size)
+            });
+            if joins {
+                runs.last_mut().expect("checked").push(slot);
+            } else {
+                runs.push(vec![slot]);
+            }
+        }
+        crate::vector_telemetry::record_fine_coalesced(starts.len(), hits, runs.len());
+        let fetched: Vec<Vec<(usize, Bytes)>> = stream::iter(runs.into_iter().map(|run| {
+            let span = starts[run[0]]..page_of(starts[*run.last().expect("non-empty")]).end;
+            let pages: Vec<(usize, Range<u64>)> = run
+                .iter()
+                .map(|slot| (*slot, page_of(starts[*slot])))
+                .collect();
+            self.read_fine_run(cache, &path, &token, span, pages)
+        }))
+        .buffer_unordered(MAX_PINNED_OBJECT_SMALL_READS)
+        .try_collect()
+        .await?;
+        for (slot, bytes) in fetched.into_iter().flatten() {
+            values[slot] = Some(bytes);
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        let mut logical = 0u64;
+        for range in ranges {
+            self.counters
+                .logical_requests
+                .fetch_add(1, Ordering::Relaxed);
+            if range.is_empty() {
+                out.push(Bytes::new());
+                continue;
+            }
+            let first = starts
+                .binary_search(&(range.start / page_size * page_size))
+                .map_err(|_| crate::error::Error::Corrupted {
+                    path: self.meta.location.to_string(),
+                    detail: "coalesced fine read lost a page".into(),
+                })?;
+            let value = |slot: usize| {
+                values
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| crate::error::Error::Corrupted {
+                        path: self.meta.location.to_string(),
+                        detail: "coalesced fine read returned too few pages".into(),
+                    })
+            };
+            let page_start = starts[first];
+            let bytes = if range.end <= page_start + page_size {
+                let page = value(first)?;
+                let from = (range.start - page_start) as usize;
+                let to = (range.end - page_start) as usize;
+                if to > page.len() {
+                    return Err(crate::error::Error::Corrupted {
+                        path: self.meta.location.to_string(),
+                        detail: "coalesced fine page is short".into(),
+                    });
+                }
+                page.slice(from..to)
+            } else {
+                let mut assembled = BytesMut::with_capacity((range.end - range.start) as usize);
+                let mut slot = first;
+                while slot < starts.len() && starts[slot] < range.end {
+                    let page = value(slot)?;
+                    let page_start = starts[slot];
+                    let from = range.start.max(page_start) - page_start;
+                    let to = range.end.min(page_start + page.len() as u64) - page_start;
+                    assembled.extend_from_slice(&page[from as usize..to as usize]);
+                    slot += 1;
+                }
+                assembled.freeze()
+            };
+            let bytes = self.validate_length(range.clone(), bytes)?;
+            logical += bytes.len() as u64;
+            out.push(bytes);
+        }
+        self.counters
+            .logical_bytes
+            .fetch_add(logical, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    /// One run of [`Self::read_fine_coalesced`]: every page of it through
+    /// the cache's single-flight read, all misses served by one shared GET
+    /// of `span`, issued at most once and only if some page still misses.
+    async fn read_fine_run(
+        &self,
+        cache: &ImmutableRangeCache,
+        path: &str,
+        token: &str,
+        span: Range<u64>,
+        pages: Vec<(usize, Range<u64>)>,
+    ) -> crate::error::Result<Vec<(usize, Bytes)>> {
+        // Checked before the run starts, never inside the shared fetch:
+        // other readers awaiting these pages must not inherit it.
+        check_read_interrupt()?;
+        let wire = {
+            let source = self.clone();
+            let span = span.clone();
+            async move { source.small_read(span).await.map_err(Arc::new) }
+                .boxed()
+                .shared()
+        };
+        let slice = |bytes: &Bytes, page: &Range<u64>| {
+            let start = usize::try_from(page.start - span.start).expect("validated range fits usize");
+            let end = usize::try_from(page.end - span.start).expect("validated range fits usize");
+            bytes.slice(start..end)
+        };
+        let span = &span;
+        let reads = pages.into_iter().map(|(slot, page)| {
+            let wire = wire.clone();
+            let span_start = span.start;
+            let slice = &slice;
+            async move {
+                let fetch_page = page.clone();
+                let fetched = cache
+                    .get_or_fetch(path, token, page.clone(), move || async move {
+                        let bytes = wire.await?;
+                        let start = usize::try_from(fetch_page.start - span_start)
+                            .expect("validated range fits usize");
+                        let end = usize::try_from(fetch_page.end - span_start)
+                            .expect("validated range fits usize");
+                        // A copy, so the cached page does not pin the run.
+                        Ok::<_, Arc<crate::error::Error>>(Bytes::copy_from_slice(
+                            &bytes[start..end],
+                        ))
+                    })
+                    .await;
+                match fetched {
+                    Ok(bytes) => Ok((slot, bytes)),
+                    Err(error) if error.is_local_failure() => {
+                        tracing::warn!(
+                            path = %self.meta.location,
+                            start = page.start,
+                            end = page.end,
+                            error = %error,
+                            "local range-cache failure in a coalesced fine read; reading the run"
+                        );
+                        let bytes = self.small_read(span.clone()).await?;
+                        Ok((slot, slice(&bytes, &page)))
+                    }
+                    Err(error) => Err(pinned_range_cache_error(&self.meta.location, error)),
+                }
+            }
+        });
+        futures::future::try_join_all(reads).await
+    }
+
+    /// One authoritative GET of `range` on the small-read gate (the gate
+    /// [`ReadGranularity::Fine`] misses take), counted as remote I/O.
+    async fn small_read(&self, range: Range<u64>) -> crate::error::Result<Bytes> {
+        let _permit = self
+            .small_remote_limit
+            .acquire()
+            .await
+            .expect("pinned range semaphore is never closed");
+        self.counters
+            .remote_requests
+            .fetch_add(1, Ordering::Relaxed);
+        let options = self.generation.get_options(range.clone());
+        let result = self.store.get_opts(&self.meta.location, options).await?;
+        validate_get_result(
+            &result,
+            &self.meta.location,
+            &self.generation,
+            self.meta.size,
+            &range,
+        )
+        .map_err(|error| pinned_range_cache_error(&self.meta.location, error))?;
+        let bytes = result.bytes().await?;
+        let bytes = self.validate_length(range, bytes)?;
+        self.counters
+            .remote_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
     }
 
     /// Read `blocks` (sorted by offset, non-overlapping) with a few large
@@ -3272,6 +3591,160 @@ mod tests {
             .unwrap();
         let meta = store.head(&location).await.unwrap();
         (store, cache, meta, body)
+    }
+
+    /// Neighbouring missing fine pages are one GET; a cached page splits a
+    /// run only when the gap exceeds the limit; the bytes equal the
+    /// page-by-page read and every page fetched is admitted as the Fine
+    /// entry a later read hits.
+    #[tokio::test]
+    async fn coalesced_fine_reads_fetch_runs_and_admit_pages() {
+        const P: u64 = FINE_RANGE_PAGE_BYTES;
+        let (store, cache, meta, body) = slow_source_fixture(Duration::ZERO).await;
+        let source = PinnedObjectRangeSource::from_meta_with_cache(
+            store.clone() as Arc<dyn ObjectStore>,
+            meta.clone(),
+            Some(cache.clone()),
+        )
+        .unwrap();
+        let gets = || store.gets.load(AtomicOrdering::Relaxed);
+        let slice = |range: &Range<u64>| body.slice(range.start as usize..range.end as usize);
+
+        // Three rows in three adjacent pages: one GET.
+        let rows = vec![10 * P + 100..10 * P + 4196, 11 * P..11 * P + 4096, 12 * P + 5..13 * P];
+        let read = source.read_fine_coalesced(&rows).await.unwrap();
+        assert_eq!(gets(), 1);
+        for (range, bytes) in rows.iter().zip(&read) {
+            assert_eq!(bytes, &slice(range));
+        }
+        // Admitted as Fine pages: the per-page path now hits.
+        source
+            .read_ranges_as(&rows, ReadGranularity::Fine)
+            .await
+            .unwrap();
+        assert_eq!(gets(), 1);
+
+        // Pages 20 and 23 around a cached page 22: a gap of two pages (one
+        // unneeded, one cached) reads through, so 20..24 is one run.
+        source
+            .read_ranges_as(&[22 * P..22 * P + 10], ReadGranularity::Fine)
+            .await
+            .unwrap();
+        let before = gets();
+        let around = vec![20 * P..20 * P + 10, 22 * P + 1..22 * P + 9, 23 * P + 3..23 * P + 9];
+        let read = source.read_fine_coalesced(&around).await.unwrap();
+        assert_eq!(gets() - before, 1, "a gap of two pages reads through");
+        for (range, bytes) in around.iter().zip(&read) {
+            assert_eq!(bytes, &slice(range));
+        }
+        // Pages 30 and 34: a three-page gap splits the run.
+        let before = gets();
+        let apart = vec![30 * P..30 * P + 10, 34 * P..34 * P + 10];
+        source.read_fine_coalesced(&apart).await.unwrap();
+        assert_eq!(gets() - before, 2, "a gap above the limit splits");
+        // A range spanning pages assembles across them; a run never
+        // exceeds its span limit.
+        let before = gets();
+        let long = vec![40 * P + 7..47 * P + 3];
+        let read = source
+            .read_fine_coalesced_with(&long, 4 * P, FINE_COALESCE_MAX_GAP_PAGES)
+            .await
+            .unwrap();
+        assert_eq!(read[0], slice(&long[0]));
+        assert_eq!(gets() - before, 2, "8 pages in runs of at most 4");
+        // Everything cached: no request at all; empty ranges are empty.
+        let before = gets();
+        let mixed = vec![10 * P + 1..10 * P + 2, 0..0, 46 * P..46 * P + 1];
+        let read = source.read_fine_coalesced(&mixed).await.unwrap();
+        assert_eq!(gets(), before);
+        assert!(read[1].is_empty());
+        assert_eq!(read[2], slice(&mixed[2]));
+        // The last, short page of the object.
+        let tail = vec![meta.size - 3..meta.size];
+        assert_eq!(
+            source.read_fine_coalesced(&tail).await.unwrap()[0],
+            slice(&tail[0])
+        );
+        // Out-of-range requests are rejected before any read.
+        assert!(source
+            .read_fine_coalesced(&[meta.size - 1..meta.size + 1])
+            .await
+            .is_err());
+    }
+
+    /// Concurrent coalesced readers of the same cold pages share the GETs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_coalesced_fine_reads_share_fetches() {
+        let (store, cache, meta, body) = slow_source_fixture(Duration::from_millis(30)).await;
+        let rows: Vec<Range<u64>> = (0..64u64)
+            .map(|i| 200_000 + i * 9_000..200_000 + i * 9_000 + 4_096)
+            .collect();
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let source = PinnedObjectRangeSource::from_meta_with_cache(
+                    store.clone() as Arc<dyn ObjectStore>,
+                    meta.clone(),
+                    Some(cache.clone()),
+                )
+                .unwrap();
+                let rows = rows.clone();
+                tokio::spawn(async move { source.read_fine_coalesced(&rows).await.unwrap() })
+            })
+            .collect();
+        for reader in readers {
+            for (range, bytes) in rows.iter().zip(reader.await.unwrap()) {
+                assert_eq!(bytes, body.slice(range.start as usize..range.end as usize));
+            }
+        }
+        // 64 rows 9 KB apart fill ~36 adjacent fine pages: a handful of
+        // 1 MiB runs at most, shared by the eight readers (a reader that
+        // looked up before the others admitted may start its own run).
+        let gets = store.gets.load(AtomicOrdering::Relaxed);
+        assert!(gets <= 8, "{gets} GETs");
+    }
+
+    /// A query past its deadline (or cancelled) starts no range read: every
+    /// granularity answers with the query's interrupt and no GET leaves.
+    #[tokio::test]
+    async fn interrupted_queries_start_no_reads() {
+        let (store, cache, meta, body) = slow_source_fixture(Duration::ZERO).await;
+        let source = PinnedObjectRangeSource::from_meta_with_cache(
+            store.clone() as Arc<dyn ObjectStore>,
+            meta,
+            Some(cache),
+        )
+        .unwrap();
+        let ranges = vec![0..100, 70_000..90_000, 1_000_000..1_000_016];
+        for granularity in [
+            ReadGranularity::Pages,
+            ReadGranularity::Block,
+            ReadGranularity::Fine,
+        ] {
+            let expired = crate::cancel::with_deadline(
+                Some(std::time::Instant::now()),
+                source.read_ranges_as(&ranges, granularity),
+            )
+            .await;
+            assert!(
+                matches!(expired, Err(crate::error::Error::Timeout)),
+                "{granularity:?}: {expired:?}"
+            );
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let cancelled = crate::cancel::with_cancel_flag(
+                flag,
+                source.read_range_as(0..10, granularity),
+            )
+            .await;
+            assert!(matches!(cancelled, Err(crate::error::Error::Cancelled)));
+        }
+        assert_eq!(store.gets.load(AtomicOrdering::Relaxed), 0);
+        // Unguarded, the same reads go out.
+        let read = source
+            .read_ranges_as(&ranges, ReadGranularity::Fine)
+            .await
+            .unwrap();
+        assert_eq!(read[1], body.slice(70_000..90_000));
+        assert!(store.gets.load(AtomicOrdering::Relaxed) > 0);
     }
 
     /// Concurrent queries that miss the same cold blocks, pages or fine rows

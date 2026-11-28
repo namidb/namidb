@@ -6,6 +6,10 @@
 //! `j` becomes NodeId `j`), `--queries` `Q × dim` f32 rows and `--truth`
 //! `Q × truth_k` u32 row numbers of the exact neighbours.
 //!
+//! A `--truth` path ending in `.ids` holds `Q × truth_k` 16-byte NodeIds
+//! instead: for a base built elsewhere (whose ids are not row numbers) it
+//! is computed by an exact scan of the base on first use and reused after.
+//!
 //! `--synthetic N` instead generates a production-shaped clustered corpus
 //! (`--clusters` centers, per-row noise of norm 0.45-0.8, unit rows) on the
 //! fly, so a multi-million-row run needs no input file; it writes the
@@ -56,6 +60,17 @@ pub struct RabitqEvalConfig {
     pub synthetic: Option<usize>,
     pub clusters: usize,
     pub seed: u64,
+    /// Member-restricted mode: restrict every search to about this many
+    /// rows per thousand (a fixed hash of the row number, spread like the
+    /// corpus). The RaBitQ column is then the partial member probe and the
+    /// int8 column the exhaustive member scan. 0 is off.
+    pub member_permille: u32,
+}
+
+/// Whether row `row` belongs to the member set of `permille` rows per
+/// thousand (a multiplicative hash, uncorrelated with the layout).
+fn is_member(row: u32, permille: u32) -> bool {
+    (row.wrapping_mul(2_654_435_761) >> 8) % 1000 < permille
 }
 
 #[derive(Debug, Serialize)]
@@ -83,6 +98,13 @@ pub struct PathReport {
     pub cold_ms_p95: f64,
     pub cold_bytes_mean: f64,
     pub cold_requests_mean: f64,
+    /// Dependent store round trips of a cold query (128 small reads in
+    /// flight per trip).
+    pub cold_round_trips_mean: f64,
+    /// Rows the probe scored (a native-filter-free probe sees every row of
+    /// its pages).
+    pub probed_rows_mean: f64,
+    pub probed_pages_mean: f64,
     /// Bytes the warm cache holds after every query ran: what this path
     /// keeps resident to stay warm (code or navigation blocks plus re-rank
     /// rows touched).
@@ -451,14 +473,22 @@ fn build(config: &RabitqEvalConfig, desc: &VectorIndexDescriptor) -> Result<Buil
 /// File-backed range source with an optional exact-range cache and an
 /// optional simulated object store (one round trip per batch call plus a
 /// bandwidth term) for cache misses.
+///
+/// Small reads (`read_small`: exact re-rank rows) are modelled the way the
+/// engine's pinned source serves them: aligned 16 KiB fine pages, cached
+/// per page, misses fetched one request per page or (with
+/// `NAMIDB_VECTOR_FINE_COALESCE` on, the default) one per run of
+/// neighbouring pages, up to 128 requests in flight per round trip.
 #[derive(Debug)]
 struct EvalSource {
     file: File,
     cache: Option<Mutex<HashMap<(u64, u64), Bytes>>>,
+    fine_pages: Mutex<std::collections::HashSet<u64>>,
     latency: Duration,
     bytes_per_sec: f64,
     bytes: AtomicU64,
     requests: AtomicU64,
+    round_trips: AtomicU64,
 }
 
 impl EvalSource {
@@ -466,10 +496,12 @@ impl EvalSource {
         Ok(Self {
             file: File::open(path)?,
             cache: cached.then(|| Mutex::new(HashMap::new())),
+            fine_pages: Mutex::new(std::collections::HashSet::new()),
             latency: Duration::from_millis(latency_ms),
             bytes_per_sec: mib_per_sec * 1024.0 * 1024.0,
             bytes: AtomicU64::new(0),
             requests: AtomicU64::new(0),
+            round_trips: AtomicU64::new(0),
         })
     }
 
@@ -514,6 +546,7 @@ impl EvalSource {
         self.bytes.fetch_add(moved, Ordering::Relaxed);
         self.requests
             .fetch_add(missing.len() as u64, Ordering::Relaxed);
+        self.round_trips.fetch_add(1, Ordering::Relaxed);
         if !self.latency.is_zero() || self.bytes_per_sec > 0.0 {
             let transfer = if self.bytes_per_sec > 0.0 {
                 Duration::from_secs_f64(moved as f64 / self.bytes_per_sec)
@@ -532,10 +565,100 @@ impl EvalSource {
     }
 }
 
+impl EvalSource {
+    async fn fetch_fine(
+        &self,
+        ranges: &[Range<u64>],
+    ) -> std::result::Result<Vec<Bytes>, StorageError> {
+        use namidb_storage::range_cache::{
+            FINE_COALESCE_MAX_GAP_PAGES, FINE_COALESCE_MAX_SPAN_BYTES, FINE_RANGE_PAGE_BYTES,
+            MAX_PINNED_OBJECT_SMALL_READS,
+        };
+        let page = FINE_RANGE_PAGE_BYTES;
+        let mut needed: Vec<u64> = ranges
+            .iter()
+            .filter(|range| !range.is_empty())
+            .flat_map(|range| (range.start / page..range.end.div_ceil(page)).map(|p| p * page))
+            .collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let missing: Vec<u64> = {
+            let mut cached = self.fine_pages.lock().expect("fine pages");
+            let missing = needed
+                .into_iter()
+                .filter(|start| !cached.contains(start))
+                .collect::<Vec<_>>();
+            cached.extend(missing.iter().copied());
+            missing
+        };
+        let coalesce = !matches!(
+            std::env::var("NAMIDB_VECTOR_FINE_COALESCE").as_deref(),
+            Ok("0" | "false" | "off")
+        );
+        let mut requests = 0u64;
+        let mut moved = 0u64;
+        let mut run: Option<(u64, u64)> = None;
+        for start in &missing {
+            match run {
+                Some((first, last))
+                    if coalesce
+                        && start - last <= (FINE_COALESCE_MAX_GAP_PAGES + 1) * page
+                        && start + page - first <= FINE_COALESCE_MAX_SPAN_BYTES =>
+                {
+                    run = Some((first, *start));
+                }
+                Some((first, last)) => {
+                    requests += 1;
+                    moved += last + page - first;
+                    run = Some((*start, *start));
+                }
+                None => run = Some((*start, *start)),
+            }
+        }
+        if let Some((first, last)) = run {
+            requests += 1;
+            moved += last + page - first;
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let mut buf = vec![0u8; (range.end - range.start) as usize];
+            self.file
+                .read_exact_at(&mut buf, range.start)
+                .map_err(|e| StorageError::invariant(format!("eval read: {e}")))?;
+            out.push(Bytes::from(buf));
+        }
+        if requests > 0 {
+            self.bytes.fetch_add(moved, Ordering::Relaxed);
+            self.requests.fetch_add(requests, Ordering::Relaxed);
+            let trips = requests.div_ceil(MAX_PINNED_OBJECT_SMALL_READS as u64);
+            self.round_trips.fetch_add(trips, Ordering::Relaxed);
+            if !self.latency.is_zero() || self.bytes_per_sec > 0.0 {
+                let transfer = if self.bytes_per_sec > 0.0 {
+                    Duration::from_secs_f64(moved as f64 / self.bytes_per_sec)
+                } else {
+                    Duration::ZERO
+                };
+                tokio::time::sleep(self.latency * trips as u32 + transfer).await;
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[async_trait]
 impl VectorV5RangeSource for EvalSource {
     async fn read_range(&self, range: Range<u64>) -> std::result::Result<Bytes, StorageError> {
         Ok(self.fetch(std::slice::from_ref(&range)).await?.remove(0))
+    }
+
+    async fn read_small(
+        &self,
+        ranges: &[Range<u64>],
+    ) -> std::result::Result<Vec<Bytes>, StorageError> {
+        if self.cache.is_none() {
+            return self.fetch(ranges).await;
+        }
+        self.fetch_fine(ranges).await
     }
 
     async fn read_ranges(
@@ -543,17 +666,6 @@ impl VectorV5RangeSource for EvalSource {
         ranges: &[Range<u64>],
     ) -> std::result::Result<Vec<Bytes>, StorageError> {
         self.fetch(ranges).await
-    }
-}
-
-/// The engine's probe policy for a clustered base (`read.rs`).
-fn options_for(pages: usize, ef: usize) -> VectorV5SearchOptions {
-    let pages = pages.max(1);
-    let nprobe = ef.div_ceil(4).max(64).min(pages);
-    VectorV5SearchOptions {
-        nprobe,
-        max_nprobe: nprobe.saturating_mul(8).max(nprobe).min(pages),
-        rerank_factor: 8,
     }
 }
 
@@ -575,17 +687,36 @@ fn percentile_f(values: &[f64], p: f64) -> f64 {
 async fn run_path(
     config: &RabitqEvalConfig,
     queries: &[Vec<f32>],
-    truth: &[BTreeSet<u32>],
+    truth: &[BTreeSet<[u8; 16]>],
     options: VectorV5SearchOptions,
     rabitq: bool,
 ) -> Result<PathReport> {
     let len = std::fs::metadata(&config.base)?.len();
+    let permille = config.member_permille;
+    let admit = move |id: &[u8; 16]| is_member(row_of(id), permille);
+    let admit = &admit;
     let search = |reader: Arc<VectorV5Reader>, query: Vec<f32>| async move {
+        if permille > 0 {
+            return if rabitq {
+                reader
+                    .search_members_probed(&query, config.k, options, &[], admit)
+                    .await
+            } else {
+                reader
+                    .search_members(&query, config.k, options.rerank_factor, admit)
+                    .await
+            }
+            .and_then(|result| {
+                result.ok_or_else(|| StorageError::invariant("member search unavailable"))
+            });
+        }
         if rabitq {
-            reader.search_filter_groups(&query, 10, options, &[]).await
+            reader
+                .search_filter_groups(&query, config.k, options, &[])
+                .await
         } else {
             reader
-                .search_filter_groups_int8(&query, 10, options, &[])
+                .search_filter_groups_int8(&query, config.k, options, &[])
                 .await
         }
     };
@@ -601,6 +732,8 @@ async fn run_path(
     }
     let mut overlap = 0usize;
     let mut reranked = Vec::with_capacity(queries.len());
+    let mut probed_rows = 0usize;
+    let mut probed_pages = 0usize;
     for (query, truth) in queries.iter().zip(truth) {
         let result = search(warm.clone(), query.clone())
             .await
@@ -609,9 +742,11 @@ async fn run_path(
             .hits
             .iter()
             .take(config.k)
-            .filter(|(id, _)| truth.contains(&row_of(id)))
+            .filter(|(id, _)| truth.contains(id))
             .count();
         reranked.push(result.reranked_rows);
+        probed_rows += result.eligible_rows_seen;
+        probed_pages += result.probed_pages;
     }
     let mut warm_us = Vec::with_capacity(queries.len());
     for query in queries {
@@ -625,6 +760,7 @@ async fn run_path(
     let mut cold_ms = Vec::new();
     let mut cold_bytes = Vec::new();
     let mut cold_requests = Vec::new();
+    let mut cold_trips = Vec::new();
     for query in queries.iter().take(config.cold_queries) {
         let source = Arc::new(EvalSource::new(
             &config.base,
@@ -644,6 +780,7 @@ async fn run_path(
         cold_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         cold_bytes.push(source.bytes.load(Ordering::Relaxed) as f64);
         cold_requests.push(source.requests.load(Ordering::Relaxed) as f64);
+        cold_trips.push(source.round_trips.load(Ordering::Relaxed) as f64);
     }
     let n = queries.len().max(1) as f64;
     let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len().max(1) as f64;
@@ -657,8 +794,54 @@ async fn run_path(
         cold_ms_p95: percentile_f(&cold_ms, 0.95),
         cold_bytes_mean: mean(&cold_bytes),
         cold_requests_mean: mean(&cold_requests),
+        cold_round_trips_mean: mean(&cold_trips),
+        probed_rows_mean: probed_rows as f64 / n,
+        probed_pages_mean: probed_pages as f64 / n,
         warm_block_bytes: warm_source.cached_bytes(),
     })
+}
+
+/// Exact top-`truth_k` NodeIds per query from `config.truth` (`.ids`), or,
+/// when it does not exist yet, from an exact scan of the base, written
+/// there for the next run.
+async fn exact_id_truth(
+    config: &RabitqEvalConfig,
+    probe: &VectorV5Reader,
+    queries: &[Vec<f32>],
+) -> Result<Vec<Vec<[u8; 16]>>> {
+    let row_bytes = config.truth_k * 16;
+    if let Ok(bytes) = std::fs::read(&config.truth) {
+        if bytes.len() >= row_bytes * queries.len() {
+            return Ok(bytes
+                .chunks_exact(row_bytes)
+                .take(queries.len())
+                .map(|row| {
+                    row.chunks_exact(16)
+                        .map(|id| id.try_into().expect("16"))
+                        .collect()
+                })
+                .collect());
+        }
+    }
+    let mut out = Vec::with_capacity(queries.len());
+    let mut bytes = Vec::with_capacity(row_bytes * queries.len());
+    for query in queries {
+        let hits = probe
+            .search_exact_filter_groups(query, config.truth_k, &[])
+            .await
+            .map_err(|e| anyhow!("exact truth: {e}"))?
+            .hits;
+        if hits.len() < config.truth_k {
+            bail!("base holds fewer than truth_k rows");
+        }
+        let ids: Vec<[u8; 16]> = hits.into_iter().map(|(id, _)| id).collect();
+        for id in &ids {
+            bytes.extend_from_slice(id);
+        }
+        out.push(ids);
+    }
+    std::fs::write(&config.truth, bytes)?;
+    Ok(out)
 }
 
 pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
@@ -691,21 +874,37 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
     .await
     .map_err(|e| anyhow!("open: {e}"))?;
     let queries = read_f32_rows(&config.queries, config.dim, config.max_queries)?;
-    let truth_bytes = std::fs::read(&config.truth)?;
-    let truth: Vec<BTreeSet<u32>> = truth_bytes
-        .chunks_exact(config.truth_k * 4)
-        .take(queries.len())
+    let ranked: Vec<Vec<[u8; 16]>> = if config.truth.extension().is_some_and(|e| e == "ids") {
+        exact_id_truth(&config, &probe, &queries).await?
+    } else {
+        std::fs::read(&config.truth)?
+            .chunks_exact(config.truth_k * 4)
+            .take(queries.len())
+            .map(|row| {
+                row.chunks_exact(4)
+                    .map(|v| node_id(u32::from_le_bytes(v.try_into().expect("4"))))
+                    .collect()
+            })
+            .collect()
+    };
+    let truth: Vec<BTreeSet<[u8; 16]>> = ranked
+        .iter()
         .map(|row| {
-            row.chunks_exact(4)
+            row.iter()
+                .filter(|id| {
+                    config.member_permille == 0 || is_member(row_of(id), config.member_permille)
+                })
                 .take(config.k)
-                .map(|v| u32::from_le_bytes(v.try_into().expect("4")))
+                .copied()
                 .collect()
         })
         .collect();
     let stats = probe.rabitq_stats();
     let mut results = Vec::new();
     for &ef in &config.efs {
-        let options = options_for(probe.page_count(), ef);
+        // The engine's own policy, so the benchmark cannot drift from it.
+        // The walker asks for `ef >= k`.
+        let options = VectorV5SearchOptions::engine(&probe, ef.max(config.k));
         let int8 = run_path(&config, &queries, &truth, options, false).await?;
         for &epsilon in &config.epsilons {
             namidb_storage::sst::vector::v5::override_rabitq_epsilon_for_benchmarks(epsilon);
@@ -715,15 +914,24 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
                 PathReport::default()
             };
             eprintln!(
-            "ef={ef} eps={epsilon} nprobe={} int8 overlap={:.4} rerank={:.0} warm_p50={}us | rabitq overlap={:.4} rerank={:.0} (p95 {}) warm_p50={}us",
+            "k={} ef={ef} eps={epsilon} nprobe={} min_rows={} int8 overlap={:.4} rerank={:.0} warm_p50={}us cold_p50={:.0}ms gets={:.0} trips={:.0} | rabitq overlap={:.4} probed_rows={:.0} rerank={:.0} (p95 {}) warm_p50={}us cold_p50={:.0}ms gets={:.0} trips={:.0}",
+            config.k,
             options.nprobe,
+            options.min_probe_rows,
             int8.overlap_at_k,
             int8.reranked_rows_mean,
             int8.warm_us_p50,
+            int8.cold_ms_p50,
+            int8.cold_requests_mean,
+            int8.cold_round_trips_mean,
             rabitq.overlap_at_k,
+            rabitq.probed_rows_mean,
             rabitq.reranked_rows_mean,
             rabitq.reranked_rows_p95,
-            rabitq.warm_us_p50
+            rabitq.warm_us_p50,
+            rabitq.cold_ms_p50,
+            rabitq.cold_requests_mean,
+            rabitq.cold_round_trips_mean,
         );
             results.push(EfReport {
                 ef,

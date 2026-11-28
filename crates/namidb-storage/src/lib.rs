@@ -66,6 +66,8 @@ pub mod warm;
 pub mod search_query_telemetry;
 // 3.6 r
 pub mod row_route;
+// 3.6 v1
+pub mod vector_telemetry;
 
 pub use adjacency::{
     adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,

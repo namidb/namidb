@@ -1595,6 +1595,7 @@ async fn measure_vector_track(
         nprobe: config.nprobe,
         max_nprobe: config.max_nprobe,
         rerank_factor: config.rerank_factor,
+        ..VectorV5SearchOptions::default()
     });
 
     for (query, expected) in queries.iter().zip(exact) {
