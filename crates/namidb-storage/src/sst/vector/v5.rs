@@ -69,6 +69,50 @@ const MAX_EXACT_BATCH_PAGES: usize = 64;
 /// intentionally conservative and keeps the process-wide workspace cap above
 /// both buffers while a page is scored.
 const NAV_DECODE_WORKSPACE_FACTOR: usize = 6;
+/// Pages a probe scores between cooperative yields to the runtime
+/// (`tokio::task::consume_budget`): about a millisecond of 1-bit or int8
+/// scoring at 1024 dimensions, so one wide probe cannot hold a worker of a
+/// two-CPU engine for the whole scan.
+const YIELD_EVERY_PAGES: usize = 64;
+
+/// Candidates the int8 path re-ranks exactly for `k`: `k * rerank_factor`
+/// up to `k = 64`, then a margin of `max((rerank_factor - 1) * 64, k)`
+/// rows. An int8 code's error spans a few dozen ranks at a dense cutoff,
+/// not thousands, so `8k` for a large `k` mostly re-ranked rows that could
+/// not place (40,000 for `k = 5000`). `sized = false` is 3.5.4's
+/// `k * rerank_factor`.
+pub(crate) fn int8_rerank_pool(k: usize, rerank_factor: usize, sized: bool) -> usize {
+    let factor = rerank_factor.max(1);
+    if !sized {
+        return k.saturating_mul(factor).max(k);
+    }
+    let extra = (factor - 1).saturating_mul(k);
+    k.saturating_add(extra.min(((factor - 1) * 64).max(k)))
+}
+
+/// `NAMIDB_VECTOR_RERANK_WAVES=0`: size exact re-ranking as 3.5.4 did
+/// (`k * rerank_factor` rows first, then one pass over every candidate the
+/// bound keeps; an int8 pool of `k * rerank_factor`).
+pub(crate) fn rerank_waves_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = RERANK_WAVES_OVERRIDE.with(|cell| cell.get()) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_VECTOR_RERANK_WAVES").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: force the re-rank sizing on this thread.
+    pub(crate) static RERANK_WAVES_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Immutable byte-range source for one `.vg` object.
 ///
@@ -134,6 +178,14 @@ impl Default for VectorV5BuildOptions {
 pub type VectorMemberFilter<'a> = dyn Fn(&[u8; 16]) -> bool + Send + Sync + 'a;
 
 /// Query controls for hierarchical probing and exact reranking.
+///
+/// A probe takes leaf pages in rank order until it has both `nprobe`
+/// pages and `min_probe_rows` rows (footer row counts, no I/O), so its
+/// width is the same on any leaf-size distribution: a layout of many tiny
+/// leaves no longer probes a hundred rows where a balanced one probes
+/// tens of thousands. Filtered widening stops at the larger of
+/// `max_nprobe` pages and `max_probe_rows` rows. Zero rows (the default)
+/// is the page budget alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorV5SearchOptions {
     /// Initial number of leaf pages to probe.
@@ -142,6 +194,14 @@ pub struct VectorV5SearchOptions {
     pub max_nprobe: usize,
     /// Approximate candidates retained per requested result.
     pub rerank_factor: usize,
+    /// Rows the initial probe covers at least.
+    pub min_probe_rows: usize,
+    /// Rows filtered widening may reach (with `max_nprobe`, whichever
+    /// covers more).
+    pub max_probe_rows: usize,
+    /// Rows per step of adaptive probe termination past `min_probe_rows`
+    /// (0: none).
+    pub step_rows: usize,
 }
 
 impl Default for VectorV5SearchOptions {
@@ -150,8 +210,152 @@ impl Default for VectorV5SearchOptions {
             nprobe: 4,
             max_nprobe: 64,
             rerank_factor: 8,
+            min_probe_rows: 0,
+            max_probe_rows: 0,
+            step_rows: 0,
         }
     }
+}
+
+/// Leaf pages every clustered-base vector query probes at least.
+const MIN_VECTOR_V5_NPROBE: usize = 64;
+/// The floor for a base that carries the RaBitQ section. Its 1-bit scan and
+/// bound-pruned re-rank cost a fraction of the int8 path per probed page, so
+/// it probes twice as many: on a hard 400k × 1024 set overlap@10 goes from
+/// 0.938 to 0.976 for less time than int8 at 64 pages (warm 17 vs 16 ms,
+/// cold 339 vs 473 ms at 30 ms store latency); on a production-shaped
+/// 386k set from 0.981 to 0.987.
+const MIN_VECTOR_V5_RABITQ_NPROBE: usize = 128;
+/// Rows per floor page in the row floor: about what a balanced (k-means)
+/// leaf holds, so on such a base the page floor and the row floor agree
+/// and only a base of small leaves probes more pages than before.
+const PROBE_FLOOR_ROWS_PER_PAGE: usize = 256;
+/// Default rows of probe width per unit of `ef` beyond the floor. `ef = 64`
+/// is the floor; every unit above adds this many rows, so the dial works
+/// over its whole range on any layout (a page budget of `ef / 4` sat under
+/// the 128-page floor for every `ef` up to 512).
+const DEFAULT_PROBE_ROWS_PER_EF: usize = 512;
+/// Filtered widening may reach this multiple of the initial row width.
+const PROBE_MAX_ROWS_FACTOR: usize = 8;
+
+impl VectorV5SearchOptions {
+    /// The engine's probe policy for `ef` on `reader`: every search route
+    /// (and the benchmark) derives its budget here, so they cannot drift.
+    ///
+    /// `nprobe = max(ef / 4, floor)` pages (floor 128 with RaBitQ codes,
+    /// 64 without), widened to 8x for selective native filters, as in
+    /// 3.5.4; plus a row budget: at least `floor * 256` rows and `ef * 512`
+    /// (RaBitQ; 256 int8) rows, widening to 8x that. `NAMIDB_VECTOR_PROBE_ROWS=0`
+    /// drops the row budget (3.5.4's pages only); `NAMIDB_VECTOR_PROBE_ROWS_PER_EF`
+    /// overrides the rows per `ef`.
+    pub fn engine(reader: &VectorV5Reader, ef: usize) -> Self {
+        let page_count = reader.page_count().max(1);
+        // `ef` remains the public accuracy knob. A natural cluster of
+        // embeddings spans many leaves once the corpus is large, and the
+        // true nearest neighbours are spread across them. On 377k
+        // 1024-dimension rows in 1024 leaves (principal-direction splits) 16
+        // leaves gave recall@10 0.94-0.97 and 24 gave 0.995 on synthetic
+        // clusters. On real text embeddings at the same scale 24 leaves
+        // found a document's own embedding in only 25 of 29 self-queries,
+        // and 64 found all 29. Pages are fetched concurrently, so width
+        // costs bandwidth and CPU, not round trips. Widening eventually
+        // reaches every page when `ef` approaches the corpus, preserving
+        // the exact-fallback/exhaustion logic.
+        let floor = if reader.has_rabitq() {
+            MIN_VECTOR_V5_RABITQ_NPROBE
+        } else {
+            MIN_VECTOR_V5_NPROBE
+        };
+        let nprobe = ef.div_ceil(4).max(floor).min(page_count);
+        let mut options = Self {
+            nprobe,
+            max_nprobe: nprobe.saturating_mul(8).max(nprobe).min(page_count),
+            rerank_factor: 8,
+            min_probe_rows: 0,
+            max_probe_rows: 0,
+            step_rows: 0,
+        };
+        if probe_rows_enabled() {
+            let points = usize::try_from(reader.point_count()).unwrap_or(usize::MAX);
+            if reader.has_rabitq() && adaptive_probe_enabled() {
+                options.step_rows = ef
+                    .saturating_mul(8)
+                    .max(ADAPTIVE_STEP_ROWS_MIN)
+                    .min(points);
+            }
+            let floor_rows = floor * PROBE_FLOOR_ROWS_PER_PAGE;
+            let per_ef = probe_rows_per_ef(reader.has_rabitq());
+            let wanted = ef.saturating_mul(per_ef);
+            options.min_probe_rows = floor_rows.max(wanted).min(points);
+            options.max_probe_rows = options
+                .min_probe_rows
+                .max(wanted.saturating_mul(PROBE_MAX_ROWS_FACTOR))
+                .min(points);
+        }
+        options
+    }
+}
+
+/// Smallest step of an adaptive probe past its minimum rows.
+pub(crate) const ADAPTIVE_STEP_ROWS_MIN: usize = 8_192;
+/// Default stop rule of an adaptive probe: a step that admitted fewer than
+/// `max(1, k * tau)` new candidates ends it (tau in permille).
+const DEFAULT_ADAPTIVE_TAU_PERMILLE: usize = 10;
+
+/// `NAMIDB_VECTOR_ADAPTIVE_PROBE=1` lets an unfiltered RaBitQ probe continue
+/// past its minimum rows while further leaves keep contributing candidates
+/// (off by default: 3.5.4's fixed width).
+fn adaptive_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NAMIDB_VECTOR_ADAPTIVE_PROBE").as_deref(),
+            Ok("1" | "true" | "on")
+        )
+    })
+}
+
+/// Candidates one adaptive step must admit to earn another, for `k`:
+/// `max(1, ceil(k * tau))`, tau from `NAMIDB_VECTOR_ADAPTIVE_TAU_PERMILLE`.
+pub(crate) fn adaptive_step_need(k: usize) -> usize {
+    static TAU: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let tau = *TAU.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_ADAPTIVE_TAU_PERMILLE")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ADAPTIVE_TAU_PERMILLE)
+            .min(1000)
+    });
+    k.saturating_mul(tau).div_ceil(1000).max(1)
+}
+
+/// `NAMIDB_VECTOR_PROBE_ROWS=0`: probe by pages only (3.5.4).
+fn probe_rows_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_VECTOR_PROBE_ROWS").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
+/// Rows of probe width per unit of `ef`: [`DEFAULT_PROBE_ROWS_PER_EF`] with
+/// RaBitQ codes, half that on the int8 path (whose floor is half), or
+/// `NAMIDB_VECTOR_PROBE_ROWS_PER_EF` for both.
+fn probe_rows_per_ef(rabitq: bool) -> usize {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let configured = *OVERRIDE.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_PROBE_ROWS_PER_EF")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|rows| *rows > 0)
+    });
+    configured.unwrap_or(if rabitq {
+        DEFAULT_PROBE_ROWS_PER_EF
+    } else {
+        DEFAULT_PROBE_ROWS_PER_EF / 2
+    })
 }
 
 /// Search output plus the number of requested filter groups applied natively.
@@ -939,6 +1143,21 @@ impl VectorV5Reader {
         rerank_factor: usize,
         members: &VectorMemberFilter<'_>,
     ) -> Result<Option<VectorV5SearchResult>, Error> {
+        self.search_members_grouped(query, k, rerank_factor, &[], members)
+            .await
+    }
+
+    /// [`Self::search_members`] of the admitted rows `groups` also keep (the
+    /// page filter bitmaps applied natively, reported through
+    /// `applied_filter_groups`).
+    pub async fn search_members_grouped(
+        &self,
+        query: &[f32],
+        k: usize,
+        rerank_factor: usize,
+        groups: &[(String, Vec<Value>)],
+        members: &VectorMemberFilter<'_>,
+    ) -> Result<Option<VectorV5SearchResult>, Error> {
         if let Some(empty) = self.validate_query(query, k)? {
             return Ok(Some(empty));
         }
@@ -954,8 +1173,47 @@ impl VectorV5Reader {
             nprobe: self.footer.pages.len(),
             max_nprobe: self.footer.pages.len(),
             rerank_factor: rerank_factor.max(1),
+            ..VectorV5SearchOptions::default()
         };
-        self.search_rabitq_where(index, query, k, options, &[], Some(members))
+        self.search_rabitq_where(index, query, k, options, groups, Some(members), true)
+            .await
+            .map(Some)
+    }
+
+    /// The best `k` of the rows `members` admits (and `groups` keep), found
+    /// by an ordinary IVF probe instead of a pass over every page: the
+    /// leaves nearest the query first, `options.nprobe` of them, widened
+    /// (doubling, up to every page) until it has seen
+    /// `k * options.rerank_factor` admitted rows and the far half of the
+    /// pages it probed improved its candidates by fewer than
+    /// `max(1, k * tau)` rows (rows whose lower bound beat the `k`-th held;
+    /// see `NAMIDB_VECTOR_ADAPTIVE_TAU_PERMILLE`), then re-ranked exactly. Every
+    /// hit is admitted, so a caller's residual filter never dilutes the
+    /// result. `probed_pages == page_count()` when it ended
+    /// exhaustive (its `eligible_rows_seen` is then the exact count).
+    /// `None` without a RaBitQ section or for a zero cosine query, and the
+    /// caller keeps its other routes. Unsupported `groups` are reported
+    /// through `applied_filter_groups` as on [`Self::search_filter_groups`].
+    pub async fn search_members_probed(
+        &self,
+        query: &[f32],
+        k: usize,
+        options: VectorV5SearchOptions,
+        groups: &[(String, Vec<Value>)],
+        members: &VectorMemberFilter<'_>,
+    ) -> Result<Option<VectorV5SearchResult>, Error> {
+        if let Some(empty) = self.validate_query(query, k)? {
+            return Ok(Some(empty));
+        }
+        let zero_cosine =
+            self.metric == VectorMetric::Cosine && query.iter().all(|value| *value == 0.0);
+        let RabitqState::Present(index) = &self.rabitq else {
+            return Ok(None);
+        };
+        if zero_cosine {
+            return Ok(None);
+        }
+        self.search_rabitq_where(index, query, k, options, groups, Some(members), false)
             .await
             .map(Some)
     }
@@ -1020,9 +1278,7 @@ impl VectorV5Reader {
             .min(self.footer.pages.len());
         let point_count = usize::try_from(self.footer.point_count)
             .map_err(|_| Error::invariant("vector v5 point count does not fit usize"))?;
-        let rerank_k = k
-            .saturating_mul(options.rerank_factor.max(1))
-            .max(k)
+        let rerank_k = int8_rerank_pool(k, options.rerank_factor, rerank_waves_enabled())
             .min(point_count);
         let final_k = k.min(rerank_k);
         let workspace_plan = vector_workspace_plan(
@@ -1041,15 +1297,28 @@ impl VectorV5Reader {
             namidb_core::profile_scope!("v5.rank_leaves");
             self.rank_leaf_pages(query)?
         };
+        let initial_nprobe =
+            self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows);
+        let max_nprobe = max_nprobe
+            .max(initial_nprobe)
+            .max(self.probe_extent(&leaf_order, 0, options.max_probe_rows));
 
         let mut approximate = BoundedApproxCandidates::new(rerank_k);
         let mut eligible_rows_seen = 0usize;
         let mut visit_order = 0u64;
         let mut fetched = 0usize;
         let mut target = initial_nprobe;
+        let mut yield_at = YIELD_EVERY_PAGES;
+        let mut scored_pages = 0usize;
         loop {
             let batch = &leaf_order[fetched..target];
             for page_batch in batch.chunks(workspace_plan.nav_batch_pages) {
+                crate::cancel::check()?;
+                if scored_pages >= yield_at {
+                    yield_at = scored_pages + YIELD_EVERY_PAGES;
+                    tokio::task::consume_budget().await;
+                }
+                scored_pages += page_batch.len();
                 let ranges = page_batch
                     .iter()
                     .map(|page| self.footer.pages[*page as usize].nav.range())
@@ -1097,6 +1366,7 @@ impl VectorV5Reader {
             }
             target = fetched.saturating_mul(2).max(fetched + 1).min(max_nprobe);
         }
+        crate::vector_telemetry::record_probe(self.probed_rows(&leaf_order, fetched), false);
 
         let mut approximate = approximate.into_sorted_candidates(self.metric);
         let reranked_rows = approximate.len();
@@ -1126,6 +1396,7 @@ impl VectorV5Reader {
             .ok_or_else(|| Error::invariant("vector v5 row byte size overflows"))?;
         let query_norms = QueryNorms::of(query);
         for wave in page_groups.chunks(workspace_plan.exact_batch_pages.max(1)) {
+            crate::cancel::check()?;
             // Pages stored as raw-block frames serve just the candidate rows;
             // a page whose layout or rows do not check out is read whole.
             let mut whole = Vec::new();
@@ -1309,7 +1580,11 @@ impl VectorV5Reader {
         let mut eligible_rows_seen = 0usize;
         let mut vector = Vec::with_capacity(dim);
 
-        for page_ref in &self.footer.pages {
+        for (ordinal, page_ref) in self.footer.pages.iter().enumerate() {
+            crate::cancel::check()?;
+            if ordinal > 0 && ordinal % YIELD_EVERY_PAGES == 0 {
+                tokio::task::consume_budget().await;
+            }
             let nav_range = page_ref.nav.range()?;
             let exact_range = page_ref.exact.range()?;
             let blocks = self
@@ -1385,6 +1660,27 @@ impl VectorV5Reader {
             eligible_rows_seen,
             reranked_rows: eligible_rows_seen,
         })
+    }
+
+    /// The smallest prefix of `leaf_order` holding at least `pages` pages
+    /// and `rows` rows (all of it when the base has fewer).
+    pub(super) fn probe_extent(&self, leaf_order: &[u32], pages: usize, rows: usize) -> usize {
+        let mut covered = 0usize;
+        for (taken, page) in leaf_order.iter().enumerate() {
+            if taken >= pages && covered >= rows {
+                return taken;
+            }
+            covered += self.footer.pages[*page as usize].row_count as usize;
+        }
+        leaf_order.len()
+    }
+
+    /// Rows of the first `pages` pages of `leaf_order`.
+    pub(super) fn probed_rows(&self, leaf_order: &[u32], pages: usize) -> usize {
+        leaf_order[..pages.min(leaf_order.len())]
+            .iter()
+            .map(|page| self.footer.pages[*page as usize].row_count as usize)
+            .sum()
     }
 
     fn rank_leaf_pages(&self, query: &[f32]) -> Result<Vec<u32>, Error> {
@@ -3517,6 +3813,7 @@ mod tests {
             nprobe: page_count,
             max_nprobe: page_count,
             rerank_factor: 32,
+            ..VectorV5SearchOptions::default()
         }
     }
 
@@ -3842,6 +4139,7 @@ mod tests {
                     nprobe: 1,
                     max_nprobe: reader.page_count(),
                     rerank_factor: 8,
+                    ..VectorV5SearchOptions::default()
                 },
                 &[
                     (
@@ -4120,6 +4418,7 @@ mod tests {
                     nprobe: 1,
                     max_nprobe: 1,
                     rerank_factor: 8,
+                    ..VectorV5SearchOptions::default()
                 },
             )
             .await
@@ -4245,6 +4544,7 @@ mod tests {
                             nprobe: nprobe.min(pages),
                             max_nprobe: nprobe.min(pages),
                             rerank_factor: rerank,
+                            ..VectorV5SearchOptions::default()
                         },
                     )
                     .await
@@ -4372,6 +4672,7 @@ mod tests {
                                 nprobe: nprobe.min(pages),
                                 max_nprobe: nprobe.min(pages),
                                 rerank_factor: rerank,
+                                ..VectorV5SearchOptions::default()
                             },
                         )
                         .await
@@ -4474,6 +4775,7 @@ mod tests {
                     nprobe: 4,
                     max_nprobe: 4,
                     rerank_factor: 16,
+                    ..VectorV5SearchOptions::default()
                 },
             )
             .await
@@ -4513,6 +4815,7 @@ mod tests {
                     nprobe: reader.page_count(),
                     max_nprobe: reader.page_count(),
                     rerank_factor: 8,
+                    ..VectorV5SearchOptions::default()
                 },
             )
             .await
@@ -4679,6 +4982,7 @@ mod tests {
                     nprobe: 3,
                     max_nprobe: 3,
                     rerank_factor: 8,
+                    ..VectorV5SearchOptions::default()
                 };
                 let page_bytes = if dim >= 1024 { 512 } else { 64 } * dim as u64 * 4;
                 for query in &queries {
@@ -4725,6 +5029,7 @@ mod tests {
             nprobe: reader.page_count(),
             max_nprobe: reader.page_count(),
             rerank_factor: 32,
+            ..VectorV5SearchOptions::default()
         };
         let hits = reader.search(&query, 5, options).await.expect("search");
         assert_eq!(id_value(&hits[0].0), 5);
@@ -4785,6 +5090,7 @@ mod tests {
             nprobe: 24.min(pages),
             max_nprobe: 192.min(pages),
             rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
         };
         let queries: Vec<Vec<f32>> = (0..50)
             .map(|_| {

@@ -624,47 +624,14 @@ const PRESENCE_MAX_ROW_GROUP_BYTES: u64 = 64 * 1024 * 1024;
 const PRESENCE_ROW_GROUP_ROWS: u64 = 128 * 1024;
 const PRESENCE_ROW_BYTES: usize = 48;
 
-#[cfg(feature = "vector-index")]
-/// Leaf pages every clustered-base vector query probes at least.
-const MIN_VECTOR_V5_NPROBE: usize = 64;
-
-#[cfg(feature = "vector-index")]
-/// The floor for a base that carries the RaBitQ section. Its 1-bit scan and
-/// bound-pruned re-rank cost a fraction of the int8 path per probed page, so
-/// it probes twice as many: on a hard 400k × 1024 set overlap@10 goes from
-/// 0.938 to 0.976 for less time than int8 at 64 pages (warm 17 vs 16 ms,
-/// cold 339 vs 473 ms at 30 ms store latency); on a production-shaped
-/// 386k set from 0.981 to 0.987.
-const MIN_VECTOR_V5_RABITQ_NPROBE: usize = 128;
-
+/// The engine's probe policy (see
+/// [`crate::sst::vector::v5::VectorV5SearchOptions::engine`]).
 #[cfg(feature = "vector-index")]
 fn vector_v5_search_options(
     index: &crate::sst::vector::v5::VectorV5Reader,
     ef: usize,
 ) -> crate::sst::vector::v5::VectorV5SearchOptions {
-    let page_count = index.page_count().max(1);
-    // `ef` remains the public accuracy knob. A natural cluster of embeddings
-    // spans many 512-row leaves once the corpus is large, and the true nearest
-    // neighbours are spread across them. On 377k 1024-dimension rows in 1024
-    // leaves (principal-direction splits) 16 leaves gave recall@10 0.94-0.97
-    // and 24 gave 0.995 on synthetic clusters. On real text embeddings at the
-    // same scale 24 leaves found a document's own embedding in only 25 of
-    // 29 self-queries, and 64 found all 29. Probe `ef / 4` leaves, at least
-    // 64; the pages are fetched concurrently, so this costs bandwidth, not
-    // round trips.
-    // Widening eventually reaches every page when `ef` approaches the corpus,
-    // preserving the exact-fallback/exhaustion logic.
-    let floor = if index.has_rabitq() {
-        MIN_VECTOR_V5_RABITQ_NPROBE
-    } else {
-        MIN_VECTOR_V5_NPROBE
-    };
-    let nprobe = ef.div_ceil(4).max(floor).min(page_count);
-    crate::sst::vector::v5::VectorV5SearchOptions {
-        nprobe,
-        max_nprobe: nprobe.saturating_mul(8).max(nprobe).min(page_count),
-        rerank_factor: 8,
-    }
+    crate::sst::vector::v5::VectorV5SearchOptions::engine(index, ef)
 }
 
 #[cfg(feature = "vector-index")]
@@ -10478,6 +10445,7 @@ impl<'mt> Snapshot<'mt> {
             k,
             &[],
             Some(&by_bytes),
+            true,
         )
         .await?
         {
@@ -10541,6 +10509,165 @@ impl<'mt> Snapshot<'mt> {
             .map(|(id, score)| (NodeId(Uuid::from_bytes(id)), score))
             .collect();
         Ok(Some((hits, point_count, complete)))
+    }
+
+    /// The best `k` persisted vectors among the nodes `members` admits and
+    /// `groups` keep, every hit admitted (no caller-side post-filter can
+    /// dilute it), with the persisted point count and the eligible count.
+    ///
+    /// `exhaustive` scores every admitted row (as
+    /// [`Self::try_vector_search_members`] does: the exact top-`k`).
+    /// Without it, a `NAMIVG05` base is probed like an unfiltered search
+    /// of width `ef` that offers only admitted rows, doubled until it has
+    /// seen a re-rank pool of admitted rows and its last step stopped
+    /// improving the candidates; VG6 deltas are scored
+    /// exactly; versions reconcile as on every route. `eligible_count` is
+    /// finite only when every admitted row was considered (the probe ended
+    /// on every page): then it proves there are no more, as for
+    /// [`Self::try_vector_search_filter_groups`].
+    ///
+    /// `Unsupported` when `groups` cannot all be applied natively, decided
+    /// from metadata before anything is probed. `Ok(None)` when the index
+    /// cannot answer this way: a base without RaBitQ codes, a legacy graph
+    /// body asked for groups it has postings for together with members, a
+    /// zero cosine query, an
+    /// unavailable generation; the caller keeps its other routes. With
+    /// `members = None` this is [`Self::try_vector_search_filter_groups`].
+    #[cfg(feature = "vector-index")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_vector_search_where(
+        &self,
+        index_name: &str,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        groups: &[(String, Vec<Value>)],
+        members: Option<&(dyn Fn(&NodeId) -> bool + Send + Sync)>,
+        exhaustive: bool,
+    ) -> Result<Option<VectorFilterSearch>> {
+        let Some(members) = members else {
+            return self
+                .try_vector_search_filter_groups(index_name, query, k, ef, groups)
+                .await;
+        };
+        let by_bytes = |id: &[u8; 16]| members(&NodeId(Uuid::from_bytes(*id)));
+        match search_lsm_read::vector_search_where(
+            self,
+            index_name,
+            query,
+            k,
+            ef,
+            groups,
+            Some(&by_bytes),
+            exhaustive,
+        )
+        .await?
+        {
+            search_lsm_read::ActiveSearch::Ready(
+                search_lsm_read::CoordinatedVectorFilterResult::Applied(result),
+            ) => {
+                return Ok(Some(VectorFilterSearch::Applied {
+                    hits: result.hits,
+                    point_count: result.point_count,
+                    eligible_count: result.eligible_count,
+                }));
+            }
+            search_lsm_read::ActiveSearch::Ready(
+                search_lsm_read::CoordinatedVectorFilterResult::Unsupported,
+            ) => return Ok(Some(VectorFilterSearch::Unsupported)),
+            search_lsm_read::ActiveSearch::Unavailable => return Ok(None),
+            search_lsm_read::ActiveSearch::NotActive => {}
+        }
+        let Some(selected) = self
+            .select_search_base(SearchLsmKind::Vector, index_name)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let desc = &self.manifest.manifest.ssts[selected.descriptor_index];
+        let Some(idx) = self.fetch_vector_search_index(desc).await? else {
+            return Ok(None);
+        };
+        if selected
+            .active_segment
+            .as_ref()
+            .is_some_and(|segment| !active_vector_base_matches(&idx, desc, segment))
+        {
+            return Ok(None);
+        }
+        let point_count = idx.point_count();
+        let reader = match idx {
+            VectorSearchIndex::Ranged(reader) => reader,
+            VectorSearchIndex::Legacy(graph) => {
+                if !groups.is_empty() {
+                    // Decided from the graph's metadata, before any walk:
+                    // groups it lacks postings for are unsupported; groups
+                    // it has postings for it cannot combine with an id
+                    // predicate, so the caller keeps its other routes.
+                    if !graph.supports_filter_groups(groups) {
+                        return Ok(Some(VectorFilterSearch::Unsupported));
+                    }
+                    return Ok(None);
+                }
+                let hits: Vec<(NodeId, f32)> = graph
+                    .search_filtered(query, k, ef.max(k), |id| by_bytes(id))
+                    .into_iter()
+                    .map(|(id, score)| (NodeId(Uuid::from_bytes(id)), score))
+                    .collect();
+                // A graph walk proves nothing about the members it did not
+                // reach.
+                return Ok(Some(VectorFilterSearch::Applied {
+                    hits,
+                    point_count,
+                    eligible_count: usize::MAX,
+                }));
+            }
+        };
+        if !reader.supports_filter_groups(groups) {
+            return Ok(Some(VectorFilterSearch::Unsupported));
+        }
+        let options = vector_v5_search_options(&reader, ef);
+        let searched = if exhaustive {
+            reader
+                .search_members_grouped(query, k, options.rerank_factor, groups, &by_bytes)
+                .await
+        } else {
+            reader
+                .search_members_probed(query, k, options, groups, &by_bytes)
+                .await
+        };
+        let result = match searched {
+            Ok(Some(result)) => result,
+            Ok(None) => return Ok(None),
+            Err(error) if optional_accelerator_fallback(&error) => {
+                tracing::warn!(
+                    path = %desc.path,
+                    error = %error,
+                    "vector member probe page is corrupt; falling back"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if !exhaustive {
+            crate::vector_telemetry::record_member_probe(
+                result.probed_pages >= reader.page_count(),
+            );
+        }
+        let eligible_count = if result.probed_pages >= reader.page_count() {
+            result.eligible_rows_seen
+        } else {
+            usize::MAX
+        };
+        Ok(Some(VectorFilterSearch::Applied {
+            hits: result
+                .hits
+                .into_iter()
+                .map(|(id, score)| (NodeId(Uuid::from_bytes(id)), score))
+                .collect(),
+            point_count,
+            eligible_count,
+        }))
     }
 
     /// Filter-aware vector-index probe.
