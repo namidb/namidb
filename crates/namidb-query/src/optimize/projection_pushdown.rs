@@ -367,8 +367,14 @@ fn collect_from_plan(plan: &LogicalPlan, req: &mut RequiredSet) {
         }
         LogicalPlan::Delete { input, targets, .. } => {
             collect_from_plan(input, req);
+            // 3.6 fd: a bare `DELETE n` reads only n's id, so its scan need
+            // not decode n's property columns (NAMIDB_DELETE_BATCH=0 reverts).
+            let identity_only = crate::exec::delete_batch::enabled();
             for t in targets {
-                collect_from_expr(t, req);
+                match &t.kind {
+                    ExpressionKind::Variable(id) if identity_only => req.record_touch(&id.name),
+                    _ => collect_from_expr(t, req),
+                }
             }
         }
         LogicalPlan::Foreach {
