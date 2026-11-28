@@ -10,8 +10,11 @@ pub mod auth;
 pub mod authz;
 mod auto_index;
 pub mod bolt;
+// 3.6 fcy: CALL { } IN TRANSACTIONS and multi-statement requests.
+mod in_transactions;
 mod introspect;
 mod isolate;
+mod multi_statement;
 #[doc(hidden)]
 pub use isolate::running_isolated_reads;
 mod maintenance;
@@ -4969,8 +4972,19 @@ async fn run_create_property_ddl(
 async fn cypher(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
-    Json(req): Json<CypherRequest>,
+    Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
+    // 3.6 fcy: one `query`, or a `statements` list run in order.
+    match envelope.split() {
+        Ok(multi_statement::Requests::One(req)) => cypher_one(&state, &principal, req).await,
+        Ok(multi_statement::Requests::Many(reqs)) => {
+            multi_statement::run(reqs, |req| cypher_one(&state, &principal, req)).await
+        }
+        Err(response) => response,
+    }
+}
+
+async fn cypher_one(state: &AppState, principal: &Principal, req: CypherRequest) -> Response {
     // The guard drops at the end of the handler, so the in-flight gauge is
     // correct even on an early error return. The registration guard does the
     // same for the operator-visible query list, and its cancel flag scopes
@@ -4982,7 +4996,7 @@ async fn cypher(
         .register(Protocol::Http, &state.namespace, &req.query);
     let obs = namidb_storage::cancel::with_cancel_flag(
         registered.cancel_flag(),
-        run_cypher(&state, &req, &principal),
+        run_cypher(state, &req, principal),
     )
     .await;
     drop(registered);
@@ -5310,6 +5324,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             })
             .into_response(),
         };
+    }
+
+    // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch, each batch
+    // its own write statement.
+    if let Some(prepared) = in_transactions::prepare(&parsed, &params) {
+        return in_transactions::run_http(state, prepared, &params, principal, started).await;
     }
 
     // Plan against the latest published snapshot — no writer lock yet.
@@ -7024,9 +7044,30 @@ async fn cypher_multi(
     Path(namespace): Path<String>,
     State(shared): State<SharedAppState>,
     Extension(principal): Extension<Principal>,
-    Json(req): Json<CypherRequest>,
+    Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
-    dispatch_cypher_multi(&shared, &namespace, &principal, req).await
+    dispatch_envelope_multi(&shared, &namespace, &principal, envelope).await
+}
+
+/// 3.6 fcy: one `query`, or a `statements` list run in order.
+async fn dispatch_envelope_multi(
+    shared: &SharedAppState,
+    namespace: &str,
+    principal: &Principal,
+    envelope: multi_statement::CypherEnvelope,
+) -> Response {
+    match envelope.split() {
+        Ok(multi_statement::Requests::One(req)) => {
+            dispatch_cypher_multi(shared, namespace, principal, req).await
+        }
+        Ok(multi_statement::Requests::Many(reqs)) => {
+            multi_statement::run(reqs, |req| {
+                dispatch_cypher_multi(shared, namespace, principal, req)
+            })
+            .await
+        }
+        Err(response) => response,
+    }
 }
 
 /// Unprefixed entry point: resolve the namespace from the
@@ -7037,10 +7078,10 @@ async fn cypher_multi_unprefixed(
     State(shared): State<SharedAppState>,
     Extension(principal): Extension<Principal>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<CypherRequest>,
+    Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
     let namespace = namespace_from_header(&shared, &headers);
-    dispatch_cypher_multi(&shared, &namespace, &principal, req).await
+    dispatch_envelope_multi(&shared, &namespace, &principal, envelope).await
 }
 
 /// Shared body of the multi-tenant cypher handler: open the namespace, run,
@@ -7473,6 +7514,16 @@ async fn run_cypher_multi(
             })
             .into_response(),
         };
+    }
+
+    // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch.
+    if let Some(prepared) = in_transactions::prepare(&parsed, &params) {
+        let host = in_transactions::MultiHost {
+            ns: ns_state,
+            shared,
+            started,
+        };
+        return in_transactions::run_http(&host, prepared, &params, principal, started).await;
     }
 
     // Plan against the latest published snapshot. The optimizer catalog is
