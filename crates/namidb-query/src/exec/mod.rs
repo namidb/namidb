@@ -17,6 +17,7 @@ pub mod limits;
 pub mod memory;
 pub mod path_count;
 pub mod pipeline;
+pub(crate) mod rel_page;
 pub mod row;
 pub mod show;
 pub mod text_scoring;

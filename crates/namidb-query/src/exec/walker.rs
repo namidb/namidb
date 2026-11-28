@@ -174,12 +174,12 @@ fn query_initial_capacity(requested: usize, available: usize) -> usize {
 }
 
 #[inline]
-fn row_count_as_usize(value: u64) -> usize {
+pub(crate) fn row_count_as_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 #[inline]
-fn row_window_bound(skip: u64, limit: u64) -> usize {
+pub(crate) fn row_window_bound(skip: u64, limit: u64) -> usize {
     row_count_as_usize(skip).saturating_add(row_count_as_usize(limit))
 }
 
@@ -899,6 +899,14 @@ fn execute_operator<'a>(
                         return Ok(rows);
                     }
                 }
+                // 3.6 ftrav: a paged single hop hydrates only its page.
+                if let Some(rows) = super::rel_page::try_late_page(
+                    input, keys, skip, limit, snapshot, params, outer, routing,
+                )
+                .await?
+                {
+                    return Ok(rows);
+                }
                 let mut rows = if keys.is_empty() && limit != u64::MAX {
                     let cap = row_window_bound(skip, limit);
                     execute_capped(input, snapshot, params, outer, routing, cap).await?
@@ -1389,7 +1397,7 @@ fn execute_operator<'a>(
 /// valid only because no order is imposed; it is dropped the instant any
 /// order-imposing / cardinality-altering operator is crossed (the
 /// catch-all enforces this — nothing not whitelisted keeps the cap).
-fn execute_capped<'a>(
+pub(crate) fn execute_capped<'a>(
     plan: &'a LogicalPlan,
     snapshot: &'a Snapshot<'_>,
     params: &'a Params,
@@ -4148,7 +4156,7 @@ async fn execute_expand_level_window(
 
 /// Bind a hydrated node keeping only the properties in `keep` (all of them
 /// with `None`), counting what the projection left out.
-fn projected_node(view: namidb_storage::NodeView, keep: Option<&BTreeSet<String>>) -> RuntimeValue {
+pub(crate) fn projected_node(view: namidb_storage::NodeView, keep: Option<&BTreeSet<String>>) -> RuntimeValue {
     if let Some(keep) = keep {
         record_projection(&view, keep);
     }
@@ -9636,7 +9644,7 @@ const FILTERED_FLAT_FIRST_CAP: usize = 1024;
 /// by operators, `IN`, string tests and null tests. `None` for anything else
 /// (the bare node, a function call, another variable, a subquery), so a
 /// filter evaluated on just these properties is the same filter.
-fn filter_property_projection(filter: &Expression, alias: &str) -> Option<BTreeSet<String>> {
+pub(crate) fn filter_property_projection(filter: &Expression, alias: &str) -> Option<BTreeSet<String>> {
     fn visit(expr: &Expression, alias: &str, out: &mut BTreeSet<String>) -> bool {
         match &expr.kind {
             ExpressionKind::Literal(_) | ExpressionKind::Parameter(_) => true,
@@ -14790,7 +14798,7 @@ impl Eq for FlatTopNItem {}
 /// standard `ORDER BY … LIMIT k` optimization (e.g. a KNN fallback over a 1M-row
 /// label materialised only `k` rows' worth of keyed state, not 1M). Ties break
 /// by input position, reproducing the stable full sort's first `bound` rows.
-fn bounded_topk(
+pub(crate) fn bounded_topk(
     rows: Vec<Row>,
     keys: &[OrderKey],
     params: &Params,
@@ -18655,7 +18663,7 @@ async fn hash_semi_join_factor(
 // — these forms are handled by the SemiApply / PatternList branches in
 // `execute_factor_inner`, not by the sink. `Star` and `Parameter` and
 // `Literal` similarly read no host binding.
-fn collect_referenced_variables(expr: &Expression, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_referenced_variables(expr: &Expression, out: &mut BTreeSet<String>) {
     use crate::parser::ExpressionKind;
     match &expr.kind {
         ExpressionKind::Variable(ident) => {
@@ -18789,7 +18797,7 @@ fn collect_referenced_variables(expr: &Expression, out: &mut BTreeSet<String>) {
 // declares intended endpoint labels while low-level/raw writes do not enforce
 // them, so the declaration is not proof that an adjacent live node carries the
 // requested label. Every candidate retains its point lookup and label check.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PlanRouting {
     referenced_aliases: BTreeSet<String>,
     /// Aliases whose full value (including a relationship's property map) is
@@ -18864,6 +18872,23 @@ impl PlanRouting {
                 std::collections::BTreeMap::new()
             },
         }
+    }
+
+    // 3.6 ftrav
+    /// This routing with `alias` bound as an id-only expansion stub, for a
+    /// paged expansion that hydrates only its page (`exec::rel_page`).
+    /// `None` when the alias already takes the stub (nothing to save) or a
+    /// later operator reads its labels off the row (a stub carries only the
+    /// labels its Expand asked for).
+    pub(crate) fn with_stub_target(&self, alias: &str) -> Option<PlanRouting> {
+        let already_stub = !self.referenced_aliases.contains(alias)
+            || self.identity_only_aliases.contains(alias);
+        if already_stub || self.row_label_aliases.contains(alias) {
+            return None;
+        }
+        let mut routing = self.clone();
+        routing.identity_only_aliases.insert(alias.to_string());
+        Some(routing)
     }
 
     /// The bindings the UNWIND node `plan` must keep (see `unwind_keep`).
