@@ -53,3 +53,5 @@ pub use writer::{
     execute_write_staged, execute_write_staged_with_deadline, execute_write_with_deadline,
     WriteOutcome,
 };
+// 3.6 fw2: progress-reporting write entry points.
+pub use writer::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};

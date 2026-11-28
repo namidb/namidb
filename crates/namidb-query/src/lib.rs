@@ -52,6 +52,8 @@ pub use exec::{
     QueryMemoryBudget, QueryMemoryExceeded, QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue,
     WriteOutcome,
 };
+// 3.6 fw2: progress-reporting write entry points.
+pub use exec::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
 pub use optimize::{convert_cross_to_hash, normalize_filters, optimize, predicate_pushdown};
 pub use parser::{parse, ParseError, ParseResult, Query};
 pub use plan::{
