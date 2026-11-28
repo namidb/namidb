@@ -1802,10 +1802,34 @@ impl Backend for ServerBackend {
     }
 
     async fn current_bookmark(&self) -> Option<String> {
-        Some(format!(
-            "namidb:v{}",
-            self.state.snapshot.manifest_version()
+        Some(crate::version_token::bookmark_for(
+            &self.state.namespace,
+            self.state.snapshot.manifest_version(),
         ))
+    }
+
+    // 3.6 p2: read after the auto-commit statement returned, so at or
+    // above the version that made its writes durable (both commit paths
+    // publish the snapshot before they answer).
+    async fn auto_commit_bookmark(&self, _db: Option<&str>) -> Option<String> {
+        crate::version_token::auto_commit_bookmark_for(
+            &self.state.namespace,
+            self.state.snapshot.manifest_version(),
+        )
+    }
+
+    // 3.6 p2: a primary is always at its own head, so nothing waits.
+    async fn await_version(
+        &self,
+        _db: Option<&str>,
+        bookmarks: &[namidb_bolt::Bookmark],
+    ) -> std::result::Result<(), BackendError> {
+        crate::version_token::observe_bookmarks(
+            &self.state.namespace,
+            bookmarks,
+            Some(self.state.snapshot.manifest_version()),
+        );
+        Ok(())
     }
 }
 
@@ -2035,6 +2059,9 @@ pub struct MultiTenantBackend {
     principal: Arc<std::sync::Mutex<Option<Principal>>>,
     credentials: Arc<std::sync::Mutex<Option<String>>>,
     tx_delegate: Mutex<Option<Arc<ServerBackend>>>,
+    /// Bookmark of the last auto-commit write, taken by
+    /// `auto_commit_bookmark` (the per-statement delegate is gone by then).
+    last_write_bookmark: std::sync::Mutex<Option<String>>,
 }
 
 impl MultiTenantBackend {
@@ -2048,6 +2075,7 @@ impl MultiTenantBackend {
             principal,
             credentials,
             tx_delegate: Mutex::new(None),
+            last_write_bookmark: std::sync::Mutex::new(None),
         }
     }
 
@@ -2143,10 +2171,38 @@ impl Backend for MultiTenantBackend {
         params: Params,
         cancellation: RunCancellation,
     ) -> std::result::Result<RunOutcome, BackendError> {
-        self.delegate_for(db)
-            .await?
+        let delegate = self.delegate_for(db).await?;
+        let outcome = delegate
             .run_with_cancellation(cypher, params, cancellation)
-            .await
+            .await?;
+        let bookmark = if outcome.statement_type != StatementType::Read {
+            delegate.auto_commit_bookmark(None).await
+        } else {
+            None
+        };
+        *self
+            .last_write_bookmark
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = bookmark;
+        Ok(outcome)
+    }
+
+    async fn auto_commit_bookmark(&self, _db: Option<&str>) -> Option<String> {
+        self.last_write_bookmark
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    async fn await_version(
+        &self,
+        db: Option<&str>,
+        bookmarks: &[namidb_bolt::Bookmark],
+    ) -> std::result::Result<(), BackendError> {
+        // A primary never waits; the namespace is not opened just to count.
+        let namespace = db.unwrap_or(self.shared.default_namespace.as_str());
+        crate::version_token::observe_bookmarks(namespace, bookmarks, None);
+        Ok(())
     }
 
     async fn begin_tx(&self) -> std::result::Result<(), BackendError> {
@@ -3633,4 +3689,54 @@ mod tests {
             "logoff must clear the per-connection principal"
         );
     }
+
+    /// 3.6 p2: an auto-commit write's bookmark names the namespace and a
+    /// version at or above the one that made the write durable; COMMIT's
+    /// bookmark uses the same form; sent bookmarks never block a primary.
+    #[tokio::test]
+    async fn auto_commit_write_bookmark_names_the_namespace_and_its_version() {
+        let (store, paths) = namidb_storage::parse_uri("memory://bolt-bookmarks").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let state = AppState::new(writer, None, "bookmarks".into());
+        let backend = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+        let before = state.snapshot.manifest_version();
+        let outcome = backend
+            .run("CREATE (:A {v: 1})", Params::new())
+            .await
+            .unwrap();
+        assert_ne!(outcome.statement_type, StatementType::Read);
+        let after = state.snapshot.manifest_version();
+        assert!(after > before, "the write committed a new version");
+        let bookmark = backend.auto_commit_bookmark(None).await.unwrap();
+        assert_eq!(bookmark, format!("namidb:bookmarks:v{after}"));
+        let parsed = namidb_bolt::Bookmark::parse(&bookmark).unwrap();
+        assert_eq!(parsed.version, after);
+        // A bookmark from the future (another namespace incarnation) is
+        // counted, not waited on.
+        backend
+            .await_version(
+                None,
+                &[namidb_bolt::Bookmark {
+                    namespace: None,
+                    version: after + 100,
+                }],
+            )
+            .await
+            .unwrap();
+        backend.begin_tx().await.unwrap();
+        backend
+            .run_in_tx("CREATE (:A {v: 2})", Params::new())
+            .await
+            .unwrap();
+        backend.commit_tx().await.unwrap();
+        let committed = state.snapshot.manifest_version();
+        assert!(committed > after);
+        assert_eq!(
+            backend.current_bookmark().await.unwrap(),
+            format!("namidb:bookmarks:v{committed}")
+        );
+    }
 }
+

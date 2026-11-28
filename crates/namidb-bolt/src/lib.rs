@@ -33,7 +33,7 @@ pub use budget::{
 pub use error::{BoltError, Result};
 pub use handshake::{Version, SUPPORTED_VERSIONS};
 pub use mapping::{bolt_to_runtime, params_from_bolt_map, runtime_to_bolt, ElementIdMode};
-pub use message::{Request, Response};
+pub use message::{bookmarks_from_extra, Bookmark, Request, Response};
 pub use session::{
     AuthPolicy, Authenticator, Backend, BackendError, DecodeAdmissionGuard, RunCancellation,
     RunOutcome, ServerInfo, Session, StatementType,
