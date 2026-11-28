@@ -545,9 +545,27 @@ impl crate::sst::vector::v5::VectorV5RangeSource for SearchObjectRangeSource {
         // 8 MiB spans, four at a time: a 50 MB code tier is about seven
         // requests in two round trips instead of one request per page. On
         // an NVMe tier each span (capped at its largest entry) is also kept
-        // on the device, so a restart warms the codes locally.
+        // on the device, so a restart warms the codes locally. As an
+        // open-time warm-up (see `crate::warm`) the spans go one at a time,
+        // each after any running statement.
+        if crate::warm::in_background_scope() {
+            return crate::warm::read_gated(ranges, |group| {
+                self.pinned.prime_blocks_persistent(
+                    group,
+                    crate::warm::WARM_SPAN_BYTES,
+                    64 * 1024,
+                    1,
+                )
+            })
+            .await;
+        }
         self.pinned
-            .prime_blocks_persistent(ranges, 8 * 1024 * 1024, 64 * 1024, 4)
+            .prime_blocks_persistent(
+                ranges,
+                crate::warm::WARM_SPAN_BYTES,
+                64 * 1024,
+                crate::warm::LEGACY_WARM_PARALLEL_SPANS,
+            )
             .await
     }
 }
@@ -571,6 +589,10 @@ impl crate::sst::search_delta::SearchVersionRangeSource for SearchObjectRangeSou
     }
 
     async fn read_blocks_warm(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        if crate::warm::in_background_scope() {
+            return crate::warm::read_gated(ranges, |group| self.pinned.read_blocks_warm(group))
+                .await;
+        }
         self.pinned.read_blocks_warm(ranges).await
     }
 }
@@ -964,6 +986,10 @@ pub struct Snapshot<'mt> {
     /// physical flushes. Caches both positive (`Some(view)`) and negative
     /// (`None`) outcomes.
     shared_node_cache: Option<Arc<NodeViewCache>>,
+    /// Set only by [`Self::persisted_only`]: the interned identity of the
+    /// flushed node data, in its own key domain of the shared node cache
+    /// (see `crate::node_cache::persisted_generation`).
+    persisted_node_generation: Option<u64>,
     /// Cross-snapshot lazy index over `(label, property) → value → NodeId`
     /// (RFC-pending). Attached via [`Self::with_property_index_cache`].
     /// `Snapshot::lookup_node_by_property` populates it on first miss
@@ -1099,6 +1125,7 @@ impl<'mt> Snapshot<'mt> {
             ranged_threshold_bytes: DEFAULT_RANGED_THRESHOLD_BYTES,
             adjacency_cache: None,
             shared_node_cache: None,
+            persisted_node_generation: None,
             property_index_cache: None,
             property_index_generation: None,
             lookup_telemetry: None,
@@ -1205,7 +1232,8 @@ impl<'mt> Snapshot<'mt> {
     /// the logical property-index generation; standalone snapshots fall back
     /// to the manifest version, preserving the conservative legacy behaviour.
     fn node_cache_generation(&self) -> u64 {
-        self.property_index_generation
+        self.persisted_node_generation
+            .or(self.property_index_generation)
             .unwrap_or(self.manifest.manifest.version)
     }
 
@@ -1296,6 +1324,21 @@ impl<'mt> Snapshot<'mt> {
         ))
     }
 
+    /// Interned cache generation of this snapshot's flushed node data.
+    fn persisted_node_identity(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let manifest = &self.manifest.manifest;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}\u{0}{:?}", manifest.schema, manifest.label_dict).hash(&mut hasher);
+        let node_ssts = manifest
+            .ssts
+            .iter()
+            .filter(|descriptor| descriptor.kind == SstKind::Nodes)
+            .map(|descriptor| descriptor.id)
+            .collect::<Vec<_>>();
+        crate::node_cache::persisted_generation(&self.cache_namespace, node_ssts, hasher.finish())
+    }
+
     /// This snapshot's flushed corpus: the same manifest without the
     /// memtable or a transaction overlay.
     pub fn persisted_only(&self) -> Snapshot<'static> {
@@ -1310,6 +1353,20 @@ impl<'mt> Snapshot<'mt> {
             persisted = persisted.with_cache(cache.clone());
         }
         persisted.lookup_telemetry = self.lookup_telemetry.clone();
+        persisted.ranged_mode = self.ranged_mode;
+        persisted.ranged_threshold_bytes = self.ranged_threshold_bytes;
+        // The cross-snapshot node cache, keyed by what the flushed node data
+        // is (its node SSTs, schema and labels) instead of a generation: a
+        // WAL commit keeps it, a flush or compaction changes it.
+        // `NAMIDB_PERSISTED_NODE_CACHE=0` leaves it off (3.5.4).
+        if let Some(shared) = self
+            .shared_node_cache
+            .as_ref()
+            .filter(|_| crate::node_cache::persisted_node_cache_enabled())
+        {
+            persisted.shared_node_cache = Some(shared.clone());
+            persisted.persisted_node_generation = Some(self.persisted_node_identity());
+        }
         persisted
     }
 
@@ -11295,8 +11352,13 @@ impl<'mt> Snapshot<'mt> {
         let started = std::time::Instant::now();
         // Search indexes come first in a query's critical path, then node
         // hydration: warm all three concurrently.
+        // Node SST footers and node-record index pages: independent reads
+        // per SST, `NAMIDB_PREFETCH_NODE_FANOUT` (default 8) in flight like
+        // the edge readers below; 1 is the 3.5.4 one-at-a-time loop.
+        let node_fanout = crate::warm::node_prefetch_fanout();
         let node_ssts = async {
-            let mut node_ssts = 0usize;
+            use futures::StreamExt;
+            let mut opens: Vec<futures::future::BoxFuture<'_, Result<()>>> = Vec::new();
             for idx in self
                 .manifest
                 .index
@@ -11304,16 +11366,26 @@ impl<'mt> Snapshot<'mt> {
                 .into_iter()
                 .take(PREFETCH_NODE_SST_LIMIT)
             {
-                prefetch_check()?;
                 let desc = &self.manifest.manifest.ssts[idx];
-                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
-                self.node_sst_metadata(desc, &absolute).await?;
+                opens.push(Box::pin(async move {
+                    prefetch_check()?;
+                    let absolute =
+                        format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
+                    self.node_sst_metadata(desc, &absolute).await?;
+                    Ok(())
+                }));
+            }
+            let mut opened = futures::stream::iter(opens).buffer_unordered(node_fanout);
+            let mut node_ssts = 0usize;
+            while let Some(result) = opened.next().await {
+                result?;
                 node_ssts += 1;
             }
             Ok::<_, Error>(node_ssts)
         };
         let node_records = async {
-            let mut pages = 0usize;
+            use futures::StreamExt;
+            let mut reads: Vec<futures::future::BoxFuture<'_, Result<usize>>> = Vec::new();
             for idx in self
                 .manifest
                 .index
@@ -11321,7 +11393,6 @@ impl<'mt> Snapshot<'mt> {
                 .into_iter()
                 .take(PREFETCH_NODE_SST_LIMIT)
             {
-                prefetch_check()?;
                 let desc = &self.manifest.manifest.ssts[idx];
                 if !crate::manifest::node_locator_has_exact_records(desc) {
                     continue;
@@ -11333,15 +11404,23 @@ impl<'mt> Snapshot<'mt> {
                 else {
                     continue;
                 };
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    locator.path
-                );
-                let source = self
-                    .pinned_sidecar_source(&absolute, Some(locator.size_bytes))
-                    .await?;
-                pages += crate::sst::paged_index::prefetch_node_record_index(&source).await?;
+                reads.push(Box::pin(async move {
+                    prefetch_check()?;
+                    let absolute = format!(
+                        "{}/{}",
+                        self.paths.namespace_prefix().as_ref(),
+                        locator.path
+                    );
+                    let source = self
+                        .pinned_sidecar_source(&absolute, Some(locator.size_bytes))
+                        .await?;
+                    crate::sst::paged_index::prefetch_node_record_index(&source).await
+                }));
+            }
+            let mut read = futures::stream::iter(reads).buffer_unordered(node_fanout);
+            let mut pages = 0usize;
+            while let Some(result) = read.next().await {
+                pages += result?;
             }
             Ok::<_, Error>(pages)
         };
@@ -11391,15 +11470,23 @@ impl<'mt> Snapshot<'mt> {
         let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts) =
             futures::try_join!(node_ssts, node_records, search, edges)?;
         let metadata_elapsed = started.elapsed();
-        #[cfg(feature = "vector-index")]
-        let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
-        #[cfg(not(feature = "vector-index"))]
-        let vector_code_bytes = 0;
-        #[cfg(feature = "text-index")]
-        let (text_meta_bytes, text_head_bytes) =
-            self.prefetch_text_metadata(&text_segments).await?;
-        #[cfg(not(feature = "text-index"))]
-        let (text_meta_bytes, text_head_bytes) = (0, 0);
+        // Phase 2, the bulk tiers: every span waits for running statements
+        // first (bounded per span), one span at a time (see `crate::warm`).
+        let warm_before = crate::warm::stats();
+        let (vector_code_bytes, (text_meta_bytes, text_head_bytes)) =
+            crate::warm::background_scope(async {
+                #[cfg(feature = "vector-index")]
+                let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
+                #[cfg(not(feature = "vector-index"))]
+                let vector_code_bytes = 0;
+                #[cfg(feature = "text-index")]
+                let text = self.prefetch_text_metadata(&text_segments).await?;
+                #[cfg(not(feature = "text-index"))]
+                let text = (0, 0);
+                Ok::<_, Error>((vector_code_bytes, text))
+            })
+            .await?;
+        let warm_after = crate::warm::stats();
         Ok(PrefetchSummary {
             node_ssts,
             edge_ssts,
@@ -11411,6 +11498,16 @@ impl<'mt> Snapshot<'mt> {
             text_head_bytes,
             elapsed: metadata_elapsed,
             total_elapsed: started.elapsed(),
+            // Process-wide counters: a concurrent warm-up of another
+            // namespace adds to these.
+            deferred_spans: warm_after
+                .spans_deferred
+                .saturating_sub(warm_before.spans_deferred),
+            deferred: std::time::Duration::from_micros(
+                warm_after
+                    .deferred_micros
+                    .saturating_sub(warm_before.deferred_micros),
+            ),
         })
     }
 
@@ -11447,8 +11544,10 @@ impl<'mt> Snapshot<'mt> {
     /// vector codes, so a new full-text query reads only its posting blocks
     /// and records, then the heads of their posting lists (see
     /// `TextV4Reader::prefetch_posting_heads`). Bounded to a quarter of the
-    /// range cache's RAM budget across all segments; a segment whose
-    /// metadata does not fit in what is left is skipped.
+    /// range cache's RAM budget across all segments; each segment warms its
+    /// dictionary, version table and document table in that order, each
+    /// when it fits what is left (see
+    /// `TextV4Reader::prefetch_read_metadata_partial`).
     /// `NAMIDB_TEXT_METADATA_PREFETCH=0` turns it off. Returns the metadata
     /// and head bytes loaded.
     #[cfg(feature = "text-index")]
@@ -11474,17 +11573,41 @@ impl<'mt> Snapshot<'mt> {
             .iter()
             .filter(|reader| seen.insert(Arc::as_ptr(reader) as usize))
             .collect::<Vec<_>>();
+        // `NAMIDB_TEXT_PREFETCH=legacy`: the 3.5.4 all-or-nothing metadata
+        // and block-at-a-time head walk over every segment.
+        let partial = crate::warm::text_prefetch_partial();
+        let mut dictionary_resident = Vec::with_capacity(segments.len());
         for reader in &segments {
             prefetch_check()?;
-            let bytes = reader.prefetch_read_metadata(remaining).await?;
+            let bytes = if partial {
+                let report = reader.prefetch_read_metadata_partial(remaining).await?;
+                dictionary_resident.push(report.dictionary_resident);
+                report.total()
+            } else {
+                dictionary_resident.push(true);
+                reader
+                    .prefetch_read_metadata_all_or_nothing(remaining)
+                    .await?
+            };
             remaining = remaining.saturating_sub(bytes);
             loaded = loaded.saturating_add(bytes);
         }
-        // Then the heads of the posting lists, with what is left.
+        // Then the heads of the posting lists, with what is left. A segment
+        // whose dictionary did not fit is skipped: walking it would read the
+        // whole dictionary from the store only to warm a few heads, and push
+        // other entries out of the cache.
         let mut heads = 0u64;
-        for reader in &segments {
+        for (reader, resident) in segments.iter().zip(dictionary_resident) {
             prefetch_check()?;
-            let bytes = reader.prefetch_posting_heads(remaining).await?;
+            let bytes = if !partial {
+                reader.prefetch_posting_heads_legacy(remaining).await?
+            } else if resident {
+                crate::warm::note_text_head_walk(true);
+                reader.prefetch_posting_heads(remaining).await?
+            } else {
+                crate::warm::note_text_head_walk(false);
+                0
+            };
             remaining = remaining.saturating_sub(bytes);
             heads = heads.saturating_add(bytes);
         }
@@ -15185,6 +15308,10 @@ pub struct PrefetchSummary {
     pub elapsed: std::time::Duration,
     /// Including the vector code tier, which is read after the metadata.
     pub total_elapsed: std::time::Duration,
+    /// Bulk-tier spans that waited for running statements.
+    pub deferred_spans: u64,
+    /// Time those spans waited.
+    pub deferred: std::time::Duration,
 }
 
 /// Atomic publisher cell for the currently-active [`OwnedSnapshot`].

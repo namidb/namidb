@@ -786,6 +786,56 @@ async fn open_text_generation_with(
     index_name: &str,
     legacy_base: bool,
 ) -> Result<ActiveSearch<OpenedTextGeneration>> {
+    open_text_generation_mode(snapshot, index_name, legacy_base, TextOpenMode::from_env()).await
+}
+
+/// How [`open_text_generation_mode`] opens a generation's segments.
+#[cfg(feature = "text-index")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextOpenMode {
+    /// Open every segment concurrently (up to [`SEARCH_SEGMENT_FANOUT`])
+    /// and overlap the opens with the barrier check. Off: the barrier
+    /// first, then one segment at a time (3.5.4).
+    fanout: bool,
+    /// Reuse FT4 readers kept in the process-wide SST cache across
+    /// statements, and keep the ones this open makes.
+    reader_cache: bool,
+}
+
+#[cfg(all(test, feature = "text-index"))]
+tokio::task_local! {
+    /// Tests pin the open mode (and optionally the workspace capacity the
+    /// resident check uses) for one task instead of the environment.
+    static TEST_TEXT_OPEN: (TextOpenMode, Option<usize>);
+}
+
+#[cfg(feature = "text-index")]
+impl TextOpenMode {
+    fn from_env() -> Self {
+        #[cfg(test)]
+        if let Ok((mode, _)) = TEST_TEXT_OPEN.try_with(|value| *value) {
+            return mode;
+        }
+        Self {
+            fanout: crate::warm::text_segment_open_fanout(),
+            reader_cache: crate::warm::text_reader_cache_enabled(),
+        }
+    }
+
+    #[cfg(test)]
+    const LEGACY: Self = Self {
+        fanout: false,
+        reader_cache: false,
+    };
+}
+
+#[cfg(feature = "text-index")]
+async fn open_text_generation_mode(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    legacy_base: bool,
+    mode: TextOpenMode,
+) -> Result<ActiveSearch<OpenedTextGeneration>> {
     let active = match active_state(snapshot, SearchLsmKind::Text, index_name) {
         ActiveSearch::NotActive if legacy_base => {
             match select_search_read_plan(
@@ -808,105 +858,45 @@ async fn open_text_generation_with(
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
         ActiveSearch::Ready(value) => value,
     };
-    if !validate_and_pin_generation_barrier(snapshot, &state, barrier_sst_id).await? {
-        return Ok(ActiveSearch::Unavailable);
-    }
-    let (document_count, total_document_len) = match text_live_stats(&state) {
-        Some(value) => value,
-        None => return Ok(ActiveSearch::Unavailable),
+    crate::warm::note_text_generation_open(mode.fanout);
+    let stats = text_live_stats(&state);
+    let segments = if mode.fanout && stats.is_some() {
+        // The barrier is one whole-object read, independent of the
+        // segments: run both at once. The barrier still decides first: when
+        // it fails the generation is unavailable whatever the segments did
+        // (their errors included), exactly as when it ran alone first.
+        let barrier = validate_and_pin_generation_barrier(snapshot, &state, barrier_sst_id);
+        let opens = open_text_segments_fanout(snapshot, &state, index_name, mode);
+        futures::pin_mut!(barrier, opens);
+        match futures::future::select(barrier, opens).await {
+            futures::future::Either::Left((barrier, opens)) => {
+                if !barrier? {
+                    return Ok(ActiveSearch::Unavailable);
+                }
+                opens.await
+            }
+            futures::future::Either::Right((opened, barrier)) => {
+                if !barrier.await? {
+                    return Ok(ActiveSearch::Unavailable);
+                }
+                opened
+            }
+        }
+    } else {
+        if !validate_and_pin_generation_barrier(snapshot, &state, barrier_sst_id).await? {
+            return Ok(ActiveSearch::Unavailable);
+        }
+        if stats.is_none() {
+            return Ok(ActiveSearch::Unavailable);
+        }
+        open_text_segments_serial(snapshot, &state, index_name, mode).await
     };
-    let mut segments = Vec::with_capacity(state.segments.len());
-    let mut resident_bytes = segments
-        .capacity()
-        .saturating_mul(std::mem::size_of::<OpenedTextSegment>());
-    for (position, segment) in state.segments.iter().enumerate() {
-        let Some(descriptor) = unique_descriptor(snapshot, segment.sst_id, &state) else {
-            return Ok(ActiveSearch::Unavailable);
-        };
-        if segment.format == SearchSegmentFormat::TextV3Base {
-            // Only as the generation's base, bound to the descriptor and
-            // statistics its wrap recorded.
-            if position != 0 || segment.role != SearchSegmentRole::Base {
-                return Ok(ActiveSearch::Unavailable);
-            }
-            let reader = match snapshot.fetch_text_search_index(descriptor).await {
-                Ok(Some(index @ super::TextSearchIndex::Ranged(_)))
-                    if super::active_text_base_matches(&index, descriptor, segment) =>
-                {
-                    match index {
-                        super::TextSearchIndex::Ranged(reader) => reader,
-                        super::TextSearchIndex::Legacy(_) => unreachable!("matched Ranged"),
-                    }
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        path = %descriptor.path,
-                        "Search-LSM V3 text base does not match its binding; falling back"
-                    );
-                    return Ok(ActiveSearch::Unavailable);
-                }
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    return Ok(ActiveSearch::Unavailable);
-                }
-                Err(error) => return Err(error),
-            };
-            let opened = OpenedTextSegment {
-                segment: segment.clone(),
-                reader: OpenedTextReader::V3Base(reader),
-            };
-            resident_bytes = match resident_bytes.checked_add(opened.resident_metadata_bytes()) {
-                Some(value) => value,
-                None => return Ok(ActiveSearch::Unavailable),
-            };
-            if !metadata_fits_workspace(resident_bytes) {
-                return Ok(ActiveSearch::Unavailable);
-            }
-            segments.push(opened);
-            continue;
-        }
-        if segment.format != SearchSegmentFormat::TextV4 {
-            return Ok(ActiveSearch::Unavailable);
-        }
-        let Some(source) = pin_descriptor(snapshot, descriptor).await? else {
-            return Ok(ActiveSearch::Unavailable);
-        };
-        let source: Arc<dyn SearchVersionRangeSource> = source;
-        let reader = match crate::sst::text::v4::TextV4Reader::open(
-            source,
-            descriptor.size_bytes,
-            &state,
-            segment,
-        )
-        .await
-        {
-            Ok(reader) => Arc::new(reader),
-            Err(error) if optional_accelerator_fallback(&error) => {
-                tracing::warn!(
-                    path = %descriptor.path,
-                    error = %error,
-                    "Search-LSM FT4 footer/lineage validation failed"
-                );
-                return Ok(ActiveSearch::Unavailable);
-            }
-            Err(error) => return Err(error),
-        };
-        resident_bytes = match resident_bytes.checked_add(reader.resident_metadata_bytes()) {
-            Some(value) => value,
-            None => return Ok(ActiveSearch::Unavailable),
-        };
-        if !metadata_fits_workspace(resident_bytes) {
-            tracing::warn!(
-                index = index_name,
-                resident_bytes,
-                "Search-LSM text metadata exceeds query workspace"
-            );
-            return Ok(ActiveSearch::Unavailable);
-        }
-        segments.push(OpenedTextSegment {
-            segment: segment.clone(),
-            reader: OpenedTextReader::V4(reader),
-        });
-    }
+    let Some((document_count, total_document_len)) = stats else {
+        return Ok(ActiveSearch::Unavailable);
+    };
+    let Some(segments) = segments? else {
+        return Ok(ActiveSearch::Unavailable);
+    };
     if segments.len() != state.segments.len() {
         return Ok(ActiveSearch::Unavailable);
     }
@@ -915,6 +905,220 @@ async fn open_text_generation_with(
         segments,
         document_count,
         total_document_len,
+    }))
+}
+
+/// Running resident-metadata total of a generation's opened segments, with
+/// the workspace check every open applies after each segment.
+#[cfg(feature = "text-index")]
+struct TextResidentBudget {
+    bytes: usize,
+}
+
+#[cfg(feature = "text-index")]
+impl TextResidentBudget {
+    fn new(segments: usize) -> Self {
+        Self {
+            bytes: segments.saturating_mul(std::mem::size_of::<OpenedTextSegment>()),
+        }
+    }
+
+    /// Add one opened segment; `false` when the generation no longer fits.
+    fn admit(&mut self, index_name: &str, opened: &OpenedTextSegment) -> bool {
+        self.bytes = match self.bytes.checked_add(opened.resident_metadata_bytes()) {
+            Some(value) => value,
+            None => return false,
+        };
+        #[cfg(test)]
+        let fits = match TEST_TEXT_OPEN.try_with(|value| value.1) {
+            Ok(Some(capacity)) => self.bytes <= capacity,
+            _ => metadata_fits_workspace(self.bytes),
+        };
+        #[cfg(not(test))]
+        let fits = metadata_fits_workspace(self.bytes);
+        if !fits {
+            if matches!(opened.reader, OpenedTextReader::V4(_)) {
+                tracing::warn!(
+                    index = index_name,
+                    resident_bytes = self.bytes,
+                    "Search-LSM text metadata exceeds query workspace"
+                );
+            }
+            return false;
+        }
+        true
+    }
+}
+
+/// Open every segment, one at a time, stopping at the first that cannot
+/// serve (`Ok(None)`). The 3.5.4 order.
+#[cfg(feature = "text-index")]
+async fn open_text_segments_serial(
+    snapshot: &Snapshot<'_>,
+    state: &SearchLsmState,
+    index_name: &str,
+    mode: TextOpenMode,
+) -> Result<Option<Vec<OpenedTextSegment>>> {
+    let mut segments = Vec::with_capacity(state.segments.len());
+    let mut budget = TextResidentBudget::new(segments.capacity());
+    for (position, segment) in state.segments.iter().enumerate() {
+        let Some(opened) = open_text_segment(snapshot, state, position, segment, mode).await?
+        else {
+            return Ok(None);
+        };
+        if !budget.admit(index_name, &opened) {
+            return Ok(None);
+        }
+        segments.push(opened);
+    }
+    Ok(Some(segments))
+}
+
+/// [`open_text_segments_serial`] with up to [`SEARCH_SEGMENT_FANOUT`]
+/// segment opens in flight. Results are consumed in segment order and the
+/// stream is dropped at the first segment that cannot serve or that leaves
+/// the workspace budget, so the outcome (including which error surfaces)
+/// is the serial one; at most [`SEARCH_SEGMENT_FANOUT`] footers beyond the
+/// budget are ever held at once.
+#[cfg(feature = "text-index")]
+async fn open_text_segments_fanout(
+    snapshot: &Snapshot<'_>,
+    state: &SearchLsmState,
+    index_name: &str,
+    mode: TextOpenMode,
+) -> Result<Option<Vec<OpenedTextSegment>>> {
+    use futures::StreamExt as _;
+    // Collected eagerly: see `probe_winners` for why no closure may sit in
+    // the stream type.
+    let opens = state
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(position, segment)| open_text_segment(snapshot, state, position, segment, mode))
+        .collect::<Vec<_>>();
+    let mut opened_stream = futures::stream::iter(opens).buffered(SEARCH_SEGMENT_FANOUT);
+    let mut segments = Vec::with_capacity(state.segments.len());
+    let mut budget = TextResidentBudget::new(segments.capacity());
+    while let Some(opened) = opened_stream.next().await {
+        let Some(opened) = opened? else {
+            return Ok(None);
+        };
+        if !budget.admit(index_name, &opened) {
+            return Ok(None);
+        }
+        segments.push(opened);
+    }
+    Ok(Some(segments))
+}
+
+/// Open the segment at `position` of `state`. `Ok(None)` is an exact
+/// fallback (missing, mismatched or corrupt optional object), never an
+/// error.
+#[cfg(feature = "text-index")]
+async fn open_text_segment(
+    snapshot: &Snapshot<'_>,
+    state: &SearchLsmState,
+    position: usize,
+    segment: &SearchSegmentRef,
+    mode: TextOpenMode,
+) -> Result<Option<OpenedTextSegment>> {
+    let Some(descriptor) = unique_descriptor(snapshot, segment.sst_id, state) else {
+        return Ok(None);
+    };
+    if segment.format == SearchSegmentFormat::TextV3Base {
+        // Only as the generation's base, bound to the descriptor and
+        // statistics its wrap recorded.
+        if position != 0 || segment.role != SearchSegmentRole::Base {
+            return Ok(None);
+        }
+        let reader = match snapshot.fetch_text_search_index(descriptor).await {
+            Ok(Some(index @ super::TextSearchIndex::Ranged(_)))
+                if super::active_text_base_matches(&index, descriptor, segment) =>
+            {
+                match index {
+                    super::TextSearchIndex::Ranged(reader) => reader,
+                    super::TextSearchIndex::Legacy(_) => unreachable!("matched Ranged"),
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %descriptor.path,
+                    "Search-LSM V3 text base does not match its binding; falling back"
+                );
+                return Ok(None);
+            }
+            Err(error) if optional_accelerator_fallback(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        return Ok(Some(OpenedTextSegment {
+            segment: segment.clone(),
+            reader: OpenedTextReader::V3Base(reader),
+        }));
+    }
+    if segment.format != SearchSegmentFormat::TextV4 {
+        return Ok(None);
+    }
+    // An FT4 segment lives at a create-only path, so an opened reader stays
+    // valid for as long as the object is referenced. Reuse it when it is
+    // bound to this very generation and segment reference: no HEAD, no
+    // footer read or decode, and its decoded dictionary blocks carry over.
+    let cache = if mode.reader_cache {
+        snapshot.cache.as_ref()
+    } else {
+        None
+    };
+    let cache_key = cache.map(|_| {
+        format!(
+            "{}/{}",
+            snapshot.paths.namespace_prefix().as_ref(),
+            descriptor.path
+        )
+    });
+    if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
+        match cache.get_text_v4_reader(key) {
+            Some(reader)
+                if reader.file_len() == descriptor.size_bytes
+                    && reader.rebinds_to(state, segment) =>
+            {
+                crate::warm::note_text_reader_lookup(crate::warm::ReaderLookup::Hit);
+                return Ok(Some(OpenedTextSegment {
+                    segment: segment.clone(),
+                    reader: OpenedTextReader::V4(reader),
+                }));
+            }
+            Some(_) => crate::warm::note_text_reader_lookup(crate::warm::ReaderLookup::RebindMiss),
+            None => crate::warm::note_text_reader_lookup(crate::warm::ReaderLookup::Miss),
+        }
+    }
+    let Some(source) = pin_descriptor(snapshot, descriptor).await? else {
+        return Ok(None);
+    };
+    let source: Arc<dyn SearchVersionRangeSource> = source;
+    let reader = match crate::sst::text::v4::TextV4Reader::open(
+        source,
+        descriptor.size_bytes,
+        state,
+        segment,
+    )
+    .await
+    {
+        Ok(reader) => Arc::new(reader),
+        Err(error) if optional_accelerator_fallback(&error) => {
+            tracing::warn!(
+                path = %descriptor.path,
+                error = %error,
+                "Search-LSM FT4 footer/lineage validation failed"
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if let (Some(cache), Some(key)) = (cache, cache_key) {
+        cache.insert_text_v4_reader(key, reader.clone());
+    }
+    Ok(Some(OpenedTextSegment {
+        segment: segment.clone(),
+        reader: OpenedTextReader::V4(reader),
     }))
 }
 
@@ -4037,5 +4241,633 @@ mod tests {
                 (NodeId(Uuid::from_u128(2)), 2.0)
             ]
         );
+    }
+}
+
+/// Full-text generation open: segment fan-out overlapped with the barrier,
+/// and the cross-statement FT4 reader cache, each against the 3.5.4 serial
+/// open.
+#[cfg(all(test, feature = "text-index"))]
+mod text_open_tests {
+    use super::*;
+
+    use std::fmt;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+
+    use crate::manifest::{LoadedManifest, Manifest, ManifestPointer, TextIndexDescriptor};
+    use crate::search_lsm::{
+        encode_search_barrier, search_barrier_descriptor, text_lsm_catalog_signature,
+        SearchEventRange, SearchLsmStatus,
+    };
+    use crate::sst::text::v4::{
+        build_delta_v4, TextV4BuildContext, TextV4BuildOptions, TextV4Mutation, TextV4Payload,
+    };
+
+    const INDEX: &str = "doc_text";
+    const FANOUT: TextOpenMode = TextOpenMode {
+        fanout: true,
+        reader_cache: false,
+    };
+    const CACHED: TextOpenMode = TextOpenMode {
+        fanout: true,
+        reader_cache: true,
+    };
+
+    /// An in-memory store whose every GET and HEAD takes `latency`, and
+    /// that records how many requests are in flight at most.
+    #[derive(Debug)]
+    struct SlowStore {
+        inner: InMemory,
+        latency: Duration,
+        gets: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    impl SlowStore {
+        fn new(latency: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                inner: InMemory::new(),
+                latency,
+                gets: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+            })
+        }
+
+        fn reset(&self) {
+            self.gets.store(0, AtomicOrdering::SeqCst);
+            self.max_in_flight.store(0, AtomicOrdering::SeqCst);
+        }
+    }
+
+    impl fmt::Display for SlowStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SlowStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gets.fetch_add(1, AtomicOrdering::SeqCst);
+            let now = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, AtomicOrdering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            let result = self.inner.get_opts(location, options).await;
+            self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+            result
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct Fixture {
+        loaded: LoadedManifest,
+        store: Arc<dyn ObjectStore>,
+        paths: crate::paths::NamespacePaths,
+        barrier_path: String,
+        segment_paths: Vec<String>,
+    }
+
+    fn payload(text: &str, flag: bool) -> TextV4Payload {
+        TextV4Payload {
+            text: text.into(),
+            filters: BTreeMap::from([("flag".into(), SearchFilterValue::Bool(flag))]),
+        }
+    }
+
+    fn descriptor(segment: &SearchSegmentRef, path: String, size_bytes: u64) -> SstDescriptor {
+        SstDescriptor {
+            id: segment.sst_id,
+            kind: crate::manifest::SstKind::TextIndex,
+            scope: INDEX.into(),
+            level: crate::manifest::SstLevel(0),
+            path,
+            size_bytes,
+            row_count: segment.live_payload_count,
+            created_at: chrono::Utc::now(),
+            min_key: [0; 16],
+            max_key: [0xFF; 16],
+            min_lsn: segment.min_lsn,
+            max_lsn: segment.max_lsn,
+            schema_version_min: 0,
+            schema_version_max: 0,
+            property_stats: Vec::new(),
+            kind_specific: crate::manifest::KindSpecificStats::TextIndex {
+                doc_count: segment.live_payload_count,
+                term_count: 0,
+                total_len: 0,
+            },
+            bloom: None,
+            unique_property_indices: Vec::new(),
+            equality_property_indices: Vec::new(),
+            composite_equality_indices: Vec::new(),
+            label_index: None,
+            node_locator: None,
+            per_label_property_stats: Vec::new(),
+        }
+    }
+
+    /// A generation of `segments` FT4 deltas: each inserts three documents
+    /// and rewrites the first document of the segment before it, so later
+    /// segments supersede earlier rows.
+    async fn build_fixture(
+        store: Arc<dyn ObjectStore>,
+        namespace: &str,
+        segments: usize,
+    ) -> Fixture {
+        let paths = crate::paths::NamespacePaths::new(
+            "tests",
+            namidb_core::NamespaceId::new(namespace).unwrap(),
+        );
+        let index = TextIndexDescriptor::new(INDEX.into(), "Doc".into(), vec!["body".into()]);
+        let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, Uuid::from_u128(7_000));
+        manifest.text_indexes.push(index.clone());
+        let mut state = SearchLsmState {
+            index_name: index.name.clone(),
+            kind: SearchLsmKind::Text,
+            catalog_signature: text_lsm_catalog_signature(&manifest, &index),
+            generation_id: Uuid::from_u128(7_001),
+            status: SearchLsmStatus::Building,
+            ..SearchLsmState::default()
+        };
+        let id = |value: u64| *Uuid::from_u128(u128::from(value)).as_bytes();
+        let mut current: BTreeMap<u64, TextV4Payload> = BTreeMap::new();
+        let mut lsn = 0u64;
+        let mut refs = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut segment_paths = Vec::new();
+        for ordinal in 0..segments as u64 {
+            let mut mutations = Vec::new();
+            for slot in 0..3u64 {
+                let doc = ordinal * 3 + slot + 1;
+                lsn += 1;
+                let after = payload(
+                    &format!("alpha item{doc} group{} common{}", ordinal % 2, slot),
+                    doc % 2 == 0,
+                );
+                current.insert(doc, after.clone());
+                mutations.push(TextV4Mutation {
+                    node_id: id(doc),
+                    lsn,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+            if ordinal > 0 {
+                let doc = (ordinal - 1) * 3 + 1;
+                lsn += 1;
+                let after = payload(&format!("omega rewritten{ordinal} common0"), true);
+                let before = current.insert(doc, after.clone());
+                mutations.push(TextV4Mutation {
+                    node_id: id(doc),
+                    lsn,
+                    before,
+                    after: Some(after),
+                });
+            }
+            let sst_id = Uuid::from_u128(7_100 + u128::from(ordinal));
+            let artifact = build_delta_v4(
+                &state,
+                TextV4BuildContext {
+                    analyzer: crate::text::TextAnalyzer::default(),
+                    sst_id,
+                    event_ranges: vec![SearchEventRange::new(ordinal, ordinal + 1)],
+                    complete_filter_properties: vec!["flag".into()],
+                },
+                mutations,
+                TextV4BuildOptions {
+                    postings_per_block: 2,
+                    terms_per_dictionary_block: 2,
+                    compression_level: 1,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let relative = format!("sst/L0/{sst_id}.ft");
+            let absolute = format!("{}/{}", paths.namespace_prefix().as_ref(), relative);
+            store
+                .put(&Path::from(absolute), artifact.body.clone().into())
+                .await
+                .unwrap();
+            descriptors.push(descriptor(
+                &artifact.output.segment,
+                relative.clone(),
+                artifact.body.len() as u64,
+            ));
+            segment_paths.push(relative);
+            refs.push(artifact.output.segment);
+        }
+        let barrier_id = Uuid::from_u128(7_999);
+        state.status = SearchLsmStatus::Active;
+        state.next_event_seq = refs.len() as u64;
+        state.segments = refs;
+        state.compat_barrier_sst_id = Some(barrier_id);
+        let barrier = encode_search_barrier(&state).unwrap();
+        let barrier_path = format!("sst/L0/{barrier_id}.slb");
+        let absolute = format!("{}/{}", paths.namespace_prefix().as_ref(), barrier_path);
+        store
+            .put(&Path::from(absolute), barrier.clone().into())
+            .await
+            .unwrap();
+        descriptors.push(search_barrier_descriptor(
+            &state,
+            barrier_id,
+            crate::manifest::SstLevel(0),
+            barrier_path.clone(),
+            barrier.len() as u64,
+        ));
+        manifest.ssts = descriptors;
+        manifest.search_lsm.push(state);
+        let pointer = ManifestPointer {
+            version: manifest.version,
+            epoch: manifest.epoch,
+            manifest_path: "manifest/v0.json".into(),
+        };
+        Fixture {
+            loaded: LoadedManifest::new(pointer, None, None, manifest),
+            store,
+            paths,
+            barrier_path,
+            segment_paths,
+        }
+    }
+
+    fn forget_heads(fixture: &Fixture) {
+        crate::range_cache::forget_create_only_heads_with_prefix(
+            fixture.paths.namespace_prefix().as_ref(),
+        );
+    }
+
+    const QUERIES: [&str; 6] = [
+        "alpha",
+        "omega common0",
+        "item4 item7 alpha",
+        "group1",
+        "common2 group0",
+        "absent",
+    ];
+
+    /// Every query's hits on `snapshot` with `mode` pinned for the task.
+    async fn answers(
+        snapshot: &Snapshot<'_>,
+        mode: TextOpenMode,
+        capacity: Option<usize>,
+    ) -> Vec<Option<Vec<(NodeId, f64)>>> {
+        let mut out = Vec::new();
+        for text in QUERIES {
+            let query = crate::text::parse_query(text);
+            for k in [Some(1), Some(4), None] {
+                let hits = TEST_TEXT_OPEN
+                    .scope(
+                        (mode, capacity),
+                        snapshot.text_search(INDEX, "Doc", &query, k),
+                    )
+                    .await
+                    .unwrap();
+                out.push(hits);
+            }
+        }
+        out
+    }
+
+    async fn open_mode(
+        snapshot: &Snapshot<'_>,
+        mode: TextOpenMode,
+    ) -> ActiveSearch<OpenedTextGeneration> {
+        open_text_generation_mode(snapshot, INDEX, false, mode)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fanout_open_overlaps_segments_and_matches_the_serial_open() {
+        const SEGMENTS: usize = 6;
+        let latency = Duration::from_millis(40);
+        // Separate stores: nothing either open reads is cached for the
+        // other.
+        let mut elapsed = Vec::new();
+        let mut results = Vec::new();
+        for (round, mode) in [TextOpenMode::LEGACY, FANOUT].into_iter().enumerate() {
+            let store = SlowStore::new(latency);
+            let fixture =
+                build_fixture(store.clone(), &format!("p-fanout-{round}"), SEGMENTS).await;
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            store.reset();
+            let started = std::time::Instant::now();
+            let ActiveSearch::Ready(generation) = open_mode(&snapshot, mode).await else {
+                panic!("generation must open in {mode:?}");
+            };
+            elapsed.push(started.elapsed());
+            assert_eq!(generation.segments.len(), SEGMENTS);
+            let max_in_flight = store.max_in_flight.load(AtomicOrdering::SeqCst);
+            if mode.fanout {
+                assert!(max_in_flight > SEGMENTS, "{max_in_flight} in flight");
+            } else {
+                assert_eq!(max_in_flight, 1, "the 3.5.4 open is serial");
+            }
+            results.push(answers(&snapshot, mode, None).await);
+        }
+        assert_eq!(results[0], results[1], "fan-out changes no answer");
+        assert!(results[0]
+            .iter()
+            .any(|hits| hits.as_ref().is_some_and(|h| !h.is_empty())));
+        // Serial: barrier, then about three dependent reads per segment.
+        // Fan-out: the same few rounds once for the whole generation.
+        let rounds = |duration: Duration| duration.as_secs_f64() / latency.as_secs_f64();
+        let (serial, fanout) = (rounds(elapsed[0]), rounds(elapsed[1]));
+        eprintln!("text generation open rounds: serial {serial:.1}, fan-out {fanout:.1}");
+        assert!(serial >= 2.0 * SEGMENTS as f64, "serial {serial:.1} rounds");
+        assert!(fanout <= 6.0, "fan-out {fanout:.1} rounds");
+    }
+
+    #[tokio::test]
+    async fn barrier_failure_discards_opened_segments() {
+        for mode in [TextOpenMode::LEGACY, FANOUT, CACHED] {
+            // Missing barrier.
+            let fixture = build_fixture(Arc::new(InMemory::new()), "p-barrier-missing", 3).await;
+            let absolute = format!(
+                "{}/{}",
+                fixture.paths.namespace_prefix().as_ref(),
+                fixture.barrier_path
+            );
+            fixture.store.delete(&Path::from(absolute)).await.unwrap();
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths)
+                .with_cache(crate::cache::SstCache::new(1 << 24));
+            assert!(
+                matches!(open_mode(&snapshot, mode).await, ActiveSearch::Unavailable),
+                "{mode:?}"
+            );
+
+            // Corrupt barrier and a corrupt segment: still a fallback, never
+            // the segment's error.
+            let fixture = build_fixture(Arc::new(InMemory::new()), "p-barrier-corrupt", 3).await;
+            for relative in [&fixture.barrier_path, &fixture.segment_paths[1]] {
+                let absolute =
+                    format!("{}/{}", fixture.paths.namespace_prefix().as_ref(), relative);
+                let path = Path::from(absolute);
+                let len = fixture.store.head(&path).await.unwrap().size as usize;
+                fixture
+                    .store
+                    .put(&path, bytes::Bytes::from(vec![0u8; len]).into())
+                    .await
+                    .unwrap();
+            }
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            assert!(
+                matches!(open_mode(&snapshot, mode).await, ActiveSearch::Unavailable),
+                "{mode:?}"
+            );
+
+            // A missing segment behind a valid barrier.
+            let fixture = build_fixture(Arc::new(InMemory::new()), "p-segment-missing", 4).await;
+            let absolute = format!(
+                "{}/{}",
+                fixture.paths.namespace_prefix().as_ref(),
+                fixture.segment_paths[2]
+            );
+            fixture.store.delete(&Path::from(absolute)).await.unwrap();
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            assert!(
+                matches!(open_mode(&snapshot, mode).await, ActiveSearch::Unavailable),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_overflow_is_still_unavailable() {
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-workspace", 5).await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        for mode in [TextOpenMode::LEGACY, FANOUT, CACHED] {
+            let opened = TEST_TEXT_OPEN
+                .scope((mode, Some(1)), open_mode(&snapshot, mode))
+                .await;
+            assert!(matches!(opened, ActiveSearch::Unavailable), "{mode:?}");
+            // With room it opens.
+            let opened = TEST_TEXT_OPEN
+                .scope((mode, Some(usize::MAX)), open_mode(&snapshot, mode))
+                .await;
+            assert!(matches!(opened, ActiveSearch::Ready(_)), "{mode:?}");
+        }
+        // Answers under a workspace too small for the generation are the
+        // exact fallback in every mode, and the same.
+        let legacy = answers(&snapshot, TextOpenMode::LEGACY, Some(1)).await;
+        let fanout = answers(&snapshot, FANOUT, Some(1)).await;
+        assert_eq!(legacy, fanout);
+    }
+
+    #[tokio::test]
+    async fn reader_cache_hits_on_the_next_statement_and_rebinds_exactly() {
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-reader-cache", 4).await;
+        let cache = crate::cache::SstCache::new(1 << 24);
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let manifest = fixture.loaded.clone();
+        let snapshot = Snapshot::new(
+            fixture.loaded,
+            &view,
+            fixture.store.clone(),
+            fixture.paths.clone(),
+        )
+        .with_cache(cache.clone());
+        let readers = |generation: &OpenedTextGeneration| {
+            generation
+                .segments
+                .iter()
+                .map(|segment| match &segment.reader {
+                    OpenedTextReader::V4(reader) => reader.clone(),
+                    OpenedTextReader::V3Base(_) => panic!("FT4 fixture"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ActiveSearch::Ready(first) = open_mode(&snapshot, CACHED).await else {
+            panic!("first open");
+        };
+        let before = crate::warm::stats();
+        let ActiveSearch::Ready(second) = open_mode(&snapshot, CACHED).await else {
+            panic!("second open");
+        };
+        let after = crate::warm::stats();
+        for (a, b) in readers(&first).iter().zip(readers(&second)) {
+            assert!(Arc::ptr_eq(a, &b), "the second statement reuses the reader");
+        }
+        assert!(after.text_reader_hits >= before.text_reader_hits + 4);
+        // Without the cache every open makes new readers.
+        let ActiveSearch::Ready(uncached) = open_mode(&snapshot, FANOUT).await else {
+            panic!("uncached open");
+        };
+        for (a, b) in readers(&first).iter().zip(readers(&uncached)) {
+            assert!(!Arc::ptr_eq(a, &b));
+        }
+        // Same answers with and without the cache, and against 3.5.4.
+        let cached = answers(&snapshot, CACHED, None).await;
+        assert_eq!(cached, answers(&snapshot, CACHED, None).await);
+        assert_eq!(cached, answers(&snapshot, TextOpenMode::LEGACY, None).await);
+
+        // The same objects under another generation's lineage: a reader
+        // cached for the old one must not serve it. A fresh open rejects the
+        // footer binding, and the cached path must answer the same.
+        let mut rebound = manifest
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.index_name == INDEX)
+            .unwrap()
+            .clone();
+        rebound.generation_id = Uuid::from_u128(7_002);
+        let before = crate::warm::stats();
+        for (position, segment) in rebound.segments.iter().enumerate() {
+            let cached = open_text_segment(&snapshot, &rebound, position, segment, CACHED)
+                .await
+                .unwrap();
+            let legacy =
+                open_text_segment(&snapshot, &rebound, position, segment, TextOpenMode::LEGACY)
+                    .await
+                    .unwrap();
+            assert!(legacy.is_none(), "a fresh open rejects the other lineage");
+            assert!(cached.is_none(), "so does the cached path");
+        }
+        let after = crate::warm::stats();
+        assert!(
+            after.text_reader_rebind_misses >= before.text_reader_rebind_misses + 4,
+            "{before:?} {after:?}"
+        );
+        // A changed segment reference (same object, same generation) is a
+        // rebind miss too.
+        let mut changed = manifest
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.index_name == INDEX)
+            .unwrap()
+            .clone();
+        changed.segments[1].equal_lsn_conflict_count += 1;
+        let segment = changed.segments[1].clone();
+        assert!(open_text_segment(&snapshot, &changed, 1, &segment, CACHED)
+            .await
+            .unwrap()
+            .is_none());
+        // The original binding still hits afterwards.
+        let ActiveSearch::Ready(again) = open_mode(&snapshot, CACHED).await else {
+            panic!("reopen");
+        };
+        assert_eq!(again.segments.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn bulk_warm_up_waits_for_statements_and_stays_cancellable() {
+        let _serial = crate::warm::TEST_SERIAL.lock().await;
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-warm-gate", 3).await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        // The text tier is only warmed into a range cache.
+        let _ = open_mode(&snapshot, FANOUT).await;
+        if crate::range_cache::shared_range_cache_snapshot().is_none() {
+            eprintln!("no shared range cache in this environment; nothing to gate");
+            return;
+        }
+        crate::warm::set_yield_enabled_for_tests(Some(true));
+        let defer = Duration::from_millis(150);
+        crate::warm::set_max_defer_for_tests(Some(defer));
+        let held = crate::warm::TestStatement::enter();
+        let summary = snapshot.prefetch_read_metadata().await.unwrap();
+        assert_eq!(summary.text_indexes, 1);
+        assert!(summary.text_meta_bytes > 0, "{summary:?}");
+        assert!(summary.deferred_spans >= 1, "{summary:?}");
+        assert!(summary.deferred >= defer, "{summary:?}");
+        assert!(summary.total_elapsed >= defer);
+        drop(held);
+
+        // Without a statement nothing waits.
+        let summary = snapshot.prefetch_read_metadata().await.unwrap();
+        assert!(summary.deferred < defer, "{summary:?}");
+
+        // A long wait is still dropped with the warm-up.
+        crate::warm::set_max_defer_for_tests(Some(Duration::from_secs(30)));
+        let _held = crate::warm::TestStatement::enter();
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            snapshot.prefetch_read_metadata(),
+        )
+        .await;
+        assert!(outcome.is_err(), "the warm-up waits for the statement");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        crate::warm::set_yield_enabled_for_tests(None);
+        crate::warm::set_max_defer_for_tests(None);
     }
 }

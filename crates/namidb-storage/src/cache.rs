@@ -401,6 +401,10 @@ enum CachedSearchIndex {
     /// never in this decoded-index entry.
     #[cfg(feature = "text-index")]
     TextV3(WeightedArc<crate::sst::text::TextIndexV3Reader>),
+    /// An opened FT4 Search-LSM segment (footer, dictionary directory,
+    /// version-table directory). Its blocks stay in the range cache.
+    #[cfg(feature = "text-index")]
+    TextV4(WeightedArc<crate::sst::text::v4::TextV4Reader>),
     #[cfg(feature = "vector-index")]
     Vector(WeightedArc<crate::sst::vector::VectorGraphIndex>),
     #[cfg(feature = "vector-index")]
@@ -414,6 +418,8 @@ fn cached_search_index_weight(key: &str, value: &CachedSearchIndex) -> usize {
         CachedSearchIndex::Text(value) => weighted_arc_weight(key, value),
         #[cfg(feature = "text-index")]
         CachedSearchIndex::TextV3(value) => weighted_arc_weight(key, value),
+        #[cfg(feature = "text-index")]
+        CachedSearchIndex::TextV4(value) => weighted_arc_weight(key, value),
         #[cfg(feature = "vector-index")]
         CachedSearchIndex::Vector(value) => weighted_arc_weight(key, value),
         #[cfg(feature = "vector-index")]
@@ -1571,9 +1577,9 @@ impl SstCache {
                 registry: Arc::downgrade(&tracked_paths),
                 classify: |key: &String, value: &CachedSearchIndex| match value {
                     #[cfg(feature = "text-index")]
-                    CachedSearchIndex::Text(_) | CachedSearchIndex::TextV3(_) => {
-                        TrackedCacheEntry::TextIndex(key.clone())
-                    }
+                    CachedSearchIndex::Text(_)
+                    | CachedSearchIndex::TextV3(_)
+                    | CachedSearchIndex::TextV4(_) => TrackedCacheEntry::TextIndex(key.clone()),
                     #[cfg(feature = "vector-index")]
                     CachedSearchIndex::Vector(_) | CachedSearchIndex::VectorV5(_) => {
                         TrackedCacheEntry::VectorIndex(key.clone())
@@ -1668,7 +1674,7 @@ impl SstCache {
             .get(key)
             .and_then(|entry| match entry.value() {
                 CachedSearchIndex::Text(value) => Some(value.value.clone()),
-                CachedSearchIndex::TextV3(_) => None,
+                CachedSearchIndex::TextV3(_) | CachedSearchIndex::TextV4(_) => None,
                 #[cfg(feature = "vector-index")]
                 CachedSearchIndex::Vector(_) | CachedSearchIndex::VectorV5(_) => None,
             })
@@ -1684,7 +1690,7 @@ impl SstCache {
             .get(key)
             .and_then(|entry| match entry.value() {
                 CachedSearchIndex::TextV3(value) => Some(value.value.clone()),
-                CachedSearchIndex::Text(_) => None,
+                CachedSearchIndex::Text(_) | CachedSearchIndex::TextV4(_) => None,
                 #[cfg(feature = "vector-index")]
                 CachedSearchIndex::Vector(_) | CachedSearchIndex::VectorV5(_) => None,
             })
@@ -1713,6 +1719,48 @@ impl SstCache {
         self.insert_tracked(tracked, || {
             self.search_indexes
                 .insert(key, CachedSearchIndex::TextV3(value));
+        });
+        true
+    }
+
+    /// Look up an opened FT4 Search-LSM segment reader by its absolute
+    /// object path. The caller still checks that the reader is bound to the
+    /// generation and segment reference it is about to read (see
+    /// `TextV4Reader::rebinds_to`): a path is one immutable object, but the
+    /// same segment can be read under a later generation's lineage.
+    #[cfg(feature = "text-index")]
+    pub fn get_text_v4_reader(&self, key: &str) -> Option<Arc<crate::sst::text::v4::TextV4Reader>> {
+        self.search_indexes
+            .get(key)
+            .and_then(|entry| match entry.value() {
+                CachedSearchIndex::TextV4(value) => Some(value.value.clone()),
+                CachedSearchIndex::Text(_) | CachedSearchIndex::TextV3(_) => None,
+                #[cfg(feature = "vector-index")]
+                CachedSearchIndex::Vector(_) | CachedSearchIndex::VectorV5(_) => None,
+            })
+    }
+
+    /// Best-effort retention of an opened FT4 segment reader, charged by its
+    /// resident metadata plus its bounded decoded-dictionary cache. A refusal
+    /// only means the next statement opens the segment again.
+    #[cfg(feature = "text-index")]
+    pub fn insert_text_v4_reader(
+        &self,
+        key: String,
+        reader: Arc<crate::sst::text::v4::TextV4Reader>,
+    ) -> bool {
+        let required_bytes = cache_key_weight(&key).saturating_add(reader.cache_weight_bytes());
+        if !fits_capacity(self.budgets.decoded.search_index_bytes, required_bytes) {
+            return false;
+        }
+        let value = WeightedArc {
+            value: reader,
+            estimated_bytes: required_bytes.saturating_sub(cache_key_weight(&key)),
+        };
+        let tracked = TrackedCacheEntry::TextIndex(key.clone());
+        self.insert_tracked(tracked, || {
+            self.search_indexes
+                .insert(key, CachedSearchIndex::TextV4(value));
         });
         true
     }
@@ -1823,7 +1871,9 @@ impl SstCache {
                 CachedSearchIndex::Vector(value) => Some(value.value.clone()),
                 CachedSearchIndex::VectorV5(_) => None,
                 #[cfg(feature = "text-index")]
-                CachedSearchIndex::Text(_) | CachedSearchIndex::TextV3(_) => None,
+                CachedSearchIndex::Text(_)
+                | CachedSearchIndex::TextV3(_)
+                | CachedSearchIndex::TextV4(_) => None,
             })
     }
 
@@ -1839,7 +1889,9 @@ impl SstCache {
                 CachedSearchIndex::VectorV5(value) => Some(value.value.clone()),
                 CachedSearchIndex::Vector(_) => None,
                 #[cfg(feature = "text-index")]
-                CachedSearchIndex::Text(_) | CachedSearchIndex::TextV3(_) => None,
+                CachedSearchIndex::Text(_)
+                | CachedSearchIndex::TextV3(_)
+                | CachedSearchIndex::TextV4(_) => None,
             })
     }
 
@@ -2676,7 +2728,9 @@ impl SstCache {
                 self.search_indexes.get(path).is_some_and(|entry| {
                     matches!(
                         entry.value(),
-                        CachedSearchIndex::Text(_) | CachedSearchIndex::TextV3(_)
+                        CachedSearchIndex::Text(_)
+                            | CachedSearchIndex::TextV3(_)
+                            | CachedSearchIndex::TextV4(_)
                     )
                 })
             }

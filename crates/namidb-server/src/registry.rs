@@ -1516,6 +1516,8 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
                     text_head_bytes = summary.text_head_bytes,
                     elapsed_ms = summary.elapsed.as_millis() as u64,
                     total_elapsed_ms = summary.total_elapsed.as_millis() as u64,
+                    deferred_spans = summary.deferred_spans,
+                    deferred_ms = summary.deferred.as_millis() as u64,
                     "prefetched namespace read metadata"
                 ),
                 Err(error) => tracing::warn!(

@@ -60,6 +60,8 @@ pub mod uri;
 #[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub(crate) mod vector_tail;
 pub mod wal;
+// 3.6 p
+pub mod warm;
 
 pub use adjacency::{
     adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,

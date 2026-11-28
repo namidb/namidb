@@ -1355,8 +1355,160 @@ impl Metrics {
         render_load_aware_reads(&mut out);
         // 3.6 o
         render_namespace_open(&mut out);
+        // 3.6 p
+        render_warm(&mut out);
         out
     }
+}
+
+/// Open-time warm-up and full-text open counters from
+/// [`namidb_storage::warm`].
+fn render_warm(out: &mut String) {
+    use std::fmt::Write as _;
+    let warm = namidb_storage::warm::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_spans_total Bulk warm-up spans after a namespace opens, by whether \
+         they went at once (immediate), waited for running statements (deferred) or stopped \
+         waiting at the per-span limit (expired, also counted as deferred)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_spans_total counter");
+    for (outcome, value) in [
+        ("immediate", warm.spans_immediate),
+        ("deferred", warm.spans_deferred),
+        ("expired", warm.spans_expired),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_warm_spans_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_deferred_seconds_total Time bulk warm-up spans waited for statements."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_deferred_seconds_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_warm_deferred_seconds_total {}",
+        warm.deferred_micros as f64 / 1_000_000.0
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_generation_open_total Full-text index generations opened, by \
+         segment open mode (fanout: concurrent with the barrier check; serial: 3.5.4)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_generation_open_total counter");
+    for (mode, value) in [
+        ("fanout", warm.text_open_fanout),
+        ("serial", warm.text_open_serial),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_generation_open_total{{mode=\"{mode}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_reader_cache_total Full-text segment reader cache lookups: hit, miss, \
+         or rebind_miss (a reader cached for another generation or segment reference)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_reader_cache_total counter");
+    for (outcome, value) in [
+        ("hit", warm.text_reader_hits),
+        ("miss", warm.text_reader_misses),
+        ("rebind_miss", warm.text_reader_rebind_misses),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_reader_cache_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_prefetch_bytes_total Full-text metadata warmed after open, by component."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_prefetch_bytes_total counter");
+    for (component, value) in [
+        ("dictionary", warm.text_meta_dictionary_bytes),
+        ("version_table", warm.text_meta_version_bytes),
+        ("doc_table", warm.text_meta_doc_table_bytes),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_prefetch_bytes_total{{component=\"{component}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_prefetch_partial_total Full-text segments whose open-time warm-up left \
+         a component out for its budget."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_prefetch_partial_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_text_prefetch_partial_total {}",
+        warm.text_meta_partial
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_head_walk_total Posting-head warm-up walks, by outcome (walked, or \
+         skipped because the segment's dictionary was not resident)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_head_walk_total counter");
+    for (outcome, value) in [
+        ("walked", warm.text_head_walks),
+        ("skipped", warm.text_head_walks_skipped),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_head_walk_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_head_walk_dictionary_reads_total Dictionary reads the posting-head \
+         walks issued (one per chunk of up to 8 MiB)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_text_head_walk_dictionary_reads_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_text_head_walk_dictionary_reads_total {}",
+        warm.text_head_dictionary_reads
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_prefix_expand_total Full-text prefix expansions per segment, by mode \
+         (batched: one coalesced dictionary read per round; serial: 3.5.4)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_prefix_expand_total counter");
+    for (mode, value) in [
+        ("batched", warm.text_prefix_batched),
+        ("serial", warm.text_prefix_serial),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_prefix_expand_total{{mode=\"{mode}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_persisted_node_cache_snapshots_total Flushed-corpus-only snapshots (kept \
+         filter memberships, full-text freshness merges) attached to the shared node cache \
+         under their own key domain."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_persisted_node_cache_snapshots_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_persisted_node_cache_snapshots_total {}",
+        namidb_storage::node_cache::persisted_snapshots_attached()
+    );
 }
 
 /// Load-aware read decisions (speculation and probe fan-out).
