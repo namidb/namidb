@@ -2656,6 +2656,14 @@ fn runtime_value_to_py(py: Python<'_>, v: &RuntimeValue) -> PyResult<Py<PyAny>> 
                 .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
             dt.into_py(py)
         }
+        // 3.6: DURATION / TIME as their ISO-8601 string, POINT as its
+        // `{crs, srid, x, y[, z]}` dict (the same forms they are stored in).
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => {
+            namidb_query::exec::temporal::render_iso(v)
+                .unwrap_or_default()
+                .into_py(py)
+        }
+        RuntimeValue::Point(p) => runtime_value_to_py(py, &RuntimeValue::Map(p.to_map()))?,
         RuntimeValue::Path(items) => {
             let list = PyList::empty_bound(py);
             for item in items {

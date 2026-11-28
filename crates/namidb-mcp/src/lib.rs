@@ -1594,8 +1594,24 @@ fn rv_to_json(v: &RuntimeValue) -> Value {
         RuntimeValue::Map(m) => props_to_json(m),
         RuntimeValue::Node(n) => node_to_json(n),
         RuntimeValue::Rel(r) => rel_to_json(r),
-        RuntimeValue::Date(days) => json!({ "date_days": days }),
-        RuntimeValue::DateTime(micros) => json!({ "datetime_micros": micros }),
+        // ISO-8601 strings; `NAMIDB_JSON_TEMPORAL_LEGACY=1` restores the
+        // 3.5.5 `{date_days}` / `{datetime_micros}` objects.
+        RuntimeValue::Date(days) if namidb_query::exec::temporal::json_temporal_legacy() => {
+            json!({ "date_days": days })
+        }
+        RuntimeValue::DateTime(micros) if namidb_query::exec::temporal::json_temporal_legacy() => {
+            json!({ "datetime_micros": micros })
+        }
+        RuntimeValue::DateTime(micros) => {
+            match namidb_query::exec::temporal::datetime_to_iso(*micros) {
+                Some(text) => json!(text),
+                None => json!({ "datetime_micros": micros }),
+            }
+        }
+        RuntimeValue::Date(_) | RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => {
+            json!(namidb_query::exec::temporal::render_iso(v).unwrap_or_default())
+        }
+        RuntimeValue::Point(p) => props_to_json(&p.to_map()),
         RuntimeValue::Bytes(b) => json!({ "bytes_len": b.len() }),
         RuntimeValue::Vector(v) => json!(v),
         RuntimeValue::Vector8 { codes, scale } => {

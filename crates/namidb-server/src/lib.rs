@@ -8008,7 +8008,20 @@ fn runtime_to_json(v: &RuntimeValue) -> serde_json::Value {
                 .map(|(k, v)| (k.clone(), runtime_to_json(v)))
                 .collect(),
         ),
-        RuntimeValue::Date(d) => J::String(d.to_string()),
+        // ISO-8601 (`2026-11-25`); `NAMIDB_JSON_TEMPORAL_LEGACY=1` restores
+        // the 3.5.5 day count.
+        RuntimeValue::Date(d) if namidb_query::exec::temporal::json_temporal_legacy() => {
+            J::String(d.to_string())
+        }
+        RuntimeValue::Date(_) | RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => {
+            J::String(namidb_query::exec::temporal::render_iso(v).unwrap_or_default())
+        }
+        RuntimeValue::Point(p) => J::Object(
+            p.to_map()
+                .iter()
+                .map(|(k, v)| (k.clone(), runtime_to_json(v)))
+                .collect(),
+        ),
         RuntimeValue::DateTime(micros) => {
             chrono::DateTime::<chrono::Utc>::from_timestamp_micros(*micros)
                 .map(|dt| J::String(dt.to_rfc3339()))
@@ -8059,6 +8072,41 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    // 3.6 ffn (B2): temporal values reach HTTP JSON as ISO-8601.
+    #[test]
+    fn temporal_values_render_as_iso_json() {
+        use namidb_query::exec::{CypherDuration, CypherPoint};
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Date(20_782)),
+            serde_json::json!("2026-11-25")
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Duration(Box::new(CypherDuration {
+                months: 0,
+                days: 1,
+                seconds: 7_200,
+                nanos: 0,
+            }))),
+            serde_json::json!("P1DT2H")
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Time {
+                nanos: 36_000_000_000_000,
+                offset: Some(0),
+            }),
+            serde_json::json!("10:00:00Z")
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Point(Box::new(CypherPoint {
+                srid: 7203,
+                x: 1.0,
+                y: 2.0,
+                z: None,
+            }))),
+            serde_json::json!({"crs": "cartesian", "srid": 7203, "x": 1.0, "y": 2.0})
+        );
+    }
 
     async fn fixture(auth_token: Option<&str>) -> Router {
         let (store, paths) = namidb_storage::parse_uri("memory://test").unwrap();

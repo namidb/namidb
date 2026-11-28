@@ -996,6 +996,10 @@ fn format_runtime(v: &RuntimeValue) -> String {
         }
         RuntimeValue::Date(d) => format!("date({})", d),
         RuntimeValue::DateTime(d) => format!("datetime({})", d),
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => {
+            namidb_query::exec::temporal::render_iso(v).unwrap_or_default()
+        }
+        RuntimeValue::Point(p) => p.to_cypher_string(),
         RuntimeValue::Bytes(b) => format!("bytes({} bytes)", b.len()),
         RuntimeValue::Vector(v) => format!("vec[{}]", v.len()),
         RuntimeValue::Vector8 { codes, .. } => format!("vec8[{}]", codes.len()),
