@@ -305,3 +305,78 @@ mod tests {
         .await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cooperative time slices
+
+/// Env knob: microseconds a read may run on its thread between cooperative
+/// yields (default 2000). `0` turns the yields off (3.5.4).
+pub const COOPERATIVE_SLICE_ENV: &str = "NAMIDB_COOPERATIVE_SLICE_US";
+
+const DEFAULT_COOPERATIVE_SLICE_US: u64 = 2_000;
+/// Test override of the slice: `u64::MAX` none, otherwise microseconds.
+static SLICE_OVERRIDE_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static COOPERATIVE_YIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// When this thread last resumed after a cooperative yield (or first
+    /// asked).
+    static SLICE_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: the slice in microseconds (`Some(0)` off, `None` restores
+/// [`COOPERATIVE_SLICE_ENV`]). Process-wide.
+#[doc(hidden)]
+pub fn set_cooperative_slice_for_tests(micros: Option<u64>) {
+    SLICE_OVERRIDE_US.store(micros.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+fn cooperative_slice() -> Option<std::time::Duration> {
+    let micros = match SLICE_OVERRIDE_US.load(Ordering::Relaxed) {
+        u64::MAX => {
+            static SLICE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *SLICE.get_or_init(|| {
+                std::env::var(COOPERATIVE_SLICE_ENV)
+                    .ok()
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(DEFAULT_COOPERATIVE_SLICE_US)
+            })
+        }
+        forced => forced,
+    };
+    (micros > 0).then(|| std::time::Duration::from_micros(micros))
+}
+
+/// Cooperative yields taken so far (process total).
+pub fn cooperative_yields() -> u64 {
+    COOPERATIVE_YIELDS.load(Ordering::Relaxed)
+}
+
+/// Yield to the executor when this thread has run longer than its slice
+/// (`NAMIDB_COOPERATIVE_SLICE_US`, 2 ms) since it last yielded here.
+///
+/// Decode loops whose reads hit the range cache complete without ever
+/// returning `Pending`, so a statement that races two reads on one thread
+/// (a seek next to a speculative column read) would otherwise run one
+/// read's whole decode before the other sees its fetches complete. A yield
+/// costs a wake and a re-poll; with nothing else to run it resumes at once.
+pub async fn yield_if_slice_spent() {
+    let Some(slice) = cooperative_slice() else {
+        return;
+    };
+    let now = Instant::now();
+    let started = SLICE_STARTED.with(|cell| match cell.get() {
+        Some(started) => started,
+        None => {
+            cell.set(Some(now));
+            now
+        }
+    });
+    if now.saturating_duration_since(started) < slice {
+        return;
+    }
+    COOPERATIVE_YIELDS.fetch_add(1, Ordering::Relaxed);
+    tokio::task::yield_now().await;
+    SLICE_STARTED.with(|cell| cell.set(Some(Instant::now())));
+}

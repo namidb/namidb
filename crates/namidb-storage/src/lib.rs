@@ -131,6 +131,11 @@ pub use read::{
     NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell, VersionPin,
     PREFETCH_NODE_SST_LIMIT,
 };
+// 3.6 l
+pub use read::{
+    equality_sidecar_probe_peak_for_tests, set_equality_sidecar_early_decline_for_tests,
+    set_equality_sidecar_probe_concurrency_for_tests, PostingBound,
+};
 pub use reader::ReaderSession;
 pub use recovery::{
     recover_memtable, recover_memtable_with_snapshot, write_memtable_snapshot,
