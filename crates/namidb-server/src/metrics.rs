@@ -1361,6 +1361,8 @@ impl Metrics {
         render_search_query(&mut out);
         // 3.6 r
         render_row_routes(&mut out);
+        // 3.6 g
+        render_graph_routes(&mut out);
         out
     }
 }
@@ -2142,6 +2144,81 @@ mod search_query_tests {
             assert!(out.contains(line), "{line} missing from\n{out}");
         }
     }
+}
+
+// 3.6 g
+/// Graph-expansion and EXISTS route counters from
+/// [`namidb_query::exec::graph_routes`] and the storage existence proofs.
+fn render_graph_routes(out: &mut String) {
+    use std::fmt::Write as _;
+    let g = namidb_query::exec::graph_routes::counters();
+    let (wide, point_ids) = namidb_storage::read::existence_proof_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_graph_route_total Graph-expansion and EXISTS executor routes taken \
+         (cap_exit: a LIMIT stopped a variable-length expansion inside its seed; \
+         multihop_stub_level: a variable-length level proved its endpoints by id; \
+         expand_subwindow: a single-hop window cut into endpoint sub-windows; \
+         varlen_level_window: a variable-length window run level by level; \
+         semi_apply_capped: correlated EXISTS rows probed with a first-match stop; \
+         semi_join_semi_build: a decorrelated EXISTS build side in semi mode; \
+         decorrelation_kept: an optimizer pass kept an anchored or small EXISTS correlated)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_graph_route_total counter");
+    for (route, value) in [
+        ("cap_exit", g.cap_exits),
+        ("multihop_stub_level", g.multihop_stub_levels),
+        ("expand_subwindow", g.expand_subwindows),
+        ("varlen_level_window", g.varlen_level_windows),
+        ("varlen_level_read", g.varlen_level_reads),
+        ("semi_apply_capped", g.semi_apply_capped_rows),
+        ("semi_join_semi_build", g.semi_join_semi_builds),
+        ("decorrelation_kept", g.decorrelation_kept),
+    ] {
+        let _ = writeln!(out, "namidb_graph_route_total{{route=\"{route}\"}} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_expand_hydrated_nodes_total Expansion endpoints read as whole nodes \
+         (not proven by id from the label sidecars)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_expand_hydrated_nodes_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_expand_hydrated_nodes_total {}",
+        g.expand_hydrated_ids
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_projected_bindings_total Expand targets and lookups bound with only \
+         the properties the statement reads, and the properties left out."
+    );
+    let _ = writeln!(out, "# TYPE namidb_projected_bindings_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_projected_bindings_total {}",
+        g.projected_bindings
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_projected_dropped_properties_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_projected_dropped_properties_total {}",
+        g.projected_dropped_properties
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_existence_proof_total Node existence proofs over more than 8 labels \
+         (wide) and ids settled by point read past the label budget (point_id)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_existence_proof_total counter");
+    let _ = writeln!(out, "namidb_existence_proof_total{{kind=\"wide\"}} {wide}");
+    let _ = writeln!(
+        out,
+        "namidb_existence_proof_total{{kind=\"point_id\"}} {point_ids}"
+    );
 }
 
 /// Counters of the bounded-memory maintenance and write paths (3.5.5).

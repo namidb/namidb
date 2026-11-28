@@ -10,6 +10,7 @@ pub mod auto_index;
 pub mod expr;
 pub mod factor;
 pub mod fusion;
+pub mod graph_routes;
 pub mod late_topn;
 pub mod leapfrog;
 pub mod limits;

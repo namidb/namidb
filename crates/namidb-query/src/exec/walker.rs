@@ -356,6 +356,12 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                if crate::exec::graph_routes::enabled(
+                    crate::exec::graph_routes::Switch::SemiApplyCapped,
+                ) {
+                    return semi_apply_capped(rows, subplan, *negated, snapshot, params, routing)
+                        .await;
+                }
                 let mut out = Vec::with_capacity(rows.len());
                 let mark = crate::exec::memory::frame_base();
                 for row in rows {
@@ -517,6 +523,7 @@ fn execute_operator<'a>(
             } => {
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
                 let mut keyed = Vec::with_capacity(input_rows.len());
                 for row in input_rows {
                     if let Some(node_id) = seek_node_id(&evaluate(id, &row, params)?) {
@@ -532,10 +539,7 @@ fn execute_operator<'a>(
                 for ((mut row, _), view) in keyed.into_iter().zip(found) {
                     guard.tick()?;
                     if let Some(view) = view {
-                        row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        row.set(alias.clone(), projected_node(view, keep));
                         out.push(row);
                     }
                 }
@@ -551,6 +555,7 @@ fn execute_operator<'a>(
             } => {
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
                 let mut out = Vec::new();
                 for row in input_rows {
                     let member_values = values
@@ -566,10 +571,7 @@ fn execute_operator<'a>(
                     .await?
                     {
                         let mut new_row = row.clone();
-                        new_row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        new_row.set(alias.clone(), projected_node(view, keep));
                         out.push(new_row);
                     }
                 }
@@ -586,6 +588,7 @@ fn execute_operator<'a>(
             } => {
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
 
                 if *multi && label.is_empty() {
                     // A label-agnostic correlated lookup may fan out across
@@ -644,10 +647,7 @@ fn execute_operator<'a>(
                         };
                         for view in matches {
                             let mut new_row = row.clone();
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                            );
+                            new_row.set(alias.clone(), projected_node(view, keep));
                             out.push(new_row);
                         }
                     }
@@ -712,10 +712,7 @@ fn execute_operator<'a>(
                         };
                         if let Some(view) = found {
                             let mut new_row = row;
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                            );
+                            new_row.set(alias.clone(), projected_node(view, keep));
                             out.push(new_row);
                         }
                     }
@@ -783,10 +780,7 @@ fn execute_operator<'a>(
                         };
                         for view in views {
                             let mut new_row = row.clone();
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                            );
+                            new_row.set(alias.clone(), projected_node(view, keep));
                             out.push(new_row);
                         }
                     } else if let Some(view) =
@@ -794,10 +788,7 @@ fn execute_operator<'a>(
                             .await?
                     {
                         let mut new_row = row;
-                        new_row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        new_row.set(alias.clone(), projected_node(view, keep));
                         out.push(new_row);
                     }
                 }
@@ -1066,9 +1057,23 @@ fn execute_operator<'a>(
             } => {
                 // Build phase: execute inner ONCE (no outer correlation),
                 // hash each row by the JoinKey::build_side fingerprint.
-                let inner_rows =
-                    execute_inner_with_routing(inner_plan, snapshot, params, outer, routing)
-                        .await?;
+                let inner_rows = match semi_join_build(
+                    inner_plan,
+                    on,
+                    residual.as_ref(),
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    Some(rows) => rows,
+                    None => {
+                        execute_inner_with_routing(inner_plan, snapshot, params, outer, routing)
+                            .await?
+                    }
+                };
                 let mut key_set: std::collections::HashSet<Vec<String>> =
                     std::collections::HashSet::new();
                 let mut residual_index: std::collections::HashMap<Vec<String>, Vec<Row>> =
@@ -1265,7 +1270,7 @@ fn execute_operator<'a>(
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
                 let length = resolve_length(length, params)?;
-                execute_expand(
+                execute_expand_projected(
                     rows,
                     source,
                     edge_type.as_deref(),
@@ -1290,6 +1295,8 @@ fn execute_operator<'a>(
                     ),
                     None,
                     false,
+                    routing.target_projection(target_alias, path_binding.as_deref()),
+                    None,
                 )
                 .await
             }
@@ -1524,7 +1531,7 @@ fn execute_capped<'a>(
                             true,
                         ),
                     };
-                    let mut expanded = execute_expand(
+                    let mut expanded = execute_expand_projected(
                         fresh,
                         source,
                         edge_type.as_deref(),
@@ -1543,6 +1550,8 @@ fn execute_capped<'a>(
                         skip_target_materialize,
                         Some(cap - out.len()),
                         false,
+                        routing.target_projection(target_alias, path_binding.as_deref()),
+                        None,
                     )
                     .await?;
                     out.append(&mut expanded);
@@ -1569,6 +1578,7 @@ fn execute_capped<'a>(
                 // only the remaining prefix requested by the enclosing LIMIT.
                 let input_rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let keep = routing.target_projection(alias, None);
                 let mut out = Vec::with_capacity(cap.min(input_rows.len()));
                 for row in input_rows {
                     if out.len() >= cap {
@@ -1586,10 +1596,7 @@ fn execute_capped<'a>(
                     .await?;
                     for view in views {
                         let mut new_row = row.clone();
-                        new_row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
+                        new_row.set(alias.clone(), projected_node(view, keep));
                         out.push(new_row);
                     }
                 }
@@ -1728,6 +1735,240 @@ pub(crate) async fn apply_rows(
         }
     }
     Ok(out)
+}
+
+/// The build side of a `HashSemiJoin` in semi mode, when its shape allows.
+///
+/// The decorrelated inner side of `[NOT] EXISTS` is `Filter* (Expand(..))`.
+/// Run as is, it emits one row per matching EDGE, so a big label holds |E|
+/// rows (and can meet the row cap) to answer a per-node question. When the
+/// join keys only read bindings from below the Expand, one surviving row
+/// per Expand input row decides the same key set: the Expand runs in
+/// semi mode ([`SemiProbe`]) with the Filters evaluated inside it, and the
+/// build side holds at most one row per input row. `None` when the shape
+/// does not qualify (a residual, an OPTIONAL or shortest-path Expand, a key
+/// over what the Expand binds), or with `NAMIDB_SEMI_JOIN_SEMI_MODE=0`.
+#[allow(clippy::too_many_arguments)]
+async fn semi_join_build(
+    inner: &LogicalPlan,
+    on: &[crate::plan::logical::JoinKey],
+    residual: Option<&Expression>,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    outer: Option<&Row>,
+    routing: &PlanRouting,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if residual.is_some()
+        || !crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SemiJoinSemiMode)
+    {
+        return Ok(None);
+    }
+    let mut filters: Vec<&Expression> = Vec::new();
+    let mut node = inner;
+    while let LogicalPlan::Filter { input, predicate } = node {
+        filters.push(predicate);
+        node = input;
+    }
+    let LogicalPlan::Expand {
+        input,
+        source,
+        edge_type,
+        direction,
+        rel_alias,
+        target_alias,
+        target_labels,
+        length,
+        optional,
+        back_reference,
+        shortest,
+        path_binding,
+        unique_rels,
+    } = node
+    else {
+        return Ok(None);
+    };
+    if *optional || *shortest != crate::plan::ShortestMode::None {
+        return Ok(None);
+    }
+    let bound_here: BTreeSet<&str> = [
+        (!*back_reference).then_some(target_alias.as_str()),
+        rel_alias.as_deref(),
+        path_binding.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let keys_read_below = on.iter().all(|key| {
+        crate::optimize::expression_aliases(&key.build_side)
+            .iter()
+            .all(|alias| !bound_here.contains(alias.as_str()))
+    });
+    if !keys_read_below {
+        return Ok(None);
+    }
+    // Stacked Filters apply bottom-up.
+    filters.reverse();
+    let rows = execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+    let length = resolve_length(length, params)?;
+    let probe = SemiProbe { filters, params };
+    let out = execute_expand_projected(
+        rows,
+        source,
+        edge_type.as_deref(),
+        *direction,
+        rel_alias.as_deref(),
+        target_alias,
+        target_labels,
+        length.clone(),
+        *optional,
+        *back_reference,
+        *shortest,
+        path_binding.as_deref(),
+        unique_rels,
+        snapshot,
+        routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref()),
+        should_skip_target_materialize(
+            routing,
+            target_alias,
+            path_binding.as_deref(),
+            length,
+            *back_reference,
+        ),
+        None,
+        false,
+        routing.target_projection(target_alias, path_binding.as_deref()),
+        Some(&probe),
+    )
+    .await?;
+    crate::exec::graph_routes::record_semi_join_semi_build();
+    Ok(Some(out))
+}
+
+/// Correlated `[NOT] EXISTS`: keep each outer row whose subplan has (or,
+/// negated, lacks) at least one row.
+///
+/// Each probe asks the subplan for its FIRST row only ([`exists_probe`]),
+/// and up to `NAMIDB_APPLY_CONCURRENCY` probes are in flight at once (fewer
+/// when one probe is not a bounded amount of work), so k outer rows cost k
+/// overlapping first-match probes instead of k complete subplan runs one
+/// after the other. Output keeps the input order.
+async fn semi_apply_capped(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    negated: bool,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+) -> Result<Vec<Row>, ExecError> {
+    use futures::stream::{FuturesOrdered, StreamExt};
+    /// Probes in flight when one probe may be an unbounded traversal.
+    const UNBOUNDED_PROBE_CONCURRENCY: usize = 8;
+    let concurrency = if bounded_per_row(subplan) {
+        apply_concurrency()
+    } else {
+        apply_concurrency().min(UNBOUNDED_PROBE_CONCURRENCY)
+    };
+    crate::exec::graph_routes::record_semi_apply_capped(rows.len());
+    let mut keep = vec![false; rows.len()];
+    let mark = crate::exec::memory::frame_base();
+    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    let segment = concurrency.saturating_mul(4).max(1);
+    let mut next = 0usize;
+    while next < rows.len() {
+        guard.tick()?;
+        crate::exec::memory::restore(mark);
+        let end = next.saturating_add(segment).min(rows.len());
+        let mut window: FuturesOrdered<BoxFuture<'_, Result<bool, ExecError>>> =
+            FuturesOrdered::new();
+        let mut started = next;
+        let mut consumed = next;
+        while consumed < end {
+            while started < end && started - consumed < concurrency {
+                window.push_back(exists_probe(
+                    subplan,
+                    snapshot,
+                    params,
+                    &rows[started],
+                    routing,
+                ));
+                started += 1;
+            }
+            let Some(matched) = window.next().await else {
+                break;
+            };
+            keep[consumed] = matched? != negated;
+            consumed += 1;
+        }
+        next = end;
+    }
+    crate::exec::memory::restore(mark);
+    Ok(rows
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .collect())
+}
+
+/// Whether `subplan`, correlated on `row`, yields at least one row.
+fn exists_probe<'a>(
+    subplan: &'a LogicalPlan,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    row: &'a Row,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<bool, ExecError>> {
+    async move {
+        let rows = capped_prefix(subplan, snapshot, params, Some(row), routing, 1).await?;
+        Ok(!rows.is_empty())
+    }
+    .boxed()
+}
+
+/// A prefix of `plan`'s output holding at least `min(cap, total)` rows.
+///
+/// [`execute_capped`] plus a capped `Filter`: the filter's input runs under
+/// growing caps (`cap`, 16·cap, 256·cap, …) until `cap` rows pass or the
+/// input is exhausted. Each round re-runs a prefix of the same input, so the
+/// rows that pass are a prefix of the uncapped filtered stream; the cost of
+/// the rounds before the last is a geometric fraction of the last. Used for
+/// existence probes, where it lets `EXISTS { (n)-->(m) WHERE m.p = 1 }`
+/// stop at the first qualifying neighbour.
+fn capped_prefix<'a>(
+    plan: &'a LogicalPlan,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    outer: Option<&'a Row>,
+    routing: &'a PlanRouting,
+    cap: usize,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        const GROWTH: usize = 16;
+        let LogicalPlan::Filter { input, predicate } = plan else {
+            return execute_capped(plan, snapshot, params, outer, routing, cap).await;
+        };
+        let mut round = cap.max(1);
+        loop {
+            crate::exec::limits::check_deadline()?;
+            let rows = capped_prefix(input, snapshot, params, outer, routing, round).await?;
+            let exhausted = rows.len() < round;
+            let mut out = Vec::new();
+            let mut guard = crate::exec::limits::DeadlineProbe::new();
+            for row in rows {
+                guard.tick()?;
+                if evaluate(predicate, &row, params)?.as_bool() == Some(true) {
+                    out.push(row);
+                    if out.len() >= cap {
+                        return Ok(out);
+                    }
+                }
+            }
+            if exhausted {
+                return Ok(out);
+            }
+            round = round.saturating_mul(GROWTH);
+        }
+    }
+    .boxed()
 }
 
 /// Correlated subquery runs in flight at once (`NAMIDB_APPLY_CONCURRENCY`,
@@ -2058,7 +2299,7 @@ async fn try_execute_endpoint_distinct_project(
         return Ok(None);
     }
     let rows = execute_inner_with_routing(expand_input, snapshot, params, outer, routing).await?;
-    let expanded = execute_expand(
+    let expanded = execute_expand_projected(
         rows,
         source,
         edge_type.as_deref(),
@@ -2077,6 +2318,8 @@ async fn try_execute_endpoint_distinct_project(
         should_skip_target_materialize(routing, target_alias, None, resolved, false),
         cap,
         true,
+        routing.target_projection(target_alias, None),
+        None,
     )
     .await?;
     let mut expanded = expanded;
@@ -2139,6 +2382,28 @@ pub(crate) fn resolve_length(
     Ok(Some(crate::parser::RelationshipLength::fixed(min, max)))
 }
 
+/// Semi-join mode of an Expand (the build side of a decorrelated
+/// `[NOT] EXISTS`): per input row, emit only the first row that passes
+/// `filters` (the Filters stacked on the Expand, applied bottom-up), then
+/// stop that row's traversal. The join only reads keys bound below the
+/// Expand, so one surviving row per input row decides the same key set.
+pub(crate) struct SemiProbe<'a> {
+    filters: Vec<&'a Expression>,
+    params: &'a Params,
+}
+
+impl SemiProbe<'_> {
+    fn passes(&self, row: &Row) -> Result<bool, ExecError> {
+        for filter in &self.filters {
+            if evaluate(filter, row, self.params)?.as_bool() != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// [`execute_expand_projected`] binding whole target nodes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_expand(
     rows: Vec<Row>,
@@ -2159,6 +2424,57 @@ pub(crate) async fn execute_expand(
     skip_target_materialize: bool,
     cap: Option<usize>,
     endpoint_distinct: bool,
+) -> Result<Vec<Row>, ExecError> {
+    execute_expand_projected(
+        rows,
+        source,
+        edge_type,
+        direction,
+        rel_alias,
+        target_alias,
+        target_labels,
+        length,
+        optional,
+        back_reference,
+        shortest,
+        path_binding,
+        unique_rels,
+        snapshot,
+        edge_read_mode,
+        skip_target_materialize,
+        cap,
+        endpoint_distinct,
+        None,
+        None,
+    )
+    .await
+}
+
+/// One Expand over `rows`. `projection` lists the target properties the
+/// statement reads (`None` binds whole nodes); see
+/// `PlanRouting::target_projection`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_expand_projected(
+    rows: Vec<Row>,
+    source: &str,
+    edge_type: Option<&[String]>,
+    direction: RelationshipDirection,
+    rel_alias: Option<&str>,
+    target_alias: &str,
+    target_labels: &[String],
+    length: Option<crate::parser::RelationshipLength>,
+    optional: bool,
+    back_reference: bool,
+    shortest: crate::plan::ShortestMode,
+    path_binding: Option<&str>,
+    unique_rels: &[String],
+    snapshot: &Snapshot<'_>,
+    edge_read_mode: EdgeReadMode,
+    skip_target_materialize: bool,
+    cap: Option<usize>,
+    endpoint_distinct: bool,
+    projection: Option<&BTreeSet<String>>,
+    semi: Option<&SemiProbe<'_>>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
     let edge_types = resolve_edge_types(snapshot, edge_type);
@@ -2184,6 +2500,11 @@ pub(crate) async fn execute_expand(
     // pushed LIMIT budget (`cap`) exact: the capped prefix of a
     // globally-deduped stream is a prefix of the uncapped DISTINCT result.
     let mut emitted: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    // In-seed budget exit (3.6). Not for shortest-path modes, whose
+    // emission is decided per level.
+    let cap_exit = cap.is_some()
+        && shortest == crate::plan::ShortestMode::None
+        && crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::CapExit);
 
     // Seed-grouped shortest path (NDB-09 follow-up): consecutive seed rows
     // sharing a source (the CrossProduct's row-major (a, b) pairs) run ONE
@@ -2211,6 +2532,30 @@ pub(crate) async fn execute_expand(
         .await;
     }
 
+    if level_var_length_eligible(cap, shortest, endpoint_bfs, max, &edge_types) {
+        return execute_expand_level_window(
+            rows,
+            source,
+            &edge_types,
+            direction,
+            rel_alias,
+            target_alias,
+            target_labels,
+            min,
+            max,
+            optional,
+            back_reference,
+            path_binding,
+            unique_rels,
+            snapshot,
+            edge_read_mode,
+            skip_target_materialize,
+            projection,
+            semi,
+        )
+        .await;
+    }
+
     let mut out = Vec::new();
     // Partner-list memo shared across ALL input rows of this operator
     // invocation (item 62): a workload whose rows repeatedly bind the same
@@ -2233,11 +2578,21 @@ pub(crate) async fn execute_expand(
     let mut exact_memo: HashMap<(NodeId, NodeId), Vec<EdgeView>> = HashMap::new();
     let prefetch = cap.is_none() && shortest == crate::plan::ShortestMode::None && rows.len() > 1;
     let exact_prefetch = prefetch && back_reference && max == 1;
-    let mut seed_prefetch = prefetch
-        && !exact_prefetch
-        && !edge_types.is_empty()
-        && persisted_degree_bound(snapshot, &edge_types, direction)
-            .is_some_and(|bound| bound <= SEED_PREFETCH_MAX_DEGREE);
+    let degree_bound = if prefetch && !exact_prefetch && !edge_types.is_empty() {
+        persisted_degree_bound(snapshot, &edge_types, direction)
+    } else {
+        None
+    };
+    // A hub anywhere in the edge type (3.5.4: no read-ahead at all, so every
+    // seed also resolved its endpoints alone). With sub-windows on, the
+    // window is still read ahead, fewer reads at a time and up to an edge
+    // budget per window, so the non-hub seeds batch their endpoints.
+    let hub_read_ahead = degree_bound.is_some_and(|bound| bound > SEED_PREFETCH_MAX_DEGREE)
+        && max == 1
+        && !back_reference
+        && crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
+    let mut seed_prefetch = degree_bound.is_some()
+        && (degree_bound.is_some_and(|bound| bound <= SEED_PREFETCH_MAX_DEGREE) || hub_read_ahead);
     let mut prefetched_until = 0usize;
     // Accounts `out` and both memos: the neighbour memo can hold up to
     // NEIGHBOUR_MEMO_MAX_EDGES edges with their properties, which a query's
@@ -2247,7 +2602,7 @@ pub(crate) async fn execute_expand(
     let mut rows = rows;
     // Endpoints of the current seed window, resolved once for all of its
     // seeds; see `window_expand_targets`.
-    let mut window_targets: Option<(std::collections::HashSet<NodeId>, ExpandTargets)> = None;
+    let mut window_targets: Option<WindowTargets> = None;
     for row_index in 0..rows.len() {
         if row_index >= prefetched_until {
             window_targets = None;
@@ -2290,6 +2645,7 @@ pub(crate) async fn execute_expand(
                     &mut neighbour_memo_edges,
                     NEIGHBOUR_MEMO_MAX_EDGES,
                     &mut meter,
+                    hub_read_ahead,
                 )
                 .await?;
                 if seed_prefetch && max == 1 && !back_reference {
@@ -2380,6 +2736,8 @@ pub(crate) async fn execute_expand(
         let mut hop_results: Vec<Row> = Vec::new();
         let mut hop_meter = crate::exec::memory::GrowthMeter::new();
         let mut matched_any = false;
+        // Semi-join mode: a surviving zero-hop row already decides the seed.
+        let mut zero_decides = false;
         if min == 0 {
             let mut zero_row = row.clone();
             if !back_reference {
@@ -2411,9 +2769,15 @@ pub(crate) async fn execute_expand(
                     Some(existing) => starting == existing,
                     None => true,
                 };
+            let zero_keeps = zero_keeps
+                && match semi {
+                    Some(semi) => semi.passes(&zero_row)?,
+                    None => true,
+                };
             if zero_keeps && (!endpoint_bfs || emitted.insert(starting)) {
                 hop_results.push(zero_row);
                 matched_any = true;
+                zero_decides = semi.is_some();
             }
         }
 
@@ -2477,6 +2841,11 @@ pub(crate) async fn execute_expand(
             std::collections::HashSet::new();
         let hop_start = min.max(1);
         let _ = hop_start;
+        let mut cap_met = false;
+        let mut seed_done = false;
+        if zero_decides {
+            frontier.clear();
+        }
         for hop in 1..=max {
             // A single seed's expansion can dwarf the whole result set (a
             // dense 6-hop enumeration is millions of walks), so the deadline
@@ -2641,12 +3010,9 @@ pub(crate) async fn execute_expand(
                 // prewarm the ordinary point cache for this window. This
                 // keeps work proportional to touched endpoints and avoids
                 // hydrating large vectors solely to evaluate `(:Label)`.
-                let window_hit = window_targets.as_ref().and_then(|(covered, targets)| {
-                    unique_targets
-                        .iter()
-                        .all(|id| covered.contains(id))
-                        .then_some(targets)
-                });
+                let window_hit = window_targets
+                    .as_ref()
+                    .and_then(|window| window.for_seed(starting, &unique_targets));
                 let own_targets;
                 let target_membership = match window_hit {
                     Some(targets) => targets,
@@ -2749,13 +3115,17 @@ pub(crate) async fn execute_expand(
                         let target_view_opt = if back_reference {
                             None
                         } else if skip_target_materialize {
-                            if !match target_membership {
+                            match target_membership {
                                 ExpandTargets::Membership(membership) => {
-                                    membership.get(&target_id).copied().unwrap_or(false)
+                                    if !membership.get(&target_id).copied().unwrap_or(false) {
+                                        continue;
+                                    }
                                 }
-                                _ => false,
-                            } {
-                                continue;
+                                ExpandTargets::Traversal(state) => match state.get(&target_id) {
+                                    Some((true, is_result)) => target_is_result = *is_result,
+                                    _ => continue,
+                                },
+                                _ => continue,
                             }
                             None
                         } else if let ExpandTargets::Views(views, rejected) = target_membership {
@@ -2769,7 +3139,7 @@ pub(crate) async fn execute_expand(
                                 None if rejected.contains(&target_id) => continue,
                                 Some(v) => {
                                     if target_labels.iter().all(|l| v.labels.contains(l)) {
-                                        Some(v.clone())
+                                        Some(std::borrow::Cow::Borrowed(v))
                                     } else if max > 1 {
                                         // Multi-hop: the far-end label decides
                                         // whether this node is a RESULT, never
@@ -2778,7 +3148,7 @@ pub(crate) async fn execute_expand(
                                         // `(s)-[:R*1..n]->(a:L)` return empty when
                                         // the intermediates were not themselves L.
                                         target_is_result = false;
-                                        Some(v.clone())
+                                        Some(std::borrow::Cow::Borrowed(v))
                                     } else {
                                         continue;
                                     }
@@ -2787,7 +3157,7 @@ pub(crate) async fn execute_expand(
                                 // graph: fall back to the authoritative point
                                 // reader so a batch that under-reports can never
                                 // drop a real row.
-                                None => match scan_node_for_id(snapshot, target_id).await? {
+                                None => match expand_point_read(snapshot, target_id).await? {
                                     Some(v) => {
                                         let matches =
                                             target_labels.iter().all(|l| v.labels.contains(l));
@@ -2795,7 +3165,7 @@ pub(crate) async fn execute_expand(
                                             continue;
                                         }
                                         target_is_result = matches;
-                                        Some(v)
+                                        Some(std::borrow::Cow::Owned(v))
                                     }
                                     None => continue,
                                 },
@@ -2808,11 +3178,11 @@ pub(crate) async fn execute_expand(
                             if max > 1 {
                                 // Multi-hop: traverse through any existing node; the
                                 // far-end label gates only whether it is a result.
-                                match scan_node_for_id(snapshot, target_id).await? {
+                                match expand_point_read(snapshot, target_id).await? {
                                     Some(v) => {
                                         target_is_result =
                                             target_labels.iter().all(|l| v.labels.contains(l));
-                                        Some(v)
+                                        Some(std::borrow::Cow::Owned(v))
                                     }
                                     None => continue,
                                 }
@@ -2820,18 +3190,19 @@ pub(crate) async fn execute_expand(
                                 // Single hop: the target IS the result, so a label
                                 // mismatch excludes the edge (no traversal beyond it).
                                 // Conjunctive multi-label: must carry EVERY label.
+                                crate::exec::graph_routes::record_expand_hydration(1);
                                 match snapshot.lookup_node(label, target_id).await? {
                                     Some(v)
                                         if target_labels.iter().all(|l| v.labels.contains(l)) =>
                                     {
-                                        Some(v)
+                                        Some(std::borrow::Cow::Owned(v))
                                     }
                                     _ => continue,
                                 }
                             }
                         } else {
-                            match scan_node_for_id(snapshot, target_id).await? {
-                                Some(v) => Some(v),
+                            match expand_point_read(snapshot, target_id).await? {
+                                Some(v) => Some(std::borrow::Cow::Owned(v)),
                                 None => continue,
                             }
                         };
@@ -2853,7 +3224,9 @@ pub(crate) async fn execute_expand(
                         // and the trail.
                         let target_node_value: Option<NodeValue> =
                             if let Some(view) = target_view_opt.as_ref() {
-                                Some(NodeValue::from(view.clone()))
+                                // Only the path trail needs the whole node
+                                // (the row binding below is projected).
+                                materialise_trail.then(|| NodeValue::from(view.as_ref().clone()))
                             } else if back_reference {
                                 if materialise_trail && Some(target_id) != existing_target_id {
                                     // The trail must carry the node actually
@@ -2885,7 +3258,14 @@ pub(crate) async fn execute_expand(
                         if let Some(view) = target_view_opt {
                             new_row.set(
                                 target_alias.to_string(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                match view {
+                                    std::borrow::Cow::Borrowed(view) => {
+                                        projected_node_ref(view, projection)
+                                    }
+                                    std::borrow::Cow::Owned(view) => {
+                                        projected_node(view, projection)
+                                    }
+                                },
                             );
                         } else if skip_target_materialize && !back_reference {
                             // id-only stub: enough for the next Expand to read
@@ -2953,12 +3333,35 @@ pub(crate) async fn execute_expand(
                                 if let Some(name) = path_binding {
                                     hit_row.set(name.to_string(), RuntimeValue::Path(new_trail));
                                 }
+                                if let Some(semi) = semi {
+                                    if !semi.passes(&hit_row)? {
+                                        continue;
+                                    }
+                                }
                                 hop_results.push(hit_row);
                                 matched_any = true;
                                 // shortestPath: at most one row per
                                 // (source, target). Stop the whole BFS
                                 // for this seed row.
                                 if shortest == crate::plan::ShortestMode::First {
+                                    break 'wave_edges;
+                                }
+                                // Semi-join build side: this seed's key is
+                                // decided by its first surviving row.
+                                if semi.is_some() {
+                                    seed_done = true;
+                                    break 'wave_edges;
+                                }
+                                // A pushed-down budget met inside the seed:
+                                // emission within a seed is hop-major and
+                                // deterministic, so what is out is a prefix
+                                // of the uncapped stream. Stop here instead
+                                // of enumerating the rest of the
+                                // neighbourhood.
+                                if cap_exit
+                                    && cap.is_some_and(|c| out.len() + hop_results.len() >= c)
+                                {
+                                    cap_met = true;
                                     break 'wave_edges;
                                 }
                             }
@@ -2978,6 +3381,13 @@ pub(crate) async fn execute_expand(
                     }
                 }
                 wave_size = wave_size.saturating_mul(2);
+            }
+            if cap_met {
+                crate::exec::graph_routes::record_cap_exit();
+                break;
+            }
+            if seed_done {
+                break;
             }
             // shortestPath: hit found this hop → don't extend the
             // frontier into hop+1.
@@ -3024,6 +3434,674 @@ pub(crate) async fn execute_expand(
         }
     }
     Ok(out)
+}
+
+/// Seeds of a variable-length expansion run level by level together.
+const LEVEL_SEED_WINDOW: usize = SEED_PREFETCH_WINDOW;
+
+/// Smallest seed window the adaptive halving goes down to.
+const LEVEL_SEED_WINDOW_MIN: usize = 16;
+
+/// Distinct frontier tails whose adjacency one level chunk reads.
+const LEVEL_CHUNK_TAILS: usize = 4_096;
+
+/// Edges one level chunk holds outside the operator's neighbour memo.
+const LEVEL_CHUNK_EDGES: usize = 1_000_000;
+
+/// Tails per batched adjacency read inside a level chunk.
+const LEVEL_READ_BATCH: usize = 256;
+
+/// Frontier steps (over the whole window) past which the next window is
+/// halved.
+const LEVEL_FRONTIER_SOFT_STEPS: usize = 1_000_000;
+
+/// A relationship's stored identity, with its type as an index into the
+/// operator's edge types (no String per traversed edge).
+type LevelEdgeKey = (u16, NodeId, NodeId);
+
+/// One walk of a level-synchronous expansion: which seed it started from,
+/// where it is, and what it carries. No row: rows are built only for
+/// emitted results.
+struct LevelStep {
+    seed: u32,
+    tail: NodeId,
+    rels: Vec<LevelEdgeKey>,
+    rel_values: Vec<RuntimeValue>,
+    trail: Vec<RuntimeValue>,
+}
+
+impl LevelStep {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.rels
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<LevelEdgeKey>()),
+            )
+            .saturating_add(crate::exec::memory::estimate_values_bytes(&self.rel_values))
+            .saturating_add(crate::exec::memory::estimate_values_bytes(&self.trail))
+    }
+}
+
+/// Per-seed state of a level-synchronous window.
+struct LevelSeed {
+    row: Row,
+    /// `None`: the source is NULL (an OPTIONAL MATCH above padded it).
+    starting: Option<NodeId>,
+    bound_rels: Vec<(String, NodeId, NodeId)>,
+    existing_target_id: Option<NodeId>,
+    bound_target_matches_labels: bool,
+    results: Vec<Row>,
+    matched_any: bool,
+    frontier: usize,
+    /// Semi-join mode: the seed has its surviving row.
+    done: bool,
+}
+
+/// Whether [`execute_expand_level_window`] runs this expansion.
+fn level_var_length_eligible(
+    cap: Option<usize>,
+    shortest: crate::plan::ShortestMode,
+    endpoint_bfs: bool,
+    max: u32,
+    edge_types: &[String],
+) -> bool {
+    cap.is_none()
+        && shortest == crate::plan::ShortestMode::None
+        && !endpoint_bfs
+        && max > 1
+        && edge_types.len() <= usize::from(u16::MAX)
+        && crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::LevelVarLength)
+}
+
+/// Variable-length expansion, level by level over a window of seeds.
+///
+/// The per-seed loop of [`execute_expand`] reads every frontier tail's
+/// adjacency one after the other and resolves each hop's endpoints once per
+/// seed: S seeds of k hops cost about S·k dependent storage calls. Here a
+/// window of seeds advances together: each level reads the distinct tails
+/// of the whole window with [`read_level_neighbours`] (concurrent,
+/// type-major) and resolves the level's distinct endpoints in a few batched
+/// calls, so the cost is about k·S/window batched rounds.
+///
+/// Rows are identical to the per-seed loop, in the same order: each seed
+/// keeps its own result buffer, filled hop by hop in frontier order
+/// (the window's frontier is seed-major and is rebuilt in order), and the
+/// buffers are appended seed by seed. Only uncapped, non-shortest,
+/// non-endpoint-BFS expansions come here.
+#[allow(clippy::too_many_arguments)]
+async fn execute_expand_level_window(
+    mut rows: Vec<Row>,
+    source: &str,
+    edge_types: &[String],
+    direction: RelationshipDirection,
+    rel_alias: Option<&str>,
+    target_alias: &str,
+    target_labels: &[String],
+    min: u32,
+    max: u32,
+    optional: bool,
+    back_reference: bool,
+    path_binding: Option<&str>,
+    unique_rels: &[String],
+    snapshot: &Snapshot<'_>,
+    edge_read_mode: EdgeReadMode,
+    skip_target_materialize: bool,
+    projection: Option<&BTreeSet<String>>,
+    semi: Option<&SemiProbe<'_>>,
+) -> Result<Vec<Row>, ExecError> {
+    const NEIGHBOUR_MEMO_MAX_EDGES: usize = 1_000_000;
+    let materialise_trail = path_binding.is_some();
+    let type_index: HashMap<&str, u16> = edge_types
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u16))
+        .collect();
+    let edge_key = |edge: &EdgeView| -> LevelEdgeKey {
+        (
+            type_index
+                .get(edge.edge_type.as_str())
+                .copied()
+                .unwrap_or(u16::MAX),
+            edge.src,
+            edge.dst,
+        )
+    };
+    let target_cap = if skip_target_materialize {
+        SUBWINDOW_MEMBERSHIP_TARGETS
+    } else {
+        SUBWINDOW_VIEW_TARGETS
+    };
+    let mut out: Vec<Row> = Vec::new();
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    let mut memo: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+    let mut memo_edges = 0usize;
+    let mut window = LEVEL_SEED_WINDOW;
+    let mut start = 0usize;
+    let mut probe = crate::exec::limits::DeadlineProbe::new();
+    while start < rows.len() {
+        crate::exec::limits::check_deadline()?;
+        crate::exec::limits::check_row_cap(out.len())?;
+        meter.observe(&out)?;
+        let end = start.saturating_add(window).min(rows.len());
+        crate::exec::graph_routes::record_varlen_level_window();
+
+        // Seed states, in input order.
+        let mut seeds: Vec<LevelSeed> = Vec::with_capacity(end - start);
+        for row in rows[start..end].iter_mut() {
+            let row = std::mem::take(row);
+            let starting = match row.get(source) {
+                Some(RuntimeValue::Node(n)) => Some(n.id),
+                Some(RuntimeValue::Null) => None,
+                _ => {
+                    return Err(ExecError::Runtime(format!(
+                        "Expand source `{}` is not a Node",
+                        source
+                    )))
+                }
+            };
+            let bound_rels = bound_rel_keys(unique_rels.iter().map(|name| row.get(name)));
+            let (existing_target_id, bound_target_matches_labels) = if back_reference {
+                match row.get(target_alias) {
+                    Some(RuntimeValue::Node(n)) => (
+                        Some(n.id),
+                        target_labels.iter().all(|label| n.labels.contains(label)),
+                    ),
+                    Some(RuntimeValue::Null) => (None, false),
+                    other => {
+                        return Err(ExecError::Runtime(format!(
+                            "Expand back-reference target `{}` is not a Node (got {:?})",
+                            target_alias, other
+                        )))
+                    }
+                }
+            } else {
+                (None, true)
+            };
+            seeds.push(LevelSeed {
+                row,
+                starting,
+                bound_rels,
+                existing_target_id,
+                bound_target_matches_labels,
+                results: Vec::new(),
+                matched_any: false,
+                frontier: 0,
+                done: false,
+            });
+        }
+        start = end;
+
+        let mut results_total = 0usize;
+        let mut results_bytes = 0usize;
+        let mut frontier: Vec<LevelStep> = Vec::new();
+        for (index, seed) in seeds.iter_mut().enumerate() {
+            let Some(starting) = seed.starting else {
+                continue;
+            };
+            if min == 0 {
+                // Hop 0, exactly as the per-seed loop: the source is its own
+                // far end and must carry every target label.
+                let mut zero_row = seed.row.clone();
+                if !back_reference {
+                    if let Some(RuntimeValue::Node(n)) = seed.row.get(source) {
+                        zero_row.set(target_alias.to_string(), RuntimeValue::Node(n.clone()));
+                    }
+                }
+                if let Some(name) = rel_alias {
+                    zero_row.set(name, RuntimeValue::List(Vec::new()));
+                }
+                let source_has_target_labels = match seed.row.get(source) {
+                    Some(RuntimeValue::Node(n)) => {
+                        target_labels.iter().all(|l| n.labels.contains(l))
+                    }
+                    _ => target_labels.is_empty(),
+                };
+                let zero_keeps = seed.bound_target_matches_labels
+                    && source_has_target_labels
+                    && seed
+                        .existing_target_id
+                        .is_none_or(|existing| starting == existing);
+                let zero_keeps = zero_keeps
+                    && match semi {
+                        Some(semi) => semi.passes(&zero_row)?,
+                        None => true,
+                    };
+                if zero_keeps {
+                    if meter.active() {
+                        let bytes = crate::exec::memory::estimate_row_bytes(&zero_row);
+                        results_bytes = results_bytes.saturating_add(bytes);
+                        meter.add(bytes)?;
+                    }
+                    seed.results.push(zero_row);
+                    seed.matched_any = true;
+                    seed.done = semi.is_some();
+                    results_total += 1;
+                }
+            }
+            if seed.bound_target_matches_labels && !seed.done {
+                let trail = if materialise_trail {
+                    match seed.row.get(source) {
+                        Some(RuntimeValue::Node(n)) => vec![RuntimeValue::Node(n.clone())],
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                frontier.push(LevelStep {
+                    seed: index as u32,
+                    tail: starting,
+                    rels: Vec::new(),
+                    rel_values: Vec::new(),
+                    trail,
+                });
+                seed.frontier = 1;
+            }
+        }
+
+        let mut peak_frontier = frontier.len();
+        let mut frontier_bytes = 0usize;
+        for hop in 1..=max {
+            if frontier.is_empty() {
+                break;
+            }
+            crate::exec::limits::check_deadline()?;
+            let widest_seed = seeds.iter().map(|seed| seed.frontier).max().unwrap_or(0);
+            crate::exec::limits::check_row_cap(out.len() + results_total + widest_seed)?;
+            if meter.active() {
+                meter.release(frontier_bytes);
+                frontier_bytes = frontier
+                    .iter()
+                    .map(LevelStep::estimated_bytes)
+                    .fold(0usize, usize::saturating_add);
+                meter.add(frontier_bytes)?;
+                crate::exec::memory::check_transient(meter.bytes())?;
+            }
+            for seed in seeds.iter_mut() {
+                seed.frontier = 0;
+            }
+            let mut next: Vec<LevelStep> = Vec::new();
+            let mut chunk_start = 0usize;
+            while chunk_start < frontier.len() {
+                // One chunk: the next steps whose distinct tails fit the
+                // chunk, with their adjacency read in batches.
+                let mut local: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+                let mut local_bytes = 0usize;
+                let mut chunk_tails: std::collections::HashSet<NodeId> =
+                    std::collections::HashSet::new();
+                let mut chunk_edges = 0usize;
+                let mut chunk_end = chunk_start;
+                while chunk_end < frontier.len()
+                    && chunk_tails.len() < LEVEL_CHUNK_TAILS
+                    && chunk_edges < LEVEL_CHUNK_EDGES
+                {
+                    // Collect the next batch of unread tails.
+                    let mut batch: Vec<NodeId> = Vec::new();
+                    let mut batch_end = chunk_end;
+                    while batch_end < frontier.len()
+                        && batch.len() < LEVEL_READ_BATCH
+                        && chunk_tails.len() < LEVEL_CHUNK_TAILS
+                    {
+                        let tail = frontier[batch_end].tail;
+                        if chunk_tails.insert(tail) && !memo.contains_key(&tail) {
+                            batch.push(tail);
+                        }
+                        batch_end += 1;
+                    }
+                    if !batch.is_empty() {
+                        crate::exec::graph_routes::record_varlen_level_read();
+                        let lists = read_level_neighbours(
+                            snapshot,
+                            edge_types,
+                            direction,
+                            &batch,
+                            edge_read_mode,
+                        )
+                        .await?;
+                        for (tail, list) in batch.into_iter().zip(lists) {
+                            chunk_edges = chunk_edges.saturating_add(list.len());
+                            let list = Arc::new(list);
+                            if memo_edges.saturating_add(list.len()) <= NEIGHBOUR_MEMO_MAX_EDGES {
+                                if meter.active() {
+                                    meter.add(estimate_edges_bytes(&list))?;
+                                }
+                                memo_edges += list.len();
+                                memo.insert(tail, list);
+                            } else {
+                                if meter.active() {
+                                    let bytes = estimate_edges_bytes(&list);
+                                    local_bytes = local_bytes.saturating_add(bytes);
+                                    meter.add(bytes)?;
+                                }
+                                local.insert(tail, list);
+                            }
+                        }
+                    }
+                    chunk_end = batch_end;
+                }
+                let list_of = |tail: &NodeId| -> Arc<Vec<EdgeView>> {
+                    memo.get(tail)
+                        .or_else(|| local.get(tail))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+
+                // Sub-chunks: consecutive steps whose distinct endpoints fit
+                // one resolution call.
+                let mut sub_start = chunk_start;
+                while sub_start < chunk_end {
+                    let mut endpoints: Vec<NodeId> = Vec::new();
+                    let mut seen: std::collections::HashSet<NodeId> =
+                        std::collections::HashSet::new();
+                    let mut sub_end = sub_start;
+                    while sub_end < chunk_end {
+                        let step = &frontier[sub_end];
+                        let list = list_of(&step.tail);
+                        if !back_reference {
+                            let fresh = list
+                                .iter()
+                                .map(|edge| partner_id(edge, direction, step.tail))
+                                .filter(|id| !seen.contains(id))
+                                .collect::<std::collections::HashSet<_>>();
+                            if sub_end > sub_start && endpoints.len() + fresh.len() > target_cap {
+                                break;
+                            }
+                            for edge in list.iter() {
+                                probe.tick()?;
+                                let id = partner_id(edge, direction, step.tail);
+                                if seen.insert(id) {
+                                    endpoints.push(id);
+                                }
+                            }
+                        }
+                        sub_end += 1;
+                    }
+                    let targets = if back_reference {
+                        ExpandTargets::Cold(Default::default())
+                    } else {
+                        prepare_expand_targets(
+                            snapshot,
+                            target_labels,
+                            &endpoints,
+                            skip_target_materialize,
+                            true,
+                            true,
+                        )
+                        .await?
+                    };
+                    drop(endpoints);
+                    drop(seen);
+
+                    for step in &frontier[sub_start..sub_end] {
+                        let seed_index = step.seed as usize;
+                        if seeds[seed_index].done {
+                            continue;
+                        }
+                        let list = list_of(&step.tail);
+                        for edge in list.iter() {
+                            probe.tick()?;
+                            let seed = &seeds[seed_index];
+                            if seed.done {
+                                break;
+                            }
+                            if reuses_bound_rel(&seed.bound_rels, edge) {
+                                continue;
+                            }
+                            let target_id = partner_id(edge, direction, step.tail);
+                            let key = edge_key(edge);
+                            if step.rels.contains(&key) {
+                                continue;
+                            }
+                            // Far-end labels decide RESULTS, never traversal.
+                            let mut target_is_result = true;
+                            let mut point_view: Option<namidb_storage::NodeView> = None;
+                            let target_view: Option<&namidb_storage::NodeView> = if back_reference {
+                                None
+                            } else if skip_target_materialize {
+                                match &targets {
+                                    ExpandTargets::Traversal(state) => {
+                                        match state.get(&target_id) {
+                                            Some((true, is_result)) => {
+                                                target_is_result = *is_result
+                                            }
+                                            _ => continue,
+                                        }
+                                    }
+                                    ExpandTargets::Membership(membership) => {
+                                        // Existence-only answer (no labels to
+                                        // prove): a member is a result.
+                                        if !membership.get(&target_id).copied().unwrap_or(false) {
+                                            continue;
+                                        }
+                                    }
+                                    _ => continue,
+                                }
+                                None
+                            } else {
+                                let batched = match &targets {
+                                    ExpandTargets::Views(views, _) => views.get(&target_id),
+                                    _ => None,
+                                };
+                                match batched {
+                                    Some(view) => {
+                                        target_is_result =
+                                            target_labels.iter().all(|l| view.labels.contains(l));
+                                        Some(view)
+                                    }
+                                    // Absent from the batch (or no batch): the
+                                    // authoritative point reader decides.
+                                    None => match expand_point_read(snapshot, target_id).await? {
+                                        Some(view) => {
+                                            target_is_result = target_labels
+                                                .iter()
+                                                .all(|l| view.labels.contains(l));
+                                            point_view = Some(view);
+                                            point_view.as_ref()
+                                        }
+                                        None => continue,
+                                    },
+                                }
+                            };
+                            let seed = &seeds[seed_index];
+                            let keeps = hop >= min.max(1)
+                                && seed.bound_target_matches_labels
+                                && target_is_result
+                                && seed
+                                    .existing_target_id
+                                    .is_none_or(|existing| target_id == existing);
+                            let extend = hop < max;
+                            if !keeps && !extend {
+                                continue;
+                            }
+                            let rel_value = (rel_alias.is_some() || materialise_trail)
+                                .then(|| RuntimeValue::Rel(Box::new(RelValue::from(edge.clone()))));
+                            let mut rel_values = step.rel_values.clone();
+                            if rel_alias.is_some() {
+                                if let Some(rel) = &rel_value {
+                                    rel_values.push(rel.clone());
+                                }
+                            }
+                            let stub = || NodeValue {
+                                id: target_id,
+                                labels: target_labels.iter().map(|l| l.to_string()).collect(),
+                                properties: std::collections::BTreeMap::new(),
+                            };
+                            let mut trail = Vec::new();
+                            if materialise_trail {
+                                trail = step.trail.clone();
+                                if let Some(rel) = rel_value {
+                                    trail.push(rel);
+                                }
+                                let node = if let Some(view) = target_view {
+                                    Some(NodeValue::from(view.clone()))
+                                } else if back_reference {
+                                    if Some(target_id) != seed.existing_target_id {
+                                        expand_point_read(snapshot, target_id)
+                                            .await?
+                                            .map(NodeValue::from)
+                                    } else {
+                                        match seed.row.get(target_alias) {
+                                            Some(RuntimeValue::Node(n)) => Some(n.as_ref().clone()),
+                                            _ => None,
+                                        }
+                                    }
+                                } else if skip_target_materialize {
+                                    Some(stub())
+                                } else {
+                                    None
+                                };
+                                trail.push(match node {
+                                    Some(node) => RuntimeValue::Node(Box::new(node)),
+                                    None => RuntimeValue::Null,
+                                });
+                            }
+                            if keeps {
+                                let seed = &seeds[seed_index];
+                                let mut hit = seed.row.clone();
+                                if let Some(view) = target_view {
+                                    hit.set(
+                                        target_alias.to_string(),
+                                        projected_node_ref(view, projection),
+                                    );
+                                } else if skip_target_materialize && !back_reference {
+                                    hit.set(
+                                        target_alias.to_string(),
+                                        RuntimeValue::Node(Box::new(stub())),
+                                    );
+                                }
+                                if let Some(name) = rel_alias {
+                                    hit.set(
+                                        name.to_string(),
+                                        RuntimeValue::List(rel_values.clone()),
+                                    );
+                                }
+                                if let Some(name) = path_binding {
+                                    let path = if extend {
+                                        trail.clone()
+                                    } else {
+                                        std::mem::take(&mut trail)
+                                    };
+                                    hit.set(name.to_string(), RuntimeValue::Path(path));
+                                }
+                                let passes = match semi {
+                                    Some(semi) => semi.passes(&hit)?,
+                                    None => true,
+                                };
+                                if passes {
+                                    if meter.active() {
+                                        let bytes = crate::exec::memory::estimate_row_bytes(&hit);
+                                        results_bytes = results_bytes.saturating_add(bytes);
+                                        meter.add(bytes)?;
+                                    }
+                                    let seed = &mut seeds[seed_index];
+                                    seed.results.push(hit);
+                                    seed.matched_any = true;
+                                    // Semi-join build side: the seed's key is
+                                    // decided; nothing more to walk for it.
+                                    seed.done = semi.is_some();
+                                    results_total += 1;
+                                }
+                                if results_total.is_multiple_of(4096) {
+                                    crate::exec::limits::check_row_cap(out.len() + results_total)?;
+                                }
+                            }
+                            if extend && !seeds[seed_index].done {
+                                let mut rels = Vec::with_capacity(step.rels.len() + 1);
+                                rels.extend_from_slice(&step.rels);
+                                rels.push(key);
+                                next.push(LevelStep {
+                                    seed: step.seed,
+                                    tail: target_id,
+                                    rels,
+                                    rel_values,
+                                    trail,
+                                });
+                                seeds[seed_index].frontier += 1;
+                                if next.len().is_multiple_of(4096) {
+                                    let widest =
+                                        seeds.iter().map(|seed| seed.frontier).max().unwrap_or(0);
+                                    crate::exec::limits::check_row_cap(
+                                        out.len() + results_total + widest,
+                                    )?;
+                                }
+                            }
+                            drop(point_view);
+                        }
+                    }
+                    sub_start = sub_end;
+                }
+                if local_bytes > 0 {
+                    meter.release(local_bytes);
+                }
+                drop(local);
+                chunk_start = chunk_end;
+            }
+            frontier = next;
+            peak_frontier = peak_frontier.max(frontier.len());
+        }
+        drop(frontier);
+        meter.release(frontier_bytes);
+        meter.release(results_bytes);
+
+        for seed in seeds {
+            if seed.matched_any {
+                out.extend(seed.results);
+            } else if optional {
+                out.push(optional_null_row(
+                    seed.row,
+                    rel_alias,
+                    target_alias,
+                    back_reference,
+                    path_binding,
+                ));
+            }
+        }
+        // Adaptive window: a window whose frontier ran wide hands a smaller
+        // one to the next seeds.
+        if peak_frontier > LEVEL_FRONTIER_SOFT_STEPS {
+            window = (window / 2).max(LEVEL_SEED_WINDOW_MIN);
+        }
+    }
+    meter.observe(&out)?;
+    Ok(out)
+}
+
+/// Bind a hydrated node keeping only the properties in `keep` (all of them
+/// with `None`), counting what the projection left out.
+fn projected_node(view: namidb_storage::NodeView, keep: Option<&BTreeSet<String>>) -> RuntimeValue {
+    if let Some(keep) = keep {
+        record_projection(&view, keep);
+    }
+    RuntimeValue::Node(Box::new(NodeValue::from_owned_projected(view, keep)))
+}
+
+/// [`projected_node`] for a borrowed view (only the kept values are cloned).
+fn projected_node_ref(
+    view: &namidb_storage::NodeView,
+    keep: Option<&BTreeSet<String>>,
+) -> RuntimeValue {
+    if let Some(keep) = keep {
+        record_projection(view, keep);
+    }
+    RuntimeValue::Node(Box::new(NodeValue::from_view_projected(view, keep)))
+}
+
+fn record_projection(view: &namidb_storage::NodeView, keep: &BTreeSet<String>) {
+    let dropped = view
+        .properties
+        .keys()
+        .filter(|key| !keep.contains(*key))
+        .count();
+    crate::exec::graph_routes::record_projected_binding(dropped);
+}
+
+/// [`scan_node_for_id`] for one expansion endpoint, counted as a hydration.
+async fn expand_point_read(
+    snapshot: &Snapshot<'_>,
+    id: NodeId,
+) -> Result<Option<namidb_storage::NodeView>, ExecError> {
+    crate::exec::graph_routes::record_expand_hydration(1);
+    scan_node_for_id(snapshot, id).await
 }
 
 /// The row an OPTIONAL Expand emits for a seed with no match: the
@@ -12027,8 +13105,19 @@ async fn prefetch_seed_neighbours(
     memo_edges: &mut usize,
     max_memo_edges: usize,
     meter: &mut crate::exec::memory::GrowthMeter,
+    hubs: bool,
 ) -> Result<bool, ExecError> {
     use futures::stream::{self, StreamExt};
+    // With hubs in the edge type, fewer lists are in flight at once and the
+    // window stops reading ahead past an edge budget (the rest of its seeds
+    // read on demand, as without the read-ahead); the next window reads
+    // ahead again.
+    let (concurrency, window_budget) = if hubs {
+        (HUB_PREFETCH_CONCURRENCY, HUB_PREFETCH_WINDOW_EDGES)
+    } else {
+        (SEED_PREFETCH_CONCURRENCY, usize::MAX)
+    };
+    let mut window_edges = 0usize;
     let mut seen = std::collections::HashSet::new();
     let seeds: Vec<NodeId> = rows
         .iter()
@@ -12047,7 +13136,7 @@ async fn prefetch_seed_neighbours(
                 .await
                 .map(|edges| (id, edges))
         })
-        .buffered(SEED_PREFETCH_CONCURRENCY);
+        .buffered(concurrency);
     while let Some(read) = reads.next().await {
         crate::exec::limits::check_deadline()?;
         let (id, edges) = read?;
@@ -12058,14 +13147,54 @@ async fn prefetch_seed_neighbours(
             meter.add(estimate_edges_bytes(&edges))?;
         }
         *memo_edges += edges.len();
+        window_edges = window_edges.saturating_add(edges.len());
         memo.insert(id, Arc::new(edges));
+        if window_edges >= window_budget {
+            break;
+        }
     }
     Ok(true)
 }
 
+/// Partner lists in flight at once when the edge type holds hubs.
+const HUB_PREFETCH_CONCURRENCY: usize = 4;
+
+/// Edges one window reads ahead when the edge type holds hubs.
+const HUB_PREFETCH_WINDOW_EDGES: usize = 262_144;
+
 /// Endpoints resolved together for one seed window at most. Beyond it each
-/// seed resolves its own endpoints as before.
+/// seed resolves its own endpoints as before (the 3.5.4 window rule, kept
+/// with `NAMIDB_EXPAND_SUBWINDOWS=0`).
 const SEED_WINDOW_TARGETS_MAX: usize = 4_096;
+
+/// Endpoints of one sub-window when the hop only proves membership or
+/// existence (one bool per id).
+const SUBWINDOW_MEMBERSHIP_TARGETS: usize = 65_536;
+
+/// Endpoints of one sub-window when the hop hydrates them: the views are
+/// held until the sub-window's seeds are done, so this stays the 3.5.4
+/// window size.
+const SUBWINDOW_VIEW_TARGETS: usize = SEED_WINDOW_TARGETS_MAX;
+
+/// The endpoint batches of one seed window: consecutive groups of seeds
+/// (sub-windows) whose endpoints were resolved with one call each.
+pub(crate) struct WindowTargets {
+    subs: Vec<(std::collections::HashSet<NodeId>, ExpandTargets)>,
+    /// Seed id -> the sub-window that resolved its endpoints.
+    seed_sub: HashMap<NodeId, usize>,
+}
+
+impl WindowTargets {
+    /// The resolved endpoints for a row whose seed is `seed` and whose hop
+    /// reaches `targets`, when one sub-window covers them all.
+    fn for_seed(&self, seed: NodeId, targets: &[NodeId]) -> Option<&ExpandTargets> {
+        let (covered, resolved) = &self.subs[*self.seed_sub.get(&seed)?];
+        targets
+            .iter()
+            .all(|id| covered.contains(id))
+            .then_some(resolved)
+    }
+}
 
 /// Resolve the endpoints of a whole seed window of a single hop at once.
 ///
@@ -12073,12 +13202,19 @@ const SEED_WINDOW_TARGETS_MAX: usize = 4_096;
 /// seeds (every row of a ranked search joined to its parent, say) paid its
 /// label-membership proof or node hydration as a few dependent reads per
 /// seed. The window's partner lists are already memoised by
-/// [`prefetch_seed_neighbours`]; their union is resolved here in one call
-/// with the hop's own arguments. Every answer [`ExpandTargets`] gives is per
+/// [`prefetch_seed_neighbours`]; their union is resolved here with the
+/// hop's own arguments. Every answer [`ExpandTargets`] gives is per
 /// endpoint id, so each seed reads the shared result exactly as it would its
-/// own. Returns the ids covered with the result, or `None` when the window
-/// has fewer than two seeds or more than [`SEED_WINDOW_TARGETS_MAX`]
-/// endpoints.
+/// own.
+///
+/// The seeds are walked in order and cut into sub-windows whenever the
+/// union of their endpoints would pass the batch size
+/// ([`SUBWINDOW_MEMBERSHIP_TARGETS`] for an identity-only hop,
+/// [`SUBWINDOW_VIEW_TARGETS`] when the endpoints are hydrated), one call
+/// per sub-window. 3.5.4 gave up on the whole window past 4,096 endpoints,
+/// so a window of degree-14 seeds paid one call per seed. A seed whose own
+/// list does not fit, or that is not in the memo, resolves alone as before.
+/// Returns `None` when the window has fewer than two seeds.
 async fn window_expand_targets(
     rows: &[Row],
     source: &str,
@@ -12087,10 +13223,20 @@ async fn window_expand_targets(
     memo: &HashMap<NodeId, Arc<Vec<EdgeView>>>,
     target_labels: &[String],
     skip_target_materialize: bool,
-) -> Result<Option<(std::collections::HashSet<NodeId>, ExpandTargets)>, ExecError> {
+) -> Result<Option<WindowTargets>, ExecError> {
+    let sub_windows =
+        crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
+    let cap = if !sub_windows {
+        SEED_WINDOW_TARGETS_MAX
+    } else if skip_target_materialize {
+        SUBWINDOW_MEMBERSHIP_TARGETS
+    } else {
+        SUBWINDOW_VIEW_TARGETS
+    };
     let mut seeds = std::collections::HashSet::new();
-    let mut covered = std::collections::HashSet::new();
-    let mut targets = Vec::new();
+    // Sub-windows under construction: (covered, targets in order, seeds).
+    let mut groups: Vec<(std::collections::HashSet<NodeId>, Vec<NodeId>, Vec<NodeId>)> =
+        vec![Default::default()];
     for row in rows {
         let Some(RuntimeValue::Node(seed)) = row.get(source) else {
             continue;
@@ -12101,29 +13247,79 @@ async fn window_expand_targets(
         let Some(edges) = memo.get(&seed.id) else {
             continue;
         };
-        for edge in edges.iter() {
-            let target = partner_id(edge, direction, seed.id);
-            if covered.insert(target) {
-                if targets.len() == SEED_WINDOW_TARGETS_MAX {
-                    return Ok(None);
+        let mut fresh: Vec<NodeId> = Vec::new();
+        {
+            let (covered, _, _) = groups.last().expect("one group");
+            let mut local = std::collections::HashSet::new();
+            for edge in edges.iter() {
+                let target = partner_id(edge, direction, seed.id);
+                if !covered.contains(&target) && local.insert(target) {
+                    fresh.push(target);
                 }
-                targets.push(target);
             }
         }
+        let current_len = groups.last().map_or(0, |group| group.1.len());
+        if current_len + fresh.len() > cap {
+            if !sub_windows {
+                // 3.5.4: one window or none.
+                return Ok(None);
+            }
+            // Recompute against a new (empty) group: every partner is
+            // fresh there.
+            let mut local = std::collections::HashSet::new();
+            fresh = edges
+                .iter()
+                .map(|edge| partner_id(edge, direction, seed.id))
+                .filter(|target| local.insert(*target))
+                .collect();
+            // This seed's list alone is over the batch size: it resolves
+            // on its own, as before.
+            if fresh.len() > cap {
+                continue;
+            }
+            groups.push(Default::default());
+        }
+        let group = groups.last_mut().expect("one group");
+        for target in fresh {
+            group.0.insert(target);
+            group.1.push(target);
+        }
+        group.2.push(seed.id);
     }
-    if seeds.len() < 2 || targets.is_empty() {
+    if seeds.len() < 2 {
         return Ok(None);
     }
-    let resolved = prepare_expand_targets(
-        snapshot,
-        target_labels,
-        &targets,
-        skip_target_materialize,
-        true,
-        false,
-    )
-    .await?;
-    Ok(Some((covered, resolved)))
+    let mut out = WindowTargets {
+        subs: Vec::with_capacity(groups.len()),
+        seed_sub: HashMap::new(),
+    };
+    for (covered, targets, group_seeds) in groups {
+        if targets.is_empty() || group_seeds.is_empty() {
+            continue;
+        }
+        crate::exec::limits::check_deadline()?;
+        let resolved = prepare_expand_targets(
+            snapshot,
+            target_labels,
+            &targets,
+            skip_target_materialize,
+            true,
+            false,
+        )
+        .await?;
+        if sub_windows {
+            crate::exec::graph_routes::record_expand_subwindow();
+        }
+        let index = out.subs.len();
+        for seed in group_seeds {
+            out.seed_sub.insert(seed, index);
+        }
+        out.subs.push((covered, resolved));
+    }
+    if out.subs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 /// Estimated heap footprint of a memoised partner list, for the query's
@@ -12442,6 +13638,102 @@ pub(crate) enum ExpandTargets {
     /// Nothing prepared: each edge resolves its own endpoint, except the
     /// endpoints a single hop already proved lack the target label.
     Cold(std::collections::HashSet<NodeId>),
+    /// Identity-only route of a variable-length hop: per distinct endpoint,
+    /// whether it EXISTS (may be traversed through) and whether it is a
+    /// RESULT (carries every target label). Nothing is hydrated.
+    Traversal(HashMap<NodeId, (bool, bool)>),
+}
+
+/// [`prepare_expand_targets`] for an identity-only target of a
+/// variable-length hop: prove existence and the target labels from the
+/// label sidecars, falling back to one batched hydration when they decline.
+async fn traversal_targets(
+    snapshot: &Snapshot<'_>,
+    target_labels: &[String],
+    unique_targets: &[NodeId],
+) -> Result<ExpandTargets, ExecError> {
+    let hydrate_all = |views: Vec<Option<namidb_storage::NodeView>>| {
+        ExpandTargets::Traversal(
+            unique_targets
+                .iter()
+                .copied()
+                .zip(views)
+                .map(|(id, view)| {
+                    let exists = view.is_some();
+                    let is_result = view.is_some_and(|view| {
+                        target_labels
+                            .iter()
+                            .all(|label| view.labels.contains(label))
+                    });
+                    (id, (exists, is_result))
+                })
+                .collect(),
+        )
+    };
+    let members: Option<Vec<bool>> = if target_labels.is_empty() {
+        None
+    } else {
+        match snapshot
+            .try_batch_nodes_have_labels(target_labels, unique_targets)
+            .await?
+        {
+            Some(members) => Some(members),
+            None => {
+                crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
+                let views = snapshot.batch_lookup_nodes("", unique_targets).await?;
+                return Ok(hydrate_all(views));
+            }
+        }
+    };
+    if members
+        .as_ref()
+        .is_some_and(|members| members.len() != unique_targets.len())
+    {
+        return Err(ExecError::Runtime(
+            "batched endpoint membership returned a misaligned result".into(),
+        ));
+    }
+    // A member is a live node; only the others need an existence proof.
+    let unproved: Vec<NodeId> = match &members {
+        Some(members) => unique_targets
+            .iter()
+            .copied()
+            .zip(members.iter())
+            .filter(|(_, member)| !**member)
+            .map(|(id, _)| id)
+            .collect(),
+        None => unique_targets.to_vec(),
+    };
+    let present: Vec<bool> = match snapshot.try_batch_nodes_exist(&unproved).await? {
+        Some(present) if present.len() == unproved.len() => present,
+        Some(_) => {
+            return Err(ExecError::Runtime(
+                "batched endpoint existence returned a misaligned result".into(),
+            ))
+        }
+        None => {
+            crate::exec::graph_routes::record_expand_hydration(unproved.len());
+            snapshot
+                .batch_lookup_nodes("", &unproved)
+                .await?
+                .into_iter()
+                .map(|view| view.is_some())
+                .collect()
+        }
+    };
+    let mut state: HashMap<NodeId, (bool, bool)> = HashMap::with_capacity(unique_targets.len());
+    for (id, exists) in unproved.into_iter().zip(present) {
+        state.insert(id, (exists, exists && target_labels.is_empty()));
+    }
+    if let Some(members) = members {
+        for (id, member) in unique_targets.iter().copied().zip(members) {
+            if member {
+                state.insert(id, (true, true));
+            }
+        }
+    }
+    crate::exec::graph_routes::record_multihop_stub_level();
+    Ok(ExpandTargets::Traversal(state))
 }
 
 /// Upper bound on endpoint views held for one hop. Beyond it the batch is
@@ -12470,6 +13762,9 @@ pub(crate) async fn prepare_expand_targets(
             ExpandTargets::Cold(Default::default())
         });
     }
+    if skip_target_materialize && multi_hop {
+        return traversal_targets(snapshot, target_labels, unique_targets).await;
+    }
     if skip_target_materialize {
         // No labels to prove: prove EXISTENCE instead. A dangling edge must
         // not become a phantom row, and while Cypher can no longer create one
@@ -12487,6 +13782,7 @@ pub(crate) async fn prepare_expand_targets(
                 ));
             }
             // Fail-closed: hydrate and let the per-edge loop decide.
+            crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
             let views = snapshot.batch_lookup_nodes("", unique_targets).await?;
             return Ok(ExpandTargets::Membership(
                 unique_targets
@@ -12503,6 +13799,7 @@ pub(crate) async fn prepare_expand_targets(
             Some(matches) => matches,
             None => {
                 let label = target_labels.first().map_or("", String::as_str);
+                crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
                 snapshot
                     .batch_lookup_nodes(label, unique_targets)
                     .await?
@@ -12583,6 +13880,7 @@ pub(crate) async fn prepare_expand_targets(
             candidates = &members;
         }
     }
+    crate::exec::graph_routes::record_expand_hydration(candidates.len());
     if !views_usable || candidates.len() > expand_target_view_budget() {
         let _ = snapshot.batch_lookup_nodes(label, candidates).await?;
         return Ok(ExpandTargets::Cold(rejected));
@@ -12623,7 +13921,14 @@ fn should_skip_target_materialize(
         && (!routing.referenced_aliases.contains(target_alias)
             || routing.identity_only_aliases.contains(target_alias))
         && !routing.row_label_aliases.contains(target_alias)
-        && length.as_ref().is_none_or(|length| length.max == 1)
+        // 3.6: a variable-length target takes the stub too; its hops prove
+        // existence (to traverse) and the target labels (to emit) by id
+        // (`ExpandTargets::Traversal`). NAMIDB_EXPAND_MULTIHOP_STUB=0 keeps
+        // the 3.5.4 single-hop-only rule.
+        && (length.as_ref().is_none_or(|length| length.max == 1)
+            || crate::exec::graph_routes::enabled(
+                crate::exec::graph_routes::Switch::MultiHopStub,
+            ))
 }
 
 /// Aliases whose every reference reads only the node's identity.
@@ -15237,6 +16542,7 @@ fn execute_factor_operator<'a>(
                     execute_factor_inner_with_routing(input, snapshot, params, outer, routing)
                         .await?;
                 let alias_arc: Arc<str> = Arc::from(alias.as_str());
+                let keep = routing.target_projection(alias, None);
                 let mut out_leaves = Vec::new();
                 // We need a temporary materialised row per leaf to evaluate
                 // `id` (which is an Expression over bindings). Building
@@ -15262,7 +16568,7 @@ fn execute_factor_operator<'a>(
                     if let Some(view) = view {
                         let slot = Slot {
                             name: alias_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            value: projected_node(view, keep),
                         };
                         out_leaves.push(next_arena.push(leaf, vec![slot]));
                     }
@@ -15293,6 +16599,7 @@ fn execute_factor_operator<'a>(
                     execute_factor_inner_with_routing(input, snapshot, params, outer, routing)
                         .await?;
                 let alias_arc: Arc<str> = Arc::from(alias.as_str());
+                let keep = routing.target_projection(alias, None);
                 let mut out_leaves = Vec::new();
                 // Read before extending, so no arena copy (see NodeById).
                 let mut next_arena = input_set.arena;
@@ -15350,7 +16657,7 @@ fn execute_factor_operator<'a>(
                         for view in matches {
                             let slot = Slot {
                                 name: alias_arc.clone(),
-                                value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                value: projected_node(view, keep),
                             };
                             out_leaves.push(next_arena.push(leaf, vec![slot]));
                         }
@@ -15367,7 +16674,7 @@ fn execute_factor_operator<'a>(
                         {
                             let slot = Slot {
                                 name: alias_arc.clone(),
-                                value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                value: projected_node(view, keep),
                             };
                             out_leaves.push(next_arena.push(leaf, vec![slot]));
                         }
@@ -15377,7 +16684,7 @@ fn execute_factor_operator<'a>(
                     {
                         let slot = Slot {
                             name: alias_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            value: projected_node(view, keep),
                         };
                         out_leaves.push(next_arena.push(leaf, vec![slot]));
                     }
@@ -15447,7 +16754,7 @@ fn execute_factor_operator<'a>(
                     || (length.is_some() && rel_alias.is_some())
                 {
                     let rows = materialize_metered(input_set)?;
-                    let out = execute_expand(
+                    let out = execute_expand_projected(
                         rows,
                         source,
                         edge_type.as_deref(),
@@ -15466,6 +16773,8 @@ fn execute_factor_operator<'a>(
                         false,
                         None,
                         false,
+                        routing.target_projection(target_alias, path_binding.as_deref()),
+                        None,
                     )
                     .await?;
                     return Ok(FactorRowSet::from_flat(out));
@@ -15491,6 +16800,7 @@ fn execute_factor_operator<'a>(
                         length,
                         *back_reference,
                     ),
+                    routing.target_projection(target_alias, path_binding.as_deref()),
                 )
                 .await
             }
@@ -16139,6 +17449,7 @@ async fn execute_expand_factor(
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
+    projection: Option<&BTreeSet<String>>,
 ) -> Result<FactorRowSet, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand_factor");
     let edge_types = resolve_edge_types(snapshot, edge_type);
@@ -16363,13 +17674,17 @@ async fn execute_expand_factor(
                     let target_view_opt = if back_reference {
                         None
                     } else if skip_target_materialize {
-                        if !match &target_membership {
+                        match &target_membership {
                             ExpandTargets::Membership(membership) => {
-                                membership.get(&target_id).copied().unwrap_or(false)
+                                if !membership.get(&target_id).copied().unwrap_or(false) {
+                                    continue;
+                                }
                             }
-                            _ => false,
-                        } {
-                            continue;
+                            ExpandTargets::Traversal(state) => match state.get(&target_id) {
+                                Some((true, is_result)) => target_is_result = *is_result,
+                                _ => continue,
+                            },
+                            _ => continue,
                         }
                         None
                     } else if let ExpandTargets::Views(views, rejected) = &target_membership {
@@ -16454,7 +17769,7 @@ async fn execute_expand_factor(
                     if let Some(view) = target_view_opt {
                         slots.push(Slot {
                             name: target_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            value: projected_node(view, projection),
                         });
                     } else if skip_target_materialize && !back_reference {
                         // Membership/existence was proven in the batched
@@ -17399,6 +18714,11 @@ pub(crate) struct PlanRouting {
     /// joins, Expand, subqueries, writes) or under a root that returns
     /// whatever its rows bind.
     unwind_keep: HashMap<usize, BTreeSet<String>>,
+    /// Per node alias, the properties the statement reads (`None` = all),
+    /// from the projection-pushdown analysis
+    /// (`projection_pushdown::required_node_properties`). Expand targets and
+    /// id / property lookups bind only those.
+    node_projection: std::collections::BTreeMap<String, Option<BTreeSet<String>>>,
 }
 
 impl PlanRouting {
@@ -17418,6 +18738,13 @@ impl PlanRouting {
             transactional_property_reads: plan_requires_transactional_property_reads(plan),
             dead_unwind_sources: collect_dead_unwind_sources(plan),
             unwind_keep: collect_unwind_keep(plan),
+            node_projection: if crate::exec::graph_routes::enabled(
+                crate::exec::graph_routes::Switch::TargetProjection,
+            ) {
+                crate::optimize::projection_pushdown::required_node_properties(plan)
+            } else {
+                std::collections::BTreeMap::new()
+            },
         }
     }
 
@@ -17427,6 +18754,20 @@ impl PlanRouting {
             return None;
         }
         self.unwind_keep.get(&(plan as *const LogicalPlan as usize))
+    }
+
+    /// The properties to keep on a node bound to `alias`, or `None` to keep
+    /// all of them: a path binding owns whole nodes, and an alias the
+    /// analysis did not see, or saw used whole, keeps everything.
+    pub(crate) fn target_projection(
+        &self,
+        alias: &str,
+        path_binding: Option<&str>,
+    ) -> Option<&BTreeSet<String>> {
+        if path_binding.is_some() {
+            return None;
+        }
+        self.node_projection.get(alias)?.as_ref()
     }
 
     /// Whether the UNWIND over the bare variable `name` is its last reader
