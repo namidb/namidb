@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod row;
 pub mod show;
 pub mod text_scoring;
+pub mod traversal_work;
 pub mod value;
 pub mod walker;
 pub mod writer;

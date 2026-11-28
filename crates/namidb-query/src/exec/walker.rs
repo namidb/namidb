@@ -2576,13 +2576,36 @@ pub(crate) async fn execute_expand_projected(
     // read-ahead state stays bounded by the window whatever the input size;
     // see `prefetch_seed_neighbours` / `prefetch_exact_edges`.
     let mut exact_memo: HashMap<(NodeId, NodeId), Vec<EdgeView>> = HashMap::new();
-    let prefetch = cap.is_none() && shortest == crate::plan::ShortestMode::None && rows.len() > 1;
+    // 3.6 ftrav: under a pushed-down LIMIT the seeds were read one at a
+    // time (an adjacency read and an endpoint resolution per seed, so a
+    // LIMIT over a few hundred frontier nodes paid a few hundred dependent
+    // round trips). They are now read ahead too, in windows that start at
+    // one concurrent round of seeds and double, with the endpoints resolved
+    // per window up to a budget that also starts near the remaining LIMIT
+    // and doubles; the per-row loop and its emission order are unchanged.
+    let traversal_batch =
+        crate::exec::traversal_work::enabled(crate::exec::traversal_work::Switch::TraversalBatch);
+    let capped_read_ahead = traversal_batch
+        && cap.is_some()
+        && shortest == crate::plan::ShortestMode::None
+        && !back_reference
+        && rows.len() > 1;
+    let prefetch = (cap.is_none() && shortest == crate::plan::ShortestMode::None && rows.len() > 1)
+        || capped_read_ahead;
     let exact_prefetch = prefetch && back_reference && max == 1;
     let degree_bound = if prefetch && !exact_prefetch && !edge_types.is_empty() {
         persisted_degree_bound(snapshot, &edge_types, direction)
     } else {
         None
     };
+    // 3.6 ftrav: no persisted file of these edge types (every edge is in
+    // the memtable, e.g. just ingested): the adjacency is resident, but the
+    // endpoints were still resolved one seed at a time. Read the window
+    // ahead under the hub edge budget, so the endpoints batch.
+    let memtable_edges =
+        traversal_batch && prefetch && !exact_prefetch && !edge_types.is_empty() && degree_bound.is_none();
+    let mut capped_window = SEED_PREFETCH_CONCURRENCY;
+    let mut capped_target_budget = cap.map_or(0, |cap| cap.saturating_mul(4).max(512));
     // A hub anywhere in the edge type (3.5.4: no read-ahead at all, so every
     // seed also resolved its endpoints alone). With sub-windows on, the
     // window is still read ahead, fewer reads at a time and up to an edge
@@ -2591,8 +2614,9 @@ pub(crate) async fn execute_expand_projected(
         && max == 1
         && !back_reference
         && crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
-    let mut seed_prefetch = degree_bound.is_some()
-        && (degree_bound.is_some_and(|bound| bound <= SEED_PREFETCH_MAX_DEGREE) || hub_read_ahead);
+    let mut seed_prefetch = (degree_bound.is_some()
+        && (degree_bound.is_some_and(|bound| bound <= SEED_PREFETCH_MAX_DEGREE) || hub_read_ahead))
+        || memtable_edges;
     let mut prefetched_until = 0usize;
     // Accounts `out` and both memos: the neighbour memo can hold up to
     // NEIGHBOUR_MEMO_MAX_EDGES edges with their properties, which a query's
@@ -2608,9 +2632,12 @@ pub(crate) async fn execute_expand_projected(
             window_targets = None;
         }
         if row_index >= prefetched_until && (exact_prefetch || seed_prefetch) {
-            let window_end = row_index
-                .saturating_add(SEED_PREFETCH_WINDOW)
-                .min(rows.len());
+            let window_len = if cap.is_some() {
+                capped_window
+            } else {
+                SEED_PREFETCH_WINDOW
+            };
+            let mut window_end = row_index.saturating_add(window_len).min(rows.len());
             let window = &rows[row_index..window_end];
             if exact_prefetch {
                 // The previous window's probes are dropped with it.
@@ -2645,11 +2672,11 @@ pub(crate) async fn execute_expand_projected(
                     &mut neighbour_memo_edges,
                     NEIGHBOUR_MEMO_MAX_EDGES,
                     &mut meter,
-                    hub_read_ahead,
+                    hub_read_ahead || memtable_edges,
                 )
                 .await?;
                 if seed_prefetch && max == 1 && !back_reference {
-                    window_targets = window_expand_targets(
+                    let (targets, cut) = window_expand_targets(
                         window,
                         source,
                         direction,
@@ -2657,8 +2684,21 @@ pub(crate) async fn execute_expand_projected(
                         &neighbour_memo,
                         target_labels,
                         skip_target_materialize,
+                        cap.is_some().then_some(capped_target_budget),
                     )
                     .await?;
+                    window_targets = targets;
+                    // A capped window cut at its endpoint budget: the next
+                    // window starts at the first seed left out (at least one
+                    // seed further, which resolves its own endpoints).
+                    if let Some(cut) = cut {
+                        window_end = row_index.saturating_add(cut.max(1)).min(window_end);
+                    }
+                }
+                if cap.is_some() {
+                    crate::exec::traversal_work::record_capped_batched_window();
+                    capped_window = capped_window.saturating_mul(2).min(SEED_PREFETCH_WINDOW);
+                    capped_target_budget = capped_target_budget.saturating_mul(2);
                 }
             }
             prefetched_until = window_end;
@@ -2886,6 +2926,44 @@ pub(crate) async fn execute_expand_projected(
             // read, so no storage probe): over a hub's neighbourhood they
             // ran for seconds after a cancel.
             let mut probe = crate::exec::limits::DeadlineProbe::new();
+            // 3.6 ftrav: the frontier's adjacency was read one tail after
+            // the other (a two-hop neighbourhood with a few hundred
+            // frontier nodes paid a few hundred dependent round trips in the
+            // endpoint BFS of `RETURN DISTINCT` and under a LIMIT). Read the
+            // tails the memo lacks as one concurrent, type-major pass first;
+            // the loop below consumes them in frontier order as before.
+            let mut level_lists: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+            if traversal_batch && !(back_reference && max == 1) && frontier.len() > 1 {
+                let mut seen_tails = std::collections::HashSet::new();
+                let missing: Vec<NodeId> = frontier
+                    .iter()
+                    .map(|step| step.tail)
+                    .filter(|tail| !neighbour_memo.contains_key(tail) && seen_tails.insert(*tail))
+                    .collect();
+                if missing.len() > 1 {
+                    let lists = read_level_neighbours(
+                        snapshot,
+                        &edge_types,
+                        direction,
+                        &missing,
+                        edge_read_mode,
+                    )
+                    .await?;
+                    for (tail, list) in missing.into_iter().zip(lists) {
+                        let list = Arc::new(list);
+                        if neighbour_memo_edges.saturating_add(list.len()) <= NEIGHBOUR_MEMO_MAX_EDGES
+                        {
+                            if meter.active() {
+                                meter.add(estimate_edges_bytes(&list))?;
+                            }
+                            neighbour_memo_edges += list.len();
+                            neighbour_memo.insert(tail, list);
+                        } else {
+                            level_lists.insert(tail, list);
+                        }
+                    }
+                }
+            }
             for step in frontier.drain(..) {
                 probe.tick()?;
                 let neighbours: Arc<Vec<EdgeView>> = if back_reference && max == 1 {
@@ -2907,6 +2985,8 @@ pub(crate) async fn execute_expand_projected(
                         None => Vec::new(),
                     })
                 } else if let Some(hit) = neighbour_memo.get(&step.tail) {
+                    Arc::clone(hit)
+                } else if let Some(hit) = level_lists.get(&step.tail) {
                     Arc::clone(hit)
                 } else {
                     let fetched = Arc::new(
@@ -12987,6 +13067,7 @@ async fn read_level_neighbours(
 ) -> Result<Vec<Vec<EdgeView>>, ExecError> {
     use futures::stream::{self, StreamExt};
     let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); nodes.len()];
+    let concurrency = crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY);
     for edge_type in edge_types {
         let mut reads = stream::iter(nodes.iter().copied().enumerate())
             .map(|(index, node)| async move {
@@ -12994,7 +13075,7 @@ async fn read_level_neighbours(
                     .await
                     .map(|edges| (index, edges))
             })
-            .buffered(SEED_PREFETCH_CONCURRENCY);
+            .buffered(concurrency);
         while let Some(read) = reads.next().await {
             crate::exec::limits::check_deadline()?;
             let (index, edges) = read?;
@@ -13115,7 +13196,10 @@ async fn prefetch_seed_neighbours(
     let (concurrency, window_budget) = if hubs {
         (HUB_PREFETCH_CONCURRENCY, HUB_PREFETCH_WINDOW_EDGES)
     } else {
-        (SEED_PREFETCH_CONCURRENCY, usize::MAX)
+        (
+            crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY),
+            usize::MAX,
+        )
     };
     let mut window_edges = 0usize;
     let mut seen = std::collections::HashSet::new();
@@ -13223,7 +13307,8 @@ async fn window_expand_targets(
     memo: &HashMap<NodeId, Arc<Vec<EdgeView>>>,
     target_labels: &[String],
     skip_target_materialize: bool,
-) -> Result<Option<WindowTargets>, ExecError> {
+    target_budget: Option<usize>,
+) -> Result<(Option<WindowTargets>, Option<usize>), ExecError> {
     let sub_windows =
         crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
     let cap = if !sub_windows {
@@ -13237,7 +13322,12 @@ async fn window_expand_targets(
     // Sub-windows under construction: (covered, targets in order, seeds).
     let mut groups: Vec<(std::collections::HashSet<NodeId>, Vec<NodeId>, Vec<NodeId>)> =
         vec![Default::default()];
-    for row in rows {
+    // 3.6 ftrav: endpoints taken so far, against `target_budget` (a capped
+    // window). The window is cut before the row whose seed would pass the
+    // budget; the cut is returned so the caller starts its next window there.
+    let mut taken = 0usize;
+    let mut cut: Option<usize> = None;
+    for (row_index, row) in rows.iter().enumerate() {
         let Some(RuntimeValue::Node(seed)) = row.get(source) else {
             continue;
         };
@@ -13258,11 +13348,16 @@ async fn window_expand_targets(
                 }
             }
         }
+        if target_budget.is_some_and(|budget| taken.saturating_add(fresh.len()) > budget) {
+            seeds.remove(&seed.id);
+            cut = Some(row_index);
+            break;
+        }
         let current_len = groups.last().map_or(0, |group| group.1.len());
         if current_len + fresh.len() > cap {
             if !sub_windows {
                 // 3.5.4: one window or none.
-                return Ok(None);
+                return Ok((None, cut));
             }
             // Recompute against a new (empty) group: every partner is
             // fresh there.
@@ -13280,6 +13375,7 @@ async fn window_expand_targets(
             groups.push(Default::default());
         }
         let group = groups.last_mut().expect("one group");
+        taken = taken.saturating_add(fresh.len());
         for target in fresh {
             group.0.insert(target);
             group.1.push(target);
@@ -13287,7 +13383,7 @@ async fn window_expand_targets(
         group.2.push(seed.id);
     }
     if seeds.len() < 2 {
-        return Ok(None);
+        return Ok((None, cut));
     }
     let mut out = WindowTargets {
         subs: Vec::with_capacity(groups.len()),
@@ -13317,9 +13413,9 @@ async fn window_expand_targets(
         out.subs.push((covered, resolved));
     }
     if out.subs.is_empty() {
-        return Ok(None);
+        return Ok((None, cut));
     }
-    Ok(Some(out))
+    Ok((Some(out), cut))
 }
 
 /// Estimated heap footprint of a memoised partner list, for the query's
@@ -13465,20 +13561,19 @@ async fn neighbours_of(
             RelationshipDirection::Left => {
                 Ok(snapshot.in_edges_via_sst(edge_type, node).await?.edges)
             }
+            // A self-loop (src == dst == node) is in BOTH out and in edges;
+            // out_edges already yielded it, so `both_halves` drops it from the
+            // in half or an undirected match returns/counts it twice.
             RelationshipDirection::Both => {
-                let mut out = snapshot.out_edges_via_sst(edge_type, node).await?.edges;
-                // A self-loop (src == dst == node) is in BOTH out and in edges;
-                // out_edges already yielded it, so drop it from the in half or
-                // an undirected match returns/counts it twice.
-                out.extend(
-                    snapshot
-                        .in_edges_via_sst(edge_type, node)
-                        .await?
-                        .edges
-                        .into_iter()
-                        .filter(|e| e.src != e.dst),
-                );
-                Ok(out)
+                both_halves(
+                    async {
+                        Ok::<_, ExecError>(snapshot.out_edges_via_sst(edge_type, node).await?.edges)
+                    },
+                    async {
+                        Ok::<_, ExecError>(snapshot.in_edges_via_sst(edge_type, node).await?.edges)
+                    },
+                )
+                .await
             }
         };
     }
@@ -13491,16 +13586,11 @@ async fn neighbours_of(
                 identity_edges_via_sst(snapshot, edge_type, node, EdgeDirection::Inverse).await
             }
             RelationshipDirection::Both => {
-                let mut out =
-                    identity_edges_via_sst(snapshot, edge_type, node, EdgeDirection::Forward)
-                        .await?;
-                out.extend(
-                    identity_edges_via_sst(snapshot, edge_type, node, EdgeDirection::Inverse)
-                        .await?
-                        .into_iter()
-                        .filter(|edge| edge.src != edge.dst),
-                );
-                Ok(out)
+                both_halves(
+                    identity_edges_via_sst(snapshot, edge_type, node, EdgeDirection::Forward),
+                    identity_edges_via_sst(snapshot, edge_type, node, EdgeDirection::Inverse),
+                )
+                .await
             }
         };
     }
@@ -13517,24 +13607,52 @@ async fn neighbours_of(
             .edge_lookup_topology(edge_type, node, EdgeDirection::Inverse)
             .await?
             .edges),
+        // Self-loops are dropped from the in half — the forward half already
+        // yielded them (see the via_sst path above).
         RelationshipDirection::Both => {
-            let mut out = snapshot
-                .edge_lookup_topology(edge_type, node, EdgeDirection::Forward)
-                .await?
-                .edges;
-            // Drop self-loops from the in half — the forward half already
-            // yielded them (see the via_sst path above).
-            out.extend(
-                snapshot
-                    .edge_lookup_topology(edge_type, node, EdgeDirection::Inverse)
-                    .await?
-                    .edges
-                    .into_iter()
-                    .filter(|e| e.src != e.dst),
-            );
-            Ok(out)
+            both_halves(
+                async {
+                    Ok::<_, ExecError>(
+                        snapshot
+                            .edge_lookup_topology(edge_type, node, EdgeDirection::Forward)
+                            .await?
+                            .edges,
+                    )
+                },
+                async {
+                    Ok::<_, ExecError>(
+                        snapshot
+                            .edge_lookup_topology(edge_type, node, EdgeDirection::Inverse)
+                            .await?
+                            .edges,
+                    )
+                },
+            )
+            .await
         }
     }
+}
+
+// 3.6 ftrav
+/// An undirected adjacency read: the outgoing half, then the incoming half
+/// without self-loops (the outgoing half already holds them). The halves
+/// were read one after the other, two dependent round trips per node; they
+/// now run together (`NAMIDB_TRAVERSAL_BATCH=0` keeps them sequential). The
+/// result order is the same either way.
+async fn both_halves<O, I>(outgoing: O, incoming: I) -> Result<Vec<EdgeView>, ExecError>
+where
+    O: std::future::Future<Output = Result<Vec<EdgeView>, ExecError>>,
+    I: std::future::Future<Output = Result<Vec<EdgeView>, ExecError>>,
+{
+    let (mut out, incoming) =
+        if crate::exec::traversal_work::enabled(crate::exec::traversal_work::Switch::TraversalBatch) {
+            futures::try_join!(outgoing, incoming)?
+        } else {
+            let out = outgoing.await?;
+            (out, incoming.await?)
+        };
+    out.extend(incoming.into_iter().filter(|edge| edge.src != edge.dst));
+    Ok(out)
 }
 
 async fn identity_edges_via_sst(

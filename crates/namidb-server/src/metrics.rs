@@ -1369,6 +1369,8 @@ impl Metrics {
         render_search_build(&mut out);
         // 3.6 s
         render_storage_tier(&mut out);
+        // 3.6 ftrav
+        render_traversal_work(&mut out);
         out
     }
 }
@@ -2945,5 +2947,41 @@ mod tests {
         let s = sanitize_query(&long);
         assert!(s.ends_with("..."));
         assert!(s.len() <= 303);
+    }
+}
+
+// 3.6 ftrav
+/// Traversal-work route counters from [`namidb_query::exec::traversal_work`].
+fn render_traversal_work(out: &mut String) {
+    use std::fmt::Write as _;
+    let t = namidb_query::exec::traversal_work::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_traversal_route_total Traversal-work routes taken \
+         (capped_window: a seed window of a LIMIT-capped hop read ahead as one batch; \
+         page_late: a paged expansion that hydrated only its page; \
+         page_key_scan: endpoint sort keys of such a page read by a column-only label scan)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_traversal_route_total counter");
+    for (route, value) in [
+        ("capped_window", t.capped_batched_windows),
+        ("page_late", t.page_late),
+        ("page_key_scan", t.page_key_scans),
+    ] {
+        let _ = writeln!(out, "namidb_traversal_route_total{{route=\"{route}\"}} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_page_endpoint_rows_total Rows of late-materialised pages by what their \
+         endpoint cost (skipped: discarded by SKIP or the sort without being hydrated; \
+         hydrated: page endpoints hydrated; key_read: endpoints read for endpoint sort keys)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_page_endpoint_rows_total counter");
+    for (kind, value) in [
+        ("skipped", t.page_skipped_unhydrated),
+        ("hydrated", t.page_hydrated),
+        ("key_read", t.page_key_reads),
+    ] {
+        let _ = writeln!(out, "namidb_page_endpoint_rows_total{{kind=\"{kind}\"}} {value}");
     }
 }
