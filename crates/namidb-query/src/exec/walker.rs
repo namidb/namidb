@@ -24,6 +24,8 @@ use super::factor::{factorize_enabled, FactorArena, FactorIdx, FactorRowSet, Slo
 use super::leapfrog::{LeapfrogIntersect, SortedSliceIter};
 use super::row::Row;
 use super::value::{NodeValue, RelValue, RuntimeValue};
+
+pub mod node_similarity;
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection, SourceSpan};
 use crate::plan::logical::{
     AggregateExpr, EdgeConstraint, LogicalPlan, NodeBinding, OrderKey, ProjectionItem, RowCount,
@@ -3673,6 +3675,13 @@ async fn flat_call_procedure(
         )));
     }
 
+    // 3.6 ftxt: node similarity reads its own projection (source and
+    // neighbour labels instead of an induced label filter).
+    if matches!(name, "nodeSimilarity" | "node_similarity" | "nodesimilarity") {
+        return node_similarity::node_similarity_procedure(args, yield_items, snapshot, params)
+            .await;
+    }
+
     // Shared projection options ({labels, edge_types, direction}) restrict the
     // graph build. Each arm parses its own options BEFORE building the graph,
     // so a typo or an unknown procedure fails without a full-store scan.
@@ -3963,7 +3972,7 @@ async fn flat_call_procedure(
                 "unknown procedure `algo.{other}` (supported: algo.wcc, algo.scc, \
                  algo.pagerank, algo.degree, algo.triangle_count, \
                  algo.label_propagation, algo.louvain, algo.betweenness, \
-                 algo.shortest_path, algo.fastRP)"
+                 algo.shortest_path, algo.fastRP, algo.nodeSimilarity)"
             )));
         }
     };
