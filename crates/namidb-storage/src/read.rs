@@ -115,6 +115,10 @@ mod edge_scan_cursor;
 #[path = "overlap_prefix_read.rs"]
 mod overlap_prefix_read;
 pub use edge_scan_cursor::EdgeScanCursor;
+// 3.6 fd: batched identity-only incident-edge discovery for DELETE.
+#[path = "incident_batch_read.rs"]
+mod incident_batch_read;
+pub use incident_batch_read::{incident_batch_stats, IncidentBatchStats};
 pub use overlap_prefix_read::NodeScanCursor;
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 #[path = "search_lsm_read.rs"]
