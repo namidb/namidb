@@ -3221,6 +3221,14 @@ impl WriterSession {
         if_not_exists: bool,
     ) -> Result<u64> {
         self.fence.assert_alive(self.current.manifest.epoch)?;
+        let analyzer = desc.effective_analyzer();
+        if analyzer.is_language() && !crate::text::language_analyzers_enabled() {
+            return Err(Error::precondition(format!(
+                "the `{}` full-text analyzer is disabled on this server \
+                 (NAMIDB_TEXT_LANGUAGE_ANALYZERS=0); use 'folded' or 'exact'",
+                analyzer.as_str()
+            )));
+        }
         for existing in &self.current.manifest.text_indexes {
             if existing.name == desc.name {
                 // Idempotent no-op under `IF NOT EXISTS`, else an error.
@@ -3249,6 +3257,9 @@ impl WriterSession {
         next.search_index_builds
             .retain(|state| state.kind != SstKind::TextIndex || state.name != desc.name);
         next.text_indexes.push(desc);
+        // A language analyzer needs a 3.6 reader: raise the stamp in the same
+        // commit that makes the index visible.
+        crate::format::stamp_feature_formats(&mut next);
         let committed = self
             .manifest_store
             .commit(&self.fence, &self.current, next)

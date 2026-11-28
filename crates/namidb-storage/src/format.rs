@@ -13,6 +13,15 @@
 //! |--------|------------|--------------|
 //! | 1 | NamiDB 2.x | node SSTs keep every ad-hoc property, embeddings included, in the `__overflow_json` text column |
 //! | 2 | NamiDB 3.x | node SSTs carry numeric arrays and byte strings in `__binary_props`; exact node records are binary |
+//! | 3 | NamiDB 3.6 | a full-text index uses a language (stemming) analyzer; required only by a namespace that has created one |
+//!
+//! Format 3 is a **feature** format: this build still stamps every manifest
+//! with format 2 ([`STORAGE_FORMAT_VERSION`]) and raises a manifest to 3 only
+//! when it holds an index that needs it ([`stamp_feature_formats`]), so a
+//! namespace that never used the feature stays readable and writable by
+//! 3.5.x. A 3.5.x reader refuses a format-3 manifest with its
+//! `NewerStorageFormat` error. The raise is sticky: dropping the index later
+//! does not lower `min_reader_version` again.
 //!
 //! A manifest without a stamp was written by NamiDB 3.3.1 or older. Its
 //! format is inferred from the data it references (see
@@ -44,8 +53,16 @@ use crate::error::{Error, Result};
 use crate::manifest::{Manifest, SstKind};
 use crate::paths::NamespacePaths;
 
-/// The storage format this build writes, and the newest it can read.
+/// The storage format this build writes for a namespace that uses no
+/// feature format (see the table above).
 pub const STORAGE_FORMAT_VERSION: u32 = 2;
+
+/// The newest storage format this build reads and writes.
+pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 3;
+
+/// Format required by a namespace with a full-text index whose analyzer
+/// stems ([`crate::text::TextAnalyzer::is_language`]).
+pub const TEXT_LANGUAGE_ANALYZER_FORMAT: u32 = 3;
 
 /// The NamiDB 2.x format: embeddings and other numeric arrays inside the
 /// node SSTs' overflow JSON.
@@ -114,11 +131,11 @@ pub fn ensure_readable(manifest: &Manifest) -> Result<()> {
     let Some(format) = &manifest.storage_format else {
         return Ok(());
     };
-    if format.min_reader_version > STORAGE_FORMAT_VERSION {
+    if format.min_reader_version > NEWEST_STORAGE_FORMAT_VERSION {
         return Err(Error::NewerStorageFormat {
             found: format.version,
             required: format.min_reader_version,
-            supported: STORAGE_FORMAT_VERSION,
+            supported: NEWEST_STORAGE_FORMAT_VERSION,
             written_by: describe_writer(format),
             access: "read",
         });
@@ -132,16 +149,71 @@ pub fn ensure_writable(manifest: &Manifest) -> Result<()> {
     let Some(format) = &manifest.storage_format else {
         return Ok(());
     };
-    if format.min_writer_version > STORAGE_FORMAT_VERSION {
+    if format.min_writer_version > NEWEST_STORAGE_FORMAT_VERSION {
         return Err(Error::NewerStorageFormat {
             found: format.version,
             required: format.min_writer_version,
-            supported: STORAGE_FORMAT_VERSION,
+            supported: NEWEST_STORAGE_FORMAT_VERSION,
             written_by: describe_writer(format),
             access: "write",
         });
     }
     Ok(())
+}
+
+/// The feature format `manifest`'s contents need, or `0` when the base
+/// format covers them.
+pub fn required_feature_format(manifest: &Manifest) -> u32 {
+    if manifest
+        .text_indexes
+        .iter()
+        .any(|index| index.effective_analyzer().is_language())
+    {
+        TEXT_LANGUAGE_ANALYZER_FORMAT
+    } else {
+        0
+    }
+}
+
+/// Raise `manifest`'s stamp to the feature format its contents need, so a
+/// release that cannot serve them refuses the namespace instead of reading
+/// it wrongly. Readers and writers alike: an older writer would drop the
+/// fields it does not know when it rewrites the manifest.
+pub fn stamp_feature_formats(manifest: &mut Manifest) {
+    let required = required_feature_format(manifest);
+    if required == 0 {
+        return;
+    }
+    let stamp = manifest
+        .storage_format
+        .get_or_insert_with(StorageFormat::current);
+    stamp.version = stamp.version.max(required);
+    stamp.min_reader_version = stamp.min_reader_version.max(required);
+    stamp.min_writer_version = stamp.min_writer_version.max(required);
+}
+
+/// Refuse to write a manifest whose stamp does not cover its contents: a
+/// commit path that skipped [`stamp_feature_formats`] would publish data an
+/// older release reads wrongly.
+pub fn ensure_feature_formats_stamped(manifest: &Manifest) -> Result<()> {
+    let required = required_feature_format(manifest);
+    if required == 0 {
+        return Ok(());
+    }
+    let covered = manifest
+        .storage_format
+        .as_ref()
+        .is_some_and(|stamp| {
+            stamp.min_reader_version >= required && stamp.min_writer_version >= required
+        });
+    if covered {
+        Ok(())
+    } else {
+        Err(Error::invariant(format!(
+            "manifest v{} needs storage format {required} but its stamp does not require it",
+            manifest.version
+        )))
+    }
 }
 
 /// What a writer does when the namespace it opens holds older-format data
@@ -371,19 +443,19 @@ mod tests {
 
     #[test]
     fn successor_keeps_a_newer_writers_requirements() {
-        let prev = stamped(STORAGE_FORMAT_VERSION + 1, STORAGE_FORMAT_VERSION);
+        let prev = stamped(NEWEST_STORAGE_FORMAT_VERSION + 1, STORAGE_FORMAT_VERSION);
         let next = prev.next_version(Uuid::nil());
         let stamp = next.storage_format.unwrap();
         assert_eq!(stamp.version, STORAGE_FORMAT_VERSION);
-        assert_eq!(stamp.min_reader_version, STORAGE_FORMAT_VERSION + 1);
+        assert_eq!(stamp.min_reader_version, NEWEST_STORAGE_FORMAT_VERSION + 1);
         assert_eq!(stamp.min_writer_version, STORAGE_FORMAT_VERSION);
     }
 
     #[test]
     fn newer_reader_requirement_is_refused() {
         let err = ensure_readable(&stamped(
-            STORAGE_FORMAT_VERSION + 1,
-            STORAGE_FORMAT_VERSION + 1,
+            NEWEST_STORAGE_FORMAT_VERSION + 1,
+            NEWEST_STORAGE_FORMAT_VERSION + 1,
         ))
         .unwrap_err();
         let text = err.to_string();
@@ -397,7 +469,7 @@ mod tests {
 
     #[test]
     fn newer_writer_requirement_allows_reads_only() {
-        let m = stamped(STORAGE_FORMAT_VERSION, STORAGE_FORMAT_VERSION + 1);
+        let m = stamped(STORAGE_FORMAT_VERSION, NEWEST_STORAGE_FORMAT_VERSION + 1);
         ensure_readable(&m).unwrap();
         assert!(matches!(
             ensure_writable(&m),
@@ -664,9 +736,9 @@ mod tests {
             &store,
             &paths,
             StorageFormat {
-                version: STORAGE_FORMAT_VERSION + 1,
-                min_reader_version: STORAGE_FORMAT_VERSION + 1,
-                min_writer_version: STORAGE_FORMAT_VERSION + 1,
+                version: NEWEST_STORAGE_FORMAT_VERSION + 1,
+                min_reader_version: NEWEST_STORAGE_FORMAT_VERSION + 1,
+                min_writer_version: NEWEST_STORAGE_FORMAT_VERSION + 1,
                 written_by: "namidb 9.0.0".into(),
             },
         )
@@ -697,9 +769,9 @@ mod tests {
             &store,
             &paths,
             StorageFormat {
-                version: STORAGE_FORMAT_VERSION + 1,
+                version: NEWEST_STORAGE_FORMAT_VERSION + 1,
                 min_reader_version: STORAGE_FORMAT_VERSION,
-                min_writer_version: STORAGE_FORMAT_VERSION + 1,
+                min_writer_version: NEWEST_STORAGE_FORMAT_VERSION + 1,
                 written_by: "namidb 9.0.0".into(),
             },
         )

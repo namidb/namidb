@@ -141,7 +141,7 @@ impl Manifest {
     /// refreshed, and `writer_id` set to the caller-supplied id. Convenience
     /// helper for higher layers that mutate manifests.
     pub fn next_version(&self, writer_id: Uuid) -> Self {
-        Self {
+        let mut next = Self {
             version: self.version + 1,
             epoch: self.epoch,
             writer_id,
@@ -155,7 +155,9 @@ impl Manifest {
             search_index_builds: self.search_index_builds.clone(),
             search_lsm: self.search_lsm.clone(),
             storage_format: Some(StorageFormat::successor(self.storage_format.as_ref())),
-        }
+        };
+        crate::format::stamp_feature_formats(&mut next);
+        next
     }
 }
 
@@ -789,6 +791,7 @@ impl VectorIndexDescriptor {
 /// answers from the index when its `(label, properties)` match the request,
 /// falling back to a flat scan otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "TextIndexDescriptorWire", into = "TextIndexDescriptorWire")]
 pub struct TextIndexDescriptor {
     /// Index name (unique within the namespace).
     pub name: String,
@@ -803,8 +806,82 @@ pub struct TextIndexDescriptor {
     /// is rebuilt with the folded one in the background. Older releases ignore
     /// the field (and drop it when they rewrite the manifest, which turns the
     /// index back into a legacy one).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// A language analyzer is stored as `analyzer: "folded"` plus the new
+    /// `language` / `stopwords` fields (see [`TextIndexDescriptorWire`]), so
+    /// that a release without language analyzers can still parse the
+    /// manifest and refuse it by its storage-format stamp, never by a parse
+    /// error.
     pub analyzer: Option<TextAnalyzer>,
+}
+
+/// On-disk shape of a [`TextIndexDescriptor`].
+///
+/// `analyzer` only ever holds a value every 3.5.2+ release can parse
+/// (`exact` or `folded`); a stemming analyzer adds `language` (and
+/// `stopwords` when they are dropped), fields older releases ignore. Older
+/// releases never get to serve such an index: a manifest that has one
+/// carries a storage-format stamp they refuse
+/// ([`crate::format::TEXT_LANGUAGE_ANALYZER_FORMAT`]).
+#[derive(Serialize, Deserialize)]
+struct TextIndexDescriptorWire {
+    name: String,
+    label: String,
+    properties: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analyzer: Option<TextAnalyzer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<TextLanguage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopwords: bool,
+}
+
+/// The stemming language of a full-text index, as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TextLanguage {
+    Spanish,
+    English,
+}
+
+impl From<TextIndexDescriptorWire> for TextIndexDescriptor {
+    fn from(wire: TextIndexDescriptorWire) -> Self {
+        let analyzer = match wire.language {
+            Some(TextLanguage::Spanish) if wire.stopwords => Some(TextAnalyzer::SpanishStopwords),
+            Some(TextLanguage::Spanish) => Some(TextAnalyzer::Spanish),
+            Some(TextLanguage::English) if wire.stopwords => Some(TextAnalyzer::EnglishStopwords),
+            Some(TextLanguage::English) => Some(TextAnalyzer::English),
+            None => wire.analyzer,
+        };
+        Self {
+            name: wire.name,
+            label: wire.label,
+            properties: wire.properties,
+            analyzer,
+        }
+    }
+}
+
+impl From<TextIndexDescriptor> for TextIndexDescriptorWire {
+    fn from(descriptor: TextIndexDescriptor) -> Self {
+        let (analyzer, language) = match descriptor.analyzer {
+            Some(TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords) => {
+                (Some(TextAnalyzer::Folded), Some(TextLanguage::Spanish))
+            }
+            Some(TextAnalyzer::English | TextAnalyzer::EnglishStopwords) => {
+                (Some(TextAnalyzer::Folded), Some(TextLanguage::English))
+            }
+            other => (other, None),
+        };
+        Self {
+            name: descriptor.name,
+            label: descriptor.label,
+            properties: descriptor.properties,
+            analyzer,
+            language,
+            stopwords: descriptor.analyzer.is_some_and(TextAnalyzer::stopwords),
+        }
+    }
 }
 
 impl TextIndexDescriptor {
@@ -1308,6 +1385,7 @@ impl ManifestStore {
     ) -> Result<ManifestPointer> {
         fence.assert_alive(base.manifest.epoch)?;
         crate::format::ensure_writable(&base.manifest)?;
+        crate::format::ensure_feature_formats_stamped(new_manifest)?;
         if new_manifest.version != base.manifest.version + 1 {
             return Err(Error::invariant(format!(
                 "new manifest version {} must be {} (base + 1)",
@@ -2701,9 +2779,9 @@ mod tests {
         let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         let mut orphan = base.manifest.next_version(Uuid::now_v7());
         orphan.storage_format = Some(crate::format::StorageFormat {
-            version: crate::format::STORAGE_FORMAT_VERSION + 1,
-            min_reader_version: crate::format::STORAGE_FORMAT_VERSION + 1,
-            min_writer_version: crate::format::STORAGE_FORMAT_VERSION + 1,
+            version: crate::format::NEWEST_STORAGE_FORMAT_VERSION + 1,
+            min_reader_version: crate::format::NEWEST_STORAGE_FORMAT_VERSION + 1,
+            min_writer_version: crate::format::NEWEST_STORAGE_FORMAT_VERSION + 1,
             written_by: "namidb 9.0.0".into(),
         });
         let body_path = paths.manifest_version(orphan.version);
