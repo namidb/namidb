@@ -97,6 +97,11 @@ pub use ingest::{
     BackgroundFlushInstall, BuiltBackgroundFlush, CommitOutcome, HintedDdlOutcome,
     PropertyTypeHint, SessionCaches, StageMark, StagedValue, WriterSession,
 };
+// 3.6 fw1: commit pipeline and unique point seeds.
+pub use ingest::{
+    group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
+    records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
+};
 pub use janitor::{
     descriptor_object_paths, manifest_object_paths, sweep_orphans, sweep_orphans_with,
     JanitorReport, SweepOptions, DEFAULT_SUPERSEDED_MIN_AGE,

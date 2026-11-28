@@ -262,6 +262,11 @@ struct IndexState {
     /// into `undo` keeping the OLDEST first-touch entry per node, which
     /// preserves the pre-batch restore of a full [`discard`] later.
     request_undo: Option<HashMap<ConstraintId, ConstraintUndo>>,
+    /// 3.6 fw1 group-commit pipeline: the journal of a batch whose durable
+    /// commit is in flight. Rows staged after the seal journal into `undo`
+    /// as a newer layer, so discarding them restores the sealed batch's
+    /// state, and a failed in-flight commit restores both layers.
+    sealed_undo: Option<HashMap<ConstraintId, ConstraintUndo>>,
 }
 
 impl IndexState {
@@ -278,6 +283,7 @@ impl IndexState {
             maps,
             undo,
             request_undo,
+            ..
         } = self;
         (maps, request_undo.as_mut().unwrap_or(undo))
     }
@@ -685,6 +691,35 @@ impl UniqueConstraintIndex {
         // A dangling request scope is a caller bug, but its journal is
         // obsolete either way once the batch is durable.
         state.request_undo = None;
+        state.sealed_undo = None;
+    }
+
+    /// 3.6 fw1: the staged batch's durable commit starts. Its journal becomes
+    /// the sealed layer; rows staged from now on journal into a fresh layer.
+    pub(crate) fn seal_staged(&self) {
+        let mut state = self.state.lock().expect("unique index lock");
+        debug_assert!(state.request_undo.is_none(), "seal inside a request scope");
+        debug_assert!(state.sealed_undo.is_none(), "a sealed batch is already in flight");
+        let undo = std::mem::take(&mut state.undo);
+        state.sealed_undo = Some(undo);
+    }
+
+    /// 3.6 fw1: the sealed batch is durable; forget only its journal. Rows
+    /// staged after the seal keep theirs.
+    pub(crate) fn commit_sealed(&self) {
+        let mut state = self.state.lock().expect("unique index lock");
+        state.sealed_undo = None;
+    }
+
+    /// 3.6 fw1: the sealed batch's commit failed, so every staged row (the
+    /// sealed batch and everything staged after it) is dropped. Restore the
+    /// newest layer first, then the sealed one.
+    pub(crate) fn rollback_all(&self) {
+        self.rollback_staged();
+        let mut state = self.state.lock().expect("unique index lock");
+        if let Some(sealed) = state.sealed_undo.take() {
+            Self::restore(&mut state, sealed);
+        }
     }
 
     /// Open a group-commit request scope (RFC-034): staged maintenance
