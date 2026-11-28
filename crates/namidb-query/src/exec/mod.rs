@@ -20,6 +20,7 @@ pub mod text_scoring;
 pub mod value;
 pub mod walker;
 pub mod writer;
+pub(crate) mod write_preseed;
 
 pub use auto_index::{with_auto_index_hints, AutoIndexHints};
 pub use expr::{evaluate, EvalError, Params};

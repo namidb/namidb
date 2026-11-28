@@ -225,6 +225,12 @@ fn execute_write_inner_mode<'a>(
             // ─── Write operators ────────────────────────────────────
             LogicalPlan::Create { input, elements } => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
+                // 3.6 fw1: one batched unique-key seed for all rows (boxed:
+                // keeps this operator's future layout shallow).
+                Box::pin(crate::exec::write_preseed::preseed_create_unique_keys(
+                    elements, &rows, writer, params,
+                ))
+                .await?;
                 let mut out = if retain_output {
                     Vec::with_capacity(rows.len())
                 } else {

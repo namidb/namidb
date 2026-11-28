@@ -2525,10 +2525,12 @@ async fn string_unique_checks_probe_index_once_in_multi_label_deployment() {
     )
     .await;
     assert_eq!(outcome.nodes_created, 3);
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
-        "one populating scan for the whole statement, not one per row"
+    // 3.6: each single String key is seeded by a sidecar point probe, so
+    // the statement needs no populating scan at all (at most one with
+    // NAMIDB_UNIQUE_PROBE_POINT_SEED=0).
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
+        "at most one populating scan for the whole statement, not one per row"
     );
     assert!(
         writer.unique_index().probes() >= 3,
