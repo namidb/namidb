@@ -116,6 +116,10 @@ mod edge_scan_cursor;
 mod overlap_prefix_read;
 pub use edge_scan_cursor::EdgeScanCursor;
 pub use overlap_prefix_read::NodeScanCursor;
+// 3.6 fddl: live-count schema name listings (field item B4).
+#[path = "schema_listing.rs"]
+mod schema_listing;
+pub use schema_listing::{schema_listing_stats, ListedName, NameLiveness};
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 #[path = "search_lsm_read.rs"]
 mod search_lsm_read;
