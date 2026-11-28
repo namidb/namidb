@@ -29,7 +29,9 @@ use object_store::memory::InMemory;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct Pipeline;
@@ -89,7 +91,10 @@ fn record(i: usize, text_bytes: usize) -> NodeWriteRecord {
 }
 
 fn plan_of(cypher: &str) -> namidb_query::LogicalPlan {
-    optimize(lower(&parse(cypher).unwrap()).unwrap(), &StatsCatalog::empty())
+    optimize(
+        lower(&parse(cypher).unwrap()).unwrap(),
+        &StatsCatalog::empty(),
+    )
 }
 
 fn params() -> Params {
@@ -119,7 +124,9 @@ async fn seed(name: &str, docs: usize, text_bytes: usize) -> (WriterSession, Vec
     let mut ids = Vec::new();
     for i in 0..docs {
         let id = NodeId::new();
-        writer.upsert_node("Doc", id, &record(i, text_bytes)).unwrap();
+        writer
+            .upsert_node("Doc", id, &record(i, text_bytes))
+            .unwrap();
         ids.push(id);
         if i % 5 == 0 {
             writer
@@ -136,7 +143,9 @@ async fn churn(writer: &mut WriterSession, ids: &[NodeId], flush: bool) {
     for (n, id) in ids.iter().enumerate().step_by(9) {
         match n % 3 {
             0 => {
-                writer.upsert_node("Doc", *id, &record(n + 1000, 0)).unwrap();
+                writer
+                    .upsert_node("Doc", *id, &record(n + 1000, 0))
+                    .unwrap();
             }
             1 => {
                 writer.tombstone_node("Doc", *id).unwrap();
@@ -235,7 +244,10 @@ async fn row_cap_and_deadline_hold() {
         let err = execute_with_limits(&plan, &writer.snapshot(), &Params::new(), None, Some(100))
             .await
             .unwrap_err();
-        assert!(matches!(err, ExecError::RowCap(100)), "pipeline={on}: {err:?}");
+        assert!(
+            matches!(err, ExecError::RowCap(100)),
+            "pipeline={on}: {err:?}"
+        );
         let err = execute_with_limits(
             &plan,
             &writer.snapshot(),
@@ -263,9 +275,12 @@ async fn with_over_wide_nodes_streams_under_a_small_budget() {
     };
     let _p = Pipeline::set(true);
     let budget = Arc::new(QueryMemoryBudget::new(4 * 1024 * 1024));
-    let got = with_query_memory(Some(Arc::clone(&budget)), execute(&plan, &snap, &Params::new()))
-        .await
-        .expect("the fused fold answers under a 4 MiB budget");
+    let got = with_query_memory(
+        Some(Arc::clone(&budget)),
+        execute(&plan, &snap, &Params::new()),
+    )
+    .await
+    .expect("the fused fold answers under a 4 MiB budget");
     assert_eq!(got, want);
     assert!(
         budget.peak_bytes() < 1024 * 1024,

@@ -877,11 +877,10 @@ fn execute_operator<'a>(
                 if !keys.is_empty() && limit != u64::MAX {
                     // The indexed prefix returns the window itself, ordered
                     // and with SKIP applied.
-                    if let Some(rows) =
-                        try_indexed_ordered_node_prefix(
+                    if let Some(rows) = try_indexed_ordered_node_prefix(
                         input, keys, snapshot, params, skip, limit, routing,
                     )
-                            .await?
+                    .await?
                     {
                         return Ok(rows);
                     }
@@ -12060,7 +12059,8 @@ async fn try_indexed_ordered_node_prefix(
         }
         let mut node = NodeValue::from(view);
         if let Some(cols) = projection {
-            node.properties.retain(|key, _| cols.iter().any(|col| col == key));
+            node.properties
+                .retain(|key, _| cols.iter().any(|col| col == key));
         }
         rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
     }
@@ -12083,7 +12083,11 @@ fn tighten_keyset_range(
         BinaryOp::Le => (false, true),
         _ => return false,
     };
-    let slot = if lower { &mut range.lower } else { &mut range.upper };
+    let slot = if lower {
+        &mut range.lower
+    } else {
+        &mut range.upper
+    };
     let tighter = match slot.as_ref() {
         None => true,
         Some((current, current_inclusive)) => {
@@ -12744,7 +12748,10 @@ impl StreamAcc {
                 seen: seen(true),
                 sum: SumState::default(),
             },
-            AggregateExpr::Count { distinct: true, .. } => StreamAcc::CountDistinct {
+            AggregateExpr::Count {
+                distinct: true,
+                arg: Some(_),
+            } => StreamAcc::CountDistinct {
                 n: 0,
                 seen: BTreeSet::new(),
             },
@@ -12825,10 +12832,7 @@ impl StreamAcc {
                     }
                 }
             }
-            (
-                StreamAcc::CountDistinct { n, seen },
-                AggregateExpr::Count { arg: Some(e), .. },
-            ) => {
+            (StreamAcc::CountDistinct { n, seen }, AggregateExpr::Count { arg: Some(e), .. }) => {
                 let v = evaluate_agg_arg(e, row, params)?;
                 if !v.is_null() {
                     let fp = fingerprint_value(&v);
@@ -14547,11 +14551,10 @@ fn execute_factor_operator<'a>(
                 let limit = resolve_row_count(limit, params, "LIMIT")?;
                 if !keys.is_empty() && limit != u64::MAX {
                     // Same windowed indexed prefix as the flat TopN arm.
-                    if let Some(rows) =
-                        try_indexed_ordered_node_prefix(
+                    if let Some(rows) = try_indexed_ordered_node_prefix(
                         input, keys, snapshot, params, skip, limit, routing,
                     )
-                            .await?
+                    .await?
                     {
                         return Ok(FactorRowSet::from_flat(rows));
                     }
@@ -16352,8 +16355,7 @@ impl PlanRouting {
         if self.unwind_keep.is_empty() {
             return None;
         }
-        self.unwind_keep
-            .get(&(plan as *const LogicalPlan as usize))
+        self.unwind_keep.get(&(plan as *const LogicalPlan as usize))
     }
 
     /// Whether the UNWIND over the bare variable `name` is its last reader

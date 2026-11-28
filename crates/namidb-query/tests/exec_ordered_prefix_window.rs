@@ -36,7 +36,9 @@ use namidb_query::{
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn paths(name: &str) -> NamespacePaths {
@@ -82,7 +84,10 @@ fn record(id: Option<&str>, k: i64, text_bytes: usize) -> NodeWriteRecord {
 }
 
 fn plan_of(cypher: &str) -> namidb_query::LogicalPlan {
-    optimize(lower(&parse(cypher).unwrap()).unwrap(), &StatsCatalog::empty())
+    optimize(
+        lower(&parse(cypher).unwrap()).unwrap(),
+        &StatsCatalog::empty(),
+    )
 }
 
 async fn rows(writer: &WriterSession, cypher: &str) -> Vec<namidb_query::Row> {
@@ -205,7 +210,17 @@ async fn doc_count(writer: &WriterSession) -> usize {
 async fn assert_modes_agree(writer: &WriterSession, state: &str) {
     let snap = writer.snapshot();
     let total = doc_count(writer).await;
-    for bound in [1, 10, 255, 256, 257, 600, total.saturating_sub(1), total, total + 5] {
+    for bound in [
+        1,
+        10,
+        255,
+        256,
+        257,
+        600,
+        total.saturating_sub(1),
+        total,
+        total + 5,
+    ] {
         let legacy = snap
             .ordered_node_entries_by_string_property("Doc", "id", bound, OrderedPrefixMode::Legacy)
             .await
@@ -229,7 +244,16 @@ async fn assert_modes_agree(writer: &WriterSession, state: &str) {
 /// path at every SKIP edge, for key-only, mixed and full-node projections.
 async fn assert_windows_match_scan(writer: &WriterSession, state: &str) {
     let total = doc_count(writer).await;
-    for skip in [0, 1, 255, 256, 257, total.saturating_sub(1), total, total + 5] {
+    for skip in [
+        0,
+        1,
+        255,
+        256,
+        257,
+        total.saturating_sub(1),
+        total,
+        total + 5,
+    ] {
         for limit in [0usize, 1, 10] {
             for (indexed, scan, col) in [
                 (
@@ -427,24 +451,14 @@ async fn deep_skip_fits_a_small_budget() {
     // The 3.5.4 merge charges every hydrated candidate and fails.
     let legacy = with_query_memory(
         Some(Arc::new(QueryMemoryBudget::new(4 * 1024 * 1024))),
-        snap.ordered_node_entries_by_string_property(
-            "Doc",
-            "id",
-            5510,
-            OrderedPrefixMode::Legacy,
-        ),
+        snap.ordered_node_entries_by_string_property("Doc", "id", 5510, OrderedPrefixMode::Legacy),
     )
     .await;
     assert!(legacy.is_err(), "the retaining merge exceeds the budget");
     // The non-retaining hydration fits.
     let hydrate = with_query_memory(
         Some(Arc::new(QueryMemoryBudget::new(4 * 1024 * 1024))),
-        snap.ordered_node_entries_by_string_property(
-            "Doc",
-            "id",
-            5510,
-            OrderedPrefixMode::Hydrate,
-        ),
+        snap.ordered_node_entries_by_string_property("Doc", "id", 5510, OrderedPrefixMode::Hydrate),
     )
     .await
     .unwrap()
@@ -480,7 +494,11 @@ async fn overlap_cost_switch_declines_to_the_exact_scan() {
     let (mut writer, ids) = seed("r-ordered-cost", 5000, 0).await;
     for (n, id) in ids.iter().enumerate() {
         writer
-            .upsert_node("Doc", *id, &record(Some(&format!("doc-{n:05}")), n as i64, 0))
+            .upsert_node(
+                "Doc",
+                *id,
+                &record(Some(&format!("doc-{n:05}")), n as i64, 0),
+            )
             .unwrap();
     }
     writer.commit_batch().await.unwrap();
@@ -490,7 +508,10 @@ async fn overlap_cost_switch_declines_to_the_exact_scan() {
         .ordered_node_entries_by_string_property("Doc", "id", 4990, OrderedPrefixMode::Light)
         .await
         .unwrap();
-    assert!(light.is_none(), "past the hydration budget the prefix declines");
+    assert!(
+        light.is_none(),
+        "past the hydration budget the prefix declines"
+    );
     assert!(ordered(OrderedPrefixRoute::CostDeclined) > declined);
     let got = rows(
         &writer,

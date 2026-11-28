@@ -4877,7 +4877,12 @@ mod tests {
     async fn ordered_prefix_from_key_seeks_and_reports_the_unread_suffix() {
         // Multi-id postings so a cut can land inside one.
         let index: BTreeMap<String, Vec<[u8; 16]>> = (0..50_000u128)
-            .map(|n| (format!("k-{n:08}"), (0..(n % 3 + 1)).map(|m| id(n * 4 + m)).collect()))
+            .map(|n| {
+                (
+                    format!("k-{n:08}"),
+                    (0..(n % 3 + 1)).map(|m| id(n * 4 + m)).collect(),
+                )
+            })
             .collect();
         let body = build_equality(&index).unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

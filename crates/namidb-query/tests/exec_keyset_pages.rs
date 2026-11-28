@@ -23,13 +23,17 @@ use namidb_query::{
     execute, execute_factor_path, lower, optimize, parse, Params, Row, RuntimeValue, StatsCatalog,
 };
 use namidb_storage::row_route::{ordered, OrderedPrefixRoute};
-use namidb_storage::{NamespacePaths, NodeWriteRecord, OrderedKeyRange, OrderedPrefixMode, WriterSession};
+use namidb_storage::{
+    NamespacePaths, NodeWriteRecord, OrderedKeyRange, OrderedPrefixMode, WriterSession,
+};
 use object_store::memory::InMemory;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Flips both 3.6 routes for the calling thread; restores on drop.
@@ -85,7 +89,10 @@ fn record(id: Option<&str>, k: i64) -> NodeWriteRecord {
 }
 
 fn plan_of(cypher: &str) -> namidb_query::LogicalPlan {
-    optimize(lower(&parse(cypher).unwrap()).unwrap(), &StatsCatalog::empty())
+    optimize(
+        lower(&parse(cypher).unwrap()).unwrap(),
+        &StatsCatalog::empty(),
+    )
 }
 
 async fn run(
@@ -136,7 +143,11 @@ async fn seed(name: &str, docs: usize) -> (WriterSession, Vec<NodeId>) {
         ids.push(id);
         if i % 4 == 0 {
             writer
-                .upsert_node("Item", NodeId::new(), &record(Some(&format!("doc-{i:05}~")), 0))
+                .upsert_node(
+                    "Item",
+                    NodeId::new(),
+                    &record(Some(&format!("doc-{i:05}~")), 0),
+                )
                 .unwrap();
         }
     }
@@ -167,7 +178,11 @@ async fn churn(writer: &mut WriterSession, ids: &[NodeId], flush: bool, salt: us
             }
             _ => {
                 writer
-                    .upsert_node("Doc", NodeId::new(), &record(Some(&format!("doc-{n:05}+{salt}")), 3))
+                    .upsert_node(
+                        "Doc",
+                        NodeId::new(),
+                        &record(Some(&format!("doc-{n:05}+{salt}")), 3),
+                    )
                     .unwrap();
             }
         }
@@ -241,7 +256,8 @@ async fn assert_keyset_matches(writer: &WriterSession, state: &str) {
                 run(writer, &query, &params, factor).await
             };
             assert_eq!(
-                got, want,
+                got,
+                want,
                 "{state} factor={factor}: {query} with {:?}",
                 params.get("last")
             );
@@ -369,7 +385,11 @@ async fn storage_range_equals_the_filtered_prefix() {
                     .await
                     .unwrap();
                 let Some(got) = got else {
-                    assert_eq!(mode, OrderedPrefixMode::Light, "only the cost switch declines");
+                    assert_eq!(
+                        mode,
+                        OrderedPrefixMode::Light,
+                        "only the cost switch declines"
+                    );
                     continue;
                 };
                 let expect: Vec<_> = want.iter().take(limit).cloned().collect();

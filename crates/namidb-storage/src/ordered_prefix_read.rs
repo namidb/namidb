@@ -34,8 +34,8 @@ use namidb_core::{NodeId, Value};
 
 use super::{
     batch_lookup_chunk_size, node_sst_can_contain_label, optional_accelerator_fallback,
-    ordered_prefix_initial_capacity, string_property_sidecar, NodeView,
-    OrderedStringPostingCursor, Snapshot, StringPropertySidecar,
+    ordered_prefix_initial_capacity, string_property_sidecar, NodeView, OrderedStringPostingCursor,
+    Snapshot, StringPropertySidecar,
 };
 use crate::cache::{EqualityPropertySidecar, UniquePropertySidecar};
 use crate::error::Result;
@@ -353,8 +353,7 @@ impl Snapshot<'_> {
         prefix_target: usize,
         lower: Option<&str>,
     ) -> Result<Option<(Vec<PassSource>, bool)>> {
-        let mut sources =
-            Vec::with_capacity(sidecars.unique.len() + sidecars.equality.len() + 1);
+        let mut sources = Vec::with_capacity(sidecars.unique.len() + sidecars.equality.len() + 1);
         let mut truncated_source_without_cursor = false;
         for (idx, sidecar) in &sidecars.unique {
             let cursor = match lower {
@@ -399,7 +398,9 @@ impl Snapshot<'_> {
             };
             let cursor = match lower {
                 Some(lower) => OrderedStringPostingCursor::new_equality_from(map, truncated, lower),
-                None => OrderedStringPostingCursor::new_equality(map, sidecar.key_encoding, truncated),
+                None => {
+                    OrderedStringPostingCursor::new_equality(map, sidecar.key_encoding, truncated)
+                }
             };
             if let Some(cursor) = cursor {
                 sources.push(PassSource {
@@ -556,7 +557,12 @@ impl Snapshot<'_> {
                 }
             }
         }
-        let label_id = self.manifest.manifest.label_dict.id(label).map(|id| id.get());
+        let label_id = self
+            .manifest
+            .manifest
+            .label_dict
+            .id(label)
+            .map(|id| id.get());
         let mut proven = 0usize;
         for (source, positions) in by_source {
             if positions.is_empty() {
@@ -612,8 +618,8 @@ impl Snapshot<'_> {
         // twice and none can be stale, so nothing needs remembering.
         let disjoint = self.disjoint_node_descriptors().is_some() && sidecars.memtable.is_none();
         let budget = light.then(|| {
-            let population = usize::try_from(self.label_population_estimate(label))
-                .unwrap_or(usize::MAX);
+            let population =
+                usize::try_from(self.label_population_estimate(label)).unwrap_or(usize::MAX);
             (population / 8).max(MIN_ORDERED_PREFIX_HYDRATIONS)
         });
         if let Some(budget) = budget {
@@ -630,8 +636,8 @@ impl Snapshot<'_> {
         let mut prefix_target = limit;
         loop {
             pass = pass.wrapping_add(1);
-            let Some((mut sources, truncated_source_without_cursor)) =
-                self.ordered_prefix_pass_sources(
+            let Some((mut sources, truncated_source_without_cursor)) = self
+                .ordered_prefix_pass_sources(
                     sidecars,
                     prefix_target,
                     range.and_then(|range| range.lower.as_ref().map(|(lower, _)| lower.as_str())),
@@ -655,7 +661,10 @@ impl Snapshot<'_> {
                         .iter()
                         .enumerate()
                         .filter_map(|(source, input)| {
-                            input.cursor.current().map(|(value, id)| (source, value, id))
+                            input
+                                .cursor
+                                .current()
+                                .map(|(value, id)| (source, value, id))
                         })
                         .min_by(|(_, av, aid), (_, bv, bid)| av.cmp(bv).then(aid.cmp(bid)))
                         .map(|(source, value, id)| (source, value.to_string(), id));
@@ -729,8 +738,10 @@ impl Snapshot<'_> {
                         t.record_ordered_prefix_confirmation_candidates(undecided.len())
                     });
                     record_ordered(OrderedPrefixRoute::Hydrated, undecided.len());
-                    let ids: Vec<NodeId> =
-                        undecided.iter().map(|position| window[*position].id).collect();
+                    let ids: Vec<NodeId> = undecided
+                        .iter()
+                        .map(|position| window[*position].id)
+                        .collect();
                     let views = self.ordered_prefix_hydrate(label, &ids).await?;
                     for (position, view) in undecided.into_iter().zip(views) {
                         let candidate = &mut window[position];
@@ -867,8 +878,9 @@ impl Snapshot<'_> {
         // the final pass dominates the geometric series.
         let mut prefix_target = limit;
         loop {
-            let Some((mut sources, truncated_source_without_cursor)) =
-                self.ordered_prefix_pass_sources(sidecars, prefix_target, None).await?
+            let Some((mut sources, truncated_source_without_cursor)) = self
+                .ordered_prefix_pass_sources(sidecars, prefix_target, None)
+                .await?
             else {
                 return Ok(None);
             };
@@ -993,6 +1005,9 @@ mod tests {
             OrderedPrefixMode::parse(Some("legacy")),
             OrderedPrefixMode::Legacy
         );
-        assert_eq!(OrderedPrefixMode::parse(Some("0")), OrderedPrefixMode::Legacy);
+        assert_eq!(
+            OrderedPrefixMode::parse(Some("0")),
+            OrderedPrefixMode::Legacy
+        );
     }
 }

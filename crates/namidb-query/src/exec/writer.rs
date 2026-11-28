@@ -443,8 +443,10 @@ fn execute_write_inner_mode<'a>(
                 // unchanged so any following clause keeps the same cardinality.
                 if retain_output {
                     for row in &rows {
-                        execute_foreach_row(variable, list, body, scope, row, writer, params, outcome)
-                            .await?;
+                        execute_foreach_row(
+                            variable, list, body, scope, row, writer, params, outcome,
+                        )
+                        .await?;
                     }
                     Ok(rows)
                 } else {
@@ -452,8 +454,10 @@ fn execute_write_inner_mode<'a>(
                     // time. This releases wide UNWIND bindings (notably
                     // embeddings) as soon as their side effects complete.
                     for row in rows {
-                        execute_foreach_row(variable, list, body, scope, &row, writer, params, outcome)
-                            .await?;
+                        execute_foreach_row(
+                            variable, list, body, scope, &row, writer, params, outcome,
+                        )
+                        .await?;
                     }
                     Ok(Vec::new())
                 }
@@ -1995,14 +1999,18 @@ fn exec_foreach_body_mode<'a>(
                 let scope = scope.as_deref();
                 if retain_output {
                     for row in &rows {
-                        execute_foreach_row(variable, list, body, scope, row, writer, params, outcome)
-                            .await?;
+                        execute_foreach_row(
+                            variable, list, body, scope, row, writer, params, outcome,
+                        )
+                        .await?;
                     }
                     Ok(rows)
                 } else {
                     for row in rows {
-                        execute_foreach_row(variable, list, body, scope, &row, writer, params, outcome)
-                            .await?;
+                        execute_foreach_row(
+                            variable, list, body, scope, &row, writer, params, outcome,
+                        )
+                        .await?;
                     }
                     Ok(Vec::new())
                 }

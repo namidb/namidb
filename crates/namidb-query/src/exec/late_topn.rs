@@ -374,7 +374,8 @@ pub(crate) async fn try_late_hydrated_topn(
                 return Ok(None);
             };
             if let Some(cols) = projection {
-                node.properties.retain(|key, _| cols.iter().any(|col| col == key));
+                node.properties
+                    .retain(|key, _| cols.iter().any(|col| col == key));
             }
             rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
         }
@@ -389,7 +390,8 @@ pub(crate) async fn try_late_hydrated_topn(
             };
             let mut node = NodeValue::from(view);
             if let Some(cols) = projection {
-                node.properties.retain(|key, _| cols.iter().any(|col| col == key));
+                node.properties
+                    .retain(|key, _| cols.iter().any(|col| col == key));
             }
             rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
         }

@@ -170,7 +170,10 @@ async fn budget_estimate_is_conservative_and_bounds_the_real_heap() {
     .await;
     assert_eq!(rows.unwrap(), 1);
     eprintln!("fused nested count: real heap peak {real_peak} B");
-    assert!(real_peak < 4 * MIB, "fused nested count peaked at {real_peak} B");
+    assert!(
+        real_peak < 4 * MIB,
+        "fused nested count peaked at {real_peak} B"
+    );
 
     // 4. ... and its estimate stays conservative for a query that fits.
     let budget = Arc::new(QueryMemoryBudget::new(1024 * MIB));

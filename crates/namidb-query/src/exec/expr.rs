@@ -1762,10 +1762,7 @@ fn loop_scope(row: &Row, body: &[&Expression], pipeline: bool) -> Row {
         return row.clone();
     }
     let mut names = Vec::new();
-    if !body
-        .iter()
-        .all(|expr| collect_free_names(expr, &mut names))
-    {
+    if !body.iter().all(|expr| collect_free_names(expr, &mut names)) {
         return row.clone();
     }
     let mut local = Row::new();
@@ -1822,11 +1819,15 @@ pub(crate) fn collect_free_names<'e>(expr: &'e Expression, out: &mut Vec<&'e str
             branches,
             otherwise,
         } => {
-            scrutinee.as_deref().is_none_or(|e| collect_free_names(e, out))
+            scrutinee
+                .as_deref()
+                .is_none_or(|e| collect_free_names(e, out))
                 && branches
                     .iter()
                     .all(|b| collect_free_names(&b.when, out) && collect_free_names(&b.then, out))
-                && otherwise.as_deref().is_none_or(|e| collect_free_names(e, out))
+                && otherwise
+                    .as_deref()
+                    .is_none_or(|e| collect_free_names(e, out))
         }
         ExpressionKind::List(items) => items.iter().all(|e| collect_free_names(e, out)),
         ExpressionKind::Map(map) => map.entries.iter().all(|(_, v)| collect_free_names(v, out)),
@@ -1840,8 +1841,14 @@ pub(crate) fn collect_free_names<'e>(expr: &'e Expression, out: &mut Vec<&'e str
         }
         ExpressionKind::ListComprehension(lc) => {
             collect_free_names(&lc.list, out)
-                && lc.predicate.as_ref().is_none_or(|p| collect_free_names(p, out))
-                && lc.projection.as_ref().is_none_or(|p| collect_free_names(p, out))
+                && lc
+                    .predicate
+                    .as_ref()
+                    .is_none_or(|p| collect_free_names(p, out))
+                && lc
+                    .projection
+                    .as_ref()
+                    .is_none_or(|p| collect_free_names(p, out))
         }
         ExpressionKind::Exists(_)
         | ExpressionKind::ExistsSubquery(_)

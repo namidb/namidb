@@ -18,8 +18,7 @@ use namidb_core::id::NamespaceId;
 use namidb_query::exec::pipeline::set_row_pipeline_for_tests;
 use namidb_query::{
     execute_factor_path, execute_with_limits, execute_write, lower, optimize, parse,
-    result_columns, with_query_memory, Params, QueryMemoryBudget, Row, RuntimeValue,
-    StatsCatalog,
+    result_columns, with_query_memory, Params, QueryMemoryBudget, Row, RuntimeValue, StatsCatalog,
 };
 use namidb_storage::row_route::{row, RowRoute};
 use namidb_storage::{NamespacePaths, WriterSession};
@@ -30,7 +29,9 @@ const MIB: usize = 1024 * 1024;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Restores the process setting when a test ends, even on panic.
@@ -291,7 +292,11 @@ async fn pruning_routes_are_taken() {
     )
     .await
     .unwrap();
-    assert_eq!(row(RowRoute::UnwindPruned), before, "UNWIND under CALL pruned");
+    assert_eq!(
+        row(RowRoute::UnwindPruned),
+        before,
+        "UNWIND under CALL pruned"
+    );
     drop(_p);
     let _legacy = Pipeline::set(false);
     let counts: Vec<u64> = RowRoute::ALL.iter().map(|r| row(*r)).collect();
@@ -430,10 +435,18 @@ async fn foreach_over_a_bound_list_is_linear() {
     .await;
     assert!(started.elapsed() < Duration::from_secs(30));
     assert!(row(RowRoute::ForeachPruned) > before);
-    let n = read(&w, "MATCH (i:Item) RETURN count(i) AS n, sum(i.v) AS s", false, 64 * MIB)
-        .await
-        .unwrap();
-    assert_eq!(n, vec!["n=Some(Integer(8000)), s=Some(Integer(32004000))".to_string()]);
+    let n = read(
+        &w,
+        "MATCH (i:Item) RETURN count(i) AS n, sum(i.v) AS s",
+        false,
+        64 * MIB,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        n,
+        vec!["n=Some(Integer(8000)), s=Some(Integer(32004000))".to_string()]
+    );
 }
 
 /// `WITH d.text AS t RETURN sum(size(toUpper(t)))`: the projection frees
@@ -446,9 +459,8 @@ async fn projection_releases_its_input() {
     let text: String = "abcdefgh".repeat(512);
     let mut params = BTreeMap::new();
     params.insert("t".to_string(), RuntimeValue::String(text.clone()));
-    let plan = plan_of(
-        "UNWIND range(1, 3000) AS i CREATE (:Doc {id: i, text: $t, pad: $t + $t, k: i})",
-    );
+    let plan =
+        plan_of("UNWIND range(1, 3000) AS i CREATE (:Doc {id: i, text: $t, pad: $t + $t, k: i})");
     execute_write(&plan, &mut w, &params).await.unwrap();
     let query = "MATCH (d:Doc) WITH d.text AS t RETURN sum(size(toUpper(t))) AS n";
     let mut peaks = Vec::new();
@@ -469,8 +481,16 @@ async fn projection_releases_its_input() {
         );
         peaks.push(budget.peak_bytes());
     }
-    eprintln!("W1 shape peak charge: legacy {} B, pipeline {} B", peaks[0], peaks[1]);
-    assert!(peaks[1] <= peaks[0], "pipeline peak {} > legacy {}", peaks[1], peaks[0]);
+    eprintln!(
+        "W1 shape peak charge: legacy {} B, pipeline {} B",
+        peaks[0], peaks[1]
+    );
+    assert!(
+        peaks[1] <= peaks[0],
+        "pipeline peak {} > legacy {}",
+        peaks[1],
+        peaks[0]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

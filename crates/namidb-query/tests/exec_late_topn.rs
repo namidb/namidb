@@ -29,7 +29,9 @@ use object_store::memory::InMemory;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Restores the process setting when dropped, even on panic.
@@ -87,7 +89,10 @@ fn record(id: &str, k: Option<i64>, text_bytes: usize) -> NodeWriteRecord {
 }
 
 fn plan_of(cypher: &str) -> namidb_query::LogicalPlan {
-    optimize(lower(&parse(cypher).unwrap()).unwrap(), &StatsCatalog::empty())
+    optimize(
+        lower(&parse(cypher).unwrap()).unwrap(),
+        &StatsCatalog::empty(),
+    )
 }
 
 fn params() -> Params {
@@ -185,7 +190,16 @@ async fn churn(writer: &mut WriterSession, ids: &[NodeId], flush: bool, salt: us
 
 fn shapes(total: usize) -> Vec<String> {
     let mut out = Vec::new();
-    for skip in [0, 1, 255, 256, 257, total.saturating_sub(1), total, total + 5] {
+    for skip in [
+        0,
+        1,
+        255,
+        256,
+        257,
+        total.saturating_sub(1),
+        total,
+        total + 5,
+    ] {
         for limit in [1usize, 10] {
             for body in [
                 "RETURN d ORDER BY d.k",
