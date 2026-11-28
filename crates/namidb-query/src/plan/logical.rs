@@ -536,7 +536,74 @@ pub enum LogicalPlan {
         /// `(source_column, binding_name)` pairs; empty → emit the procedure's
         /// canonical columns verbatim.
         yield_items: Vec<(String, String)>,
+        /// The `SKIP` + `LIMIT` of a `TopN` that keeps a prefix of this
+        /// procedure's best-first output (set by
+        /// [`crate::optimize::procedure_limit`], `search.bm25` only). The
+        /// procedure ranks no further than `skip + limit`; the `TopN` above
+        /// still applies both, so the hint changes cost, never rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_hint: Option<ProcedureLimitHint>,
+        /// How much of a search procedure's `node` column the statement
+        /// reads (set by projection pushdown). `All` binds whole nodes, as
+        /// before 3.6.
+        #[serde(default, skip_serializing_if = "ProcNodeProjection::is_all")]
+        node_projection: ProcNodeProjection,
     },
+}
+
+/// How much of a search procedure's `node` column a statement reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcNodeProjection {
+    /// Every property: a bare `node` reaches the client, a write, `keys()`,
+    /// `properties()`, a map projection, a list, a comparison, ...
+    #[default]
+    All,
+    /// The column is never read.
+    Unused,
+    /// Only its identity and labels (`id()`, `elementId()`, `labels()`,
+    /// `count(node)`).
+    Structural,
+    /// Identity, labels and these properties (sorted, distinct).
+    Props(Vec<String>),
+}
+
+impl ProcNodeProjection {
+    pub fn is_all(&self) -> bool {
+        matches!(self, ProcNodeProjection::All)
+    }
+
+    /// A requirement covering both.
+    pub fn union(&self, other: &ProcNodeProjection) -> ProcNodeProjection {
+        use ProcNodeProjection::*;
+        match (self, other) {
+            (All, _) | (_, All) => All,
+            (Unused, x) | (x, Unused) => x.clone(),
+            (Structural, x) | (x, Structural) => x.clone(),
+            (Props(a), Props(b)) => {
+                let mut keys: Vec<String> = a.iter().chain(b).cloned().collect();
+                keys.sort();
+                keys.dedup();
+                Props(keys)
+            }
+        }
+    }
+
+    /// The EXPLAIN spelling; `None` for `All`.
+    pub fn describe(&self) -> Option<String> {
+        match self {
+            ProcNodeProjection::All => None,
+            ProcNodeProjection::Unused => Some("unused".into()),
+            ProcNodeProjection::Structural => Some("structural".into()),
+            ProcNodeProjection::Props(keys) => Some(format!("props({})", keys.join(","))),
+        }
+    }
+}
+
+/// The row window a statement reads from a ranking procedure's output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcedureLimitHint {
+    pub skip: RowCount,
+    pub limit: RowCount,
 }
 
 /// One participating variable in a [`LogicalPlan::MultiwayJoin`]

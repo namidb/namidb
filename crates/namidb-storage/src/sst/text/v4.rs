@@ -175,6 +175,48 @@ pub struct TextV4SearchResult {
     pub peak_live_bytes: usize,
 }
 
+/// How many hits an FT4 scorer may return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextResultBound {
+    /// The best `k` hits.
+    TopK(usize),
+    /// Every hit, for an unbounded search on an authoritative segment: the
+    /// scorer fails with [`Error::SearchResultLimitExceeded`] as soon as it
+    /// has retained one hit more than `cap`, instead of ranking the whole
+    /// union first. Every retained hit is a distinct live document that
+    /// passed the native filters and phrases, so the count is exact.
+    AllUpTo(usize),
+}
+
+impl TextResultBound {
+    /// The heap size the scorer keeps.
+    fn retained(self) -> usize {
+        match self {
+            TextResultBound::TopK(k) => k,
+            TextResultBound::AllUpTo(cap) => cap.saturating_add(1),
+        }
+    }
+
+    fn fail_above(self) -> Option<usize> {
+        match self {
+            TextResultBound::TopK(_) => None,
+            TextResultBound::AllUpTo(cap) => Some(cap),
+        }
+    }
+}
+
+/// The typed result-limit error of an unbounded search that retained `hits`.
+fn unbounded_result_limit(hits: usize) -> Error {
+    crate::search_query_telemetry::record_early_limit(
+        crate::search_query_telemetry::EarlyLimitRoute::IndexScorer,
+    );
+    Error::SearchResultLimitExceeded {
+        index_kind: "full-text",
+        estimated_bytes: estimated_text_result_bytes(hits),
+        limit_bytes: crate::search_workspace::search_max_result_bytes(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct BlockRef {
     offset: u64,
@@ -1655,6 +1697,20 @@ impl TextV4Reader {
         k: usize,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_exact_bounded(query, global, TextResultBound::TopK(k), groups)
+            .await
+    }
+
+    /// [`Self::search_query_exact`] under an explicit [`TextResultBound`].
+    pub async fn search_query_exact_bounded(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+    ) -> Result<TextV4SearchResult> {
+        let k = bound.retained();
+        let fail_above = bound.fail_above();
         if k == 0 || query.is_empty() || self.footer.doc_table.row_count == 0 {
             return Ok(TextV4SearchResult {
                 hits: Vec::new(),
@@ -1860,6 +1916,9 @@ impl TextV4Reader {
                     if top_k.len() > retained_k {
                         top_k.pop();
                     }
+                    if fail_above.is_some_and(|cap| top_k.len() > cap) {
+                        return Err(unbounded_result_limit(top_k.len()));
+                    }
                 };
             }
 
@@ -1972,18 +2031,33 @@ impl TextV4Reader {
         k: usize,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_base_block_max_bounded(query, global, TextResultBound::TopK(k), groups)
+            .await
+    }
+
+    /// [`Self::search_query_base_block_max_exact`] under an explicit
+    /// [`TextResultBound`]. With [`TextResultBound::AllUpTo`] nothing can be
+    /// pruned before the cap is exceeded, so the scorer runs the plain
+    /// block-at-a-time merge and fails on the first hit past the cap.
+    pub async fn search_query_base_block_max_bounded(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+    ) -> Result<TextV4SearchResult> {
         if !self.is_authoritative_base_for(global) {
             return self
                 .search_query_exact_with_block_max_fallback(
                     query,
                     global,
-                    k,
+                    bound,
                     groups,
                     "non_authoritative_base",
                 )
                 .await;
         }
-        self.search_query_segment_block_max_exact(query, global, k, groups)
+        self.search_query_segment_block_max_bounded(query, global, bound, groups)
             .await
     }
 
@@ -2004,6 +2078,23 @@ impl TextV4Reader {
         k: usize,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_segment_block_max_bounded(query, global, TextResultBound::TopK(k), groups)
+            .await
+    }
+
+    /// [`Self::search_query_segment_block_max_exact`] under an explicit
+    /// [`TextResultBound`]. `AllUpTo` is only exact on a segment whose hits
+    /// are the final answer (an authoritative single base): a segment of a
+    /// larger generation still needs reconciliation.
+    async fn search_query_segment_block_max_bounded(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+    ) -> Result<TextV4SearchResult> {
+        let k = bound.retained();
+        let fail_above = bound.fail_above();
         if k == 0 || query.is_empty() || self.footer.doc_table.row_count == 0 {
             return Ok(TextV4SearchResult {
                 hits: Vec::new(),
@@ -2128,7 +2219,7 @@ impl TextV4Reader {
                 .search_query_exact_with_block_max_fallback(
                     query,
                     global,
-                    k,
+                    bound,
                     groups,
                     "unsafe_block_bound",
                 )
@@ -2137,7 +2228,10 @@ impl TextV4Reader {
 
         // MaxScore needs no positions, and keeps one bit per term per pending
         // candidate.
+        // An unbounded scan can prune nothing before it fails, so MaxScore's
+        // bookkeeping would only cost.
         let use_maxscore = query.phrases.is_empty()
+            && fail_above.is_none()
             && cursors.len() > 1
             && cursors.len() <= MAXSCORE_MAX_TERMS
             && maxscore_enabled();
@@ -2270,6 +2364,9 @@ impl TextV4Reader {
                         if top_k.len() > retained_k {
                             top_k.pop();
                         }
+                        if fail_above.is_some_and(|cap| top_k.len() > cap) {
+                            return Err(unbounded_result_limit(top_k.len()));
+                        }
                     }
                 }
 
@@ -2393,11 +2490,13 @@ impl TextV4Reader {
         &self,
         query: &TextQuery,
         global: &TextV4GlobalStats,
-        k: usize,
+        bound: TextResultBound,
         groups: &[(String, Vec<SearchFilterValue>)],
         reason: &'static str,
     ) -> Result<TextV4SearchResult> {
-        let mut result = self.search_query_exact(query, global, k, groups).await?;
+        let mut result = self
+            .search_query_exact_bounded(query, global, bound, groups)
+            .await?;
         result.block_max_fallback = Some(reason);
         Ok(result)
     }

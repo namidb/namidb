@@ -62,6 +62,8 @@ pub(crate) mod vector_tail;
 pub mod wal;
 // 3.6 p
 pub mod warm;
+// 3.6 t1
+pub mod search_query_telemetry;
 
 pub use adjacency::{
     adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,

@@ -104,8 +104,10 @@ pub enum Error {
     #[error(
         "{index_kind} search without a finite k requires an estimated \
          {estimated_bytes} result bytes, exceeding \
-         NAMIDB_SEARCH_MAX_RESULT_BYTES={limit_bytes}; provide k, raise the \
-         limit, or use a streaming result API"
+         NAMIDB_SEARCH_MAX_RESULT_BYTES={limit_bytes}; pass `k` or add `LIMIT` \
+         (an unbounded search may return at most {} documents), raise the \
+         limit, or use a streaming result API",
+        limit_bytes / crate::search_workspace::MATERIALISED_TEXT_RESULT_BYTES_PER_HIT
     )]
     SearchResultLimitExceeded {
         index_kind: &'static str,

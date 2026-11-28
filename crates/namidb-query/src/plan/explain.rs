@@ -634,6 +634,8 @@ fn write_header(plan: &LogicalPlan, out: &mut String) {
             name,
             args,
             yield_items,
+            limit_hint,
+            node_projection,
         } => {
             let _ = write!(
                 out,
@@ -655,6 +657,28 @@ fn write_header(plan: &LogicalPlan, out: &mut String) {
                         out.push_str(", ");
                     }
                     out.push_str(bind);
+                }
+            }
+            if let Some(projection) = node_projection.describe() {
+                let _ = write!(out, " node={projection}");
+            }
+            if let Some(hint) = limit_hint {
+                let count = |rc: &crate::plan::logical::RowCount| match rc {
+                    crate::plan::logical::RowCount::Const(n) => n.to_string(),
+                    crate::plan::logical::RowCount::Param(name) => format!("${name}"),
+                };
+                match hint.bound() {
+                    Some(bound) => {
+                        let _ = write!(out, " limit_hint={bound}");
+                    }
+                    None => {
+                        let _ = write!(
+                            out,
+                            " limit_hint={}+{}",
+                            count(&hint.skip),
+                            count(&hint.limit)
+                        );
+                    }
                 }
             }
         }

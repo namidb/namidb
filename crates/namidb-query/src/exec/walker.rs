@@ -26,7 +26,8 @@ use super::row::Row;
 use super::value::{NodeValue, RelValue, RuntimeValue};
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection, SourceSpan};
 use crate::plan::logical::{
-    AggregateExpr, EdgeConstraint, LogicalPlan, NodeBinding, OrderKey, ProjectionItem, RowCount,
+    AggregateExpr, EdgeConstraint, LogicalPlan, NodeBinding, OrderKey, ProcNodeProjection,
+    ProjectionItem, RowCount,
 };
 
 /// Top-level error produced by the executor. Wraps `EvalError`,
@@ -434,12 +435,19 @@ fn execute_operator<'a>(
                 name,
                 args,
                 yield_items,
+                limit_hint,
+                node_projection,
             } => {
+                let hints = ProcedureHints {
+                    limit_hint: limit_hint.as_ref(),
+                    node_projection,
+                };
                 flat_call_procedure(
                     namespace.as_deref(),
                     name,
                     args,
                     yield_items,
+                    &hints,
                     snapshot,
                     params,
                 )
@@ -3640,11 +3648,38 @@ struct Step {
 /// `scan_edge_type` (which carries properties, for edge weights) — runs the
 /// kernel, then projects the canonical output columns to the YIELD bindings
 /// (or the canonical names when `YIELD` was omitted).
+/// What the plan around a `CALL` lets the procedure skip (3.6): how many of
+/// its best-first rows the statement reads at most, and how much of its
+/// `node` column.
+#[derive(Debug, Clone, Copy)]
+struct ProcedureHints<'a> {
+    limit_hint: Option<&'a crate::plan::logical::ProcedureLimitHint>,
+    node_projection: &'a ProcNodeProjection,
+}
+
+impl ProcedureHints<'_> {
+    /// `skip + limit` of the hint, resolved against `params`; `None` when
+    /// there is no hint or it bounds nothing.
+    fn row_bound(&self, params: &Params) -> Result<Option<usize>, ExecError> {
+        let Some(hint) = self.limit_hint else {
+            return Ok(None);
+        };
+        let skip = resolve_row_count(&hint.skip, params, "SKIP")?;
+        let limit = resolve_row_count(&hint.limit, params, "LIMIT")?;
+        if limit == u64::MAX {
+            return Ok(None);
+        }
+        Ok(usize::try_from(skip.saturating_add(limit)).ok())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn flat_call_procedure(
     namespace: Option<&str>,
     name: &str,
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
@@ -3652,11 +3687,11 @@ async fn flat_call_procedure(
     // label's text property rather than the edge graph. Dispatch them before
     // the (potentially expensive) algo-graph build below.
     if namespace == Some("search") {
-        return flat_search_procedure(name, args, yield_items, snapshot, params).await;
+        return flat_search_procedure(name, args, yield_items, hints, snapshot, params).await;
     }
     // Neo4j-compatible `CALL db.index.vector.queryNodes(indexName, k, queryVector)`.
     if namespace == Some("db.index.vector") {
-        return db_index_vector_procedure(name, args, yield_items, snapshot, params).await;
+        return db_index_vector_procedure(name, args, yield_items, hints, snapshot, params).await;
     }
     // Neo4j-compatible schema introspection. These serve every surface
     // (HTTP, Bolt, embedded Python, CLI, MCP) from the same manifest-cheap
@@ -4151,13 +4186,14 @@ async fn flat_search_procedure(
     name: &str,
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     match name {
-        "bm25" => bm25_search(args, yield_items, snapshot, params).await,
-        "vector" => vector_search_procedure(args, yield_items, snapshot, params).await,
-        "hybrid" => hybrid_search_procedure(args, yield_items, snapshot, params).await,
+        "bm25" => bm25_search(args, yield_items, hints, snapshot, params).await,
+        "vector" => vector_search_procedure(args, yield_items, hints, snapshot, params).await,
+        "hybrid" => hybrid_search_procedure(args, yield_items, hints, snapshot, params).await,
         other => Err(proc_unsupported(format!(
             "unknown procedure `search.{other}` \
              (supported: search.bm25, search.vector, search.hybrid)"
@@ -4181,10 +4217,21 @@ async fn flat_search_procedure(
 async fn bm25_search(
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    let options = bm25_search_args(args, params)?;
+    let mut options = bm25_search_args(args, params)?;
+    // A LIMIT over this call's best-first rows (optionally ordered by its own
+    // score, descending) reads only its first `skip + limit` rows, and the
+    // exact top `n` is the first `n` rows of the full ranking: rank no
+    // further. The TopN above still cuts and sorts.
+    if let Some(bound) = hints.row_bound(params)? {
+        if options.k.is_none_or(|k| bound < k) {
+            options.k = Some(bound);
+            namidb_storage::search_query_telemetry::record_limit_hint_applied();
+        }
+    }
     let filter = proc_opt_filter(options.filter.as_ref())?;
     let native_prefilter = proc_vector_prefilter(options.filter.as_ref());
     let filter_properties = options
@@ -4216,8 +4263,10 @@ async fn bm25_search(
             .await?
         }
         (Some(filter), None) => {
-            // An unbounded filtered result has no finite widening target. Use
-            // the exact two-pass scorer; corpus statistics remain unfiltered.
+            // An unbounded filtered result has no finite widening target:
+            // the full-text index serves it when it can prove the survivors
+            // exactly, else the exact two-pass scorer does. Corpus
+            // statistics stay unfiltered on every route.
             let mut props = options.props.clone();
             props.sort();
             props.dedup();
@@ -4225,36 +4274,537 @@ async fn bm25_search(
                 text_analyzer_for(snapshot, &options.label, &props),
                 &options.query,
             );
-            bm25_ranked_flat(
+            bm25_ranked_filtered_unbounded(
                 snapshot,
                 &options.label,
                 &props,
                 &parsed,
-                None,
-                Some((filter, params, &filter_properties)),
+                (filter, params, &filter_properties),
+                &native_prefilter.groups,
             )
             .await?
         }
     };
 
-    // Hydrate each ranked id to its full node so `YIELD node` carries the
-    // document's properties. Hydrate bounded chunks directly so cold
-    // object-store results share row-group reads without a second lookup and
-    // deep NodeView clone per hit. A deleted document resolves to None.
+    // Bind each ranked id as far as the statement reads its node (the whole
+    // node when it may read anything). A deleted document resolves to None
+    // and is dropped.
+    let ids: Vec<NodeId> = ranked.iter().map(|(id, _)| *id).collect();
+    let projection = effective_node_projection(hints.node_projection);
+    let nodes = hydrate_ranked(snapshot, &options.label, &ids, &projection).await?;
     let mut raw = Vec::with_capacity(ranked.len());
-    const HYDRATE_BATCH: usize = 256;
-    for chunk in ranked.chunks(HYDRATE_BATCH) {
-        crate::exec::limits::check_deadline()?;
-        let ids: Vec<NodeId> = chunk.iter().map(|(id, _)| *id).collect();
-        let hydrated = snapshot.batch_lookup_nodes(&options.label, &ids).await?;
-        for ((_, score), view) in chunk.iter().zip(hydrated) {
-            if let Some(view) = view {
-                let node = RuntimeValue::Node(Box::new(NodeValue::from(view)));
-                raw.push(vec![node, RuntimeValue::Float(*score)]);
-            }
+    for ((_, score), node) in ranked.iter().zip(nodes) {
+        if let Some(node) = node {
+            raw.push(vec![
+                RuntimeValue::Node(Box::new(node)),
+                RuntimeValue::Float(*score),
+            ]);
         }
     }
     project_proc_rows("search.bm25", &["node", "score"], raw, yield_items)
+}
+
+/// Every filter survivor of an unbounded `search.bm25` ranking, best first
+/// (score descending, `NodeId` ascending), or the result-limit error when
+/// they exceed the materialised-result cap.
+///
+/// 3.5.4 always answered this with the two-pass scan of the label. When an
+/// ONLINE full-text index serves `(label, props)` the index now answers it,
+/// each route exact on its own:
+///
+/// 1. native filter groups: the index applies the String/Bool equality/IN
+///    groups inside its postings (an eligibility superset) and the whole
+///    filter is re-checked on the survivors;
+/// 2. a selective filter: the few admitted nodes are scored directly with
+///    the index's corpus statistics ([`bm25_selective_filtered`]);
+/// 3. the unfiltered ranking intersected with the filter's membership set;
+/// 4. the unfiltered ranking with the filter evaluated on the hits, bound
+///    with only the filter's properties ([`hydrate_ranked`]).
+///
+/// The unfiltered ranking (routes 3 and 4) and the group-filtered one may
+/// exceed the cap while the filter's survivors do not: the exact scan
+/// decides those, as it did before. So does an index that refers to a node
+/// that no longer resolves. `NAMIDB_SEARCH_UNBOUNDED_FILTER_INDEX=0` keeps
+/// the scan for every call.
+async fn bm25_ranked_filtered_unbounded(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    props: &[String],
+    parsed: &crate::exec::text_scoring::TextQuery,
+    filter: (&Expression, &Params, &[String]),
+    native_groups: &[(String, Vec<CoreValue>)],
+) -> Result<Vec<(NodeId, f64)>, ExecError> {
+    use namidb_storage::search_query_telemetry::{record_unbounded_filter, UnboundedFilterRoute};
+    #[cfg(feature = "text-index")]
+    if namidb_storage::search_query_telemetry::unbounded_filter_index_enabled()
+        && !parsed.is_empty()
+    {
+        if let Some((route, hits)) =
+            bm25_unbounded_filtered_index(snapshot, label, props, parsed, filter, native_groups)
+                .await?
+        {
+            record_unbounded_filter(route);
+            return Ok(hits);
+        }
+    }
+    #[cfg(not(feature = "text-index"))]
+    let _ = native_groups;
+    record_unbounded_filter(UnboundedFilterRoute::Scan);
+    bm25_ranked_flat(snapshot, label, props, parsed, None, Some(filter)).await
+}
+
+/// The index routes of [`bm25_ranked_filtered_unbounded`]; `None` hands the
+/// call to the exact scan.
+#[cfg(feature = "text-index")]
+async fn bm25_unbounded_filtered_index(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    props: &[String],
+    parsed: &crate::exec::text_scoring::TextQuery,
+    filter: (&Expression, &Params, &[String]),
+    native_groups: &[(String, Vec<CoreValue>)],
+) -> Result<
+    Option<(
+        namidb_storage::search_query_telemetry::UnboundedFilterRoute,
+        Vec<(NodeId, f64)>,
+    )>,
+    ExecError,
+> {
+    use namidb_storage::search_query_telemetry::UnboundedFilterRoute;
+    let (filter_expression, params, filter_properties) = filter;
+    for property in filter_properties {
+        super::auto_index::note_unindexed(snapshot, label, property);
+    }
+    let Some(index_name) = snapshot
+        .manifest()
+        .manifest
+        .text_indexes
+        .iter()
+        .find(|descriptor| descriptor.matches(label, props))
+        .map(|descriptor| descriptor.name.clone())
+    else {
+        return Ok(None);
+    };
+    if building_text_scan(snapshot, label, props).is_some() {
+        return Ok(None);
+    }
+    // The ranking exceeded the cap before the filter: whether the survivors
+    // fit is the exact scan's call.
+    fn unfiltered<T>(outcome: namidb_storage::Result<Option<T>>) -> Result<Option<T>, ExecError> {
+        match outcome {
+            Ok(found) => Ok(found),
+            Err(namidb_storage::Error::SearchResultLimitExceeded { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // 1. Native groups, then the whole filter on what they admitted.
+    if !native_groups.is_empty() {
+        if let Some(hits) = unfiltered(
+            snapshot
+                .text_search_filter_groups(&index_name, label, parsed, None, native_groups)
+                .await,
+        )? {
+            let survivors =
+                residual_filter_survivors(snapshot, label, hits, filter_expression, params).await?;
+            return within_unbounded_cap(
+                survivors.map(|hits| (UnboundedFilterRoute::NativeGroups, hits)),
+            );
+        }
+    }
+    // 2. A selective filter: score the admitted nodes.
+    if let Some(hits) = bm25_selective_filtered(
+        snapshot,
+        label,
+        props,
+        parsed,
+        &index_name,
+        usize::MAX,
+        (filter_expression, params),
+        native_groups,
+    )
+    .await?
+    {
+        return within_unbounded_cap(Some((UnboundedFilterRoute::Selective, hits)));
+    }
+    // 3 / 4. The unfiltered ranking, then the filter.
+    let Some(hits) = unfiltered(snapshot.text_search(&index_name, label, parsed, None).await)?
+    else {
+        return Ok(None);
+    };
+    let membership =
+        if namidb_storage::search_query_telemetry::unbounded_filter_membership_enabled() {
+            filter_membership(snapshot, label, "node", "", filter_expression, params).await?
+        } else {
+            None
+        };
+    if let Some(membership) = membership {
+        let mut survivors = Vec::new();
+        for (position, (id, score)) in hits.into_iter().enumerate() {
+            if position % 4096 == 0 {
+                crate::exec::limits::check_deadline()?;
+            }
+            if membership.contains(&id) {
+                survivors.push((id, score));
+            }
+        }
+        return within_unbounded_cap(Some((UnboundedFilterRoute::Membership, survivors)));
+    }
+    within_unbounded_cap(
+        residual_filter_survivors(snapshot, label, hits, filter_expression, params)
+            .await?
+            .map(|hits| (UnboundedFilterRoute::Residual, hits)),
+    )
+}
+
+/// The ranked `hits` whose node passes `filter`, in rank order, binding only
+/// the properties the filter reads (the whole node when that is unknown).
+/// `None` when a hit no longer resolves to a node: the index and the node
+/// store disagree, and the exact scan recomputes from the nodes.
+#[cfg(feature = "text-index")]
+async fn residual_filter_survivors(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    hits: Vec<(NodeId, f64)>,
+    filter: &Expression,
+    params: &Params,
+) -> Result<Option<Vec<(NodeId, f64)>>, ExecError> {
+    let projection = match filter_property_projection(filter, "node") {
+        Some(keys) => ProcNodeProjection::Props(keys.into_iter().collect()),
+        None => ProcNodeProjection::All,
+    };
+    let ids: Vec<NodeId> = hits.iter().map(|(id, _)| *id).collect();
+    let nodes = hydrate_ranked(snapshot, label, &ids, &projection).await?;
+    let mut survivors = Vec::new();
+    for (position, ((id, score), node)) in hits.into_iter().zip(nodes).enumerate() {
+        if position % 4096 == 0 {
+            crate::exec::limits::check_deadline()?;
+        }
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        let mut row = Row::new();
+        row.set("node".to_string(), RuntimeValue::Node(Box::new(node)));
+        if evaluate(filter, &row, params)?.as_bool() == Some(true) {
+            survivors.push((id, score));
+        }
+    }
+    Ok(Some(survivors))
+}
+
+/// The unbounded result-limit check on a filtered result: its survivors are
+/// the answer, so more than the cap is the exact scan's 413 as well.
+#[cfg(feature = "text-index")]
+fn within_unbounded_cap<R>(
+    found: Option<(R, Vec<(NodeId, f64)>)>,
+) -> Result<Option<(R, Vec<(NodeId, f64)>)>, ExecError> {
+    use namidb_storage::search_workspace::{
+        estimated_text_result_bytes, search_max_result_bytes, search_max_text_result_hits,
+    };
+    if let Some((_, hits)) = found.as_ref() {
+        if hits.len() > search_max_text_result_hits() {
+            return Err(namidb_storage::Error::SearchResultLimitExceeded {
+                index_kind: "full-text",
+                estimated_bytes: estimated_text_result_bytes(hits.len()),
+                limit_bytes: search_max_result_bytes(),
+            }
+            .into());
+        }
+    }
+    Ok(found)
+}
+
+/// Ranked hits at or above which a search procedure binds its nodes from one
+/// projected column scan of the label rather than point lookups
+/// (`NAMIDB_SEARCH_HYDRATE_COLUMN_MIN`, default 4096).
+fn search_hydrate_column_min() -> usize {
+    std::env::var("NAMIDB_SEARCH_HYDRATE_COLUMN_MIN")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(4096)
+}
+
+/// The column scan also needs at least `label_rows / ratio` hits
+/// (`NAMIDB_SEARCH_HYDRATE_COLUMN_RATIO`, default 32; 0 disables the column
+/// route).
+fn search_hydrate_column_ratio() -> usize {
+    std::env::var("NAMIDB_SEARCH_HYDRATE_COLUMN_RATIO")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(32)
+}
+
+/// The projection a search procedure applies to its `node` column: the
+/// plan's, or [`ProcNodeProjection::All`] when
+/// `NAMIDB_SEARCH_NODE_PROJECTION=0` (every ranked node bound whole, as
+/// 3.5.4 did; also honoured by a plan cached before the switch flipped).
+fn effective_node_projection(projection: &ProcNodeProjection) -> ProcNodeProjection {
+    use crate::optimize::projection_pushdown::NODE_PROJECTION_ENV;
+    if namidb_storage::search_query_telemetry::env_flag(NODE_PROJECTION_ENV, true) {
+        projection.clone()
+    } else {
+        ProcNodeProjection::All
+    }
+}
+
+/// How a hit set of `hits` ids is hydrated under a non-`All` projection.
+fn hydrate_mode_for(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    hits: usize,
+    projection: &ProcNodeProjection,
+) -> namidb_storage::search_query_telemetry::HydrateMode {
+    use namidb_storage::search_query_telemetry::HydrateMode;
+    match projection {
+        ProcNodeProjection::All => return HydrateMode::All,
+        ProcNodeProjection::Unused => return HydrateMode::Unused,
+        ProcNodeProjection::Structural | ProcNodeProjection::Props(_) => {}
+    }
+    let ratio = search_hydrate_column_ratio();
+    if ratio == 0 || hits == 0 {
+        return HydrateMode::Point;
+    }
+    let label_rows =
+        usize::try_from(snapshot.label_population_estimate(label)).unwrap_or(usize::MAX);
+    let threshold = search_hydrate_column_min().max(label_rows / ratio);
+    if hits < threshold {
+        return HydrateMode::Point;
+    }
+    // A layout with overlapping node versions (or unflushed nodes) scans
+    // by reconciling the projected label in memory; keep that bounded.
+    const RECONCILED_SCAN_MAX_ROWS: usize = 1 << 20;
+    if !snapshot.node_scan_is_disjoint() && label_rows > RECONCILED_SCAN_MAX_ROWS {
+        return HydrateMode::Point;
+    }
+    HydrateMode::Column
+}
+
+/// Bind the ranked `ids` of `label` as nodes, as far as `projection` says the
+/// statement reads them. The result is index-aligned with `ids`; `None`
+/// marks a node that no longer exists (it is dropped from the result, as it
+/// always was).
+///
+/// * `All`: every property, by batched point lookups (3.5.4).
+/// * `Unused`: the binding is never read, so only its liveness under
+///   `label` is proved, from the label sidecars when they can prove it.
+/// * `Structural` / `Props`: id, labels and the named properties; by point
+///   lookups for few hits, else by one scan of the label that decodes only
+///   the named columns (the scan reconciles unflushed and overlapping
+///   versions exactly like the point reader).
+async fn hydrate_ranked(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    ids: &[NodeId],
+    projection: &ProcNodeProjection,
+) -> Result<Vec<Option<NodeValue>>, ExecError> {
+    use namidb_storage::search_query_telemetry::{record_hydrate, HydrateMode};
+    const POINT_BATCH: usize = 256;
+    const EXIST_BATCH: usize = 4096;
+    let mode = hydrate_mode_for(snapshot, label, ids.len(), projection);
+    record_hydrate(mode, ids.len());
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    let mut out: Vec<Option<NodeValue>> = Vec::with_capacity(ids.len());
+    match mode {
+        HydrateMode::All => {
+            for chunk in ids.chunks(POINT_BATCH) {
+                crate::exec::limits::check_deadline()?;
+                let views = snapshot.batch_lookup_nodes(label, chunk).await?;
+                out.extend(views.into_iter().map(|view| view.map(NodeValue::from)));
+            }
+            return Ok(out);
+        }
+        HydrateMode::Unused => {
+            // The point reader is label-scoped: a hit is live when its node
+            // still carries the searched label.
+            let label_scope = [label.to_string()];
+            for chunk in ids.chunks(EXIST_BATCH) {
+                crate::exec::limits::check_deadline()?;
+                match snapshot
+                    .try_batch_nodes_have_labels(&label_scope, chunk)
+                    .await?
+                {
+                    Some(exists) => {
+                        for (id, exists) in chunk.iter().zip(exists) {
+                            out.push(exists.then(|| NodeValue {
+                                id: *id,
+                                labels: BTreeSet::from([label.to_string()]),
+                                properties: std::collections::BTreeMap::new(),
+                            }));
+                        }
+                    }
+                    None => {
+                        // Existence cannot be proved from the sidecars here:
+                        // read the nodes, keeping no property.
+                        let views = snapshot.batch_lookup_nodes(label, chunk).await?;
+                        out.extend(
+                            views
+                                .into_iter()
+                                .map(|view| view.map(|view| projected_node(view, &[]))),
+                        );
+                    }
+                }
+                if meter.active() {
+                    meter.add(chunk.len().saturating_mul(UNUSED_NODE_BYTES))?;
+                }
+            }
+            return Ok(out);
+        }
+        HydrateMode::Point | HydrateMode::Column => {}
+    }
+    let keys: Vec<String> = match projection {
+        ProcNodeProjection::Props(keys) => keys.clone(),
+        _ => Vec::new(),
+    };
+    if mode == HydrateMode::Point {
+        for chunk in ids.chunks(POINT_BATCH) {
+            crate::exec::limits::check_deadline()?;
+            let views = snapshot.batch_lookup_nodes(label, chunk).await?;
+            for view in views {
+                let node = view.map(|view| projected_node(view, &keys));
+                if meter.active() {
+                    if let Some(node) = node.as_ref() {
+                        meter.add(estimate_node_bytes(node))?;
+                    }
+                }
+                out.push(node);
+            }
+            // The full records decoded for this batch are gone; only the
+            // projected nodes stay.
+            crate::exec::memory::release_storage_rows();
+        }
+        return Ok(out);
+    }
+    // Column: one projected scan of the label, each hit dropped into its
+    // rank slot.
+    let rank: std::collections::HashMap<NodeId, u32> = ids
+        .iter()
+        .enumerate()
+        .map(|(slot, id)| (*id, u32::try_from(slot).unwrap_or(u32::MAX)))
+        .collect();
+    if meter.active() {
+        meter.add(ids.len().saturating_mul(COLUMN_SLOT_BYTES))?;
+    }
+    out.resize_with(ids.len(), || None);
+    let mut since_check = 0usize;
+    snapshot
+        .visit_label_with_projection(label, &keys, |view| -> Result<(), ExecError> {
+            since_check += 1;
+            if since_check >= 4096 {
+                since_check = 0;
+                crate::exec::limits::check_deadline()?;
+            }
+            let Some(slot) = rank.get(&view.id) else {
+                return Ok(());
+            };
+            let node = projected_node(view, &keys);
+            if meter.active() {
+                meter.add(estimate_node_bytes(&node))?;
+            }
+            out[*slot as usize] = Some(node);
+            Ok(())
+        })
+        .await?;
+    // A hit the label scan did not visit (deleted since ranking, or no
+    // longer carrying the label) resolves exactly as the point route would.
+    let missing: Vec<usize> = (0..ids.len()).filter(|slot| out[*slot].is_none()).collect();
+    for chunk in missing.chunks(POINT_BATCH) {
+        crate::exec::limits::check_deadline()?;
+        let chunk_ids: Vec<NodeId> = chunk.iter().map(|slot| ids[*slot]).collect();
+        let views = snapshot.batch_lookup_nodes(label, &chunk_ids).await?;
+        for (slot, view) in chunk.iter().zip(views) {
+            if let Some(view) = view {
+                let node = projected_node(view, &keys);
+                if meter.active() {
+                    meter.add(estimate_node_bytes(&node))?;
+                }
+                out[*slot] = Some(node);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Retained bytes of one unread node binding (id, one label, no property).
+const UNUSED_NODE_BYTES: usize = 96;
+/// Rank-map entry plus result slot of the column route, per hit.
+const COLUMN_SLOT_BYTES: usize = 48;
+
+/// A node with only `keys` of its properties (no property for an empty
+/// list).
+fn projected_node(mut view: namidb_storage::NodeView, keys: &[String]) -> NodeValue {
+    view.properties
+        .retain(|name, _| keys.iter().any(|key| key == name));
+    NodeValue::from(view)
+}
+
+/// Retained bytes of a projected node: its slot, labels and properties.
+fn estimate_node_bytes(node: &NodeValue) -> usize {
+    let labels: usize = node.labels.iter().map(|label| 48 + label.len()).sum();
+    let properties: usize = node
+        .properties
+        .iter()
+        .map(|(key, value)| 64 + key.len() + crate::exec::memory::estimate_value_bytes(value))
+        .sum();
+    UNUSED_NODE_BYTES + labels + properties
+}
+
+/// The vector search materialisation a projection needs: whole nodes only
+/// when the statement may read any property.
+fn vector_materialization(projection: &ProcNodeProjection) -> VectorRowMaterialization {
+    if projection.is_all() {
+        VectorRowMaterialization::WholeNode
+    } else {
+        VectorRowMaterialization::IdentityOnly
+    }
+}
+
+/// Bind the `node` of identity-only vector rows per `projection`, in rank
+/// order. A row whose node a residual filter already hydrated keeps it,
+/// minus the properties the statement does not read. `None` when an
+/// identity-only hit no longer resolves: the caller re-ranks with whole
+/// nodes so the result still holds `k` live hits.
+async fn bind_vector_nodes(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    rows: Vec<Row>,
+    projection: &ProcNodeProjection,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if projection.is_all() {
+        return Ok(Some(rows));
+    }
+    // An identity-only node carries no label; a hydrated node always has one.
+    let mut identity_ids = Vec::new();
+    let mut identity_rows = Vec::new();
+    for (position, row) in rows.iter().enumerate() {
+        if let Some(RuntimeValue::Node(node)) = row.get("node") {
+            if node.labels.is_empty() {
+                identity_ids.push(node.id);
+                identity_rows.push(position);
+            }
+        }
+    }
+    let hydrated = hydrate_ranked(snapshot, label, &identity_ids, projection).await?;
+    let mut hydrated: std::collections::HashMap<usize, Option<NodeValue>> =
+        identity_rows.into_iter().zip(hydrated).collect();
+    let keys: &[String] = match projection {
+        ProcNodeProjection::Props(keys) => keys,
+        _ => &[],
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for (position, mut row) in rows.into_iter().enumerate() {
+        match hydrated.remove(&position) {
+            Some(Some(node)) => row.set("node".to_string(), RuntimeValue::Node(Box::new(node))),
+            Some(None) => return Ok(None),
+            None => {
+                if let Some(RuntimeValue::Node(node)) = row.bindings.get_mut("node") {
+                    node.properties
+                        .retain(|name, _| keys.iter().any(|key| key == name));
+                }
+            }
+        }
+        out.push(row);
+    }
+    Ok(Some(out))
 }
 
 /// Full BM25 ranking as `(NodeId, score)` best-first (score desc, `NodeId` asc on
@@ -4576,11 +5126,34 @@ async fn bm25_ranked_flat_scan(
     for (index, term) in fixed.iter().enumerate() {
         scored_terms.insert(term.clone(), bm25_idf(n_docs, df[index]));
     }
+    let mut expanded_max_df = 0usize;
     for selected in expanded_df {
         for (term, term_df) in selected {
+            expanded_max_df = expanded_max_df.max(term_df);
             scored_terms
                 .entry(term)
                 .or_insert_with(|| bm25_idf(n_docs, term_df));
+        }
+    }
+
+    // An unbounded search without phrases or a filter matches every document
+    // that holds any scored term (BM25 IDF is positive, so each such
+    // document scores above zero): at least the largest document frequency.
+    // Past the cap that is the same 413 pass two would end with.
+    let early_limit =
+        k.is_none() && namidb_storage::search_query_telemetry::early_result_limit_enabled();
+    if early_limit && filter.is_none() && parsed.phrases.is_empty() {
+        let max_df = df.iter().copied().max().unwrap_or(0).max(expanded_max_df);
+        if max_df > maximum_unbounded_hits {
+            namidb_storage::search_query_telemetry::record_early_limit(
+                namidb_storage::search_query_telemetry::EarlyLimitRoute::ScanDocumentFrequency,
+            );
+            return Err(namidb_storage::Error::SearchResultLimitExceeded {
+                index_kind: "full-text",
+                estimated_bytes: estimated_text_result_bytes(max_df),
+                limit_bytes: search_max_result_bytes(),
+            }
+            .into());
         }
     }
 
@@ -4651,6 +5224,19 @@ async fn bm25_ranked_flat_scan(
             }
             if score > 0.0 {
                 ranked.push((id, score));
+                // Each document is visited once, so an unbounded search
+                // knows it is past the cap at its first extra hit.
+                if early_limit && ranked.len() > maximum_unbounded_hits {
+                    namidb_storage::search_query_telemetry::record_early_limit(
+                        namidb_storage::search_query_telemetry::EarlyLimitRoute::ScanOverflow,
+                    );
+                    return Err(namidb_storage::Error::SearchResultLimitExceeded {
+                        index_kind: "full-text",
+                        estimated_bytes: estimated_text_result_bytes(ranked.len()),
+                        limit_bytes: search_max_result_bytes(),
+                    }
+                    .into());
+                }
                 if ranked.len() >= prune_at {
                     sort_bm25_hits(&mut ranked);
                     ranked.truncate(rank_limit);
@@ -6078,13 +6664,15 @@ async fn resolve_capped_filter_eligibility(
 async fn vector_search_procedure(
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     // `search.vector(indexName, k, queryVector [, {ef, filter}])` is the
     // positional form of `db.index.vector.queryNodes`.
     if args.len() >= 2 {
-        return db_index_vector_call("search.vector", args, yield_items, snapshot, params).await;
+        return db_index_vector_call("search.vector", args, yield_items, hints, snapshot, params)
+            .await;
     }
     let map = match args {
         [arg] => match evaluate(arg, &Row::new(), params)? {
@@ -6162,25 +6750,35 @@ async fn vector_search_procedure(
     };
     let pf = proc_opt_filter(map.get("filter"))?;
     let prefilter = proc_vector_prefilter(map.get("filter"));
+    let projection = effective_node_projection(hints.node_projection);
 
     let q = RuntimeValue::Vector(qv);
-    let rows = vector_search_rows(
-        snapshot,
-        Some(&label),
-        "node",
-        &property,
-        &q,
-        SourceSpan::point(0),
-        k,
-        distance,
-        "score",
-        pf.as_ref(),
-        Some(&prefilter),
-        ef,
-        params,
-        VectorRowMaterialization::WholeNode,
-    )
-    .await?;
+    let mut materialize = vector_materialization(&projection);
+    let rows = loop {
+        let rows = vector_search_rows(
+            snapshot,
+            Some(&label),
+            "node",
+            &property,
+            &q,
+            SourceSpan::point(0),
+            k,
+            distance,
+            "score",
+            pf.as_ref(),
+            Some(&prefilter),
+            ef,
+            params,
+            materialize,
+        )
+        .await?;
+        match bind_vector_nodes(snapshot, &label, rows, &projection).await? {
+            Some(rows) => break rows,
+            // A hit vanished between ranking and binding: rank again with
+            // whole nodes, which refills `k` past it (3.5.4 semantics).
+            None => materialize = VectorRowMaterialization::WholeNode,
+        }
+    };
     let raw: Vec<Vec<RuntimeValue>> = rows
         .into_iter()
         .map(|r| {
@@ -6202,6 +6800,7 @@ async fn db_index_vector_procedure(
     name: &str,
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
@@ -6214,6 +6813,7 @@ async fn db_index_vector_procedure(
         "db.index.vector.queryNodes",
         args,
         yield_items,
+        hints,
         snapshot,
         params,
     )
@@ -6289,6 +6889,7 @@ async fn db_index_vector_call(
     proc: &str,
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
@@ -6353,25 +6954,35 @@ async fn db_index_vector_call(
 
     let (label, property, distance) = resolve_vector_index(snapshot, &index_name)?;
     let prefilter = proc_vector_prefilter(filter_value.as_ref());
+    let projection = effective_node_projection(hints.node_projection);
 
     let q = RuntimeValue::Vector(qv);
-    let rows = vector_search_rows(
-        snapshot,
-        Some(&label),
-        "node",
-        &property,
-        &q,
-        SourceSpan::point(0),
-        k,
-        distance,
-        "score",
-        pf.as_ref(),
-        Some(&prefilter),
-        ef,
-        params,
-        VectorRowMaterialization::WholeNode,
-    )
-    .await?;
+    let mut materialize = vector_materialization(&projection);
+    let rows = loop {
+        let rows = vector_search_rows(
+            snapshot,
+            Some(&label),
+            "node",
+            &property,
+            &q,
+            SourceSpan::point(0),
+            k,
+            distance,
+            "score",
+            pf.as_ref(),
+            Some(&prefilter),
+            ef,
+            params,
+            materialize,
+        )
+        .await?;
+        match bind_vector_nodes(snapshot, &label, rows, &projection).await? {
+            Some(rows) => break rows,
+            // A hit vanished between ranking and binding: rank again with
+            // whole nodes, which refills `k` past it (3.5.4 semantics).
+            None => materialize = VectorRowMaterialization::WholeNode,
+        }
+    };
     let raw: Vec<Vec<RuntimeValue>> = rows
         .into_iter()
         .map(|r| {
@@ -6462,6 +7073,7 @@ const HYBRID_HYDRATE_MIN_BATCH: usize = 16;
 async fn hybrid_search_procedure(
     args: &[Expression],
     yield_items: &[(String, String)],
+    hints: &ProcedureHints<'_>,
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
@@ -6711,6 +7323,25 @@ async fn hybrid_search_procedure(
     // already in the snapshot's node cache). Looking ids up one at a time made
     // each sparse-only hit a separate cold walk over every node run, so a
     // fused top-10 cost ten sequential object-store walks.
+    //
+    // The statement may read only part of each node; the defensive filter
+    // re-check reads the filter's properties, so those are bound too and
+    // dropped again afterwards.
+    let projection = effective_node_projection(hints.node_projection);
+    let hydrate_projection = match pf.as_ref() {
+        Some(_) => projection.union(&ProcNodeProjection::Props({
+            let mut keys = filter_properties.clone();
+            keys.sort();
+            keys.dedup();
+            keys
+        })),
+        None => projection.clone(),
+    };
+    let kept_keys: Option<Vec<String>> = match &projection {
+        ProcNodeProjection::All => None,
+        ProcNodeProjection::Props(keys) => Some(keys.clone()),
+        ProcNodeProjection::Unused | ProcNodeProjection::Structural => Some(Vec::new()),
+    };
     let mut raw = Vec::with_capacity(k.min(fused.len()));
     let mut next = 0usize;
     while raw.len() < k && next < fused.len() {
@@ -6720,22 +7351,31 @@ async fn hybrid_search_procedure(
         let chunk = &fused[next..end];
         next = end;
         let ids: Vec<NodeId> = chunk.iter().map(|(id, _)| *id).collect();
-        let views = snapshot.batch_lookup_nodes(&label, &ids).await?;
-        for ((_, score), view) in chunk.iter().zip(views) {
+        let nodes = hydrate_ranked(snapshot, &label, &ids, &hydrate_projection).await?;
+        for ((_, score), node) in chunk.iter().zip(nodes) {
             if raw.len() >= k {
                 break;
             }
-            let Some(view) = view else { continue };
-            let node_rv = RuntimeValue::Node(Box::new(NodeValue::from(view)));
+            let Some(mut node) = node else { continue };
             if let Some(pf) = pf.as_ref() {
                 let mut row = Row::new();
-                row.set("node".to_string(), node_rv.clone());
+                row.set("node".to_string(), RuntimeValue::Node(Box::new(node)));
                 row.set("score".to_string(), RuntimeValue::Float(*score));
                 if evaluate(pf, &row, params)?.as_bool() != Some(true) {
                     continue;
                 }
+                let Some(RuntimeValue::Node(checked)) = row.bindings.remove("node") else {
+                    unreachable!("the filter row binds its node");
+                };
+                node = *checked;
             }
-            raw.push(vec![node_rv, RuntimeValue::Float(*score)]);
+            if let Some(keys) = kept_keys.as_ref() {
+                node.properties.retain(|name, _| keys.contains(name));
+            }
+            raw.push(vec![
+                RuntimeValue::Node(Box::new(node)),
+                RuntimeValue::Float(*score),
+            ]);
         }
     }
     tracing::debug!(
@@ -13677,12 +14317,19 @@ fn execute_factor_operator<'a>(
                 name,
                 args,
                 yield_items,
+                limit_hint,
+                node_projection,
             } => {
+                let hints = ProcedureHints {
+                    limit_hint: limit_hint.as_ref(),
+                    node_projection,
+                };
                 let rows = flat_call_procedure(
                     namespace.as_deref(),
                     name,
                     args,
                     yield_items,
+                    &hints,
                     snapshot,
                     params,
                 )
