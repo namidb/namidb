@@ -243,7 +243,12 @@ async fn statement_lifecycle() {
         acked_in < Duration::from_millis(2800),
         "acknowledged after {acked_in:?}"
     );
-    assert!(namidb_server::statement::group_commits_inline() > inline_before);
+    // 3.6 fmw: with concurrent writes the long statements run on forks and
+    // do not hold the writer, so the committer itself commits the group and
+    // no statement has to commit it inline.
+    if std::env::var("NAMIDB_CONCURRENT_WRITES").as_deref() == Ok("0") {
+        assert!(namidb_server::statement::group_commits_inline() > inline_before);
+    }
     let (status, json) = first.await.unwrap();
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{json}");
     let (status, json) = second.await.unwrap();

@@ -907,12 +907,66 @@ impl ServerBackend {
                     return disconnected_observation(started, Some(QueryKind::Write));
                 }
             };
-            let Some(mut writer) = writer else {
+            let Some(writer) = writer else {
                 return RunObservation {
                     kind: Some(QueryKind::Write),
                     elapsed: started.elapsed(),
                     result: Err(writer_busy_error()),
                 };
+            };
+
+            // 3.6 fmw: an eligible statement first executes against a fork
+            // of the writer without holding it (see `concurrent_write`); the
+            // writer is held again below either way. A disconnect raises the
+            // statement's cancel flag and waits for it, as for the apply.
+            let (prephase, params) = {
+                let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+                let prepare = namidb_storage::cancel::with_cancel_flag(
+                    Arc::clone(&flag),
+                    crate::concurrent_write::prepare(
+                        writer,
+                        plan.clone(),
+                        params,
+                        self.state.write_deadline(),
+                        &self.state.snapshot,
+                        || self.state.memory.query_budget(),
+                        || self.state.lock_writer_owned_for_write(WriterLockKind::Bolt),
+                    ),
+                );
+                tokio::pin!(prepare);
+                tokio::select! {
+                    (prephase, _, params) = &mut prepare => (prephase, params),
+                    _ = cancellation.cancelled() => {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        // Nothing is staged before the writer applies it:
+                        // dropping the outcome releases any writer it holds.
+                        drop(prepare.await);
+                        return disconnected_observation(started, Some(QueryKind::Write));
+                    }
+                }
+            };
+            let (mut writer, prepared, budget) = match prephase {
+                crate::concurrent_write::Prephase::Locked {
+                    writer,
+                    prepared,
+                    budget,
+                } => (writer, prepared, budget),
+                crate::concurrent_write::Prephase::Busy => {
+                    return RunObservation {
+                        kind: Some(QueryKind::Write),
+                        elapsed: started.elapsed(),
+                        result: Err(writer_busy_error()),
+                    };
+                }
+                crate::concurrent_write::Prephase::Failed {
+                    error, progress, ..
+                } => {
+                    return RunObservation {
+                        kind: Some(QueryKind::Write),
+                        elapsed: started.elapsed(),
+                        result: Err(map_write_exec_err(error, Some(progress))),
+                    };
+                }
             };
 
             // Applying a write only mutates the in-memory pending batch, so it
@@ -945,9 +999,9 @@ impl ServerBackend {
                     writer.discard_batch();
                 }
             };
-            // Working-memory budget (#203), handed to the session with the
-            // returned rows so it lasts until they are pulled.
-            let budget = self.state.memory.query_budget();
+            // Working-memory budget (#203, from the optimistic phase above),
+            // handed to the session with the returned rows so it lasts until
+            // they are pulled.
             // 3.6 fw2: the apply runs off the runtime workers, so a long
             // statement cannot keep other connections (and `RETURN 1`) from
             // being polled. It owns the writer while it runs and hands it
@@ -964,7 +1018,8 @@ impl ServerBackend {
                         async move {
                             let result = namidb_query::with_query_memory(
                                 budget,
-                                namidb_query::execute_write_staged_reporting(
+                                namidb_query::exec::concurrent::stage_write_prepared(
+                                    prepared,
                                     &plan,
                                     &mut writer,
                                     &params,
@@ -3650,6 +3705,11 @@ mod tests {
         );
 
         cancellation.cancel();
+        // 3.6 fw2: a disconnect raises the statement's cancel flag and waits
+        // for it to stop at its next cooperative check; an object-store read
+        // in flight is not interrupted. Let the blocked read return.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        blocking_store.release.notify_waiters();
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
             .expect("cancelled RUN kept the writer pinned")

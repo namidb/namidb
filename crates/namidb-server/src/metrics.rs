@@ -1357,6 +1357,8 @@ impl Metrics {
         render_statement_lifecycle(&mut out);
         // 3.6 fd
         render_delete_batch(&mut out);
+        // 3.6 fmw
+        render_concurrent_writes(&mut out);
         out
     }
 }
@@ -1440,6 +1442,116 @@ fn render_delete_batch(out: &mut String) {
             "namidb_delete_incident_lookups_total{{kind=\"{kind}\"}} {value}"
         );
     }
+}
+
+// 3.6 fmw
+/// Concurrent auto-commit write statements (`crate::concurrent_write`).
+fn render_concurrent_writes(out: &mut String) {
+    use std::fmt::Write as _;
+    let writes = crate::concurrent_write::metrics();
+    let storage = namidb_storage::concurrent::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_writes_total Write statements executed against a fork and \
+         applied by the writer (optimistic), and re-runs after a conflict."
+    );
+    let _ = writeln!(out, "# TYPE namidb_concurrent_writes_total counter");
+    for (kind, value) in [
+        ("optimistic", writes.optimistic),
+        ("retries", writes.retries),
+        ("forks", storage.forks),
+        ("applied_ops", storage.applied_ops),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_concurrent_writes_total{{kind=\"{kind}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_write_conflicts_total Concurrent write statements whose reads \
+         were written after their fork, by cause (late: found at the apply itself)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_concurrent_write_conflicts_total counter"
+    );
+    for (cause, value) in writes
+        .conflicts
+        .iter()
+        .copied()
+        .chain([("late", writes.late_conflicts)])
+    {
+        let _ = writeln!(
+            out,
+            "namidb_concurrent_write_conflicts_total{{cause=\"{cause}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_write_fallbacks_total Write statements run holding the writer \
+         (3.5.5 path), by reason."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_concurrent_write_fallbacks_total counter"
+    );
+    for (reason, value) in &writes.fallbacks {
+        let _ = writeln!(
+            out,
+            "namidb_concurrent_write_fallbacks_total{{reason=\"{reason}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_writes_in_flight Write statements executing against a fork."
+    );
+    let _ = writeln!(out, "# TYPE namidb_concurrent_writes_in_flight gauge");
+    let _ = writeln!(
+        out,
+        "namidb_concurrent_writes_in_flight {}",
+        writes.in_flight
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_write_log_evictions_total Footprint-log chunks evicted at its \
+         key cap (their forks conflict)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_concurrent_write_log_evictions_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_concurrent_write_log_evictions_total {}",
+        storage.log_evictions
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_group_commit_batches_total Group commits that acknowledged requests, the \
+         requests they acknowledged, and the largest group."
+    );
+    let _ = writeln!(out, "# TYPE namidb_group_commit_batches_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_group_commit_batches_total {}",
+        writes.group_batches
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_group_commit_batch_members_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_group_commit_batch_members_total {}",
+        writes.group_batch_members
+    );
+    let _ = writeln!(out, "# TYPE namidb_group_commit_batch_max gauge");
+    let _ = writeln!(
+        out,
+        "namidb_group_commit_batch_max {}",
+        writes.group_batch_max
+    );
 }
 
 /// Load-signal gauges from [`namidb_storage::load`].
