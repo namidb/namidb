@@ -38,6 +38,11 @@ use super::walker::{execute_inner_with_routing, ExecError, PlanRouting};
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection};
 use crate::plan::logical::{CreateElement, LogicalPlan, RemoveOp, SetOp};
 
+// 3.6 fddl: node MERGE lookup without a covering unique key (field item F8).
+#[path = "merge_lookup.rs"]
+mod merge_lookup;
+pub use merge_lookup::{merge_lookup_stats, MergeLookupStats};
+
 /// Number of correlated point updates hydrated at once by the write-only fast
 /// path. 128 rows keeps even 1024d/large-document `NodeView`s bounded while
 /// still amortising object-store sidecar and Parquet range reads.
@@ -4566,6 +4571,20 @@ async fn merge_node_candidates_materialized(
     }
 
     let snap = writer.overlay_snapshot();
+    if let Some(candidates) = merge_lookup::unkeyed_merge_candidates(
+        &snap,
+        merge_scan_label(pattern.labels),
+        &expected.properties,
+    )
+    .await?
+    {
+        return Ok(candidates
+            .into_iter()
+            .map(NodeValue::from)
+            .filter(|node| materialized_node_matches(node, pattern.labels, expected))
+            .collect());
+    }
+    merge_lookup::note_full_scan();
     let candidates = snap
         .scan_label(merge_scan_label(pattern.labels))
         .await

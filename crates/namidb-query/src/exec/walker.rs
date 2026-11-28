@@ -4001,10 +4001,12 @@ async fn db_schema_procedure(
         )));
     }
     let (cols, raw): (Vec<&'static str>, Vec<Vec<RuntimeValue>>) = match (namespace, name) {
+        // 3.6 fddl (B4): names with live elements (or a schema object), not
+        // every name ever interned.
         (Some("db"), "labels") => (
             vec!["label"],
             snapshot
-                .observed_labels()
+                .listed_label_names()
                 .into_iter()
                 .map(|l| vec![RuntimeValue::String(l)])
                 .collect(),
@@ -4012,7 +4014,7 @@ async fn db_schema_procedure(
         (Some("db"), "relationshipTypes") => (
             vec!["relationshipType"],
             snapshot
-                .observed_edge_types()
+                .listed_edge_type_names()
                 .into_iter()
                 .map(|t| vec![RuntimeValue::String(t)])
                 .collect(),
@@ -4029,11 +4031,16 @@ async fn db_schema_procedure(
         (Some("db.schema"), "visualization") => {
             let schema = &snapshot.manifest().manifest.schema;
             let nodes: Vec<RuntimeValue> = snapshot
-                .observed_labels()
+                .listed_labels()
                 .into_iter()
-                .map(|label| {
+                .map(|listed| {
+                    let label = listed.name.clone();
                     let mut properties = std::collections::BTreeMap::new();
                     properties.insert("name".to_string(), RuntimeValue::String(label.clone()));
+                    if listed.is_empty() {
+                        // Kept for its constraint/index; no live node.
+                        properties.insert("empty".to_string(), RuntimeValue::Bool(true));
+                    }
                     let indexes: Vec<RuntimeValue> = schema
                         .labels
                         .get(&label)
@@ -4064,8 +4071,11 @@ async fn db_schema_procedure(
                 .observed_edge_endpoints()
                 .await
                 .map_err(ExecError::from)?;
+            let listed_types: BTreeSet<String> =
+                snapshot.listed_edge_type_names().into_iter().collect();
             let relationships: Vec<RuntimeValue> = endpoints
                 .into_iter()
+                .filter(|e| listed_types.contains(&e.edge_type))
                 .filter_map(|e| {
                     // A rel needs both endpoint labels; a type whose sample
                     // could not be resolved is omitted rather than pointed
