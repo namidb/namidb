@@ -17,6 +17,8 @@ pub mod limits;
 pub mod memory;
 pub mod path_count;
 pub mod pipeline;
+// 3.6 fpl
+pub mod plan_routes;
 pub mod row;
 pub mod show;
 pub mod text_scoring;
