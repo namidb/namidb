@@ -649,6 +649,8 @@ fn execute_operator<'a>(
                     let mut batch_results = batch_results.into_iter();
                     let mut out = Vec::new();
                     let mut guard = crate::exec::limits::DeadlineProbe::new();
+                    // 3.6 fpl: one scan fallback for all declined values.
+                    let mut memo = crate::exec::correlated_probe::ProbeMemo::default();
                     for (row, lookup_value) in evaluated_rows {
                         guard.tick()?;
                         let matches = match lookup_value {
@@ -659,7 +661,7 @@ fn execute_operator<'a>(
                             })?,
                             RuntimeValue::Null => Vec::new(),
                             other => {
-                                lookup_nodes_by_property_via_scan(snapshot, label, property, &other)
+                                memo.lookup(snapshot, label, property, &other, false)
                                     .await?
                             }
                         };
@@ -711,6 +713,8 @@ fn execute_operator<'a>(
                     // Materialising each found node is the costly step once
                     // the lookup batch is in: probe the guards as it runs.
                     let mut guard = crate::exec::limits::DeadlineProbe::new();
+                    // 3.6 fpl: one scan fallback for all declined values.
+                    let mut memo = crate::exec::correlated_probe::ProbeMemo::default();
                     for (row, lookup_value) in evaluated_rows {
                         guard.tick()?;
                         let found = if matches!(&lookup_value, RuntimeValue::String(_)) {
@@ -720,13 +724,10 @@ fn execute_operator<'a>(
                                 )
                             })?
                         } else {
-                            lookup_node_by_property_via_scan(
-                                snapshot,
-                                label,
-                                property,
-                                &lookup_value,
-                            )
-                            .await?
+                            memo.lookup(snapshot, label, property, &lookup_value, true)
+                                .await?
+                                .into_iter()
+                                .next()
                         };
                         if let Some(view) = found {
                             let mut new_row = row;
@@ -772,6 +773,8 @@ fn execute_operator<'a>(
 
                 let mut out = Vec::with_capacity(input_rows.len());
                 let mut guard = crate::exec::limits::DeadlineProbe::new();
+                // 3.6 fpl: one scan fallback for all declined values.
+                let mut memo = crate::exec::correlated_probe::ProbeMemo::default();
                 for row in input_rows {
                     guard.tick()?;
                     let lookup_val = evaluate(value, &row, params)?;
@@ -787,13 +790,8 @@ fn execute_operator<'a>(
                                 })?
                             }
                             _ => {
-                                lookup_nodes_by_property_via_scan(
-                                    snapshot,
-                                    label,
-                                    property,
-                                    &lookup_val,
-                                )
-                                .await?
+                                memo.lookup(snapshot, label, property, &lookup_val, false)
+                                    .await?
                             }
                         };
                         for view in views {
@@ -16344,7 +16342,7 @@ fn tuple_member_core_value(value: &RuntimeValue) -> Option<namidb_core::Value> {
 /// lookup a String key gets instead of scanning the label. A sidecar that
 /// predates numeric harvesting reports its own incompleteness
 /// (`numeric_complete`) and storage falls back to the scan on its own.
-fn indexable_probe_value(value: &RuntimeValue) -> Option<namidb_core::Value> {
+pub(crate) fn indexable_probe_value(value: &RuntimeValue) -> Option<namidb_core::Value> {
     match value {
         RuntimeValue::Bool(value) => Some(namidb_core::Value::Bool(*value)),
         RuntimeValue::Integer(value) => Some(namidb_core::Value::I64(*value)),

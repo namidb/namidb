@@ -30,6 +30,7 @@ pub mod anchor_choice;
 pub mod anchor_inversion;
 // 3.6 fpl
 pub mod anchor_reselect;
+pub mod correlated_lookup;
 pub mod decorrelation;
 pub mod edge_count_pushdown;
 pub mod join_conversion;
@@ -136,6 +137,10 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         let pushed = label_scan::fold_expand_target_labels(label_scan::scope_label_conjunct(
             pushed, catalog,
         ));
+        // 3.6 fpl: an equality (or IN) on an indexed property of a fresh
+        // node against a bound one becomes a per-row lookup before join
+        // conversion would scan the whole label into a hash table.
+        let pushed = correlated_lookup::apply_correlated_lookup(pushed, catalog);
         let hashed = convert_cross_to_hash(pushed, catalog);
         let decorrelated = convert_semi_apply_to_hash_semi_join(hashed, catalog);
         // RFC-016: reorder HashJoin orientations using the now-final

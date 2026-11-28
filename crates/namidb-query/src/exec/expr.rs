@@ -758,6 +758,51 @@ fn regex_match(
     Ok(RuntimeValue::Bool(re.is_match(subject)))
 }
 
+/// Key under which two values are Cypher-equal exactly when their keys are
+/// equal; `None` for values without one (compared pairwise instead).
+fn in_key(value: &RuntimeValue) -> Option<String> {
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    match value {
+        RuntimeValue::String(s) => Some(format!("s{s}")),
+        RuntimeValue::Bool(b) => Some(format!("b{b}")),
+        RuntimeValue::Integer(i) if (*i as f64).abs() < EXACT => Some(format!("n{i}")),
+        RuntimeValue::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < EXACT => {
+            Some(format!("n{}", *f as i64))
+        }
+        RuntimeValue::Float(f) if f.is_finite() && f.fract() != 0.0 => {
+            Some(format!("f{}", f.to_bits()))
+        }
+        RuntimeValue::Date(d) => Some(format!("D{d}")),
+        RuntimeValue::DateTime(t) => Some(format!("T{t}")),
+        _ => None,
+    }
+}
+
+/// `__in_keys`: distinct (by Cypher equality) non-null elements, in order.
+fn distinct_in_keys(items: &[RuntimeValue]) -> Vec<RuntimeValue> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unkeyed: Vec<usize> = Vec::new();
+    let mut out: Vec<RuntimeValue> = Vec::new();
+    for item in items {
+        if item.is_null() {
+            continue;
+        }
+        let fresh = match in_key(item) {
+            Some(key) => {
+                !unkeyed.iter().any(|&i| is_equal(&out[i], item)) && seen.insert(key)
+            }
+            None => !out.iter().any(|kept| is_equal(kept, item)),
+        };
+        if fresh {
+            if in_key(item).is_none() {
+                unkeyed.push(out.len());
+            }
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
 fn call_scalar_function(
     name: &str,
     args: &[&RuntimeValue],
@@ -1102,6 +1147,13 @@ fn call_scalar_function(
         "__path" => Ok(RuntimeValue::Path(
             args.iter().map(|arg| (*arg).clone()).collect(),
         )),
+        // 3.6 fpl: the distinct non-null elements of a list (an `IN` list a
+        // correlated index lookup unwinds); anything else holds no element.
+        "__in_keys" => match args {
+            [RuntimeValue::List(items)] => Ok(RuntimeValue::List(distinct_in_keys(items))),
+            [_] => Ok(RuntimeValue::List(Vec::new())),
+            _ => Err(EvalError::new("__in_keys expects one argument", span)),
+        },
         "__label_eq" => match args {
             // Label-membership test: `MATCH (n:A:B)` lowers to one
             // `__label_eq(n, "A")` per label, ANDed together. A node carrying
