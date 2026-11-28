@@ -5509,6 +5509,9 @@ fn build_search_compactions_blocking(
             break;
         };
         crate::background::pace();
+        if crate::background::deferred() {
+            return Err(Error::MemoryLimit);
+        }
         let consumed = resume_after.is_some_and(|after| entry.id <= after);
         if !consumed && last_id != Some(entry.id) {
             // Every version of `last_id` is consumed: a clean boundary.
