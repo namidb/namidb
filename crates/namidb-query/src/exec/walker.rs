@@ -3593,8 +3593,10 @@ const LEVEL_READ_BATCH: usize = 256;
 const LEVEL_FRONTIER_SOFT_STEPS: usize = 1_000_000;
 
 /// A relationship's stored identity, with its type as an index into the
-/// operator's edge types (no String per traversed edge).
-type LevelEdgeKey = (u16, NodeId, NodeId);
+/// operator's edge types (no String per traversed edge), and its ordinal
+/// among parallel relationships of one (type, start, end), so a path may
+/// use each of two parallel relationships once (3.6 fedge).
+type LevelEdgeKey = (u16, NodeId, NodeId, u32);
 
 /// One walk of a level-synchronous expansion: which seed it started from,
 /// where it is, and what it carries. No row: rows are built only for
@@ -3702,6 +3704,7 @@ async fn execute_expand_level_window(
                 .unwrap_or(u16::MAX),
             edge.src,
             edge.dst,
+            edge.ordinal,
         )
     };
     let target_cap = if skip_target_materialize {
