@@ -67,9 +67,7 @@ fn plain(expr: &Expression) -> bool {
         ExpressionKind::Property(access) => plain(&access.target),
         ExpressionKind::Index { target, index } => plain(target) && plain(index),
         ExpressionKind::Range { target, from, to } => {
-            plain(target)
-                && from.as_deref().is_none_or(plain)
-                && to.as_deref().is_none_or(plain)
+            plain(target) && from.as_deref().is_none_or(plain) && to.as_deref().is_none_or(plain)
         }
         ExpressionKind::Unary { expr, .. } | ExpressionKind::IsNull { expr, .. } => plain(expr),
         ExpressionKind::Binary { left, right, .. } => plain(left) && plain(right),
@@ -276,7 +274,10 @@ pub(crate) async fn try_late_page(
                 }
             }
             // Whatever the scan did not settle is read by id.
-            let ids: Vec<NodeId> = ids.into_iter().filter(|id| !keyed.contains_key(id)).collect();
+            let ids: Vec<NodeId> = ids
+                .into_iter()
+                .filter(|id| !keyed.contains_key(id))
+                .collect();
             traversal_work::record_page_key_reads(ids.len());
             for chunk in ids.chunks(KEY_READ_CHUNK) {
                 crate::exec::limits::check_deadline()?;

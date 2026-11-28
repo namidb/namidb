@@ -2610,8 +2610,11 @@ pub(crate) async fn execute_expand_projected(
     // the memtable, e.g. just ingested): the adjacency is resident, but the
     // endpoints were still resolved one seed at a time. Read the window
     // ahead under the hub edge budget, so the endpoints batch.
-    let memtable_edges =
-        traversal_batch && prefetch && !exact_prefetch && !edge_types.is_empty() && degree_bound.is_none();
+    let memtable_edges = traversal_batch
+        && prefetch
+        && !exact_prefetch
+        && !edge_types.is_empty()
+        && degree_bound.is_none();
     let mut capped_window = SEED_PREFETCH_CONCURRENCY;
     let mut capped_target_budget = cap.map_or(0, |cap| cap.saturating_mul(4).max(512));
     // A hub anywhere in the edge type (3.5.4: no read-ahead at all, so every
@@ -2959,7 +2962,8 @@ pub(crate) async fn execute_expand_projected(
                     .await?;
                     for (tail, list) in missing.into_iter().zip(lists) {
                         let list = Arc::new(list);
-                        if neighbour_memo_edges.saturating_add(list.len()) <= NEIGHBOUR_MEMO_MAX_EDGES
+                        if neighbour_memo_edges.saturating_add(list.len())
+                            <= NEIGHBOUR_MEMO_MAX_EDGES
                         {
                             if meter.active() {
                                 meter.add(estimate_edges_bytes(&list))?;
@@ -4156,7 +4160,10 @@ async fn execute_expand_level_window(
 
 /// Bind a hydrated node keeping only the properties in `keep` (all of them
 /// with `None`), counting what the projection left out.
-pub(crate) fn projected_node(view: namidb_storage::NodeView, keep: Option<&BTreeSet<String>>) -> RuntimeValue {
+pub(crate) fn projected_node(
+    view: namidb_storage::NodeView,
+    keep: Option<&BTreeSet<String>>,
+) -> RuntimeValue {
     if let Some(keep) = keep {
         record_projection(&view, keep);
     }
@@ -9644,7 +9651,10 @@ const FILTERED_FLAT_FIRST_CAP: usize = 1024;
 /// by operators, `IN`, string tests and null tests. `None` for anything else
 /// (the bare node, a function call, another variable, a subquery), so a
 /// filter evaluated on just these properties is the same filter.
-pub(crate) fn filter_property_projection(filter: &Expression, alias: &str) -> Option<BTreeSet<String>> {
+pub(crate) fn filter_property_projection(
+    filter: &Expression,
+    alias: &str,
+) -> Option<BTreeSet<String>> {
     fn visit(expr: &Expression, alias: &str, out: &mut BTreeSet<String>) -> bool {
         match &expr.kind {
             ExpressionKind::Literal(_) | ExpressionKind::Parameter(_) => true,
@@ -13652,13 +13662,14 @@ where
     O: std::future::Future<Output = Result<Vec<EdgeView>, ExecError>>,
     I: std::future::Future<Output = Result<Vec<EdgeView>, ExecError>>,
 {
-    let (mut out, incoming) =
-        if crate::exec::traversal_work::enabled(crate::exec::traversal_work::Switch::TraversalBatch) {
-            futures::try_join!(outgoing, incoming)?
-        } else {
-            let out = outgoing.await?;
-            (out, incoming.await?)
-        };
+    let (mut out, incoming) = if crate::exec::traversal_work::enabled(
+        crate::exec::traversal_work::Switch::TraversalBatch,
+    ) {
+        futures::try_join!(outgoing, incoming)?
+    } else {
+        let out = outgoing.await?;
+        (out, incoming.await?)
+    };
     out.extend(incoming.into_iter().filter(|edge| edge.src != edge.dst));
     Ok(out)
 }
@@ -18881,8 +18892,8 @@ impl PlanRouting {
     /// later operator reads its labels off the row (a stub carries only the
     /// labels its Expand asked for).
     pub(crate) fn with_stub_target(&self, alias: &str) -> Option<PlanRouting> {
-        let already_stub = !self.referenced_aliases.contains(alias)
-            || self.identity_only_aliases.contains(alias);
+        let already_stub =
+            !self.referenced_aliases.contains(alias) || self.identity_only_aliases.contains(alias);
         if already_stub || self.row_label_aliases.contains(alias) {
             return None;
         }

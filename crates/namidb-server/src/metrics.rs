@@ -2968,7 +2968,10 @@ fn render_traversal_work(out: &mut String) {
         ("page_late", t.page_late),
         ("page_key_scan", t.page_key_scans),
     ] {
-        let _ = writeln!(out, "namidb_traversal_route_total{{route=\"{route}\"}} {value}");
+        let _ = writeln!(
+            out,
+            "namidb_traversal_route_total{{route=\"{route}\"}} {value}"
+        );
     }
     let _ = writeln!(
         out,
@@ -2982,6 +2985,9 @@ fn render_traversal_work(out: &mut String) {
         ("hydrated", t.page_hydrated),
         ("key_read", t.page_key_reads),
     ] {
-        let _ = writeln!(out, "namidb_page_endpoint_rows_total{{kind=\"{kind}\"}} {value}");
+        let _ = writeln!(
+            out,
+            "namidb_page_endpoint_rows_total{{kind=\"{kind}\"}} {value}"
+        );
     }
 }
