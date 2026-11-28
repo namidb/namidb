@@ -64,6 +64,8 @@ pub mod wal;
 pub mod warm;
 // 3.6 t1
 pub mod search_query_telemetry;
+// 3.6 r
+pub mod row_route;
 
 pub use adjacency::{
     adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,
@@ -161,3 +163,5 @@ pub use sst::{
 pub use unique_index::UniqueProbe;
 pub use uri::{check_uri_within_prefix, parse_store, parse_uri, UriError};
 pub use wal::{WalRecord, WalSegment, WalSegmentRef, WalStore};
+// 3.6 r
+pub use read::{OrderedKeyRange, OrderedPrefixMode};

@@ -313,6 +313,10 @@ fn operator_output_kind(plan: &LogicalPlan) -> crate::exec::memory::OutputKind {
         LogicalPlan::TopN { .. } | LogicalPlan::Distinct { .. } | LogicalPlan::Union { .. } => {
             OutputKind::Replaced
         }
+        // A consuming projection frees each input row as it projects it.
+        LogicalPlan::Project {
+            distinct: false, ..
+        } if crate::exec::pipeline::row_pipeline_enabled() => OutputKind::Replaced,
         _ => OutputKind::Additive,
     }
 }
@@ -842,7 +846,11 @@ fn execute_operator<'a>(
                 }
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                let projected = project_rows(&rows, items, *discard_input_bindings, params)?;
+                let projected = if crate::exec::pipeline::row_pipeline_enabled() {
+                    project_rows_owned(rows, items, *discard_input_bindings, params)?
+                } else {
+                    project_rows(&rows, items, *discard_input_bindings, params)?
+                };
                 if *distinct {
                     dedup_rows(projected)
                 } else {
@@ -874,15 +882,33 @@ fn execute_operator<'a>(
                 // `execute_capped`, so the worst case equals today's
                 // behaviour. The sort/skip/take below are unchanged — they
                 // still truncate the (possibly over-shooting) result exactly.
-                let indexed_rows = if !keys.is_empty() && limit != u64::MAX {
-                    let bound = row_window_bound(skip, limit);
-                    try_indexed_ordered_node_prefix(input, keys, snapshot, bound).await?
-                } else {
-                    None
-                };
-                let mut rows = if let Some(rows) = indexed_rows {
-                    rows
-                } else if keys.is_empty() && limit != u64::MAX {
+                if !keys.is_empty() && limit != u64::MAX {
+                    // The indexed prefix returns the window itself, ordered
+                    // and with SKIP applied.
+                    if let Some(rows) = try_indexed_ordered_node_prefix(
+                        input, keys, snapshot, params, skip, limit, routing,
+                    )
+                    .await?
+                    {
+                        return Ok(rows);
+                    }
+                    // Any other key over a label scan: read the key columns
+                    // only, keep a bounded heap, hydrate the window.
+                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
+                        input,
+                        keys,
+                        snapshot,
+                        params,
+                        row_count_as_usize(skip),
+                        row_count_as_usize(limit),
+                        &routing.row_label_aliases,
+                    )
+                    .await?
+                    {
+                        return Ok(rows);
+                    }
+                }
+                let mut rows = if keys.is_empty() && limit != u64::MAX {
                     let cap = row_window_bound(skip, limit);
                     execute_capped(input, snapshot, params, outer, routing, cap).await?
                 } else {
@@ -1128,12 +1154,27 @@ fn execute_operator<'a>(
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
                 let mut out = Vec::new();
                 let mut meter = crate::exec::memory::GrowthMeter::new();
+                // 3.6: drop the bindings nothing above reads before copying
+                // the row onto every element (liveness, `unwind_keep`).
+                let keep = if crate::exec::pipeline::row_pipeline_enabled() {
+                    routing.unwind_keep(plan)
+                } else {
+                    None
+                };
+                if keep.is_some() {
+                    namidb_storage::row_route::record_row(
+                        namidb_storage::row_route::RowRoute::UnwindPruned,
+                    );
+                }
                 // `UNWIND xs AS x` where nothing after reads `xs`: take the
                 // list out of the row rather than copy it onto every
                 // element's row (quadratic in the list's length).
                 let consumed = match &list.kind {
                     crate::parser::ExpressionKind::Variable(ident)
-                        if routing.unwind_consumes(&ident.name) =>
+                        if keep.map_or_else(
+                            || routing.unwind_consumes(&ident.name),
+                            |keep| !keep.contains(&ident.name),
+                        ) =>
                     {
                         Some(ident.name.as_str())
                     }
@@ -1149,6 +1190,9 @@ fn execute_operator<'a>(
                         Some(v) => v,
                         None => evaluate(list, &row, params)?,
                     };
+                    if let Some(keep) = keep {
+                        row.bindings.retain(|name, _| keep.contains(name));
+                    }
                     match v {
                         RuntimeValue::List(items) => {
                             // The list's buffer stays allocated until the
@@ -1257,6 +1301,23 @@ fn execute_operator<'a>(
             } => {
                 if let Some(rows) =
                     try_metadata_node_count(input, group_by, aggregations, snapshot).await?
+                {
+                    Ok(rows)
+                } else if let Some(rows) = try_fused_unwind_aggregate(
+                    input,
+                    group_by,
+                    aggregations,
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    Ok(rows)
+                } else if let Some(rows) =
+                    try_fused_scan_aggregate(input, group_by, aggregations, snapshot, params)
+                        .await?
                 {
                     Ok(rows)
                 } else {
@@ -12743,32 +12804,198 @@ pub(crate) fn project_rows(
     Ok(out)
 }
 
+/// How [`project_rows_owned`] produces one projection item.
+#[derive(Clone, Copy)]
+enum ProjectMove<'p> {
+    /// Evaluate against the input row (borrowing).
+    Evaluate,
+    /// `RETURN x`: move the binding out of the consumed row.
+    Binding(&'p str),
+    /// `RETURN a.k`: move the property out of the consumed node / map.
+    Property(&'p str, &'p str),
+}
+
+/// Plan the moves of a discarding projection: an item that is a bare
+/// variable, or a property of one, may take its value out of the input row
+/// when no other item reads that variable. `None` when an item reads through
+/// a form whose reads are not visible (then every item is evaluated).
+fn plan_project_moves(items: &[ProjectionItem]) -> Option<Vec<ProjectMove<'_>>> {
+    let mut reads: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for item in items {
+        let mut names = Vec::new();
+        if !crate::exec::expr::collect_free_names(&item.expression, &mut names) {
+            return None;
+        }
+        for name in names {
+            *reads.entry(name).or_default() += 1;
+        }
+    }
+    let read_once = |name: &str| reads.get(name).copied() == Some(1);
+    Some(
+        items
+            .iter()
+            .map(|item| match &item.expression.kind {
+                ExpressionKind::Variable(var) if read_once(&var.name) => {
+                    ProjectMove::Binding(var.name.as_str())
+                }
+                ExpressionKind::Property(access) => match &access.target.kind {
+                    ExpressionKind::Variable(var) if read_once(&var.name) => {
+                        ProjectMove::Property(var.name.as_str(), access.key.name.as_str())
+                    }
+                    _ => ProjectMove::Evaluate,
+                },
+                _ => ProjectMove::Evaluate,
+            })
+            .collect(),
+    )
+}
+
+/// [`project_rows`] that consumes its input (3.6): each input row is freed
+/// as soon as it is projected, so the operator peaks at about
+/// `max(input, output)` instead of `input + output`, and a discarding
+/// projection (`WITH a.text AS t`) moves bare bindings and properties of
+/// bindings no other item reads out of the row instead of copying them. The
+/// rows are identical to [`project_rows`]'s; which error surfaces first can
+/// differ when several items fail.
+pub(crate) fn project_rows_owned(
+    rows: Vec<Row>,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    params: &Params,
+) -> Result<Vec<Row>, ExecError> {
+    namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::OwnedProjection);
+    let moves = if discard_input_bindings {
+        plan_project_moves(items)
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    // Input bytes freed since the last observation: credited against the
+    // output's growth, since the inputs' charge is still on the budget.
+    let mut freed = 0usize;
+    let mut values: Vec<Option<RuntimeValue>> = Vec::with_capacity(items.len());
+    for row in rows {
+        guard.tick()?;
+        if meter.active() {
+            freed = freed.saturating_add(crate::exec::memory::estimate_row_bytes(&row));
+        }
+        out.push(project_row_owned(
+            row,
+            items,
+            discard_input_bindings,
+            moves.as_deref(),
+            params,
+            &mut values,
+        )?);
+        if out.len() % METER_STRIDE == 0 {
+            meter.observe(&out)?;
+            meter.release(std::mem::take(&mut freed));
+        }
+    }
+    meter.observe(&out)?;
+    Ok(out)
+}
+
+/// One row of [`project_rows_owned`]: `moves` from [`plan_project_moves`]
+/// (discarding projections only), `values` a reusable scratch buffer.
+fn project_row_owned(
+    mut row: Row,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    moves: Option<&[ProjectMove<'_>]>,
+    params: &Params,
+    values: &mut Vec<Option<RuntimeValue>>,
+) -> Result<Row, ExecError> {
+    values.clear();
+    match moves {
+        Some(moves) => {
+            for (item, how) in items.iter().zip(moves) {
+                values.push(match how {
+                    ProjectMove::Evaluate => Some(evaluate(&item.expression, &row, params)?),
+                    _ => None,
+                });
+            }
+            for ((item, how), slot) in items.iter().zip(moves).zip(values.iter_mut()) {
+                let taken = match how {
+                    ProjectMove::Evaluate => continue,
+                    ProjectMove::Binding(name) => row.bindings.remove(*name),
+                    ProjectMove::Property(name, key) => row
+                        .bindings
+                        .remove(*name)
+                        .map(|target| crate::exec::expr::property_take(target, key)),
+                };
+                *slot = Some(match taken {
+                    Some(value) => value,
+                    // Unbound: evaluate for the exact error.
+                    None => evaluate(&item.expression, &row, params)?,
+                });
+            }
+        }
+        None => {
+            for item in items {
+                values.push(Some(evaluate(&item.expression, &row, params)?));
+            }
+        }
+    }
+    let mut new_row = if discard_input_bindings {
+        Row::new()
+    } else {
+        row
+    };
+    for (item, value) in items.iter().zip(values.drain(..)) {
+        new_row.set(
+            item.alias.clone(),
+            value.expect("every projection item produced a value"),
+        );
+    }
+    Ok(new_row)
+}
+
 // ───────────────────────── Sort / Distinct ───────────────────────────
 
 /// Serve `TopN(NodeScan)` for one ascending String property from its equality
-/// sidecar. Returns `None` for every shape/storage state where the ordinary
-/// executor must retain control.
+/// sidecar, returning exactly the rows of the `skip..skip + limit` window
+/// (SKIP already applied). Returns `None` for every shape/storage state where
+/// the ordinary executor must retain control.
+///
+/// Only the window is materialised (3.6): when the scan's projection reads
+/// nothing but the sort key, the rows are built from the confirmed postings
+/// with no hydration at all; otherwise only the `limit` window ids are
+/// hydrated, trimmed to the projection, and checked against their postings
+/// (a disagreement discards the indexed answer for the exact scan). 3.5.4
+/// hydrated every one of the `skip + limit` ids in full and skipped after
+/// (`NAMIDB_ORDERED_PREFIX=legacy` restores that).
 async fn try_indexed_ordered_node_prefix(
     input: &LogicalPlan,
     keys: &[OrderKey],
     snapshot: &Snapshot<'_>,
-    bound: usize,
+    params: &Params,
+    skip: u64,
+    limit: u64,
+    routing: &PlanRouting,
 ) -> Result<Option<Vec<Row>>, ExecError> {
+    use namidb_storage::row_route::{record_ordered, OrderedPrefixRoute};
+    use namidb_storage::OrderedPrefixMode;
     if keys.len() != 1 || !matches!(keys[0].direction, crate::parser::OrderDirection::Asc) {
         return Ok(None);
     }
+    // Keyset pagination: range bounds on the sort key, pushed into the scan
+    // (literals) or left in a filter right above it (parameters).
+    let (scan, filter) = match input {
+        LogicalPlan::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
+        other => (other, None),
+    };
     let LogicalPlan::NodeScan {
         label: Some(label),
         alias,
         predicates,
-        ..
-    } = input
+        projection,
+    } = scan
     else {
         return Ok(None);
     };
-    if !predicates.is_empty() {
-        return Ok(None);
-    }
     let ExpressionKind::Property(access) = &keys[0].expression.kind else {
         return Ok(None);
     };
@@ -12778,27 +13005,239 @@ async fn try_indexed_ordered_node_prefix(
     if target.name != *alias {
         return Ok(None);
     }
-    let Some(ids) = snapshot
-        .ordered_node_ids_by_string_property(label, &access.key.name, bound)
-        .await?
-    else {
+    let property = access.key.name.as_str();
+    let range = if predicates.is_empty() && filter.is_none() {
+        None
+    } else {
+        if !super::pipeline::keyset_enabled() {
+            return Ok(None);
+        }
+        let mut range = namidb_storage::OrderedKeyRange::default();
+        for predicate in predicates {
+            if !keyset_scan_bound(predicate, property, &mut range) {
+                return Ok(None);
+            }
+        }
+        if let Some(predicate) = filter {
+            if !keyset_filter_bounds(predicate, alias, property, params, &mut range)? {
+                return Ok(None);
+            }
+        }
+        Some(range)
+    };
+    let bound = row_window_bound(skip, limit);
+    let mode = OrderedPrefixMode::from_env();
+    let entries = match &range {
+        None => {
+            snapshot
+                .ordered_node_entries_by_string_property(label, property, bound, mode)
+                .await?
+        }
+        Some(range) => {
+            snapshot
+                .ordered_node_entries_by_string_property_in_range(
+                    label, property, range, bound, mode,
+                )
+                .await?
+        }
+    };
+    let Some(entries) = entries else {
         return Ok(None);
     };
-    let views = snapshot.batch_lookup_nodes(label, &ids).await?;
-    if views.iter().any(Option::is_none) {
-        return Ok(None);
+    if range.is_some() {
+        record_ordered(OrderedPrefixRoute::KeysetPage, 1);
     }
-    let rows = views
-        .into_iter()
-        .flatten()
-        .map(|view| {
-            Row::new().with(
-                alias.clone(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-            )
-        })
-        .collect();
+    if mode == OrderedPrefixMode::Legacy {
+        // 3.5.4: hydrate the whole prefix, let the caller skip.
+        let ids: Vec<NodeId> = entries.into_iter().map(|(_, id)| id).collect();
+        let views = snapshot.batch_lookup_nodes(label, &ids).await?;
+        if views.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let rows: Vec<Row> = views
+            .into_iter()
+            .flatten()
+            .map(|view| {
+                Row::new().with(
+                    alias.clone(),
+                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                )
+            })
+            .collect();
+        return Ok(Some(
+            rows.into_iter()
+                .skip(row_count_as_usize(skip))
+                .take(row_count_as_usize(limit))
+                .collect(),
+        ));
+    }
+    let start = row_count_as_usize(skip).min(entries.len());
+    let window = &entries[start..];
+    // Projection pushdown sets `Some(P)` only when the alias is read solely
+    // as `alias.key` for keys in P, so a P inside {sort key} is answered by
+    // the postings themselves. The label set is then just the scanned label,
+    // which only a row-label read (`*0..` source, labelled back-reference)
+    // could observe — those aliases stay hydrated.
+    let key_only = projection
+        .as_ref()
+        .is_some_and(|cols| cols.iter().all(|col| col == property))
+        && !routing.row_label_aliases.contains(alias.as_str());
+    if key_only {
+        let keep_key = projection
+            .as_ref()
+            .is_some_and(|cols| cols.iter().any(|col| col == property));
+        let rows: Vec<Row> = window
+            .iter()
+            .map(|(value, id)| {
+                let mut properties = std::collections::BTreeMap::new();
+                if keep_key {
+                    properties.insert(property.to_string(), RuntimeValue::String(value.clone()));
+                }
+                Row::new().with(
+                    alias.clone(),
+                    RuntimeValue::Node(Box::new(NodeValue {
+                        id: *id,
+                        labels: BTreeSet::from([label.clone()]),
+                        properties,
+                    })),
+                )
+            })
+            .collect();
+        record_ordered(OrderedPrefixRoute::KeyOnlyRows, rows.len());
+        return Ok(Some(rows));
+    }
+    let ids: Vec<NodeId> = window.iter().map(|(_, id)| *id).collect();
+    let views = snapshot.batch_lookup_nodes(label, &ids).await?;
+    let mut rows = Vec::with_capacity(views.len());
+    for ((value, _), view) in window.iter().zip(views) {
+        let Some(view) = view else {
+            record_ordered(OrderedPrefixRoute::BackstopMismatch, 1);
+            return Ok(None);
+        };
+        // Integrity backstop: the posting proved this row; the hydrated
+        // version must still carry the posting's value.
+        if !matches!(view.properties.get(property), Some(CoreValue::Str(current)) if current == value)
+        {
+            record_ordered(OrderedPrefixRoute::BackstopMismatch, 1);
+            return Ok(None);
+        }
+        let mut node = NodeValue::from(view);
+        if let Some(cols) = projection {
+            node.properties
+                .retain(|key, _| cols.iter().any(|col| col == key));
+        }
+        rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
+    }
+    record_ordered(OrderedPrefixRoute::WindowRows, rows.len());
     Ok(Some(rows))
+}
+
+/// Tighten `range` with a String bound `op value` (`op` as written with the
+/// property on the left).
+fn tighten_keyset_range(
+    range: &mut namidb_storage::OrderedKeyRange,
+    op: crate::parser::BinaryOp,
+    value: String,
+) -> bool {
+    use crate::parser::BinaryOp;
+    let (lower, inclusive) = match op {
+        BinaryOp::Gt => (true, false),
+        BinaryOp::Ge => (true, true),
+        BinaryOp::Lt => (false, false),
+        BinaryOp::Le => (false, true),
+        _ => return false,
+    };
+    let slot = if lower {
+        &mut range.lower
+    } else {
+        &mut range.upper
+    };
+    let tighter = match slot.as_ref() {
+        None => true,
+        Some((current, current_inclusive)) => {
+            let ord = value.cmp(current);
+            let ord = if lower { ord } else { ord.reverse() };
+            ord == Ordering::Greater || (ord == Ordering::Equal && *current_inclusive && !inclusive)
+        }
+    };
+    if tighter {
+        *slot = Some((value, inclusive));
+    }
+    true
+}
+
+/// A scan predicate the keyset route can serve: a String range bound on the
+/// sort key.
+fn keyset_scan_bound(
+    predicate: &namidb_storage::sst::predicates::ScanPredicate,
+    property: &str,
+    range: &mut namidb_storage::OrderedKeyRange,
+) -> bool {
+    use crate::parser::BinaryOp;
+    use namidb_storage::sst::predicates::ScanPredicate;
+    use namidb_storage::sst::stats::StatScalar;
+    let (op, column, value) = match predicate {
+        ScanPredicate::Gt { column, value } => (BinaryOp::Gt, column, value),
+        ScanPredicate::GtEq { column, value } => (BinaryOp::Ge, column, value),
+        ScanPredicate::Lt { column, value } => (BinaryOp::Lt, column, value),
+        ScanPredicate::LtEq { column, value } => (BinaryOp::Le, column, value),
+        _ => return false,
+    };
+    let (StatScalar::Utf8(value) | StatScalar::LargeUtf8(value)) = value else {
+        return false;
+    };
+    column == property && tighten_keyset_range(range, op, value.clone())
+}
+
+/// A residual filter the keyset route can serve: a conjunction of
+/// `alias.property <op> <literal or parameter>` comparisons whose values are
+/// Strings. `Ok(false)` for anything else (including a NULL or non-String
+/// bound, which the exact path answers).
+fn keyset_filter_bounds(
+    predicate: &Expression,
+    alias: &str,
+    property: &str,
+    params: &Params,
+    range: &mut namidb_storage::OrderedKeyRange,
+) -> Result<bool, ExecError> {
+    use crate::parser::BinaryOp;
+    let ExpressionKind::Binary { op, left, right } = &predicate.kind else {
+        return Ok(false);
+    };
+    if *op == BinaryOp::And {
+        return Ok(keyset_filter_bounds(left, alias, property, params, range)?
+            && keyset_filter_bounds(right, alias, property, params, range)?);
+    }
+    let is_key = |expr: &Expression| {
+        matches!(&expr.kind, ExpressionKind::Property(access)
+            if access.key.name == property
+                && matches!(&access.target.kind, ExpressionKind::Variable(v) if v.name == alias))
+    };
+    let is_constant = |expr: &Expression| {
+        matches!(
+            expr.kind,
+            ExpressionKind::Literal(_) | ExpressionKind::Parameter(_)
+        )
+    };
+    let (left, right) = (left.as_ref(), right.as_ref());
+    let (op, constant) = if is_key(left) && is_constant(right) {
+        (*op, right)
+    } else if is_key(right) && is_constant(left) {
+        let flipped = match op {
+            BinaryOp::Gt => BinaryOp::Lt,
+            BinaryOp::Ge => BinaryOp::Le,
+            BinaryOp::Lt => BinaryOp::Gt,
+            BinaryOp::Le => BinaryOp::Ge,
+            _ => return Ok(false),
+        };
+        (flipped, left)
+    } else {
+        return Ok(false);
+    };
+    let RuntimeValue::String(value) = evaluate(constant, &Row::new(), params)? else {
+        return Ok(false);
+    };
+    Ok(tighten_keyset_range(range, op, value))
 }
 
 pub(crate) fn sort_rows(
@@ -13265,22 +13704,145 @@ enum StreamAcc {
         int: i64,
         float: f64,
     },
+    // 3.6 r: folds with the exact arithmetic and tie rules of
+    // `aggregate_over`, so the row-retaining path is not needed for them.
+    CountDistinct {
+        n: i64,
+        seen: BTreeSet<String>,
+    },
+    /// `sum(DISTINCT ..)` (`seen` set) through `sum_values`' arithmetic.
+    SumExact {
+        seen: Option<BTreeSet<String>>,
+        sum: SumState,
+    },
+    Avg {
+        seen: Option<BTreeSet<String>>,
+        sum: SumState,
+        n: usize,
+    },
+    Min(Option<RuntimeValue>),
+    Max(Option<RuntimeValue>),
+    Collect {
+        seen: Option<BTreeSet<String>>,
+        items: Vec<RuntimeValue>,
+    },
+}
+
+/// Running state of [`sum_values`]: the same arithmetic, in the same order,
+/// with the same errors.
+#[derive(Default)]
+struct SumState {
+    is_float: bool,
+    int: i64,
+    float: f64,
+}
+
+impl SumState {
+    fn add(&mut self, v: &RuntimeValue) -> Result<(), ExecError> {
+        match v {
+            RuntimeValue::Integer(n) => {
+                if self.is_float {
+                    self.float += *n as f64;
+                } else {
+                    // Silent wrap-around would return a plausible wrong number
+                    // at exactly the corpus sizes where sums get large.
+                    self.int = self.int.checked_add(*n).ok_or_else(|| {
+                        ExecError::Runtime(
+                            "integer overflow in sum(); cast an operand with                              toFloat() to aggregate beyond 64-bit range"
+                                .into(),
+                        )
+                    })?;
+                }
+            }
+            RuntimeValue::Float(f) => {
+                if !self.is_float {
+                    self.float = self.int as f64;
+                    self.is_float = true;
+                }
+                self.float += *f;
+            }
+            _ => {
+                return Err(ExecError::Runtime(format!(
+                    "sum/avg requires numeric values, got {}",
+                    v.type_name()
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    fn value(&self) -> RuntimeValue {
+        if self.is_float {
+            RuntimeValue::Float(self.float)
+        } else {
+            RuntimeValue::Integer(self.int)
+        }
+    }
+}
+
+/// `true` when `v` was seen before (DISTINCT); records it otherwise and adds
+/// the bytes the set grew by to `grown`.
+fn seen_before(seen: &mut Option<BTreeSet<String>>, v: &RuntimeValue, grown: &mut usize) -> bool {
+    let Some(seen) = seen else {
+        return false;
+    };
+    let fp = fingerprint_value(v);
+    let bytes = fp.capacity().saturating_add(64);
+    if seen.insert(fp) {
+        *grown = grown.saturating_add(bytes);
+        false
+    } else {
+        true
+    }
 }
 
 impl StreamAcc {
     fn new(agg: &AggregateExpr) -> Self {
+        let seen = |distinct: bool| distinct.then(BTreeSet::new);
         match agg {
-            AggregateExpr::Sum { .. } => StreamAcc::Sum {
+            AggregateExpr::Sum {
+                distinct: false, ..
+            } => StreamAcc::Sum {
                 any: false,
                 is_float: false,
                 int: 0,
                 float: 0.0,
             },
+            AggregateExpr::Sum { distinct: true, .. } => StreamAcc::SumExact {
+                seen: seen(true),
+                sum: SumState::default(),
+            },
+            AggregateExpr::Count {
+                distinct: true,
+                arg: Some(_),
+            } => StreamAcc::CountDistinct {
+                n: 0,
+                seen: BTreeSet::new(),
+            },
+            AggregateExpr::Avg { distinct, .. } => StreamAcc::Avg {
+                seen: seen(*distinct),
+                sum: SumState::default(),
+                n: 0,
+            },
+            AggregateExpr::Min { .. } => StreamAcc::Min(None),
+            AggregateExpr::Max { .. } => StreamAcc::Max(None),
+            AggregateExpr::Collect { distinct, .. } => StreamAcc::Collect {
+                seen: seen(*distinct),
+                items: Vec::new(),
+            },
             _ => StreamAcc::Count(0),
         }
     }
 
-    fn update(&mut self, agg: &AggregateExpr, row: &Row, params: &Params) -> Result<(), ExecError> {
+    /// Fold one row; returns the bytes of state it added (DISTINCT sets,
+    /// collected values, a new min / max).
+    fn update(
+        &mut self,
+        agg: &AggregateExpr,
+        row: &Row,
+        params: &Params,
+    ) -> Result<usize, ExecError> {
+        let mut grown = 0usize;
         match (self, agg) {
             (StreamAcc::Count(n), AggregateExpr::Count { arg, .. }) => {
                 let counted = match arg {
@@ -13334,18 +13896,78 @@ impl StreamAcc {
                     }
                 }
             }
+            (StreamAcc::CountDistinct { n, seen }, AggregateExpr::Count { arg: Some(e), .. }) => {
+                let v = evaluate_agg_arg(e, row, params)?;
+                if !v.is_null() {
+                    let fp = fingerprint_value(&v);
+                    let bytes = fp.capacity().saturating_add(64);
+                    if seen.insert(fp) {
+                        *n += 1;
+                        grown = bytes;
+                    }
+                }
+            }
+            (StreamAcc::SumExact { seen, sum }, AggregateExpr::Sum { arg, .. }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                if !v.is_null() && !seen_before(seen, &v, &mut grown) {
+                    sum.add(&v)?;
+                }
+            }
+            (StreamAcc::Avg { seen, sum, n }, AggregateExpr::Avg { arg, .. }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                if !v.is_null() && !seen_before(seen, &v, &mut grown) {
+                    sum.add(&v)?;
+                    *n += 1;
+                }
+            }
+            (StreamAcc::Min(best), AggregateExpr::Min { arg }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                // `Iterator::min_by`: the kept value is replaced only when it
+                // compares Greater, so the first of equal minima wins.
+                if !v.is_null()
+                    && best
+                        .as_ref()
+                        .is_none_or(|kept| order_for_sort(kept, &v, false) == Ordering::Greater)
+                {
+                    let v = v.into_owned();
+                    grown = crate::exec::memory::estimate_value_bytes(&v);
+                    *best = Some(v);
+                }
+            }
+            (StreamAcc::Max(best), AggregateExpr::Max { arg }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                // `Iterator::max_by`: replaced unless the kept value compares
+                // Greater, so the last of equal maxima wins.
+                if !v.is_null()
+                    && best
+                        .as_ref()
+                        .is_none_or(|kept| order_for_sort(kept, &v, false) != Ordering::Greater)
+                {
+                    let v = v.into_owned();
+                    grown = crate::exec::memory::estimate_value_bytes(&v);
+                    *best = Some(v);
+                }
+            }
+            (StreamAcc::Collect { seen, items }, AggregateExpr::Collect { arg, .. }) => {
+                let v = evaluate_agg_arg(arg, row, params)?;
+                if !v.is_null() && !seen_before(seen, &v, &mut grown) {
+                    let v = v.into_owned();
+                    grown = grown.saturating_add(crate::exec::memory::estimate_value_bytes(&v));
+                    items.push(v);
+                }
+            }
             _ => {
                 return Err(ExecError::Runtime(
                     "streamed aggregate state mismatch".into(),
                 ))
             }
         }
-        Ok(())
+        Ok(grown)
     }
 
     fn finish(self) -> RuntimeValue {
         match self {
-            StreamAcc::Count(n) => RuntimeValue::Integer(n),
+            StreamAcc::Count(n) | StreamAcc::CountDistinct { n, .. } => RuntimeValue::Integer(n),
             StreamAcc::Sum { any: false, .. } => RuntimeValue::Integer(0),
             StreamAcc::Sum {
                 is_float: true,
@@ -13353,6 +13975,15 @@ impl StreamAcc {
                 ..
             } => RuntimeValue::Float(float),
             StreamAcc::Sum { int, .. } => RuntimeValue::Integer(int),
+            StreamAcc::SumExact { sum, .. } => sum.value(),
+            StreamAcc::Avg { n: 0, .. } => RuntimeValue::Null,
+            StreamAcc::Avg { sum, n, .. } => match sum.value() {
+                RuntimeValue::Integer(t) => RuntimeValue::Float(t as f64 / n as f64),
+                RuntimeValue::Float(f) => RuntimeValue::Float(f / n as f64),
+                _ => RuntimeValue::Null,
+            },
+            StreamAcc::Min(v) | StreamAcc::Max(v) => v.unwrap_or(RuntimeValue::Null),
+            StreamAcc::Collect { items, .. } => RuntimeValue::List(items),
         }
     }
 }
@@ -13369,74 +14000,17 @@ fn execute_aggregate_streaming(
     aggregations: &[(String, AggregateExpr)],
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    use std::collections::BTreeMap;
-    let mut groups: BTreeMap<String, (Vec<RuntimeValue>, Vec<StreamAcc>)> = BTreeMap::new();
-    let mut meter = crate::exec::memory::GrowthMeter::new();
-    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    let mut fold = StreamFold::new(group_by, aggregations, params);
     for row in rows {
-        guard.tick()?;
-        let mut key_vals = Vec::with_capacity(group_by.len());
-        let mut fingerprint = String::new();
-        for (expr, _) in group_by {
-            let v = evaluate(expr, &row, params)?;
-            fingerprint.push_str(&fingerprint_value(&v));
-            fingerprint.push('|');
-            key_vals.push(v);
-        }
-        let group = match groups.entry(fingerprint) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                if meter.active() {
-                    meter.add(
-                        entry
-                            .key()
-                            .capacity()
-                            .saturating_add(crate::exec::memory::estimate_values_bytes(&key_vals))
-                            .saturating_add(AGGREGATE_GROUP_OVERHEAD_BYTES),
-                    )?;
-                }
-                let accs = aggregations
-                    .iter()
-                    .map(|(_, a)| StreamAcc::new(a))
-                    .collect();
-                entry.insert((key_vals, accs))
-            }
-        };
-        for (acc, (_, agg)) in group.1.iter_mut().zip(aggregations) {
-            acc.update(agg, &row, params)?;
-        }
+        fold.fold(&row)?;
     }
-    if groups.is_empty() && group_by.is_empty() {
-        let mut row = Row::new();
-        for (alias, agg) in aggregations {
-            row.set(alias.clone(), aggregate_over(&[], agg, params)?);
-        }
-        return Ok(vec![row]);
-    }
-    let mut out = Vec::with_capacity(groups.len());
-    for (_, (key_vals, accs)) in groups {
-        guard.tick()?;
-        let mut row = Row::new();
-        for ((_, alias), v) in group_by.iter().zip(key_vals) {
-            row.set(alias.clone(), v);
-        }
-        for ((alias, _), acc) in aggregations.iter().zip(accs) {
-            row.set(alias.clone(), acc.finish());
-        }
-        out.push(row);
-    }
-    meter.observe(&out)?;
-    Ok(out)
+    fold.finish()
 }
 
-pub(crate) fn execute_aggregate(
-    rows: Vec<Row>,
-    group_by: &[(Expression, String)],
-    aggregations: &[(String, AggregateExpr)],
-    params: &Params,
-) -> Result<Vec<Row>, ExecError> {
-    use std::collections::BTreeMap;
-    if !aggregations.is_empty()
+/// Whether every aggregation folds one row at a time (non-distinct `count`
+/// and `sum`), i.e. [`StreamFold`] can serve the aggregate.
+fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
+    !aggregations.is_empty()
         && aggregations.iter().all(|(_, a)| {
             matches!(
                 a,
@@ -13449,7 +14023,320 @@ pub(crate) fn execute_aggregate(
                 }
             )
         })
-    {
+}
+
+/// Whether every aggregation has an exact streamed fold (3.6): `count`,
+/// `sum`, `avg`, `min`, `max` and `collect`, DISTINCT or not. Only with the
+/// row pipeline on; `stdev` and `percentile` keep the row-retaining path.
+fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
+    crate::exec::pipeline::row_pipeline_enabled()
+        && !aggregations.is_empty()
+        && aggregations.iter().all(|(_, a)| {
+            matches!(
+                a,
+                AggregateExpr::Count { .. }
+                    | AggregateExpr::Sum { .. }
+                    | AggregateExpr::Avg { .. }
+                    | AggregateExpr::Min { .. }
+                    | AggregateExpr::Max { .. }
+                    | AggregateExpr::Collect { .. }
+            )
+        })
+}
+
+/// The streamed grouping state of [`execute_aggregate_streaming`]: rows are
+/// folded one at a time by reference, so a caller can fold rows it never
+/// materialises (the fused UNWIND below).
+struct StreamFold<'a> {
+    group_by: &'a [(Expression, String)],
+    aggregations: &'a [(String, AggregateExpr)],
+    params: &'a Params,
+    groups: std::collections::BTreeMap<String, (Vec<RuntimeValue>, Vec<StreamAcc>)>,
+    meter: crate::exec::memory::GrowthMeter,
+    guard: crate::exec::limits::DeadlineProbe,
+}
+
+impl<'a> StreamFold<'a> {
+    fn new(
+        group_by: &'a [(Expression, String)],
+        aggregations: &'a [(String, AggregateExpr)],
+        params: &'a Params,
+    ) -> Self {
+        StreamFold {
+            group_by,
+            aggregations,
+            params,
+            groups: std::collections::BTreeMap::new(),
+            meter: crate::exec::memory::GrowthMeter::new(),
+            guard: crate::exec::limits::DeadlineProbe::new(),
+        }
+    }
+
+    fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
+        self.guard.tick()?;
+        let params = self.params;
+        let mut key_vals = Vec::with_capacity(self.group_by.len());
+        let mut fingerprint = String::new();
+        for (expr, _) in self.group_by {
+            let v = evaluate(expr, row, params)?;
+            fingerprint.push_str(&fingerprint_value(&v));
+            fingerprint.push('|');
+            key_vals.push(v);
+        }
+        let group = match self.groups.entry(fingerprint) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if self.meter.active() {
+                    self.meter.add(
+                        entry
+                            .key()
+                            .capacity()
+                            .saturating_add(crate::exec::memory::estimate_values_bytes(&key_vals))
+                            .saturating_add(AGGREGATE_GROUP_OVERHEAD_BYTES),
+                    )?;
+                }
+                let accs = self
+                    .aggregations
+                    .iter()
+                    .map(|(_, a)| StreamAcc::new(a))
+                    .collect();
+                entry.insert((key_vals, accs))
+            }
+        };
+        let mut grown = 0usize;
+        for (acc, (_, agg)) in group.1.iter_mut().zip(self.aggregations) {
+            grown = grown.saturating_add(acc.update(agg, row, params)?);
+        }
+        if grown > 0 {
+            self.meter.add(grown)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<Row>, ExecError> {
+        if self.groups.is_empty() && self.group_by.is_empty() {
+            let mut row = Row::new();
+            for (alias, agg) in self.aggregations {
+                row.set(alias.clone(), aggregate_over(&[], agg, self.params)?);
+            }
+            return Ok(vec![row]);
+        }
+        let mut out = Vec::with_capacity(self.groups.len());
+        for (_, (key_vals, accs)) in std::mem::take(&mut self.groups) {
+            self.guard.tick()?;
+            let mut row = Row::new();
+            for ((_, alias), v) in self.group_by.iter().zip(key_vals) {
+                row.set(alias.clone(), v);
+            }
+            for ((alias, _), acc) in self.aggregations.iter().zip(accs) {
+                row.set(alias.clone(), acc.finish());
+            }
+            out.push(row);
+        }
+        self.meter.observe(&out)?;
+        Ok(out)
+    }
+}
+
+// 3.6 r (2c-i): fused UNWIND -> streamed aggregate.
+/// `... UNWIND list AS x RETURN <keys>, <aggregates>` (every aggregate with
+/// an exact streamed fold, see [`aggregations_fold`]): fold each element
+/// straight into the aggregate instead of materialising one row per element.
+/// The source row is bound once and the element written into it in place, so
+/// a list still read by the aggregate (`size(xs)`, `xs[i]`) is never copied
+/// per element. Same errors, row-cap and deadline probes as the two-step
+/// path: the cap counts the elements the UNWIND would have produced.
+/// `None` when the shape does not fuse.
+async fn try_fused_unwind_aggregate(
+    input: &LogicalPlan,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    outer: Option<&Row>,
+    routing: &PlanRouting,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if !aggregations_fold(aggregations) {
+        return Ok(None);
+    }
+    let LogicalPlan::Unwind {
+        input: source,
+        list,
+        alias,
+    } = input
+    else {
+        return Ok(None);
+    };
+    let rows = execute_inner_with_routing(source, snapshot, params, outer, routing).await?;
+    namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::FusedAggregate);
+    let mut fold = StreamFold::new(group_by, aggregations, params);
+    let mut produced = 0usize;
+    for mut row in rows {
+        crate::exec::limits::check_deadline()?;
+        match evaluate(list, &row, params)? {
+            RuntimeValue::List(items) => {
+                for item in items {
+                    if produced % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                        crate::exec::limits::check_deadline()?;
+                        crate::exec::limits::check_row_cap(produced)?;
+                    }
+                    row.set(alias.clone(), item);
+                    fold.fold(&row)?;
+                    produced += 1;
+                }
+            }
+            RuntimeValue::Null => {}
+            v => {
+                return Err(ExecError::Runtime(format!(
+                    "UNWIND requires a list; got {}",
+                    v.type_name()
+                )))
+            }
+        }
+    }
+    fold.finish().map(Some)
+}
+
+/// One stage of [`try_fused_scan_aggregate`], innermost first.
+enum ScanFoldStage<'p> {
+    Filter(&'p Expression),
+    Project {
+        items: &'p [ProjectionItem],
+        discard: bool,
+        moves: Option<Vec<ProjectMove<'p>>>,
+    },
+}
+
+// 3.6 r (2c-i): label scan -> WHERE / WITH chain -> streamed aggregate.
+/// `MATCH (a:L) [WHERE ..] [WITH <exprs> [WHERE ..]]* RETURN <keys>,
+/// <aggregates>` (see [`aggregations_fold`]): each scanned node runs
+/// through the filters and the (non-DISTINCT) projections and is folded
+/// into the aggregate at once, so
+/// neither the scanned rows nor any projected intermediate is materialised.
+/// With no pushed predicates the label is streamed from storage
+/// (`visit_label_with_projection`); otherwise the slim scan is consumed row
+/// by row. Same rows, row cap (the scan's rows are counted) and deadline as
+/// the operator-at-a-time path; with several failing rows the first error
+/// reported can differ. `None` when the shape does not fuse.
+async fn try_fused_scan_aggregate(
+    input: &LogicalPlan,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if !aggregations_fold(aggregations) {
+        return Ok(None);
+    }
+    let mut stages = Vec::new();
+    let mut current = input;
+    loop {
+        match current {
+            LogicalPlan::Filter { input, predicate } => {
+                stages.push(ScanFoldStage::Filter(predicate));
+                current = input;
+            }
+            LogicalPlan::Project {
+                input,
+                items,
+                distinct: false,
+                discard_input_bindings,
+            } => {
+                stages.push(ScanFoldStage::Project {
+                    items,
+                    discard: *discard_input_bindings,
+                    moves: if *discard_input_bindings {
+                        plan_project_moves(items)
+                    } else {
+                        None
+                    },
+                });
+                current = input;
+            }
+            _ => break,
+        }
+    }
+    let LogicalPlan::NodeScan {
+        label: Some(label),
+        alias,
+        predicates,
+        projection: Some(columns),
+    } = current
+    else {
+        return Ok(None);
+    };
+    stages.reverse();
+    namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::FusedScanAggregate);
+    let mut fold = StreamFold::new(group_by, aggregations, params);
+    let mut values: Vec<Option<RuntimeValue>> = Vec::new();
+    let mut scanned = 0usize;
+    let mut push = |view: namidb_storage::NodeView| -> Result<(), ExecError> {
+        if scanned % namidb_storage::cancel::CHECK_STRIDE == 0 {
+            crate::exec::limits::check_deadline()?;
+            crate::exec::limits::check_row_cap(scanned)?;
+        }
+        scanned += 1;
+        let mut row = Row::new().with(
+            alias.clone(),
+            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+        );
+        for stage in &stages {
+            match stage {
+                ScanFoldStage::Filter(predicate) => {
+                    if evaluate(predicate, &row, params)?.as_bool() != Some(true) {
+                        return Ok(());
+                    }
+                }
+                ScanFoldStage::Project {
+                    items,
+                    discard,
+                    moves,
+                } => {
+                    row = project_row_owned(
+                        row,
+                        items,
+                        *discard,
+                        moves.as_deref(),
+                        params,
+                        &mut values,
+                    )?;
+                }
+            }
+        }
+        fold.fold(&row)
+    };
+    if predicates.is_empty() {
+        snapshot
+            .visit_label_with_projection::<_, ExecError>(label, columns, &mut push)
+            .await?;
+    } else {
+        // Same scan limit as the plain NodeScan: past the row cap the scan
+        // stops at cap + 1 rows and the check below reports the cap.
+        let views = scan_node_views(
+            snapshot,
+            Some(label.as_str()),
+            predicates,
+            Some(columns.as_slice()),
+            row_cap_scan_limit(snapshot, Some(label.as_str())),
+        )
+        .await?;
+        for view in views {
+            push(view)?;
+        }
+    }
+    drop(push);
+    crate::exec::limits::check_row_cap(scanned)?;
+    fold.finish().map(Some)
+}
+
+pub(crate) fn execute_aggregate(
+    rows: Vec<Row>,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    params: &Params,
+) -> Result<Vec<Row>, ExecError> {
+    use std::collections::BTreeMap;
+    if aggregations_stream(aggregations) || aggregations_fold(aggregations) {
         return execute_aggregate_streaming(rows, group_by, aggregations, params);
     }
 
@@ -13699,14 +14586,11 @@ fn percentile_fraction(rows: &[Row], e: &Expression, params: &Params) -> Result<
 fn evaluate_agg_arg<'r>(
     arg: &Expression,
     row: &'r Row,
-    params: &Params,
+    params: &'r Params,
 ) -> Result<std::borrow::Cow<'r, RuntimeValue>, ExecError> {
-    if let ExpressionKind::Variable(id) = &arg.kind {
-        if let Some(value) = row.get(&id.name) {
-            return Ok(std::borrow::Cow::Borrowed(value));
-        }
-    }
-    Ok(std::borrow::Cow::Owned(evaluate(arg, row, params)?))
+    // Borrows a bound value, a parameter, a stored property or a list
+    // element (3.6); computes anything else.
+    Ok(crate::exec::expr::evaluate_ref(arg, row, params)?)
 }
 
 fn collect_non_null(
@@ -13752,50 +14636,16 @@ fn collect_non_null(
 }
 
 fn sum_values(vals: &[RuntimeValue]) -> Result<RuntimeValue, ExecError> {
-    let mut is_float = false;
-    let mut i_total: i64 = 0;
-    let mut f_total: f64 = 0.0;
+    let mut sum = SumState::default();
     for v in vals {
-        match v {
-            RuntimeValue::Integer(n) => {
-                if is_float {
-                    f_total += *n as f64;
-                } else {
-                    // Silent wrap-around would return a plausible wrong number
-                    // at exactly the corpus sizes where sums get large.
-                    i_total = i_total.checked_add(*n).ok_or_else(|| {
-                        ExecError::Runtime(
-                            "integer overflow in sum(); cast an operand with                              toFloat() to aggregate beyond 64-bit range"
-                                .into(),
-                        )
-                    })?;
-                }
-            }
-            RuntimeValue::Float(f) => {
-                if !is_float {
-                    f_total = i_total as f64;
-                    is_float = true;
-                }
-                f_total += *f;
-            }
-            _ => {
-                return Err(ExecError::Runtime(format!(
-                    "sum/avg requires numeric values, got {}",
-                    v.type_name()
-                )))
-            }
-        }
+        sum.add(v)?;
     }
     if vals.is_empty() {
         // openCypher: `sum` over zero rows is 0, unlike avg/min/max which are
         // NULL. `Avg` handles its own empty case before calling here.
         return Ok(RuntimeValue::Integer(0));
     }
-    if is_float {
-        Ok(RuntimeValue::Float(f_total))
-    } else {
-        Ok(RuntimeValue::Integer(i_total))
-    }
+    Ok(sum.value())
 }
 
 // ───────────────────────── NodeId conversion ─────────────────────────
@@ -14213,6 +15063,10 @@ fn factor_output_kind(plan: &LogicalPlan) -> crate::exec::memory::OutputKind {
         | LogicalPlan::TopN { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::Union { .. } => OutputKind::Replaced,
+        // A consuming projection frees each materialised input row.
+        LogicalPlan::Project {
+            distinct: false, ..
+        } if crate::exec::pipeline::row_pipeline_enabled() => OutputKind::Replaced,
         _ => OutputKind::Additive,
     }
 }
@@ -14727,7 +15581,11 @@ fn execute_factor_operator<'a>(
                     execute_factor_inner_with_routing(input, snapshot, params, outer, routing)
                         .await?;
                 let input_rows = materialize_metered(input_set)?;
-                let projected = project_rows(&input_rows, items, *discard_input_bindings, params)?;
+                let projected = if crate::exec::pipeline::row_pipeline_enabled() {
+                    project_rows_owned(input_rows, items, *discard_input_bindings, params)?
+                } else {
+                    project_rows(&input_rows, items, *discard_input_bindings, params)?
+                };
                 let rows = if *distinct {
                     dedup_rows(projected)?
                 } else {
@@ -14762,15 +15620,30 @@ fn execute_factor_operator<'a>(
                 // regardless of input cardinality.
                 let skip = resolve_row_count(skip, params, "SKIP")?;
                 let limit = resolve_row_count(limit, params, "LIMIT")?;
-                let indexed_rows = if !keys.is_empty() && limit != u64::MAX {
-                    let bound = row_window_bound(skip, limit);
-                    try_indexed_ordered_node_prefix(input, keys, snapshot, bound).await?
-                } else {
-                    None
-                };
-                let input_set = if let Some(rows) = indexed_rows {
-                    FactorRowSet::from_flat(rows)
-                } else if keys.is_empty() && limit != u64::MAX {
+                if !keys.is_empty() && limit != u64::MAX {
+                    // Same windowed indexed prefix as the flat TopN arm.
+                    if let Some(rows) = try_indexed_ordered_node_prefix(
+                        input, keys, snapshot, params, skip, limit, routing,
+                    )
+                    .await?
+                    {
+                        return Ok(FactorRowSet::from_flat(rows));
+                    }
+                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
+                        input,
+                        keys,
+                        snapshot,
+                        params,
+                        row_count_as_usize(skip),
+                        row_count_as_usize(limit),
+                        &routing.row_label_aliases,
+                    )
+                    .await?
+                    {
+                        return Ok(FactorRowSet::from_flat(rows));
+                    }
+                }
+                let input_set = if keys.is_empty() && limit != u64::MAX {
                     let cap = row_window_bound(skip, limit);
                     FactorRowSet::from_flat(
                         execute_capped(input, snapshot, params, outer, routing, cap).await?,
@@ -14953,10 +15826,35 @@ fn execute_factor_operator<'a>(
                 let mut out = Vec::new();
                 // Same working-memory meter as the flat Unwind arm (#203).
                 let mut meter = crate::exec::memory::GrowthMeter::new();
-                for row in input_rows {
+                // Same liveness pruning as the flat Unwind arm (3.6).
+                let keep = if crate::exec::pipeline::row_pipeline_enabled() {
+                    routing.unwind_keep(plan)
+                } else {
+                    None
+                };
+                if keep.is_some() {
+                    namidb_storage::row_route::record_row(
+                        namidb_storage::row_route::RowRoute::UnwindPruned,
+                    );
+                }
+                let consumed = match (&list.kind, keep) {
+                    (crate::parser::ExpressionKind::Variable(ident), Some(keep))
+                        if !keep.contains(&ident.name) =>
+                    {
+                        Some(ident.name.as_str())
+                    }
+                    _ => None,
+                };
+                for mut row in input_rows {
                     // Same cancellation probes as the flat Unwind arm.
                     crate::exec::limits::check_deadline()?;
-                    let v = evaluate(list, &row, params)?;
+                    let v = match consumed.and_then(|name| row.bindings.remove(name)) {
+                        Some(v) => v,
+                        None => evaluate(list, &row, params)?,
+                    };
+                    if let Some(keep) = keep {
+                        row.bindings.retain(|name, _| keep.contains(name));
+                    }
                     match v {
                         RuntimeValue::List(items) => {
                             // The list's buffer stays allocated until the
@@ -15004,6 +15902,24 @@ fn execute_factor_operator<'a>(
             } => {
                 if let Some(rows) =
                     try_metadata_node_count(input, group_by, aggregations, snapshot).await?
+                {
+                    Ok(FactorRowSet::from_flat(rows))
+                } else if let Some(rows) = try_fused_unwind_aggregate(
+                    input,
+                    group_by,
+                    aggregations,
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    // Same fused fold as the flat arm (its source runs flat).
+                    Ok(FactorRowSet::from_flat(rows))
+                } else if let Some(rows) =
+                    try_fused_scan_aggregate(input, group_by, aggregations, snapshot, params)
+                        .await?
                 {
                     Ok(FactorRowSet::from_flat(rows))
                 } else {
@@ -16474,6 +17390,15 @@ pub(crate) struct PlanRouting {
     /// instead of copying it onto every element's row: a 20,000-item list
     /// would otherwise be copied 20,000 times.
     dead_unwind_sources: BTreeSet<String>,
+    // 3.6 r
+    /// Per UNWIND node (keyed by its address in the analysed plan): the
+    /// bindings anything above it reads. The UNWIND drops every other binding
+    /// before copying its row onto each element, so a list (or node) that
+    /// nothing downstream reads is not copied once per element. Absent when
+    /// the UNWIND sits under an operator that needs the whole row (DISTINCT,
+    /// joins, Expand, subqueries, writes) or under a root that returns
+    /// whatever its rows bind.
+    unwind_keep: HashMap<usize, BTreeSet<String>>,
 }
 
 impl PlanRouting {
@@ -16492,7 +17417,16 @@ impl PlanRouting {
             row_label_aliases,
             transactional_property_reads: plan_requires_transactional_property_reads(plan),
             dead_unwind_sources: collect_dead_unwind_sources(plan),
+            unwind_keep: collect_unwind_keep(plan),
         }
+    }
+
+    /// The bindings the UNWIND node `plan` must keep (see `unwind_keep`).
+    fn unwind_keep(&self, plan: &LogicalPlan) -> Option<&BTreeSet<String>> {
+        if self.unwind_keep.is_empty() {
+            return None;
+        }
+        self.unwind_keep.get(&(plan as *const LogicalPlan as usize))
     }
 
     /// Whether the UNWIND over the bare variable `name` is its last reader
@@ -17017,6 +17951,149 @@ fn collect_dead_unwind_sources(plan: &LogicalPlan) -> BTreeSet<String> {
         .filter(|(name, uses)| *uses == 1 && !read_elsewhere.contains(name))
         .map(|(name, _)| name)
         .collect()
+}
+
+/// Whether the statement rooted at `plan` returns only what its final
+/// projection names: rows reach the client only through a RETURN projection,
+/// an aggregate or a write's discarded result; any other root hands back
+/// whatever its rows bind.
+fn plan_result_names_its_columns(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Project {
+            discard_input_bindings: true,
+            ..
+        }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::DiscardResult { .. } => true,
+        LogicalPlan::TopN { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Filter { input, .. } => plan_result_names_its_columns(input),
+        LogicalPlan::Union { left, right, .. } => {
+            plan_result_names_its_columns(left) && plan_result_names_its_columns(right)
+        }
+        _ => false,
+    }
+}
+
+/// See `PlanRouting::unwind_keep`. A top-down liveness pass: `live` is the
+/// set of bindings read above the current operator (`None` = everything).
+/// Only order- and multiplicity-preserving operators that read named
+/// bindings propagate a set; every other operator hands its children `None`,
+/// so the analysis is conservative by construction.
+fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
+    fn read(expr: &Expression, live: &mut Option<BTreeSet<String>>) {
+        let Some(set) = live else {
+            return;
+        };
+        let mut names = Vec::new();
+        if crate::exec::expr::collect_free_names(expr, &mut names) {
+            set.extend(names.into_iter().map(str::to_string));
+        } else {
+            *live = None;
+        }
+    }
+    fn aggregate_reads(agg: &AggregateExpr, live: &mut Option<BTreeSet<String>>) {
+        match agg {
+            AggregateExpr::Count { arg, .. } => {
+                if let Some(arg) = arg {
+                    read(arg, live);
+                }
+            }
+            AggregateExpr::Sum { arg, .. }
+            | AggregateExpr::Avg { arg, .. }
+            | AggregateExpr::Min { arg }
+            | AggregateExpr::Max { arg }
+            | AggregateExpr::Collect { arg, .. }
+            | AggregateExpr::Stdev { arg, .. } => read(arg, live),
+            AggregateExpr::Percentile {
+                arg, percentile, ..
+            } => {
+                read(arg, live);
+                read(percentile, live);
+            }
+        }
+    }
+    fn walk(
+        plan: &LogicalPlan,
+        live: Option<BTreeSet<String>>,
+        out: &mut HashMap<usize, BTreeSet<String>>,
+    ) {
+        match plan {
+            LogicalPlan::Project {
+                input,
+                items,
+                distinct,
+                discard_input_bindings,
+            } => {
+                // DISTINCT over the whole row compares every input binding.
+                let mut child = if *distinct && !*discard_input_bindings {
+                    None
+                } else if *discard_input_bindings {
+                    Some(BTreeSet::new())
+                } else {
+                    live
+                };
+                for item in items {
+                    read(&item.expression, &mut child);
+                }
+                walk(input, child, out);
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggregations,
+            } => {
+                let mut child = Some(BTreeSet::new());
+                for (expr, _) in group_by {
+                    read(expr, &mut child);
+                }
+                for (_, agg) in aggregations {
+                    aggregate_reads(agg, &mut child);
+                }
+                walk(input, child, out);
+            }
+            LogicalPlan::Filter { input, predicate } => {
+                let mut child = live;
+                read(predicate, &mut child);
+                walk(input, child, out);
+            }
+            LogicalPlan::TopN { input, keys, .. } => {
+                let mut child = live;
+                for key in keys {
+                    read(&key.expression, &mut child);
+                }
+                walk(input, child, out);
+            }
+            LogicalPlan::Unwind { input, list, alias } => {
+                if let Some(keep) = &live {
+                    out.insert(plan as *const LogicalPlan as usize, keep.clone());
+                }
+                let mut child = live.map(|mut set| {
+                    set.remove(alias);
+                    set
+                });
+                read(list, &mut child);
+                walk(input, child, out);
+            }
+            LogicalPlan::Union {
+                left,
+                right,
+                all: true,
+            } => {
+                walk(left, live.clone(), out);
+                walk(right, live, out);
+            }
+            other => {
+                for child in other.children() {
+                    walk(child, None, out);
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    let root = plan_result_names_its_columns(plan).then(BTreeSet::new);
+    walk(plan, root, &mut out);
+    out
 }
 
 fn visit_set_op(s: &crate::plan::logical::SetOp, out: &mut BTreeSet<String>) {
