@@ -937,6 +937,7 @@ mod indexed_sparse_filter {
 
         cap.update(8);
         let capped_before = probe.barrier_pins();
+        let fallbacks_before = namidb_query::exec::vector_routes::thread_counts();
         let capped = run(&writer, cypher, vec![]).await;
         assert_eq!(
             probe.barrier_pins() - capped_before,
@@ -945,12 +946,118 @@ mod indexed_sparse_filter {
              exactly once before the exact fallback"
         );
         assert_eq!(
+            namidb_query::exec::vector_routes::thread_counts()
+                .since(&fallbacks_before)
+                .text_fallback(namidb_query::exec::vector_routes::TextFallback::CandidateCap),
+            1,
+            "the candidate-cap fallback is counted"
+        );
+        assert_eq!(
             titles(&capped),
             titles(&indexed),
             "reaching the candidate cap must fall back without changing recall or rank"
         );
         assert_eq!(
             titles(&capped),
+            vec![
+                "eligible-a".to_string(),
+                "eligible-b".to_string(),
+                "eligible-c".to_string()
+            ]
+        );
+    }
+
+    /// A capped ranking that holds too few members scores the filter's
+    /// members exactly (a small share of the label) instead of scanning the
+    /// label: the same rows and scores as the uncapped ranking and as the
+    /// exact scan.
+    #[tokio::test]
+    async fn hybrid_filtered_bm25_capped_prefix_scores_the_members_exactly() {
+        use namidb_query::exec::vector_routes::{
+            all_but, set_switches_for_tests, thread_counts, Switch, TextFallback,
+        };
+        // Selective route on but below the member count (3), so the
+        // widening rounds run and reach the cap.
+        let cap = CapEnvGuard::with_selective(64, 1);
+        let mut docs = other_docs(16);
+        docs.extend([
+            (
+                "eligible-a".into(),
+                "acme".into(),
+                "alpha a1 a2 a3 a4 a5".into(),
+            ),
+            (
+                "eligible-b".into(),
+                "acme".into(),
+                "alpha b1 b2 b3 b4 b5 b6 b7".into(),
+            ),
+            (
+                "eligible-c".into(),
+                "acme".into(),
+                "alpha c1 c2 c3 c4 c5 c6 c7 c8 c9".into(),
+            ),
+        ]);
+        let borrowed = borrowed_docs(&docs);
+        let (writer, _ids, _probe) = indexed_corpus("hybrid-ft-member-score", &borrowed).await;
+        let cypher = "CALL search.hybrid({ label: 'Doc', query_text: 'alpha', \
+             text_property: 'body', k: 3, k_sparse: 3, \
+             filter: { rank: 7 } }) \
+             YIELD node, score RETURN node.title AS title, score";
+        let uncapped = run(&writer, cypher, vec![]).await;
+
+        cap.update(8);
+        let before = thread_counts();
+        let scored = run(&writer, cypher, vec![]).await;
+        let took = thread_counts().since(&before);
+        assert_eq!(
+            took.text_fallback(TextFallback::MemberScored),
+            1,
+            "{took:?}"
+        );
+        assert_eq!(
+            took.text_fallback(TextFallback::CandidateCap),
+            0,
+            "{took:?}"
+        );
+
+        set_switches_for_tests(Some(all_but(&[Switch::TextMemberScore])));
+        let before = thread_counts();
+        let scanned = run(&writer, cypher, vec![]).await;
+        let took = thread_counts().since(&before);
+        set_switches_for_tests(None);
+        assert_eq!(
+            took.text_fallback(TextFallback::CandidateCap),
+            1,
+            "{took:?}"
+        );
+
+        let rows = |rows: &[namidb_query::Row]| -> Vec<(String, f64)> {
+            rows.iter()
+                .map(|row| {
+                    let title = match row.get("title") {
+                        Some(RuntimeValue::String(title)) => title.clone(),
+                        other => panic!("title: {other:?}"),
+                    };
+                    let score = match row.get("score") {
+                        Some(RuntimeValue::Float(score)) => *score,
+                        other => panic!("score: {other:?}"),
+                    };
+                    (title, score)
+                })
+                .collect()
+        };
+        assert_eq!(
+            rows(&scored),
+            rows(&scanned),
+            "member scoring == exact scan"
+        );
+        assert_eq!(
+            rows(&scored),
+            rows(&uncapped),
+            "member scoring == uncapped ranking"
+        );
+        assert_eq!(
+            titles(&scored),
             vec![
                 "eligible-a".to_string(),
                 "eligible-b".to_string(),

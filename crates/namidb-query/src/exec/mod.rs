@@ -30,6 +30,7 @@ pub mod temporal;
 pub mod text_scoring;
 pub mod traversal_work;
 pub mod value;
+pub mod vector_routes;
 pub mod walker;
 pub mod writer;
 

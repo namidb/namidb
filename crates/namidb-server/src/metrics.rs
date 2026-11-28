@@ -1381,6 +1381,8 @@ impl Metrics {
         render_traversal_work(&mut out);
         // 3.6 fcold
         render_cold_path(&mut out);
+        // 3.6 v2
+        render_vector_filter_routes(&mut out);
         out
     }
 }
@@ -3288,6 +3290,77 @@ fn render_traversal_work(out: &mut String) {
         let _ = writeln!(
             out,
             "namidb_page_endpoint_rows_total{{kind=\"{kind}\"}} {value}"
+        );
+    }
+}
+
+// 3.6 v2
+/// Filtered vector / hybrid executor routes and filtered text fallbacks from
+/// [`namidb_query::exec::vector_routes`].
+fn render_vector_filter_routes(out: &mut String) {
+    use namidb_query::exec::vector_routes::{counters, Route, TextFallback};
+    use std::fmt::Write as _;
+    let c = counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_vector_filter_route_total Filtered vector searches (and filtered hybrid \
+         dense legs) by the route that answered them."
+    );
+    let _ = writeln!(out, "# TYPE namidb_vector_filter_route_total counter");
+    for route in Route::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_vector_filter_route_total{{route=\"{}\"}} {}",
+            route.as_str(),
+            c.route(route)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_vector_filter_rounds_total Index probes made by filtered vector searches \
+         (rounds / statements is the mean rounds per statement)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_vector_filter_rounds_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_vector_filter_rounds_total{{kind=\"statements\"}} {}",
+        c.filtered_statements
+    );
+    let _ = writeln!(
+        out,
+        "namidb_vector_filter_rounds_total{{kind=\"rounds\"}} {}",
+        c.filtered_rounds
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_vector_hydrate_total Node lookups made to hydrate or re-score vector \
+         index hits (calls and ids), and int8 re-scores skipped because scores were exact."
+    );
+    let _ = writeln!(out, "# TYPE namidb_vector_hydrate_total counter");
+    for (kind, value) in [
+        ("calls", c.hydrate_calls),
+        ("ids", c.hydrate_ids),
+        ("rescore_skipped", c.rescore_skipped),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_vector_hydrate_total{{kind=\"{kind}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_filter_fallback_total Filtered text rankings (search.bm25 with a \
+         filter, hybrid sparse legs) that fell back to the exact scan of the label, by reason \
+         (member_scored: the candidate cap was reached and the filter's members were scored \
+         exactly instead of scanning the label)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_filter_fallback_total counter");
+    for reason in TextFallback::ALL {
+        let _ = writeln!(
+            out,
+            "namidb_text_filter_fallback_total{{reason=\"{}\"}} {}",
+            reason.as_str(),
+            c.text_fallback(reason)
         );
     }
 }
