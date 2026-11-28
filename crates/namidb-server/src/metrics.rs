@@ -1351,6 +1351,8 @@ impl Metrics {
         );
         // 3.6 w0
         render_load(&mut out);
+        // 3.6 fddl
+        render_fddl(&mut out);
         out
     }
 }
@@ -1951,5 +1953,62 @@ mod tests {
         let s = sanitize_query(&long);
         assert!(s.ends_with("..."));
         assert!(s.len() <= 303);
+    }
+}
+
+// 3.6 fddl
+/// `DROP CONSTRAINT` outcomes, schema-listing decisions (`db.labels()` /
+/// `db.relationshipTypes()` live-count filter) and the routes a MERGE without
+/// a unique key takes.
+fn render_fddl(out: &mut String) {
+    use std::fmt::Write as _;
+    let (dropped, noop, failed) = crate::drop_constraint::drop_constraint_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_drop_constraint_total DROP CONSTRAINT statements by outcome (noop: IF \
+         EXISTS on a missing constraint)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_drop_constraint_total counter");
+    for (outcome, value) in [("dropped", dropped), ("noop", noop), ("failed", failed)] {
+        let _ = writeln!(
+            out,
+            "namidb_drop_constraint_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let (hidden, unknown, defined_empty) = namidb_storage::read::schema_listing_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_schema_listing_names_total Names a schema listing hid as empty, kept \
+         because their live count was unknown, or kept empty for a constraint/index."
+    );
+    let _ = writeln!(out, "# TYPE namidb_schema_listing_names_total counter");
+    for (decision, value) in [
+        ("hidden_empty", hidden),
+        ("kept_unknown", unknown),
+        ("kept_defined_empty", defined_empty),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_schema_listing_names_total{{decision=\"{decision}\"}} {value}"
+        );
+    }
+    let routes = namidb_query::merge_lookup_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_merge_unkeyed_lookups_total Node MERGE lookups without a covering unique \
+         key, by route (index: property index; pushdown_scan: key-column scan with pushed \
+         equality; projected_scan: key-column scan; full_scan: whole-label scan)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_merge_unkeyed_lookups_total counter");
+    for (route, value) in [
+        ("index", routes.index),
+        ("pushdown_scan", routes.pushdown_scan),
+        ("projected_scan", routes.projected_scan),
+        ("full_scan", routes.full_scan),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_merge_unkeyed_lookups_total{{route=\"{route}\"}} {value}"
+        );
     }
 }

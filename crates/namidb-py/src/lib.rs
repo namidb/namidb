@@ -2053,6 +2053,7 @@ fn is_schema_ddl(parsed: &Query) -> bool {
         || parsed.as_drop_vector_index().is_some()
         || parsed.as_drop_fulltext_index().is_some()
         || parsed.as_create_constraint().is_some()
+        || parsed.as_drop_constraint().is_some()
         || parsed.as_create_index().is_some()
 }
 
@@ -2172,6 +2173,21 @@ async fn run_write(
                 &c.label.name,
                 &properties,
                 c.if_not_exists,
+            )
+            .await
+            .map_err(map_storage_err)?;
+        return Ok(empty_query_result());
+    }
+    if let Some(c) = parsed.as_drop_constraint() {
+        let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
+        guard
+            .drop_unique_constraint(
+                namidb_storage::DropConstraintTarget {
+                    name: c.name.as_ref().map(|n| n.name.as_str()),
+                    label: c.label.as_ref().map(|l| l.name.as_str()),
+                    properties: &properties,
+                },
+                c.if_exists,
             )
             .await
             .map_err(map_storage_err)?;

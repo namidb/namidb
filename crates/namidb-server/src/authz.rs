@@ -100,6 +100,13 @@ pub enum SchemaOp<'a> {
     },
     /// `CREATE INDEX … ON …` over `(label, property)`.
     CreateIndex { label: &'a str, property: &'a str },
+    /// `DROP CONSTRAINT` by name and/or by `(label, properties)` target
+    /// (`properties` is empty for the by-name form).
+    DropConstraint {
+        name: Option<&'a str>,
+        label: Option<&'a str>,
+        properties: &'a [String],
+    },
 }
 
 /// The default hook: allows every request. Wiring it is behavior-preserving —
