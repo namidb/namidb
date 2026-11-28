@@ -181,7 +181,11 @@ impl fmt::Display for CreateFulltextIndexClause {
         }
         write!(f, "ON :{}({})", self.label, props)?;
         if let Some(analyzer) = self.analyzer {
-            write!(f, " OPTIONS {{analyzer: '{analyzer}'}}")?;
+            if analyzer.stopwords() {
+                write!(f, " OPTIONS {{analyzer: '{analyzer}', stopwords: true}}")?;
+            } else {
+                write!(f, " OPTIONS {{analyzer: '{analyzer}'}}")?;
+            }
         }
         Ok(())
     }
