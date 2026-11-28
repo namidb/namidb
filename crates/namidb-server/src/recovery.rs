@@ -179,21 +179,39 @@ impl WriterHealth {
 const FENCE_PROBE_PREFIX: &str = "fenced by peer writer";
 
 /// Read-side fence probe: compare the store's current manifest epoch with
-/// the published snapshot's, lock-free (no writer mutex, one advisory GET).
+/// the published snapshot's, lock-free (no writer mutex).
 /// Fencing was write-path-only — a fenced zombie kept serving stale reads
 /// with a green health check indefinitely; this turns that split-brain
 /// window into a readiness failure. Called from the periodic maintenance
 /// loops (single- and multi-tenant).
+///
+/// Since 3.6 the probe never LISTs the pointer family (which holds every
+/// version of a restore-point window): one HEAD of `p<local+1>` answers
+/// "nobody committed past this snapshot" (epoch parity), and only when a
+/// newer pointer exists is the head found with O(log Δ) HEADs and its
+/// pointer read (one small GET) for the epoch. A peer claim always commits
+/// a newer pointer, so it is still detected. `NAMIDB_FENCE_PROBE=list`
+/// restores the 3.5 probe (a full `load_current`).
 pub(crate) async fn probe_read_fence(
     manifest_store: &namidb_storage::ManifestStore,
     snapshot: &SnapshotCell,
     health: &WriterHealth,
     namespace: &str,
 ) {
-    match manifest_store.load_current().await {
-        Ok(current) => {
-            let observed = current.manifest.epoch.as_u64();
-            let local = snapshot.load().manifest().manifest.epoch.as_u64();
+    let local_snapshot = snapshot.load();
+    let local = local_snapshot.manifest().manifest.epoch.as_u64();
+    let local_version = local_snapshot.manifest_version();
+    drop(local_snapshot);
+    let observed = if fence_probe_lists() {
+        manifest_store
+            .load_current()
+            .await
+            .map(|current| current.manifest.epoch.as_u64())
+    } else {
+        observe_head_epoch(manifest_store, local_version, local).await
+    };
+    match observed {
+        Ok(observed) => {
             if observed > local {
                 warn!(
                     namespace,
@@ -208,6 +226,30 @@ pub(crate) async fn probe_read_fence(
         // be briefly unreachable); the next tick retries.
         Err(e) => tracing::debug!(namespace, error = %e, "read-fence probe failed"),
     }
+}
+
+/// The epoch of the newest pointer above `local_version`, or `local` when
+/// there is none (nobody committed past the published snapshot).
+async fn observe_head_epoch(
+    manifest_store: &namidb_storage::ManifestStore,
+    local_version: u64,
+    local: u64,
+) -> namidb_storage::Result<u64> {
+    let Some(head) = manifest_store.newer_pointer(local_version).await? else {
+        return Ok(local);
+    };
+    match manifest_store.pointer_at(head).await? {
+        Some(pointer) => Ok(pointer.epoch.as_u64()),
+        // Found by HEAD a moment ago and gone now: only a sweep of a far
+        // newer horizon does that; read the head the 3.5 way.
+        None => Ok(manifest_store.load_current().await?.manifest.epoch.as_u64()),
+    }
+}
+
+/// `NAMIDB_FENCE_PROBE=list`: probe with a full `load_current` (a LIST of the
+/// pointer family per tick), as 3.5 did.
+fn fence_probe_lists() -> bool {
+    std::env::var("NAMIDB_FENCE_PROBE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("list"))
 }
 
 /// If `err` means the writer session is beyond in-place retry — fenced,
@@ -381,6 +423,118 @@ mod tests {
         cell.store(a.owned_snapshot());
         probe_read_fence(&ms, &cell, &health, "fence-probe").await;
         assert!(!health.is_degraded(), "{:?}", health.degraded_reason());
+    }
+
+    /// 3.6 p2: the probe never LISTs the pointer family, sends one HEAD per
+    /// tick while nobody else commits, and still sees a peer claim.
+    #[tokio::test]
+    async fn probe_sends_no_list_and_still_detects_a_peer_claim() {
+        use namidb_core::NamespaceId;
+        use namidb_storage::{ManifestStore, NamespacePaths, WriterSession};
+        use object_store::path::Path;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions,
+            PutOptions, PutPayload, PutResult,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc as StdArc;
+
+        #[derive(Debug)]
+        struct ListCounting {
+            inner: StdArc<dyn object_store::ObjectStore>,
+            lists: AtomicUsize,
+            heads: AtomicUsize,
+        }
+        impl std::fmt::Display for ListCounting {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ListCounting")
+            }
+        }
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for ListCounting {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if options.head {
+                    self.heads.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.get_opts(location, options).await
+            }
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.lists.fetch_add(1, Ordering::SeqCst);
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.lists.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+        }
+
+        let inner: StdArc<dyn object_store::ObjectStore> =
+            StdArc::new(object_store::memory::InMemory::new());
+        let counting = StdArc::new(ListCounting {
+            inner: inner.clone(),
+            lists: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
+        });
+        let store: StdArc<dyn object_store::ObjectStore> = counting.clone();
+        let paths = NamespacePaths::new("tenants", NamespaceId::new("fence-probe-head").unwrap());
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let a = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        let cell = SnapshotCell::new(a.owned_snapshot());
+        let health = WriterHealth::new();
+
+        for _ in 0..3 {
+            counting.heads.store(0, Ordering::SeqCst);
+            probe_read_fence(&ms, &cell, &health, "fence-probe-head").await;
+            assert!(!health.is_degraded());
+            assert_eq!(counting.heads.load(Ordering::SeqCst), 1, "one HEAD per idle tick");
+        }
+        let _b = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        probe_read_fence(&ms, &cell, &health, "fence-probe-head").await;
+        assert!(health.is_degraded(), "{:?}", health.degraded_reason());
+        assert_eq!(counting.lists.load(Ordering::SeqCst), 0, "the probe must not LIST");
     }
 
     /// Under `FencePolicy::Yield` a fenced writer stays degraded and leaves

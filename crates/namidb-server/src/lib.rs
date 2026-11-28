@@ -27,6 +27,8 @@ pub mod recovery;
 pub mod registry;
 pub mod shared;
 pub mod tls;
+// 3.6 p2
+mod version_token;
 // OIDC/JWT bearer-token validation (RFC-015 Wave A). Optional: only compiled
 // with the `jwt` Cargo feature, which adds reqwest + jsonwebtoken.
 #[cfg(feature = "jwt")]
@@ -4980,8 +4982,11 @@ async fn run_create_property_ddl(
 async fn cypher(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
+    // 3.6 p2: a primary is at its own head; the token is only counted.
+    version_token::observe_min_version(&headers, || state.snapshot.manifest_version());
     // 3.6 fcy: one `query`, or a `statements` list run in order.
     match envelope.split() {
         Ok(multi_statement::Requests::One(req)) => cypher_one(&state, &principal, req).await,
@@ -5011,7 +5016,9 @@ async fn cypher_one(state: &AppState, principal: &Principal, req: CypherRequest)
     state
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
-    obs.response
+    // Read after the statement finished: at or above the version a write
+    // committed or a read served.
+    version_token::stamp_version(obs.response, state.snapshot.manifest_version())
 }
 
 /// Outcome of the shielded write section.
@@ -7067,9 +7074,10 @@ async fn cypher_multi(
     Path(namespace): Path<String>,
     State(shared): State<SharedAppState>,
     Extension(principal): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
-    dispatch_envelope_multi(&shared, &namespace, &principal, envelope).await
+    dispatch_envelope_multi(&shared, &namespace, &principal, &headers, envelope).await
 }
 
 /// 3.6 fcy: one `query`, or a `statements` list run in order.
@@ -7077,15 +7085,16 @@ async fn dispatch_envelope_multi(
     shared: &SharedAppState,
     namespace: &str,
     principal: &Principal,
+    headers: &axum::http::HeaderMap,
     envelope: multi_statement::CypherEnvelope,
 ) -> Response {
     match envelope.split() {
         Ok(multi_statement::Requests::One(req)) => {
-            dispatch_cypher_multi(shared, namespace, principal, req).await
+            dispatch_cypher_multi(shared, namespace, principal, headers, req).await
         }
         Ok(multi_statement::Requests::Many(reqs)) => {
             multi_statement::run(reqs, |req| {
-                dispatch_cypher_multi(shared, namespace, principal, req)
+                dispatch_cypher_multi(shared, namespace, principal, headers, req)
             })
             .await
         }
@@ -7104,7 +7113,7 @@ async fn cypher_multi_unprefixed(
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
     let namespace = namespace_from_header(&shared, &headers);
-    dispatch_envelope_multi(&shared, &namespace, &principal, envelope).await
+    dispatch_envelope_multi(&shared, &namespace, &principal, &headers, envelope).await
 }
 
 /// Shared body of the multi-tenant cypher handler: open the namespace, run,
@@ -7113,6 +7122,7 @@ async fn dispatch_cypher_multi(
     shared: &SharedAppState,
     namespace: &str,
     principal: &Principal,
+    headers: &axum::http::HeaderMap,
     req: CypherRequest,
 ) -> Response {
     let _in_flight = shared.metrics.track_in_flight();
@@ -7122,6 +7132,8 @@ async fn dispatch_cypher_multi(
         Ok(ns) => ns,
         Err(e) => return namespace_open_error(e),
     };
+    // 3.6 p2: a primary is at its own head; the token is only counted.
+    version_token::observe_min_version(headers, || ns_state.snapshot.manifest_version());
 
     let registered = shared
         .metrics
@@ -7136,7 +7148,7 @@ async fn dispatch_cypher_multi(
     shared
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
-    obs.response
+    version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version())
 }
 
 /// Multi-tenant twin of [`WriteSection`].
@@ -13871,4 +13883,46 @@ mod tests {
             "v0-scoped token reaches the v0 tenant"
         );
     }
+
+    /// 3.6 p2: every successful `/v0/cypher` answer carries the version it
+    /// reflects; writes move it forward, reads never move it back, and a
+    /// `X-NamiDB-Min-Version` (even a malformed one) is accepted on a primary.
+    #[tokio::test]
+    async fn cypher_answers_carry_a_monotone_version_header() {
+        let app = fixture(None).await;
+        async fn post(app: &Router, query: &str, min: Option<&str>) -> (StatusCode, Option<u64>) {
+            let bytes = serde_json::to_vec(&serde_json::json!({ "query": query })).unwrap();
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/v0/cypher")
+                .header("content-type", "application/json")
+                .header(axum::http::header::CONTENT_LENGTH, bytes.len().to_string());
+            if let Some(min) = min {
+                request = request.header("x-namidb-min-version", min);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(bytes)).unwrap())
+                .await
+                .unwrap();
+            let version = response
+                .headers()
+                .get("x-namidb-version")
+                .map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
+            (response.status(), version)
+        }
+        let (status, w1) = post(&app, "CREATE (:A {v: 1})", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let w1 = w1.expect("a write answer carries its version");
+        let (status, r1) = post(&app, "MATCH (a:A) RETURN a.v AS v", Some(&w1.to_string())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(r1.unwrap() >= w1, "a read after a write never goes back");
+        let (status, w2) = post(&app, "CREATE (:A {v: 2})", Some("not-a-version")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(w2.unwrap() > w1, "every committed write moves the version");
+        let (status, none) = post(&app, "MATCH (a:A RETURN a", None).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(none.is_none(), "errors carry no version");
+    }
 }
+

@@ -1374,6 +1374,120 @@ impl ManifestStore {
         )))
     }
 
+    /// The newest pointer version above `known`, or `None` when `p<known+1>`
+    /// does not exist. HEAD requests only, never a LIST: one HEAD when
+    /// nothing was committed since `known` (the steady state of a poll), and
+    /// O(log Δ) HEADs to find a head Δ versions ahead (gallop `known+2`,
+    /// `known+4`, ... until a miss, then binary search between the last hit
+    /// and the miss).
+    ///
+    /// Sound because the Create-only pointer family is contiguous above the
+    /// sweep horizon (a commit creates `p<v+1>` only from a base at `v`, and
+    /// the janitor reclaims pointers strictly below its horizon) and a HEAD
+    /// of a specific key is read-after-write consistent on every supported
+    /// store. The caller must hold `known` at or above the horizon (a writer
+    /// at its own head, or a reader with a lease at or below `known`). A
+    /// commit landing during the search only moves the head forward; the
+    /// version returned existed and its successor did not when probed.
+    ///
+    /// A legacy namespace whose only pointer is `current.json` has no family
+    /// to probe; its next commit creates one, so this still sees it. A
+    /// namespace dropped and recreated under the same name can stay below
+    /// `known`: callers that follow a namespace for long compare the e-tag of
+    /// `p<known>` now and then (see [`Self::pointer_etag`]).
+    pub async fn newer_pointer(&self, known: u64) -> Result<Option<u64>> {
+        // Galloping past 2^40 versions ahead is not a namespace, it is a bug.
+        const MAX_GALLOP_STEP: u64 = 1 << 40;
+        record_newer_pointer_call();
+        let first = known.saturating_add(1);
+        if first == known || !self.pointer_exists(first).await? {
+            return Ok(None);
+        }
+        let mut hit = first;
+        let mut step = 1u64;
+        let miss = loop {
+            step = step.saturating_mul(2);
+            if step > MAX_GALLOP_STEP {
+                return Err(Error::PointerResolveStale);
+            }
+            let probe = known.saturating_add(step);
+            if probe <= hit {
+                // u64 saturation: nothing above `hit` can be probed.
+                return Ok(Some(hit));
+            }
+            if self.pointer_exists(probe).await? {
+                hit = probe;
+            } else {
+                break probe;
+            }
+        };
+        let (mut lo, mut hi) = (hit, miss);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.pointer_exists(mid).await? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Some(lo))
+    }
+
+    /// Whether the pointer `p<version>` exists (one HEAD).
+    async fn pointer_exists(&self, version: u64) -> Result<bool> {
+        record_newer_pointer_head();
+        match self.store.head(&self.paths.pointer_version(version)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(Error::ObjectStore(e)),
+        }
+    }
+
+    /// The e-tag of the pointer `p<version>` (one HEAD), `Ok(None)` when it
+    /// does not exist. Compared with [`LoadedManifest::pointer_etag`] to tell
+    /// that the pointer a follower serves is still the one it loaded (a
+    /// namespace dropped and recreated under the same name writes a new
+    /// object at the same key). `Some(None)` when the store reports no
+    /// e-tag.
+    pub async fn pointer_etag(&self, version: u64) -> Result<Option<Option<String>>> {
+        record_newer_pointer_head();
+        match self.store.head(&self.paths.pointer_version(version)).await {
+            Ok(meta) => Ok(Some(meta.e_tag)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(Error::ObjectStore(e)),
+        }
+    }
+
+    /// Load the manifest that the pointer `p<version>` names: GET the
+    /// pointer, then GET and decode its body (format checked). For a caller
+    /// that found the head with [`Self::newer_pointer`].
+    pub async fn load_at_pointer(&self, version: u64) -> Result<LoadedManifest> {
+        let res = self.store.get(&self.paths.pointer_version(version)).await?;
+        let pointer_etag = res.meta.e_tag.clone();
+        let pointer_version = res.meta.version.clone();
+        let pointer: ManifestPointer = serde_json::from_slice(&res.bytes().await?)?;
+        let manifest_path = Path::from(pointer.manifest_path.clone());
+        let manifest_body = self.store.get(&manifest_path).await?.bytes().await?;
+        decode_loaded_manifest(
+            &manifest_path,
+            &manifest_body,
+            pointer,
+            pointer_etag,
+            pointer_version,
+        )
+    }
+
+    /// The pointer `p<version>` alone (one GET), `Ok(None)` when it does not
+    /// exist. Cheap way to read the epoch of a newer version without its
+    /// manifest body.
+    pub async fn pointer_at(&self, version: u64) -> Result<Option<ManifestPointer>> {
+        match self.store.get(&self.paths.pointer_version(version)).await {
+            Ok(res) => Ok(Some(serde_json::from_slice(&res.bytes().await?)?)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(Error::ObjectStore(e)),
+        }
+    }
+
     /// Resolve the current [`ManifestPointer`] and the e-tag/version of the
     /// pointer object it was read from (RFC-029).
     ///
@@ -2469,6 +2583,26 @@ pub fn pointer_resolve_counts() -> [(PointerResolveRoute, u64); 4] {
             POINTER_RESOLVES[route as usize].load(std::sync::atomic::Ordering::Relaxed),
         )
     })
+}
+
+static NEWER_POINTER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NEWER_POINTER_HEADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_newer_pointer_call() {
+    NEWER_POINTER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn record_newer_pointer_head() {
+    NEWER_POINTER_HEADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Process-wide `(calls, HEAD requests)` of the LIST-free head check
+/// ([`ManifestStore::newer_pointer`] and [`ManifestStore::pointer_etag`]).
+pub fn newer_pointer_counts() -> (u64, u64) {
+    (
+        NEWER_POINTER_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        NEWER_POINTER_HEADS.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Where a manifest load spent its time.

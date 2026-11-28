@@ -228,6 +228,10 @@ where
     let ceiling = crate::http_request_timeout();
     let mut results: Vec<serde_json::Value> = Vec::with_capacity(requests.len());
     let mut bytes_left = max_response_bytes();
+    // 3.6 p2: a statement list answers with the version its last
+    // successful statement reflected (every statement's version is
+    // monotone, so the last one is the highest).
+    let mut last_version: Option<axum::http::HeaderValue> = None;
     let stop = |status: StatusCode, index: usize, msg: String, results: Vec<serde_json::Value>| {
         FAILED.fetch_add(1, Ordering::Relaxed);
         (
@@ -277,6 +281,9 @@ where
             })
             .await;
         }
+        if let Some(v) = response.headers().get(crate::version_token::VERSION_HEADER) {
+            last_version = Some(v.clone());
+        }
         let body = match axum::body::to_bytes(response.into_body(), bytes_left).await {
             Ok(body) => body,
             Err(_) => {
@@ -298,5 +305,11 @@ where
                 .unwrap_or_else(|_| serde_json::Value::Object(json_object(&body))),
         );
     }
-    Json(serde_json::json!({ "results": results })).into_response()
+    let mut response = Json(serde_json::json!({ "results": results })).into_response();
+    if let Some(v) = last_version {
+        response
+            .headers_mut()
+            .insert(crate::version_token::VERSION_HEADER, v);
+    }
+    response
 }

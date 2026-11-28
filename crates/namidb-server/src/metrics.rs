@@ -1383,6 +1383,8 @@ impl Metrics {
         render_cold_path(&mut out);
         // 3.6 v2
         render_vector_filter_routes(&mut out);
+        // 3.6 p2
+        render_follower_and_version_tokens(&mut out);
         out
     }
 }
@@ -3362,5 +3364,61 @@ fn render_vector_filter_routes(out: &mut String) {
             reason.as_str(),
             c.text_fallback(reason)
         );
+    }
+}
+
+// 3.6 p2
+/// LIST-free head checks, read-only follower refreshes and version tokens.
+fn render_follower_and_version_tokens(out: &mut String) {
+    use std::fmt::Write as _;
+    let (calls, heads) = namidb_storage::newer_pointer_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_head_check_total LIST-free manifest head checks (newer_pointer calls) \
+         and the HEAD requests they and pointer identity checks sent."
+    );
+    let _ = writeln!(out, "# TYPE namidb_head_check_total counter");
+    let _ = writeln!(out, "namidb_head_check_total{{kind=\"call\"}} {calls}");
+    let _ = writeln!(out, "namidb_head_check_total{{kind=\"head\"}} {heads}");
+    let f = namidb_storage::follower_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_follower_refresh_total Read-only follower / reader refreshes by route \
+         (unchanged, same_wal: newer version with the same WAL tail, incremental: only the WAL \
+         difference applied, full: WAL tail replayed from scratch)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_follower_refresh_total counter");
+    for (route, value) in namidb_storage::RefreshRoute::ALL.iter().zip(f.routes) {
+        let _ = writeln!(
+            out,
+            "namidb_follower_refresh_total{{route=\"{}\"}} {value}",
+            route.as_str()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_follower_work_total Work done by read-only follower refreshes."
+    );
+    let _ = writeln!(out, "# TYPE namidb_follower_work_total counter");
+    for (kind, value) in [
+        ("records_applied", f.records_applied),
+        ("segments_fetched", f.segments_fetched),
+        ("entries_released", f.entries_released),
+        ("anomaly_full_replay", f.anomalies),
+        ("identity_reset", f.identity_resets),
+        ("lease_write", f.lease_writes),
+        ("lease_failure", f.lease_failures),
+    ] {
+        let _ = writeln!(out, "namidb_follower_work_total{{kind=\"{kind}\"}} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_version_token_total Version tokens: X-NamiDB-Version headers sent, \
+         X-NamiDB-Min-Version headers received (ahead: above the served version), Bolt \
+         bookmarks received and auto-commit write bookmarks emitted."
+    );
+    let _ = writeln!(out, "# TYPE namidb_version_token_total counter");
+    for (kind, value) in crate::version_token::counters() {
+        let _ = writeln!(out, "namidb_version_token_total{{kind=\"{kind}\"}} {value}");
     }
 }

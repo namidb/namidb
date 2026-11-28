@@ -1024,6 +1024,10 @@ pub struct PropertyIndexCache {
     next_count_seed_id: AtomicU64,
     /// Seeds that finished and installed their counts.
     count_seeds_installed: AtomicU64,
+    /// Never start a background count seed: a read-only follower's cache
+    /// lives for one manifest version, so a seed would be a full
+    /// reconciliation per version. Counts take the uncounted path instead.
+    count_seeds_off: bool,
 }
 
 impl PropertyIndexCache {
@@ -1103,6 +1107,20 @@ impl PropertyIndexCache {
             node_counts: RwLock::new(Some((generation, Arc::new(ExactNodeCountCell::default())))),
             ..Self::default()
         }
+    }
+
+    /// The cache of one manifest version of a read-only follower: built
+    /// lazily like a writer's, never advanced (the version is immutable),
+    /// and without background count seeds.
+    pub(crate) fn for_follower_version(generation: u64) -> Self {
+        Self {
+            count_seeds_off: true,
+            ..Self::new_at_generation(generation)
+        }
+    }
+
+    pub(crate) fn count_seeds_off(&self) -> bool {
+        self.count_seeds_off
     }
 
     /// Probe-only: returns `Some(handle)` when the (label, property)

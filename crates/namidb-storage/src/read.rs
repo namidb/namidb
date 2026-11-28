@@ -7381,6 +7381,9 @@ impl<'mt> Snapshot<'mt> {
         let Some(cache) = self.property_index_cache.clone() else {
             return Ok(None);
         };
+        if cache.count_seeds_off() {
+            return Ok(None);
+        }
         let labels: BTreeSet<String> = [label.to_string()].into_iter().collect();
         let pairs = count_seed_pairs(&self.manifest.manifest, label, property);
         let read = |cache: &crate::property_index::PropertyIndexCache| match property {
@@ -7423,7 +7426,12 @@ impl<'mt> Snapshot<'mt> {
     /// An owned copy of this published snapshot for a background seed. The
     /// memtable is a persistent map, so the copy is O(1).
     fn owned_for_count_seed(&self) -> Option<Arc<OwnedSnapshot>> {
-        if self.overlay.is_some() {
+        if self.overlay.is_some()
+            || self
+                .property_index_cache
+                .as_ref()
+                .is_some_and(|cache| cache.count_seeds_off())
+        {
             return None;
         }
         Some(Arc::new(OwnedSnapshot {
