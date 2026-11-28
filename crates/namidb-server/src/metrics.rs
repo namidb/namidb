@@ -1375,6 +1375,8 @@ impl Metrics {
         render_fddl(&mut out);
         // 3.6 ftxt
         render_ftxt(&mut out);
+        // 3.6 fpl
+        render_plan_routes(&mut out);
         out
     }
 }
@@ -3113,5 +3115,35 @@ fn render_fddl(out: &mut String) {
             out,
             "namidb_merge_unkeyed_lookups_total{{route=\"{route}\"}} {value}"
         );
+    }
+}
+
+// 3.6 fpl
+/// Planner route counters from [`namidb_query::exec::plan_routes`].
+fn render_plan_routes(out: &mut String) {
+    use std::fmt::Write as _;
+    let c = namidb_query::exec::plan_routes::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_plan_route_total 3.6 planner and executor routes taken \
+         (anchor_reselected: a pattern planned from its most selective node; \
+         correlated_lookup / correlated_in_lookup: a node looked up per bound row by an \
+         indexed property; procedure_apply_rows / procedure_apply_calls: input rows of a \
+         CALL after other clauses and the procedure invocations they needed; \
+         aggregate_input_released: streamed aggregates that released their input rows; \
+         correlated_scan_shared: correlated lookups the index could not serve that read the \
+         label once for all their rows)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_plan_route_total counter");
+    for (route, value) in [
+        ("anchor_reselected", c.anchor_reselected),
+        ("correlated_lookup", c.correlated_lookup),
+        ("correlated_in_lookup", c.correlated_in_lookup),
+        ("procedure_apply_rows", c.procedure_apply_rows),
+        ("procedure_apply_calls", c.procedure_apply_calls),
+        ("aggregate_input_released", c.aggregate_input_released),
+        ("correlated_scan_shared", c.correlated_scan_shared),
+    ] {
+        let _ = writeln!(out, "namidb_plan_route_total{{route=\"{route}\"}} {value}");
     }
 }

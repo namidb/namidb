@@ -349,16 +349,47 @@ fn lower_clause_seq(
                 ));
             }
             Clause::Call(c) => {
-                // CALL is a leading source clause (like MATCH). For v0 it must
-                // be the first clause — a CALL after a WITH/MATCH is rejected.
-                if plan.is_some() {
-                    return Err(LowerError::new(
-                        LowerErrorKind::InvalidPattern,
-                        "CALL must be the first clause in a query",
-                        clause.span(),
-                    ));
+                // CALL is a source clause (like MATCH). As the first clause it
+                // is a leaf; after MATCH / WITH / UNWIND (3.6) it runs once per
+                // input row, its arguments read from that row, and each row is
+                // joined with the procedure's records (`Apply`). With
+                // `NAMIDB_CALL_AFTER_CLAUSES=0` a later CALL is rejected.
+                match plan.take() {
+                    None => plan = Some(lower_call(c, ctx)?),
+                    Some(base)
+                        if !base.contains_write()
+                            && crate::exec::plan_routes::enabled(
+                                crate::exec::plan_routes::Route::CallAfterClauses,
+                            ) =>
+                    {
+                        // Without YIELD the procedure's canonical columns
+                        // would silently replace bound variables of the
+                        // same name.
+                        if c.yield_items.is_empty() {
+                            return Err(LowerError::new(
+                                LowerErrorKind::InvalidPattern,
+                                "a CALL after other clauses must name its columns with YIELD",
+                                clause.span(),
+                            ));
+                        }
+                        for arg in &c.args {
+                            check_expression_bindings(arg, ctx)?;
+                        }
+                        let call = lower_call(c, ctx)?;
+                        plan = Some(LogicalPlan::Apply {
+                            input: Box::new(base),
+                            subplan: Box::new(call),
+                            optional: None,
+                        });
+                    }
+                    Some(_) => {
+                        return Err(LowerError::new(
+                            LowerErrorKind::InvalidPattern,
+                            "CALL must be the first clause in a query",
+                            clause.span(),
+                        ));
+                    }
                 }
-                plan = Some(lower_call(c, ctx)?);
             }
             Clause::CallSubquery(cs) => {
                 let base = plan.take();

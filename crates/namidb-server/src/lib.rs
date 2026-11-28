@@ -9389,6 +9389,8 @@ mod tests {
                 scope,
                 required_bytes: 2,
                 limit_bytes: 1,
+                operator: None,
+                rows: None,
             });
             let response = exec_failure_response("read execution failed", &error);
             assert_eq!(response.status(), status, "{scope:?}");
