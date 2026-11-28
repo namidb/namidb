@@ -3534,7 +3534,9 @@ struct HealthResponse {
     /// `BUILDING` vector/full-text indexes, background migrations of legacy
     /// full-text bases and other base rebuilds. Empty when none runs. An
     /// orchestrator that stops idle engines should wait while it is not
-    /// empty: a stopped build starts over on the next open.
+    /// empty: a stopped full-text base build continues from its last durable
+    /// checkpoint on the next open (`NAMIDB_SEARCH_BUILD_CHECKPOINT_SECS`), but
+    /// loses the work since that checkpoint, and other builds start over.
     search_builds_in_flight: Vec<SearchBuildHealth>,
 }
 
