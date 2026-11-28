@@ -303,11 +303,49 @@ pub struct UniqueConstraintIndex {
     probes: AtomicU64,
     /// Non-unique posting-list probes answered from a populated map.
     posting_probes: AtomicU64,
+    /// 3.6 fmw: set on the private index of a concurrent-write fork. A fork
+    /// never populates a map with a label scan: that warm map would die with
+    /// the fork, so every statement would pay the scan again.
+    concurrent: Option<(
+        std::sync::Arc<crate::concurrent::ForkFlags>,
+        std::sync::Arc<crate::concurrent::ConcurrentLog>,
+    )>,
 }
 
 impl UniqueConstraintIndex {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// 3.6 fmw: the private index of a concurrent-write fork.
+    pub(crate) fn new_for_fork(
+        flags: std::sync::Arc<crate::concurrent::ForkFlags>,
+        log: std::sync::Arc<crate::concurrent::ConcurrentLog>,
+    ) -> Self {
+        Self {
+            concurrent: Some((flags, log)),
+            ..Self::default()
+        }
+    }
+
+    /// 3.6 fmw: refuse a population scan over `label` in a fork. The fork is
+    /// marked unsupported (its statement re-runs the pessimistic way, against
+    /// the writer's warm index) and the label is remembered so later
+    /// statements over it skip the fork. A no-op on an ordinary writer.
+    pub(crate) fn refuse_population_in_fork(&self, label: &str) -> crate::error::Result<()> {
+        let Some((flags, log)) = &self.concurrent else {
+            return Ok(());
+        };
+        log.note_scan_label(label);
+        flags.mark_unsupported(format!("index population scan over :{label}"));
+        Err(crate::error::Error::Precondition(
+            "concurrent write: index population needs the writer".into(),
+        ))
+    }
+
+    /// Whether this is a concurrent-write fork's private index.
+    pub(crate) fn is_fork(&self) -> bool {
+        self.concurrent.is_some()
     }
 
     /// Probe a populated map. `None` when `(label, names)` has not been

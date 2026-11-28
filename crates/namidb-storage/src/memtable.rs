@@ -95,7 +95,7 @@ pub struct MemEntry {
 /// moment (commit_batch / flush) and shared via `Arc` so multiple
 /// concurrent reads see the same point-in-time view without holding
 /// any writer lock. See RFC-021.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Memtable {
     inner: OrdMap<MemKey, MemEntry>,
     bytes: usize,

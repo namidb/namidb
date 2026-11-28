@@ -20,6 +20,8 @@ pub mod cache;
 pub mod cache_budget;
 pub mod cancel;
 pub mod compact;
+// 3.6 fmw
+pub mod concurrent;
 pub mod error;
 pub mod fence;
 pub mod flush;
@@ -102,6 +104,9 @@ pub use ingest::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
 };
+// 3.6 fmw: concurrent write statements.
+pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};
+pub use ingest::ForkOutcome;
 pub use janitor::{
     descriptor_object_paths, manifest_object_paths, sweep_orphans, sweep_orphans_with,
     JanitorReport, SweepOptions, DEFAULT_SUPERSEDED_MIN_AGE,

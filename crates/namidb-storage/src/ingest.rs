@@ -87,6 +87,9 @@ use crate::wal::{WalRecord, WalSegment, WalStore};
 // 3.6 fw1: the commit path split into prepare / durable I/O / install, so a
 // group commit can make a batch durable off the writer lock.
 mod pipeline;
+// 3.6 fmw: concurrent write statements (forks, write sets, validated apply).
+mod concurrent_fork;
+pub use concurrent_fork::ForkOutcome;
 pub use pipeline::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
@@ -392,6 +395,11 @@ pub struct WriterSession {
     label_dict: LabelDictionary,
     /// 3.6 fw1 commit pipeline state (the batch in flight, point seeds).
     fw1: pipeline::PipelineState,
+    /// 3.6 fmw: the namespace's footprint log of concurrent write statements
+    /// (see [`crate::concurrent`]). Carried across a reopen.
+    concurrent_log: Arc<crate::concurrent::ConcurrentLog>,
+    /// 3.6 fmw: `Some` on a concurrent-write fork (never on the writer).
+    concurrent_fork: Option<Box<crate::concurrent::ForkState>>,
 }
 
 impl std::fmt::Debug for WriterSession {
@@ -653,6 +661,8 @@ impl WriterSession {
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
             pending_types: PendingTypes::default(),
             fw1: Default::default(),
+            concurrent_log: crate::concurrent::ConcurrentLog::new(),
+            concurrent_fork: None,
         };
         session.observe_recovered_pending_types()?;
         session.seed_exact_node_counts_from_metadata();
@@ -785,6 +795,8 @@ impl WriterSession {
                 }
             }
         }
+        // 3.6 fmw: a concurrent-write fork never pays a population scan.
+        self.unique_index.refuse_population_in_fork(label)?;
         // Not populated yet: one label scan over the RYOW overlay — the same
         // source of truth the per-row scan fallback uses — then re-probe.
         let views = self.overlay_snapshot().scan_label(label).await?;
@@ -1371,6 +1383,11 @@ impl WriterSession {
             payloads: mark.payloads.max(sealed_payloads),
             ..mark
         };
+        if self.pending_payloads.len() > mark.payloads {
+            // 3.6 fmw: staged rows a concurrent-write fork may have read are
+            // gone.
+            self.concurrent_log.bump_epoch();
+        }
         self.pending.records.truncate(mark.records);
         self.pending_payloads.truncate(mark.payloads);
         self.pending_node_mutations = mark.node_mutations;
@@ -1543,7 +1560,14 @@ impl WriterSession {
                 return Err(error);
             }
         };
+        // 3.6 fmw: the footprint log outlives the session. The reopened
+        // state came from the store, not from the chokepoints, so every fork
+        // taken before it conflicts; the cold index forgets its scan labels.
+        let concurrent_log = Arc::clone(&self.concurrent_log);
         *self = reopened;
+        self.concurrent_log = concurrent_log;
+        self.concurrent_log.bump_epoch();
+        self.concurrent_log.clear_scan_labels();
         self.dropped_batches = dropped_batches;
         self.restore_drop_floors(drop_floors);
         if drops_staged {
@@ -1609,7 +1633,10 @@ impl WriterSession {
         // and deletes — edges of a type first introduced in that batch. Without
         // this a same-batch `CREATE (a)-[:NEWTYPE]->(b)` survives a subsequent
         // `DETACH DELETE a`, committing a dangling edge to a deleted node.
-        for (key, _, _) in &self.pending_payloads {
+        // 3.6 fmw: walk the staged overlay (same key set as the pending
+        // payloads): a concurrent-write fork inherits the writer's staged
+        // rows in the overlay only.
+        for (key, _) in self.staged_memtable.iter() {
             if let crate::memtable::MemKey::Edge { edge_type, .. } = key {
                 set.insert(edge_type.clone());
             }
@@ -1670,8 +1697,22 @@ impl WriterSession {
         if let Some(cache) = &self.node_cache {
             snap = snap.with_shared_node_cache(cache.clone());
         }
-        snap = snap.with_property_index_cache(self.property_index_cache.clone());
-        snap
+        self.attach_property_index_cache(snap)
+    }
+
+    /// Attach the shared property-index cache: at its live generation on the
+    /// writer, pinned to the captured one on a concurrent-write fork (3.6
+    /// fmw), whose state is older than the writer's.
+    fn attach_property_index_cache<'a>(&self, snap: Snapshot<'a>) -> Snapshot<'a> {
+        match &self.concurrent_fork {
+            Some(fork) => snap.with_pinned_property_index_cache(
+                self.property_index_cache.clone(),
+                fork.generation,
+                Arc::clone(&fork.counts),
+                Arc::clone(&fork.claimants),
+            ),
+            None => snap.with_property_index_cache(self.property_index_cache.clone()),
+        }
     }
 
     /// Read-your-own-writes snapshot (RFC-026): the committed
@@ -1731,7 +1772,7 @@ impl WriterSession {
             if let Some(cache) = &self.node_cache {
                 snap = snap.with_shared_node_cache(cache.clone());
             }
-            snap.with_property_index_cache(self.property_index_cache.clone())
+            self.attach_property_index_cache(snap)
         }
     }
 
@@ -1819,6 +1860,12 @@ impl WriterSession {
             .collect();
         self.unique_index
             .apply_upsert(id, &names, &record.properties);
+        // 3.6 fmw: log the write for concurrent statements in flight.
+        if self.concurrent_fork.is_none() && self.concurrent_log.logging() {
+            let mut keys = Vec::new();
+            crate::concurrent::node_upsert_footprint(&mut keys, id, &names, &record.properties);
+            self.concurrent_log.record(&keys);
+        }
         self.pending_types.observe(
             &self.current,
             self.pending.records.len() - 1,
@@ -1841,6 +1888,11 @@ impl WriterSession {
         };
         self.append_pending(entry, MemOp::Tombstone, lsn, key)?;
         self.unique_index.apply_tombstone(id);
+        if self.concurrent_fork.is_none() && self.concurrent_log.logging() {
+            let mut keys = Vec::new();
+            crate::concurrent::node_tombstone_footprint(&mut keys, id);
+            self.concurrent_log.record(&keys);
+        }
         Ok(lsn)
     }
 
@@ -1858,6 +1910,7 @@ impl WriterSession {
             src,
             dst,
         };
+        self.log_concurrent_edge(&key);
         let payload = record.encode()?;
         let entry = WalEntry {
             key: key.clone(),
@@ -1881,6 +1934,7 @@ impl WriterSession {
             src,
             dst,
         };
+        self.log_concurrent_edge(&key);
         let entry = WalEntry {
             key: key.clone(),
             op: WalOp::Tombstone,
@@ -2659,6 +2713,8 @@ impl WriterSession {
         self.next_lsn = self.next_lsn.max(attached_max_lsn.saturating_add(1)).max(1);
         self.refresh_published();
         self.property_index_cache.reset();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
 
         Ok(FlushOutcome {
@@ -2754,6 +2810,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }
@@ -2808,6 +2866,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }
@@ -2869,6 +2929,8 @@ impl WriterSession {
         self.prune_sst_cache();
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         Ok(version)
     }
 
@@ -2920,6 +2982,8 @@ impl WriterSession {
         self.prune_sst_cache();
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         Ok(version)
     }
 
@@ -3102,6 +3166,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }
@@ -3415,6 +3481,8 @@ impl WriterSession {
     async fn commit_schema_ddl(&mut self, schema: Schema) -> Result<u64> {
         let version = self.commit_schema(schema).await?;
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         self.observe_staged_pending_types()?;
         Ok(version)
@@ -3599,6 +3667,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }

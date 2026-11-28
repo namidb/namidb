@@ -1072,6 +1072,22 @@ impl<'mt> Snapshot<'mt> {
         self
     }
 
+    /// 3.6 fmw: attach the shared property-index cache pinned to a captured
+    /// generation and its cells, exactly as [`OwnedSnapshot::borrow`] does
+    /// (a concurrent-write fork's snapshots).
+    pub(crate) fn with_pinned_property_index_cache(
+        self,
+        cache: Arc<crate::property_index::PropertyIndexCache>,
+        generation: u64,
+        counts: Arc<crate::property_index::ExactNodeCountCell>,
+        claimants: Arc<crate::property_index::MemtableClaimantCell>,
+    ) -> Self {
+        let mut snap = self.with_property_index_cache_generation(cache, generation);
+        snap.exact_node_counts = Some(counts);
+        snap.memtable_claimant_cell = Some(claimants);
+        snap
+    }
+
     pub(crate) fn with_property_index_cache_generation(
         mut self,
         cache: Arc<crate::property_index::PropertyIndexCache>,
@@ -1519,6 +1535,8 @@ impl<'mt> Snapshot<'mt> {
         if let Some(ids) = index.probe_all(label, &names, &key) {
             return Ok(Some(ids));
         }
+        // 3.6 fmw: a concurrent-write fork never pays a population scan.
+        index.refuse_population_in_fork(label)?;
 
         // Populate from exactly the view this snapshot exposes. An empty label
         // denotes the id-primary any-label scope; physical nodes are reconciled
@@ -2177,6 +2195,8 @@ impl<'mt> Snapshot<'mt> {
         if let Some(ids) = index.probe_all(label, &names, &key) {
             return Ok(Some(ids));
         }
+        // 3.6 fmw: a concurrent-write fork never pays a population scan.
+        index.refuse_population_in_fork(label)?;
         let views = if label.is_empty() {
             self.scan_all_nodes_with_predicates_and_projection(&[], Some(&names))
                 .await?
@@ -3458,8 +3478,10 @@ impl<'mt> Snapshot<'mt> {
             // then answers every later statement in O(1) and survives
             // commits and flushes. A batch seeds just its own keys, so a
             // large label is never scanned for a loader.
+            // 3.6 fmw: a fork seeds even a few values (its map dies with it,
+            // so a complete population would be paid by every statement).
             if label.is_empty()
-                || distinct < TRANSACTIONAL_SEED_MIN_VALUES
+                || (distinct < TRANSACTIONAL_SEED_MIN_VALUES && !index.is_fork())
                 || !self.string_property_sidecars_cover(label, property)
             {
                 for value in &unknown {

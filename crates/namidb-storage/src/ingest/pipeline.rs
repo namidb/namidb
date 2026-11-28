@@ -1103,6 +1103,8 @@ impl WriterSession {
 
     /// Count one drop of the staged rows with an LSN above `floor`.
     pub(super) fn note_drop(&mut self, floor: u64) {
+        // 3.6 fmw: staged rows a concurrent-write fork may have read are gone.
+        self.concurrent_log.bump_epoch();
         self.dropped_batches = self.dropped_batches.saturating_add(1);
         let drops = &mut self.fw1.drop_floors;
         if drops.len() == DROP_FLOORS_KEPT {

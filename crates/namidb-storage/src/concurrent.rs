@@ -1,0 +1,762 @@
+//! 3.6 fmw: concurrent (optimistic) write statements.
+//!
+//! One engine process still owns a namespace and one [`WriterSession`]
+//! still makes every byte durable. What changes is that an auto-commit
+//! write statement no longer has to hold that session for its whole
+//! execution:
+//!
+//! 1. Under the writer lock, briefly, [`WriterSession::fork_for_concurrent_write`]
+//!    takes a *fork*: a private session over the same committed + staged
+//!    state (persistent maps, cloned in O(1)) that can stage but never
+//!    commit. The fork registers a [`ForkTicket`] in the namespace's
+//!    [`ConcurrentLog`].
+//! 2. Without the lock, the statement runs against the fork. The query
+//!    layer records what its result depends on (point reads by id, by
+//!    `(label, property, value)`, the adjacency of a node, an edge) through
+//!    the `note_concurrent_*` methods; anything it cannot describe marks the
+//!    fork *unsupported* and the statement is re-run the pessimistic way.
+//! 3. [`WriterSession::into_concurrent_write_set`] turns the fork into a
+//!    [`ConcurrentWriteSet`]: the staged operations plus the read set, to
+//!    which every written key is added (a full-record upsert depends on the
+//!    version it replaces; a deleted node on its adjacency; a created
+//!    unique value on the value's absence).
+//! 4. Under the writer lock again, [`WriterSession::apply_concurrent_write_set`]
+//!    validates the read set against the footprint of every write staged
+//!    since the fork and, when nothing it read changed, stages the
+//!    operations through the ordinary chokepoints. The caller then commits
+//!    as it always did (group commit or inline).
+//!
+//! While at least one ticket is live, every staging chokepoint of the real
+//! session adds the written keys to the log, in chunks. A fork validates
+//! against the chunks that started at or after its own start; chunks no
+//! live ticket can need are dropped, the log is capped, and a ticket whose
+//! start was evicted conflicts. Events that change logical state outside the
+//! chokepoints (a dropped staged batch, a reopen, schema DDL, attached SSTs)
+//! bump an epoch that conflicts every ticket taken before them.
+//!
+//! Keys are 64-bit hashes; a collision can only add a conflict, never hide
+//! one. Value canonicalisation is coarser than value equality for the same
+//! reason: two values that compare equal always hash equal.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use namidb_core::id::NodeId;
+use namidb_core::Value;
+use xxhash_rust::xxh3::Xxh3;
+
+use crate::flush::{EdgeWriteRecord, NodeWriteRecord};
+
+/// Hashes are already uniformly distributed: hash them as themselves.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// A set of footprint keys.
+pub type KeySet = HashSet<u64, BuildHasherDefault<IdentityHasher>>;
+
+const TAG_NODE: u8 = 1;
+const TAG_ADJACENCY: u8 = 2;
+const TAG_KEY: u8 = 3;
+const TAG_ANY_LABEL_KEY: u8 = 4;
+const TAG_EDGE: u8 = 5;
+
+const VALUE_STRING: u8 = 1;
+const VALUE_NUMBER: u8 = 2;
+const VALUE_BOOL: u8 = 3;
+/// Every other value kind: one shared class, so equal values always meet.
+const VALUE_OTHER: u8 = 4;
+
+fn write_str(h: &mut Xxh3, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn write_id(h: &mut Xxh3, id: NodeId) {
+    h.update(id.0.as_bytes());
+}
+
+/// Canonical value class. Equal values (Cypher equality, which also holds
+/// across `I64`/`F64`) always produce the same bytes. `None` for NULL, which
+/// never equals anything.
+fn write_value(h: &mut Xxh3, value: &Value) -> bool {
+    match value {
+        Value::Null => return false,
+        Value::Str(s) => {
+            h.update(&[VALUE_STRING]);
+            write_str(h, s);
+        }
+        Value::I64(n) => {
+            h.update(&[VALUE_NUMBER]);
+            h.update(&((*n as f64).to_bits()).to_le_bytes());
+        }
+        Value::F64(f) if !f.is_nan() => {
+            let f = if *f == 0.0 { 0.0 } else { *f };
+            h.update(&[VALUE_NUMBER]);
+            h.update(&f.to_bits().to_le_bytes());
+        }
+        Value::Bool(b) => {
+            h.update(&[VALUE_BOOL, u8::from(*b)]);
+        }
+        _ => {
+            h.update(&[VALUE_OTHER]);
+        }
+    }
+    true
+}
+
+/// Key of node `id` itself (its labels and properties).
+pub fn node_key(id: NodeId) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_NODE]);
+    write_id(&mut h, id);
+    h.digest()
+}
+
+/// Key of the set of relationships incident to node `id` (any type, any
+/// direction).
+pub fn adjacency_key(id: NodeId) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_ADJACENCY]);
+    write_id(&mut h, id);
+    h.digest()
+}
+
+/// Key of the predicate "nodes labelled `label` whose `property` equals
+/// `value`". An empty `label` is the any-label predicate. `None` for NULL.
+pub fn property_key(label: &str, property: &str, value: &Value) -> Option<u64> {
+    let mut h = Xxh3::new();
+    if label.is_empty() {
+        h.update(&[TAG_ANY_LABEL_KEY]);
+    } else {
+        h.update(&[TAG_KEY]);
+        write_str(&mut h, label);
+    }
+    write_str(&mut h, property);
+    write_value(&mut h, value).then(|| h.digest())
+}
+
+/// Key of one relationship `(type, src, dst)`.
+pub fn edge_key(edge_type: &str, src: NodeId, dst: NodeId) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_EDGE]);
+    write_str(&mut h, edge_type);
+    write_id(&mut h, src);
+    write_id(&mut h, dst);
+    h.digest()
+}
+
+/// Footprint of a full-record node upsert: the node, and every
+/// `(label, property, value)` (and any-label `(property, value)`) of its new
+/// state. The old state needs no key: whoever read it by a key also read
+/// the node itself.
+pub(crate) fn node_upsert_footprint(
+    out: &mut Vec<u64>,
+    id: NodeId,
+    labels: &[&str],
+    properties: &BTreeMap<String, Value>,
+) {
+    out.push(node_key(id));
+    for (property, value) in properties {
+        if let Some(key) = property_key("", property, value) {
+            out.push(key);
+        }
+        for label in labels {
+            if let Some(key) = property_key(label, property, value) {
+                out.push(key);
+            }
+        }
+    }
+}
+
+pub(crate) fn node_tombstone_footprint(out: &mut Vec<u64>, id: NodeId) {
+    out.push(node_key(id));
+    out.push(adjacency_key(id));
+}
+
+pub(crate) fn edge_footprint(out: &mut Vec<u64>, edge_type: &str, src: NodeId, dst: NodeId) {
+    out.push(edge_key(edge_type, src, dst));
+    out.push(adjacency_key(src));
+    out.push(adjacency_key(dst));
+}
+
+// ─── Knobs and counters ──────────────────────────────────────────────────
+
+/// Default cap on the keys the log retains (about 10 MiB).
+const DEFAULT_LOG_KEYS: usize = 1_000_000;
+const LOG_KEYS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_LOG_KEYS";
+/// Default cap on one statement's read set; past it the statement is re-run
+/// the pessimistic way.
+const DEFAULT_READ_KEYS: usize = 1_000_000;
+const READ_KEYS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_READ_KEYS";
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+static FORKS: AtomicU64 = AtomicU64::new(0);
+static CONFLICT_KEY: AtomicU64 = AtomicU64::new(0);
+static CONFLICT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static CONFLICT_LOG: AtomicU64 = AtomicU64::new(0);
+static LOG_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static APPLIED_SETS: AtomicU64 = AtomicU64::new(0);
+static APPLIED_OPS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counters of the concurrent write path (rendered by the
+/// server's `/v0/metrics`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConcurrentStats {
+    pub forks: u64,
+    pub conflicts_key: u64,
+    pub conflicts_epoch: u64,
+    pub conflicts_log: u64,
+    pub log_evictions: u64,
+    pub applied_sets: u64,
+    pub applied_ops: u64,
+}
+
+pub fn stats() -> ConcurrentStats {
+    ConcurrentStats {
+        forks: FORKS.load(Ordering::Relaxed),
+        conflicts_key: CONFLICT_KEY.load(Ordering::Relaxed),
+        conflicts_epoch: CONFLICT_EPOCH.load(Ordering::Relaxed),
+        conflicts_log: CONFLICT_LOG.load(Ordering::Relaxed),
+        log_evictions: LOG_EVICTIONS.load(Ordering::Relaxed),
+        applied_sets: APPLIED_SETS.load(Ordering::Relaxed),
+        applied_ops: APPLIED_OPS.load(Ordering::Relaxed),
+    }
+}
+
+/// Why a concurrent write set could not be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcurrentConflict {
+    /// A write staged after the fork touched something the statement read.
+    Key,
+    /// Logical state changed outside the staging chokepoints (dropped
+    /// staged rows, reopen, DDL, attached data) after the fork.
+    Epoch,
+    /// The log no longer holds every write since the fork (its cap).
+    LogOverflow,
+}
+
+impl ConcurrentConflict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConcurrentConflict::Key => "key",
+            ConcurrentConflict::Epoch => "epoch",
+            ConcurrentConflict::LogOverflow => "log_overflow",
+        }
+    }
+}
+
+// ─── The log ─────────────────────────────────────────────────────────────
+
+#[derive(Debug)]
+struct LogInner {
+    epoch: u64,
+    open_id: u64,
+    open: KeySet,
+    sealed: VecDeque<(u64, KeySet)>,
+    keys: usize,
+    /// Tickets that started before this chunk id must conflict: some of the
+    /// writes they would need to see were evicted.
+    floor: u64,
+    /// `start chunk -> live tickets`.
+    starts: BTreeMap<u64, usize>,
+    cap: usize,
+}
+
+impl LogInner {
+    fn trim(&mut self) {
+        match self.starts.keys().next().copied() {
+            None => {
+                self.sealed.clear();
+                self.open.clear();
+                self.keys = 0;
+            }
+            Some(min_start) => {
+                while let Some((id, _)) = self.sealed.front() {
+                    if *id >= min_start {
+                        break;
+                    }
+                    let (_, set) = self.sealed.pop_front().expect("front checked");
+                    self.keys = self.keys.saturating_sub(set.len());
+                }
+            }
+        }
+    }
+
+    fn enforce_cap(&mut self) {
+        if self.keys <= self.cap {
+            return;
+        }
+        while self.keys > self.cap {
+            let Some((id, set)) = self.sealed.pop_front() else {
+                break;
+            };
+            self.keys = self.keys.saturating_sub(set.len());
+            self.floor = self.floor.max(id + 1);
+            LOG_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.keys > self.cap {
+            // The open chunk alone is over the cap: drop it too. Every live
+            // ticket started at or before it, so all of them conflict.
+            self.keys = 0;
+            self.open.clear();
+            self.open_id += 1;
+            self.floor = self.open_id;
+            LOG_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The per-namespace footprint log of concurrent write statements. Shared
+/// by a [`WriterSession`], its forks and their tickets; carried across a
+/// reopen.
+#[derive(Debug)]
+pub struct ConcurrentLog {
+    inner: Mutex<LogInner>,
+    live: AtomicUsize,
+    /// Labels whose unique/equality index a fork would have had to populate
+    /// with a label scan: statements over them run the pessimistic way,
+    /// where the writer's warm index answers them.
+    scan_labels: Mutex<HashSet<String>>,
+}
+
+impl Default for ConcurrentLog {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(LogInner {
+                epoch: 0,
+                open_id: 0,
+                open: KeySet::default(),
+                sealed: VecDeque::new(),
+                keys: 0,
+                floor: 0,
+                starts: BTreeMap::new(),
+                cap: env_usize(LOG_KEYS_ENV, DEFAULT_LOG_KEYS),
+            }),
+            live: AtomicUsize::new(0),
+            scan_labels: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+impl ConcurrentLog {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LogInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether writes must be logged (some fork is live).
+    pub(crate) fn logging(&self) -> bool {
+        self.live.load(Ordering::Acquire) > 0
+    }
+
+    /// Add one write's footprint.
+    pub(crate) fn record(&self, keys: &[u64]) {
+        if keys.is_empty() || !self.logging() {
+            return;
+        }
+        let mut inner = self.lock();
+        if inner.starts.is_empty() {
+            return;
+        }
+        for key in keys {
+            if inner.open.insert(*key) {
+                inner.keys += 1;
+            }
+        }
+        inner.enforce_cap();
+    }
+
+    /// Logical state changed outside the chokepoints: every live ticket
+    /// conflicts.
+    pub(crate) fn bump_epoch(&self) {
+        let mut inner = self.lock();
+        inner.epoch = inner.epoch.wrapping_add(1);
+        drop(inner);
+        // The writer's index state may have changed too (DDL, reopen).
+        self.clear_scan_labels();
+    }
+
+    pub(crate) fn begin(self: &Arc<Self>) -> ForkTicket {
+        let mut inner = self.lock();
+        if !inner.open.is_empty() {
+            let id = inner.open_id;
+            let open = std::mem::take(&mut inner.open);
+            inner.sealed.push_back((id, open));
+            inner.open_id += 1;
+        }
+        let start = inner.open_id;
+        *inner.starts.entry(start).or_insert(0) += 1;
+        self.live.fetch_add(1, Ordering::AcqRel);
+        FORKS.fetch_add(1, Ordering::Relaxed);
+        ForkTicket {
+            log: Arc::clone(self),
+            start,
+            epoch: inner.epoch,
+            released: false,
+        }
+    }
+
+    fn end(&self, start: u64) {
+        let mut inner = self.lock();
+        if let Some(count) = inner.starts.get_mut(&start) {
+            *count -= 1;
+            if *count == 0 {
+                inner.starts.remove(&start);
+            }
+        }
+        self.live.fetch_sub(1, Ordering::AcqRel);
+        inner.trim();
+    }
+
+    fn validate(&self, ticket: &ForkTicket, reads: &KeySet) -> Result<(), ConcurrentConflict> {
+        let inner = self.lock();
+        if inner.epoch != ticket.epoch {
+            CONFLICT_EPOCH.fetch_add(1, Ordering::Relaxed);
+            return Err(ConcurrentConflict::Epoch);
+        }
+        if ticket.start < inner.floor {
+            CONFLICT_LOG.fetch_add(1, Ordering::Relaxed);
+            return Err(ConcurrentConflict::LogOverflow);
+        }
+        let intersects = |set: &KeySet| {
+            let (small, large) = if set.len() < reads.len() {
+                (set, reads)
+            } else {
+                (reads, set)
+            };
+            small.iter().any(|key| large.contains(key))
+        };
+        let mut hit = intersects(&inner.open);
+        if !hit {
+            for (id, set) in inner.sealed.iter().rev() {
+                if *id < ticket.start {
+                    break;
+                }
+                if intersects(set) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if hit {
+            CONFLICT_KEY.fetch_add(1, Ordering::Relaxed);
+            return Err(ConcurrentConflict::Key);
+        }
+        Ok(())
+    }
+
+    /// Remember that a fork needed a population scan over `label`.
+    pub(crate) fn note_scan_label(&self, label: &str) {
+        self.scan_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(label.to_string());
+    }
+
+    /// Whether any of `labels` needed a population scan in a fork.
+    pub fn needs_scan(&self, labels: &[&str]) -> bool {
+        let set = self
+            .scan_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !set.is_empty() && labels.iter().any(|label| set.contains(*label))
+    }
+
+    /// Forget the population-scan labels (they describe one writer's
+    /// warm-index state; a reopen starts cold).
+    pub(crate) fn clear_scan_labels(&self) {
+        self.scan_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Live tickets (forks not yet applied or dropped).
+    pub fn live_forks(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+
+    /// Keys currently retained.
+    pub fn retained_keys(&self) -> usize {
+        self.lock().keys
+    }
+}
+
+/// A fork's registration in the log: the chunk it starts validating at and
+/// the epoch it saw. Dropping it releases the log's retention.
+#[derive(Debug)]
+pub struct ForkTicket {
+    log: Arc<ConcurrentLog>,
+    start: u64,
+    epoch: u64,
+    released: bool,
+}
+
+impl ForkTicket {
+    pub(crate) fn log(&self) -> &Arc<ConcurrentLog> {
+        &self.log
+    }
+
+    pub(crate) fn validate(&self, reads: &KeySet) -> Result<(), ConcurrentConflict> {
+        self.log.validate(self, reads)
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.log.end(self.start);
+        }
+    }
+}
+
+impl Drop for ForkTicket {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+// ─── Fork state ──────────────────────────────────────────────────────────
+
+/// Flags shared by a fork and its private unique index.
+#[derive(Debug, Default)]
+pub(crate) struct ForkFlags {
+    unsupported: AtomicBool,
+    reason: Mutex<Option<String>>,
+}
+
+impl ForkFlags {
+    pub(crate) fn mark_unsupported(&self, reason: impl Into<String>) {
+        if !self.unsupported.swap(true, Ordering::AcqRel) {
+            *self
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.into());
+        }
+    }
+
+    pub(crate) fn unsupported(&self) -> Option<String> {
+        self.unsupported.load(Ordering::Acquire).then(|| {
+            self.reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| "unsupported".into())
+        })
+    }
+}
+
+/// What a fork carries besides an ordinary session's state.
+pub(crate) struct ForkState {
+    pub(crate) ticket: ForkTicket,
+    pub(crate) flags: Arc<ForkFlags>,
+    pub(crate) reads: Mutex<KeySet>,
+    pub(crate) read_cap: usize,
+    /// Property-index generation and cells captured at the fork: every
+    /// snapshot the fork emits is pinned to them, exactly like an
+    /// `OwnedSnapshot`, so no shared cache entry is keyed by a generation
+    /// whose data the fork does not hold.
+    pub(crate) generation: u64,
+    pub(crate) counts: Arc<crate::property_index::ExactNodeCountCell>,
+    pub(crate) claimants: Arc<crate::property_index::MemtableClaimantCell>,
+}
+
+impl std::fmt::Debug for ForkState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForkState")
+            .field("ticket", &self.ticket)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl ForkState {
+    pub(crate) fn new(
+        ticket: ForkTicket,
+        generation: u64,
+        counts: Arc<crate::property_index::ExactNodeCountCell>,
+        claimants: Arc<crate::property_index::MemtableClaimantCell>,
+    ) -> Self {
+        Self {
+            ticket,
+            flags: Arc::new(ForkFlags::default()),
+            reads: Mutex::new(KeySet::default()),
+            read_cap: env_usize(READ_KEYS_ENV, DEFAULT_READ_KEYS),
+            generation,
+            counts,
+            claimants,
+        }
+    }
+
+    pub(crate) fn note(&self, key: u64) {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reads.len() >= self.read_cap {
+            drop(reads);
+            self.flags.mark_unsupported("read set over its cap");
+            return;
+        }
+        reads.insert(key);
+    }
+}
+
+/// One operation of a statement's write set, by label NAME (a fork's label
+/// ids are private to it).
+#[derive(Debug, Clone)]
+pub(crate) enum StagedOp {
+    Node {
+        id: NodeId,
+        labels: Vec<String>,
+        record: NodeWriteRecord,
+    },
+    NodeTombstone {
+        id: NodeId,
+    },
+    Edge {
+        edge_type: String,
+        src: NodeId,
+        dst: NodeId,
+        record: EdgeWriteRecord,
+    },
+    EdgeTombstone {
+        edge_type: String,
+        src: NodeId,
+        dst: NodeId,
+    },
+}
+
+/// A finished fork: what it staged and what that depends on.
+#[derive(Debug)]
+pub struct ConcurrentWriteSet {
+    pub(crate) ticket: ForkTicket,
+    pub(crate) reads: KeySet,
+    pub(crate) ops: Vec<StagedOp>,
+    pub(crate) bytes: usize,
+}
+
+impl ConcurrentWriteSet {
+    /// Staged operations.
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Encoded bytes of the staged operations (the statement's write set).
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Keys in the read set.
+    pub fn read_keys(&self) -> usize {
+        self.reads.len()
+    }
+}
+
+/// Count one applied write set.
+pub(crate) fn note_applied(ops: usize) {
+    APPLIED_SETS.fetch_add(1, Ordering::Relaxed);
+    APPLIED_OPS.fetch_add(ops as u64, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nid(n: u8) -> NodeId {
+        NodeId::from_uuid(uuid::Uuid::from_bytes([n; 16]))
+    }
+
+    #[test]
+    fn equal_values_share_a_key() {
+        let a = property_key("A", "k", &Value::I64(1)).unwrap();
+        let b = property_key("A", "k", &Value::F64(1.0)).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            property_key("A", "k", &Value::F64(0.0)),
+            property_key("A", "k", &Value::F64(-0.0))
+        );
+        assert_ne!(
+            property_key("A", "k", &Value::Str("1".into())),
+            property_key("A", "k", &Value::I64(1))
+        );
+        assert_ne!(
+            property_key("A", "k", &Value::I64(1)),
+            property_key("B", "k", &Value::I64(1))
+        );
+        assert_ne!(
+            property_key("", "k", &Value::I64(1)),
+            property_key("A", "k", &Value::I64(1))
+        );
+        assert!(property_key("A", "k", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn validation_sees_only_writes_after_the_fork() {
+        let log = ConcurrentLog::new();
+        let early = log.begin();
+        log.record(&[node_key(nid(1))]);
+        let late = log.begin();
+        log.record(&[node_key(nid(2))]);
+        let mut reads = KeySet::default();
+        reads.insert(node_key(nid(1)));
+        assert_eq!(early.validate(&reads), Err(ConcurrentConflict::Key));
+        assert_eq!(late.validate(&reads), Ok(()));
+        reads.insert(node_key(nid(2)));
+        assert_eq!(late.validate(&reads), Err(ConcurrentConflict::Key));
+        log.bump_epoch();
+        let mut other = KeySet::default();
+        other.insert(node_key(nid(9)));
+        assert_eq!(late.validate(&other), Err(ConcurrentConflict::Epoch));
+        drop(early);
+        drop(late);
+        assert_eq!(log.live_forks(), 0);
+        assert_eq!(log.retained_keys(), 0);
+    }
+
+    #[test]
+    fn a_full_log_conflicts_the_tickets_it_cannot_serve() {
+        let log = Arc::new(ConcurrentLog::default());
+        log.lock().cap = 4;
+        let ticket = log.begin();
+        log.record(&[1, 2, 3]);
+        let _second = log.begin();
+        log.record(&[4, 5, 6]);
+        let reads = KeySet::default();
+        assert_eq!(
+            ticket.validate(&reads),
+            Err(ConcurrentConflict::LogOverflow)
+        );
+    }
+}
