@@ -374,6 +374,23 @@ impl QueryMemoryBudget {
         })
     }
 
+    /// Storage dropped `bytes` of transient rows it had reported (a
+    /// visited SST's decoded rows, 3.6).
+    fn release_storage(&self, bytes: usize) {
+        let mut current = self.storage_bytes.load(Ordering::Acquire);
+        loop {
+            match self.storage_bytes.compare_exchange_weak(
+                current,
+                current.saturating_sub(bytes),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Storage kept `bytes` more rows for the running operator.
     fn retain_storage(&self, bytes: usize) -> bool {
         let storage = self
@@ -554,6 +571,10 @@ impl namidb_storage::cancel::MemoryHook for StorageHook {
 
     fn probe(&self) -> bool {
         self.0.probe_now()
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.release_storage(bytes);
     }
 }
 

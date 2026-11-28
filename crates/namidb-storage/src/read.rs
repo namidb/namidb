@@ -6951,12 +6951,48 @@ impl<'mt> Snapshot<'mt> {
         &self,
         label: &str,
         projection: &[String],
+        visitor: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(NodeView) -> std::result::Result<(), E>,
+        E: From<Error>,
+    {
+        self.visit_label_with_projection_inner(label, projection, false, visitor)
+            .await
+    }
+
+    /// [`Self::visit_label_with_projection`] that charges each SST's decoded
+    /// rows to the query's memory hook from the moment they are decoded (the
+    /// read-ahead included) until the visitor has seen them (3.6). A caller
+    /// that folds the rows into a bounded summary then stays within its
+    /// budget: it stops with a memory error rather than holding several
+    /// SSTs' worth of decoded values uncharged.
+    pub async fn visit_label_with_projection_charged<F, E>(
+        &self,
+        label: &str,
+        projection: &[String],
+        visitor: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(NodeView) -> std::result::Result<(), E>,
+        E: From<Error>,
+    {
+        self.visit_label_with_projection_inner(label, projection, true, visitor)
+            .await
+    }
+
+    async fn visit_label_with_projection_inner<F, E>(
+        &self,
+        label: &str,
+        projection: &[String],
+        charged: bool,
         mut visitor: F,
     ) -> std::result::Result<(), E>
     where
         F: FnMut(NodeView) -> std::result::Result<(), E>,
         E: From<Error>,
     {
+        let charged = charged && crate::cancel::TransientCharge::active();
         let Some(descriptors) = self.disjoint_node_descriptors() else {
             for view in self
                 .scan_nodes_with_optional_label(Some(label), &[], Some(projection))
@@ -6979,7 +7015,19 @@ impl<'mt> Snapshot<'mt> {
         // waits on one store round trip per SST group instead of per SST.
         use futures::StreamExt as _;
         let mut projected = futures::stream::iter(idxs.into_iter().map(|idx| async move {
-            (idx, self.projected_sst_views(idx, label, projection).await)
+            // Charged batch by batch while decoded, so SSTs read ahead count
+            // too and a decode stops at the limit; the charge is released
+            // once the SST's rows were visited.
+            let views = match charged.then(|| crate::cancel::TransientCharge::new(0)) {
+                Some(Err(error)) => Err(error),
+                Some(Ok(charge)) => self
+                    .projected_sst_views(idx, label, projection, Some(charge))
+                    .await,
+                None => self
+                    .projected_sst_views(idx, label, projection, None)
+                    .await,
+            };
+            (idx, views)
         }))
         .buffered(projection_scan_fanout());
         while let Some((idx, views)) = projected.next().await {
@@ -6988,7 +7036,7 @@ impl<'mt> Snapshot<'mt> {
             // groups too, or a scan overshoots by whole decodes.
             crate::cancel::check().map_err(E::from)?;
             crate::cancel::yield_if_slice_spent().await;
-            if let Some(views) = views.map_err(E::from)? {
+            if let Some((views, charge)) = views.map_err(E::from)? {
                 // The visitor is synchronous and its rows are decoded: give
                 // the thread back now and then, so a read racing this one on
                 // the same thread sees its completed fetches.
@@ -6998,6 +7046,7 @@ impl<'mt> Snapshot<'mt> {
                     }
                     visitor(view)?;
                 }
+                drop(charge);
                 continue;
             }
             let desc = &self.manifest.manifest.ssts[idx];
@@ -7087,12 +7136,14 @@ impl<'mt> Snapshot<'mt> {
     /// The live `label` rows of node SST `idx` with only `projection`
     /// decoded, read through its node property pages. `None` when the SST
     /// has no usable property pages and the caller must read it exactly.
+    #[allow(clippy::type_complexity)]
     async fn projected_sst_views(
         &self,
         idx: usize,
         label: &str,
         projection: &[String],
-    ) -> Result<Option<Vec<NodeView>>> {
+        mut charge: Option<crate::cancel::TransientCharge>,
+    ) -> Result<Option<(Vec<NodeView>, Option<crate::cancel::TransientCharge>)>> {
         let desc = &self.manifest.manifest.ssts[idx];
         let sst_label_def = self.label_def_for_node_sst(desc);
         let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
@@ -7151,20 +7202,27 @@ impl<'mt> Snapshot<'mt> {
                                 .ok_or_else(|| {
                                     Error::invariant("node property ordinal exceeds u64")
                                 })?;
+                            let mut decoded = 0usize;
                             for (_, _, view) in candidates {
                                 let Some(view) = view else {
                                     continue;
                                 };
                                 if view.labels.contains(label) {
+                                    if charge.is_some() {
+                                        decoded = decoded.saturating_add(view.estimated_bytes());
+                                    }
                                     views.push(view);
                                 }
+                            }
+                            if let Some(charge) = charge.as_mut() {
+                                charge.grow(decoded)?;
                             }
                         }
                     }
                     if next_ordinal != desc.row_count {
                         return Err(Error::invariant("node property/Parquet row-count mismatch"));
                     }
-                    return Ok(Some(views));
+                    return Ok(Some((views, charge)));
                 }
                 Err(error) if optional_accelerator_fallback(&error) => {
                     tracing::warn!(

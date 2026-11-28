@@ -264,8 +264,14 @@ async fn row_cap_and_deadline_hold() {
 #[tokio::test(flavor = "current_thread")]
 async fn with_over_wide_nodes_streams_under_a_small_budget() {
     let _serial = serial();
-    // 3,000 Docs with ~4 KiB of text: the operator-at-a-time path holds the
-    // ~12 MiB of projected texts at once; the fused fold holds one row.
+    // 3,000 Docs with ~4 KiB of text (~12 MiB of projected texts, in one
+    // flushed SST). The fused fold keeps one row of its own, but storage
+    // decodes an SST's projected columns before the fold sees a row: those
+    // decoded rows are charged to the query while they wait (3.6), so the
+    // budget bounds the real heap. Under a budget smaller than one SST's
+    // decoded texts the statement stops with a typed memory error (as the
+    // operator-at-a-time path does); under one that fits it, the fold
+    // answers exactly, and the peak is the SST's decoded rows, not the label.
     let (writer, _) = seed("r-fold-budget", 3000, 4096).await;
     let snap = writer.snapshot();
     let plan = plan_of("MATCH (d:Doc) WITH d.text AS t RETURN sum(size(toUpper(t))) AS n");
@@ -274,16 +280,30 @@ async fn with_over_wide_nodes_streams_under_a_small_budget() {
         execute(&plan, &snap, &Params::new()).await.unwrap()
     };
     let _p = Pipeline::set(true);
-    let budget = Arc::new(QueryMemoryBudget::new(4 * 1024 * 1024));
+    let small = Arc::new(QueryMemoryBudget::new(4 * 1024 * 1024));
+    let err = with_query_memory(
+        Some(Arc::clone(&small)),
+        execute(&plan, &snap, &Params::new()),
+    )
+    .await
+    .expect_err("an SST's decoded texts do not fit 4 MiB");
+    assert!(
+        matches!(&err, ExecError::MemoryLimit(e) if e.limit_bytes == 4 * 1024 * 1024),
+        "{err:?}"
+    );
+    assert!(small.peak_bytes() <= 4 * 1024 * 1024 + 512 * 1024);
+    let budget = Arc::new(QueryMemoryBudget::new(64 * 1024 * 1024));
+    let before = row(RowRoute::FusedScanAggregate);
     let got = with_query_memory(
         Some(Arc::clone(&budget)),
         execute(&plan, &snap, &Params::new()),
     )
     .await
-    .expect("the fused fold answers under a 4 MiB budget");
+    .expect("the fused fold answers under a 64 MiB budget");
     assert_eq!(got, want);
+    assert!(row(RowRoute::FusedScanAggregate) > before, "fused route");
     assert!(
-        budget.peak_bytes() < 1024 * 1024,
+        budget.peak_bytes() < 48 * 1024 * 1024,
         "peak {} B",
         budget.peak_bytes()
     );

@@ -52,6 +52,71 @@ pub trait MemoryHook: Send + Sync {
     /// process reached its ceiling). Must be cheap: rate-limit any real
     /// measurement internally.
     fn probe(&self) -> bool;
+
+    /// `bytes` an earlier [`Self::retain`] reported were dropped (a read's
+    /// transient output its consumer is done with, see [`TransientCharge`]).
+    /// The default keeps them charged, as 3.5.5 did.
+    fn release(&self, bytes: usize) {
+        let _ = bytes;
+    }
+}
+
+/// Decoded rows a read holds for the query only until its consumer has
+/// visited them (3.6): charged to the hook in scope when created, released
+/// when dropped. A read that would push the query past its limit stops with
+/// [`Error::MemoryLimit`] instead of holding the rows uncharged.
+pub struct TransientCharge {
+    hook: Option<Arc<dyn MemoryHook>>,
+    bytes: usize,
+}
+
+impl TransientCharge {
+    /// Whether creating one would charge anything (a hook is in scope).
+    pub fn active() -> bool {
+        current_memory_hook().is_some()
+    }
+
+    /// Charge `bytes` to the hook in scope, if any.
+    pub fn new(bytes: usize) -> Result<Self> {
+        let hook = current_memory_hook();
+        if let Some(hook) = &hook {
+            if !hook.retain(bytes) {
+                hook.release(bytes);
+                return Err(Error::MemoryLimit);
+            }
+        }
+        Ok(Self { hook, bytes })
+    }
+
+    /// Charge `bytes` more (rows decoded since the last call). On refusal
+    /// the charge keeps what it held before and the read must stop.
+    pub fn grow(&mut self, bytes: usize) -> Result<()> {
+        if let Some(hook) = &self.hook {
+            if !hook.retain(bytes) {
+                hook.release(bytes);
+                return Err(Error::MemoryLimit);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for TransientCharge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransientCharge")
+            .field("active", &self.hook.is_some())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Drop for TransientCharge {
+    fn drop(&mut self) {
+        if let Some(hook) = &self.hook {
+            hook.release(self.bytes);
+        }
+    }
 }
 
 /// The guards a task runs under: an optional wall-clock deadline, an

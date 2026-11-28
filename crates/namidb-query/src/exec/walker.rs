@@ -16281,8 +16281,11 @@ async fn try_fused_scan_aggregate(
         fold.fold(&row)
     };
     if predicates.is_empty() {
+        // Charged: the decoded SSTs wait for the fold uncharged otherwise,
+        // so a grouping fold could sit at its budget while several SSTs'
+        // worth of decoded values sat beside it.
         snapshot
-            .visit_label_with_projection::<_, ExecError>(label, columns, &mut push)
+            .visit_label_with_projection_charged::<_, ExecError>(label, columns, &mut push)
             .await?;
     } else {
         // Same scan limit as the plain NodeScan: past the row cap the scan
