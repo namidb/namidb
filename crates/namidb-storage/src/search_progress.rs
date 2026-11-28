@@ -125,6 +125,10 @@ impl BuildGuard {
     }
 
     /// Record a durable checkpoint job of this build (idempotent per job).
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
     pub(crate) fn attach_durable_job(&self, job: crate::search_build::DurableJob) {
         let mut jobs = self
             .durable_jobs

@@ -4604,12 +4604,14 @@ fn finish_vector_base(
 /// builder restarts from.
 struct CheckpointSetup {
     session: crate::search_build::CheckpointSession,
+    #[cfg(feature = "text-index")]
     resume: Option<TextResume>,
     memory_budget_bytes: usize,
 }
 
 /// The durable part of a resumed full-text base build: its document stream
 /// (downloaded and verified) and its runs (read back remotely).
+#[cfg(feature = "text-index")]
 struct TextResume {
     documents: std::fs::File,
     runs: Vec<(crate::sst::text::run_merge::RemoteRun, u64)>,

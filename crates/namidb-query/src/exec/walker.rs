@@ -5778,7 +5778,7 @@ async fn hydrate_ranked(
                         out.extend(
                             views
                                 .into_iter()
-                                .map(|view| view.map(|view| projected_node(view, &[]))),
+                                .map(|view| view.map(|view| keys_projected_node(view, &[]))),
                         );
                     }
                 }
@@ -5799,7 +5799,7 @@ async fn hydrate_ranked(
             crate::exec::limits::check_deadline()?;
             let views = snapshot.batch_lookup_nodes(label, chunk).await?;
             for view in views {
-                let node = view.map(|view| projected_node(view, &keys));
+                let node = view.map(|view| keys_projected_node(view, &keys));
                 if meter.active() {
                     if let Some(node) = node.as_ref() {
                         meter.add(estimate_node_bytes(node))?;
@@ -5835,7 +5835,7 @@ async fn hydrate_ranked(
             let Some(slot) = rank.get(&view.id) else {
                 return Ok(());
             };
-            let node = projected_node(view, &keys);
+            let node = keys_projected_node(view, &keys);
             if meter.active() {
                 meter.add(estimate_node_bytes(&node))?;
             }
@@ -5852,7 +5852,7 @@ async fn hydrate_ranked(
         let views = snapshot.batch_lookup_nodes(label, &chunk_ids).await?;
         for (slot, view) in chunk.iter().zip(views) {
             if let Some(view) = view {
-                let node = projected_node(view, &keys);
+                let node = keys_projected_node(view, &keys);
                 if meter.active() {
                     meter.add(estimate_node_bytes(&node))?;
                 }
@@ -5870,7 +5870,7 @@ const COLUMN_SLOT_BYTES: usize = 48;
 
 /// A node with only `keys` of its properties (no property for an empty
 /// list).
-fn projected_node(mut view: namidb_storage::NodeView, keys: &[String]) -> NodeValue {
+fn keys_projected_node(mut view: namidb_storage::NodeView, keys: &[String]) -> NodeValue {
     view.properties
         .retain(|name, _| keys.iter().any(|key| key == name));
     NodeValue::from(view)
