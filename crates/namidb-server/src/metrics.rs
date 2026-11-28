@@ -1367,6 +1367,8 @@ impl Metrics {
         render_vector_core(&mut out);
         // 3.6 t2
         render_search_build(&mut out);
+        // 3.6 s
+        render_storage_tier(&mut out);
         out
     }
 }
@@ -2035,6 +2037,169 @@ pub fn observe_open_report(report: &namidb_storage::ingest::OpenReport) {
     for (phase, elapsed) in phases {
         if !elapsed.is_zero() {
             observe_namespace_open(phase, elapsed);
+        }
+    }
+}
+
+/// Range-cache device tier and object-store gauges from
+/// [`namidb_storage::range_cache`]. Like the other range-cache families, a
+/// scrape never initializes the cache.
+fn render_storage_tier(out: &mut String) {
+    use std::fmt::Write as _;
+    let device = namidb_storage::range_cache::shared_range_cache_snapshot()
+        .unwrap_or_default()
+        .device;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_nvme_eligible_bytes_total Bytes handed to the NVMe tier for \
+         writing (read-through misses and inserts of device-sized entries); compare with \
+         namidb_range_cache_nvme_io_bytes_total{{operation=\"write\"}}."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_nvme_eligible_bytes_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_eligible_bytes_total {}",
+        device.disk_eligible_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_memory_first_hits_total RAM hits of device-sized entries \
+         served without re-enqueueing them for the NVMe tier."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_memory_first_hits_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_memory_first_hits_total {}",
+        device.memory_first_hits
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_nvme_disk_only_inserts_total Entries written to the NVMe tier \
+         without a RAM copy (warm-up spans)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_nvme_disk_only_inserts_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_disk_only_inserts_total {}",
+        device.disk_only_inserts
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_nvme_direct_io Whether the NVMe tier's device bypasses the page \
+         cache (NAMIDB_NVME_CACHE_DIRECT_IO); 0 without a device."
+    );
+    let _ = writeln!(out, "# TYPE namidb_range_cache_nvme_direct_io gauge");
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_direct_io {}",
+        u8::from(device.direct_io)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_cache_nvme_degraded Whether the range cache could not open as \
+         configured (an unusable NVMe directory or an invalid configuration) and serves from \
+         RAM only."
+    );
+    let _ = writeln!(out, "# TYPE namidb_range_cache_nvme_degraded gauge");
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_degraded {}",
+        u8::from(namidb_storage::range_cache::shared_range_cache_degraded())
+    );
+    use namidb_storage::range_cache::{object_store_read_totals, ObjectReadKind};
+    let reads = [
+        ("body", object_store_read_totals(ObjectReadKind::Body)),
+        ("range", object_store_read_totals(ObjectReadKind::Range)),
+    ];
+    let _ = writeln!(
+        out,
+        "# HELP namidb_object_store_read_bytes_total Object-store read payload bytes: whole SST \
+         bodies (RAM SST cache only) and pinned ranges (range cache misses)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_object_store_read_bytes_total counter");
+    for (path, (_, bytes)) in reads {
+        let _ = writeln!(
+            out,
+            "namidb_object_store_read_bytes_total{{path=\"{path}\"}} {bytes}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_object_store_reads_total Object-store reads by what they fetched."
+    );
+    let _ = writeln!(out, "# TYPE namidb_object_store_reads_total counter");
+    for (path, (requests, _)) in reads {
+        let _ = writeln!(
+            out,
+            "namidb_object_store_reads_total{{path=\"{path}\"}} {requests}"
+        );
+    }
+    use namidb_storage::store_limit::{store_class_stats, StoreClass};
+    let classes = StoreClass::ALL.map(|class| (class.as_str(), store_class_stats(class)));
+    type Family = (
+        &'static str,
+        &'static str,
+        &'static str,
+        fn(&namidb_storage::store_limit::StoreClassStats) -> String,
+    );
+    let families: [Family; 7] = [
+        (
+            "namidb_store_limit",
+            "gauge",
+            "Cap on concurrent object-store requests by class (0: unbounded).",
+            |s| s.limit.to_string(),
+        ),
+        (
+            "namidb_store_inflight",
+            "gauge",
+            "Object-store requests holding a slot (a GET until its body is read).",
+            |s| s.inflight.to_string(),
+        ),
+        (
+            "namidb_store_requests_total",
+            "counter",
+            "Object-store requests through the limiter by class.",
+            |s| s.requests.to_string(),
+        ),
+        (
+            "namidb_store_bypassed_total",
+            "counter",
+            "Small single-shot object-store puts (commits, manifests) that skipped the slots.",
+            |s| s.bypassed.to_string(),
+        ),
+        (
+            "namidb_store_waits_total",
+            "counter",
+            "Object-store requests that waited for a slot.",
+            |s| s.waits.to_string(),
+        ),
+        (
+            "namidb_store_wait_seconds_total",
+            "counter",
+            "Time object-store requests spent waiting for a slot.",
+            |s| format!("{:.6}", s.wait_nanos as f64 / 1e9),
+        ),
+        (
+            "namidb_store_wait_interrupted_total",
+            "counter",
+            "Waits for a slot ended by the statement's deadline or cancel.",
+            |s| s.interrupted.to_string(),
+        ),
+    ];
+    for (name, kind, help, value) in families {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for (class, stats) in &classes {
+            let _ = writeln!(out, "{name}{{class=\"{class}\"}} {}", value(stats));
         }
     }
 }

@@ -517,9 +517,47 @@ fn store_retry_config() -> Option<object_store::RetryConfig> {
     Some(config)
 }
 
-fn store_client_options() -> Option<object_store::ClientOptions> {
-    env_duration("NAMIDB_STORE_REQUEST_TIMEOUT")
-        .map(|t| object_store::ClientOptions::new().with_timeout(t))
+/// HTTP client settings applied on top of each builder's own client options
+/// (the ones `from_env` read), key by key. 3.5.4 replaced the whole client
+/// options with a timeout-only set when `NAMIDB_STORE_REQUEST_TIMEOUT` was
+/// given, silently dropping the environment's client keys.
+///
+/// The connection pool keeps at most as many idle connections per host as
+/// the store limits let run at once (see [`crate::store_limit`]) and closes
+/// idle ones after 60 s (`NAMIDB_STORE_POOL_IDLE_TIMEOUT`); the client's
+/// defaults kept any number for 90 s. `NAMIDB_STORE_CLIENT_POOL=v354` keeps
+/// the client's defaults.
+fn store_client_config() -> Vec<(object_store::ClientConfigKey, String)> {
+    use object_store::ClientConfigKey;
+    let mut config = Vec::new();
+    if let Some(timeout) = env_duration("NAMIDB_STORE_REQUEST_TIMEOUT") {
+        config.push((
+            ClientConfigKey::Timeout,
+            format!("{}ms", timeout.as_millis()),
+        ));
+    }
+    let v354_pool = std::env::var("NAMIDB_STORE_CLIENT_POOL")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("v354"));
+    if !v354_pool {
+        let idle = env_duration("NAMIDB_STORE_POOL_IDLE_TIMEOUT")
+            .unwrap_or(std::time::Duration::from_secs(60));
+        config.push((
+            ClientConfigKey::PoolIdleTimeout,
+            format!("{}ms", idle.as_millis()),
+        ));
+        let limits = crate::store_limit::StoreLimits::process();
+        let (reads, writes) = (
+            limits.limit(crate::store_limit::StoreClass::Read),
+            limits.limit(crate::store_limit::StoreClass::Write),
+        );
+        if reads > 0 && writes > 0 {
+            config.push((
+                ClientConfigKey::PoolMaxIdlePerHost,
+                (reads + writes).to_string(),
+            ));
+        }
+    }
+    config
 }
 
 fn parse_s3(uri: &str) -> Result<(Arc<dyn ObjectStore>, NamespacePaths), UriError> {
@@ -569,8 +607,8 @@ fn parse_s3(uri: &str) -> Result<(Arc<dyn ObjectStore>, NamespacePaths), UriErro
     if allow_http {
         builder = builder.with_allow_http(true);
     }
-    if let Some(options) = store_client_options() {
-        builder = builder.with_client_options(options);
+    for (key, value) in store_client_config() {
+        builder = builder.with_config(object_store::aws::AmazonS3ConfigKey::Client(key), value);
     }
     if let Some(retry) = store_retry_config() {
         builder = builder.with_retry(retry);
@@ -580,7 +618,7 @@ fn parse_s3(uri: &str) -> Result<(Arc<dyn ObjectStore>, NamespacePaths), UriErro
         source: anyhow::anyhow!("{e}"),
     })?;
     Ok((
-        Arc::new(store) as Arc<dyn ObjectStore>,
+        crate::store_limit::limit_remote_store(Arc::new(store)),
         NamespacePaths::new(&store_prefix, namespace),
     ))
 }
@@ -623,8 +661,8 @@ fn parse_gcs(uri: &str) -> Result<(Arc<dyn ObjectStore>, NamespacePaths), UriErr
     if let Some(p) = service_account {
         builder = builder.with_service_account_path(p);
     }
-    if let Some(options) = store_client_options() {
-        builder = builder.with_client_options(options);
+    for (key, value) in store_client_config() {
+        builder = builder.with_config(object_store::gcp::GoogleConfigKey::Client(key), value);
     }
     if let Some(retry) = store_retry_config() {
         builder = builder.with_retry(retry);
@@ -634,7 +672,7 @@ fn parse_gcs(uri: &str) -> Result<(Arc<dyn ObjectStore>, NamespacePaths), UriErr
         source: anyhow::anyhow!("{e}"),
     })?;
     Ok((
-        Arc::new(store) as Arc<dyn ObjectStore>,
+        crate::store_limit::limit_remote_store(Arc::new(store)),
         NamespacePaths::new(&store_prefix, namespace),
     ))
 }
@@ -698,8 +736,8 @@ fn parse_azure(uri: &str) -> Result<(Arc<dyn ObjectStore>, NamespacePaths), UriE
     if use_emulator {
         builder = builder.with_use_emulator(true);
     }
-    if let Some(options) = store_client_options() {
-        builder = builder.with_client_options(options);
+    for (key, value) in store_client_config() {
+        builder = builder.with_config(object_store::azure::AzureConfigKey::Client(key), value);
     }
     if let Some(retry) = store_retry_config() {
         builder = builder.with_retry(retry);
@@ -709,7 +747,7 @@ fn parse_azure(uri: &str) -> Result<(Arc<dyn ObjectStore>, NamespacePaths), UriE
         source: anyhow::anyhow!("{e}"),
     })?;
     Ok((
-        Arc::new(store) as Arc<dyn ObjectStore>,
+        crate::store_limit::limit_remote_store(Arc::new(store)),
         NamespacePaths::new(&store_prefix, namespace),
     ))
 }
