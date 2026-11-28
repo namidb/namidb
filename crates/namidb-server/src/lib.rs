@@ -3478,7 +3478,6 @@ impl GroupCommit {
     /// keep waiting for the commit.
     fn settle(&self, writer: &WriterSession) {
         let durable = writer.durable_lsn();
-        let dropped = writer.dropped_batches();
         let mut waiters = self
             .waiters
             .lock()
@@ -3486,7 +3485,9 @@ impl GroupCommit {
         let mut lost: Option<SharedCommitError> = None;
         let mut keep = Vec::new();
         for waiter in waiters.drain(..) {
-            if waiter.dropped_batches != dropped {
+            // 3.6 fw1: a drop only removes rows above its floor (a discard
+            // with a batch in flight keeps the sealed rows).
+            if writer.rows_dropped_since(waiter.dropped_batches, waiter.lsn) {
                 let error = lost
                     .get_or_insert_with(|| {
                         SharedCommitError(Arc::new(namidb_query::exec::ExecError::Runtime(
@@ -3537,6 +3538,9 @@ pub(crate) async fn commit_group_locked(
     // Waiters whose rows a reopen or a discard dropped, or that some path
     // committed without settling, are answered before anything else.
     group.settle(writer);
+    // 3.6 fw1: a batch the committer sealed is installed (and its waiters
+    // answered) before this holder touches the staged batch.
+    install_in_flight_locked(group, writer, snapshot, writer_health, namespace).await?;
     if writer.pending_len() == 0 {
         return Ok(());
     }
@@ -3561,6 +3565,83 @@ pub(crate) async fn commit_group_locked(
             let shared = SharedCommitError(Arc::new(error));
             group.wake_all_err(shared.clone());
             Err(shared)
+        }
+    }
+}
+
+/// Install the batch the committer sealed, if any (3.6 fw1 pipeline): its
+/// outcome is applied, the snapshot republished BEFORE its waiters are
+/// woken (RFC-021). On failure every staged row was dropped (shared fate):
+/// a fenced/poisoned session recovers in place and every waiter gets the
+/// error.
+pub(crate) async fn install_in_flight_locked(
+    group: &GroupCommit,
+    writer: &mut WriterSession,
+    snapshot: &SnapshotCell,
+    writer_health: &WriterHealth,
+    namespace: &str,
+) -> Result<(), SharedCommitError> {
+    match writer.settle_in_flight().await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => {
+            writer_health.clear_persistence_degraded();
+            snapshot.store(writer.owned_snapshot());
+            group.settle(writer);
+            Ok(())
+        }
+        Err(e) => {
+            let error = namidb_query::exec::ExecError::Storage(e);
+            recovery::recover_after_write_error(writer, snapshot, writer_health, namespace, &error)
+                .await;
+            let shared = SharedCommitError(Arc::new(error));
+            group.wake_all_err(shared.clone());
+            Err(shared)
+        }
+    }
+}
+
+/// One pipelined committer pass under the writer (3.6 fw1): install the
+/// batch in flight, then seal everything staged since as the next batch and
+/// start its durable I/O. Returns the wait for that I/O, or `None` when
+/// nothing is staged (or the pass failed and answered its waiters).
+async fn seal_group_locked(
+    handles: &CommitterHandles,
+    writer: &mut WriterSession,
+) -> Option<namidb_storage::CommitWait> {
+    let group = &handles.group;
+    // Another writer-lock holder (a flush, a DDL) may have installed the
+    // previous batch itself; republish before answering its waiters, so an
+    // acknowledged write is always visible to the next read (RFC-021).
+    if handles.snapshot.manifest_version() != writer.manifest_version() {
+        handles.snapshot.store(writer.owned_snapshot());
+    }
+    group.settle(writer);
+    install_in_flight_locked(
+        group,
+        writer,
+        &handles.snapshot,
+        &handles.writer_health,
+        &handles.namespace,
+    )
+    .await
+    .ok()?;
+    match writer.seal_commit().await {
+        Ok(wait) => wait,
+        Err(e) => {
+            // Nothing was sent (a poisoned session or a failed prepare): the
+            // same answer as a failed inline group commit.
+            writer.discard_batch();
+            let error = namidb_query::exec::ExecError::Storage(e);
+            recovery::recover_after_write_error(
+                writer,
+                &handles.snapshot,
+                &handles.writer_health,
+                &handles.namespace,
+                &error,
+            )
+            .await;
+            group.wake_all_err(SharedCommitError(Arc::new(error)));
+            None
         }
     }
 }
@@ -3599,6 +3680,28 @@ pub(crate) async fn group_committer_loop(
         // progress while the group accumulates.
         if !handles.group.window.is_zero() {
             tokio::time::sleep(handles.group.window).await;
+        }
+        if namidb_storage::group_commit_pipeline_enabled() {
+            // 3.6 fw1: the durable I/O runs with the writer released, so
+            // statements keep staging; whatever they stage meanwhile is
+            // sealed as the next batch right after this one installs. The
+            // pass is not cancelled midway: eviction waits for it.
+            loop {
+                let mut writer = handles.writer.lock().await;
+                let sealed = seal_group_locked(&handles, &mut writer).await;
+                if let Some(gauge) = &handles.memtable_bytes_gauge {
+                    gauge.store(
+                        writer.memtable_bytes(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                drop(writer);
+                match sealed {
+                    Some(wait) => wait.io_done().await,
+                    None => break,
+                }
+            }
+            continue;
         }
         let mut writer = handles.writer.lock().await;
         let committed = commit_group_locked(

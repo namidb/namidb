@@ -1351,7 +1351,52 @@ impl Metrics {
         );
         // 3.6 w0
         render_load(&mut out);
+        // 3.6 fw1
+        render_commit_path(&mut out);
         out
+    }
+}
+
+// 3.6 fw1
+/// Commit pipeline, unique point seeds and concurrent sidecar probes.
+fn render_commit_path(out: &mut String) {
+    use std::fmt::Write as _;
+    let counters: [(&str, &str, u64); 6] = [
+        (
+            "namidb_group_commit_pipelined_total",
+            "Group commits made durable with the writer lock released.",
+            namidb_storage::pipelined_commits(),
+        ),
+        (
+            "namidb_group_commit_staged_during_io_records_total",
+            "Records staged while an earlier group commit's I/O was in flight.",
+            namidb_storage::records_staged_during_commit_io(),
+        ),
+        (
+            "namidb_group_commit_pipeline_failures_total",
+            "In-flight group commits that failed and dropped every staged row.",
+            namidb_storage::pipeline_failures(),
+        ),
+        (
+            "namidb_unique_point_seeds_total",
+            "Unique-key checks seeded by sidecar point probes instead of a label scan.",
+            namidb_storage::unique_point_seeds(),
+        ),
+        (
+            "namidb_sidecar_probes_total",
+            "Property-sidecar probes issued by point lookups (one per SST).",
+            namidb_storage::sidecar_fanout::probes(),
+        ),
+        (
+            "namidb_sidecar_concurrent_lookups_total",
+            "Property lookups that probed several SST sidecars concurrently.",
+            namidb_storage::sidecar_fanout::concurrent_lookups(),
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
     }
 }
 
