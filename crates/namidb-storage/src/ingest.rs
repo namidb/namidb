@@ -88,6 +88,16 @@ use crate::wal::{WalRecord, WalSegment, WalStore};
 #[path = "drop_constraint.rs"]
 mod drop_constraint;
 pub use drop_constraint::DropConstraintTarget;
+// 3.6 fw1: the commit path split into prepare / durable I/O / install, so a
+// group commit can make a batch durable off the writer lock.
+mod pipeline;
+// 3.6 fmw: concurrent write statements (forks, write sets, validated apply).
+mod concurrent_fork;
+pub use concurrent_fork::ForkOutcome;
+pub use pipeline::{
+    group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
+    records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
+};
 
 /// Default number of commits between automatic memtable snapshots.
 /// Zero disables auto-snapshotting; callers can still drive it manually
@@ -397,6 +407,13 @@ pub struct WriterSession {
     /// Whether this session holds the writer claim (see
     /// [`Self::open_prepared`]).
     claim: ClaimState,
+    /// 3.6 fw1 commit pipeline state (the batch in flight, point seeds).
+    fw1: pipeline::PipelineState,
+    /// 3.6 fmw: the namespace's footprint log of concurrent write statements
+    /// (see [`crate::concurrent`]). Carried across a reopen.
+    concurrent_log: Arc<crate::concurrent::ConcurrentLog>,
+    /// 3.6 fmw: `Some` on a concurrent-write fork (never on the writer).
+    concurrent_fork: Option<Box<crate::concurrent::ForkState>>,
 }
 
 /// Whether a [`WriterSession`] holds the writer claim of its namespace.
@@ -1164,6 +1181,9 @@ impl WriterSession {
             pending_types: PendingTypes::default(),
             open_report: report,
             claim,
+            fw1: Default::default(),
+            concurrent_log: crate::concurrent::ConcurrentLog::new(),
+            concurrent_fork: None,
         };
         session.observe_recovered_pending_types()?;
         session.seed_exact_node_counts_from_metadata();
@@ -1285,6 +1305,19 @@ impl WriterSession {
         if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
             return Ok(answer);
         }
+        // 3.6 fw1: a single String key the map cannot answer yet is seeded
+        // from the committed sidecars (one probe pass over the SSTs, plus the
+        // staged overlay) instead of scanning the whole label, whose cost
+        // grows with the graph. The seed journals the key like a MERGE seed.
+        if let [(property, Value::Str(value))] = sorted.as_slice() {
+            if self.try_point_seed_unique(label, property, value).await? {
+                if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
+                    return Ok(answer);
+                }
+            }
+        }
+        // 3.6 fmw: a concurrent-write fork never pays a population scan.
+        self.unique_index.refuse_population_in_fork(label)?;
         // Not populated yet: one label scan over the RYOW overlay — the same
         // source of truth the per-row scan fallback uses — then re-probe.
         let views = self.overlay_snapshot().scan_label(label).await?;
@@ -1529,148 +1562,9 @@ impl WriterSession {
         self.pending_node_mutations
     }
 
-    /// Build exact old/new label deltas for the final staged mutation of each
-    /// node, but only when a count cache is already warm. The old side is one
-    /// id-primary batch read over the committed snapshot; the new side comes
-    /// directly from the staged last-write-wins memtable.
-    ///
-    /// This is computed before durability but published only after the WAL +
-    /// manifest commit succeeds. A rollback or failed CAS therefore cannot
-    /// expose speculative cardinalities.
-    async fn pending_node_count_changes(
-        &self,
-    ) -> Result<Option<crate::property_index::NodeCountChanges>> {
-        use crate::property_index::NodeCountState;
-        let generation = self.property_index_cache.generation();
-        let Some(tracked) = self.property_index_cache.count_tracking_at(generation) else {
-            return Ok(None);
-        };
-
-        let mut ids = Vec::new();
-        let mut new_states = Vec::new();
-        for (key, entry) in self.staged_memtable.iter_nodes() {
-            let MemKey::Node { id } = key else {
-                continue;
-            };
-            ids.push(*id);
-            let state = match &entry.op {
-                MemOp::Tombstone => None,
-                MemOp::Upsert(payload) => {
-                    let record = NodeWriteRecord::decode(payload)?;
-                    let mut resolved = BTreeSet::new();
-                    for &raw in &record.labels {
-                        let name = self
-                            .label_dict
-                            .name(namidb_core::LabelId::new(raw))
-                            .ok_or_else(|| {
-                                Error::invariant(format!(
-                                    "staged node {id} references unknown label id {raw}"
-                                ))
-                            })?;
-                        resolved.insert(name.to_string());
-                    }
-                    Some(NodeCountState::of(resolved, &tracked, |name| {
-                        record.properties.get(name)
-                    }))
-                }
-            };
-            new_states.push(state);
-        }
-
-        // This internal read computes a delta for the generation that is
-        // ABOUT to commit. Routing it through `self.snapshot()` would publish
-        // its point results into the shared NodeViewCache under the still-old
-        // generation, immediately making those entries dead and charging an
-        // extra miss/entry per commit. Keep immutable SST bytes shared, but
-        // deliberately omit both semantic cross-snapshot caches.
-        let mut committed = Snapshot::new(
-            self.current.clone(),
-            &self.published_memtable,
-            self.manifest_store.store().clone(),
-            self.manifest_store.paths().clone(),
-        );
-        if let Some(cache) = &self.sst_cache {
-            committed = committed.with_cache(cache.clone());
-        }
-        let old = committed.batch_lookup_nodes("", &ids).await?;
-        let changes = old
-            .into_iter()
-            .zip(new_states)
-            .map(|(view, new)| {
-                let old = view.map(|view| {
-                    let NodeView {
-                        labels, properties, ..
-                    } = view;
-                    NodeCountState::of(labels, &tracked, |name| properties.get(name))
-                });
-                (old, new)
-            })
-            .collect();
-        Ok(Some(crate::property_index::NodeCountChanges {
-            tracked,
-            changes,
-        }))
-    }
-
-    /// The staged rows whose label membership or indexed text differs from
-    /// the version before this commit, for every tracked full-text index
-    /// (see [`crate::property_index::TextChangedIndex`]).
-    async fn pending_text_changes(
-        &self,
-        specs: &[crate::property_index::TextChangedSpec],
-    ) -> Result<HashMap<String, (crate::property_index::TextChangedSpec, Vec<NodeId>)>> {
-        let mut out: HashMap<_, _> = specs
-            .iter()
-            .map(|spec| (spec.0.clone(), (spec.clone(), Vec::new())))
-            .collect();
-        if specs.is_empty() {
-            return Ok(out);
-        }
-        let mut ids = Vec::new();
-        let mut records = Vec::new();
-        for (key, entry) in self.staged_memtable.iter_nodes() {
-            let MemKey::Node { id } = key else {
-                continue;
-            };
-            ids.push(*id);
-            records.push(match &entry.op {
-                MemOp::Tombstone => None,
-                MemOp::Upsert(payload) => Some(NodeWriteRecord::decode(payload)?),
-            });
-        }
-        // Same isolated read as the node-count delta: the version each row
-        // had before this commit, without touching the shared node caches.
-        let mut committed = Snapshot::new(
-            self.current.clone(),
-            &self.published_memtable,
-            self.manifest_store.store().clone(),
-            self.manifest_store.paths().clone(),
-        );
-        if let Some(cache) = &self.sst_cache {
-            committed = committed.with_cache(cache.clone());
-        }
-        let old = committed.batch_lookup_nodes("", &ids).await?;
-        for ((id, record), old) in ids.iter().zip(&records).zip(&old) {
-            for ((_, label, properties), changed) in out.values_mut() {
-                let new_carries = record.as_ref().is_some_and(|record| {
-                    crate::read::record_carries_label(record, label, &self.label_dict)
-                });
-                let old_carries = old.as_ref().is_some_and(|view| view.labels.contains(label));
-                let differs = new_carries != old_carries
-                    || (new_carries
-                        && properties.iter().any(|property| {
-                            record
-                                .as_ref()
-                                .and_then(|record| record.properties.get(property))
-                                != old.as_ref().and_then(|view| view.properties.get(property))
-                        }));
-                if differs {
-                    changed.push(*id);
-                }
-            }
-        }
-        Ok(out)
-    }
+    // 3.6 fw1: the node-count and full-text deltas of a commit are built by
+    // `pipeline::DeltaInputs`, whose one lookup of the rows' previous versions
+    // runs concurrently with the commit's PUTs.
 
     /// Build the exact delta for every lazily populated committed-memtable
     /// claimant map. Unlike node cardinalities this never consults SSTs: the
@@ -2006,6 +1900,20 @@ impl WriterSession {
     /// the surviving payloads — it is a pure fold over them — and the unique
     /// index restores the touched tuples to their at-request-start values.
     pub fn rollback_staged_request(&mut self, mark: StageMark) {
+        // 3.6 fw1: a request never straddles a seal, so its mark is at or
+        // past the sealed prefix; clamp anyway so a sealed row is never cut.
+        let (sealed_records, sealed_payloads) = self.sealed_prefix().unwrap_or((0, 0));
+        debug_assert!(mark.records >= sealed_records && mark.payloads >= sealed_payloads);
+        let mark = StageMark {
+            records: mark.records.max(sealed_records),
+            payloads: mark.payloads.max(sealed_payloads),
+            ..mark
+        };
+        if self.pending_payloads.len() > mark.payloads {
+            // 3.6 fmw: staged rows a concurrent-write fork may have read are
+            // gone.
+            self.concurrent_log.bump_epoch();
+        }
         self.pending.records.truncate(mark.records);
         self.pending_payloads.truncate(mark.payloads);
         self.pending_node_mutations = mark.node_mutations;
@@ -2148,6 +2056,10 @@ impl WriterSession {
             // namespace again elsewhere); claiming now would fence that.
             return Err(claim_refusal(&self.claim));
         }
+        // 3.6 fw1: a sealed batch in flight reaches its definite outcome
+        // before the claim, so a durable batch is never reported as dropped.
+        // Its failure (the reason for this reopen, usually) drops its rows.
+        let _ = self.settle_in_flight().await;
         let store = Arc::clone(&self.store);
         let paths = self.manifest_store.paths().clone();
         // Keep whatever caches this session was opened with — a session
@@ -2158,8 +2070,14 @@ impl WriterSession {
             node_cache: self.node_cache.clone(),
             adjacency_cache: self.adjacency_cache.clone(),
         };
-        let dropped_batches = self.dropped_batches.saturating_add(1);
-        *self = created(
+        // 3.6 fw1: count a drop only when staged rows are actually dropped
+        // (a batch the pipeline just installed above is durable), and only
+        // once the claim succeeded: a failed reopen leaves `self` untouched.
+        let drops_staged = !self.pending.records.is_empty();
+        let drop_floor = self.durable_lsn;
+        let dropped_batches = self.dropped_batches;
+        let drop_floors = self.take_drop_floors();
+        let reopened = created(
             Self::open_claiming(
                 store,
                 paths,
@@ -2169,8 +2087,27 @@ impl WriterSession {
                 OpenBootstrap::Create,
             )
             .await,
-        )?;
+        );
+        let reopened = match reopened {
+            Ok(reopened) => reopened,
+            Err(error) => {
+                self.restore_drop_floors(drop_floors);
+                return Err(error);
+            }
+        };
+        // 3.6 fmw: the footprint log outlives the session. The reopened
+        // state came from the store, not from the chokepoints, so every fork
+        // taken before it conflicts; the cold index forgets its scan labels.
+        let concurrent_log = Arc::clone(&self.concurrent_log);
+        *self = reopened;
+        self.concurrent_log = concurrent_log;
+        self.concurrent_log.bump_epoch();
+        self.concurrent_log.clear_scan_labels();
         self.dropped_batches = dropped_batches;
+        self.restore_drop_floors(drop_floors);
+        if drops_staged {
+            self.note_drop(drop_floor);
+        }
         Ok(())
     }
 
@@ -2183,9 +2120,14 @@ impl WriterSession {
     /// (the discarded segment was never persisted); a skipped `next_lsn` is
     /// harmless (reads always pick the strictly-higher LSN).
     pub fn discard_batch(&mut self) -> usize {
+        // 3.6 fw1: with a sealed batch in flight only the rows staged after
+        // the seal are this caller's to drop.
+        if let Some(discarded) = self.discard_after_seal() {
+            return discarded;
+        }
         let discarded = self.pending.records.len();
         if discarded > 0 {
-            self.dropped_batches = self.dropped_batches.saturating_add(1);
+            self.note_drop(self.durable_lsn);
         }
         self.pending = WalSegment::new(self.pending.seq);
         self.pending_payloads.clear();
@@ -2198,6 +2140,7 @@ impl WriterSession {
         // next MERGE pay a full corpus scan (amplified by any L0 backlog).
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(0);
+        self.reset_point_seeds();
         discarded
     }
 
@@ -2226,7 +2169,10 @@ impl WriterSession {
         // and deletes — edges of a type first introduced in that batch. Without
         // this a same-batch `CREATE (a)-[:NEWTYPE]->(b)` survives a subsequent
         // `DETACH DELETE a`, committing a dangling edge to a deleted node.
-        for (key, _, _) in &self.pending_payloads {
+        // 3.6 fmw: walk the staged overlay (same key set as the pending
+        // payloads): a concurrent-write fork inherits the writer's staged
+        // rows in the overlay only.
+        for (key, _) in self.staged_memtable.iter() {
             if let crate::memtable::MemKey::Edge { edge_type, .. } = key {
                 set.insert(edge_type.clone());
             }
@@ -2287,8 +2233,22 @@ impl WriterSession {
         if let Some(cache) = &self.node_cache {
             snap = snap.with_shared_node_cache(cache.clone());
         }
-        snap = snap.with_property_index_cache(self.property_index_cache.clone());
-        snap
+        self.attach_property_index_cache(snap)
+    }
+
+    /// Attach the shared property-index cache: at its live generation on the
+    /// writer, pinned to the captured one on a concurrent-write fork (3.6
+    /// fmw), whose state is older than the writer's.
+    fn attach_property_index_cache<'a>(&self, snap: Snapshot<'a>) -> Snapshot<'a> {
+        match &self.concurrent_fork {
+            Some(fork) => snap.with_pinned_property_index_cache(
+                self.property_index_cache.clone(),
+                fork.generation,
+                Arc::clone(&fork.counts),
+                Arc::clone(&fork.claimants),
+            ),
+            None => snap.with_property_index_cache(self.property_index_cache.clone()),
+        }
     }
 
     /// Read-your-own-writes snapshot (RFC-026): the committed
@@ -2351,7 +2311,7 @@ impl WriterSession {
             if let Some(cache) = &self.node_cache {
                 snap = snap.with_shared_node_cache(cache.clone());
             }
-            snap.with_property_index_cache(self.property_index_cache.clone())
+            self.attach_property_index_cache(snap)
         }
     }
 
@@ -2440,6 +2400,12 @@ impl WriterSession {
             .collect();
         self.unique_index
             .apply_upsert(id, &names, &record.properties);
+        // 3.6 fmw: log the write for concurrent statements in flight.
+        if self.concurrent_fork.is_none() && self.concurrent_log.logging() {
+            let mut keys = Vec::new();
+            crate::concurrent::node_upsert_footprint(&mut keys, id, &names, &record.properties);
+            self.concurrent_log.record(&keys);
+        }
         self.pending_types.observe(
             &self.current,
             self.pending.records.len() - 1,
@@ -2463,6 +2429,11 @@ impl WriterSession {
         };
         self.append_pending(entry, MemOp::Tombstone, lsn, key)?;
         self.unique_index.apply_tombstone(id);
+        if self.concurrent_fork.is_none() && self.concurrent_log.logging() {
+            let mut keys = Vec::new();
+            crate::concurrent::node_tombstone_footprint(&mut keys, id);
+            self.concurrent_log.record(&keys);
+        }
         Ok(lsn)
     }
 
@@ -2481,6 +2452,7 @@ impl WriterSession {
             src,
             dst,
         };
+        self.log_concurrent_edge(&key);
         let payload = record.encode()?;
         let entry = WalEntry {
             key: key.clone(),
@@ -2505,6 +2477,7 @@ impl WriterSession {
             src,
             dst,
         };
+        self.log_concurrent_edge(&key);
         let entry = WalEntry {
             key: key.clone(),
             op: WalOp::Tombstone,
@@ -2725,6 +2698,22 @@ impl WriterSession {
         Ok(true)
     }
 
+    /// How many relationships the physical row `(edge_type, src, dst)` holds
+    /// as committed + staged: 0 when absent, 1 for an ordinary row, the
+    /// instance count for a parallel row. Used by batched `DETACH DELETE` to
+    /// count what tombstoning the whole row removes (3.6 fd + fedge).
+    pub async fn edge_relationship_count(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+    ) -> Result<u64> {
+        match self.edge_row_for_write(edge_type, src, dst, false).await? {
+            None => Ok(0),
+            Some((properties, _)) => crate::parallel_edges::instance_count(&properties),
+        }
+    }
+
     /// [`Self::staged_edge`] for one relationship of the pair.
     pub fn staged_edge_instance(
         &self,
@@ -2807,6 +2796,9 @@ impl WriterSession {
  ))]
     pub async fn commit_batch(&mut self) -> Result<CommitOutcome> {
         self.ensure_claimed().await?;
+        // A batch a group committer sealed is installed first (3.6 fw1): the
+        // next manifest must build on it.
+        self.settle_in_flight().await?;
         // A terminal commit failure poisons the session: the single-writer
         // contract is to drop it and reopen. Enforce that here so a
         // contract-violating retry issues no further object-store writes
@@ -2819,86 +2811,6 @@ impl WriterSession {
         if self.pending.is_empty() {
             return Ok(CommitOutcome::Empty);
         }
-
-        let base_seq = self.pending.seq;
-        let last_lsn = self.pending.last_lsn();
-        let records = self.pending.records.len();
-        let committed_node_mutations = self.pending_has_node_mutations();
-        let node_count_changes = if committed_node_mutations {
-            match self.pending_node_count_changes().await {
-                Ok(changes) => changes,
-                Err(error) => {
-                    // Cardinality caching is an optimisation. A transient read
-                    // failure must not turn a valid durable write into a
-                    // failed commit; invalidate and lazily reconcile instead.
-                    tracing::warn!(
-                        error = %error,
-                        "could not prepare node-count delta; cache will be invalidated"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let memtable_claimant_pairs = if committed_node_mutations {
-            self.property_index_cache.memtable_claimant_pairs()
-        } else {
-            BTreeSet::new()
-        };
-        let memtable_tail_specs = if committed_node_mutations {
-            self.property_index_cache.memtable_vector_tail_specs()
-        } else {
-            Vec::new()
-        };
-        let memtable_text_specs = if committed_node_mutations {
-            self.property_index_cache.memtable_text_changed_specs()
-        } else {
-            Vec::new()
-        };
-        let text_changes = if memtable_text_specs.is_empty() {
-            Ok(HashMap::new())
-        } else {
-            self.pending_text_changes(&memtable_text_specs).await
-        };
-        let memtable_claimant_delta = if !memtable_claimant_pairs.is_empty()
-            || !memtable_tail_specs.is_empty()
-            || !memtable_text_specs.is_empty()
-        {
-            match self
-                .pending_memtable_claimant_changes(&memtable_claimant_pairs)
-                .and_then(|mut delta| {
-                    delta.tail_changes = self.pending_vector_tail_changes(&memtable_tail_specs)?;
-                    delta.text_changes = text_changes?;
-                    Ok(delta)
-                }) {
-                Ok(delta) => Some(delta),
-                Err(error) => {
-                    // Claimant maps are accelerators. If an old buffered row
-                    // cannot be decoded, discard the tier after durability and
-                    // let the next lookup rebuild from the exact snapshot.
-                    tracing::warn!(
-                        error = %error,
-                        "could not prepare memtable claimant delta; cache will be invalidated"
-                    );
-                    None
-                }
-            }
-        } else {
-            // No claimant pair has ever been queried in this physical
-            // memtable generation. Avoid decoding large staged records (most
-            // notably embeddings) purely to carry an empty accelerator.
-            None
-        };
-
-        // The WAL segment path is fully determined by `seq`, so we can
-        // build the next manifest body before the WAL PUT lands and
-        // pipeline the two writes. That turns the per-commit critical
-        // path from `WAL + manifest body + pointer CAS` (three round
-        // trips) into `max(WAL, manifest body) + pointer CAS` (two).
-        // If the WAL append fails, the body PUT is harmless: the
-        // pointer never moves, the next manifest commit overwrites
-        // the reference, and the janitor sweeps the orphan.
         // Determinate abort point (item 59): nothing has been sent yet, so a
         // write deadline that expired during staging (or an operator cancel)
         // fails the commit HERE with the pending batch preserved — instead of
@@ -2906,338 +2818,32 @@ impl WriterSession {
         // PUT and the pointer CAS: that zone must run to a definite outcome
         // (the CAS resolver owns its indeterminacy).
         crate::cancel::check()?;
-        let commit_started = std::time::Instant::now();
-        let next = self.build_next(base_seq, last_lsn);
-
-        let (wal_result, body_result) = tokio::join!(
-            self.wal_store.append_segment(&self.pending),
-            self.manifest_store
-                .put_body(&self.fence, &self.current, &next),
-        );
-
-        // Inspect `wal_result` by value WITHOUT `?` so an orphan-WAL
-        // `Precondition` routes to the retry instead of propagating.
-        let (committed_seq, new_current) = match wal_result {
-            Ok(_) => {
-                let pointer = body_result?;
-                let probe = PointerCasProbe::for_manifest(&next);
-                // Two round trips, not three: the advisory for this version
-                // is published with the next commit or flush. The previous
-                // commit's advisory, if still owed, rides with this pointer
-                // create. It is sent only now that this commit's Create-only
-                // body landed, which proves no writer has committed past the
-                // owed version: a fenced writer never rolls `current.json`
-                // back (see `ManifestStore::publish_pending_advisory`).
-                let owed_advisory = self.manifest_store.publish_pending_advisory_unchecked();
-                let (cas_result, advisory_result) = tokio::join!(
-                    self.manifest_store.cas_pointer_deferring_advisory(
-                        &self.fence,
-                        &self.current,
-                        next,
-                        pointer
-                    ),
-                    owed_advisory,
-                );
-                if let Err(error) = advisory_result {
-                    tracing::warn!(
-                        error = %error,
-                        "advisory current.json PUT failed; it stays owed to the next commit"
-                    );
-                }
-                let new_current = match cas_result {
-                    Ok(current) => current,
-                    // Determinate outcomes (a competitor took the version /
-                    // we are fenced) keep today's semantics.
-                    Err(err @ (Error::Fenced { .. } | Error::ManifestCommitCas { .. })) => {
-                        return Err(err)
-                    }
-                    Err(cas_err) => {
-                        self.resolve_failed_pointer_cas(probe, base_seq, cas_err)
-                            .await?
-                    }
-                };
-                (base_seq, new_current)
-            }
-            Err(Error::Precondition(_)) => {
-                // Orphan segment already occupies `base_seq`. The body PUT
-                // above may or may not have landed; we discard its result
-                // and rebuild from scratch at a fresh seq. Re-pick a seq
-                // strictly above every segment now visible (same rule as
-                // `open`) and retry the commit ONCE, body-first so the
-                // common "base+1 already taken" case fails fast as
-                // `ManifestCommitCas` without minting a new WAL orphan.
-                let _ = body_result;
-                // Second determinate abort point: before the orphan-WAL
-                // re-seq retry (a LIST plus a fresh body-first commit). A
-                // retry storm against a throttling store now stops at the
-                // deadline instead of compounding.
-                crate::cancel::check()?;
-                let listed = self.wal_store.list_segments().await?;
-                let fresh = listed
-                    .last()
-                    .map(|r| r.seq.saturating_add(1))
-                    .unwrap_or(base_seq.saturating_add(1));
-                // Re-seq the in-memory segment in place; records are
-                // preserved because only `seq` changes.
-                self.pending.seq = fresh;
-                let next = self.build_next(fresh, last_lsn);
-                match self.commit_body_first(next).await {
-                    Ok(new_current) => (fresh, new_current),
-                    Err(err) => {
-                        // Terminal: restore the original seq so a
-                        // contract-violating re-entry mints no new orphan,
-                        // and poison the session.
-                        self.pending.seq = base_seq;
-                        self.poisoned = true;
-                        return Err(err);
-                    }
-                }
-            }
-            Err(other) => return Err(other),
-        };
-
-        // Honest attribution for the next field report: a durability tail
-        // that ran long (store throttling, retries, a stalled disk) is the
-        // exact signature item 59 could only infer post-hoc.
-        let commit_elapsed = commit_started.elapsed();
-        if commit_elapsed >= std::time::Duration::from_secs(10) {
-            tracing::warn!(
-                commit_ms = commit_elapsed.as_millis() as u64,
-                seq = committed_seq,
-                "write durability tail was slow (object-store latency or retries)"
-            );
-        }
-
-        // Durability achieved. Drain the queued payloads into the
-        // memtable in LSN order (they are already in insertion order
-        // because each `append_pending` call appends).
-        let drained = std::mem::take(&mut self.pending_payloads);
-        for (key, lsn, op) in drained {
-            self.memtable.apply(key, lsn, op);
-        }
-        self.staged_memtable = Memtable::new();
-        self.pending_node_mutations = false;
-        self.pending_parallel_types.clear();
-        self.pending = WalSegment::new(committed_seq.saturating_add(1));
-        self.durable_lsn = self.durable_lsn.max(last_lsn);
-
-        self.current = new_current;
-        self.next_wal_seq = committed_seq.saturating_add(1);
-        // A node commit makes every cached value→NodeId map stale. Clear it
-        // before publishing the new memtable so no fresh reader can pair new
-        // node state with an old negative-answer cache. Edge-only commits do
-        // not change those maps and should leave them hot.
-        if committed_node_mutations {
-            self.property_index_cache.advance_with_node_changes(
-                node_count_changes.as_ref(),
-                memtable_claimant_delta.as_ref(),
-            );
-        }
-        // Publish the new memtable snapshot so subsequent reads (HTTP,
-        // Bolt, embedded) pick up the just-committed records without
-        // taking the writer lock. See RFC-021.
-        self.refresh_published();
-        // A reader asked for a node-count seed but its snapshot was already
-        // behind; start it from exactly the generation just published.
-        if committed_node_mutations {
-            if let Some((labels, pairs)) = self.property_index_cache.take_count_seed_request() {
-                // Another seed may still be running: keep the request for a
-                // later commit instead of dropping it, or the reader that
-                // asked would wait for a seed that never starts.
-                if !crate::read::spawn_count_seed(
-                    self.owned_snapshot(),
-                    labels.clone(),
-                    pairs.clone(),
-                ) && self.property_index_cache.count_seed_running()
-                    && crate::read::count_seed_rerequest_enabled()
-                {
-                    crate::read::note_count_seed_rerequest();
-                    self.property_index_cache.request_count_seed(labels, pairs);
-                }
-            }
-        }
-        // Every committed node mutation already passed through
-        // apply_upsert/apply_tombstone while staged, so the maps now describe
-        // committed state exactly. Forget only their rollback journal; keeping
-        // the maps warm is what makes auto-commit MERGE-by-key O(1).
-        self.unique_index.commit_staged();
-        self.pending_types.commit();
-
-        // Auto-snapshot tick. Best effort: a snapshot is a cache, the
-        // WAL is the source of truth. Log the failure and keep going
-        // so a temporary object-store hiccup never poisons the commit
-        // that just completed.
-        self.commits_since_snapshot = self.commits_since_snapshot.saturating_add(1);
-        if self.auto_snapshot_every > 0 && self.commits_since_snapshot >= self.auto_snapshot_every {
-            match self.write_memtable_snapshot_inner().await {
-                Ok(()) => {
-                    self.commits_since_snapshot = 0;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "memtable snapshot write failed; continuing without it"
-                    );
-                }
-            }
-        }
-
-        debug!(
-            wal_seq = committed_seq,
-            last_lsn,
-            manifest_version = self.current.manifest.version,
-            "commit_batch sealed"
-        );
-
-        Ok(CommitOutcome::Committed {
-            wal_seq: committed_seq,
-            last_lsn,
-            records,
-            manifest_version: self.current.manifest.version,
-        })
+        // Prepare changes nothing (a failure before the I/O leaves the batch
+        // staged). As before, the I/O itself must run to its outcome: it is
+        // aborted only at its determinate `cancel::check` boundaries.
+        let plan = self.prepare_commit()?;
+        // Boxed: the commit's I/O future is deep; keep callers' layouts shallow.
+        let durable = Box::pin(plan.run()).await;
+        self.finish_commit(durable, pipeline::OnFailure::KeepPending)
+            .await
     }
 
     /// Build the next manifest version that records the pending WAL
     /// segment at `seq`. Always derived from `self.current` (unchanged on
     /// a failed commit attempt), so the resulting version is `base + 1`
     /// and carries exactly one fresh `wal_segments` descriptor at `seq`.
+    #[cfg(test)]
     fn build_next(&self, seq: u64, last_lsn: u64) -> Manifest {
-        let segment_path = self.wal_store.paths().wal_segment(seq);
-        let mut next = self.current.manifest.next_version(self.fence.writer_id);
-        // Persist any label names interned since the last commit.
-        next.label_dict = self.label_dict.clone();
-        // Parallel relationship rows in this batch: flag their types and
-        // raise the format stamp in the same commit (see parallel_edges).
-        for edge_type in &self.pending_parallel_types {
-            next.mark_parallel_edges(edge_type);
-        }
-        next.wal_segments.push(WalSegmentDescriptor {
+        pipeline::next_manifest(
+            &self.current,
+            self.fence.writer_id,
+            &self.label_dict,
+            &self.pending_parallel_types,
+            &self.wal_store,
             seq,
-            path: segment_path.as_ref().to_string(),
             last_lsn,
-            // Content hash of the exact bytes `append_segment` PUTs, so a
-            // stalled-commit repair can prove the durable slot holds THIS
-            // commit's segment before adopting it (see the descriptor docs).
-            xxh3: Some(xxhash_rust::xxh3::xxh3_64(&self.pending.encode())),
-        });
-        next
-    }
-
-    /// Sequential commit used by the orphan-WAL retry: PUT the manifest
-    /// body FIRST, then the WAL segment, then CAS the pointer. Body-first
-    /// ordering means the common "manifest body `base+1` already exists"
-    /// case fails fast as `ManifestCommitCas` before we ever PUT a WAL
-    /// segment, so a doomed retry mints no new orphan WAL at `fresh`.
-    /// `self.pending.seq` must already point at the fresh seq.
-    async fn commit_body_first(&mut self, next: Manifest) -> Result<LoadedManifest> {
-        let pointer = self
-            .manifest_store
-            .put_body(&self.fence, &self.current, &next)
-            .await?;
-        self.wal_store.append_segment(&self.pending).await?;
-        let probe = PointerCasProbe::for_manifest(&next);
-        let seq = self.pending.seq;
-        match self
-            .manifest_store
-            .cas_pointer(&self.fence, &self.current, next, pointer)
-            .await
-        {
-            Ok(current) => Ok(current),
-            Err(err @ (Error::Fenced { .. } | Error::ManifestCommitCas { .. })) => Err(err),
-            Err(cas_err) => self.resolve_failed_pointer_cas(probe, seq, cas_err).await,
-        }
-    }
-
-    /// A pointer-CAS transport failure is INDETERMINATE: the create may have
-    /// landed with only the response lost. Resolve before reporting — a
-    /// blind failure report can be falsified later by
-    /// `repair_stalled_commit`, which (correctly, by crash semantics)
-    /// publishes a dangling body+WAL as an interrupted commit: the client
-    /// would hold a negative ACK for rows that then become durable. Found
-    /// by the RFC-034 shared-fate fault-injection test; the hazard predates
-    /// group commit (the inline path had it too).
-    ///
-    /// Outcomes:
-    /// - **Landed** (the durable manifest is provably THIS commit's —
-    ///   version + fence writer id + the pending segment's content hash):
-    ///   adopt it and return success; the caller drains and ACKs.
-    /// - **Definitively absent**: delete the orphan body and WAL segment so
-    ///   nothing dangles for the repair to adopt, then return the original
-    ///   error — the negative ACK stays true forever.
-    /// - **Unresolvable** (the store keeps failing): poison the session and
-    ///   return an explicitly indeterminate error whose message says the
-    ///   write may still become durable via repair after reopen.
-    async fn resolve_failed_pointer_cas(
-        &mut self,
-        probe: PointerCasProbe,
-        wal_seq: u64,
-        cas_err: Error,
-    ) -> Result<LoadedManifest> {
-        let reloaded = match self.manifest_store.load_current().await {
-            Ok(m) => m,
-            Err(read_err) => {
-                self.poisoned = true;
-                return Err(Error::precondition(format!(
-                    "commit outcome indeterminate: the manifest pointer CAS failed \
-                     ({cas_err}) and the pointer could not be re-read ({read_err}); \
-                     the session is poisoned and the write MAY become durable when \
-                     the interrupted commit is repaired on reopen"
-                )));
-            }
-        };
-        if reloaded.manifest.epoch > self.fence.epoch {
-            self.poisoned = true;
-            return Err(Error::Fenced {
-                mine: self.fence.epoch.as_u64(),
-                current: reloaded.manifest.epoch.as_u64(),
-            });
-        }
-        let ours = reloaded.manifest.version == probe.version
-            && reloaded.manifest.writer_id == self.fence.writer_id
-            && probe.wal_xxh3.is_some()
-            && reloaded
-                .manifest
-                .wal_segments
-                .iter()
-                .any(|segment| segment.seq == wal_seq && segment.xxh3 == probe.wal_xxh3);
-        if ours {
-            // The create LANDED; only the response was lost. This commit
-            // SUCCEEDED — adopt the durable state so the caller drains and
-            // ACKs truthfully.
-            tracing::warn!(
-                version = probe.version,
-                "pointer CAS response lost but the commit landed; adopting it"
-            );
-            return Ok(reloaded);
-        }
-        if reloaded.manifest.version >= probe.version {
-            return Err(Error::ManifestCommitCas {
-                expected: probe.version.saturating_sub(1),
-                found: reloaded.manifest.version,
-            });
-        }
-        // Definitively absent. Neutralize the orphans (body first: deleting
-        // it kills the repair's "body exists, pointer does not" signature
-        // immediately; a WAL-only orphan is inert and janitor-swept).
-        let body_path = self.manifest_store.paths().manifest_version(probe.version);
-        let wal_path = self.wal_store.paths().wal_segment(wal_seq);
-        for path in [&body_path, &wal_path] {
-            use object_store::ObjectStoreExt as _;
-            match self.manifest_store.store().delete(path).await {
-                Ok(()) => {}
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(delete_err) => {
-                    self.poisoned = true;
-                    return Err(Error::precondition(format!(
-                        "commit failed ({cas_err}) and orphan cleanup at {path} \
-                         failed too ({delete_err}); the session is poisoned and \
-                         the write MAY become durable when the interrupted \
-                         commit is repaired on reopen"
-                    )));
-                }
-            }
-        }
-        Err(cas_err)
+            xxhash_rust::xxh3::xxh3_64(&self.pending.encode()),
+        )
     }
 
     /// Persist the current memtable to `paths.memtable_snapshot()` so
@@ -3318,6 +2924,7 @@ impl WriterSession {
         prepared: PreparedCompaction,
     ) -> Result<CompactionOutcome> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         let outcome =
             install_prepared(&self.manifest_store, &self.fence, &self.current, prepared).await?;
         self.current = outcome.committed.clone();
@@ -3336,6 +2943,7 @@ impl WriterSession {
         prepared: crate::PreparedTextReanalysis,
     ) -> Result<CompactionOutcome> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let outcome = crate::compact::install_text_reanalysis(
             &self.manifest_store,
@@ -3497,6 +3105,7 @@ impl WriterSession {
         schema: Schema,
         limit: SearchSegmentLimit,
     ) -> Result<FlushOutcome> {
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         // Any off-lock flush cut before this one covers rows this flush is
         // about to write; it must not install afterwards.
         self.flush_lineage = next_flush_lineage();
@@ -3579,6 +3188,7 @@ impl WriterSession {
     /// namespace activates it too. Returns whether a manifest was committed.
     pub async fn start_idle_search_generations(&mut self) -> Result<bool> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         let store = self.manifest_store.store().clone();
         let paths = self.manifest_store.paths().clone();
         let (states, descriptors) = crate::search_lsm_flush::idle_building_generations(
@@ -3634,6 +3244,7 @@ impl WriterSession {
     /// flush, and the orphaned objects are swept by the janitor.
     pub async fn begin_background_flush(&mut self) -> Result<Option<BackgroundFlush>> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         let _ = self.commit_batch().await?;
         if let Err(error) = self.manifest_store.publish_pending_advisory().await {
             tracing::warn!(error = %error, "advisory current.json PUT failed; still owed");
@@ -3668,6 +3279,7 @@ impl WriterSession {
         built: BuiltBackgroundFlush,
     ) -> Result<BackgroundFlushInstall> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         let BuiltBackgroundFlush {
             base,
             frozen,
@@ -3776,6 +3388,7 @@ impl WriterSession {
         schema: Schema,
     ) -> Result<FlushOutcome> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if !self.current.manifest.ssts.is_empty() || !self.current.manifest.wal_segments.is_empty()
         {
@@ -3906,6 +3519,8 @@ impl WriterSession {
         self.next_lsn = self.next_lsn.max(attached_max_lsn.saturating_add(1)).max(1);
         self.refresh_published();
         self.property_index_cache.reset();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
 
         Ok(FlushOutcome {
@@ -3943,6 +3558,7 @@ impl WriterSession {
         if_not_exists: bool,
     ) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         // int8 quantization is cosine-only (the scale-invariant Int8Space).
         // Reject the misconfiguration here — fail-fast — rather than committing a
@@ -4001,6 +3617,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }
@@ -4018,6 +3636,7 @@ impl WriterSession {
         if_not_exists: bool,
     ) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let analyzer = desc.effective_analyzer();
         if analyzer.is_language() && !crate::text::language_analyzers_enabled() {
@@ -4066,6 +3685,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }
@@ -4089,6 +3710,7 @@ impl WriterSession {
     /// [`register_vector_index`](Self::register_vector_index).
     pub async fn drop_vector_index(&mut self, name: &str, if_exists: bool) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if !self
             .current
@@ -4127,6 +3749,8 @@ impl WriterSession {
         self.prune_sst_cache();
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         Ok(version)
     }
 
@@ -4142,6 +3766,7 @@ impl WriterSession {
     /// version.
     pub async fn drop_text_index(&mut self, name: &str, if_exists: bool) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if !self
             .current
@@ -4178,6 +3803,8 @@ impl WriterSession {
         self.prune_sst_cache();
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         Ok(version)
     }
 
@@ -4213,6 +3840,7 @@ impl WriterSession {
         if_not_exists: bool,
     ) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
 
         if properties.is_empty() {
@@ -4361,6 +3989,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }
@@ -4388,6 +4018,7 @@ impl WriterSession {
         if_not_exists: bool,
     ) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let already = self
             .current
@@ -4444,6 +4075,7 @@ impl WriterSession {
         hint: &PropertyTypeHint,
     ) -> Result<HintedDdlOutcome> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if hint.label != label || hint.property != property {
             return Err(Error::invariant(
@@ -4480,6 +4112,7 @@ impl WriterSession {
         property: &str,
     ) -> Result<AutoIndexOutcome> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let existing = self
             .current
@@ -4675,6 +4308,8 @@ impl WriterSession {
     async fn commit_schema_ddl(&mut self, schema: Schema) -> Result<u64> {
         let version = self.commit_schema(schema).await?;
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         self.observe_staged_pending_types()?;
         Ok(version)
@@ -4744,6 +4379,7 @@ impl WriterSession {
         if_not_exists: bool,
     ) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         use namidb_core::schema::IndexDef;
         self.fence.assert_alive(self.current.manifest.epoch)?;
         if properties.len() < 2 {
@@ -4937,6 +4573,7 @@ impl WriterSession {
         schema: namidb_core::Schema,
     ) -> Result<u64> {
         self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         self.fence.assert_alive(self.current.manifest.epoch)?;
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         next.schema = schema;
@@ -4948,6 +4585,8 @@ impl WriterSession {
         self.current = committed;
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
         self.unique_index.reset();
         Ok(version)
     }
@@ -5294,6 +4933,20 @@ impl PendingTypes {
             // The dropped properties are waiting again.
             self.version = None;
         }
+    }
+
+    /// The first `records` staged records are durable (3.6 fw1: rows staged
+    /// after a sealed batch keep their observations, re-indexed).
+    fn commit_prefix(&mut self, records: usize) {
+        let mut keep = Vec::new();
+        for (index, label, property, dtype) in self.staged.drain(..) {
+            if index < records {
+                self.committed.entry((label, property)).or_insert(dtype);
+            } else {
+                keep.push((index - records, label, property, dtype));
+            }
+        }
+        self.staged = keep;
     }
 
     /// The staged writes are durable: their observations become final.
@@ -10005,6 +9658,14 @@ mod tests {
                 .unwrap(),
             crate::unique_index::UniqueProbe::Conflict(a)
         );
+        // 3.6: that probe may seed only its own key (a point seed). Populate
+        // the complete committed map the way the scan fallback does.
+        let views = s.overlay_snapshot().scan_label("Person").await.unwrap();
+        s.unique_index().populate(
+            "Person",
+            &["key".to_string()],
+            views.iter().map(|v| (v.id, &v.properties)),
+        );
         let scans = s.unique_index().populate_scans();
 
         // Change a label, change another value, and tombstone a third node in
@@ -10089,7 +9750,8 @@ mod tests {
                 .unwrap(),
             crate::unique_index::UniqueProbe::Conflict(b)
         );
-        assert_eq!(s.unique_index().populate_scans(), scans + 1);
+        // 3.6: at most once; a point seed answers the String key without a scan.
+        assert!(s.unique_index().populate_scans() <= scans + 1);
 
         // Reopen owns a fresh transactional index and repopulates from durable
         // state, while still observing the committed label/value/tombstone set.
@@ -10103,7 +9765,7 @@ mod tests {
                 .unwrap(),
             crate::unique_index::UniqueProbe::Conflict(b)
         );
-        assert_eq!(reopened.unique_index().populate_scans(), 1);
+        assert!(reopened.unique_index().populate_scans() <= 1);
     }
 
     #[tokio::test]

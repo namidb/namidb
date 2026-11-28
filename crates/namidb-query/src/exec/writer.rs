@@ -130,6 +130,47 @@ pub async fn execute_write_staged_with_deadline(
     params: &Params,
     deadline: Option<Instant>,
 ) -> Result<WriteOutcome, ExecError> {
+    execute_write_staged_reporting(plan, writer, params, deadline)
+        .await
+        .map_err(|(e, _)| e)
+}
+
+/// The mutation counters a write statement had reached when it stopped.
+/// A statement that fails (a timeout or a cancel included) commits none of
+/// this work; the counters tell its client how far it got, so a batch that
+/// ran out of time can be split by measure instead of blind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteProgress {
+    pub nodes_created: u64,
+    pub edges_created: u64,
+    pub nodes_deleted: u64,
+    pub edges_deleted: u64,
+    pub properties_set: u64,
+    pub labels_set: u64,
+}
+
+impl WriteProgress {
+    /// The counters of `outcome`.
+    pub fn of(outcome: &WriteOutcome) -> Self {
+        Self {
+            nodes_created: outcome.nodes_created,
+            edges_created: outcome.edges_created,
+            nodes_deleted: outcome.nodes_deleted,
+            edges_deleted: outcome.edges_deleted,
+            properties_set: outcome.properties_set,
+            labels_set: outcome.labels_set,
+        }
+    }
+}
+
+/// [`execute_write_staged_with_deadline`] that also hands back, on failure,
+/// the [`WriteProgress`] the statement had reached before it stopped.
+pub async fn execute_write_staged_reporting(
+    plan: &LogicalPlan,
+    writer: &mut WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
     let mut outcome = WriteOutcome::default();
     // Analyse the complete statement once. Read subplans delegated from below
     // must retain write-parent context: in particular, an Expand under bare
@@ -141,9 +182,14 @@ pub async fn execute_write_staged_with_deadline(
         None,
         execute_write_inner(plan, writer, params, &mut outcome, &routing),
     )
-    .await?;
-    outcome.rows = rows;
-    Ok(outcome)
+    .await;
+    match rows {
+        Ok(rows) => {
+            outcome.rows = rows;
+            Ok(outcome)
+        }
+        Err(e) => Err((e, WriteProgress::of(&outcome))),
+    }
 }
 
 /// Execute `plan` against `writer` and commit. Auto-commit mode: each call
@@ -186,9 +232,63 @@ pub async fn execute_write_checked_with_deadline(
     deadline: Option<Instant>,
     before_commit: impl FnOnce(&WriteOutcome) -> Result<(), ExecError>,
 ) -> Result<WriteOutcome, ExecError> {
-    let staged = execute_write_staged_with_deadline(plan, writer, params, deadline)
+    execute_write_checked_reporting(plan, writer, params, deadline, before_commit)
         .await
-        .and_then(|outcome| before_commit(&outcome).map(|()| outcome));
+        .map_err(|(e, _)| e)
+}
+
+/// [`execute_write_checked_with_deadline`] that also hands back, on failure,
+/// the [`WriteProgress`] the statement had reached before it stopped (all of
+/// it discarded, nothing committed).
+pub async fn execute_write_checked_reporting(
+    plan: &LogicalPlan,
+    writer: &mut WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+    before_commit: impl FnOnce(&WriteOutcome) -> Result<(), ExecError>,
+) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
+    // 3.6 fmw: NAMIDB_CONCURRENT_WRITES_SELFTEST=1 runs the statement
+    // through a concurrent-write fork and the validated apply.
+    let mut prepared = None;
+    if crate::exec::concurrent::selftest_enabled()
+        && !writer.is_concurrent_fork()
+        && writer.pending_len() == 0
+        && crate::exec::concurrent::concurrent_ineligibility(plan).is_none()
+    {
+        if let Ok(fork) = writer.fork_for_concurrent_write() {
+            match crate::exec::concurrent::run_in_fork(plan, fork, params, deadline).await {
+                crate::exec::concurrent::ConcurrentRun::Ready { outcome, set } => {
+                    prepared = Some(crate::exec::concurrent::Prepared { outcome, set });
+                }
+                crate::exec::concurrent::ConcurrentRun::Failed { error, progress } => {
+                    return Err((error, progress));
+                }
+                crate::exec::concurrent::ConcurrentRun::Fallback { .. } => {}
+            }
+        }
+    }
+    execute_write_checked_prepared(prepared, plan, writer, params, deadline, before_commit).await
+}
+
+/// [`execute_write_checked_reporting`] for a statement that may already have
+/// run against a concurrent-write fork (3.6 fmw): its write set is applied
+/// when it still validates, else the statement executes on `writer`. Either
+/// way the result is committed (or discarded) exactly as for any statement.
+pub async fn execute_write_checked_prepared(
+    prepared: Option<crate::exec::concurrent::Prepared>,
+    plan: &LogicalPlan,
+    writer: &mut WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+    before_commit: impl FnOnce(&WriteOutcome) -> Result<(), ExecError>,
+) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
+    let staged =
+        crate::exec::concurrent::stage_write_prepared(prepared, plan, writer, params, deadline)
+            .await
+            .and_then(|outcome| match before_commit(&outcome) {
+                Ok(()) => Ok(outcome),
+                Err(e) => Err((e, WriteProgress::of(&outcome))),
+            });
     let outcome = match staged {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -213,7 +313,7 @@ pub async fn execute_write_checked_with_deadline(
         // negatively-acked write durable. Nothing is durable until the manifest
         // CAS lands, so discarding here is safe.
         writer.discard_batch();
-        return Err(ExecError::from(e));
+        return Err((ExecError::from(e), WriteProgress::of(&outcome)));
     }
     Ok(outcome)
 }
@@ -249,6 +349,12 @@ fn execute_write_inner_mode<'a>(
             // ─── Write operators ────────────────────────────────────
             LogicalPlan::Create { input, elements } => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
+                // 3.6 fw1: one batched unique-key seed for all rows (boxed:
+                // keeps this operator's future layout shallow).
+                Box::pin(crate::exec::write_preseed::preseed_create_unique_keys(
+                    elements, &rows, writer, params,
+                ))
+                .await?;
                 let mut out = if retain_output {
                     Vec::with_capacity(rows.len())
                 } else {
@@ -334,6 +440,14 @@ fn execute_write_inner_mode<'a>(
                 detach,
             } => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
+                // 3.6 fd: one batched pass for all rows (NAMIDB_DELETE_BATCH).
+                if crate::exec::delete_batch::enabled() {
+                    crate::exec::delete_batch::apply_delete_rows(
+                        targets, *detach, &rows, writer, params, outcome,
+                    )
+                    .await?;
+                    return Ok(if retain_output { rows } else { Vec::new() });
+                }
                 let mut out = if retain_output {
                     Vec::with_capacity(rows.len())
                 } else {
@@ -747,6 +861,8 @@ fn execute_write_inner_mode<'a>(
                 for row in input_rows {
                     let id_value = evaluate(id, &row, params)?;
                     let node_id = crate::exec::walker::node_id_from_value(&id_value, id.span)?;
+                    // 3.6 fmw: the result depends on this node, found or not.
+                    writer.note_concurrent_node(node_id);
                     let found = match label {
                         Some(l) => snap
                             .lookup_node(l, node_id)
@@ -786,6 +902,12 @@ fn execute_write_inner_mode<'a>(
                         .iter()
                         .map(|value| evaluate(value, &row, params))
                         .collect::<Result<Vec<_>, _>>()?;
+                    // 3.6 fmw: the tuple's first member covers the tuple.
+                    if let (Some(property), Some(value)) =
+                        (properties.first(), member_values.first())
+                    {
+                        crate::exec::concurrent::note_lookup(writer, label, property, value);
+                    }
                     for view in crate::exec::walker::lookup_nodes_by_property_tuple_via_scan(
                         &snap,
                         label,
@@ -794,6 +916,7 @@ fn execute_write_inner_mode<'a>(
                     )
                     .await?
                     {
+                        writer.note_concurrent_node(view.id);
                         let mut new_row = row.clone();
                         new_row.set(
                             alias.clone(),
@@ -817,161 +940,196 @@ fn execute_write_inner_mode<'a>(
             } => {
                 let input_rows =
                     execute_write_inner(input, writer, params, outcome, routing).await?;
-                let use_transactional =
-                    routing.transactional_property_reads() || writer.has_staged_node_mutations();
-                let snap = snapshot_for_write_read(writer, routing);
-
-                // A label-agnostic correlated lookup is necessarily
-                // multi-valued: equal values can belong to nodes under
-                // different labels. Resolve every String probe in one global
-                // posting lookup rather than scanning all nodes once per
-                // input row. `snap` is the transactional overlay whenever
-                // this statement must observe staged mutations, so the batch
-                // retains read-your-own-writes and discard/rollback semantics.
-                //
-                // The result is aligned to the String subsequence, including
-                // duplicates and misses. NULL still never matches and runtime
-                // types without a String sidecar retain the exact scan
-                // fallback. Evaluate every RHS before I/O so expression
-                // errors remain eager and cannot leave a partially consumed
-                // result batch.
-                if *multi && label.is_empty() {
-                    let evaluated_rows = input_rows
-                        .into_iter()
-                        .map(|row| {
-                            let lookup_value = evaluate(value, &row, params)?;
-                            Ok::<_, ExecError>((row, lookup_value))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let string_values = evaluated_rows
-                        .iter()
-                        .filter_map(|(_, lookup_value)| match lookup_value {
-                            RuntimeValue::String(value) => Some(value.clone()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    let batch_results = if string_values.is_empty() {
-                        Vec::new()
-                    } else {
-                        snap.batch_lookup_nodes_by_property_any_label(property, &string_values)
-                            .await
-                            .map_err(ExecError::from)?
-                    };
-                    if batch_results.len() != string_values.len() {
-                        return Err(ExecError::Runtime(format!(
-                            "batch property lookup returned {} results for {} values",
-                            batch_results.len(),
-                            string_values.len()
-                        )));
-                    }
-
-                    let mut batch_results = batch_results.into_iter();
-                    let mut out = Vec::new();
-                    // The looked-up nodes (whole property maps) ride on every row:
-                    // count them against the statement's memory as they are added.
-                    let mut meter = crate::exec::memory::GrowthMeter::for_write_lookup();
-                    for (row, lookup_value) in evaluated_rows {
-                        let matches = match lookup_value {
-                            RuntimeValue::String(_) => batch_results.next().ok_or_else(|| {
-                                ExecError::Runtime(
-                                    "batch property lookup result alignment was lost".into(),
-                                )
-                            })?,
-                            RuntimeValue::Null => Vec::new(),
-                            other => {
-                                crate::exec::walker::lookup_nodes_by_property_via_scan(
-                                    &snap, label, property, &other,
-                                )
-                                .await?
-                            }
-                        };
-                        for view in matches {
-                            let mut new_row = row.clone();
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                // 3.6 fmw: the result depends on each looked-up value and on
+                // every node found (recorded below).
+                if writer.is_concurrent_fork() {
+                    for row in &input_rows {
+                        if let Ok(lookup_value) = evaluate(value, row, params) {
+                            crate::exec::concurrent::note_lookup(
+                                writer,
+                                label,
+                                property,
+                                &lookup_value,
                             );
-                            out.push(new_row);
-                            if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
-                                crate::exec::memory::observe_write_lookup(&mut meter, &out)?;
-                            }
                         }
                     }
-                    crate::exec::memory::finish_write_lookup(&mut meter, &out)?;
-                    return Ok(out);
                 }
+                let out: Vec<Row> = 'lookup: {
+                    let use_transactional = routing.transactional_property_reads()
+                        || writer.has_staged_node_mutations();
+                    let snap = snapshot_for_write_read(writer, routing);
 
-                // A correlated unique String lookup can resolve the whole
-                // input in one storage call, including node-mutating plans
-                // such as:
-                //
-                //   UNWIND $rows AS row
-                //   MATCH (n:Doc {key: row.key})
-                //   SET n.embedding = row.embedding
-                //
-                // Those plans require RYOW, but populating the transactional
-                // tuple map with `unique_probe` would scan the full label on
-                // the first row. Seed just this batch's exact hit/miss keys
-                // from the immutable sidecar instead; the storage helper
-                // reconciles any bounded staged overlay and journals the
-                // partial keys for rollback. Multi-value and non-String
-                // probes retain the exact per-row paths below.
-                //
-                // Evaluate every RHS first so expression errors retain
-                // eager-operator semantics and no partial seed has happened
-                // when one row fails.
-                if !*multi {
-                    let evaluated_rows = input_rows
-                        .into_iter()
-                        .map(|row| {
-                            let lookup_value = evaluate(value, &row, params)?;
-                            Ok::<_, ExecError>((row, lookup_value))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let string_values = evaluated_rows
-                        .iter()
-                        .filter_map(|(_, lookup_value)| match lookup_value {
-                            RuntimeValue::String(value) => Some(value.clone()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    let batch_results = if string_values.is_empty() {
-                        Some(Vec::new())
-                    } else if use_transactional {
-                        writer
-                            .seed_unique_string_candidates(label, property, &string_values)
-                            .await
-                            .map_err(ExecError::from)?
-                    } else {
-                        Some(
-                            snap.batch_lookup_nodes_by_property(label, property, &string_values)
+                    // A label-agnostic correlated lookup is necessarily
+                    // multi-valued: equal values can belong to nodes under
+                    // different labels. Resolve every String probe in one global
+                    // posting lookup rather than scanning all nodes once per
+                    // input row. `snap` is the transactional overlay whenever
+                    // this statement must observe staged mutations, so the batch
+                    // retains read-your-own-writes and discard/rollback semantics.
+                    //
+                    // The result is aligned to the String subsequence, including
+                    // duplicates and misses. NULL still never matches and runtime
+                    // types without a String sidecar retain the exact scan
+                    // fallback. Evaluate every RHS before I/O so expression
+                    // errors remain eager and cannot leave a partially consumed
+                    // result batch.
+                    if *multi && label.is_empty() {
+                        let evaluated_rows = input_rows
+                            .into_iter()
+                            .map(|row| {
+                                let lookup_value = evaluate(value, &row, params)?;
+                                Ok::<_, ExecError>((row, lookup_value))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let string_values = evaluated_rows
+                            .iter()
+                            .filter_map(|(_, lookup_value)| match lookup_value {
+                                RuntimeValue::String(value) => Some(value.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let batch_results = if string_values.is_empty() {
+                            Vec::new()
+                        } else {
+                            snap.batch_lookup_nodes_by_property_any_label(property, &string_values)
                                 .await
-                                .map_err(ExecError::from)?,
-                        )
-                    };
-                    if let Some(results) = &batch_results {
-                        if results.len() != string_values.len() {
+                                .map_err(ExecError::from)?
+                        };
+                        if batch_results.len() != string_values.len() {
                             return Err(ExecError::Runtime(format!(
                                 "batch property lookup returned {} results for {} values",
-                                results.len(),
+                                batch_results.len(),
                                 string_values.len()
                             )));
                         }
+
+                        let mut batch_results = batch_results.into_iter();
+                        let mut out = Vec::new();
+                        // The looked-up nodes (whole property maps) ride on every row:
+                        // count them against the statement's memory as they are added.
+                        let mut meter = crate::exec::memory::GrowthMeter::for_write_lookup();
+                        for (row, lookup_value) in evaluated_rows {
+                            let matches = match lookup_value {
+                                RuntimeValue::String(_) => {
+                                    batch_results.next().ok_or_else(|| {
+                                        ExecError::Runtime(
+                                            "batch property lookup result alignment was lost"
+                                                .into(),
+                                        )
+                                    })?
+                                }
+                                RuntimeValue::Null => Vec::new(),
+                                other => {
+                                    crate::exec::walker::lookup_nodes_by_property_via_scan(
+                                        &snap, label, property, &other,
+                                    )
+                                    .await?
+                                }
+                            };
+                            for view in matches {
+                                let mut new_row = row.clone();
+                                new_row.set(
+                                    alias.clone(),
+                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                );
+                                out.push(new_row);
+                                if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                                    crate::exec::memory::observe_write_lookup(&mut meter, &out)?;
+                                }
+                            }
+                        }
+                        crate::exec::memory::finish_write_lookup(&mut meter, &out)?;
+                        break 'lookup out;
                     }
 
-                    let mut batch_results = batch_results.map(IntoIterator::into_iter);
-                    let mut out = Vec::with_capacity(evaluated_rows.len());
-                    // The looked-up nodes (whole property maps) ride on every row:
-                    // count them against the statement's memory as they are added.
-                    let mut meter = crate::exec::memory::GrowthMeter::for_write_lookup();
-                    for (row, lookup_value) in evaluated_rows {
-                        let found = if matches!(&lookup_value, RuntimeValue::String(_)) {
-                            if let Some(results) = &mut batch_results {
-                                results.next().ok_or_else(|| {
-                                    ExecError::Runtime(
-                                        "batch property lookup result alignment was lost".into(),
+                    // A correlated unique String lookup can resolve the whole
+                    // input in one storage call, including node-mutating plans
+                    // such as:
+                    //
+                    //   UNWIND $rows AS row
+                    //   MATCH (n:Doc {key: row.key})
+                    //   SET n.embedding = row.embedding
+                    //
+                    // Those plans require RYOW, but populating the transactional
+                    // tuple map with `unique_probe` would scan the full label on
+                    // the first row. Seed just this batch's exact hit/miss keys
+                    // from the immutable sidecar instead; the storage helper
+                    // reconciles any bounded staged overlay and journals the
+                    // partial keys for rollback. Multi-value and non-String
+                    // probes retain the exact per-row paths below.
+                    //
+                    // Evaluate every RHS first so expression errors retain
+                    // eager-operator semantics and no partial seed has happened
+                    // when one row fails.
+                    if !*multi {
+                        let evaluated_rows = input_rows
+                            .into_iter()
+                            .map(|row| {
+                                let lookup_value = evaluate(value, &row, params)?;
+                                Ok::<_, ExecError>((row, lookup_value))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let string_values = evaluated_rows
+                            .iter()
+                            .filter_map(|(_, lookup_value)| match lookup_value {
+                                RuntimeValue::String(value) => Some(value.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let batch_results = if string_values.is_empty() {
+                            Some(Vec::new())
+                        } else if use_transactional {
+                            writer
+                                .seed_unique_string_candidates(label, property, &string_values)
+                                .await
+                                .map_err(ExecError::from)?
+                        } else {
+                            Some(
+                                snap.batch_lookup_nodes_by_property(
+                                    label,
+                                    property,
+                                    &string_values,
+                                )
+                                .await
+                                .map_err(ExecError::from)?,
+                            )
+                        };
+                        if let Some(results) = &batch_results {
+                            if results.len() != string_values.len() {
+                                return Err(ExecError::Runtime(format!(
+                                    "batch property lookup returned {} results for {} values",
+                                    results.len(),
+                                    string_values.len()
+                                )));
+                            }
+                        }
+
+                        let mut batch_results = batch_results.map(IntoIterator::into_iter);
+                        let mut out = Vec::with_capacity(evaluated_rows.len());
+                        // The looked-up nodes (whole property maps) ride on every row:
+                        // count them against the statement's memory as they are added.
+                        let mut meter = crate::exec::memory::GrowthMeter::for_write_lookup();
+                        for (row, lookup_value) in evaluated_rows {
+                            let found = if matches!(&lookup_value, RuntimeValue::String(_)) {
+                                if let Some(results) = &mut batch_results {
+                                    results.next().ok_or_else(|| {
+                                        ExecError::Runtime(
+                                            "batch property lookup result alignment was lost"
+                                                .into(),
+                                        )
+                                    })?
+                                } else {
+                                    lookup_unique_node_for_write(
+                                        writer,
+                                        &snap,
+                                        label,
+                                        property,
+                                        &lookup_value,
+                                        value,
+                                        use_transactional,
                                     )
-                                })?
+                                    .await?
+                                }
                             } else {
                                 lookup_unique_node_for_write(
                                     writer,
@@ -983,20 +1141,100 @@ fn execute_write_inner_mode<'a>(
                                     use_transactional,
                                 )
                                 .await?
+                            };
+                            if let Some(view) = found {
+                                let mut new_row = row;
+                                new_row.set(
+                                    alias.clone(),
+                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                );
+                                out.push(new_row);
+                                if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                                    crate::exec::memory::observe_write_lookup(&mut meter, &out)?;
+                                }
+                            }
+                        }
+                        crate::exec::memory::finish_write_lookup(&mut meter, &out)?;
+                        break 'lookup out;
+                    }
+
+                    // Same statement-level batching as the read walker's multi arm
+                    // (item 63); the transactional overlay is handled inside the
+                    // batched storage call.
+                    let batched_multi: Option<Vec<Vec<namidb_storage::NodeView>>> =
+                        if *multi && !label.is_empty() {
+                            let string_values: Vec<String> = input_rows
+                                .iter()
+                                .filter_map(|row| match evaluate(value, row, params) {
+                                    Ok(RuntimeValue::String(s)) => Some(s),
+                                    _ => None,
+                                })
+                                .collect();
+                            if string_values.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    snap.batch_lookup_nodes_by_property_multi(
+                                        label,
+                                        property,
+                                        &string_values,
+                                    )
+                                    .await
+                                    .map_err(ExecError::from)?,
+                                )
                             }
                         } else {
-                            lookup_unique_node_for_write(
-                                writer,
-                                &snap,
-                                label,
-                                property,
-                                &lookup_value,
-                                value,
-                                use_transactional,
-                            )
-                            .await?
+                            None
                         };
-                        if let Some(view) = found {
+                    let mut batched_multi = batched_multi.map(|groups| groups.into_iter());
+
+                    let mut out = Vec::with_capacity(input_rows.len());
+                    // The looked-up nodes (whole property maps) ride on every row:
+                    // count them against the statement's memory as they are added.
+                    let mut meter = crate::exec::memory::GrowthMeter::for_write_lookup();
+                    for row in input_rows {
+                        let lookup_val = evaluate(value, &row, params)?;
+                        if *multi {
+                            let views = match (&lookup_val, &mut batched_multi) {
+                                (RuntimeValue::String(_), Some(groups)) => {
+                                    groups.next().ok_or_else(|| {
+                                        ExecError::Runtime(
+                                            "batched property lookup alignment was lost".into(),
+                                        )
+                                    })?
+                                }
+                                _ => {
+                                    crate::exec::walker::lookup_nodes_by_property_via_scan(
+                                        &snap,
+                                        label,
+                                        property,
+                                        &lookup_val,
+                                    )
+                                    .await?
+                                }
+                            };
+                            for view in views {
+                                let mut new_row = row.clone();
+                                new_row.set(
+                                    alias.clone(),
+                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                );
+                                out.push(new_row);
+                                if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                                    crate::exec::memory::observe_write_lookup(&mut meter, &out)?;
+                                }
+                            }
+                        } else if let Some(view) = lookup_unique_node_for_write(
+                            writer,
+                            &snap,
+                            label,
+                            property,
+                            &lookup_val,
+                            value,
+                            use_transactional,
+                        )
+                        .await?
+                        {
                             let mut new_row = row;
                             new_row.set(
                                 alias.clone(),
@@ -1009,98 +1247,9 @@ fn execute_write_inner_mode<'a>(
                         }
                     }
                     crate::exec::memory::finish_write_lookup(&mut meter, &out)?;
-                    return Ok(out);
-                }
-
-                // Same statement-level batching as the read walker's multi arm
-                // (item 63); the transactional overlay is handled inside the
-                // batched storage call.
-                let batched_multi: Option<Vec<Vec<namidb_storage::NodeView>>> =
-                    if *multi && !label.is_empty() {
-                        let string_values: Vec<String> = input_rows
-                            .iter()
-                            .filter_map(|row| match evaluate(value, row, params) {
-                                Ok(RuntimeValue::String(s)) => Some(s),
-                                _ => None,
-                            })
-                            .collect();
-                        if string_values.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                snap.batch_lookup_nodes_by_property_multi(
-                                    label,
-                                    property,
-                                    &string_values,
-                                )
-                                .await
-                                .map_err(ExecError::from)?,
-                            )
-                        }
-                    } else {
-                        None
-                    };
-                let mut batched_multi = batched_multi.map(|groups| groups.into_iter());
-
-                let mut out = Vec::with_capacity(input_rows.len());
-                // The looked-up nodes (whole property maps) ride on every row:
-                // count them against the statement's memory as they are added.
-                let mut meter = crate::exec::memory::GrowthMeter::for_write_lookup();
-                for row in input_rows {
-                    let lookup_val = evaluate(value, &row, params)?;
-                    if *multi {
-                        let views = match (&lookup_val, &mut batched_multi) {
-                            (RuntimeValue::String(_), Some(groups)) => {
-                                groups.next().ok_or_else(|| {
-                                    ExecError::Runtime(
-                                        "batched property lookup alignment was lost".into(),
-                                    )
-                                })?
-                            }
-                            _ => {
-                                crate::exec::walker::lookup_nodes_by_property_via_scan(
-                                    &snap,
-                                    label,
-                                    property,
-                                    &lookup_val,
-                                )
-                                .await?
-                            }
-                        };
-                        for view in views {
-                            let mut new_row = row.clone();
-                            new_row.set(
-                                alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                            );
-                            out.push(new_row);
-                            if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
-                                crate::exec::memory::observe_write_lookup(&mut meter, &out)?;
-                            }
-                        }
-                    } else if let Some(view) = lookup_unique_node_for_write(
-                        writer,
-                        &snap,
-                        label,
-                        property,
-                        &lookup_val,
-                        value,
-                        use_transactional,
-                    )
-                    .await?
-                    {
-                        let mut new_row = row;
-                        new_row.set(
-                            alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
-                        );
-                        out.push(new_row);
-                        if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
-                            crate::exec::memory::observe_write_lookup(&mut meter, &out)?;
-                        }
-                    }
-                }
-                crate::exec::memory::finish_write_lookup(&mut meter, &out)?;
+                    out
+                };
+                crate::exec::concurrent::note_bound_nodes(writer, &out, alias);
                 Ok(out)
             }
 
@@ -1334,6 +1483,14 @@ async fn execute_discarded_correlated_node_set(
         }
     }
 
+    // 3.6 fmw: the result depends on each looked-up key and on every node
+    // found (recorded as they are applied).
+    if writer.is_concurrent_fork() {
+        for key in lookup_keys.iter().flatten() {
+            writer.note_concurrent_property(label, property, &CoreValue::Str(key.clone()));
+        }
+    }
+
     let chunk_rows = correlated_write_chunk_rows();
     outcome.correlated_write_chunk_rows =
         outcome.correlated_write_chunk_rows.max(chunk_rows as u64);
@@ -1426,6 +1583,7 @@ async fn execute_discarded_correlated_node_set(
                 continue;
             };
             let node_id = view.id;
+            writer.note_concurrent_node(node_id);
             let mut row = Row::new().with(unwind_alias.clone(), parameter_row.clone());
             row.set(
                 alias.clone(),
@@ -1591,6 +1749,18 @@ async fn execute_discarded_correlated_single_node_merge(
         }
     }
 
+    // 3.6 fmw: the result depends on each MERGE key and on every candidate
+    // found (recorded per row below).
+    if writer.is_concurrent_fork() {
+        for key in &lookup_keys {
+            writer.note_concurrent_property(
+                &shape.lookup_label,
+                shape.lookup_property,
+                &CoreValue::Str(key.clone()),
+            );
+        }
+    }
+
     let chunk_rows = correlated_write_chunk_rows();
     outcome.correlated_write_chunk_rows =
         outcome.correlated_write_chunk_rows.max(chunk_rows as u64);
@@ -1674,6 +1844,9 @@ async fn execute_discarded_correlated_single_node_merge(
                     committed_candidate
                 }
             };
+            if let Some(view) = &candidate {
+                writer.note_concurrent_node(view.id);
+            }
 
             let expected = MaterializedMergeNode {
                 properties: BTreeMap::from([(
@@ -1970,8 +2143,15 @@ fn exec_foreach_body_mode<'a>(
                 detach,
             } => {
                 let rows = exec_foreach_body(input, writer, params, outcome, seed).await?;
-                for row in &rows {
-                    apply_delete(targets, *detach, row, writer, params, outcome).await?;
+                if crate::exec::delete_batch::enabled() {
+                    crate::exec::delete_batch::apply_delete_rows(
+                        targets, *detach, &rows, writer, params, outcome,
+                    )
+                    .await?;
+                } else {
+                    for row in &rows {
+                        apply_delete(targets, *detach, row, writer, params, outcome).await?;
+                    }
                 }
                 if retain_output {
                     Ok(rows)
@@ -3927,6 +4107,9 @@ async fn apply_merge(
         prefetched_edges: prefetched_edges.as_deref(),
     };
     let matches = find_merge_matches(pattern, &row, writer, params, hints).await?;
+    if writer.is_concurrent_fork() {
+        note_merge_reads(pattern, &row, &matches, writer, params, prepared_node);
+    }
     if !matches.is_empty() {
         let mut out = Vec::with_capacity(matches.len());
         for mut m_row in matches {
@@ -3967,6 +4150,101 @@ async fn apply_merge(
             refresh_prefetched_edge(writer, expected, prefetched)?;
         }
         Ok(vec![created])
+    }
+}
+
+/// 3.6 fmw: record what one MERGE row's outcome depends on (see
+/// [`crate::exec::concurrent`]): the key predicate of every unbound pattern
+/// node, every bound node (and, with a relationship, its adjacency), and
+/// every node and relationship matched. A relationship between two unbound
+/// nodes is unsupported: its candidates' adjacency is not visible here.
+fn note_merge_reads(
+    pattern: &[CreateElement],
+    row: &Row,
+    matches: &[Row],
+    writer: &WriterSession,
+    params: &Params,
+    prepared_node: Option<&MaterializedMergeNode>,
+) {
+    let has_rel = pattern
+        .iter()
+        .any(|element| matches!(element, CreateElement::Rel { .. }));
+    let mut any_bound = false;
+    for element in pattern {
+        let CreateElement::Node {
+            alias,
+            labels,
+            properties,
+            properties_spread,
+        } = element
+        else {
+            continue;
+        };
+        if let Some(RuntimeValue::Node(node)) = row.get(alias) {
+            any_bound = true;
+            writer.note_concurrent_node(node.id);
+            if has_rel {
+                writer.note_concurrent_adjacency(node.id);
+            }
+            continue;
+        }
+        let materialized;
+        let expected = match prepared_node {
+            Some(expected) if !has_rel => expected,
+            _ => {
+                match materialize_merge_node_pattern(
+                    MergeNodePattern {
+                        labels: labels.as_slice(),
+                        properties: properties.as_slice(),
+                        properties_spread: properties_spread.as_ref(),
+                    },
+                    row,
+                    params,
+                ) {
+                    Ok(value) => {
+                        materialized = value;
+                        &materialized
+                    }
+                    Err(_) => {
+                        writer.note_concurrent_unsupported("MERGE pattern did not materialise");
+                        return;
+                    }
+                }
+            }
+        };
+        crate::exec::concurrent::note_merge_node(
+            writer,
+            crate::exec::concurrent::MergeNodeKey {
+                labels: labels.as_slice(),
+                properties: &expected.core_properties,
+                explicit_id: expected.explicit_id,
+            },
+        );
+    }
+    if has_rel && !any_bound {
+        writer.note_concurrent_unsupported("MERGE of a relationship between unbound nodes");
+    }
+    for matched in matches {
+        for element in pattern {
+            match element {
+                CreateElement::Node { alias, .. } => {
+                    if let Some(RuntimeValue::Node(node)) = matched.get(alias) {
+                        writer.note_concurrent_node(node.id);
+                        if has_rel {
+                            writer.note_concurrent_adjacency(node.id);
+                        }
+                    }
+                }
+                CreateElement::Rel {
+                    alias: Some(alias), ..
+                } => {
+                    if let Some(RuntimeValue::Rel(rel)) = matched.get(alias) {
+                        writer.note_concurrent_edge(&rel.edge_type, rel.src, rel.dst);
+                    }
+                }
+                CreateElement::Rel { .. } => {}
+            }
+        }
     }
 }
 

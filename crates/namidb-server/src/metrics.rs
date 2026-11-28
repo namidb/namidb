@@ -1386,6 +1386,14 @@ impl Metrics {
         render_vector_filter_routes(&mut out);
         // 3.6 p2
         render_follower_and_version_tokens(&mut out);
+        // 3.6 fw1
+        render_commit_path(&mut out);
+        // 3.6 fw2
+        render_statement_lifecycle(&mut out);
+        // 3.6 fd
+        render_delete_batch(&mut out);
+        // 3.6 fmw
+        render_concurrent_writes(&mut out);
         out
     }
 }
@@ -3457,5 +3465,237 @@ fn render_follower_and_version_tokens(out: &mut String) {
     let _ = writeln!(out, "# TYPE namidb_version_token_total counter");
     for (kind, value) in crate::version_token::counters() {
         let _ = writeln!(out, "namidb_version_token_total{{kind=\"{kind}\"}} {value}");
+    }
+}
+
+// 3.6 fw1
+/// Commit pipeline, unique point seeds and concurrent sidecar probes.
+fn render_commit_path(out: &mut String) {
+    use std::fmt::Write as _;
+    let counters: [(&str, &str, u64); 6] = [
+        (
+            "namidb_group_commit_pipelined_total",
+            "Group commits made durable with the writer lock released.",
+            namidb_storage::pipelined_commits(),
+        ),
+        (
+            "namidb_group_commit_staged_during_io_records_total",
+            "Records staged while an earlier group commit's I/O was in flight.",
+            namidb_storage::records_staged_during_commit_io(),
+        ),
+        (
+            "namidb_group_commit_pipeline_failures_total",
+            "In-flight group commits that failed and dropped every staged row.",
+            namidb_storage::pipeline_failures(),
+        ),
+        (
+            "namidb_unique_point_seeds_total",
+            "Unique-key checks seeded by sidecar point probes instead of a label scan.",
+            namidb_storage::unique_point_seeds(),
+        ),
+        (
+            "namidb_sidecar_probes_total",
+            "Property-sidecar probes issued by point lookups (one per SST).",
+            namidb_storage::sidecar_fanout::probes(),
+        ),
+        (
+            "namidb_sidecar_concurrent_lookups_total",
+            "Property lookups that probed several SST sidecars concurrently.",
+            namidb_storage::sidecar_fanout::concurrent_lookups(),
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+}
+
+// 3.6 fd
+/// Counters of the batched DELETE / DETACH DELETE route.
+fn render_delete_batch(out: &mut String) {
+    use std::fmt::Write as _;
+    let delete = namidb_query::exec::delete_batch_stats();
+    let incident = namidb_storage::read::incident_batch_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_delete_batch_total DELETE operators run by the batched route, and the \
+         nodes and relationships they deleted."
+    );
+    let _ = writeln!(out, "# TYPE namidb_delete_batch_total counter");
+    for (kind, value) in [
+        ("operators", delete.operators),
+        ("nodes", delete.nodes),
+        ("relationships", delete.edges),
+    ] {
+        let _ = writeln!(out, "namidb_delete_batch_total{{kind=\"{kind}\"}} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_delete_incident_lookups_total Batched incident-edge discovery: calls, \
+         keys covered, SSTs answered by one scan, and per-key SST lookups."
+    );
+    let _ = writeln!(out, "# TYPE namidb_delete_incident_lookups_total counter");
+    for (kind, value) in [
+        ("calls", incident.calls),
+        ("keys", incident.keys),
+        ("sst_scans", incident.sst_scans),
+        ("sst_point_lookups", incident.sst_point_lookups),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_delete_incident_lookups_total{{kind=\"{kind}\"}} {value}"
+        );
+    }
+}
+
+// 3.6 fmw
+/// Concurrent auto-commit write statements (`crate::concurrent_write`).
+fn render_concurrent_writes(out: &mut String) {
+    use std::fmt::Write as _;
+    let writes = crate::concurrent_write::metrics();
+    let storage = namidb_storage::concurrent::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_writes_total Write statements executed against a fork and \
+         applied by the writer (optimistic), and re-runs after a conflict."
+    );
+    let _ = writeln!(out, "# TYPE namidb_concurrent_writes_total counter");
+    for (kind, value) in [
+        ("optimistic", writes.optimistic),
+        ("retries", writes.retries),
+        ("forks", storage.forks),
+        ("applied_ops", storage.applied_ops),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_concurrent_writes_total{{kind=\"{kind}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_write_conflicts_total Concurrent write statements whose reads \
+         were written after their fork, by cause (late: found at the apply itself)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_concurrent_write_conflicts_total counter"
+    );
+    for (cause, value) in writes
+        .conflicts
+        .iter()
+        .copied()
+        .chain([("late", writes.late_conflicts)])
+    {
+        let _ = writeln!(
+            out,
+            "namidb_concurrent_write_conflicts_total{{cause=\"{cause}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_write_fallbacks_total Write statements run holding the writer \
+         (3.5.5 path), by reason."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_concurrent_write_fallbacks_total counter"
+    );
+    for (reason, value) in &writes.fallbacks {
+        let _ = writeln!(
+            out,
+            "namidb_concurrent_write_fallbacks_total{{reason=\"{reason}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_writes_in_flight Write statements executing against a fork."
+    );
+    let _ = writeln!(out, "# TYPE namidb_concurrent_writes_in_flight gauge");
+    let _ = writeln!(
+        out,
+        "namidb_concurrent_writes_in_flight {}",
+        writes.in_flight
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_concurrent_write_log_evictions_total Footprint-log chunks evicted at its \
+         key cap (their forks conflict)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_concurrent_write_log_evictions_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_concurrent_write_log_evictions_total {}",
+        storage.log_evictions
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_group_commit_batches_total Group commits that acknowledged requests, the \
+         requests they acknowledged, and the largest group."
+    );
+    let _ = writeln!(out, "# TYPE namidb_group_commit_batches_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_group_commit_batches_total {}",
+        writes.group_batches
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_group_commit_batch_members_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_group_commit_batch_members_total {}",
+        writes.group_batch_members
+    );
+    let _ = writeln!(out, "# TYPE namidb_group_commit_batch_max gauge");
+    let _ = writeln!(
+        out,
+        "namidb_group_commit_batch_max {}",
+        writes.group_batch_max
+    );
+}
+
+// 3.6 fw2: statement lifecycle and admission counters
+// ([`crate::statement`]).
+fn render_statement_lifecycle(out: &mut String) {
+    use std::fmt::Write as _;
+    let counters: [(&str, &str, u64); 5] = [
+        (
+            "namidb_writes_cancelled_on_disconnect_total",
+            "HTTP writes cancelled because their client left before they finished; none of \
+             their work was committed.",
+            crate::statement::writes_cancelled_on_disconnect(),
+        ),
+        (
+            "namidb_writes_off_runtime_total",
+            "Write statements whose apply ran on a blocking-pool thread instead of a runtime \
+             worker.",
+            crate::statement::writes_off_runtime(),
+        ),
+        (
+            "namidb_group_commits_inline_total",
+            "Group commits run by the writer-lock holder because the group window had passed \
+             while the committer waited for the lock.",
+            crate::statement::group_commits_inline(),
+        ),
+        (
+            "namidb_trivial_reads_bypassed_total",
+            "Storage-free reads (RETURN 1, RETURN $x) admitted without a read slot.",
+            crate::statement::trivial_reads_bypassed(),
+        ),
+        (
+            "namidb_packed_vector_params_total",
+            "Packed ($f32_b64) vector parameters decoded from HTTP requests.",
+            crate::statement::packed_vector_params(),
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
     }
 }

@@ -7,6 +7,9 @@
 //! §"API del executor".
 
 pub mod auto_index;
+// 3.6 fmw: concurrent write statements.
+pub mod concurrent;
+pub mod delete_batch;
 pub mod expr;
 pub mod factor;
 pub mod fusion;
@@ -33,9 +36,11 @@ pub mod traversal_work;
 pub mod value;
 pub mod vector_routes;
 pub mod walker;
+pub(crate) mod write_preseed;
 pub mod writer;
 
 pub use auto_index::{with_auto_index_hints, AutoIndexHints};
+pub use delete_batch::{delete_batch_stats, DeleteBatchStats};
 pub use expr::{evaluate, EvalError, Params};
 pub use factor::{
     factorize_enabled, FactorArena, FactorIdx, FactorNode, FactorRowSet, Slot, FACTOR_ROOT,
@@ -78,3 +83,7 @@ pub use writer::{
     execute_write_staged, execute_write_staged_with_deadline, execute_write_with_deadline,
     WriteOutcome,
 };
+// 3.6 fw2: progress-reporting write entry points.
+pub use writer::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
+// 3.6 fmw
+pub use writer::execute_write_checked_prepared;

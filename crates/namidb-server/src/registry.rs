@@ -1219,7 +1219,34 @@ impl NamespaceState {
         self.quiesced
             .get_or_init(|| async {
                 self.cancel_and_abort_maintenance().await;
-                drop(self.writer.lock().await);
+                {
+                    let mut writer = self.writer.lock().await;
+                    // 3.6 fw1: an aborted committer may have left a sealed
+                    // batch in flight. Let it reach its definite outcome
+                    // and answer its waiters before the next incarnation
+                    // claims the namespace.
+                    if writer.in_flight_last_lsn().is_some() {
+                        // Waiters already durable are answered first.
+                        if let Some(group) = &self.group_commit {
+                            if self.snapshot.manifest_version() != writer.manifest_version() {
+                                self.snapshot.store(writer.owned_snapshot());
+                            }
+                            group.settle(&writer);
+                        }
+                        let installed = writer.settle_in_flight().await;
+                        if let Some(group) = &self.group_commit {
+                            match installed {
+                                Ok(_) => {
+                                    self.snapshot.store(writer.owned_snapshot());
+                                    group.settle(&writer);
+                                }
+                                Err(e) => group.wake_all_err(crate::SharedCommitError(
+                                    Arc::new(namidb_query::exec::ExecError::Storage(e)),
+                                )),
+                            }
+                        }
+                    }
+                }
                 // The read caches are process-wide and shared across
                 // namespaces (their budgets are global); dropping the state
                 // does not release this namespace's entries, so reclaim

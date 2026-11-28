@@ -14,6 +14,8 @@ pub mod bolt;
 mod in_transactions;
 // 3.6 fddl
 mod drop_constraint;
+// 3.6 fmw: concurrent auto-commit write statements.
+mod concurrent_write;
 mod introspect;
 mod isolate;
 mod multi_statement;
@@ -26,6 +28,11 @@ pub mod panic_log;
 pub mod recovery;
 pub mod registry;
 pub mod shared;
+// 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
+// on disconnect, per-request timeouts, inline group commit, trivial reads,
+// packed vector parameters).
+#[doc(hidden)]
+pub mod statement;
 pub mod tls;
 // 3.6 p2
 mod version_token;
@@ -53,9 +60,11 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
+#[cfg(test)]
+use namidb_query::execute_write_staged_with_deadline;
 use namidb_query::{
-    execute_with_limits, execute_write_checked_with_deadline, execute_write_staged_with_deadline,
-    parse as cypher_parse, plan as build_plan, Params, RuntimeValue, StatsCatalog, WriteOutcome,
+    execute_with_limits, parse as cypher_parse, plan as build_plan, Params, RuntimeValue,
+    StatsCatalog, WriteOutcome,
 };
 use namidb_storage::{Manifest, ManifestStore, SnapshotCell, SweepOptions, WriterSession};
 
@@ -692,6 +701,8 @@ impl AppState {
     /// memtable or L0 is at its hard bound (see [`lock_writer_with_room`]).
     /// Schema DDL keeps the plain bounded lock, so an operator can still drop
     /// an index while writes are held back.
+    // 3.6 fw2: the Bolt auto-commit path takes the owned guard now.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn lock_writer_for_write(
         &self,
         kind: WriterLockKind,
@@ -914,7 +925,12 @@ pub(crate) fn resolve_http_request_timeout(config: &Config) -> Duration {
             explicit
         }
         None => {
-            let largest = config.query_timeout.max(config.write_timeout);
+            // 3.6 fw2: a request may raise its timeout up to these maxima.
+            let largest = config
+                .query_timeout
+                .max(config.write_timeout)
+                .max(statement::write_timeout_max())
+                .max(statement::query_timeout_max());
             if largest.is_zero() {
                 // Budgets disabled: keep the historical ceiling rather than
                 // deriving an unbounded one.
@@ -2820,6 +2836,9 @@ pub(crate) fn with_retry_after(mut response: Response) -> Response {
 /// when the plan scans, the nested scan permit.
 #[doc(hidden)]
 pub struct ReadAdmission {
+    /// 3.6 fw2: a storage-free read's permit on the trivial-read gate, held
+    /// instead of the read slots ([`statement::try_trivial_admission`]).
+    _trivial: Option<tokio::sync::SemaphorePermit<'static>>,
     _namespace: Option<tokio::sync::OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::SemaphorePermit<'static>>,
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
@@ -2899,6 +2918,16 @@ async fn acquire_read_slots(
     namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
     deadline: tokio::time::Instant,
 ) -> Result<ReadAdmission, &'static str> {
+    // A storage-free read never waits for a slot behind heavy reads.
+    if let Some(trivial) = statement::try_trivial_admission(plan) {
+        return Ok(ReadAdmission {
+            _trivial: Some(trivial),
+            _namespace: None,
+            _admission: None,
+            _scan: None,
+            _load: namidb_storage::load::AdmittedRead::enter(),
+        });
+    }
     // A read counts as queued (`namidb_storage::load`) only while it
     // actually waits: a gate with a free permit hands it over at once.
     let namespace = match namespace_gate {
@@ -2929,6 +2958,7 @@ async fn acquire_read_slots(
     };
     let scan = acquire_scan_permit(plan).await;
     Ok(ReadAdmission {
+        _trivial: None,
         _namespace: namespace,
         _admission: admission,
         _scan: scan,
@@ -3124,6 +3154,7 @@ const MEMTABLE_ROOM_POLL: Duration = Duration::from_millis(50);
 /// L0 bound works the same way, with compaction (requested by the woken
 /// flush loop) making the room. `0` disables either bound; a zero `timeout`
 /// waits as long as it takes, as the lock itself does.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn lock_writer_with_room<'w>(
     writer: &'w tokio::sync::Mutex<WriterSession>,
     timeout: Duration,
@@ -3403,6 +3434,8 @@ struct GroupWaiter {
     lsn: u64,
     dropped_batches: u64,
     tx: tokio::sync::oneshot::Sender<Result<(), SharedCommitError>>,
+    /// When it registered (3.6 fw2: [`statement::commit_group_if_due`]).
+    registered: std::time::Instant,
 }
 
 /// The error a grouped write gets when its staged rows were dropped before
@@ -3466,9 +3499,21 @@ impl GroupCommit {
                     lsn,
                     dropped_batches: writer.dropped_batches(),
                     tx,
+                    registered: std::time::Instant::now(),
                 }),
         }
         rx
+    }
+
+    /// How long the longest-waiting registered write has waited, `None`
+    /// when nothing waits.
+    pub(crate) fn oldest_waiter_age(&self) -> Option<Duration> {
+        self.waiters
+            .lock()
+            .expect("group commit waiters lock poisoned")
+            .iter()
+            .map(|waiter| waiter.registered.elapsed())
+            .max()
     }
 
     pub(crate) fn notify_committer(&self) {
@@ -3485,15 +3530,17 @@ impl GroupCommit {
     /// keep waiting for the commit.
     fn settle(&self, writer: &WriterSession) {
         let durable = writer.durable_lsn();
-        let dropped = writer.dropped_batches();
         let mut waiters = self
             .waiters
             .lock()
             .expect("group commit waiters lock poisoned");
         let mut lost: Option<SharedCommitError> = None;
         let mut keep = Vec::new();
+        let mut acked = 0u64;
         for waiter in waiters.drain(..) {
-            if waiter.dropped_batches != dropped {
+            // 3.6 fw1: a drop only removes rows above its floor (a discard
+            // with a batch in flight keeps the sealed rows).
+            if writer.rows_dropped_since(waiter.dropped_batches, waiter.lsn) {
                 let error = lost
                     .get_or_insert_with(|| {
                         SharedCommitError(Arc::new(namidb_query::exec::ExecError::Runtime(
@@ -3504,11 +3551,14 @@ impl GroupCommit {
                 let _ = waiter.tx.send(Err(error));
             } else if waiter.lsn <= durable {
                 let _ = waiter.tx.send(Ok(()));
+                acked += 1;
             } else {
                 keep.push(waiter);
             }
         }
         *waiters = keep;
+        // 3.6 fmw: group-commit batch size.
+        concurrent_write::note_group_batch(acked);
     }
 
     fn wake_all_err(&self, error: SharedCommitError) {
@@ -3544,6 +3594,9 @@ pub(crate) async fn commit_group_locked(
     // Waiters whose rows a reopen or a discard dropped, or that some path
     // committed without settling, are answered before anything else.
     group.settle(writer);
+    // 3.6 fw1: a batch the committer sealed is installed (and its waiters
+    // answered) before this holder touches the staged batch.
+    install_in_flight_locked(group, writer, snapshot, writer_health, namespace).await?;
     if writer.pending_len() == 0 {
         return Ok(());
     }
@@ -3568,6 +3621,83 @@ pub(crate) async fn commit_group_locked(
             let shared = SharedCommitError(Arc::new(error));
             group.wake_all_err(shared.clone());
             Err(shared)
+        }
+    }
+}
+
+/// Install the batch the committer sealed, if any (3.6 fw1 pipeline): its
+/// outcome is applied, the snapshot republished BEFORE its waiters are
+/// woken (RFC-021). On failure every staged row was dropped (shared fate):
+/// a fenced/poisoned session recovers in place and every waiter gets the
+/// error.
+pub(crate) async fn install_in_flight_locked(
+    group: &GroupCommit,
+    writer: &mut WriterSession,
+    snapshot: &SnapshotCell,
+    writer_health: &WriterHealth,
+    namespace: &str,
+) -> Result<(), SharedCommitError> {
+    match writer.settle_in_flight().await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => {
+            writer_health.clear_persistence_degraded();
+            snapshot.store(writer.owned_snapshot());
+            group.settle(writer);
+            Ok(())
+        }
+        Err(e) => {
+            let error = namidb_query::exec::ExecError::Storage(e);
+            recovery::recover_after_write_error(writer, snapshot, writer_health, namespace, &error)
+                .await;
+            let shared = SharedCommitError(Arc::new(error));
+            group.wake_all_err(shared.clone());
+            Err(shared)
+        }
+    }
+}
+
+/// One pipelined committer pass under the writer (3.6 fw1): install the
+/// batch in flight, then seal everything staged since as the next batch and
+/// start its durable I/O. Returns the wait for that I/O, or `None` when
+/// nothing is staged (or the pass failed and answered its waiters).
+async fn seal_group_locked(
+    handles: &CommitterHandles,
+    writer: &mut WriterSession,
+) -> Option<namidb_storage::CommitWait> {
+    let group = &handles.group;
+    // Another writer-lock holder (a flush, a DDL) may have installed the
+    // previous batch itself; republish before answering its waiters, so an
+    // acknowledged write is always visible to the next read (RFC-021).
+    if handles.snapshot.manifest_version() != writer.manifest_version() {
+        handles.snapshot.store(writer.owned_snapshot());
+    }
+    group.settle(writer);
+    install_in_flight_locked(
+        group,
+        writer,
+        &handles.snapshot,
+        &handles.writer_health,
+        &handles.namespace,
+    )
+    .await
+    .ok()?;
+    match writer.seal_commit().await {
+        Ok(wait) => wait,
+        Err(e) => {
+            // Nothing was sent (a poisoned session or a failed prepare): the
+            // same answer as a failed inline group commit.
+            writer.discard_batch();
+            let error = namidb_query::exec::ExecError::Storage(e);
+            recovery::recover_after_write_error(
+                writer,
+                &handles.snapshot,
+                &handles.writer_health,
+                &handles.namespace,
+                &error,
+            )
+            .await;
+            group.wake_all_err(SharedCommitError(Arc::new(error)));
+            None
         }
     }
 }
@@ -3606,6 +3736,28 @@ pub(crate) async fn group_committer_loop(
         // progress while the group accumulates.
         if !handles.group.window.is_zero() {
             tokio::time::sleep(handles.group.window).await;
+        }
+        if namidb_storage::group_commit_pipeline_enabled() {
+            // 3.6 fw1: the durable I/O runs with the writer released, so
+            // statements keep staging; whatever they stage meanwhile is
+            // sealed as the next batch right after this one installs. The
+            // pass is not cancelled midway: eviction waits for it.
+            loop {
+                let mut writer = handles.writer.lock().await;
+                let sealed = seal_group_locked(&handles, &mut writer).await;
+                if let Some(gauge) = &handles.memtable_bytes_gauge {
+                    gauge.store(
+                        writer.memtable_bytes(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                drop(writer);
+                match sealed {
+                    Some(wait) => wait.io_done().await,
+                    None => break,
+                }
+            }
+            continue;
         }
         let mut writer = handles.writer.lock().await;
         let committed = commit_group_locked(
@@ -3878,6 +4030,12 @@ struct CypherRequest {
     query: String,
     #[serde(default)]
     params: serde_json::Map<String, serde_json::Value>,
+    /// Per-request statement timeout in milliseconds (3.6): lowers the
+    /// server's read/write timeout, or raises it up to
+    /// `NAMIDB_QUERY_TIMEOUT_MAX` / `NAMIDB_WRITE_TIMEOUT_MAX`. Absent or `0`
+    /// = the server's.
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -5073,6 +5231,8 @@ enum WriteSection {
         /// for the response's copies of the returned rows. The caller holds
         /// it until the response body is built.
         budget: Option<Arc<namidb_query::QueryMemoryBudget>>,
+        /// How far a failed statement got before it stopped (3.6 fw2).
+        progress: Option<namidb_query::WriteProgress>,
     },
 }
 
@@ -5091,6 +5251,7 @@ async fn run_write_section(
     plan: namidb_query::LogicalPlan,
     params: Params,
     writer: Option<tokio::sync::OwnedMutexGuard<WriterSession>>,
+    write_timeout: Duration,
 ) -> WriteSection {
     let writer = match writer {
         Some(writer) => Some(writer),
@@ -5100,11 +5261,54 @@ async fn run_write_section(
                 .await
         }
     };
-    let Some(mut writer) = writer else {
+    let Some(writer) = writer else {
         return WriteSection::Busy;
     };
-    let budget = state.memory.query_budget();
-    let (result, stall) = if let Some(group) = state.group_commit.clone() {
+    // 3.6 fmw: an eligible statement first executes against a fork of the
+    // writer, without holding it; the writer is held again below either way.
+    let (prephase, plan, params) = concurrent_write::prepare(
+        writer,
+        plan,
+        params,
+        statement::deadline_after(write_timeout),
+        &state.snapshot,
+        || state.memory.query_budget(),
+        || state.lock_writer_owned_for_write(WriterLockKind::Http),
+    )
+    .await;
+    let (mut writer, prepared, budget) = match prephase {
+        concurrent_write::Prephase::Locked {
+            writer,
+            prepared,
+            budget,
+        } => (writer, prepared, budget),
+        concurrent_write::Prephase::Busy => return WriteSection::Busy,
+        concurrent_write::Prephase::Failed {
+            error,
+            progress,
+            budget,
+        } => {
+            return WriteSection::Done {
+                result: Err(WriteFailure::Own(error)),
+                stall: None,
+                budget,
+                progress: Some(progress),
+            };
+        }
+    };
+    // The statement's timeout counts from here, with the writer held.
+    let deadline = statement::deadline_after(write_timeout);
+    let (result, stall, progress) = if let Some(group) = state.group_commit.clone() {
+        // A group whose window has passed is committed now rather than after
+        // this statement (3.6 fw2: the committer queues behind statements).
+        statement::commit_group_if_due(
+            &group,
+            &mut writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+        )
+        .await;
         // RFC-034 group commit: stage inside a request scope and let the
         // namespace committer make the whole group durable with ONE
         // commit. The waiter registers while still holding the lock so
@@ -5112,23 +5316,52 @@ async fn run_write_section(
         // the ACK arrives only after the merged commit is durable and
         // the snapshot republished (RFC-021 preserved).
         let mark = writer.begin_staged_request();
-        // The response's copies of the returned rows are charged before the
-        // request joins the group: an over-budget response rolls back like
-        // any failed statement instead of following a durable write (#203).
-        match namidb_query::with_query_memory(
-            budget.clone(),
-            execute_write_staged_with_deadline(&plan, &mut writer, &params, state.write_deadline()),
-        )
-        .await
-        .and_then(|outcome| charge_json_rows(budget.as_deref(), &outcome.rows).map(|()| outcome))
-        {
+        // The apply runs off the runtime workers (3.6 fw2) and hands the
+        // writer back. The response's copies of the returned rows are
+        // charged before the request joins the group: an over-budget
+        // response rolls back like any failed statement instead of
+        // following a durable write (#203).
+        let (returned, staged) = statement::run_write_off_runtime({
+            let budget = budget.clone();
+            async move {
+                let staged = namidb_query::with_query_memory(
+                    budget.clone(),
+                    namidb_query::exec::concurrent::stage_write_prepared(
+                        prepared,
+                        &plan,
+                        &mut writer,
+                        &params,
+                        deadline,
+                    ),
+                )
+                .await
+                .and_then(|outcome| match charge_json_rows(budget.as_deref(), &outcome.rows) {
+                    Ok(()) => Ok(outcome),
+                    Err(e) => Err((e, namidb_query::WriteProgress::of(&outcome))),
+                });
+                (writer, staged)
+            }
+        })
+        .await;
+        writer = returned;
+        match staged {
             Ok(outcome) => {
                 writer.commit_staged_request();
                 let ack = group.register(&writer);
                 let stall = state.after_commit_backpressure(&writer);
+                statement::commit_group_if_due(
+                    &group,
+                    &mut writer,
+                    &state.snapshot,
+                    &state.writer_health,
+                    &state.namespace,
+                )
+                .await;
                 drop(writer);
                 group.notify_committer();
-                let result = match bounded_group_ack(ack, state.write_deadline()).await {
+                let result = match bounded_group_ack(ack, statement::deadline_after(write_timeout))
+                    .await
+                {
                     GroupAck::Committed => Ok(outcome),
                     GroupAck::Shared(shared) => Err(WriteFailure::Shared(shared)),
                     GroupAck::CoordinatorExited => {
@@ -5140,37 +5373,55 @@ async fn run_write_section(
                         namidb_query::exec::ExecError::Runtime(GROUP_ACK_INDETERMINATE.into()),
                     )),
                 };
-                (result, stall)
+                (result, stall, None)
             }
-            Err(e) => {
+            Err((e, progress)) => {
                 // Roll back ONLY this request; earlier group members'
                 // staged rows survive for their commit.
                 writer.rollback_staged_request(mark);
-                recovery::recover_after_write_error(
+                statement::unscoped(recovery::recover_after_write_error(
                     &mut writer,
                     &state.snapshot,
                     &state.writer_health,
                     &state.namespace,
                     &e,
+                ))
+                .await;
+                statement::commit_group_if_due(
+                    &group,
+                    &mut writer,
+                    &state.snapshot,
+                    &state.writer_health,
+                    &state.namespace,
                 )
                 .await;
                 drop(writer);
-                (Err(WriteFailure::Own(e)), None)
+                (Err(WriteFailure::Own(e)), None, Some(progress))
             }
         }
     } else {
-        // Charged before the commit, as on the grouped path above.
-        let result = namidb_query::with_query_memory(
-            budget.clone(),
-            execute_write_checked_with_deadline(
-                &plan,
-                &mut writer,
-                &params,
-                state.write_deadline(),
-                |outcome| charge_json_rows(budget.as_deref(), &outcome.rows),
-            ),
-        )
+        // Charged before the commit, as on the grouped path above; the
+        // apply and its commit run off the runtime workers (3.6 fw2).
+        let (returned, result) = statement::run_write_off_runtime({
+            let budget = budget.clone();
+            async move {
+                let result = namidb_query::with_query_memory(
+                    budget.clone(),
+                    namidb_query::exec::execute_write_checked_prepared(
+                        prepared,
+                        &plan,
+                        &mut writer,
+                        &params,
+                        deadline,
+                        |outcome| charge_json_rows(budget.as_deref(), &outcome.rows),
+                    ),
+                )
+                .await;
+                (writer, result)
+            }
+        })
         .await;
+        writer = returned;
         // Sample the soft write-stall decision while still holding the lock
         // (RFC-027 P5), then release it and sleep — backpressure applies to
         // this request, not to the writer mutex other connections need.
@@ -5181,27 +5432,31 @@ async fn run_write_section(
                 state.snapshot.store(writer.owned_snapshot());
                 state.after_commit_backpressure(&writer)
             }
-            Err(e) => {
+            Err((e, _)) => {
                 // A fenced/poisoned session would fail every later write;
                 // reopen it in place under the lock we already hold.
-                recovery::recover_after_write_error(
+                statement::unscoped(recovery::recover_after_write_error(
                     &mut writer,
                     &state.snapshot,
                     &state.writer_health,
                     &state.namespace,
                     e,
-                )
+                ))
                 .await;
                 None
             }
         };
         drop(writer);
-        (result.map_err(WriteFailure::Own), stall)
+        match result {
+            Ok(outcome) => (Ok(outcome), stall, None),
+            Err((e, progress)) => (Err(WriteFailure::Own(e)), stall, Some(progress)),
+        }
     };
     WriteSection::Done {
         result,
         stall,
         budget,
+        progress,
     }
 }
 
@@ -5491,32 +5746,37 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // commit reaches a definite outcome even if nobody is left to read
         // it. The operator-cancel flag is re-scoped onto the task because
         // task-locals do not cross tokio::spawn.
-        let cancel_flag = namidb_storage::cancel::current_cancel_flag();
+        //
+        // 3.6 fw2: the shield keeps a commit in flight safe, but a client
+        // that is gone no longer keeps the statement (and the writer)
+        // running: dropping this handler raises the statement's cancel flag,
+        // and it stops at its next cooperative check.
+        let cancel_flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+        let write_timeout = statement::effective_timeout(
+            req.timeout_ms,
+            state.write_timeout,
+            statement::write_timeout_max(),
+        );
+        let disconnect = statement::DisconnectCancel::arm(&cancel_flag);
         let section = {
             let state = state.clone();
             let plan = plan.clone();
-            let params = params.clone();
-            tokio::spawn(async move {
-                match cancel_flag {
-                    Some(flag) => {
-                        namidb_storage::cancel::with_cancel_flag(
-                            flag,
-                            run_write_section(state, plan, params, writer),
-                        )
-                        .await
-                    }
-                    None => run_write_section(state, plan, params, writer).await,
-                }
-            })
+            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+                cancel_flag,
+                run_write_section(state, plan, params, writer, write_timeout),
+            ))
         };
         // `_budget` keeps the write's working-memory charge (rows and their
         // response copies) until the response body below is built (#203).
-        let (result, stall, _budget) = match section.await {
+        let section = section.await;
+        disconnect.disarm();
+        let (result, stall, _budget, progress) = match section {
             Ok(WriteSection::Done {
                 result,
                 stall,
                 budget,
-            }) => (result, stall, budget),
+                progress,
+            }) => (result, stall, budget, progress),
             Ok(WriteSection::Busy) => {
                 return ObservedQuery {
                     kind: Some(QueryKind::Write),
@@ -5529,6 +5789,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 Err(WriteFailure::Own(namidb_query::exec::ExecError::Runtime(
                     format!("write section task failed: {join_error}"),
                 ))),
+                None,
                 None,
                 None,
             ),
@@ -5560,7 +5821,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 kind: Some(QueryKind::Write),
                 ok: false,
                 elapsed,
-                response: exec_failure_response("write execution failed", failure.as_exec()),
+                response: statement::write_failure_response(
+                    failure.as_exec(),
+                    progress,
+                    write_timeout,
+                    elapsed,
+                ),
             },
         }
     } else {
@@ -5596,7 +5862,11 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
-            let deadline = request.query_deadline(state.query_timeout);
+            let deadline = request.query_deadline(statement::effective_timeout(
+                req.timeout_ms,
+                state.query_timeout,
+                statement::query_timeout_max(),
+            ));
             let row_cap = state.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
@@ -7203,6 +7473,8 @@ enum WriteSectionMulti {
         stall: Option<Duration>,
         /// See [`WriteSection::Done`].
         budget: Option<Arc<namidb_query::QueryMemoryBudget>>,
+        /// See [`WriteSection::Done`].
+        progress: Option<namidb_query::WriteProgress>,
     },
 }
 
@@ -7283,12 +7555,13 @@ async fn run_write_section_multi(
     plan: namidb_query::LogicalPlan,
     params: Params,
     writer: Option<tokio::sync::OwnedMutexGuard<WriterSession>>,
+    write_timeout: Duration,
 ) -> WriteSectionMulti {
     let writer = match writer {
         Some(writer) => Some(writer),
         None => lock_namespace_writer_for_write(&ns_state, &shared).await,
     };
-    let Some(mut writer) = writer else {
+    let Some(writer) = writer else {
         return WriteSectionMulti::Busy;
     };
     // Eviction marks the incarnation retired before it waits for this
@@ -7298,27 +7571,93 @@ async fn run_write_section_multi(
         drop(writer);
         return WriteSectionMulti::Retired;
     }
-    let budget = shared.memory.query_budget();
-    let (result, stall) = if let Some(group) = ns_state.group_commit.clone() {
+    // 3.6 fmw: an eligible statement first executes against a fork of the
+    // writer, without holding it (see the single-tenant section). A retaken
+    // writer is revalidated like the first one.
+    let (prephase, plan, params) = concurrent_write::prepare(
+        writer,
+        plan,
+        params,
+        statement::deadline_after(write_timeout),
+        &ns_state.snapshot,
+        || shared.memory.query_budget(),
+        || async {
+            let writer = lock_namespace_writer_for_write(&ns_state, &shared).await?;
+            (!ns_state.is_retired()).then_some(writer)
+        },
+    )
+    .await;
+    let (mut writer, prepared, budget) = match prephase {
+        concurrent_write::Prephase::Locked {
+            writer,
+            prepared,
+            budget,
+        } => (writer, prepared, budget),
+        concurrent_write::Prephase::Busy => {
+            return if ns_state.is_retired() {
+                WriteSectionMulti::Retired
+            } else {
+                WriteSectionMulti::Busy
+            };
+        }
+        concurrent_write::Prephase::Failed {
+            error,
+            progress,
+            budget,
+        } => {
+            return WriteSectionMulti::Done {
+                result: Err(WriteFailure::Own(error)),
+                stall: None,
+                budget,
+                progress: Some(progress),
+            };
+        }
+    };
+    // The statement's timeout counts from here, with the writer held.
+    let deadline = statement::deadline_after(write_timeout);
+    let (result, stall, progress) = if let Some(group) = ns_state.group_commit.clone() {
+        // A group whose window has passed is committed now rather than after
+        // this statement (3.6 fw2: the committer queues behind statements).
+        statement::commit_group_if_due(
+            &group,
+            &mut writer,
+            &ns_state.snapshot,
+            &ns_state.writer_health,
+            &ns_state.namespace,
+        )
+        .await;
         // RFC-034 grouped write, multi-tenant flavour: stage inside a
         // request scope, register under the lock, and let this
         // namespace's committer (spawned by the registry, cancelled on
         // eviction) make the group durable with one commit.
         let mark = writer.begin_staged_request();
         // Response copies charged before joining the group (see the
-        // single-tenant section, #203).
-        match namidb_query::with_query_memory(
-            budget.clone(),
-            execute_write_staged_with_deadline(
-                &plan,
-                &mut writer,
-                &params,
-                shared.write_deadline(),
-            ),
-        )
-        .await
-        .and_then(|outcome| charge_json_rows(budget.as_deref(), &outcome.rows).map(|()| outcome))
-        {
+        // single-tenant section, #203); the apply runs off the runtime
+        // workers and hands the writer back (3.6 fw2).
+        let (returned, staged) = statement::run_write_off_runtime({
+            let budget = budget.clone();
+            async move {
+                let staged = namidb_query::with_query_memory(
+                    budget.clone(),
+                    namidb_query::exec::concurrent::stage_write_prepared(
+                        prepared,
+                        &plan,
+                        &mut writer,
+                        &params,
+                        deadline,
+                    ),
+                )
+                .await
+                .and_then(|outcome| match charge_json_rows(budget.as_deref(), &outcome.rows) {
+                    Ok(()) => Ok(outcome),
+                    Err(e) => Err((e, namidb_query::WriteProgress::of(&outcome))),
+                });
+                (writer, staged)
+            }
+        })
+        .await;
+        writer = returned;
+        match staged {
             Ok(outcome) => {
                 writer.commit_staged_request();
                 let ack = group.register(&writer);
@@ -7327,9 +7666,19 @@ async fn run_write_section_multi(
                     ns_state.flush_notify.notify_one();
                 }
                 let stall = shared.write_stall_for(writer.max_l0_bucket_len(), bytes);
+                statement::commit_group_if_due(
+                    &group,
+                    &mut writer,
+                    &ns_state.snapshot,
+                    &ns_state.writer_health,
+                    &ns_state.namespace,
+                )
+                .await;
                 drop(writer);
                 group.notify_committer();
-                let result = match bounded_group_ack(ack, shared.write_deadline()).await {
+                let result = match bounded_group_ack(ack, statement::deadline_after(write_timeout))
+                    .await
+                {
                     GroupAck::Committed => Ok(outcome),
                     GroupAck::Shared(shared_err) => Err(WriteFailure::Shared(shared_err)),
                     GroupAck::CoordinatorExited => {
@@ -7341,39 +7690,56 @@ async fn run_write_section_multi(
                         namidb_query::exec::ExecError::Runtime(GROUP_ACK_INDETERMINATE.into()),
                     )),
                 };
-                (result, stall)
+                (result, stall, None)
             }
-            Err(e) => {
+            Err((e, progress)) => {
                 // Roll back ONLY this request; earlier group members'
                 // staged rows survive. Never recover a retired
                 // incarnation (see the inline arm).
                 writer.rollback_staged_request(mark);
                 if !ns_state.is_retired() {
-                    recovery::recover_after_write_error(
+                    statement::unscoped(recovery::recover_after_write_error(
                         &mut writer,
                         &ns_state.snapshot,
                         &ns_state.writer_health,
                         &ns_state.namespace,
                         &e,
+                    ))
+                    .await;
+                    statement::commit_group_if_due(
+                        &group,
+                        &mut writer,
+                        &ns_state.snapshot,
+                        &ns_state.writer_health,
+                        &ns_state.namespace,
                     )
                     .await;
                 }
                 drop(writer);
-                (Err(WriteFailure::Own(e)), None)
+                (Err(WriteFailure::Own(e)), None, Some(progress))
             }
         }
     } else {
-        let result = namidb_query::with_query_memory(
-            budget.clone(),
-            execute_write_checked_with_deadline(
-                &plan,
-                &mut writer,
-                &params,
-                shared.write_deadline(),
-                |outcome| charge_json_rows(budget.as_deref(), &outcome.rows),
-            ),
-        )
+        let (returned, result) = statement::run_write_off_runtime({
+            let budget = budget.clone();
+            async move {
+                let result = namidb_query::with_query_memory(
+                    budget.clone(),
+                    namidb_query::exec::execute_write_checked_prepared(
+                        prepared,
+                        &plan,
+                        &mut writer,
+                        &params,
+                        deadline,
+                        |outcome| charge_json_rows(budget.as_deref(), &outcome.rows),
+                    ),
+                )
+                .await;
+                (writer, result)
+            }
+        })
         .await;
+        writer = returned;
         let stall = match &result {
             Ok(_) => {
                 ns_state.snapshot.store(writer.owned_snapshot());
@@ -7383,31 +7749,35 @@ async fn run_write_section_multi(
                 }
                 shared.write_stall_for(writer.max_l0_bucket_len(), bytes)
             }
-            Err(e) => {
+            Err((e, _)) => {
                 // Reopen a fenced/poisoned namespace writer in place, under
                 // the lock we already hold (mirrors the single-tenant path).
                 // Never recover a retired incarnation: doing so after
                 // eviction could claim a newer epoch and fence its successor.
                 if !ns_state.is_retired() {
-                    recovery::recover_after_write_error(
+                    statement::unscoped(recovery::recover_after_write_error(
                         &mut writer,
                         &ns_state.snapshot,
                         &ns_state.writer_health,
                         &ns_state.namespace,
                         e,
-                    )
+                    ))
                     .await;
                 }
                 None
             }
         };
         drop(writer);
-        (result.map_err(WriteFailure::Own), stall)
+        match result {
+            Ok(outcome) => (Ok(outcome), stall, None),
+            Err((e, progress)) => (Err(WriteFailure::Own(e)), stall, Some(progress)),
+        }
     };
     WriteSectionMulti::Done {
         result,
         stall,
         budget,
+        progress,
     }
 }
 
@@ -7703,34 +8073,35 @@ async fn run_cypher_multi(
         } else {
             None
         };
-        // Shielded from handler drop, mirroring the single-tenant path.
-        let cancel_flag = namidb_storage::cancel::current_cancel_flag();
+        // Shielded from handler drop, mirroring the single-tenant path; a
+        // client that is gone cancels the statement (3.6 fw2).
+        let cancel_flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+        let write_timeout = statement::effective_timeout(
+            req.timeout_ms,
+            shared.write_timeout,
+            statement::write_timeout_max(),
+        );
+        let disconnect = statement::DisconnectCancel::arm(&cancel_flag);
         let section = {
             let ns_state = Arc::clone(ns_state);
             let shared = shared.clone();
             let plan = plan.clone();
-            let params = params.clone();
-            tokio::spawn(async move {
-                match cancel_flag {
-                    Some(flag) => {
-                        namidb_storage::cancel::with_cancel_flag(
-                            flag,
-                            run_write_section_multi(ns_state, shared, plan, params, writer),
-                        )
-                        .await
-                    }
-                    None => run_write_section_multi(ns_state, shared, plan, params, writer).await,
-                }
-            })
+            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+                cancel_flag,
+                run_write_section_multi(ns_state, shared, plan, params, writer, write_timeout),
+            ))
         };
         // `_budget` keeps the write's working-memory charge (rows and their
         // response copies) until the response body below is built (#203).
-        let (result, stall, _budget) = match section.await {
+        let section = section.await;
+        disconnect.disarm();
+        let (result, stall, _budget, progress) = match section {
             Ok(WriteSectionMulti::Done {
                 result,
                 stall,
                 budget,
-            }) => (result, stall, budget),
+                progress,
+            }) => (result, stall, budget, progress),
             Ok(WriteSectionMulti::Busy) => {
                 return ObservedQuery {
                     kind: Some(QueryKind::Write),
@@ -7744,6 +8115,7 @@ async fn run_cypher_multi(
                 Err(WriteFailure::Own(namidb_query::exec::ExecError::Runtime(
                     format!("write section task failed: {join_error}"),
                 ))),
+                None,
                 None,
                 None,
             ),
@@ -7772,7 +8144,12 @@ async fn run_cypher_multi(
                 kind: Some(QueryKind::Write),
                 ok: false,
                 elapsed,
-                response: exec_failure_response("write execution failed", failure.as_exec()),
+                response: statement::write_failure_response(
+                    failure.as_exec(),
+                    progress,
+                    write_timeout,
+                    elapsed,
+                ),
             },
         }
     } else {
@@ -7806,7 +8183,11 @@ async fn run_cypher_multi(
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
-            let deadline = request.query_deadline(shared.query_timeout);
+            let deadline = request.query_deadline(statement::effective_timeout(
+                req.timeout_ms,
+                shared.query_timeout,
+                statement::query_timeout_max(),
+            ));
             let row_cap = shared.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
@@ -8055,6 +8436,11 @@ fn json_to_runtime(v: &serde_json::Value) -> Result<RuntimeValue, String> {
             RuntimeValue::List(out)
         }
         Object(o) => {
+            // 3.6 fw2: `{"$f32_b64": "<base64 little-endian f32>"}` is a
+            // packed vector parameter.
+            if let Some(packed) = statement::packed_vector_param(o) {
+                return packed.map(RuntimeValue::Vector);
+            }
             let mut out = std::collections::BTreeMap::new();
             for (k, val) in o {
                 out.insert(k.clone(), json_to_runtime(val)?);
@@ -8775,9 +9161,20 @@ mod tests {
         // or a vanished client does.
         let _ = tokio::time::timeout(Duration::from_millis(30), write).await;
 
-        // The shielded section still commits; poll until the full batch is
-        // visible (bounded).
+        // 3.6 fw2: dropping the handler raises the statement's cancel flag,
+        // so a write still executing stops (nothing it staged survives) while
+        // one already committing finishes. Either way the outcome is
+        // definite — all rows or none, never a partial batch — and the
+        // writer is released: the next write succeeds.
+        let (status, body) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({ "query": "CREATE (:After {ok: true})" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut zero_since = None;
         loop {
             let (status, body) = post_json(
                 &app,
@@ -8793,21 +9190,24 @@ mod tests {
                 body.contains("\"n\":0"),
                 "no partial state may ever be visible: {body}"
             );
+            let since = *zero_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > Duration::from_secs(3) {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "abandoned write never completed: {body}"
+                "abandoned write never reached an outcome: {body}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // And the writer is immediately usable (no stuck lock, no leaked
-        // staged rows sealed into the next commit).
         let (status, body) = post_json(
             &app,
             "/v0/cypher",
-            serde_json::json!({ "query": "CREATE (:After {ok: true})" }),
+            serde_json::json!({ "query": "MATCH (a:After) RETURN count(a) AS n" }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"n\":1"), "{body}");
     }
 
     /// A schema DDL whose request is dropped (the HTTP request ceiling's
@@ -12533,7 +12933,11 @@ mod tests {
                             .method("POST")
                             .uri(uri)
                             .header("content-type", "application/json")
-                            .body(Body::from(r#"{"query":"RETURN 1 AS one"}"#))
+                            .body(Body::from(
+                                // Touches storage: a storage-free read
+                                // skips the gate (3.6 fw2).
+                                r#"{"query":"MATCH (q:Q) RETURN count(q) AS one"}"#,
+                            ))
                             .unwrap(),
                     )
                     .await
@@ -13618,6 +14022,7 @@ mod tests {
         let request = CypherRequest {
             query: "CREATE (:Person {name: 'must-not-commit'})".to_string(),
             params: serde_json::Map::new(),
+            timeout_ms: None,
         };
         let principal = Principal::anonymous_rw();
         let queued = run_cypher_multi(&state, &shared, &request, &principal);

@@ -1,0 +1,504 @@
+//! Statement lifecycle and admission (3.6).
+//!
+//! The pieces every foreground statement path shares, kept out of the
+//! handlers so the HTTP (single- and multi-tenant) and Bolt paths stay
+//! parallel:
+//!
+//! * **Write execution off the runtime.** A write statement's apply is
+//!   CPU-bound for long stretches (matching, merging, building records) and
+//!   used to run inline on a runtime worker. With as many busy writers as
+//!   workers (two on a two-CPU container) nothing else was polled: a
+//!   `RETURN 1` waited seconds for a worker. [`run_write_off_runtime`] runs
+//!   the apply on a blocking-pool thread instead, which the operating system
+//!   schedules preemptively. At most one statement per namespace executes at
+//!   a time (the writer lock), so the threads it uses are bounded by the open
+//!   namespaces.
+//! * **A write whose client left stops.** The HTTP write section runs on a
+//!   task of its own so a commit in flight always reaches a definite outcome.
+//!   That shield also kept a statement whose client had gone (disconnect, a
+//!   proxy timeout, the request ceiling) running — holding the single writer
+//!   — until it finished or hit its own deadline. [`DisconnectCancel`]
+//!   raises the statement's cancel flag when the handler is dropped; the
+//!   apply stops at its next cooperative check and the commit tail aborts
+//!   only at its determinate boundaries, exactly as an operator cancel does.
+//! * **Per-request timeouts.** `timeout_ms` in the request body lowers the
+//!   statement's timeout, or raises it up to `NAMIDB_WRITE_TIMEOUT_MAX` /
+//!   `NAMIDB_QUERY_TIMEOUT_MAX` when the operator allows it.
+//! * **Progress on a stopped write.** A write that runs out of time says how
+//!   far it got (and that none of it was committed), so a client can split
+//!   the batch by measure.
+//! * **Group commit without queueing behind statements.** The group
+//!   committer waits for the writer lock in the same FIFO line as
+//!   statements, so with several clients a grouped write's acknowledgement
+//!   waited for every statement queued ahead of the committer.
+//!   [`commit_group_if_due`] lets the statement that holds the lock commit
+//!   the waiting group (once the group window has passed) before it lets go.
+//! * **Trivial reads skip the read queue.** A plan that touches no storage
+//!   (`RETURN 1`, `RETURN $x`, `RETURN date()`) is admitted on a small gate
+//!   of its own instead of queueing behind heavy reads for a slot.
+//! * **Packed vector parameters.** `{"$f32_b64": "<base64>"}` carries a
+//!   float vector as base64 little-endian `f32` (5.4 KiB per 1024
+//!   dimensions instead of ~20 KiB of JSON numbers) and decodes straight
+//!   into a vector value.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+
+use namidb_query::{LogicalPlan, WriteProgress};
+use namidb_storage::{SnapshotCell, WriterSession};
+
+use crate::recovery::WriterHealth;
+use crate::GroupCommit;
+
+fn knob_on(name: &str) -> bool {
+    !namidb_storage::background::env_flag_off(name)
+}
+
+fn cached_knob(cell: &'static std::sync::OnceLock<bool>, name: &str) -> bool {
+    *cell.get_or_init(|| knob_on(name))
+}
+
+/// `NAMIDB_WRITE_OFF_RUNTIME` (default on): run a write statement's apply on
+/// a blocking-pool thread. `0` runs it inline on a runtime worker (3.5.5).
+pub(crate) fn write_off_runtime() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cached_knob(&ON, "NAMIDB_WRITE_OFF_RUNTIME")
+}
+
+/// `NAMIDB_WRITE_CANCEL_ON_DISCONNECT` (default on): an HTTP write whose
+/// client is gone before it finished is cancelled. `0` lets it run to its
+/// end and commit unseen (3.5.5).
+pub(crate) fn cancel_on_disconnect() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cached_knob(&ON, "NAMIDB_WRITE_CANCEL_ON_DISCONNECT")
+}
+
+/// `NAMIDB_GROUP_COMMIT_INLINE` (default on): the writer-lock holder commits
+/// a group whose window has passed. `0` leaves every group commit to the
+/// committer task (3.5.5).
+pub(crate) fn group_commit_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cached_knob(&ON, "NAMIDB_GROUP_COMMIT_INLINE")
+}
+
+/// `NAMIDB_TRIVIAL_READ_BYPASS` (default on): storage-free reads skip the
+/// read queues. `0` queues them like any read (3.5.5).
+pub(crate) fn trivial_read_bypass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cached_knob(&ON, "NAMIDB_TRIVIAL_READ_BYPASS")
+}
+
+/// `NAMIDB_HTTP_PACKED_VECTORS` (default on): `{"$f32_b64": "..."}` in HTTP
+/// parameters decodes to a vector. `0` keeps it an ordinary map (3.5.5).
+pub(crate) fn packed_vectors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cached_knob(&ON, "NAMIDB_HTTP_PACKED_VECTORS")
+}
+
+// ─── Counters (exported through metrics.rs) ──────────────────────────────
+
+static WRITES_CANCELLED_ON_DISCONNECT: AtomicU64 = AtomicU64::new(0);
+static GROUP_COMMITS_INLINE: AtomicU64 = AtomicU64::new(0);
+static TRIVIAL_READS_BYPASSED: AtomicU64 = AtomicU64::new(0);
+static WRITES_OFF_RUNTIME: AtomicU64 = AtomicU64::new(0);
+static PACKED_VECTOR_PARAMS: AtomicU64 = AtomicU64::new(0);
+static RUNNING_OFF_RUNTIME_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// HTTP writes cancelled because their client left before they finished.
+pub fn writes_cancelled_on_disconnect() -> u64 {
+    WRITES_CANCELLED_ON_DISCONNECT.load(Ordering::Relaxed)
+}
+
+/// Group commits run by the writer-lock holder instead of the committer.
+pub fn group_commits_inline() -> u64 {
+    GROUP_COMMITS_INLINE.load(Ordering::Relaxed)
+}
+
+/// Storage-free reads admitted without a read slot.
+pub fn trivial_reads_bypassed() -> u64 {
+    TRIVIAL_READS_BYPASSED.load(Ordering::Relaxed)
+}
+
+/// Write statements whose apply ran on a blocking-pool thread.
+pub fn writes_off_runtime() -> u64 {
+    WRITES_OFF_RUNTIME.load(Ordering::Relaxed)
+}
+
+/// Packed (`$f32_b64`) vector parameters decoded.
+pub fn packed_vector_params() -> u64 {
+    PACKED_VECTOR_PARAMS.load(Ordering::Relaxed)
+}
+
+/// Write applies executing on a blocking-pool thread right now (tests).
+#[doc(hidden)]
+pub fn running_off_runtime_writes() -> usize {
+    RUNNING_OFF_RUNTIME_WRITES.load(Ordering::Acquire)
+}
+
+// ─── Write execution off the runtime ─────────────────────────────────────
+
+struct RunningWrite;
+
+impl RunningWrite {
+    fn enter() -> Self {
+        RUNNING_OFF_RUNTIME_WRITES.fetch_add(1, Ordering::AcqRel);
+        RunningWrite
+    }
+}
+
+impl Drop for RunningWrite {
+    fn drop(&mut self) {
+        RUNNING_OFF_RUNTIME_WRITES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Run a write statement's apply (`fut`, which owns its writer guard, plan
+/// and parameters) on a blocking-pool thread under the cancel flag in scope,
+/// and return its output. Dropping the returned future does NOT stop the
+/// apply: it runs on until it ends (the caller raises the cancel flag to
+/// make that prompt), and the writer guard it owns is released then. The
+/// memory budget and deadline must be scoped inside `fut` (task-locals do
+/// not cross threads). Inline on a current-thread runtime or with
+/// `NAMIDB_WRITE_OFF_RUNTIME=0`.
+pub(crate) async fn run_write_off_runtime<T, F>(fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if write_off_runtime()
+                && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            handle
+        }
+        _ => return fut.await,
+    };
+    WRITES_OFF_RUNTIME.fetch_add(1, Ordering::Relaxed);
+    let flag = namidb_storage::cancel::current_cancel_flag();
+    let running = RunningWrite::enter();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _running = running;
+        match flag {
+            Some(flag) => handle.block_on(namidb_storage::cancel::with_cancel_flag(flag, fut)),
+            None => handle.block_on(fut),
+        }
+    });
+    match worker.await {
+        Ok(output) => output,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => panic!("write statement thread ended without a result: {error}"),
+        },
+    }
+}
+
+/// Run `fut` with a fresh, never-raised cancel flag in scope, so work a
+/// statement does on behalf of others (committing a group, recovering the
+/// session) is not aborted by that statement's own cancel or disconnect.
+pub(crate) async fn unscoped<F: Future>(fut: F) -> F::Output {
+    namidb_storage::cancel::with_cancel_flag(Arc::new(AtomicBool::new(false)), fut).await
+}
+
+// ─── Cancel on disconnect ────────────────────────────────────────────────
+
+/// Raises a statement's cancel flag when the handler awaiting the statement
+/// is dropped (client gone, request ceiling) before [`Self::disarm`].
+pub(crate) struct DisconnectCancel {
+    flag: Option<Arc<AtomicBool>>,
+}
+
+impl DisconnectCancel {
+    /// Arm on `flag` (a no-op guard with `NAMIDB_WRITE_CANCEL_ON_DISCONNECT=0`).
+    pub(crate) fn arm(flag: &Arc<AtomicBool>) -> Self {
+        Self {
+            flag: cancel_on_disconnect().then(|| Arc::clone(flag)),
+        }
+    }
+
+    /// The statement's result reached the handler: nothing to cancel.
+    pub(crate) fn disarm(mut self) {
+        self.flag = None;
+    }
+}
+
+impl Drop for DisconnectCancel {
+    fn drop(&mut self) {
+        if let Some(flag) = self.flag.take() {
+            if !flag.swap(true, Ordering::AcqRel) {
+                WRITES_CANCELLED_ON_DISCONNECT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+// ─── Per-request timeouts ────────────────────────────────────────────────
+
+fn duration_env(name: &str) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| humantime::parse_duration(raw.trim()).ok())
+        .unwrap_or(Duration::ZERO)
+}
+
+/// `NAMIDB_WRITE_TIMEOUT_MAX`: the largest write timeout a request may ask
+/// for with `timeout_ms`. Unset or `0`: requests may only lower it.
+pub(crate) fn write_timeout_max() -> Duration {
+    static MAX: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| duration_env("NAMIDB_WRITE_TIMEOUT_MAX"))
+}
+
+/// `NAMIDB_QUERY_TIMEOUT_MAX`: the read twin of [`write_timeout_max`].
+pub(crate) fn query_timeout_max() -> Duration {
+    static MAX: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| duration_env("NAMIDB_QUERY_TIMEOUT_MAX"))
+}
+
+/// The timeout a statement runs under: the configured one, or what the
+/// request asked for (`requested_ms`, `0`/absent = the configured one),
+/// never above `max(configured, ceiling)`. A configured `0` (no timeout)
+/// lets a request set one, capped by `ceiling` when that is set.
+pub(crate) fn effective_timeout(
+    requested_ms: Option<u64>,
+    configured: Duration,
+    ceiling: Duration,
+) -> Duration {
+    let Some(requested) = requested_ms.filter(|ms| *ms > 0).map(Duration::from_millis) else {
+        return configured;
+    };
+    if configured.is_zero() && ceiling.is_zero() {
+        return requested;
+    }
+    let limit = if configured.is_zero() {
+        ceiling
+    } else {
+        configured.max(ceiling)
+    };
+    requested.min(limit)
+}
+
+/// A deadline `timeout` from now, `None` when the timeout is disabled.
+pub(crate) fn deadline_after(timeout: Duration) -> Option<std::time::Instant> {
+    (timeout > Duration::ZERO).then(|| std::time::Instant::now() + timeout)
+}
+
+// ─── A stopped write says how far it got ─────────────────────────────────
+
+/// The failure response of a write statement. A timeout or cancel carries
+/// the statement's progress and says nothing of it was committed; every
+/// other failure is the ordinary executor failure.
+pub(crate) fn write_failure_response(
+    e: &namidb_query::exec::ExecError,
+    progress: Option<WriteProgress>,
+    timeout: Duration,
+    elapsed: Duration,
+) -> Response {
+    use namidb_query::exec::ExecError;
+    let timed_out = matches!(
+        e,
+        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout)
+    );
+    let cancelled = matches!(
+        e,
+        ExecError::Cancelled | ExecError::Storage(namidb_storage::Error::Cancelled)
+    );
+    let Some(progress) = progress.filter(|_| timed_out || cancelled) else {
+        return crate::exec_failure_response("write execution failed", e);
+    };
+    let (status, code) = if timed_out {
+        (StatusCode::GATEWAY_TIMEOUT, "timeout")
+    } else {
+        (StatusCode::CONFLICT, "cancelled")
+    };
+    let (neo4j_code, gql_status) = crate::exec_error_taxonomy(e);
+    let counts = format!(
+        "{} nodes created, {} relationships created, {} properties set, {} nodes deleted, \
+         {} relationships deleted, {} labels set",
+        progress.nodes_created,
+        progress.edges_created,
+        progress.properties_set,
+        progress.nodes_deleted,
+        progress.edges_deleted,
+        progress.labels_set,
+    );
+    let advice = if timed_out {
+        let max = write_timeout_max();
+        let raise = if max > timeout {
+            format!(
+                ", or send a larger `timeout_ms` (this server allows up to {} ms)",
+                max.as_millis()
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            " after {} ms (limit {} ms); split the statement so each part stays under the \
+             limit{raise}",
+            elapsed.as_millis(),
+            timeout.as_millis()
+        )
+    } else {
+        String::new()
+    };
+    let error = format!(
+        "write execution failed: {e}{advice}. Nothing was committed; before it stopped the \
+         statement had reached {counts}"
+    );
+    (
+        status,
+        Json(serde_json::json!({
+            "error": error,
+            "code": code,
+            "neo4j_code": neo4j_code,
+            "gql_status": gql_status,
+            "committed": false,
+            "timeout_ms": timeout.as_millis() as u64,
+            "elapsed_ms": elapsed.as_millis() as u64,
+            "progress": {
+                "nodes_created": progress.nodes_created,
+                "edges_created": progress.edges_created,
+                "properties_set": progress.properties_set,
+                "nodes_deleted": progress.nodes_deleted,
+                "edges_deleted": progress.edges_deleted,
+                "labels_set": progress.labels_set,
+            },
+        })),
+    )
+        .into_response()
+}
+
+// ─── Group commit by the lock holder ─────────────────────────────────────
+
+/// Commit the staged group under `writer` (the caller holds the lock) when
+/// its oldest waiter has waited at least the group window: the committer
+/// would otherwise take its turn behind every statement already queued for
+/// the lock. A no-op with nothing waiting, inside the window, or with
+/// `NAMIDB_GROUP_COMMIT_INLINE=0`. Runs outside the calling statement's
+/// cancel scope: the rows are other requests' too. A failed commit has
+/// already answered every waiter with its error and recovered the session.
+pub(crate) async fn commit_group_if_due(
+    group: &GroupCommit,
+    writer: &mut WriterSession,
+    snapshot: &SnapshotCell,
+    writer_health: &WriterHealth,
+    namespace: &str,
+) {
+    if !group_commit_inline() {
+        return;
+    }
+    match group.oldest_waiter_age() {
+        Some(age) if age >= group.window => {}
+        _ => return,
+    }
+    GROUP_COMMITS_INLINE.fetch_add(1, Ordering::Relaxed);
+    let _ = unscoped(crate::commit_group_locked(
+        group,
+        writer,
+        snapshot,
+        writer_health,
+        namespace,
+    ))
+    .await;
+}
+
+// ─── Trivial reads ───────────────────────────────────────────────────────
+
+/// True when `plan` reads nothing from storage: constant projections and
+/// filters over the single empty row (`RETURN 1`, `RETURN $x`,
+/// `RETURN date()`, `WITH 1 AS a RETURN a + 1`). Expressions are evaluated
+/// without storage; `UNWIND` is excluded so the row count stays one.
+pub(crate) fn plan_is_trivial(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Empty | LogicalPlan::Argument { .. } => true,
+        LogicalPlan::Project { .. }
+        | LogicalPlan::Filter { .. }
+        | LogicalPlan::Distinct { .. }
+        | LogicalPlan::TopN { .. }
+        | LogicalPlan::Aggregate { .. }
+        | LogicalPlan::Union { .. } => plan.children().into_iter().all(plan_is_trivial),
+        _ => false,
+    }
+}
+
+/// Concurrent trivial reads admitted without a read slot
+/// (`NAMIDB_TRIVIAL_READ_SLOTS`, default 64). A trivial read that finds it
+/// full takes the ordinary read queue.
+fn trivial_gate() -> &'static tokio::sync::Semaphore {
+    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        let permits = std::env::var("NAMIDB_TRIVIAL_READ_SLOTS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(64);
+        tokio::sync::Semaphore::new(permits)
+    })
+}
+
+/// A permit for `plan` on the trivial-read gate, when it is trivial, the
+/// bypass is on and a permit is free right now.
+pub(crate) fn try_trivial_admission(
+    plan: &LogicalPlan,
+) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    if !trivial_read_bypass() || !plan_is_trivial(plan) {
+        return None;
+    }
+    let permit = trivial_gate().try_acquire().ok()?;
+    TRIVIAL_READS_BYPASSED.fetch_add(1, Ordering::Relaxed);
+    Some(permit)
+}
+
+// ─── Packed vector parameters ────────────────────────────────────────────
+
+/// The one key of a packed vector parameter object.
+pub(crate) const PACKED_F32_KEY: &str = "$f32_b64";
+
+/// Decode a packed vector parameter: base64 (standard alphabet, padding
+/// optional) of little-endian IEEE-754 `f32` values.
+pub(crate) fn decode_packed_f32(encoded: &str) -> Result<Vec<f32>, String> {
+    use base64::Engine as _;
+    let trimmed = encoded.trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .map_err(|e| format!("`{PACKED_F32_KEY}` is not valid base64: {e}"))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "`{PACKED_F32_KEY}` decodes to {} bytes, not a whole number of 4-byte f32 values",
+            bytes.len()
+        ));
+    }
+    let values: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    PACKED_VECTOR_PARAMS.fetch_add(1, Ordering::Relaxed);
+    Ok(values)
+}
+
+/// The packed vector an HTTP parameter object stands for, if it is one: an
+/// object whose only key is [`PACKED_F32_KEY`] with a string value.
+pub(crate) fn packed_vector_param(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Result<Vec<f32>, String>> {
+    if !packed_vectors() || object.len() != 1 {
+        return None;
+    }
+    match object.get(PACKED_F32_KEY)? {
+        serde_json::Value::String(encoded) => Some(decode_packed_f32(encoded)),
+        _ => Some(Err(format!(
+            "`{PACKED_F32_KEY}` must be a base64 string of little-endian f32 values"
+        ))),
+    }
+}
+
+/// Start `state`'s group committer (tests; `run` starts it at boot).
+#[doc(hidden)]
+pub fn spawn_group_committer(state: &crate::AppState) {
+    state.spawn_group_committer();
+}

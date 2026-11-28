@@ -1,0 +1,341 @@
+//! 3.6 fmw: concurrent write statements, query side.
+//!
+//! A write statement whose plan is made only of the operators below runs
+//! against a concurrent-write fork of the writer (see
+//! [`namidb_storage::concurrent`]) instead of holding the writer for its
+//! whole execution. Each of those operators is executed by the write
+//! executor (never delegated to the read-only walker), and each records in
+//! the fork the logical predicate its result depends on:
+//!
+//! * `NodeById`: the node, found or not;
+//! * `NodeByPropertyValue` / `NodeByPropertyTuple`: the `(label, property,
+//!   value)` predicate (its first member for a tuple) and every node found;
+//! * `MERGE`: per row, the key predicate of every unbound pattern node (or
+//!   its `_id`), every bound node and its adjacency when the pattern has a
+//!   relationship, and every node and relationship matched;
+//! * writes: the storage layer adds every written key (a replaced version,
+//!   a deleted node's adjacency, a claimed unique value) itself.
+//!
+//! Everything else — label scans, expansions, joins, subqueries, procedures,
+//! vector search, counts, a MERGE without a key — keeps the pessimistic
+//! path. A statement that discovers at run time that it read something it
+//! cannot describe marks the fork unsupported and is re-run pessimistically.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use namidb_core::value::Value as CoreValue;
+use namidb_storage::{ForkOutcome, WriterSession};
+
+use super::expr::Params;
+use super::row::Row;
+use super::value::RuntimeValue;
+use super::walker::ExecError;
+use super::writer::{execute_write_staged_reporting, WriteOutcome, WriteProgress};
+use crate::plan::logical::{CreateElement, LogicalPlan, RemoveOp, SetOp};
+
+/// Why `plan` cannot run against a fork, or `None` when it can.
+pub fn concurrent_ineligibility(plan: &LogicalPlan) -> Option<&'static str> {
+    match plan {
+        LogicalPlan::Empty | LogicalPlan::Argument { .. } => None,
+        LogicalPlan::Unwind { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::DiscardResult { input }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::TopN { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::NodeById { input, .. }
+        | LogicalPlan::NodeByPropertyValue { input, .. }
+        | LogicalPlan::NodeByPropertyTuple { input, .. }
+        | LogicalPlan::Create { input, .. }
+        | LogicalPlan::Set { input, .. }
+        | LogicalPlan::Remove { input, .. }
+        | LogicalPlan::Delete { input, .. } => concurrent_ineligibility(input),
+        LogicalPlan::Merge { input, pattern, .. } => {
+            if pattern
+                .iter()
+                .filter(|element| matches!(element, CreateElement::Rel { .. }))
+                .count()
+                > 1
+            {
+                return Some("MERGE of a multi-hop pattern");
+            }
+            concurrent_ineligibility(input)
+        }
+        LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossProduct { left, right } => {
+            concurrent_ineligibility(left).or_else(|| concurrent_ineligibility(right))
+        }
+        LogicalPlan::Foreach { input, body, .. } => {
+            concurrent_ineligibility(input).or_else(|| concurrent_ineligibility(body))
+        }
+        // A correlated CALL subquery that writes runs through the write
+        // executor; a read-only Apply is delegated to the walker.
+        LogicalPlan::Apply { input, subplan, .. } if subplan.contains_write() => {
+            concurrent_ineligibility(input).or_else(|| concurrent_ineligibility(subplan))
+        }
+        LogicalPlan::NodeScan { .. } => Some("label scan"),
+        LogicalPlan::Expand { .. } => Some("relationship traversal"),
+        LogicalPlan::HashJoin { .. } | LogicalPlan::HashSemiJoin { .. } => Some("join"),
+        LogicalPlan::SemiApply { .. } | LogicalPlan::Apply { .. } => Some("subquery"),
+        LogicalPlan::PatternList { .. } => Some("pattern comprehension"),
+        LogicalPlan::MultiwayJoin { .. } => Some("multiway join"),
+        LogicalPlan::EdgeTypeCount { .. } | LogicalPlan::PathCount { .. } => Some("count"),
+        LogicalPlan::VectorSearch { .. } => Some("vector search"),
+        LogicalPlan::CallProcedure { .. } => Some("procedure"),
+        #[allow(unreachable_patterns)]
+        _ => Some("operator"),
+    }
+}
+
+/// Labels a plan writes or looks up by key. A fork refuses to populate an
+/// index with a label scan; when it had to for one of these labels before,
+/// the statement goes straight to the pessimistic path.
+pub fn concurrent_plan_labels(plan: &LogicalPlan) -> Vec<&str> {
+    fn walk<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a str>) {
+        match plan {
+            LogicalPlan::NodeByPropertyValue { label, .. }
+            | LogicalPlan::NodeByPropertyTuple { label, .. } => out.push(label.as_str()),
+            LogicalPlan::NodeById {
+                label: Some(label), ..
+            } => out.push(label.as_str()),
+            LogicalPlan::Create { elements, .. } => element_labels(elements, out),
+            LogicalPlan::Merge { pattern, .. } => element_labels(pattern, out),
+            LogicalPlan::Set { items, .. } => {
+                for item in items {
+                    if let SetOp::Labels { labels, .. } = item {
+                        out.extend(labels.iter().map(String::as_str));
+                    }
+                }
+            }
+            LogicalPlan::Remove { items, .. } => {
+                for item in items {
+                    if let RemoveOp::Labels { labels, .. } = item {
+                        out.extend(labels.iter().map(String::as_str));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for child in plan.children() {
+            walk(child, out);
+        }
+        if let LogicalPlan::Foreach { body, .. } = plan {
+            walk(body, out);
+        }
+        if let LogicalPlan::Apply { subplan, .. } = plan {
+            walk(subplan, out);
+        }
+    }
+    fn element_labels<'a>(elements: &'a [CreateElement], out: &mut Vec<&'a str>) {
+        for element in elements {
+            if let CreateElement::Node { labels, .. } = element {
+                out.extend(labels.iter().map(String::as_str));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(plan, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The storable scalar a lookup value compares equal to, for a read-set
+/// key. `None` when it can equal no stored value (NULL, a node, a path).
+/// Non-scalars map to one shared class (see the storage canonicalisation).
+fn lookup_core(value: &RuntimeValue) -> Option<CoreValue> {
+    Some(match value {
+        RuntimeValue::Null
+        | RuntimeValue::Node(_)
+        | RuntimeValue::Rel(_)
+        | RuntimeValue::Path(_) => return None,
+        RuntimeValue::Bool(b) => CoreValue::Bool(*b),
+        RuntimeValue::Integer(n) => CoreValue::I64(*n),
+        RuntimeValue::Float(f) => CoreValue::F64(*f),
+        RuntimeValue::String(s) => CoreValue::Str(s.clone()),
+        _ => CoreValue::List(Vec::new()),
+    })
+}
+
+/// Record a `(label, property) = value` lookup (any label when `label` is
+/// empty). A no-op on the writer.
+pub(crate) fn note_lookup(
+    writer: &WriterSession,
+    label: &str,
+    property: &str,
+    value: &RuntimeValue,
+) {
+    if !writer.is_concurrent_fork() {
+        return;
+    }
+    if let Some(core) = lookup_core(value) {
+        writer.note_concurrent_property(label, property, &core);
+    }
+}
+
+/// Record every node bound under `alias` in `rows`.
+pub(crate) fn note_bound_nodes(writer: &WriterSession, rows: &[Row], alias: &str) {
+    if !writer.is_concurrent_fork() {
+        return;
+    }
+    for row in rows {
+        if let Some(RuntimeValue::Node(node)) = row.get(alias) {
+            writer.note_concurrent_node(node.id);
+        }
+    }
+}
+
+/// One unbound MERGE node's materialised predicate.
+pub(crate) struct MergeNodeKey<'a> {
+    pub(crate) labels: &'a [String],
+    pub(crate) properties: &'a BTreeMap<String, CoreValue>,
+    pub(crate) explicit_id: Option<namidb_core::id::NodeId>,
+}
+
+/// Record the predicate of one unbound MERGE node: its `_id`, or the first
+/// non-NULL property under its first label (a superset of the conjunctive
+/// pattern). A key-less node (`MERGE (n:L)`) is a label scan: unsupported.
+pub(crate) fn note_merge_node(writer: &WriterSession, key: MergeNodeKey<'_>) {
+    if !writer.is_concurrent_fork() {
+        return;
+    }
+    if let Some(id) = key.explicit_id {
+        writer.note_concurrent_node(id);
+        return;
+    }
+    let label = key.labels.first().map(String::as_str).unwrap_or("");
+    match key.properties.iter().find(|(_, value)| !value.is_null()) {
+        Some((property, value)) => writer.note_concurrent_property(label, property, value),
+        None if key.properties.is_empty() => {
+            writer.note_concurrent_unsupported("MERGE without a key property")
+        }
+        // Every key is NULL: the pattern matches nothing whatever the state.
+        None => {}
+    }
+}
+
+/// How one statement ran against a fork.
+pub enum ConcurrentRun {
+    /// Executed: validate and apply `set`, then answer with `outcome`.
+    Ready {
+        outcome: WriteOutcome,
+        set: namidb_storage::ConcurrentWriteSet,
+    },
+    /// The fork cannot decide this statement: run it pessimistically.
+    Fallback { reason: String },
+    /// A failure the pessimistic path would meet too (timeout, cancel,
+    /// memory): answer it. Nothing was staged on the writer.
+    Failed {
+        error: ExecError,
+        progress: WriteProgress,
+    },
+}
+
+/// Whether an error from a fork is final. Others (a constraint violation, a
+/// runtime error) are decided by the pessimistic re-run, against the latest
+/// state.
+fn is_final(error: &ExecError) -> bool {
+    matches!(
+        error,
+        ExecError::Timeout | ExecError::Cancelled | ExecError::MemoryLimit(_)
+    )
+}
+
+/// Run `plan` against `fork` (from [`WriterSession::fork_for_concurrent_write`])
+/// and turn it into its write set. The caller scopes the memory budget and
+/// the cancel flag; `deadline` bounds the apply.
+pub async fn run_in_fork(
+    plan: &LogicalPlan,
+    mut fork: WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+) -> ConcurrentRun {
+    let staged = execute_write_staged_reporting(plan, &mut fork, params, deadline).await;
+    let outcome = match staged {
+        Ok(outcome) => outcome,
+        Err((error, progress)) => {
+            if let Some(reason) = fork.concurrent_unsupported() {
+                return ConcurrentRun::Fallback { reason };
+            }
+            if is_final(&error) {
+                return ConcurrentRun::Failed { error, progress };
+            }
+            return ConcurrentRun::Fallback {
+                reason: "error".into(),
+            };
+        }
+    };
+    match fork.into_concurrent_write_set() {
+        Ok(ForkOutcome::Ready(set)) => ConcurrentRun::Ready { outcome, set },
+        Ok(ForkOutcome::Unsupported(reason)) => ConcurrentRun::Fallback { reason },
+        Err(_) => ConcurrentRun::Fallback {
+            reason: "error".into(),
+        },
+    }
+}
+
+/// A statement executed against a fork, ready for the writer.
+pub struct Prepared {
+    pub outcome: WriteOutcome,
+    pub set: namidb_storage::ConcurrentWriteSet,
+}
+
+static PREPARED_APPLIED: AtomicU64 = AtomicU64::new(0);
+static PREPARED_LATE_CONFLICTS: AtomicU64 = AtomicU64::new(0);
+
+/// `(applied, late_conflicts)`: prepared write sets applied on the writer,
+/// and those that no longer validated when the writer applied them (the
+/// statement then executed on the writer).
+pub fn prepared_stats() -> (u64, u64) {
+    (
+        PREPARED_APPLIED.load(Ordering::Relaxed),
+        PREPARED_LATE_CONFLICTS.load(Ordering::Relaxed),
+    )
+}
+
+/// Stage one statement on the writer (the caller holds it): apply its
+/// prepared write set when nothing it read has changed, else execute it the
+/// pessimistic way, against the latest state. On `Err` the request may have
+/// staged a prefix: roll it back as for any failed statement.
+pub async fn stage_write_prepared(
+    prepared: Option<Prepared>,
+    plan: &LogicalPlan,
+    writer: &mut WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
+    if let Some(Prepared { outcome, set }) = prepared {
+        match writer.apply_concurrent_write_set(&set) {
+            Ok(Ok(_)) => {
+                PREPARED_APPLIED.fetch_add(1, Ordering::Relaxed);
+                return Ok(outcome);
+            }
+            Ok(Err(conflict)) => {
+                PREPARED_LATE_CONFLICTS.fetch_add(1, Ordering::Relaxed);
+                if selftest_enabled() {
+                    // Single-threaded: nothing can have conflicted.
+                    return Err((
+                        ExecError::Runtime(format!(
+                            "concurrent write self-test conflicted ({})",
+                            conflict.as_str()
+                        )),
+                        WriteProgress::of(&outcome),
+                    ));
+                }
+            }
+            Err(e) => return Err((ExecError::from(e), WriteProgress::of(&outcome))),
+        }
+    }
+    execute_write_staged_reporting(plan, writer, params, deadline).await
+}
+
+/// `NAMIDB_CONCURRENT_WRITES_SELFTEST=1`: the library's auto-commit write
+/// entry points run every eligible statement through a fork, its write set
+/// and the validated apply (single-threaded, so it never conflicts). Off by
+/// default; it exists to run the whole write test-suite through the
+/// concurrent path and compare it with the direct one.
+pub(crate) fn selftest_enabled() -> bool {
+    std::env::var("NAMIDB_CONCURRENT_WRITES_SELFTEST").is_ok_and(|value| value == "1")
+}

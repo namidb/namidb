@@ -283,8 +283,14 @@ impl WalStore {
  records = segment.len(),
  ))]
     pub async fn append_segment(&self, segment: &WalSegment) -> Result<Path> {
-        let path = self.paths.wal_segment(segment.seq);
-        let body = segment.encode();
+        self.append_encoded(segment.seq, segment.encode()).await
+    }
+
+    /// [`Self::append_segment`] for a segment already encoded with
+    /// [`WalSegment::encode`] (the commit pipeline encodes once, for both the
+    /// content hash and the PUT).
+    pub async fn append_encoded(&self, seq: u64, body: Bytes) -> Result<Path> {
+        let path = self.paths.wal_segment(seq);
         trace!(bytes = body.len(), "PUT wal segment");
         let opts = PutOptions::from(PutMode::Create);
         match self
@@ -294,8 +300,7 @@ impl WalStore {
         {
             Ok(_) => Ok(path),
             Err(object_store::Error::AlreadyExists { .. }) => Err(Error::precondition(format!(
-                "WAL segment {} already exists; another writer raced ahead",
-                segment.seq
+                "WAL segment {seq} already exists; another writer raced ahead"
             ))),
             Err(other) => Err(Error::ObjectStore(other)),
         }

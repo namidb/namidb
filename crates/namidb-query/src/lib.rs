@@ -61,6 +61,8 @@ pub use exec::{
     set_filter_membership_seek_multi_value_for_tests, set_filter_membership_speculation_for_tests,
     FilterMembershipSpeculation, FilterMembershipSpeculationSkips,
 };
+// 3.6 fw2: progress-reporting write entry points.
+pub use exec::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
 pub use optimize::{convert_cross_to_hash, normalize_filters, optimize, predicate_pushdown};
 pub use parser::{parse, ParseError, ParseResult, Query};
 pub use plan::{
