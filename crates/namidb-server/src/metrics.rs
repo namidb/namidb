@@ -1369,6 +1369,8 @@ impl Metrics {
         render_search_build(&mut out);
         // 3.6 s
         render_storage_tier(&mut out);
+        // 3.6 fcy
+        render_fcy(&mut out);
         out
     }
 }
@@ -1827,6 +1829,76 @@ fn render_load_aware_reads(out: &mut String) {
         "namidb_equality_multi_value_lookups_total {}",
         probes.multi_value_lookups
     );
+}
+
+// 3.6 fcy
+/// `CALL { … } IN TRANSACTIONS` and multi-statement request counters.
+fn render_fcy(out: &mut String) {
+    use std::fmt::Write as _;
+    let (statements, batches, rows, failed) = crate::in_transactions::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_in_transactions_statements_total Statements run as CALL {{ … }} IN \
+         TRANSACTIONS (batch by batch)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_in_transactions_statements_total counter"
+    );
+    let _ = writeln!(out, "namidb_in_transactions_statements_total {statements}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_in_transactions_batches_total Batches those statements committed, each \
+         its own transaction."
+    );
+    let _ = writeln!(out, "# TYPE namidb_in_transactions_batches_total counter");
+    let _ = writeln!(out, "namidb_in_transactions_batches_total {batches}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_in_transactions_rows_total Outer rows those committed batches covered."
+    );
+    let _ = writeln!(out, "# TYPE namidb_in_transactions_rows_total counter");
+    let _ = writeln!(out, "namidb_in_transactions_rows_total {rows}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_in_transactions_stopped_total IN TRANSACTIONS statements that stopped \
+         before their last batch (a failed batch, a cancel or the request time limit)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_in_transactions_stopped_total counter");
+    let _ = writeln!(out, "namidb_in_transactions_stopped_total {failed}");
+    let (requests, statements, failed) = crate::multi_statement::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_http_multi_statement_requests_total HTTP requests that sent a \
+         `statements` list."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_http_multi_statement_requests_total counter"
+    );
+    let _ = writeln!(out, "namidb_http_multi_statement_requests_total {requests}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_http_multi_statement_statements_total Statements those requests ran."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_http_multi_statement_statements_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_http_multi_statement_statements_total {statements}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_http_multi_statement_stopped_total Statement lists that stopped at a \
+         failing statement (or the request limits) before their end."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_http_multi_statement_stopped_total counter"
+    );
+    let _ = writeln!(out, "namidb_http_multi_statement_stopped_total {failed}");
 }
 
 /// Load-signal gauges from [`namidb_storage::load`].

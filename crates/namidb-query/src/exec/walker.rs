@@ -18663,6 +18663,7 @@ fn collect_referenced_variables(expr: &Expression, out: &mut BTreeSet<String>) {
         // inside their own sub-plan, not in the host expression.
         ExpressionKind::Exists(_)
         | ExpressionKind::ExistsSubquery(_)
+        | ExpressionKind::Subquery(_)
         | ExpressionKind::PatternComprehension(_)
         | ExpressionKind::Literal(_)
         | ExpressionKind::Parameter(_)

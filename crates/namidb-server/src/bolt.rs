@@ -747,6 +747,12 @@ impl ServerBackend {
                 };
             }
         };
+        // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch.
+        if let Some(prepared) = crate::in_transactions::prepare(&parsed, &params) {
+            return self
+                .run_in_transactions(prepared, &params, cancellation, started)
+                .await;
+        }
         // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
         #[cfg(feature = "vector-index")]
         if let Some(cvi) = parsed.as_create_vector_index() {
@@ -1177,6 +1183,145 @@ impl ServerBackend {
         }
     }
 
+    /// 3.6 fcy: an auto-commit `CALL { … } IN TRANSACTIONS` statement (see
+    /// [`crate::in_transactions`]): the driving query once as a read, then
+    /// the body batch by batch through the shared write section.
+    async fn run_in_transactions(
+        &self,
+        prepared: Result<crate::in_transactions::Prepared, String>,
+        params: &Params,
+        cancellation: &RunCancellation,
+        started: std::time::Instant,
+    ) -> RunObservation {
+        use crate::in_transactions as itx;
+        let fail = |kind, error| RunObservation {
+            kind,
+            elapsed: started.elapsed(),
+            result: Err(error),
+        };
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(msg) => return fail(None, BackendError::Semantic(msg)),
+        };
+        let write = Some(QueryKind::Write);
+        if let Some(err) = self.write_forbidden() {
+            return fail(write, err);
+        }
+        if let Some(reason) = self.state.writer_health.persistence_degraded_reason() {
+            return fail(write, persistence_degraded_error(&reason));
+        }
+        let owned = self.state.snapshot.load();
+        let catalog = self.state.catalog_for(&owned.manifest().manifest);
+        let outer = match itx::outer_plan(&prepared, &catalog) {
+            Ok(plan) => plan,
+            Err(e) => return fail(None, BackendError::Semantic(e.message.clone())),
+        };
+        let (rows, _outer_budget) = match outer {
+            Some(plan) => {
+                if plan.contains_write() {
+                    return fail(
+                        None,
+                        BackendError::Semantic(
+                            "the clauses before CALL { … } IN TRANSACTIONS must not write; \
+                             move the writes into the subquery"
+                                .into(),
+                        ),
+                    );
+                }
+                if let Some(err) = self.authz_denied(&plan).await {
+                    return fail(None, err);
+                }
+                let read = itx::OuterRead {
+                    owned,
+                    gate: self.state.query_gate.as_ref(),
+                    memory: &self.state.memory,
+                    query_timeout: self.state.query_timeout,
+                };
+                let outer_read = itx::read_outer(read, plan, params);
+                tokio::pin!(outer_read);
+                let result = tokio::select! {
+                    result = &mut outer_read => result,
+                    _ = cancellation.cancelled() => {
+                        return disconnected_observation(started, write);
+                    }
+                };
+                match result {
+                    Ok(read) => read,
+                    Err(itx::OuterError::Refused(crate::AdmissionRefused::Queue(gate))) => {
+                        return fail(
+                            write,
+                            BackendError::Storage(crate::admission_exhausted_message(gate)),
+                        )
+                    }
+                    Err(itx::OuterError::Refused(crate::AdmissionRefused::Memory(pressure))) => {
+                        return fail(write, memory_pressure_error(pressure))
+                    }
+                    Err(itx::OuterError::Exec(e)) => return fail(write, map_exec_err(e)),
+                }
+            }
+            None => (itx::single_empty_row(), None),
+        };
+        let driven = match itx::drive(&prepared, rows, &catalog) {
+            Ok(driven) => driven,
+            Err(msg) => return fail(None, BackendError::Semantic(msg)),
+        };
+        if let Some(err) = self.authz_denied(driven.batch_plan()).await {
+            return fail(None, err);
+        }
+        let batch_plan = driven.batch_plan().clone();
+        let state = &self.state;
+        let result = itx::run_batches(
+            &prepared,
+            driven,
+            params,
+            |plan, params| async move {
+                // The shared write section: lock, stage, commit (grouped or
+                // inline), recover; on its own task so a disconnect cannot
+                // cut a commit in flight.
+                let section =
+                    tokio::spawn(crate::run_write_section(state.clone(), plan, params, None));
+                match section.await {
+                    Ok(crate::WriteSection::Done { result, stall, .. }) => {
+                        if let Some(delay) = stall {
+                            tokio::time::sleep(delay).await;
+                        }
+                        result.map_err(|f| map_exec_err_ref(f.as_exec()))
+                    }
+                    Ok(crate::WriteSection::Busy) => Err(writer_busy_error()),
+                    Err(join_error) => Err(BackendError::Other(format!(
+                        "write section task failed: {join_error}"
+                    ))),
+                }
+            },
+            |_| {
+                if cancellation.is_cancelled() {
+                    Err("the client disconnected")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        match result {
+            Ok(totals) => RunObservation {
+                kind: write,
+                elapsed: started.elapsed(),
+                result: Ok(write_run_outcome(&batch_plan, totals.as_outcome())),
+            },
+            Err((totals, stop)) => {
+                let progress = format!(
+                    "CALL {{ … }} IN TRANSACTIONS stopped after {} committed batch(es) ({} rows)",
+                    totals.batches, totals.rows
+                );
+                let error = match stop {
+                    itx::Stop::Failed(e) => prefix_backend_error(e, &progress),
+                    itx::Stop::Stopped(why) => BackendError::Other(format!("{progress}: {why}")),
+                };
+                fail(write, error)
+            }
+        }
+    }
+
     /// In-transaction query: stage writes into the held transaction's writer
     /// (no commit) or read with the staged batch overlaid (RFC-026), timing the
     /// work for the metrics. Mirrors the auto-commit `run_query`.
@@ -1205,6 +1350,19 @@ impl ServerBackend {
                 };
             }
         };
+        // 3.6 fcy: batches commit on their own, which an explicit
+        // transaction cannot allow (Neo4j: implicit transactions only).
+        if parsed.has_call_in_transactions() {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Unsupported(
+                    "CALL { … } IN TRANSACTIONS can only run in an auto-commit (implicit) \
+                     transaction"
+                        .into(),
+                )),
+            };
+        }
         // DDL commits immediately and cannot be rolled back, so it is
         // rejected inside an explicit transaction (auto-commit only).
         #[cfg(feature = "vector-index")]
@@ -1905,6 +2063,27 @@ fn map_lower_err(e: LowerError) -> BackendError {
     match e.kind {
         LowerErrorKind::UnsupportedFeature => BackendError::Unsupported(e.message),
         _ => BackendError::Semantic(e.message),
+    }
+}
+
+/// `e` with `prefix` in front of its message, same error class (3.6 fcy).
+fn prefix_backend_error(e: BackendError, prefix: &str) -> BackendError {
+    let p = |m: String| format!("{prefix}: {m}");
+    match e {
+        BackendError::Syntax(m) => BackendError::Syntax(p(m)),
+        BackendError::Semantic(m) => BackendError::Semantic(p(m)),
+        BackendError::Unsupported(m) => BackendError::Unsupported(p(m)),
+        BackendError::Eval(m) => BackendError::Eval(p(m)),
+        BackendError::Storage(m) => BackendError::Storage(p(m)),
+        BackendError::Constraint(m) => BackendError::Constraint(p(m)),
+        BackendError::Forbidden(m) => BackendError::Forbidden(p(m)),
+        BackendError::AccessMode(m) => BackendError::AccessMode(p(m)),
+        BackendError::Timeout(m) => BackendError::Timeout(p(m)),
+        BackendError::ResourceLimit(m) => BackendError::ResourceLimit(p(m)),
+        BackendError::Cancelled(m) => BackendError::Cancelled(p(m)),
+        BackendError::Other(m) => BackendError::Other(p(m)),
+        #[allow(unreachable_patterns)]
+        other => other,
     }
 }
 

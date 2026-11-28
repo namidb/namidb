@@ -435,7 +435,8 @@ impl<'src> Parser<'src> {
                 self.parse_foreach_clause().map(Clause::Foreach)
             }
             Some(Token::Ident(name)) if name.eq_ignore_ascii_case("CALL") => {
-                if matches!(self.peek_at(1), Some(Token::LBrace)) {
+                // `CALL {` or the Neo4j 5 scope form `CALL (a, b) {`.
+                if matches!(self.peek_at(1), Some(Token::LBrace | Token::LParen)) {
                     self.parse_call_subquery().map(Clause::CallSubquery)
                 } else {
                     self.parse_call_clause().map(Clause::Call)
@@ -1455,9 +1456,62 @@ impl<'src> Parser<'src> {
     fn parse_call_subquery(&mut self) -> Result<CallSubqueryClause, ParseError> {
         let start = self.peek_span().start;
         self.expect_soft_keyword("CALL")?;
+        // Variable scope clause (Neo4j 5): `CALL (a, b) { … }` imports `a`
+        // and `b` exactly like a leading `WITH a, b` inside the body;
+        // `CALL () { … }` imports nothing.
+        let scope = if self.eat(&Token::LParen).is_some() {
+            let mut vars = Vec::new();
+            if let Some(star) = self.eat(&Token::Star) {
+                return Err(ParseError::new(
+                    ErrorCode::UnexpectedToken,
+                    "CALL (*) { … } is not supported; list the imported variables, \
+                     e.g. `CALL (a, b) { … }`",
+                    star.span,
+                ));
+            }
+            if !self.check(&Token::RParen) {
+                vars.push(self.expect_identifier()?);
+                while self.eat(&Token::Comma).is_some() {
+                    vars.push(self.expect_identifier()?);
+                }
+            }
+            self.expect_in(&Token::RParen, "CALL subquery variable scope")?;
+            Some(vars)
+        } else {
+            None
+        };
         self.expect(&Token::LBrace)?;
         let qstart = self.peek_span().start;
-        let head = self.parse_brace_terminated_single_query()?;
+        let mut head = self.parse_brace_terminated_single_query()?;
+        if let Some(vars) = scope.filter(|vars| !vars.is_empty()) {
+            let span = SourceSpan::new(
+                vars[0].span.start,
+                vars.last().map(|v| v.span.end).unwrap_or(qstart),
+            );
+            let items = vars
+                .into_iter()
+                .map(|v| ProjectionItem {
+                    span: v.span,
+                    expression: Expression {
+                        span: v.span,
+                        kind: ExpressionKind::Variable(v),
+                    },
+                    alias: None,
+                })
+                .collect();
+            head.clauses.insert(
+                0,
+                Clause::With(WithClause {
+                    distinct: false,
+                    items,
+                    order_by: Vec::new(),
+                    skip: None,
+                    limit: None,
+                    where_: None,
+                    span,
+                }),
+            );
+        }
         let mut tail = Vec::new();
         while matches!(self.peek(), Some(Token::Union)) {
             let union_start = self.peek_span().start;
@@ -1473,6 +1527,45 @@ impl<'src> Parser<'src> {
         }
         let rbrace = self.expect(&Token::RBrace)?;
         let qspan = SourceSpan::new(qstart, rbrace.span.start);
+        let mut end = rbrace.span.end;
+        // `IN TRANSACTIONS [OF <n> ROW[S]]` (3.6).
+        let in_transactions = if self.check(&Token::In)
+            && matches!(
+                self.peek_at(1),
+                Some(Token::Ident(n)) if n.eq_ignore_ascii_case("TRANSACTIONS")
+            ) {
+            let in_span = self.bump().map(|t| t.span).unwrap_or(rbrace.span);
+            let mut itx_end = self.bump().map(|t| t.span.end).unwrap_or(in_span.end);
+            let batch_rows = if matches!(
+                self.peek(),
+                Some(Token::Ident(n)) if n.eq_ignore_ascii_case("OF")
+            ) {
+                self.bump();
+                let n = self.parse_expression()?;
+                if !matches!(
+                    self.peek(),
+                    Some(Token::Ident(w))
+                        if w.eq_ignore_ascii_case("ROWS") || w.eq_ignore_ascii_case("ROW")
+                ) {
+                    return Err(ParseError::new(
+                        ErrorCode::UnexpectedToken,
+                        "expected `ROWS` after `IN TRANSACTIONS OF <n>`",
+                        self.peek_span(),
+                    ));
+                }
+                itx_end = self.bump().map(|t| t.span.end).unwrap_or(itx_end);
+                Some(n)
+            } else {
+                None
+            };
+            end = itx_end;
+            Some(InTransactions {
+                batch_rows,
+                span: SourceSpan::new(in_span.start, itx_end),
+            })
+        } else {
+            None
+        };
         Ok(CallSubqueryClause {
             query: Query {
                 head,
@@ -1482,7 +1575,8 @@ impl<'src> Parser<'src> {
                 explain_raw: false,
                 span: qspan,
             },
-            span: SourceSpan::new(start, rbrace.span.end),
+            in_transactions,
+            span: SourceSpan::new(start, end),
         })
     }
 
@@ -1594,6 +1688,13 @@ impl<'src> Parser<'src> {
         } else {
             Vec::new()
         };
+        // `YIELD … WHERE <pred>` (3.6): filters the yielded rows. Only after
+        // an explicit YIELD, as in Neo4j.
+        let where_ = if !yield_items.is_empty() && self.eat(&Token::Where).is_some() {
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
         let end = self
             .tokens
             .get(self.pos.wrapping_sub(1))
@@ -1604,6 +1705,7 @@ impl<'src> Parser<'src> {
             name,
             args,
             yield_items,
+            where_,
             span: SourceSpan::new(start, end),
         })
     }
@@ -1970,6 +2072,20 @@ impl<'src> Parser<'src> {
             .parse_expression()
             .and_then(|inner| self.expect(&Token::RParen).map(|_| inner));
         match (inner, pattern) {
+            // `(n {k: v})` parses both as a lone node pattern and as a map
+            // projection; keep the node pattern it always meant before map
+            // projections existed (3.6).
+            (Ok(inner), Ok(element))
+                if element.chain.is_empty() && is_map_projection_call(&inner) =>
+            {
+                self.pos = after_pattern;
+                self.depth = depth_after;
+                let span = element.span;
+                Ok(Expression {
+                    kind: ExpressionKind::Exists(Box::new(element)),
+                    span,
+                })
+            }
             (Ok(inner), _) => Ok(inner),
             (Err(_), Ok(element)) => {
                 self.pos = after_pattern;
@@ -2686,6 +2802,15 @@ impl<'src> Parser<'src> {
                 if id.name.eq_ignore_ascii_case("exists") && self.check(&Token::LBrace) {
                     return self.parse_exists_subquery(id);
                 }
+                // `COUNT { … }` / `COLLECT { … }` subquery expressions (3.6).
+                if self.check(&Token::LBrace) {
+                    if id.name.eq_ignore_ascii_case("count") {
+                        return self.parse_subquery_expression(id, SubqueryKind::Count);
+                    }
+                    if id.name.eq_ignore_ascii_case("collect") {
+                        return self.parse_subquery_expression(id, SubqueryKind::Collect);
+                    }
+                }
                 self.parse_after_identifier(id)
             }
             // A keyword here was most likely meant as a variable (`RETURN
@@ -2855,6 +2980,17 @@ impl<'src> Parser<'src> {
             });
         }
 
+        // Map projection (3.6): `n { .a, .b, key: expr, x, .* }` on a plain
+        // variable.
+        if segments.len() == 1 && self.check(&Token::LBrace) {
+            let first = segments.remove(0);
+            let target = Expression {
+                span: first.span,
+                kind: ExpressionKind::Variable(first),
+            };
+            return self.parse_map_projection(target);
+        }
+
         // Multiple segments and no `(` → first segment is variable, remaining
         // become property accesses chained. We reverse the build.
         let first = segments.remove(0);
@@ -3004,6 +3140,148 @@ impl<'src> Parser<'src> {
         })
     }
 
+    /// Parse the `{ … }` of a map projection on `target` and desugar it to
+    /// `__map_project(target, <include all>, {<entries>})`: `.key` selects
+    /// `target.key`, `key: expr` adds a computed entry, a bare `x` adds the
+    /// variable `x`, and `.*` includes every property of `target`. Explicit
+    /// entries override `.*` ones; a null `target` projects to null.
+    fn parse_map_projection(&mut self, target: Expression) -> Result<Expression, ParseError> {
+        let lbrace = self.expect(&Token::LBrace)?;
+        let mut include_all = false;
+        let mut entries = Vec::new();
+        if !self.check(&Token::RBrace) {
+            loop {
+                if self.eat(&Token::Dot).is_some() {
+                    if self.eat(&Token::Star).is_some() {
+                        include_all = true;
+                    } else {
+                        let key = self.expect_name()?;
+                        let span = SourceSpan::new(target.span.start, key.span.end);
+                        let value = Expression {
+                            span,
+                            kind: ExpressionKind::Property(Box::new(PropertyAccess {
+                                target: target.clone(),
+                                key: key.clone(),
+                                span,
+                            })),
+                        };
+                        entries.push((key, value));
+                    }
+                } else {
+                    let key = self.expect_name()?;
+                    let value = if self.eat(&Token::Colon).is_some() {
+                        self.parse_expression()?
+                    } else {
+                        Expression {
+                            span: key.span,
+                            kind: ExpressionKind::Variable(key.clone()),
+                        }
+                    };
+                    entries.push((key, value));
+                }
+                if self.eat(&Token::Comma).is_none() {
+                    break;
+                }
+            }
+        }
+        let rbrace = self.expect_in(&Token::RBrace, "map projection")?;
+        let span = SourceSpan::new(target.span.start, rbrace.span.end);
+        let map_span = SourceSpan::new(lbrace.span.start, rbrace.span.end);
+        Ok(Expression {
+            span,
+            kind: ExpressionKind::FunctionCall {
+                name: QualifiedName::single(Identifier::new(MAP_PROJECT_FN, span)),
+                args: vec![
+                    target,
+                    Expression {
+                        span: map_span,
+                        kind: ExpressionKind::Literal(Literal::Boolean(include_all)),
+                    },
+                    Expression {
+                        span: map_span,
+                        kind: ExpressionKind::Map(MapLiteral {
+                            entries,
+                            span: map_span,
+                        }),
+                    },
+                ],
+                distinct: false,
+            },
+        })
+    }
+
+    /// `COUNT { … }` / `COLLECT { … }`: either the bare-pattern form
+    /// `COUNT { (a)-->(b) [WHERE …] }` (held as one MATCH clause) or a full
+    /// query body `COUNT { MATCH … [WITH …] [RETURN …] [UNION …] }`.
+    fn parse_subquery_expression(
+        &mut self,
+        word: Identifier,
+        kind: SubqueryKind,
+    ) -> Result<Expression, ParseError> {
+        self.expect(&Token::LBrace)?;
+        let qstart = self.peek_span().start;
+        let (head, tail) = if self.check(&Token::LParen) {
+            let mstart = self.peek_span().start;
+            let mut patterns = vec![self.parse_pattern_part()?];
+            while self.eat(&Token::Comma).is_some() {
+                patterns.push(self.parse_pattern_part()?);
+            }
+            let where_ = if self.eat(&Token::Where).is_some() {
+                Some(self.parse_expression()?)
+            } else {
+                None
+            };
+            let mend = where_
+                .as_ref()
+                .map(|e| e.span.end)
+                .unwrap_or_else(|| patterns.last().map(|p| p.span.end).unwrap_or(mstart));
+            let span = SourceSpan::new(mstart, mend);
+            let head = SingleQuery {
+                clauses: vec![Clause::Match(MatchClause {
+                    optional: false,
+                    patterns,
+                    where_,
+                    span,
+                })],
+                span,
+            };
+            (head, Vec::new())
+        } else {
+            let head = self.parse_brace_terminated_single_query()?;
+            let mut tail = Vec::new();
+            while matches!(self.peek(), Some(Token::Union)) {
+                let union_start = self.peek_span().start;
+                self.bump();
+                let all = self.eat(&Token::All).is_some();
+                let part = self.parse_brace_terminated_single_query()?;
+                let end = part.span.end;
+                tail.push(UnionPart {
+                    all,
+                    query: part,
+                    span: SourceSpan::new(union_start, end),
+                });
+            }
+            (head, tail)
+        };
+        let rbrace = self.expect_in(&Token::RBrace, "subquery expression")?;
+        let span = SourceSpan::new(word.span.start, rbrace.span.end);
+        Ok(Expression {
+            kind: ExpressionKind::Subquery(Box::new(SubqueryExpression {
+                kind,
+                query: Query {
+                    head,
+                    tail,
+                    explain: false,
+                    explain_verbose: false,
+                    explain_raw: false,
+                    span: SourceSpan::new(qstart, rbrace.span.start),
+                },
+                span,
+            })),
+            span,
+        })
+    }
+
     /// `EXISTS { MATCH <patterns> [WHERE <pred>] }` or the bare-pattern form
     /// `EXISTS { (a)-[:R]->(b) [WHERE <pred>] }`. Captured as a single
     /// [`MatchClause`] (multiple comma-separated patterns + an inner WHERE).
@@ -3039,6 +3317,15 @@ impl<'src> Parser<'src> {
             span: SourceSpan::new(exists_id.span.start, rbrace.span.end),
         })
     }
+}
+
+/// Internal function a map projection desugars to (see
+/// `Parser::parse_map_projection`); evaluated by `exec::expr`.
+pub const MAP_PROJECT_FN: &str = "__map_project";
+
+fn is_map_projection_call(expr: &Expression) -> bool {
+    matches!(&expr.kind, ExpressionKind::FunctionCall { name, .. }
+        if name.segments.len() == 1 && name.segments[0].name == MAP_PROJECT_FN)
 }
 
 enum BinOpKind {

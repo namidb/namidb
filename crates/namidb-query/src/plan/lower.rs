@@ -21,6 +21,14 @@ use crate::parser::{
     SingleQuery, SourceSpan, UnaryOp, UnwindClause, WithClause,
 };
 
+// 3.6 fcy: COUNT { } / COLLECT { } subquery expressions and the
+// CALL { } IN TRANSACTIONS batch plan.
+mod subquery_expr;
+pub use subquery_expr::{
+    in_transactions_imports, lower_in_transactions_batch, InTransactionsImport,
+    IN_TRANSACTIONS_ROWS_PARAM,
+};
+
 /// Error returned by [`lower`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
@@ -215,7 +223,7 @@ fn lower_clause_seq(
             }
             Clause::Unwind(u) => {
                 let base = plan.take().unwrap_or(LogicalPlan::Empty);
-                plan = Some(lower_unwind(u, base, ctx)?);
+                plan = Some(subquery_expr::lower_unwind_hoisting(u, base, ctx)?);
             }
             Clause::Create(c) => {
                 let base = plan.take().unwrap_or(LogicalPlan::Empty);
@@ -227,7 +235,7 @@ fn lower_clause_seq(
             }
             Clause::Set(s) => {
                 let base = require_input(plan.take(), clause.span())?;
-                plan = Some(lower_set(s, base, ctx)?);
+                plan = Some(subquery_expr::lower_set_hoisting(s, base, ctx)?);
             }
             Clause::Remove(r) => {
                 let base = require_input(plan.take(), clause.span())?;
@@ -493,14 +501,23 @@ fn lower_call(c: &ast::CallClause, ctx: &mut LowerCtx) -> Result<LogicalPlan, Lo
     for (_, bind) in &yield_items {
         ctx.introduce(bind, c.span)?;
     }
-    Ok(LogicalPlan::CallProcedure {
+    let plan = LogicalPlan::CallProcedure {
         namespace: c.namespace.clone(),
         name: c.name.clone(),
         args: c.args.clone(),
         yield_items,
         limit_hint: None,
         node_projection: Default::default(),
-    })
+    };
+    // 3.6 fcy: `YIELD … WHERE <pred>` filters the yielded rows, like a
+    // `WITH * WHERE <pred>` right after the call.
+    match &c.where_ {
+        Some(pred) => {
+            check_expression_bindings(pred, ctx)?;
+            attach_where(plan, pred, ctx)
+        }
+        None => Ok(plan),
+    }
 }
 
 // ─────────────────────────── lowering ctx ────────────────────────────
@@ -757,11 +774,19 @@ fn attach_where(
             None => residuals.push(term),
         }
     }
+    // 3.6 fcy: terms holding COUNT { } / COLLECT { } run after the plain
+    // ones, so the subqueries only run for rows the cheap terms keep.
+    let (with_subqueries, residuals): (Vec<_>, Vec<_>) = residuals
+        .into_iter()
+        .partition(subquery_expr::contains_hoistable_subquery);
     if let Some(residual) = rebuild_and_chain(residuals) {
         plan = LogicalPlan::Filter {
             input: Box::new(plan),
             predicate: residual,
         };
+    }
+    if !with_subqueries.is_empty() {
+        plan = subquery_expr::filter_with_subqueries(plan, with_subqueries, ctx)?;
     }
     Ok(plan)
 }
@@ -1024,6 +1049,7 @@ fn reject_nested_pattern_comprehension(expr: &Expression) -> Result<(), LowerErr
         }
         ExpressionKind::Exists(_)
         | ExpressionKind::ExistsSubquery(_)
+        | ExpressionKind::Subquery(_)
         | ExpressionKind::Star
         | ExpressionKind::Variable(_)
         | ExpressionKind::Parameter(_)
@@ -1764,6 +1790,10 @@ fn lower_projection(
 ) -> Result<LogicalPlan, LowerError> {
     let items_owned = expand_star_items(items, ctx)?;
     let (items_owned, input) = hoist_pattern_comprehensions(items_owned, input, ctx)?;
+    // 3.6 fcy: COUNT { } / COLLECT { } in the items (and ORDER BY keys).
+    let (items_owned, order_owned, input) =
+        subquery_expr::hoist_in_projection(items_owned, order_by, input, ctx)?;
+    let order_by: &[ast::OrderItem] = &order_owned;
     let items: &[AstProjectionItem] = &items_owned;
 
     // Validate item expressions reference live bindings. The WHERE
@@ -2848,6 +2878,8 @@ fn check_expression_bindings(expr: &Expression, ctx: &LowerCtx) -> Result<(), Lo
             // need their own scope visit). For now we accept them blind.
             Ok(())
         }
+        // Validated when its body is lowered (3.6 fcy).
+        ExpressionKind::Subquery(_) => Ok(()),
         ExpressionKind::List(items) => {
             for it in items {
                 check_expression_bindings(it, ctx)?;
