@@ -1243,6 +1243,7 @@ impl Metrics {
         render_fedge_counters(&mut out);
         render_c_edges_counters(&mut out); // 3.6 c-edges
         render_c_int2_counters(&mut out); // 3.6 c-int2
+        render_cf_edges_counters(&mut out); // 3.6 cf-edges
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -4286,4 +4287,37 @@ fn render_c_int2_counters(out: &mut String) {
         "namidb_compaction_input_ndv_fold_tolerated_total {}",
         namidb_storage::ndv_fold::fold_tolerated_inputs()
     );
+}
+
+// 3.6 cf-edges
+/// Parallel-relationship guards added by the 3.6 cf-edges fixes.
+fn render_cf_edges_counters(out: &mut String) {
+    use std::fmt::Write as _;
+    let (batch_refusals, kept_after_seal) = namidb_storage::parallel_staging_stats();
+    let (preload_stops, scope_settles) = namidb_storage::edge_row_byte_bound_stats();
+    let meta = namidb_storage::parallel_meta::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_parallel_edges_guard_total Parallel-relationship guards: requests \
+         refused by the batch-wide rewritten-bytes guard (batch_guard_refusal), types kept \
+         pending after a commit for rows staged behind it (kept_after_seal), preloads that \
+         stopped at the scope byte bound (preload_byte_stop), scope settles it forced \
+         (scope_byte_settle), maintenance claims dropped with the metadata knob off \
+         (meta_claim_dropped), and single-node reads sent to the property path because the \
+         sidecars were too large to fetch for one read (narrow_fallback)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_parallel_edges_guard_total counter");
+    for (event, value) in [
+        ("batch_guard_refusal", batch_refusals),
+        ("kept_after_seal", kept_after_seal),
+        ("preload_byte_stop", preload_stops),
+        ("scope_byte_settle", scope_settles),
+        ("meta_claim_dropped", meta.claims_dropped),
+        ("narrow_fallback", meta.narrow_fallbacks),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_parallel_edges_guard_total{{event=\"{event}\"}} {value}"
+        );
+    }
 }
