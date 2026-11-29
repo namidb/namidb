@@ -421,6 +421,8 @@ fn encode(reserved_rows: u64, entries: &[Entry]) -> Bytes {
 /// One parsed sidecar.
 #[derive(Debug, Default)]
 pub(crate) struct ParTable {
+    // Read by the unit tests (the header's reserved-row count).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) reserved_rows: u64,
     pub(crate) entries: Vec<Entry>,
 }
