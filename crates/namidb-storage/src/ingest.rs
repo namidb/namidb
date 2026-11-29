@@ -327,6 +327,12 @@ pub struct WriterSession {
     /// stamp) in the same CAS that makes the rows durable; the overlay sees
     /// them at once. See [`crate::parallel_edges`].
     pending_parallel_types: std::collections::BTreeSet<String>,
+    /// Payload bytes of the parallel relationship rows staged in this
+    /// uncommitted batch (every rewrite of a pair's row counts again: the
+    /// batch keeps each version). Capped by
+    /// [`crate::parallel_edges::max_staged_bytes`]; recounted from the
+    /// surviving payloads whenever the batch is truncated.
+    pending_parallel_bytes: usize,
     /// CSR adjacency cache shared across every `Snapshot` this writer
     /// emits (RFC-018). By default the PROCESS-WIDE shared instance
     /// ([`crate::adjacency::shared_adjacency_cache`], keys embed the
@@ -1163,6 +1169,7 @@ impl WriterSession {
             staged_memtable: Memtable::new(),
             pending_node_mutations: false,
             pending_parallel_types: std::collections::BTreeSet::new(),
+            pending_parallel_bytes: 0,
             adjacency_cache,
             node_cache,
             sst_cache,
@@ -1924,6 +1931,48 @@ impl WriterSession {
         self.staged_memtable = rebuilt;
         self.unique_index.rollback_request();
         self.pending_types.rollback_to(mark.records);
+        // 3.6 review: the rolled-back rows' parallel types must not reach
+        // the next commit's manifest (format stamp, fast-path reroute).
+        self.recount_parallel_staging(true);
+    }
+
+    /// Recompute [`Self::pending_parallel_bytes`] (and, with `retype`,
+    /// [`Self::pending_parallel_types`]) from the payloads still staged, after
+    /// the batch was truncated or partly committed. Only edge upserts of a
+    /// type already pending or flagged can be parallel rows, so a batch
+    /// without any pays one pass over the keys and decodes nothing.
+    pub(crate) fn recount_parallel_staging(&mut self, retype: bool) {
+        let committed = &self.current.manifest;
+        if self.pending_parallel_types.is_empty() && committed.parallel_edge_types.is_empty() {
+            self.pending_parallel_bytes = 0;
+            return;
+        }
+        let mut types = std::collections::BTreeSet::new();
+        let mut bytes = 0usize;
+        for (key, _lsn, op) in &self.pending_payloads {
+            let (MemKey::Edge { edge_type, .. }, MemOp::Upsert(payload)) = (key, op) else {
+                continue;
+            };
+            if !self.pending_parallel_types.contains(edge_type)
+                && !committed.has_parallel_edges(edge_type)
+            {
+                continue;
+            }
+            match EdgeWriteRecord::decode(payload) {
+                Ok(record)
+                    if !crate::parallel_edges::is_parallel_properties(&record.properties) => {}
+                // A payload that does not decode keeps its type flagged:
+                // over-flagging is safe, under-flagging is not.
+                _ => {
+                    types.insert(edge_type.clone());
+                    bytes = bytes.saturating_add(payload.len());
+                }
+            }
+        }
+        self.pending_parallel_bytes = bytes;
+        if retype {
+            self.pending_parallel_types = types;
+        }
     }
 
     /// Highest staged (not yet durable) LSN — the group-commit waiter
@@ -2134,6 +2183,7 @@ impl WriterSession {
         self.staged_memtable = Memtable::new();
         self.pending_node_mutations = false;
         self.pending_parallel_types.clear();
+        self.pending_parallel_bytes = 0;
         // The unique-value index journals the pre-batch tuple for every
         // touched node. Restore those entries instead of dropping the whole
         // committed index: a timeout after a large write must not make the
@@ -2445,6 +2495,18 @@ impl WriterSession {
         dst: NodeId,
         record: &EdgeWriteRecord,
     ) -> Result<u64> {
+        let payload = record.encode()?;
+        self.stage_edge_payload(edge_type, src, dst, payload)
+    }
+
+    /// [`Self::upsert_edge`] for an already encoded record.
+    fn stage_edge_payload(
+        &mut self,
+        edge_type: impl Into<String>,
+        src: NodeId,
+        dst: NodeId,
+        payload: Bytes,
+    ) -> Result<u64> {
         self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let key = MemKey::Edge {
@@ -2453,7 +2515,6 @@ impl WriterSession {
             dst,
         };
         self.log_concurrent_edge(&key);
-        let payload = record.encode()?;
         let entry = WalEntry {
             key: key.clone(),
             op: WalOp::Upsert(payload.to_vec()),
@@ -2529,6 +2590,10 @@ impl WriterSession {
     }
 
     /// Stage a full physical row, or a tombstone once no relationship is left.
+    /// `creates`: the write adds or replaces a relationship (`CREATE`), so
+    /// the row-size cap applies; `SET` and `DELETE` of an instance are only
+    /// bounded by the batch's staged-bytes cap, so a row that is already
+    /// large can always be shrunk.
     fn put_edge_row(
         &mut self,
         edge_type: &str,
@@ -2536,23 +2601,44 @@ impl WriterSession {
         dst: NodeId,
         row: crate::parallel_edges::ParallelRow,
         schema_version: u64,
+        creates: bool,
     ) -> Result<u64> {
         let parallel = row.is_parallel();
         match row.into_properties() {
             None => self.tombstone_edge(edge_type.to_string(), src, dst),
             Some(properties) => {
-                if parallel {
-                    self.pending_parallel_types.insert(edge_type.to_string());
+                let record = EdgeWriteRecord {
+                    properties,
+                    schema_version,
+                };
+                if !parallel {
+                    return self.upsert_edge(edge_type.to_string(), src, dst, &record);
                 }
-                self.upsert_edge(
-                    edge_type.to_string(),
-                    src,
-                    dst,
-                    &EdgeWriteRecord {
-                        properties,
-                        schema_version,
-                    },
-                )
+                // 3.6 review: the whole row is rewritten and the batch keeps
+                // every version, so bound both the row and the batch's
+                // rewritten bytes before staging anything.
+                let payload = record.encode()?;
+                let row_cap = crate::parallel_edges::max_row_bytes();
+                if creates && payload.len() > row_cap {
+                    return Err(Error::precondition(format!(
+                        "the `{edge_type}` relationships between these two nodes would need a \
+                         {} byte row, over NAMIDB_PARALLEL_EDGES_MAX_ROW_BYTES={row_cap}",
+                        payload.len()
+                    )));
+                }
+                let staged_cap = crate::parallel_edges::max_staged_bytes();
+                let staged = self.pending_parallel_bytes.saturating_add(payload.len());
+                if staged > staged_cap {
+                    return Err(Error::precondition(format!(
+                        "this transaction rewrote {staged} bytes of parallel `{edge_type}` \
+                         relationship rows, over NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES=\
+                         {staged_cap}; split it into smaller transactions"
+                    )));
+                }
+                self.pending_parallel_types.insert(edge_type.to_string());
+                let lsn = self.stage_edge_payload(edge_type.to_string(), src, dst, payload)?;
+                self.pending_parallel_bytes = staged;
+                Ok(lsn)
             }
         }
     }
@@ -2590,6 +2676,29 @@ impl WriterSession {
     ) -> Result<(u64, u32)> {
         Self::reject_reserved_edge_properties(record)?;
         if !crate::parallel_edges::enabled() {
+            // 3.5.5 replace. A type that already holds parallel rows (written
+            // while the knob was on) keeps the pair's other relationships:
+            // only ordinal 0 is replaced (3.6 review), never the whole row.
+            if self.edge_type_has_parallel_rows(edge_type) {
+                if let Some((properties, schema_version)) = self
+                    .edge_row_for_write(edge_type, src, dst, endpoint_created_in_batch)
+                    .await?
+                {
+                    let mut row = crate::parallel_edges::ParallelRow::from_properties(properties)?;
+                    if row.is_parallel() {
+                        row.primary = Some(record.properties.clone());
+                        let lsn = self.put_edge_row(
+                            edge_type,
+                            src,
+                            dst,
+                            row,
+                            schema_version.max(record.schema_version),
+                            true,
+                        )?;
+                        return Ok((lsn, 0));
+                    }
+                }
+            }
             return Ok((
                 self.upsert_edge(edge_type.to_string(), src, dst, record)?,
                 0,
@@ -2628,6 +2737,7 @@ impl WriterSession {
             dst,
             row,
             schema_version.max(record.schema_version),
+            true,
         )?;
         Ok((lsn, ordinal))
     }
@@ -2669,6 +2779,7 @@ impl WriterSession {
             dst,
             row,
             schema_version.max(record.schema_version),
+            false,
         )
     }
 
@@ -2694,7 +2805,7 @@ impl WriterSession {
         if !row.remove(ordinal) {
             return Ok(false);
         }
-        self.put_edge_row(edge_type, src, dst, row, schema_version)?;
+        self.put_edge_row(edge_type, src, dst, row, schema_version, false)?;
         Ok(true)
     }
 

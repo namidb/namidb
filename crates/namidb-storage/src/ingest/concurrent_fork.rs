@@ -143,6 +143,8 @@ impl WriterSession {
             // 3.6 fedge: the writer's staged parallel types (its overlay reads
             // must see those rows as parallel).
             pending_parallel_types: self.pending_parallel_types.clone(),
+            // The fork's own rewrites count against its own cap.
+            pending_parallel_bytes: 0,
             open_report: self.open_report,
             // The fork never claims: it never commits (poisoned) and its
             // writes reach the store only through the claimed writer.
@@ -379,6 +381,14 @@ impl WriterSession {
                     record,
                 } => {
                     self.upsert_edge(edge_type.clone(), *src, *dst, record)?;
+                    // 3.6 review: the fork's rewritten parallel rows count
+                    // against this batch's staged-bytes cap too.
+                    if crate::parallel_edges::is_parallel_properties(&record.properties) {
+                        if let Some((_, _, MemOp::Upsert(payload))) = self.pending_payloads.last() {
+                            self.pending_parallel_bytes =
+                                self.pending_parallel_bytes.saturating_add(payload.len());
+                        }
+                    }
                 }
                 StagedOp::EdgeTombstone {
                     edge_type,
