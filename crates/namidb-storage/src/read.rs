@@ -15646,6 +15646,24 @@ pub struct SnapshotCell {
     /// Key of this cell's search index state counts in
     /// [`crate::search_progress`].
     progress_id: u64,
+    // 3.6 c-replica
+    /// The published version, for waiters (a replication head long-poll).
+    version_tx: tokio::sync::watch::Sender<u64>,
+    /// Set by [`Self::reserve_for_follower`]: only a read-only follower
+    /// publishes here, every plain [`Self::store`] is refused.
+    follower_only: std::sync::atomic::AtomicBool,
+}
+
+// 3.6 c-replica
+/// Plain [`SnapshotCell::store`] calls refused because the cell belongs to a
+/// read-only follower (each would have published a copy that does not track
+/// the followed head).
+static FOLLOWER_CELL_STORES_REFUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// See [`FOLLOWER_CELL_STORES_REFUSED`].
+pub fn follower_cell_stores_refused() -> u64 {
+    FOLLOWER_CELL_STORES_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Drop for SnapshotCell {
@@ -15658,11 +15676,44 @@ impl SnapshotCell {
     pub fn new(snap: Arc<OwnedSnapshot>) -> Self {
         let progress_id = crate::search_progress::next_cell_id();
         crate::search_progress::record_cell(progress_id, &snap.manifest().manifest);
+        let version = snap.manifest_version();
         Self {
             inner: std::sync::Mutex::new(snap),
             registry: Arc::new(SnapshotRegistry::default()),
             progress_id,
+            version_tx: tokio::sync::watch::channel(version).0,
+            follower_only: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    // 3.6 c-replica
+    /// Reserve this cell for a read-only follower: from now on only
+    /// [`Self::store_from_follower`] publishes, and a plain [`Self::store`]
+    /// (a writer path that a replica must never reach) is refused and
+    /// counted, so nothing but the follower can replace the followed view.
+    pub fn reserve_for_follower(&self) {
+        self.follower_only
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Publish for the follower that reserved this cell.
+    pub fn store_from_follower(&self, snap: Arc<OwnedSnapshot>) {
+        self.publish(snap);
+    }
+
+    /// The published version, updated by every publish. Lets a waiter (a
+    /// replication head long-poll) sleep until a newer version exists.
+    pub fn subscribe_versions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.version_tx.subscribe()
+    }
+
+    fn publish(&self, snap: Arc<OwnedSnapshot>) {
+        crate::search_progress::record_cell(self.progress_id, &snap.manifest().manifest);
+        let version = snap.manifest_version();
+        let mut inner = self.inner.lock().expect("snapshot cell poisoned");
+        *inner = snap;
+        // Under the lock: concurrent publishes announce in publish order.
+        self.version_tx.send_replace(version);
     }
 
     /// Pick up the current snapshot, registering its version as live until
@@ -15687,8 +15738,17 @@ impl SnapshotCell {
     /// Publish a new snapshot. The previous Arc is dropped once
     /// every reader holding it lets go.
     pub fn store(&self, snap: Arc<OwnedSnapshot>) {
-        crate::search_progress::record_cell(self.progress_id, &snap.manifest().manifest);
-        *self.inner.lock().expect("snapshot cell poisoned") = snap;
+        // 3.6 c-replica: a follower's cell takes the follower's snapshots
+        // only.
+        if self.follower_only.load(std::sync::atomic::Ordering::Acquire) {
+            FOLLOWER_CELL_STORES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                version = snap.manifest_version(),
+                "refused to publish a snapshot into a read-only follower's cell"
+            );
+            return;
+        }
+        self.publish(snap);
     }
 
     /// Manifest version currently published. Cheap diagnostic for

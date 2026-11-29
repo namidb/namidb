@@ -107,6 +107,14 @@ fn caches_enabled_from_env() -> bool {
     !env_flag_off("NAMIDB_FOLLOWER_CACHES")
 }
 
+// 3.6 c-replica
+/// `NAMIDB_FOLLOWER_CACHE_CARRY=0`: every advanced version gets fresh read
+/// caches (the 3.6 p2 behaviour) instead of carrying them across versions
+/// whose logical node data did not change.
+fn cache_carry_enabled() -> bool {
+    !env_flag_off("NAMIDB_FOLLOWER_CACHE_CARRY")
+}
+
 // ---------------------------------------------------------------------------
 // Shared apply core (also used by `ReaderSession`).
 
@@ -175,6 +183,10 @@ pub struct ApplyStats {
     pub segments_retired: usize,
     /// Memtable entries dropped because a flush made them durable in SSTs.
     pub entries_released: usize,
+    // 3.6 c-replica
+    /// Applied WAL records that wrote a node (only counted on an
+    /// incremental step; a full replay leaves it `0`).
+    pub node_records_applied: usize,
 }
 
 /// The WAL difference between an applied state and a newer manifest, when
@@ -334,6 +346,7 @@ pub(crate) async fn apply_version(
         let applied = apply_segment(&mut memtable, &desc, segment?, 0)?;
         stats.segments_fetched += 1;
         stats.records_applied += applied.records;
+        stats.node_records_applied += applied.node_records;
         let ascending = applied.ascending && applied.first_lsn.is_none_or(|first| first > max_lsn);
         if !ascending {
             // LSNs did not continue past what is applied: the step cannot
@@ -372,6 +385,9 @@ struct FollowerCounters {
     identity_resets: AtomicU64,
     lease_writes: AtomicU64,
     lease_failures: AtomicU64,
+    // 3.6 c-replica
+    cache_carries: AtomicU64,
+    cache_rebuilds: AtomicU64,
 }
 
 static FOLLOWER_COUNTERS: FollowerCounters = FollowerCounters {
@@ -388,6 +404,8 @@ static FOLLOWER_COUNTERS: FollowerCounters = FollowerCounters {
     identity_resets: AtomicU64::new(0),
     lease_writes: AtomicU64::new(0),
     lease_failures: AtomicU64::new(0),
+    cache_carries: AtomicU64::new(0),
+    cache_rebuilds: AtomicU64::new(0),
 };
 
 pub(crate) fn record_refresh(route: RefreshRoute, stats: &ApplyStats) {
@@ -424,6 +442,11 @@ pub struct FollowerCountersSnapshot {
     pub identity_resets: u64,
     pub lease_writes: u64,
     pub lease_failures: u64,
+    // 3.6 c-replica
+    /// Advanced versions whose read caches were carried from the previous
+    /// version (no node data changed), and those that got fresh ones.
+    pub cache_carries: u64,
+    pub cache_rebuilds: u64,
 }
 
 pub fn follower_counters() -> FollowerCountersSnapshot {
@@ -442,6 +465,8 @@ pub fn follower_counters() -> FollowerCountersSnapshot {
         identity_resets: c.identity_resets.load(Ordering::Relaxed),
         lease_writes: c.lease_writes.load(Ordering::Relaxed),
         lease_failures: c.lease_failures.load(Ordering::Relaxed),
+        cache_carries: c.cache_carries.load(Ordering::Relaxed),
+        cache_rebuilds: c.cache_rebuilds.load(Ordering::Relaxed),
     }
 }
 
@@ -503,6 +528,11 @@ struct FollowState {
     lease_retry_at: Option<Instant>,
     node_cache: Option<Arc<NodeViewCache>>,
     last_identity_check: Instant,
+    // 3.6 c-replica
+    /// The property-index cache of the published version (`None` without
+    /// read caches), carried to the next version when its node data is the
+    /// same.
+    property_cache: Option<Arc<PropertyIndexCache>>,
 }
 
 /// A non-claiming, incrementally refreshed view of a namespace. See the
@@ -511,7 +541,9 @@ pub struct Follower {
     manifest_store: ManifestStore,
     wal_store: WalStore,
     options: FollowerOptions,
-    cell: SnapshotCell,
+    /// Shared with a host that serves reads from it (a read replica); only
+    /// this follower publishes into it ([`SnapshotCell::reserve_for_follower`]).
+    cell: Arc<SnapshotCell>,
     /// Only a refresh, a lease renewal and a release take it; reads never.
     state: Mutex<FollowState>,
     version_tx: watch::Sender<u64>,
@@ -571,8 +603,17 @@ impl Follower {
                     let lease = pending.0.take();
                     record_refresh(RefreshRoute::Full, &stats);
                     let node_cache = new_node_cache(&options);
-                    let snapshot =
-                        build_snapshot(&applied, &store, &paths, &options, node_cache.as_ref());
+                    let property_cache = new_property_cache(&options, applied.version());
+                    let snapshot = build_snapshot(
+                        &applied,
+                        &store,
+                        &paths,
+                        &options,
+                        node_cache.as_ref(),
+                        property_cache.as_ref(),
+                    );
+                    let cell = Arc::new(SnapshotCell::new(snapshot));
+                    cell.reserve_for_follower();
                     let lease_lapses_at = lease
                         .as_ref()
                         .map_or(0, |pin| lapse_instant(pin, options.lease_ttl));
@@ -583,13 +624,14 @@ impl Follower {
                     return Ok(Self {
                         manifest_store,
                         wal_store,
-                        cell: SnapshotCell::new(snapshot),
+                        cell,
                         state: Mutex::new(FollowState {
                             applied,
                             lease,
                             lease_retry_at,
                             node_cache,
                             last_identity_check: Instant::now(),
+                            property_cache,
                         }),
                         version_tx,
                         head_confirmed_ms: AtomicU64::new(now_ms()),
@@ -626,6 +668,14 @@ impl Follower {
 
     pub fn manifest_version(&self) -> u64 {
         self.cell.manifest_version()
+    }
+
+    // 3.6 c-replica
+    /// The cell reads are served from, for a host that hands it to its read
+    /// paths. Reserved for this follower: a plain `store` into it is
+    /// refused.
+    pub fn snapshot_cell(&self) -> Arc<SnapshotCell> {
+        Arc::clone(&self.cell)
     }
 
     /// The published version, for waiters (`min_version` reads).
@@ -830,15 +880,42 @@ impl Follower {
             record_identity_reset();
             state.node_cache = new_node_cache(&self.options);
         }
+        // 3.6 c-replica (D): keep the read caches when the step changed no
+        // node data, as the writer keeps its own across edge-only commits,
+        // flushes and compactions; fresh ones otherwise.
+        if state.property_cache.is_some() {
+            let carried = !identity_reset
+                && cache_carry_enabled()
+                && carries_node_caches(&state.applied, &applied, route, &stats);
+            if carried {
+                FOLLOWER_COUNTERS
+                    .cache_carries
+                    .fetch_add(1, Ordering::Relaxed);
+                if stats.segments_retired > 0 {
+                    // A flush moved memtable rows into SSTs: the memtable
+                    // claimants are stale, the logical maps are not (as
+                    // the writer's flush does).
+                    if let Some(cache) = &state.property_cache {
+                        cache.reset_memtable_claimants();
+                    }
+                }
+            } else {
+                FOLLOWER_COUNTERS
+                    .cache_rebuilds
+                    .fetch_add(1, Ordering::Relaxed);
+                state.property_cache = new_property_cache(&self.options, applied.version());
+            }
+        }
         let snapshot = build_snapshot(
             &applied,
             &store,
             &paths,
             &self.options,
             state.node_cache.as_ref(),
+            state.property_cache.as_ref(),
         );
         let version = applied.version();
-        self.cell.store(snapshot);
+        self.cell.store_from_follower(snapshot);
         state.applied = applied;
         self.version_tx.send_replace(version);
         self.head_confirmed_ms.store(now_ms(), Ordering::Relaxed);
@@ -1004,6 +1081,84 @@ fn new_node_cache(options: &FollowerOptions) -> Option<Arc<NodeViewCache>> {
         .then(|| Arc::new(NodeViewCache::new(options.node_cache_bytes)))
 }
 
+/// A fresh property-index cache whose generation is `version` (every
+/// version above the ones a carried cache served, so node-view keys of
+/// different logical states never meet).
+fn new_property_cache(options: &FollowerOptions, version: u64) -> Option<Arc<PropertyIndexCache>> {
+    options
+        .read_caches
+        .then(|| Arc::new(PropertyIndexCache::for_follower_version(version)))
+}
+
+// 3.6 c-replica (D)
+/// Whether the read caches of `prev` stay exact for `next`: the step from
+/// one to the other wrote no node and changed no schema, label or index
+/// metadata, and every data SST `next` adds holds only records `prev`
+/// already had (a flush of its WAL tail or a compaction: LSNs are assigned
+/// in commit order, so a record at or below `prev`'s high-water LSN was
+/// committed by `prev`). A full replay, an anomaly or anything unexplained
+/// gets fresh caches.
+fn carries_node_caches(
+    prev: &Applied,
+    next: &Applied,
+    route: RefreshRoute,
+    stats: &ApplyStats,
+) -> bool {
+    use crate::manifest::{Manifest, SstKind};
+    if !matches!(route, RefreshRoute::SameWal | RefreshRoute::Incremental) {
+        return false;
+    }
+    if stats.node_records_applied > 0 {
+        return false;
+    }
+    // Exhaustive on purpose: a new manifest field fails to compile here
+    // until someone decides whether it may change under carried caches.
+    let Manifest {
+        version: _,
+        epoch: _,
+        writer_id: _,
+        created_at: _,
+        ssts: _,
+        wal_segments: _,
+        schema,
+        label_dict,
+        vector_indexes,
+        text_indexes,
+        search_index_builds,
+        search_lsm,
+        storage_format,
+        parallel_edge_types,
+        relationship_indexes,
+    } = &prev.manifest.manifest;
+    let n = &next.manifest.manifest;
+    let same_metadata = *schema == n.schema
+        && *label_dict == n.label_dict
+        && *vector_indexes == n.vector_indexes
+        && *text_indexes == n.text_indexes
+        && *search_index_builds == n.search_index_builds
+        && *search_lsm == n.search_lsm
+        && *storage_format == n.storage_format
+        && *parallel_edge_types == n.parallel_edge_types
+        && *relationship_indexes == n.relationship_indexes;
+    if !same_metadata {
+        return false;
+    }
+    let old = &prev.manifest.manifest.ssts;
+    let high_water = old
+        .iter()
+        .map(|sst| sst.max_lsn)
+        .max()
+        .unwrap_or(0)
+        .max(prev.max_lsn);
+    let old_ids: std::collections::HashSet<_> = old.iter().map(|sst| sst.id).collect();
+    n.ssts.iter().filter(|sst| !old_ids.contains(&sst.id)).all(|sst| {
+        matches!(
+            sst.kind,
+            SstKind::Nodes | SstKind::EdgesFwd | SstKind::EdgesInv
+        ) && sst.max_lsn <= high_water
+    })
+}
+
 /// The published snapshot of `applied`. With read caches: a fresh
 /// property-index cache for this version (it is immutable, so nothing ever
 /// advances or resets it) and the follower's node-view cache, whose keys
@@ -1014,13 +1169,14 @@ fn build_snapshot(
     paths: &NamespacePaths,
     options: &FollowerOptions,
     node_cache: Option<&Arc<NodeViewCache>>,
+    property_cache: Option<&Arc<PropertyIndexCache>>,
 ) -> Arc<OwnedSnapshot> {
-    let (property_index_cache, exact_node_counts, memtable_claimant_cell) = if options.read_caches {
-        let cache = Arc::new(PropertyIndexCache::for_follower_version(applied.version()));
-        let (_, counts, claimants) = cache.snapshot_generation_and_cells();
-        (Some(cache), Some(counts), Some(claimants))
-    } else {
-        (None, None, None)
+    let (property_index_cache, exact_node_counts, memtable_claimant_cell) = match property_cache {
+        Some(cache) if options.read_caches => {
+            let (_, counts, claimants) = cache.snapshot_generation_and_cells();
+            (Some(Arc::clone(cache)), Some(counts), Some(claimants))
+        }
+        _ => (None, None, None),
     };
     Arc::new(OwnedSnapshot {
         manifest: applied.manifest.clone(),
@@ -1160,7 +1316,7 @@ mod tests {
     };
     use uuid::Uuid;
 
-    use crate::flush::NodeWriteRecord;
+    use crate::flush::{EdgeWriteRecord, NodeWriteRecord};
     use crate::ingest::WriterSession;
     use crate::memtable::{MemEntry, MemKey};
     use crate::reader::ReaderSession;
@@ -1904,5 +2060,90 @@ mod tests {
         assert_eq!(m.release_through_lsn(10), 1);
         assert!(m.is_empty());
         assert_eq!(m.bytes_estimate(), 0);
+    }
+
+    // 3.6 c-replica (D)
+    /// A step that writes no node (edges only, a flush of the WAL tail, a
+    /// compaction) keeps the published version's read caches; a node
+    /// commit gets fresh ones. Every version still reads exactly what a
+    /// fresh full replay reads.
+    #[tokio::test]
+    async fn read_caches_carry_across_steps_that_change_no_node() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = paths("follow-carry");
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut names = Vec::new();
+        for i in 0..4 {
+            let id = NodeId::from_uuid(Uuid::now_v7());
+            let name = format!("p{i}");
+            writer.upsert_node("Person", id, &person(&name, i)).unwrap();
+            ids.push(id);
+            names.push(name);
+        }
+        writer.commit_batch().await.unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
+        // Warm the caches of the first version.
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+        let cache_of = |follower: &Follower| {
+            Arc::clone(
+                follower
+                    .snapshot()
+                    .property_index_cache
+                    .as_ref()
+                    .expect("read caches on"),
+            )
+        };
+        let mut cache = cache_of(&follower);
+
+        // An edge-only commit carries the caches.
+        writer
+            .upsert_edge("R", ids[0], ids[1], &EdgeWriteRecord::default())
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+        let outcome = follower.refresh().await.unwrap();
+        assert_eq!(outcome.route, RefreshRoute::Incremental);
+        assert!(Arc::ptr_eq(&cache, &cache_of(&follower)), "edge commit");
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+
+        // A flush of the WAL tail (node rows move into SSTs) carries them
+        // too, with the memtable claimants dropped.
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.flush(schema).await.unwrap();
+        follower.refresh().await.unwrap();
+        assert!(Arc::ptr_eq(&cache, &cache_of(&follower)), "flush");
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+
+        // A node commit gets fresh caches.
+        let id = NodeId::from_uuid(Uuid::now_v7());
+        writer.upsert_node("Person", id, &person("p9", 9)).unwrap();
+        names.push("p9".into());
+        writer.commit_batch().await.unwrap();
+        follower.refresh().await.unwrap();
+        assert!(!Arc::ptr_eq(&cache, &cache_of(&follower)), "node commit");
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+        cache = cache_of(&follower);
+
+        // A compaction (after another flush) carries them.
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.flush(schema.clone()).await.unwrap();
+        follower.refresh().await.unwrap();
+        assert!(Arc::ptr_eq(&cache, &cache_of(&follower)), "second flush");
+        writer.compact_l0(&schema).await.unwrap();
+        let outcome = follower.refresh().await.unwrap();
+        assert!(outcome.advanced());
+        assert!(Arc::ptr_eq(&cache, &cache_of(&follower)), "compaction");
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+
+        // A deleted node is a node write: fresh caches, and the delete shows.
+        writer.tombstone_node("Person", ids[2]).unwrap();
+        writer.commit_batch().await.unwrap();
+        follower.refresh().await.unwrap();
+        assert!(!Arc::ptr_eq(&cache, &cache_of(&follower)), "node delete");
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
     }
 }

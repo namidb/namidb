@@ -546,6 +546,16 @@ pub enum BackendError {
     Cancelled(String),
     /// Anything else.
     Other(String),
+    // 3.6 c-replica
+    /// The server is a read replica and the request writes (a write-mode
+    /// BEGIN, or a statement that writes). Nothing ran; drivers treat
+    /// `Neo.ClientError.Cluster.NotALeader` as a routing error and retry on
+    /// the writer.
+    NotALeader(String),
+    /// The server is a read replica that has not reached the version of the
+    /// bookmarks the client sent within its wait budget. Nothing ran; a
+    /// retry (here or on the writer) may succeed.
+    BookmarkTimeout(String),
 }
 
 impl BackendError {
@@ -563,6 +573,8 @@ impl BackendError {
             BackendError::Cancelled(_) => "Neo.TransientError.Transaction.Terminated",
             BackendError::ResourceLimit(_) => "Neo.ClientError.Statement.ResourceLimitExceeded",
             BackendError::Other(_) => "Neo.DatabaseError.General.UnknownError",
+            BackendError::NotALeader(_) => "Neo.ClientError.Cluster.NotALeader",
+            BackendError::BookmarkTimeout(_) => "Neo.TransientError.Transaction.BookmarkTimeout",
         }
     }
 
@@ -579,6 +591,8 @@ impl BackendError {
             | BackendError::Timeout(s)
             | BackendError::ResourceLimit(s)
             | BackendError::Cancelled(s)
+            | BackendError::NotALeader(s)
+            | BackendError::BookmarkTimeout(s)
             | BackendError::Other(s) => s,
         }
     }

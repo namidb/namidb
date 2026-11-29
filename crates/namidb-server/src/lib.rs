@@ -31,6 +31,9 @@ pub mod metrics;
 pub mod panic_log;
 pub mod recovery;
 pub mod registry;
+pub mod replica; // 3.6 c-replica
+#[cfg(test)]
+mod replica_tests; // 3.6 c-replica
 #[cfg(test)]
 mod rv_commit_tests;
 pub mod shared;
@@ -427,6 +430,10 @@ pub struct AppState {
     /// fence its successor. Weak: a view must not keep an evicted state
     /// alive.
     pub(crate) incarnation: Option<std::sync::Weak<crate::registry::NamespaceState>>,
+    /// 3.6 c-replica: `Some` when this state serves a read replica's
+    /// follower (`--role replica`): reads come from its cell and every
+    /// write is refused.
+    pub(crate) replica: Option<Arc<replica::ReplicaLink>>,
 }
 
 /// See [`AppState::backup`].
@@ -485,6 +492,7 @@ impl AppState {
             history,
             sweep: maintenance::SweepSettings::default(),
             incarnation: None,
+            replica: None,
         }
     }
 
@@ -565,6 +573,7 @@ impl AppState {
             query_gate: ns.query_gate.clone(),
             sweep: shared.registry.sweep_settings(),
             incarnation: Some(Arc::downgrade(ns)),
+            replica: ns.replica.clone(),
         }
     }
 
@@ -899,7 +908,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v0/admin/restore-points", get(admin_restore_points))
         .route("/v0/admin/queries", get(admin_queries))
         .route("/v0/admin/queries/:id/cancel", post(admin_cancel_query))
+        // 3.6 c-replica: a replica refuses every admin route that writes.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            replica::refuse_admin_single,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    // 3.6 c-replica: the published version, long-polled by replicas and
+    // routers (both roles). Outside the request cap and timeout: waiting
+    // long-polls are bounded by their own cap (`replica::head_on_cell`).
+    let replication = Router::new()
+        .route("/v0/replication/head", get(replica::head_single))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .with_state(state.clone());
 
     limit_router(
         Router::new()
@@ -907,6 +928,7 @@ pub fn build_router(state: AppState) -> Router {
             .merge(maintenance)
             .with_state(state),
     )
+    .merge(replication)
 }
 
 /// Default request-processing deadline and global in-flight cap for the HTTP
@@ -1118,10 +1140,32 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
             "/v0/admin/queries/:id/cancel",
             post(admin_cancel_query_multi_unprefixed),
         )
+        // 3.6 c-replica: a replica refuses every admin route that writes.
+        .layer(middleware::from_fn_with_state(
+            shared.clone(),
+            replica::refuse_admin_multi,
+        ))
         .layer(middleware::from_fn_with_state(
             shared.clone(),
             require_auth_multi,
         ));
+    // 3.6 c-replica: the published version, long-polled by replicas and
+    // routers (both roles). Outside the request cap and timeout: waiting
+    // long-polls are bounded by their own cap (`replica::head_on_cell`).
+    let namespace_replication = Router::new()
+        .route(
+            "/:namespace/v0/replication/head",
+            get(replica::head_multi),
+        )
+        .route(
+            "/v0/replication/head",
+            get(replica::head_multi_unprefixed),
+        )
+        .layer(middleware::from_fn_with_state(
+            shared.clone(),
+            require_auth_multi,
+        ))
+        .with_state(shared.clone());
 
     limit_router(
         Router::new()
@@ -1134,6 +1178,7 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
             .merge(namespace_maintenance)
             .with_state(shared),
     )
+    .merge(namespace_replication)
 }
 
 /// Resolve the namespace for an unprefixed request: the `X-NamiDB-Namespace`
@@ -1550,6 +1595,16 @@ pub async fn run_with_memory_limits(
                 );
             }
         }
+        // 3.6 c-replica: a replica follows its namespaces from a store that
+        // refuses every write but its retention leases.
+        let replica_settings = replica::boot_settings();
+        let store = match &replica_settings {
+            Some(settings) => {
+                info!(settings = ?settings, "serving as a read replica");
+                replica::replica_store(store)
+            }
+            None => store,
+        };
         let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), config.slow_query_threshold);
         let maintenance = registry::MaintenanceConfig {
             flush_interval: config.flush_interval,
@@ -1571,6 +1626,10 @@ pub async fn run_with_memory_limits(
             metrics.clone(),
             maintenance,
         );
+        let registry = match replica_settings {
+            Some(settings) => registry.with_replica(Arc::new(settings)),
+            None => registry,
+        };
         let registry = Arc::new(registry);
         let shared = SharedAppState::new_with_memory(
             registry,
@@ -1669,10 +1728,31 @@ pub async fn run_with_memory_limits(
         .backup_target_uri
         .clone()
         .map(|prefix| (store.clone(), paths.clone(), prefix));
-    // 3.6 c-t2b: dead resumable-build jobs, swept in the background.
+    // 3.6 c-replica: a replica follows the namespace (never claims or
+    // creates it) from a store that refuses every write but its lease.
+    let replica_link = match replica::boot_settings() {
+        Some(settings) => {
+            info!(settings = ?settings, "serving as a read replica");
+            let store = replica::replica_store(store.clone());
+            Some((
+                replica::open_link(store.clone(), paths.clone(), Arc::new(settings)).await?,
+                store,
+            ))
+        }
+        None => None,
+    };
+    // 3.6 c-t2b: dead resumable-build jobs, swept in the background (on the
+    // primary only: a replica's store refuses the sweep's deletes).
     let build_sweep_store = ManifestStore::new(store.clone(), paths.clone());
-    let writer = WriterSession::open(store, paths).await?;
-    build_sweep::spawn_open_sweep(build_sweep_store, namespace.clone(), None);
+    let writer = match &replica_link {
+        Some((link, store)) => replica::detached_writer(store.clone(), paths, link)?,
+        None => {
+            let writer = WriterSession::open(store, paths).await?;
+            build_sweep::spawn_open_sweep(build_sweep_store, namespace.clone(), None);
+            writer
+        }
+    };
+    let replica_link = replica_link.map(|(link, _)| link);
 
     let state = AppState::new(writer, None, namespace)
         .with_auth(auth)
@@ -1697,6 +1777,10 @@ pub async fn run_with_memory_limits(
             delete: config.sweep_delete,
         })
         .with_group_commit(config.group_commit_window);
+    let state = match &replica_link {
+        Some(link) => replica::into_replica_state(state, Arc::clone(link)),
+        None => state,
+    };
     if state.group_commit.is_some() {
         info!(
             window_ms = config.group_commit_window.as_millis() as u64,
@@ -1704,6 +1788,8 @@ pub async fn run_with_memory_limits(
         );
         state.spawn_group_committer();
     }
+    // 3.6 c-replica: no backups from a replica.
+    let backup_handles = backup_handles.filter(|_| replica_link.is_none());
     let state = match backup_handles {
         Some((backup_store, backup_paths, prefix)) => {
             info!(prefix = %prefix, "admin backup endpoint enabled");
@@ -1716,7 +1802,14 @@ pub async fn run_with_memory_limits(
     single_tenant_warm::spawn(Arc::clone(&state.snapshot), state.namespace.clone());
 
     // Periodic flush task — keeps the WAL bounded and L0 SSTs current.
-    if config.flush_interval > Duration::ZERO {
+    // 3.6 c-replica: a replica runs no maintenance; it follows instead.
+    if let Some(link) = &replica_link {
+        drop(replica::spawn_follow_loop(
+            Arc::clone(link),
+            shutdown_rx.clone(),
+        ));
+    }
+    if replica_link.is_none() && config.flush_interval > Duration::ZERO {
         let state_for_flush = state.clone();
         let interval = config.flush_interval;
         // Reactive compaction trigger (RFC-027 P5): when a flush leaves a
@@ -1983,7 +2076,7 @@ pub async fn run_with_memory_limits(
     // reads the committed manifest itself); the retention horizon (RFC-027)
     // is what keeps it from deleting a body a slow reader's pinned snapshot
     // still references, so it is safe to enable by default.
-    if config.compaction_interval > Duration::ZERO {
+    if replica_link.is_none() && config.compaction_interval > Duration::ZERO {
         let state_for_maint = state.clone();
         let interval = config.compaction_interval;
         let sweep = state.sweep;
@@ -2151,6 +2244,10 @@ pub async fn run_with_memory_limits(
     let bolt_drain_rx = shutdown_rx.clone();
     let served = serve_http(app, config, tls_config, shutdown_rx).await;
     await_bolt_drain(bolt_task, &bolt_drain_rx).await;
+    // 3.6 c-replica: let the primary's sweep move on at once.
+    if let Some(link) = &replica_link {
+        link.release().await;
+    }
     served
 }
 
@@ -2471,7 +2568,11 @@ struct ErrorBody {
 /// namespace in a storage format this build cannot open, which is a 409 with
 /// `code: "unsupported_storage_format"` because retrying will not help.
 fn namespace_open_error(e: crate::registry::RegistryError) -> Response {
-    if matches!(e, crate::registry::RegistryError::UnsupportedFormat(_)) {
+    if matches!(
+        e,
+        crate::registry::RegistryError::UnsupportedFormat(_)
+            | crate::registry::RegistryError::NotFound(_)
+    ) {
         return e.into_response();
     }
     (
@@ -3908,6 +4009,10 @@ fn persistence_degraded_response(reason: &str) -> Response {
 /// rejected writes never pin a concurrency slot waiting on the mutex.
 /// Reads are never gated on this.
 fn write_intake_rejection(health: &recovery::WriterHealth) -> Option<Response> {
+    // 3.6 c-replica: a replica has no writer.
+    if health.is_read_replica() {
+        return Some(replica::Refusal::NotPrimary.into_response());
+    }
     health
         .persistence_degraded_reason()
         .map(|reason| persistence_degraded_response(&reason))
@@ -4050,6 +4155,10 @@ async fn livez() -> impl IntoResponse {
 /// reopen has not yet landed turns the probe 503 so writes are not routed
 /// to a server that can only fail them.
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    // 3.6 c-replica: readiness of a replica is its bounded staleness.
+    if let Some(link) = &state.replica {
+        return replica::health_response(link, &state.memory).await;
+    }
     let _ = state.memory.sample();
     let owned = state.snapshot.load();
     let m = &owned.manifest().manifest;
@@ -5265,7 +5374,14 @@ async fn cypher(
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
     // 3.6 p2: a primary is at its own head; the token is only counted.
-    version_token::observe_min_version(&headers, || state.snapshot.manifest_version());
+    // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
+    if let Some(link) = &state.replica {
+        if let Err(refusal) = link.admit_http(&headers).await {
+            return refusal.into_response();
+        }
+    } else {
+        version_token::observe_min_version(&headers, || state.snapshot.manifest_version());
+    }
     // 3.6 fcy: one `query`, or a `statements` list run in order.
     match envelope.split() {
         Ok(multi_statement::Requests::One(req)) => cypher_one(&state, &principal, req).await,
@@ -5297,7 +5413,10 @@ async fn cypher_one(state: &AppState, principal: &Principal, req: CypherRequest)
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
     // Read after the statement finished: at or above the version a write
     // committed or a read served.
-    version_token::stamp_version(obs.response, state.snapshot.manifest_version())
+    replica::stamp(
+        version_token::stamp_version(obs.response, state.snapshot.manifest_version()),
+        state.replica.as_ref(),
+    )
 }
 
 /// Outcome of the shielded write section.
@@ -5580,6 +5699,17 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         }
     };
 
+    // 3.6 c-replica: a read replica refuses schema DDL and batched write
+    // transactions before anything runs.
+    if state.replica.is_some() && replica::refuses_before_plan(&parsed) {
+        return ObservedQuery {
+            kind: Some(QueryKind::Write),
+            ok: false,
+            elapsed: started.elapsed(),
+            response: replica::Refusal::NotPrimary.into_response(),
+        };
+    }
+
     // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(cvi) = parsed.as_create_vector_index() {
@@ -5784,6 +5914,15 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     }
 
     if plan.contains_write() {
+        // 3.6 c-replica: a read replica has no writer.
+        if state.replica.is_some() {
+            return ObservedQuery {
+                kind: Some(QueryKind::Write),
+                ok: false,
+                elapsed: started.elapsed(),
+                response: replica::Refusal::NotPrimary.into_response(),
+            };
+        }
         // A read-only token may not write. Reject before taking the writer
         // lock so a forbidden write costs nothing.
         if !principal.allows_write() {
@@ -7457,6 +7596,10 @@ async fn dispatch_health_multi(shared: &SharedAppState, namespace: String) -> Re
     }
     match shared.registry.get_or_open(&namespace).await {
         Ok(ns_state) => {
+            // 3.6 c-replica: readiness of a replica is its bounded staleness.
+            if let Some(link) = &ns_state.replica {
+                return replica::health_response(link, &shared.memory).await;
+            }
             // Opening/recovery can itself move RSS over the limit. Refresh the
             // gauge so readiness reports that immediately.
             let _ = shared.memory.sample();
@@ -7532,7 +7675,14 @@ async fn dispatch_cypher_multi(
         Err(e) => return namespace_open_error(e),
     };
     // 3.6 p2: a primary is at its own head; the token is only counted.
-    version_token::observe_min_version(headers, || ns_state.snapshot.manifest_version());
+    // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
+    if let Some(link) = &ns_state.replica {
+        if let Err(refusal) = link.admit_http(headers).await {
+            return refusal.into_response();
+        }
+    } else {
+        version_token::observe_min_version(headers, || ns_state.snapshot.manifest_version());
+    }
 
     let registered = shared
         .metrics
@@ -7547,7 +7697,10 @@ async fn dispatch_cypher_multi(
     shared
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
-    version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version())
+    replica::stamp(
+        version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version()),
+        ns_state.replica.as_ref(),
+    )
 }
 
 /// Multi-tenant twin of [`WriteSection`].
@@ -7910,6 +8063,17 @@ async fn run_cypher_multi(
         }
     };
 
+    // 3.6 c-replica: a read replica refuses schema DDL and batched write
+    // transactions before anything runs.
+    if ns_state.replica.is_some() && replica::refuses_before_plan(&parsed) {
+        return ObservedQuery {
+            kind: Some(QueryKind::Write),
+            ok: false,
+            elapsed: started.elapsed(),
+            response: replica::Refusal::NotPrimary.into_response(),
+        };
+    }
+
     // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(cvi) = parsed.as_create_vector_index() {
@@ -8125,6 +8289,15 @@ async fn run_cypher_multi(
     }
 
     if plan.contains_write() {
+        // 3.6 c-replica: a read replica has no writer.
+        if ns_state.replica.is_some() {
+            return ObservedQuery {
+                kind: Some(QueryKind::Write),
+                ok: false,
+                elapsed: started.elapsed(),
+                response: replica::Refusal::NotPrimary.into_response(),
+            };
+        }
         // A read-only token may not write.
         if !principal.allows_write() {
             return ObservedQuery {

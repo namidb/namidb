@@ -83,9 +83,24 @@ pub struct WriterHealth {
     /// carry `Error::Fenced`, so without the latch they would reopen and
     /// fence the new owner after all.
     yielded: std::sync::atomic::AtomicBool,
+    // 3.6 c-replica
+    /// The namespace is served by a read replica: there is no writer, and
+    /// every write intake answers "not the primary".
+    read_replica: std::sync::atomic::AtomicBool,
 }
 
 impl WriterHealth {
+    // 3.6 c-replica
+    pub(crate) fn mark_read_replica(&self) {
+        self.read_replica
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether this namespace is served by a read replica.
+    pub fn is_read_replica(&self) -> bool {
+        self.read_replica.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }

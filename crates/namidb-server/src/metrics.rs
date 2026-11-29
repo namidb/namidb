@@ -1408,6 +1408,8 @@ impl Metrics {
         render_build_open_sweep(&mut out);
         // 3.6 c-call
         render_procedure_writes(&mut out);
+        // 3.6 c-replica
+        crate::replica::render_metrics(&mut out);
         out
     }
 }

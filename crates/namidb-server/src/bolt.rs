@@ -936,6 +936,25 @@ impl ServerBackend {
                 };
             }
         };
+        // 3.6 c-replica: a read replica refuses schema DDL and batched write
+        // transactions before anything runs, and admits reads against its
+        // staleness bound.
+        if let Some(link) = &self.state.replica {
+            if crate::replica::refuses_before_plan(&parsed) {
+                return RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed: started.elapsed(),
+                    result: Err(crate::replica::Refusal::NotPrimary.into_bolt()),
+                };
+            }
+            if let Err(refusal) = link.admit(None).await {
+                return RunObservation {
+                    kind: Some(QueryKind::Read),
+                    elapsed: started.elapsed(),
+                    result: Err(refusal.into_bolt()),
+                };
+            }
+        }
         // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch.
         if let Some(prepared) = crate::in_transactions::prepare(&parsed, &params) {
             return self
@@ -1080,6 +1099,14 @@ impl ServerBackend {
         }
 
         if plan.contains_write() {
+            // 3.6 c-replica: a read replica has no writer.
+            if self.state.replica.is_some() {
+                return RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed: started.elapsed(),
+                    result: Err(crate::replica::Refusal::NotPrimary.into_bolt()),
+                };
+            }
             // A read-only token may not write — reject before the writer lock.
             if let Some(err) = self.write_forbidden() {
                 return RunObservation {
@@ -2296,6 +2323,14 @@ impl Backend for ServerBackend {
     }
 
     async fn begin_tx(&self) -> std::result::Result<(), BackendError> {
+        // 3.6 c-replica: a write-mode transaction needs the writer, which a
+        // read replica does not have (unless told to serve it as a read).
+        if let Some(link) = &self.state.replica {
+            if link.settings.write_begin_as_read {
+                return self.begin_tx_on_mode(None, true).await;
+            }
+            return Err(crate::replica::Refusal::NotPrimary.into_bolt());
+        }
         let mut slot = self.tx.lock().await;
         if slot.is_some() {
             return Err(BackendError::Other("a transaction is already open".into()));
@@ -2367,6 +2402,13 @@ impl Backend for ServerBackend {
         }
         if let Err(pressure) = self.state.memory.admit_query().await {
             return Err(memory_pressure_error(pressure));
+        }
+        // 3.6 c-replica: the transaction reads one snapshot; it must be
+        // within the staleness bound when it is taken.
+        if let Some(link) = &self.state.replica {
+            if let Err(refusal) = link.admit(None).await {
+                return Err(refusal.into_bolt());
+            }
         }
         *slot = Some(TxState::Read {
             snapshot: self.state.snapshot.load(),
@@ -2488,6 +2530,14 @@ impl Backend for ServerBackend {
         _db: Option<&str>,
         bookmarks: &[namidb_bolt::Bookmark],
     ) -> std::result::Result<(), BackendError> {
+        // 3.6 c-replica: a replica waits (bounded) for the bookmarked
+        // version.
+        if let Some(link) = &self.state.replica {
+            return link
+                .admit_bookmarks(bookmarks)
+                .await
+                .map_err(crate::replica::Refusal::into_bolt);
+        }
         crate::version_token::observe_bookmarks(
             &self.state.namespace,
             bookmarks,
@@ -2935,6 +2985,11 @@ impl Backend for MultiTenantBackend {
         db: Option<&str>,
         bookmarks: &[namidb_bolt::Bookmark],
     ) -> std::result::Result<(), BackendError> {
+        // 3.6 c-replica: a replica waits in the namespace's delegate.
+        if self.shared.registry.replica_settings().is_some() {
+            let delegate = self.delegate_for(db).await?;
+            return delegate.await_version(None, bookmarks).await;
+        }
         // A primary never waits; the namespace is not opened just to count.
         let namespace = db.unwrap_or(self.shared.default_namespace.as_str());
         crate::version_token::observe_bookmarks(namespace, bookmarks, None);

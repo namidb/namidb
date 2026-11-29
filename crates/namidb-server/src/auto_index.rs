@@ -119,7 +119,8 @@ pub(crate) fn enabled() -> bool {
 /// Queue the statement's unindexed filter properties of `state`'s namespace.
 /// Cheap and non-blocking; the build runs on a background task.
 pub(crate) fn offer(state: &Target, hints: Vec<(String, String)>) {
-    if hints.is_empty() || !enabled() {
+    // 3.6 c-replica: a read replica builds no index (it has no writer).
+    if hints.is_empty() || !enabled() || state.writer_health.is_read_replica() {
         return;
     }
     let mut queue = queue().lock().unwrap_or_else(|e| e.into_inner());

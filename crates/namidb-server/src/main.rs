@@ -468,6 +468,38 @@ struct Cli {
     /// deploy or a failover does not turn into two nodes fencing each other.
     #[arg(long, env = "NAMIDB_FENCE_POLICY", default_value = "steal")]
     fence_policy: namidb_server::recovery::FencePolicy,
+
+    /// 3.6: `primary` (the default) claims and writes its namespaces.
+    /// `replica` follows namespaces a primary writes on the same store and
+    /// serves their reads over HTTP and Bolt: it never claims, creates or
+    /// writes a namespace (writes answer 421 `not_primary` / Bolt
+    /// `NotALeader`) and runs no flush, compaction or sweep.
+    #[arg(long, env = "NAMIDB_ROLE", default_value = "primary")]
+    role: namidb_server::replica::Role,
+
+    /// Replica: head poll interval of a namespace being read
+    /// (`NAMIDB_REPLICA_POLL_INTERVAL`, default 500ms).
+    #[arg(long, value_parser = humantime::parse_duration)]
+    replica_poll_interval: Option<Duration>,
+
+    /// Replica: longest time since the head was confirmed that a read is
+    /// served without refreshing first; past it, and when the refresh fails,
+    /// reads answer 503 `replica_stale` (`NAMIDB_REPLICA_MAX_STALENESS`,
+    /// default 5s).
+    #[arg(long, value_parser = humantime::parse_duration)]
+    replica_max_staleness: Option<Duration>,
+
+    /// Replica: longest wait for an `X-NamiDB-Min-Version` or bookmarked
+    /// version before 503 `replica_behind` (`NAMIDB_REPLICA_MIN_VERSION_WAIT`,
+    /// default 2s).
+    #[arg(long, value_parser = humantime::parse_duration)]
+    replica_min_version_wait: Option<Duration>,
+
+    /// Replica: base URL of the primary whose `GET /v0/replication/head` is
+    /// long-polled instead of polling the store
+    /// (`NAMIDB_REPLICA_PRIMARY_URL`; token in `NAMIDB_REPLICA_PRIMARY_TOKEN`).
+    #[arg(long)]
+    replica_primary_url: Option<String>,
 }
 
 /// mimalloc as the process allocator.
@@ -509,6 +541,25 @@ fn main() -> anyhow::Result<()> {
     namidb_server::panic_log::install_from_env();
 
     let cli = Cli::parse();
+    // 3.6 c-replica
+    {
+        let mut settings = namidb_server::replica::ReplicaSettings::from_env();
+        if let Some(d) = cli.replica_poll_interval.filter(|d| !d.is_zero()) {
+            settings.poll_interval = d;
+        }
+        if let Some(d) = cli.replica_max_staleness.filter(|d| !d.is_zero()) {
+            settings.max_staleness = d;
+        }
+        if let Some(d) = cli.replica_min_version_wait {
+            settings.min_version_wait = d;
+        }
+        if let Some(url) = cli.replica_primary_url.as_deref().map(str::trim) {
+            if !url.is_empty() {
+                settings.primary_url = Some(url.trim_end_matches('/').to_string());
+            }
+        }
+        namidb_server::replica::configure(cli.role, settings);
+    }
     let config = namidb_server::Config {
         store_uri: cli.store,
         listen: cli.listen,

@@ -607,6 +607,10 @@ pub(crate) struct SegmentApplied {
     pub max_lsn: u64,
     /// Every applied record carried a higher LSN than the one before it.
     pub ascending: bool,
+    // 3.6 c-replica
+    /// Applied records that wrote a node (the rest wrote edges). A follower
+    /// carries its node read caches across a step that wrote none.
+    pub node_records: usize,
 }
 
 /// Replay one WAL segment body into `memtable`, skipping records at or below
@@ -661,6 +665,9 @@ pub(crate) fn apply_segment(
             applied.ascending = false;
         }
         applied.first_lsn.get_or_insert(lsn);
+        if matches!(key, crate::memtable::MemKey::Node { .. }) {
+            applied.node_records += 1;
+        }
         memtable.apply(key, lsn, op);
         applied.max_lsn = applied.max_lsn.max(lsn);
         applied.records += 1;
