@@ -91,6 +91,40 @@ pub struct EdgeTypeStats {
     pub dst_label: Option<String>,
 }
 
+/// `NAMIDB_REL_INDEX_PLAN_BUILDING=1`: plan the relationship-index seek
+/// while the index is still building (3.6.0-rc1). Off by default: a
+/// building index declines every lookup, and the seek's fallback (every
+/// relationship of the type, then one anchored expand per endpoint) timed
+/// out where the plain scan plan answered in seconds.
+fn plan_building_rel_index() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("NAMIDB_REL_INDEX_PLAN_BUILDING").as_deref(),
+            Ok("1" | "true" | "on")
+        )
+    })
+}
+
+/// Whether the relationship index on `(edge_type, property)` can answer: every
+/// forward edge SST of the type carries its sidecar (the condition
+/// `relationship_index_candidates` declines on), or the building plan is
+/// allowed.
+fn relationship_index_plannable(m: &Manifest, edge_type: &str, property: &str) -> bool {
+    if plan_building_rel_index() {
+        return true;
+    }
+    let wanted = namidb_storage::rel_index::descriptor_property(property);
+    m.ssts
+        .iter()
+        .filter(|desc| desc.kind == SstKind::EdgesFwd && desc.scope == edge_type)
+        .all(|desc| {
+            desc.equality_property_indices
+                .iter()
+                .any(|index| index.property == wanted)
+        })
+}
+
 impl StatsCatalog {
     /// Empty catalog — used when there is no Manifest yet (CLI ephemeral
     /// runs, unit tests).
@@ -304,6 +338,7 @@ impl StatsCatalog {
             relationship_indexes: m
                 .relationship_indexes
                 .iter()
+                .filter(|index| relationship_index_plannable(m, &index.edge_type, &index.property))
                 .map(|index| (index.edge_type.clone(), index.property.clone()))
                 .collect(),
         }
