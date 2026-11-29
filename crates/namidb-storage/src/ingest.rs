@@ -1924,6 +1924,42 @@ impl WriterSession {
         self.staged_memtable = rebuilt;
         self.unique_index.rollback_request();
         self.pending_types.rollback_to(mark.records);
+        self.retain_surviving_parallel_types();
+    }
+
+    /// 3.6 fedge: after staged rows were dropped (a request rollback, a
+    /// discard after a seal), keep pending only the parallel edge types a
+    /// surviving staged payload still writes a parallel row for. A dropped
+    /// parallel row left flagged would make the next unrelated commit mark
+    /// its type in the manifest and raise the format stamp, so the previous
+    /// release could no longer open a store that holds no parallel row.
+    /// `NAMIDB_ROLLBACK_PARALLEL_TYPES=0` keeps every flag (the earlier 3.6
+    /// behaviour). Free when nothing is pending; otherwise decodes only the
+    /// surviving edge payloads of the pending types.
+    pub(crate) fn retain_surviving_parallel_types(&mut self) {
+        if self.pending_parallel_types.is_empty()
+            || std::env::var("NAMIDB_ROLLBACK_PARALLEL_TYPES").is_ok_and(|v| v.trim() == "0")
+        {
+            return;
+        }
+        let mut surviving = BTreeSet::new();
+        for (key, _, op) in &self.pending_payloads {
+            let (MemKey::Edge { edge_type, .. }, MemOp::Upsert(payload)) = (key, op) else {
+                continue;
+            };
+            if surviving.contains(edge_type) || !self.pending_parallel_types.contains(edge_type) {
+                continue;
+            }
+            let parallel = match EdgeWriteRecord::decode(payload) {
+                Ok(record) => crate::parallel_edges::is_parallel_properties(&record.properties),
+                // Undecodable: keep the flag (over-flagging is safe).
+                Err(_) => true,
+            };
+            if parallel {
+                surviving.insert(edge_type.clone());
+            }
+        }
+        self.pending_parallel_types = surviving;
     }
 
     /// Highest staged (not yet durable) LSN — the group-commit waiter
