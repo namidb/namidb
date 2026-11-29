@@ -5,6 +5,8 @@
 //! Every test takes `ENV_LOCK`: some toggle process-wide knobs. Tests that
 //! create parallel relationships opt in with `NAMIDB_PARALLEL_EDGES=1`.
 
+#![allow(clippy::await_holding_lock)] // ENV_LOCK serialises the knob-toggling tests.
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
