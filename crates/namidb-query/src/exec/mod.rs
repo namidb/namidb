@@ -21,6 +21,8 @@ pub mod math_fns;
 pub mod memory;
 pub mod path_count;
 pub mod pipeline;
+// 3.6 c-v2
+pub mod parallel_legs;
 // 3.6 fpl
 pub(crate) mod correlated_probe;
 pub mod plan_routes;

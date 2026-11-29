@@ -292,15 +292,20 @@ pub enum TextFallback {
     /// Not a scan: the candidate cap was reached and the filter's members
     /// (a small share of the label) were scored exactly instead.
     MemberScored = 4,
+    /// Not a scan (3.6 c-v2): the index ranked only the filter's members
+    /// (each segment's postings masked to them), before or instead of the
+    /// widening rounds.
+    MemberMask = 5,
 }
 
 impl TextFallback {
-    pub const ALL: [TextFallback; 5] = [
+    pub const ALL: [TextFallback; 6] = [
         TextFallback::CandidateCap,
         TextFallback::MissingNode,
         TextFallback::Building,
         TextFallback::NoIndex,
         TextFallback::MemberScored,
+        TextFallback::MemberMask,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -310,6 +315,7 @@ impl TextFallback {
             TextFallback::Building => "building",
             TextFallback::NoIndex => "no_index",
             TextFallback::MemberScored => "member_scored",
+            TextFallback::MemberMask => "member_mask",
         }
     }
 }
@@ -317,7 +323,7 @@ impl TextFallback {
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static ROUTES: [AtomicU64; 10] = [ZERO; 10];
-static TEXT_FALLBACKS: [AtomicU64; 5] = [ZERO; 5];
+static TEXT_FALLBACKS: [AtomicU64; 6] = [ZERO; 6];
 static FILTERED_STATEMENTS: AtomicU64 = AtomicU64::new(0);
 static FILTERED_ROUNDS: AtomicU64 = AtomicU64::new(0);
 static HYDRATE_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -329,7 +335,7 @@ thread_local! {
     static THREAD_ROUNDS: Cell<u64> = const { Cell::new(0) };
     static THREAD_HYDRATE_CALLS: Cell<u64> = const { Cell::new(0) };
     static THREAD_HYDRATE_IDS: Cell<u64> = const { Cell::new(0) };
-    static THREAD_TEXT_FALLBACKS: [Cell<u64>; 5] = const { [const { Cell::new(0) }; 5] };
+    static THREAD_TEXT_FALLBACKS: [Cell<u64>; 6] = const { [const { Cell::new(0) }; 6] };
     static THREAD_INDEX_FETCH: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -382,7 +388,7 @@ pub(crate) fn record_text_fallback(reason: TextFallback) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VectorRouteCounters {
     routes: [u64; 10],
-    text_fallbacks: [u64; 5],
+    text_fallbacks: [u64; 6],
     /// Filtered vector statements that recorded a route.
     pub filtered_statements: u64,
     /// Index probes those statements made.
@@ -429,7 +435,7 @@ pub fn counters() -> VectorRouteCounters {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadRouteCounts {
     routes: [u64; 10],
-    text_fallbacks: [u64; 5],
+    text_fallbacks: [u64; 6],
     /// Index probes made by filtered statements.
     pub rounds: u64,
     /// `batch_lookup_nodes` calls made to hydrate or re-score index hits.
