@@ -1090,6 +1090,21 @@ fn new_property_cache(options: &FollowerOptions, version: u64) -> Option<Arc<Pro
         .then(|| Arc::new(PropertyIndexCache::for_follower_version(version)))
 }
 
+/// `NAMIDB_FOLLOWER_PARALLEL_META_KEYS_ONLY` (default on, 3.6 cf-edges):
+/// `0` compares `parallel_edge_meta` in full when deciding whether a
+/// replica carries its caches (the earlier behaviour).
+pub const FOLLOWER_PARALLEL_META_KEYS_ONLY_ENV: &str = "NAMIDB_FOLLOWER_PARALLEL_META_KEYS_ONLY";
+
+fn same_parallel_meta(
+    prev: &std::collections::BTreeMap<String, crate::parallel_meta::ParallelEdgeMeta>,
+    next: &std::collections::BTreeMap<String, crate::parallel_meta::ParallelEdgeMeta>,
+) -> bool {
+    if crate::background::env_flag_off(FOLLOWER_PARALLEL_META_KEYS_ONLY_ENV) {
+        return prev == next;
+    }
+    prev.len() == next.len() && prev.keys().eq(next.keys())
+}
+
 // 3.6 c-replica (D)
 /// Whether the read caches of `prev` stay exact for `next`: the step from
 /// one to the other wrote no node and changed no schema, label or index
@@ -1128,8 +1143,9 @@ fn carries_node_caches(
         search_lsm,
         storage_format,
         parallel_edge_types,
-        // 3.6 c-edges metadata: compared like the rest (conservative: a
-        // commit that moves it rebuilds the caches, as before carrying).
+        // 3.6 c-edges metadata. 3.6 cf-edges (PE-7): by key set only;
+        // `last_seq` moves on every commit that writes a parallel row and
+        // only gates the unflag, never a cached node value.
         parallel_edge_meta,
         relationship_indexes,
     } = &prev.manifest.manifest;
@@ -1142,7 +1158,7 @@ fn carries_node_caches(
         && *search_lsm == n.search_lsm
         && *storage_format == n.storage_format
         && *parallel_edge_types == n.parallel_edge_types
-        && *parallel_edge_meta == n.parallel_edge_meta
+        && same_parallel_meta(parallel_edge_meta, &n.parallel_edge_meta)
         && *relationship_indexes == n.relationship_indexes;
     if !same_metadata {
         return false;
