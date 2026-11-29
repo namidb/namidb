@@ -1142,7 +1142,7 @@ fn carries_node_caches(
         && *search_lsm == n.search_lsm
         && *storage_format == n.storage_format
         && *parallel_edge_types == n.parallel_edge_types
-        && *parallel_edge_meta == n.parallel_edge_meta
+        && crate::parallel_meta::same_maintained_types(parallel_edge_meta, &n.parallel_edge_meta)
         && *relationship_indexes == n.relationship_indexes;
     if !same_metadata {
         return false;

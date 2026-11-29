@@ -145,6 +145,11 @@ pub use ingest::{
     staging_during_commit_total_cap_bytes, unique_point_seed_any_type_enabled,
     unique_point_seed_any_type_stats,
 };
+// 3.6 cf-writes: staging-cap test hook and counters.
+pub use ingest::{
+    flush_parallel_seq_tolerated, set_staging_during_commit_total_cap_for_tests,
+    staging_request_exemptions,
+};
 // 3.6 c-edges: relationship rows read and staged once per write operator.
 pub use ingest::{
     edge_row_batch_enabled, edge_row_global_stats, edge_row_settle_stats, EdgeRowPreload,

@@ -102,6 +102,8 @@ pub use pipeline::{
     staging_backlog_refusals, staging_during_commit_cap_bytes,
     staging_during_commit_total_cap_bytes,
 };
+// 3.6 cf-writes
+pub use pipeline::{set_staging_during_commit_total_cap_for_tests, staging_request_exemptions};
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
 mod edge_rows;
 pub use edge_rows::{
@@ -1954,6 +1956,7 @@ impl WriterSession {
         // a request that failed; they are never staged.
         self.abandon_unfinished_edge_rows();
         self.unique_index.begin_request();
+        self.note_staged_request_begin(); // 3.6 cf-writes
         StageMark {
             records: self.pending.records.len(),
             payloads: self.pending_payloads.len(),
@@ -1967,6 +1970,7 @@ impl WriterSession {
     /// still restores committed state.
     pub fn commit_staged_request(&mut self) {
         self.unique_index.merge_request();
+        self.note_staged_request_end(false); // 3.6 cf-writes
     }
 
     /// Roll back everything staged since `mark`, leaving earlier requests'
@@ -2002,6 +2006,8 @@ impl WriterSession {
         // 3.6 review: the rolled-back rows' parallel types must not reach
         // the next commit's manifest (format stamp, fast-path reroute).
         self.recount_parallel_staging(true);
+        // 3.6 cf-writes (WP-2): its bytes are no longer staged.
+        self.note_staged_request_end(true);
     }
 
     /// Recompute [`Self::pending_parallel_bytes`] (and, with `retype`,
@@ -4686,10 +4692,57 @@ fn flush_basis_unchanged(base: &Manifest, current: &Manifest) -> Result<bool> {
             ] {
                 object.remove(volatile);
             }
+            strip_parallel_seq(object);
         }
         Ok(value)
     }
-    Ok(stable(base)? == stable(current)?)
+    let unchanged = stable(base)? == stable(current)?;
+    note_parallel_seq_tolerated(unchanged, base, current);
+    Ok(unchanged)
+}
+
+/// 3.6 cf-writes (WP-3): `NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ` (default
+/// on): an off-lock flush (and its rebase onto a compaction) ignores a
+/// change of `parallel_edge_meta` that only moved a type's `last_seq`, which
+/// every commit writing a parallel relationship of a maintained type does.
+/// The flush took nothing from `last_seq` (only which types are maintained,
+/// still compared), and its install builds on the current manifest, which
+/// keeps the newer value. `0` supersedes the flush on any change (3.6
+/// pre-fix: under steady parallel writes every off-lock flush was thrown
+/// away and redone under the writer lock).
+fn flush_tolerates_parallel_seq() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::background::env_flag_off("NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ")
+    })
+}
+
+/// Off-lock flush installs whose basis differed only in `last_seq`.
+static FLUSH_PARALLEL_SEQ_TOLERATED: AtomicU64 = AtomicU64::new(0);
+
+/// 3.6 cf-writes: background-flush basis checks that passed although a
+/// commit moved a parallel relationship type's `last_seq` meanwhile.
+pub fn flush_parallel_seq_tolerated() -> u64 {
+    FLUSH_PARALLEL_SEQ_TOLERATED.load(Ordering::Relaxed)
+}
+
+/// Keep only the key set of `parallel_edge_meta` (see
+/// [`flush_tolerates_parallel_seq`]).
+fn strip_parallel_seq(object: &mut serde_json::Map<String, serde_json::Value>) {
+    if !flush_tolerates_parallel_seq() {
+        return;
+    }
+    if let Some(serde_json::Value::Object(meta)) = object.get_mut("parallel_edge_meta") {
+        for entry in meta.values_mut() {
+            *entry = serde_json::Value::Null;
+        }
+    }
+}
+
+fn note_parallel_seq_tolerated(passed: bool, base: &Manifest, current: &Manifest) {
+    if passed && base.parallel_edge_meta != current.parallel_edge_meta {
+        FLUSH_PARALLEL_SEQ_TOLERATED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// `true` when `current` differs from `base` only in what a compaction
@@ -4712,6 +4765,7 @@ fn only_compaction_changed(base: &Manifest, current: &Manifest) -> Result<bool> 
             ] {
                 object.remove(volatile);
             }
+            strip_parallel_seq(object); // 3.6 cf-writes (WP-3)
         }
         Ok(value)
     }
@@ -4721,7 +4775,9 @@ fn only_compaction_changed(base: &Manifest, current: &Manifest) -> Result<bool> 
     if max_lsn(current) > max_lsn(base) {
         return Ok(false);
     }
-    Ok(stable(base)? == stable(current)?)
+    let unchanged = stable(base)? == stable(current)?;
+    note_parallel_seq_tolerated(unchanged, base, current);
+    Ok(unchanged)
 }
 
 /// An off-lock flush cut by [`WriterSession::begin_background_flush`].

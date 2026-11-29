@@ -135,6 +135,10 @@ pub fn staging_backlog_refusals() -> u64 {
 /// (default 1 GiB; `0` = no process-wide bound): what every writer of the
 /// process together stages behind commits in flight.
 pub fn staging_during_commit_total_cap_bytes() -> usize {
+    let forced = STAGING_TOTAL_CAP_OVERRIDE.load(Ordering::Relaxed);
+    if forced != usize::MAX {
+        return forced;
+    }
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES")
@@ -153,19 +157,97 @@ pub fn staged_during_commit_bytes() -> usize {
     STAGED_BEHIND_TOTAL.load(Ordering::Relaxed)
 }
 
+static STAGING_TOTAL_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Tests: force [`staging_during_commit_total_cap_bytes`] (`None` = the
+/// knob).
+#[doc(hidden)]
+pub fn set_staging_during_commit_total_cap_for_tests(cap: Option<usize>) {
+    STAGING_TOTAL_CAP_OVERRIDE.store(cap.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+/// 3.6 cf-writes: writers holding a non-zero [`StagedBehind`] (the fair
+/// share of [`staging_during_commit_total_cap_bytes`] divides by it).
+static STAGERS_BEHIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 3.6 cf-writes (WP-1): `NAMIDB_STAGED_DURING_COMMIT_REQUEST_EXEMPT`
+/// (default on): once a statement (a staged request) is admitted behind an
+/// in-flight commit, or nothing is staged ahead of it, its own rows are not
+/// refused by the staging caps: the in-flight commit cannot settle while
+/// the statement holds the writer, so refusing it midway refused it on every
+/// retry. The caps still refuse a statement that starts behind a backlog.
+/// `0` counts the statement's own rows (3.6 pre-fix).
+fn request_exempt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::background::env_flag_off("NAMIDB_STAGED_DURING_COMMIT_REQUEST_EXEMPT")
+    })
+}
+
+/// 3.6 cf-writes (WP-2): `NAMIDB_STAGED_DURING_COMMIT_ROLLBACK_RELEASE`
+/// (default on): a rolled-back statement's bytes leave the staging counters
+/// with its rows. `0` keeps them counted until the next seal (3.6 pre-fix).
+fn rollback_releases() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::background::env_flag_off("NAMIDB_STAGED_DURING_COMMIT_ROLLBACK_RELEASE")
+    })
+}
+
+/// 3.6 cf-writes (WP-2): `NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE` (default
+/// on): the process-wide cap refuses only a writer whose own staged bytes
+/// are over its share of it (the cap divided by the writers staging behind
+/// a commit), so a writer that staged little is never refused for others'
+/// backlog. `0` refuses any writer once the process total is over the cap
+/// (3.6 pre-fix).
+fn process_fair_share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::background::env_flag_off("NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE")
+    })
+}
+
+/// Statements admitted past the staging caps by [`request_exempt`].
+static STAGING_REQUEST_EXEMPTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// 3.6 cf-writes: staged requests that took what is staged behind an
+/// in-flight commit past `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` because
+/// they were already admitted (or had nothing ahead of them).
+pub fn staging_request_exemptions() -> u64 {
+    STAGING_REQUEST_EXEMPTIONS.load(Ordering::Relaxed)
+}
+
 /// One writer's share of [`STAGED_BEHIND_TOTAL`].
 #[derive(Debug, Default)]
 struct StagedBehind(usize);
 
 impl StagedBehind {
     fn add(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if self.0 == 0 {
+            STAGERS_BEHIND.fetch_add(1, Ordering::Relaxed);
+        }
         self.0 = self.0.saturating_add(bytes);
         STAGED_BEHIND_TOTAL.fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn reset(&mut self) {
-        STAGED_BEHIND_TOTAL.fetch_sub(self.0, Ordering::Relaxed);
-        self.0 = 0;
+        self.release_to(0);
+    }
+
+    /// Lower this writer's share to `keep` bytes (no-op when at or below).
+    fn release_to(&mut self, keep: usize) {
+        if self.0 <= keep {
+            return;
+        }
+        STAGED_BEHIND_TOTAL.fetch_sub(self.0 - keep, Ordering::Relaxed);
+        self.0 = keep;
+        if keep == 0 {
+            STAGERS_BEHIND.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -182,6 +264,9 @@ pub(super) struct PipelineState {
     /// 3.6 c-write (CP-6): bytes staged since the in-flight batch was
     /// sealed.
     staged_since_seal: StagedBehind,
+    /// 3.6 cf-writes: `staged_since_seal` when the open staged request
+    /// began (`None` outside a request): the bytes ahead of it.
+    request_base: Option<usize>,
     /// Point seeds taken by unique checks since the staged batch began.
     point_seeds: std::sync::atomic::AtomicU32,
     /// Recent drops as `(dropped_batches after the drop, floor)`: the drop
@@ -189,6 +274,17 @@ pub(super) struct PipelineState {
     /// batch in flight a discard drops the rows staged after the seal only,
     /// so "the drop count changed" no longer means "my rows are gone".
     drop_floors: std::collections::VecDeque<DropRecord>,
+}
+
+impl PipelineState {
+    /// Nothing is staged behind a commit in flight any more (a seal, a
+    /// settle or a drop): an open request has nothing ahead of it.
+    fn reset_staged_behind(&mut self) {
+        self.staged_since_seal.reset();
+        if let Some(base) = self.request_base.as_mut() {
+            *base = 0;
+        }
+    }
 }
 
 /// One recorded drop of staged rows (see [`PipelineState::drop_floors`]).
@@ -1054,7 +1150,7 @@ impl WriterSession {
     fn drop_all_staged(&mut self, failure: Option<Arc<CommitFailure>>) {
         self.abandon_edge_rows();
         self.fw1.in_flight = None;
-        self.fw1.staged_since_seal.reset();
+        self.fw1.reset_staged_behind();
         self.fw1.point_seeds.store(0, Ordering::Relaxed);
         if !self.pending.records.is_empty() || !self.pending_payloads.is_empty() {
             self.note_drop_with(self.durable_lsn, failure);
@@ -1104,7 +1200,10 @@ impl WriterSession {
             durable
         });
         PIPELINED_COMMITS.fetch_add(1, Ordering::Relaxed);
-        self.fw1.staged_since_seal.reset();
+        self.fw1.reset_staged_behind();
+        // 3.6 cf-writes: a request never straddles a seal; a scope still
+        // open here was abandoned and must not exempt later staging.
+        self.fw1.request_base = None;
         self.fw1.in_flight = Some(InFlight {
             records,
             payloads,
@@ -1135,7 +1234,7 @@ impl WriterSession {
             .expect("in-flight batch present while settling");
         // 3.6 c-write (CP-6): what was staged behind it is no longer behind
         // a commit in flight.
-        self.fw1.staged_since_seal.reset();
+        self.fw1.reset_staged_behind();
         let durable = match joined {
             Ok(durable) => durable,
             Err(join_error) => DurableCommit {
@@ -1177,15 +1276,15 @@ impl WriterSession {
         self.fw1.in_flight.as_ref()?;
         self.abandon_edge_rows();
         let in_flight = self.fw1.in_flight.as_ref()?;
-        let (records, payloads, node_mutations) = (
+        let (records, payloads, node_mutations, floor) = (
             in_flight.records,
             in_flight.payloads,
             in_flight.node_mutations,
+            in_flight.last_lsn,
         );
         let discarded = self.pending.records.len().saturating_sub(records);
-        self.fw1.staged_since_seal.reset();
+        self.fw1.reset_staged_behind();
         if discarded > 0 {
-            let floor = in_flight.last_lsn;
             self.note_drop(floor);
         }
         self.pending.records.truncate(records);
@@ -1286,12 +1385,33 @@ impl WriterSession {
         if self.fw1.in_flight.is_none() {
             return Ok(());
         }
-        let cap = staging_during_commit_cap_bytes();
         let staged = self.fw1.staged_since_seal.0;
+        // 3.6 cf-writes (WP-1): a request is checked once, at its first row
+        // behind the seal; nothing ahead of it means nothing to wait for.
+        if let Some(base) = self.fw1.request_base.filter(|_| request_exempt()) {
+            if staged > base || base == 0 {
+                let cap = staging_during_commit_cap_bytes();
+                if cap > 0 && staged <= cap && staged.saturating_add(bytes) > cap {
+                    // This request is the one that takes the batch past it.
+                    crate::deferred_counters::add(&STAGING_REQUEST_EXEMPTIONS, 1);
+                }
+                self.fw1.staged_since_seal.add(bytes);
+                return Ok(());
+            }
+        }
+        let cap = staging_during_commit_cap_bytes();
         let over_session = cap > 0 && staged.saturating_add(bytes) > cap;
         let total_cap = staging_during_commit_total_cap_bytes();
-        let over_process =
-            total_cap > 0 && staged_during_commit_bytes().saturating_add(bytes) > total_cap;
+        let over_process = total_cap > 0
+            && staged_during_commit_bytes().saturating_add(bytes) > total_cap
+            && (!process_fair_share() || {
+                // 3.6 cf-writes (WP-2): only a writer over its fair share.
+                let stagers = STAGERS_BEHIND
+                    .load(Ordering::Relaxed)
+                    .saturating_add(usize::from(staged == 0))
+                    .max(1);
+                staged.saturating_add(bytes) > total_cap / stagers
+            });
         if over_session || over_process {
             STAGING_BACKLOG_REFUSALS.fetch_add(1, Ordering::Relaxed);
             return Err(Error::StagingBacklog {
@@ -1305,6 +1425,22 @@ impl WriterSession {
         }
         self.fw1.staged_since_seal.add(bytes);
         Ok(())
+    }
+
+    /// 3.6 cf-writes: a staged request begins (see
+    /// [`Self::admit_staging_during_commit`]).
+    pub(super) fn note_staged_request_begin(&mut self) {
+        self.fw1.request_base = Some(self.fw1.staged_since_seal.0);
+    }
+
+    /// 3.6 cf-writes: the staged request ended; `rolled_back` releases the
+    /// bytes it staged behind the in-flight commit (WP-2).
+    pub(super) fn note_staged_request_end(&mut self, rolled_back: bool) {
+        if let Some(base) = self.fw1.request_base.take() {
+            if rolled_back && rollback_releases() {
+                self.fw1.staged_since_seal.release_to(base);
+            }
+        }
     }
 
     /// The sealed prefix `(records, payloads)` while a batch is in flight.
