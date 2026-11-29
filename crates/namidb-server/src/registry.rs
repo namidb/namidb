@@ -135,9 +135,25 @@ pub struct NamespaceRegistry {
     /// writer lock after repeated superseded attempts only once writes are
     /// held back anyway (`crate::flush_under_lock`).
     memtable_hard_bytes: std::sync::atomic::AtomicUsize,
+    /// 3.6 c-replica: `Some` on a read replica (`--role replica`): every
+    /// namespace opens as a follower, never claimed and never created.
+    replica: Option<Arc<crate::replica::ReplicaSettings>>,
 }
 
 impl NamespaceRegistry {
+    /// 3.6 c-replica: serve every namespace as a read replica (builder
+    /// style). The registry's store should be the replica's read-only store
+    /// (see [`namidb_storage::replica_store`]).
+    pub fn with_replica(mut self, settings: Arc<crate::replica::ReplicaSettings>) -> Self {
+        self.replica = Some(settings);
+        self
+    }
+
+    /// The replica settings on a read replica; `None` on a primary.
+    pub(crate) fn replica_settings(&self) -> Option<&Arc<crate::replica::ReplicaSettings>> {
+        self.replica.as_ref()
+    }
+
     /// Create a new registry with the given store, root prefix, limits, and
     /// per-namespace maintenance schedule.
     pub fn new(
@@ -160,6 +176,7 @@ impl NamespaceRegistry {
             metrics,
             maintenance,
             memtable_hard_bytes: std::sync::atomic::AtomicUsize::new(0),
+            replica: None,
         }
     }
 
@@ -490,6 +507,13 @@ impl NamespaceRegistry {
             .map_err(|e| RegistryError::InvalidNamespace(e.to_string()))?;
         let paths = NamespacePaths::new(&self.root, ns_id);
 
+        // 3.6 c-replica: a replica follows the namespace instead.
+        if let Some(settings) = &self.replica {
+            return self
+                .open_replica_namespace(namespace, now, bootstrap, paths, Arc::clone(settings))
+                .await;
+        }
+
         let opened = if deferred_claim_enabled() {
             // Serve reads from the loaded manifest at once; the writer claim
             // runs in the background below, ahead of every write.
@@ -580,6 +604,7 @@ impl NamespaceRegistry {
                     self.maintenance.group_commit_window,
                 ))
             }),
+            replica: None,
         });
 
         if claim_pending {
@@ -600,6 +625,77 @@ impl NamespaceRegistry {
         spawn_metadata_prefetch(&state);
 
         tracing::info!("opened namespace: {}", namespace);
+        Ok(state)
+    }
+
+    // 3.6 c-replica
+    /// [`Self::open_namespace`] on a read replica: a follower (a missing
+    /// namespace is never created: 404, or `Absent` for
+    /// [`OpenBootstrap::Never`]), a detached writer handle that refuses every
+    /// mutation, no maintenance, and the follow loop as the namespace's one
+    /// background task (stopped by eviction like maintenance).
+    async fn open_replica_namespace(
+        &self,
+        namespace: &str,
+        now: u64,
+        bootstrap: OpenBootstrap,
+        paths: NamespacePaths,
+        settings: Arc<crate::replica::ReplicaSettings>,
+    ) -> Result<Arc<NamespaceState>, OpenFailure> {
+        let link = match crate::replica::open_link(self.store.clone(), paths.clone(), settings)
+            .await
+        {
+            Ok(link) => link,
+            Err(namidb_storage::Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+                return Err(match bootstrap {
+                    OpenBootstrap::Never => OpenFailure::Absent,
+                    OpenBootstrap::Create => RegistryError::NotFound(format!(
+                        "namespace `{namespace}` does not exist (a read replica never creates one)"
+                    ))
+                    .into(),
+                });
+            }
+            Err(e @ namidb_storage::Error::PointerResolveStale) => {
+                return Err(RegistryError::Unavailable(e.to_string()).into())
+            }
+            Err(
+                e @ (namidb_storage::Error::NewerStorageFormat { .. }
+                | namidb_storage::Error::StorageFormatUpgradeRequired { .. }),
+            ) => return Err(RegistryError::UnsupportedFormat(e.to_string()).into()),
+            Err(other) => return Err(RegistryError::OpenFailed(other.to_string()).into()),
+        };
+        let writer = crate::replica::detached_writer(self.store.clone(), paths.clone(), &link)
+            .map_err(|e| RegistryError::OpenFailed(e.to_string()))?;
+        let writer_health = WriterHealth::with_fence_policy(self.maintenance.fence_policy);
+        writer_health.mark_read_replica();
+        let state = Arc::new(NamespaceState {
+            namespace: namespace.to_string(),
+            history: ManifestStore::new(self.store.clone(), paths),
+            writer: Arc::new(tokio::sync::Mutex::new(writer)),
+            snapshot: link.follower.snapshot_cell(),
+            compaction_scheduler: Arc::new(CompactionScheduler::new()),
+            last_access: std::sync::atomic::AtomicU64::new(now),
+            catalog_cache: Arc::new(std::sync::Mutex::new(None)),
+            cancel_tx: watch::channel(false).0,
+            maintenance_tasks: std::sync::Mutex::new(Vec::new()),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            quiesced: tokio::sync::OnceCell::new(),
+            writer_health,
+            flush_notify: Arc::new(tokio::sync::Notify::new()),
+            query_gate: (self.maintenance.max_concurrent_queries_per_namespace > 0).then(|| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    self.maintenance.max_concurrent_queries_per_namespace,
+                ))
+            }),
+            group_commit: None,
+            replica: Some(Arc::clone(&link)),
+        });
+        let follow = crate::replica::spawn_follow_loop(link, state.cancel_tx.subscribe());
+        if let Some(late) = state.track_maintenance_task(follow) {
+            late.abort();
+        }
+        spawn_metadata_prefetch(&state);
+        tracing::info!("opened namespace as a read replica: {}", namespace);
         Ok(state)
     }
 
@@ -1159,6 +1255,9 @@ pub struct NamespaceState {
     pub(crate) group_commit: Option<Arc<crate::GroupCommit>>,
     /// Per-namespace read concurrency cap. `None` = off, the default.
     pub(crate) query_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// 3.6 c-replica: the follower this namespace is served from on a read
+    /// replica; `None` on a primary.
+    pub(crate) replica: Option<Arc<crate::replica::ReplicaLink>>,
 }
 
 impl NamespaceState {
@@ -1219,6 +1318,11 @@ impl NamespaceState {
         self.quiesced
             .get_or_init(|| async {
                 self.cancel_and_abort_maintenance().await;
+                // 3.6 c-replica: drop the follower's lease so the primary's
+                // sweep is not held back until it expires.
+                if let Some(link) = &self.replica {
+                    link.release().await;
+                }
                 {
                     let mut writer = self.writer.lock().await;
                     // Waiters already durable are answered first, whether
@@ -1364,6 +1468,10 @@ pub enum RegistryError {
     /// `code: "unsupported_storage_format"`: retrying will not help, and it
     /// is not a server fault.
     UnsupportedFormat(String),
+    /// 3.6 c-replica: the namespace does not exist and this server never
+    /// creates one (a read replica). Mapped to 404 with
+    /// `code: "namespace_not_found"`.
+    NotFound(String),
 }
 
 /// Why [`NamespaceRegistry::open_namespace`] produced no state.
@@ -1387,6 +1495,7 @@ impl std::fmt::Display for RegistryError {
             Self::AtCapacity => write!(f, "namespace registry at capacity"),
             Self::Unavailable(msg) => write!(f, "namespace temporarily unavailable: {}", msg),
             Self::UnsupportedFormat(msg) => write!(f, "cannot open namespace: {}", msg),
+            Self::NotFound(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -1403,6 +1512,16 @@ impl IntoResponse for RegistryError {
                 "namespace registry at capacity".to_string(),
             ),
             Self::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+            Self::NotFound(msg) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "error": msg,
+                        "code": "namespace_not_found",
+                    })),
+                )
+                    .into_response();
+            }
             Self::UnsupportedFormat(msg) => {
                 return (
                     StatusCode::CONFLICT,

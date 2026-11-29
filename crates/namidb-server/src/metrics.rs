@@ -1394,6 +1394,8 @@ impl Metrics {
         render_delete_batch(&mut out);
         // 3.6 fmw
         render_concurrent_writes(&mut out);
+        // 3.6 c-replica
+        crate::replica::render_metrics(&mut out);
         out
     }
 }
