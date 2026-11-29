@@ -120,6 +120,9 @@ pub struct PlanRouteCounters {
     /// Correlated lookups whose index route was declined and that read the
     /// label once for all their bound rows (instead of once per row).
     pub correlated_scan_shared: u64,
+    /// Correlated lookups whose non-String values were resolved through the
+    /// index in batches (instead of one probe per bound row).
+    pub correlated_batched: u64,
 }
 
 static ANCHOR_RESELECTED: AtomicU64 = AtomicU64::new(0);
@@ -129,6 +132,11 @@ static PROCEDURE_APPLY_ROWS: AtomicU64 = AtomicU64::new(0);
 static PROCEDURE_APPLY_CALLS: AtomicU64 = AtomicU64::new(0);
 static AGGREGATE_INPUT_RELEASED: AtomicU64 = AtomicU64::new(0);
 static CORRELATED_SCAN_SHARED: AtomicU64 = AtomicU64::new(0);
+static CORRELATED_BATCHED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_correlated_batch() {
+    CORRELATED_BATCHED.fetch_add(1, Ordering::Relaxed);
+}
 
 pub(crate) fn record_correlated_scan_shared() {
     CORRELATED_SCAN_SHARED.fetch_add(1, Ordering::Relaxed);
@@ -165,5 +173,6 @@ pub fn counters() -> PlanRouteCounters {
         procedure_apply_calls: PROCEDURE_APPLY_CALLS.load(Ordering::Relaxed),
         aggregate_input_released: AGGREGATE_INPUT_RELEASED.load(Ordering::Relaxed),
         correlated_scan_shared: CORRELATED_SCAN_SHARED.load(Ordering::Relaxed),
+        correlated_batched: CORRELATED_BATCHED.load(Ordering::Relaxed),
     }
 }

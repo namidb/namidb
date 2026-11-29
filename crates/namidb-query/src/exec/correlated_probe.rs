@@ -232,6 +232,154 @@ async fn scan_values(
     Ok(scanned)
 }
 
+/// Values one batched index lookup of [`ProbeMemo::prefetch`] carries.
+const PREFETCH_VALUES_PER_LOOKUP: usize = 4096;
+/// Postings one batched lookup may confirm before it declines (and the
+/// per-row route answers, as before).
+const PREFETCH_MAX_CANDIDATES: usize = 262_144;
+
+/// `NAMIDB_CORRELATED_BATCH=0`: non-String correlated lookups probe the
+/// index once per bound row (3.6.0-rc1 and 3.5.5: about four sequential
+/// store reads per row).
+fn batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_CORRELATED_BATCH").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
+/// The nodes [`ProbeMemo::prefetch`] found for a set of looked-up values,
+/// keyed like the scan map: a value's matches are the nodes under its key
+/// whose stored value is Cypher-equal to it.
+#[derive(Default)]
+pub(crate) struct Prefetched {
+    by_key: HashMap<String, Vec<(RuntimeValue, NodeView)>>,
+    /// Probe keys of the values the batch answered.
+    answered: std::collections::HashSet<String>,
+}
+
+impl Prefetched {
+    /// The matches of `value`, or `None` when the batch did not answer it
+    /// (the caller asks [`ProbeMemo::lookup`]).
+    pub(crate) fn matches(&self, value: &RuntimeValue, first_only: bool) -> Option<Vec<NodeView>> {
+        let key = probe_key(value)?;
+        if !self.answered.contains(&key) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (stored, view) in self.by_key.get(&key).into_iter().flatten() {
+            if is_equal(stored, value) {
+                out.push(view.clone());
+                if first_only {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+impl ProbeMemo {
+    /// Resolve the non-String `values` of a labeled correlated lookup
+    /// through the equality index in a few batched lookups (each sidecar
+    /// probed once per batch) and one batched node read, instead of one
+    /// index probe and one node read per bound row. Values the batch does
+    /// not answer (no index, too many postings, an unkeyed value) are left
+    /// to [`Self::lookup`], so results are exactly the per-row route's.
+    pub(crate) async fn prefetch<'v>(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        label: &str,
+        property: &str,
+        values: impl Iterator<Item = &'v RuntimeValue>,
+    ) -> Result<Prefetched, ExecError> {
+        use super::walker::indexable_probe_value;
+        let mut prefetched = Prefetched::default();
+        if !enabled() || !batch_enabled() || label.is_empty() || self.declined {
+            return Ok(prefetched);
+        }
+        let mut keys: Vec<String> = Vec::new();
+        let mut cores: Vec<namidb_core::Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for value in values {
+            if matches!(value, RuntimeValue::String(_)) || value.is_null() {
+                continue;
+            }
+            let (Some(key), Some(core)) = (probe_key(value), indexable_probe_value(value)) else {
+                continue;
+            };
+            // One lookup per distinct core value; values sharing a probe
+            // key (`1` and `1.0`) are both looked up, the index may key
+            // them apart.
+            if seen.insert(format!("{core:?}")) {
+                keys.push(key);
+                cores.push(core);
+            }
+        }
+        // A lone value gains nothing over the per-row route.
+        if cores.len() < 2 {
+            return Ok(prefetched);
+        }
+        let mut ids: Vec<NodeId> = Vec::new();
+        let mut answered: Vec<String> = Vec::new();
+        for (core_chunk, key_chunk) in cores
+            .chunks(PREFETCH_VALUES_PER_LOOKUP)
+            .zip(keys.chunks(PREFETCH_VALUES_PER_LOOKUP))
+        {
+            crate::exec::limits::check_deadline()?;
+            match snapshot
+                .indexed_node_ids_by_property_values_capped_where(
+                    label,
+                    property,
+                    core_chunk,
+                    PREFETCH_MAX_CANDIDATES,
+                    &|_| true,
+                )
+                .await?
+            {
+                Some(found) => {
+                    ids.extend(found);
+                    answered.extend(key_chunk.iter().cloned());
+                }
+                // The per-row route answers this chunk's values.
+                None => continue,
+            }
+        }
+        if answered.is_empty() {
+            return Ok(prefetched);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let views = if ids.is_empty() {
+            Vec::new()
+        } else {
+            snapshot.batch_lookup_nodes(label, &ids).await?
+        };
+        let mut guard = crate::exec::limits::DeadlineProbe::new();
+        for view in views.into_iter().flatten() {
+            guard.tick()?;
+            let Some(stored) = view.properties.get(property) else {
+                continue;
+            };
+            let stored = RuntimeValue::from(stored.clone());
+            let Some(key) = probe_key(&stored) else {
+                continue;
+            };
+            prefetched
+                .by_key
+                .entry(key)
+                .or_default()
+                .push((stored, view));
+        }
+        prefetched.answered = answered.into_iter().collect();
+        crate::exec::plan_routes::record_correlated_batch();
+        Ok(prefetched)
+    }
+}
+
 /// Whether the memo replaces the per-row scan fallback.
 pub(crate) fn enabled() -> bool {
     crate::exec::plan_routes::enabled(crate::exec::plan_routes::Route::CorrelatedLookup)

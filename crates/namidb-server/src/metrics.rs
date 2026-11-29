@@ -3290,7 +3290,8 @@ fn render_plan_routes(out: &mut String) {
          CALL after other clauses and the procedure invocations they needed; \
          aggregate_input_released: streamed aggregates that released their input rows; \
          correlated_scan_shared: correlated lookups the index could not serve that read the \
-         label once for all their rows)."
+         label once for all their rows; correlated_batched: correlated lookups of non-String \
+         values resolved through the index in batches)."
     );
     let _ = writeln!(out, "# TYPE namidb_plan_route_total counter");
     for (route, value) in [
@@ -3301,6 +3302,7 @@ fn render_plan_routes(out: &mut String) {
         ("procedure_apply_calls", c.procedure_apply_calls),
         ("aggregate_input_released", c.aggregate_input_released),
         ("correlated_scan_shared", c.correlated_scan_shared),
+        ("correlated_batched", c.correlated_batched),
     ] {
         let _ = writeln!(out, "namidb_plan_route_total{{route=\"{route}\"}} {value}");
     }

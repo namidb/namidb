@@ -727,6 +727,14 @@ fn execute_operator<'a>(
                     let mut guard = crate::exec::limits::DeadlineProbe::new();
                     // 3.6 fpl: one scan fallback for all declined values.
                     let mut memo = crate::exec::correlated_probe::ProbeMemo::default();
+                    let prefetched = memo
+                        .prefetch(
+                            snapshot,
+                            label,
+                            property,
+                            evaluated_rows.iter().map(|(_, value)| value),
+                        )
+                        .await?;
                     for (row, lookup_value) in evaluated_rows {
                         guard.tick()?;
                         let found = if matches!(&lookup_value, RuntimeValue::String(_)) {
@@ -735,6 +743,8 @@ fn execute_operator<'a>(
                                     "batch property lookup result alignment was lost".into(),
                                 )
                             })?
+                        } else if let Some(views) = prefetched.matches(&lookup_value, true) {
+                            views.into_iter().next()
                         } else {
                             memo.lookup(snapshot, label, property, &lookup_value, true)
                                 .await?
@@ -787,6 +797,18 @@ fn execute_operator<'a>(
                 let mut guard = crate::exec::limits::DeadlineProbe::new();
                 // 3.6 fpl: one scan fallback for all declined values.
                 let mut memo = crate::exec::correlated_probe::ProbeMemo::default();
+                // Non-String values of a labeled lookup: resolved through
+                // the index in batches up front.
+                let prefetched = if *multi && !label.is_empty() {
+                    let evaluated = input_rows
+                        .iter()
+                        .filter_map(|row| evaluate(value, row, params).ok())
+                        .collect::<Vec<_>>();
+                    memo.prefetch(snapshot, label, property, evaluated.iter())
+                        .await?
+                } else {
+                    Default::default()
+                };
                 for row in input_rows {
                     guard.tick()?;
                     let lookup_val = evaluate(value, &row, params)?;
@@ -801,10 +823,13 @@ fn execute_operator<'a>(
                                     )
                                 })?
                             }
-                            _ => {
-                                memo.lookup(snapshot, label, property, &lookup_val, false)
-                                    .await?
-                            }
+                            _ => match prefetched.matches(&lookup_val, false) {
+                                Some(views) => views,
+                                None => {
+                                    memo.lookup(snapshot, label, property, &lookup_val, false)
+                                        .await?
+                                }
+                            },
                         };
                         for view in views {
                             let mut new_row = row.clone();
