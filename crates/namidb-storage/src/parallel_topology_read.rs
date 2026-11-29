@@ -30,6 +30,9 @@ use crate::sst::edges::EdgeDirection;
 
 type Pair = (NodeId, NodeId);
 
+/// Approximate retained bytes of one pair in an ordered set or map.
+const CANDIDATE_BYTES: usize = 64;
+
 /// Parsed sidecars of a flagged type's forward SSTs.
 pub(crate) struct ParallelTables(Vec<Arc<ParTable>>);
 
@@ -70,16 +73,56 @@ fn push_instances(base: EdgeView, ordinals: &[u32], out: &mut Vec<EdgeView>) {
     }
 }
 
+/// `NAMIDB_PARALLEL_EDGE_META_NARROW_MAX_BYTES` (default 2 MiB, 3.6
+/// cf-edges, PE-3): sidecar bytes one single-pair or single-node read may
+/// fetch. Past it (tables not in the process cache) that read takes the
+/// property path, which costs what the node's own rows cost, instead of
+/// fetching and parsing the whole type's sidecars for one node. `0` lifts
+/// the limit (the earlier behaviour).
+pub const PARALLEL_EDGE_META_NARROW_MAX_BYTES_ENV: &str =
+    "NAMIDB_PARALLEL_EDGE_META_NARROW_MAX_BYTES";
+
+const DEFAULT_NARROW_MAX_BYTES: u64 = 2 << 20;
+
+fn narrow_max_bytes() -> Option<u64> {
+    let budget = std::env::var(PARALLEL_EDGE_META_NARROW_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_NARROW_MAX_BYTES);
+    (budget > 0).then_some(budget)
+}
+
 impl Snapshot<'_> {
     /// The sidecars of `edge_type`'s forward SSTs, or `None` when they do
-    /// not describe every reserved row of the type.
+    /// not describe every reserved row of the type. For whole-type reads
+    /// (one per query); the parsed tables are charged to the query's memory
+    /// hook.
     pub(crate) async fn parallel_tables(&self, edge_type: &str) -> Result<Option<ParallelTables>> {
+        self.load_parallel_tables(edge_type, None).await
+    }
+
+    /// [`Self::parallel_tables`] for a read of one pair or one node (3.6
+    /// cf-edges, PE-3): `None` (the caller's property path) when the tables
+    /// not already cached exceed [`PARALLEL_EDGE_META_NARROW_MAX_BYTES_ENV`].
+    pub(crate) async fn parallel_tables_narrow(
+        &self,
+        edge_type: &str,
+    ) -> Result<Option<ParallelTables>> {
+        self.load_parallel_tables(edge_type, narrow_max_bytes()).await
+    }
+
+    async fn load_parallel_tables(
+        &self,
+        edge_type: &str,
+        fetch_budget: Option<u64>,
+    ) -> Result<Option<ParallelTables>> {
         if !parallel_meta::enabled() {
             return Ok(None);
         }
         let manifest = &self.manifest.manifest;
         let maintained = manifest.parallel_edge_meta.contains_key(edge_type);
         let mut tables = Vec::new();
+        let mut to_fetch: Vec<(String, &str, u64)> = Vec::new();
         for &idx in self
             .manifest
             .index
@@ -99,15 +142,28 @@ impl Snapshot<'_> {
                 tables.push(table);
                 continue;
             }
-            match self.fetch_parallel_table(&absolute, index.size_bytes).await {
+            to_fetch.push((absolute, index.path.as_str(), index.size_bytes));
+        }
+        if let Some(budget) = fetch_budget {
+            let bytes: u64 = to_fetch.iter().map(|(_, _, size)| *size).sum();
+            if bytes > budget {
+                parallel_meta::note_narrow_fallback();
+                return Ok(None);
+            }
+        }
+        let mut meter = crate::cancel::RetainMeter::new();
+        for (absolute, relative, size) in to_fetch {
+            crate::cancel::check()?;
+            match self.fetch_parallel_table(&absolute, size).await {
                 Ok(table) => {
+                    meter.add(table.approx_bytes())?;
                     let table = Arc::new(table);
                     parallel_meta::remember_table(&absolute, table.clone());
                     tables.push(table);
                 }
                 Err(error) if super::optional_accelerator_fallback(&error) => {
                     tracing::warn!(
-                        path = %index.path,
+                        path = %relative,
                         error = %error,
                         "parallel relationship metadata unavailable; using the property path"
                     );
@@ -199,18 +255,23 @@ impl Snapshot<'_> {
                 }
             }
         }
-        let candidates: BTreeSet<Pair> = tables
-            .0
-            .iter()
-            .flat_map(|table| table.entries.iter())
-            .map(|entry| {
-                (
-                    NodeId::from_uuid(uuid::Uuid::from_bytes(entry.src)),
-                    NodeId::from_uuid(uuid::Uuid::from_bytes(entry.dst)),
-                )
-            })
-            .filter(|pair| !in_memory.contains(pair))
-            .collect();
+        // 3.6 cf-edges (PE-3): the candidate set and the answer are charged
+        // to the query's memory hook.
+        let mut meter = crate::cancel::RetainMeter::new();
+        let mut candidates: BTreeSet<Pair> = BTreeSet::new();
+        for (index, entry) in tables.0.iter().flat_map(|table| table.entries.iter()).enumerate() {
+            if index % crate::cancel::CHECK_STRIDE == 0 {
+                crate::cancel::check()?;
+            }
+            let pair = (
+                NodeId::from_uuid(uuid::Uuid::from_bytes(entry.src)),
+                NodeId::from_uuid(uuid::Uuid::from_bytes(entry.dst)),
+            );
+            if !in_memory.contains(&pair) && candidates.insert(pair) {
+                // The set entry, and the answer's entry with its ordinals.
+                meter.add(2 * CANDIDATE_BYTES + entry.ordinals.len() * 4)?;
+            }
+        }
         self.resolve_parallel_candidates(edge_type, &tables, candidates.into_iter().collect(), &mut out)
             .await?;
         parallel_meta::note_answer();
@@ -272,7 +333,7 @@ impl Snapshot<'_> {
         edge_type: &str,
         pairs: &[Pair],
     ) -> Result<Option<Vec<u64>>> {
-        let Some(tables) = self.parallel_tables(edge_type).await? else {
+        let Some(tables) = self.parallel_tables_narrow(edge_type).await? else {
             parallel_meta::note_fallback();
             return Ok(None);
         };
@@ -318,7 +379,7 @@ impl Snapshot<'_> {
             let found = self.contains_edge_via_sst(edge_type, src, dst).await?;
             return Ok(found.then(|| slim(0, 0)).into_iter().collect());
         }
-        let Some(tables) = self.parallel_tables(edge_type).await? else {
+        let Some(tables) = self.parallel_tables_narrow(edge_type).await? else {
             parallel_meta::note_fallback();
             return self.lookup_edge_instances_via_sst(edge_type, src, dst).await;
         };
@@ -359,7 +420,7 @@ impl Snapshot<'_> {
         direction: EdgeDirection,
     ) -> Result<Vec<EdgeView>> {
         let tables = if self.edge_type_has_parallel_rows(edge_type) {
-            match self.parallel_tables(edge_type).await? {
+            match self.parallel_tables_narrow(edge_type).await? {
                 Some(tables) => Some(tables),
                 None => {
                     parallel_meta::note_fallback();
