@@ -2766,7 +2766,10 @@ impl WriterSession {
                 .update_edge_instance(edge_type, src, dst, 0, record)
                 .await;
         }
-        Ok(self.create_edge(edge_type, src, dst, record, false).await?.0)
+        Ok(self
+            .create_edge(edge_type, src, dst, record, false)
+            .await?
+            .0)
     }
 
     /// Durability boundary: seal the pending batch into a WAL segment,
