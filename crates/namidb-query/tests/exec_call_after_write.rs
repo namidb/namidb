@@ -303,8 +303,7 @@ fn shapes() -> Vec<(String, String, String)> {
                text_property: 'body', query_vector: [1.0, 0.0, 0.0], vector_property: 'emb', \
                k: 20}) YIELD node, score RETURN node.title AS t, score"
                 .into(),
-            "MATCH (d:Doc {key: 't3'}) SET d.body = 'omega beta', d.emb = [0.95, 0.2, 0.0]"
-                .into(),
+            "MATCH (d:Doc {key: 't3'}) SET d.body = 'omega beta', d.emb = [0.95, 0.2, 0.0]".into(),
             "CALL search.hybrid({label: 'Doc', query_text: 'omega', text_property: 'body', \
                query_vector: [1.0, 0.0, 0.0], vector_property: 'emb', k: 20}) \
              YIELD node, score RETURN node.title AS t, score"
@@ -327,7 +326,8 @@ fn shapes() -> Vec<(String, String, String)> {
              WITH 1 AS one CALL algo.degree({edge_types: ['LINK']}) YIELD node_id, degree \
              WITH degree, count(*) AS c RETURN degree, c"
                 .into(),
-            "CREATE (:Doc {key: 'n1', title: 'n1'})-[:LINK]->(:Doc {key: 'n2', title: 'n2'})".into(),
+            "CREATE (:Doc {key: 'n1', title: 'n1'})-[:LINK]->(:Doc {key: 'n2', title: 'n2'})"
+                .into(),
             "CALL algo.degree({edge_types: ['LINK']}) YIELD node_id, degree \
              WITH degree, count(*) AS c RETURN degree, c"
                 .into(),
@@ -339,7 +339,14 @@ fn shapes() -> Vec<(String, String, String)> {
 async fn a_call_after_a_write_reads_the_statement_s_own_writes() {
     let before = namidb_query::exec::procedure_writes::counters();
     for (i, (single, write_part, read_part)) in shapes().iter().enumerate() {
-        differential(&format!("ccall-flat-{i}"), false, single, write_part, read_part).await;
+        differential(
+            &format!("ccall-flat-{i}"),
+            false,
+            single,
+            write_part,
+            read_part,
+        )
+        .await;
     }
     let after = namidb_query::exec::procedure_writes::counters();
     assert!(after.after_write >= before.after_write + shapes().len() as u64);
@@ -349,7 +356,14 @@ async fn a_call_after_a_write_reads_the_statement_s_own_writes() {
 async fn indexed_searches_merge_the_staged_rows() {
     let before = namidb_storage::route_telemetry::snapshot();
     for (i, (single, write_part, read_part)) in shapes().iter().enumerate() {
-        differential(&format!("ccall-idx-{i}"), true, single, write_part, read_part).await;
+        differential(
+            &format!("ccall-idx-{i}"),
+            true,
+            single,
+            write_part,
+            read_part,
+        )
+        .await;
     }
     // The full-text index served reads with unflushed documents merged in.
     let after = namidb_storage::route_telemetry::snapshot();
@@ -383,10 +397,9 @@ async fn the_created_document_is_found() {
 
 #[test]
 fn schema_procedures_do_not_follow_a_write() {
-    let query = parse(
-        "CREATE (:Doc {key: 'n1'}) WITH 1 AS one CALL db.labels() YIELD label RETURN label",
-    )
-    .unwrap();
+    let query =
+        parse("CREATE (:Doc {key: 'n1'}) WITH 1 AS one CALL db.labels() YIELD label RETURN label")
+            .unwrap();
     let err = lower(&query).unwrap_err();
     assert!(err.to_string().contains("own statement"), "{err}");
 }
@@ -461,7 +474,11 @@ async fn procedure_statements_are_eligible_for_forks() {
          CALL { WITH d CALL search.bm25({label: 'Doc', text_property: 'body', query: d.body}) \
                 YIELD node RETURN node.title AS t } RETURN t",
     ] {
-        assert_eq!(concurrent_ineligibility(&plan(&writer, text)), None, "{text}");
+        assert_eq!(
+            concurrent_ineligibility(&plan(&writer, text)),
+            None,
+            "{text}"
+        );
     }
     // Schema introspection and other reads inside the subquery stay
     // pessimistic.
@@ -516,7 +533,10 @@ async fn conflicts(name: &str, text: &str, concurrent: &str) -> bool {
 #[tokio::test]
 async fn a_search_conflicts_with_writes_to_its_label_only() {
     for (i, (concurrent, expected)) in [
-        ("CREATE (:Doc {key: 'c1', title: 'c1', body: 'omega'})", true),
+        (
+            "CREATE (:Doc {key: 'c1', title: 'c1', body: 'omega'})",
+            true,
+        ),
         ("MATCH (d:Doc {key: 't3'}) SET d.body = 'omega'", true),
         ("MATCH (d:Doc {key: 't3'}) DETACH DELETE d", true),
         ("MATCH (d:Doc {key: 't3'}) REMOVE d:Doc", true),
@@ -578,8 +598,14 @@ async fn a_label_removed_by_another_fork_conflicts() {
     let (search_plan, search) = on_fork(&writer, FORK_SEARCH).await;
     let outcome = apply(&mut writer, &search_plan, search).await.unwrap();
     let titles = render(&outcome.rows);
-    assert!(titles.iter().any(|row| row.contains("\"n1\"")), "{titles:?}");
-    assert!(titles.iter().all(|row| !row.contains("\"t5\"")), "{titles:?}");
+    assert!(
+        titles.iter().any(|row| row.contains("\"n1\"")),
+        "{titles:?}"
+    );
+    assert!(
+        titles.iter().all(|row| !row.contains("\"t5\"")),
+        "{titles:?}"
+    );
 }
 
 #[tokio::test]
