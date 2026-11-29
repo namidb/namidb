@@ -28,9 +28,10 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -119,7 +120,10 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
 impl CypherEnvelope {
     #[allow(clippy::result_large_err)] // the Err is the finished HTTP response
     pub(crate) fn split(self) -> Result<Requests, Response> {
-        let defaults = self.params.unwrap_or_default();
+        // One parsed tree, shared by every statement that uses it (3.6
+        // review: a deep copy per statement, all alive at once, let a small
+        // request ask for statements x params bytes before any admission).
+        let defaults = Arc::new(self.params.unwrap_or_default());
         // Off: the 3.5.5 shape exactly (`statements` ignored next to `query`).
         let statements = if enabled() {
             self.statements
@@ -161,7 +165,7 @@ impl CypherEnvelope {
                         .map(|item| match item {
                             StatementItem::Text(query) => CypherRequest {
                                 query,
-                                params: defaults.clone(),
+                                params: Arc::clone(&defaults),
                                 timeout_ms: self.timeout_ms,
                             },
                             StatementItem::Full {
@@ -170,7 +174,7 @@ impl CypherEnvelope {
                                 timeout_ms,
                             } => CypherRequest {
                                 query,
-                                params: params.unwrap_or_else(|| defaults.clone()),
+                                params: params.map_or_else(|| Arc::clone(&defaults), Arc::new),
                                 timeout_ms: timeout_ms.or(self.timeout_ms),
                             },
                         })
@@ -230,6 +234,70 @@ fn json_object(bytes: &[u8]) -> serde_json::Map<String, serde_json::Value> {
     }
 }
 
+/// `object` with a `"results"` array of the raw JSON `results` (each one
+/// a complete JSON value) appended, as a response body. The
+/// per-statement bodies are spliced as bytes, never re-parsed (3.6 review:
+/// a re-parsed `serde_json` tree is tens of times its wire size and no
+/// budget counted it).
+fn body_with_results(
+    mut object: serde_json::Map<String, serde_json::Value>,
+    results: Vec<Bytes>,
+) -> Body {
+    object.remove("results");
+    let head = serde_json::to_vec(&serde_json::Value::Object(object))
+        .unwrap_or_else(|_| b"{}".to_vec());
+    // `head` is `{...}`: reopen it.
+    let mut open = head[..head.len() - 1].to_vec();
+    if head.len() > 2 {
+        open.push(b',');
+    }
+    open.extend_from_slice(b"\"results\":[");
+    // Sized once (pages are touched as they are written) and each body is
+    // freed once copied, so the resident peak stays near one copy.
+    let total = open.len()
+        + results.iter().map(|r| r.len() + 1).sum::<usize>()
+        + 2;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&open);
+    drop(open);
+    for (i, result) in results.into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&result);
+    }
+    out.extend_from_slice(b"]}");
+    Body::from(out)
+}
+
+fn json_response(
+    status: StatusCode,
+    object: serde_json::Map<String, serde_json::Value>,
+    results: Vec<Bytes>,
+) -> Response {
+    let mut response = Response::new(body_with_results(object, results));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// A statement's body as one complete JSON value, kept as bytes: checked
+/// without building a tree, and wrapped as `{"error": <text>}` only when it
+/// is not JSON at all.
+fn raw_json(body: Bytes) -> Bytes {
+    if serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_ok() {
+        body
+    } else {
+        Bytes::from(
+            serde_json::to_vec(&serde_json::Value::Object(json_object(&body)))
+                .unwrap_or_default(),
+        )
+    }
+}
+
 /// Run `requests` in order through `run_one` (the single-statement handler
 /// body) and assemble the combined response (see the module docs).
 pub(crate) async fn run<F, Fut>(requests: Vec<CypherRequest>, mut run_one: F) -> Response
@@ -240,23 +308,18 @@ where
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let ceiling = crate::http_request_timeout();
-    let mut results: Vec<serde_json::Value> = Vec::with_capacity(requests.len());
+    let mut results: Vec<Bytes> = Vec::with_capacity(requests.len());
     let mut bytes_left = max_response_bytes();
     // 3.6 p2: a statement list answers with the version its last
     // successful statement reflected (every statement's version is
     // monotone, so the last one is the highest).
     let mut last_version: Option<axum::http::HeaderValue> = None;
-    let stop = |status: StatusCode, index: usize, msg: String, results: Vec<serde_json::Value>| {
+    let stop = |status: StatusCode, index: usize, msg: String, results: Vec<Bytes>| {
         FAILED.fetch_add(1, Ordering::Relaxed);
-        (
-            status,
-            Json(serde_json::json!({
-                "error": msg,
-                "failed_statement": index,
-                "results": results,
-            })),
-        )
-            .into_response()
+        let mut object = serde_json::Map::new();
+        object.insert("error".into(), serde_json::Value::String(msg));
+        object.insert("failed_statement".into(), serde_json::json!(index));
+        json_response(status, object, results)
     };
     for (index, request) in requests.into_iter().enumerate() {
         if index > 0 {
@@ -289,11 +352,18 @@ where
         let status = response.status();
         if !status.is_success() {
             FAILED.fetch_add(1, Ordering::Relaxed);
-            return with_json_fields(response, |body| {
-                body.insert("failed_statement".into(), serde_json::json!(index));
-                body.insert("results".into(), serde_json::Value::Array(results));
-            })
-            .await;
+            let (mut parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX)
+                .await
+                .unwrap_or_default();
+            let mut object = json_object(&bytes);
+            object.insert("failed_statement".into(), serde_json::json!(index));
+            parts.headers.remove(header::CONTENT_LENGTH);
+            parts.headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+            return Response::from_parts(parts, body_with_results(object, results));
         }
         if let Some(v) = response.headers().get(crate::version_token::VERSION_HEADER) {
             last_version = Some(v.clone());
@@ -314,16 +384,152 @@ where
             }
         };
         bytes_left = bytes_left.saturating_sub(body.len());
-        results.push(
-            serde_json::from_slice(&body)
-                .unwrap_or_else(|_| serde_json::Value::Object(json_object(&body))),
-        );
+        results.push(raw_json(body));
     }
-    let mut response = Json(serde_json::json!({ "results": results })).into_response();
+    let mut response = json_response(StatusCode::OK, serde_json::Map::new(), results);
     if let Some(v) = last_version {
         response
             .headers_mut()
             .insert(crate::version_token::VERSION_HEADER, v);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_with(id: usize) -> CypherRequest {
+        CypherRequest {
+            query: format!("RETURN {id}"),
+            params: Arc::new(serde_json::Map::new()),
+            timeout_ms: None,
+        }
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).expect("combined body is JSON")
+    }
+
+    /// SRV-1: the top-level params are parsed once and shared by every
+    /// statement that uses them, never deep-copied per statement.
+    #[test]
+    fn statement_list_shares_top_level_params() {
+        let rows: Vec<serde_json::Value> =
+            (0..2_000).map(|i| serde_json::json!({ "a": i })).collect();
+        let statements: Vec<serde_json::Value> = (0..1_000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    serde_json::json!("RETURN 1")
+                } else {
+                    serde_json::json!({ "query": "RETURN 2" })
+                }
+            })
+            .collect();
+        let envelope: CypherEnvelope = serde_json::from_value(serde_json::json!({
+            "params": { "rows": rows },
+            "statements": statements,
+        }))
+        .unwrap();
+        let Ok(Requests::Many(requests)) = envelope.split() else {
+            panic!("expected a statement list");
+        };
+        assert_eq!(requests.len(), 1_000);
+        let first = &requests[0].params;
+        assert_eq!(first["rows"].as_array().unwrap().len(), 2_000);
+        for request in &requests {
+            assert!(
+                Arc::ptr_eq(first, &request.params),
+                "a statement got its own deep copy of the top-level params"
+            );
+        }
+        assert_eq!(Arc::strong_count(first), 1_000);
+    }
+
+    #[test]
+    fn statement_own_params_override_the_defaults() {
+        let envelope: CypherEnvelope = serde_json::from_value(serde_json::json!({
+            "params": { "x": 1 },
+            "statements": [ "RETURN $x", { "query": "RETURN $x", "params": { "x": 2 } } ],
+        }))
+        .unwrap();
+        let Ok(Requests::Many(requests)) = envelope.split() else {
+            panic!("expected a statement list");
+        };
+        assert_eq!(requests[0].params["x"], 1);
+        assert_eq!(requests[1].params["x"], 2);
+    }
+
+    /// SRV-2: the bodies are spliced as raw bytes into one valid JSON
+    /// response, in order, and a body that is not JSON is wrapped.
+    #[tokio::test]
+    async fn results_are_spliced_in_order() {
+        let requests = (0..3).map(request_with).collect();
+        let mut n = 0;
+        let response = run(requests, |_req| {
+            n += 1;
+            let i = n;
+            async move {
+                if i == 2 {
+                    (StatusCode::OK, "not json").into_response()
+                } else {
+                    Json(serde_json::json!({ "columns": ["v"], "rows": [{ "v": i }] }))
+                        .into_response()
+                }
+            }
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(
+            body,
+            serde_json::json!({ "results": [
+                { "columns": ["v"], "rows": [{ "v": 1 }] },
+                { "error": "not json" },
+                { "columns": ["v"], "rows": [{ "v": 3 }] },
+            ]})
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_statement_keeps_its_status_and_earlier_results() {
+        let requests = (0..3).map(request_with).collect();
+        let mut n = 0;
+        let response = run(requests, |_req| {
+            n += 1;
+            let i = n;
+            async move {
+                if i == 2 {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "boom", "results": "x" })),
+                    )
+                        .into_response()
+                } else {
+                    Json(serde_json::json!({ "rows": [i] })).into_response()
+                }
+            }
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "boom",
+                "failed_statement": 1,
+                "results": [ { "rows": [1] } ],
+            })
+        );
+    }
+
+    #[test]
+    fn empty_object_head_has_no_stray_comma() {
+        let body = body_with_results(serde_json::Map::new(), vec![]);
+        let bytes = futures::executor::block_on(axum::body::to_bytes(body, usize::MAX)).unwrap();
+        assert_eq!(&bytes[..], b"{\"results\":[]}");
+    }
 }

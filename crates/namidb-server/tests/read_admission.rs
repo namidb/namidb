@@ -100,6 +100,19 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     );
     assert!(namidb_server::statement::trivial_reads_bypassed() > bypassed);
 
+    // 3.6 review (SRV-3): storage-free is not cheap. A loop over a large
+    // list queues like any read (3.5.5) instead of taking a bypass permit.
+    let (status, body) = post(
+        app.clone(),
+        "RETURN reduce(s = 0, x IN range(1, 900000) | s + x) AS v",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a CPU-heavy storage-free read must take the read queue: {body}"
+    );
+
     // Writes are NOT gated here (they serialize on the writer lock).
     let (status, body) = post(app.clone(), "CREATE (:W {ok: true})").await;
     assert_eq!(

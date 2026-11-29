@@ -1127,10 +1127,25 @@ impl ServerBackend {
             // 3.6 fw2: the apply runs off the runtime workers, so a long
             // statement cannot keep other connections (and `RETURN 1`) from
             // being polled. It owns the writer while it runs and hands it
-            // back; a disconnect raises its cancel flag and waits for it to
-            // stop at its next cooperative check instead of dropping it.
+            // back; a disconnect raises its cancel flag so it stops at its
+            // next cooperative check. 3.6 review (SRV-4): an object-store
+            // read in flight is not such a check, so after
+            // `NAMIDB_BOLT_CANCEL_GRACE_MS` the apply drops its staging
+            // future (the 3.5.5 behaviour, which `0` restores at once) and
+            // hands the writer back for the rollback below: a stalled read
+            // no longer keeps the writer pinned.
             let staged = {
                 let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+                let abandon = {
+                    let cancellation = cancellation.clone();
+                    async move {
+                        cancellation.cancelled().await;
+                        let grace = crate::statement::bolt_cancel_grace();
+                        if !grace.is_zero() {
+                            tokio::time::sleep(grace).await;
+                        }
+                    }
+                };
                 let apply = namidb_storage::cancel::with_cancel_flag(
                     Arc::clone(&flag),
                     crate::statement::run_write_off_runtime({
@@ -1138,7 +1153,7 @@ impl ServerBackend {
                         let plan = plan.clone();
                         let deadline = self.state.write_deadline();
                         async move {
-                            let result = namidb_query::with_query_memory(
+                            let stage = namidb_query::with_query_memory(
                                 budget,
                                 namidb_query::exec::concurrent::stage_write_prepared(
                                     prepared,
@@ -1147,8 +1162,15 @@ impl ServerBackend {
                                     &params,
                                     deadline,
                                 ),
-                            )
-                            .await;
+                            );
+                            // Staging only mutates the in-memory pending
+                            // batch, so dropping it part-way is safe: the
+                            // caller rolls back this request's rows.
+                            let result = tokio::select! {
+                                biased;
+                                result = stage => Some(result),
+                                () = abandon => None,
+                            };
                             (writer, result)
                         }
                     }),
@@ -1163,7 +1185,11 @@ impl ServerBackend {
                     }
                 };
                 writer = returned;
-                (!left).then_some(result)
+                if left {
+                    None
+                } else {
+                    result
+                }
             };
             // How far a failed statement got, for its timeout message.
             let (staged, progress) = match staged {
@@ -4070,11 +4096,9 @@ mod tests {
         );
 
         cancellation.cancel();
-        // 3.6 fw2: a disconnect raises the statement's cancel flag and waits
-        // for it to stop at its next cooperative check; an object-store read
-        // in flight is not interrupted. Let the blocked read return.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        blocking_store.release.notify_waiters();
+        // 3.6 review (SRV-4): the blocked object-store read is never
+        // released here. After the grace period the apply drops it (3.5.5
+        // behaviour) and the writer comes back for the rollback.
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
             .expect("cancelled RUN kept the writer pinned")
@@ -4179,6 +4203,80 @@ mod tests {
         assert_eq!(
             backend.current_bookmark().await.unwrap(),
             format!("namidb:bookmarks:v{committed}")
+        );
+    }
+
+    /// 3.6 review (SRV-5): a Bolt statement on a multi-tenant view keeps
+    /// the view (and its writer handle) after the registry retired that
+    /// incarnation. Its next writer acquisition (an auto-commit write, or
+    /// the next batch of `CALL { … } IN TRANSACTIONS`) must be refused,
+    /// never write, commit or recover through the evicted incarnation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn view_of_retired_incarnation_refuses_writes() {
+        let (store, _) = namidb_storage::parse_uri("memory://bolt-retired-view").unwrap();
+        let metrics = crate::Metrics::new(env!("CARGO_PKG_VERSION"), std::time::Duration::ZERO);
+        let registry = Arc::new(crate::registry::NamespaceRegistry::new(
+            store,
+            String::new(),
+            0,
+            std::time::Duration::from_secs(3600),
+            metrics.clone(),
+            crate::registry::MaintenanceConfig::default(),
+        ));
+        let shared = crate::SharedAppState::new_with_memory(
+            Arc::clone(&registry),
+            Arc::new(crate::AuthConfig::open()),
+            metrics,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            0,
+            0,
+            std::time::Duration::ZERO,
+            0,
+            0,
+            Arc::new(crate::memory::MemoryGovernor::new(0)),
+            std::time::Duration::ZERO,
+            "default".to_string(),
+        );
+        let ns = registry.get_or_open("acme").await.expect("open acme");
+        let view = crate::AppState::for_namespace(&shared, &ns);
+        let backend = ServerBackend::new(view.clone(), Arc::new(std::sync::Mutex::new(None)));
+        backend
+            .run("CREATE (:Before {k: 1})", Params::new())
+            .await
+            .expect("a live incarnation writes");
+        let before = ns.snapshot.load().manifest().manifest.version;
+
+        ns.mark_retired();
+        assert!(view
+            .lock_writer_owned_for_write(WriterLockKind::Bolt)
+            .await
+            .is_none());
+        assert!(view
+            .lock_writer_for_write(WriterLockKind::Http)
+            .await
+            .is_none());
+        let write = backend
+            .run("CREATE (:After {k: 2})", Params::new())
+            .await;
+        assert!(write.is_err(), "retired view wrote: {write:?}");
+        let batched = backend
+            .run(
+                "UNWIND range(1, 10) AS i CALL { WITH i CREATE (:A {i: i}) } \
+                 IN TRANSACTIONS OF 2 ROWS",
+                Params::new(),
+            )
+            .await;
+        assert!(batched.is_err(), "retired view ran a batch: {batched:?}");
+        assert_eq!(
+            ns.snapshot.load().manifest().manifest.version,
+            before,
+            "nothing may commit through a retired incarnation"
+        );
+        assert_eq!(
+            ns.writer.lock().await.pending_len(),
+            0,
+            "nothing may be staged on a retired incarnation"
         );
     }
 }
