@@ -5805,14 +5805,15 @@ async fn merge_relationship_matches_compound_temporal_bytes_and_vector_propertie
     );
 }
 
-/// By default (`NAMIDB_PARALLEL_EDGES` unset, off since the 3.6 release
-/// review) creating the same `(edge_type, src, dst)` triple twice is a
-/// last-write-wins upsert, as through 3.5.5, not a second parallel edge.
-/// `NAMIDB_PARALLEL_EDGES=1` opts into parallel relationships (pinned by
-/// `exec_parallel_edges`, whose binary turns the knob on). This pins the
-/// default on the memtable route, across statements, and through a flush.
+/// Since 3.6 (parallel relationships) creating the same `(edge_type, src,
+/// dst)` triple again adds a second relationship next to the first, as in
+/// Neo4j; through 3.5.5 it was a last-write-wins upsert of the one edge.
+/// `NAMIDB_PARALLEL_EDGES=0` restores the upsert (pinned by the storage
+/// test `parallel_edges_safety`, which owns that process-wide knob). This
+/// pins the default (on again since 3.6 c-edges) on the memtable route,
+/// across statements, and through a flush.
 #[tokio::test]
-async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
+async fn same_triple_create_adds_a_parallel_relationship() {
     let mut writer = WriterSession::open(store(), paths("w-parallel-edges"))
         .await
         .unwrap();
@@ -5839,8 +5840,8 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
     )
     .await;
 
-    // Same triple inside one statement: the second CREATE overwrites the
-    // first edge's properties instead of adding a sibling.
+    // Same triple in a second statement: a sibling relationship, the first
+    // one keeps its properties.
     write_q(
         &mut writer,
         "MATCH (a:Person {key: 'a'}), (b:Person {key: 'b'}) \
@@ -5855,7 +5856,8 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
         )
         .unwrap();
         let rows = execute(&plan, &snap, &Params::new()).await.unwrap();
-        rows.iter()
+        let mut weights: Vec<i64> = rows
+            .iter()
             .map(|row| match row.get("r") {
                 Some(RuntimeValue::Rel(rel)) => match rel.properties.get("weight") {
                     Some(RuntimeValue::Integer(w)) => *w,
@@ -5863,17 +5865,19 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
                 },
                 other => panic!("expected a relationship binding, got {other:?}"),
             })
-            .collect()
+            .collect();
+        weights.sort_unstable();
+        weights
     }
 
     assert_eq!(
         knows_weights(&writer).await,
-        vec![2],
-        "one surviving edge with the last write's properties (memtable route)"
+        vec![1, 2],
+        "two parallel relationships, each with its own properties (memtable route)"
     );
 
-    // A third write in a separate transaction after a flush: still one edge,
-    // still last-write-wins, now reconciling SST + memtable versions.
+    // A third write in a separate transaction after a flush: a third
+    // relationship next to the persisted pair (SST + memtable versions).
     writer.flush(schema.clone()).await.unwrap();
     write_q(
         &mut writer,
@@ -5883,14 +5887,14 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
     .await;
     assert_eq!(
         knows_weights(&writer).await,
-        vec![3],
-        "the post-flush rewrite supersedes the persisted edge"
+        vec![1, 2, 3],
+        "the post-flush create lands next to the persisted pair"
     );
     writer.flush(schema).await.unwrap();
     assert_eq!(
         knows_weights(&writer).await,
-        vec![3],
-        "reconciled persisted state keeps exactly one edge"
+        vec![1, 2, 3],
+        "reconciled persisted state keeps every relationship"
     );
 }
 

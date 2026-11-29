@@ -3,9 +3,10 @@
 //! One sequential test: it toggles `NAMIDB_PARALLEL_EDGES` and the staging
 //! caps, which are process-wide, so no other test may live in this binary.
 //!
-//! - The feature is off by default: a second `CREATE` of the same
-//!   `(type, src, dst)` replaces (3.5.5) and the store keeps format 2, so the
-//!   3.5.5 rollback image still opens it.
+//! - The feature is on by default (3.6 c-edges): a second `CREATE` of the
+//!   same `(type, src, dst)` adds a relationship and raises the format to 3.
+//!   `NAMIDB_PARALLEL_EDGES=0` replaces (3.5.5) and the store keeps format 2,
+//!   so the 3.5.5 rollback image still opens it.
 //! - Turning the knob off on a store that already holds parallel rows never
 //!   collapses them: a `CREATE` replaces only the first relationship.
 //! - A rolled-back request (group commit) or a discarded post-seal batch
@@ -92,9 +93,32 @@ macro_rules! check {
     };
 }
 
-/// 1. Default: 3.5.5 replace, format 2, nothing flagged (DMS-2).
-async fn default_is_the_3_5_5_replace(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
+/// 1a. Default (3.6 c-edges): a parallel relationship, format 3.
+async fn default_adds_a_relationship(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     std::env::remove_var("NAMIDB_PARALLEL_EDGES");
+    let mut w = open(store, "pe-safety-default-on").await;
+    let (a, b) = committed_pair(&mut w).await;
+    let (_, ordinal) = w.create_edge("R", a, b, &record(1), false).await.unwrap();
+    check!(
+        fails,
+        ordinal == 1,
+        "default CREATE on an existing pair got ordinal {ordinal}"
+    );
+    w.commit_batch().await.unwrap();
+    check!(fails, flagged(&w, "R"), "default CREATE did not flag R");
+    check!(
+        fails,
+        min_reader(&w) == 3,
+        "default parallel CREATE: min_reader {}",
+        min_reader(&w)
+    );
+    let got = weights(&w, a, b).await;
+    check!(fails, got == vec![0, 1], "default weights {got:?}");
+}
+
+/// 1b. Knob off: 3.5.5 replace, format 2, nothing flagged (DMS-2).
+async fn knob_off_is_the_3_5_5_replace(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
+    std::env::set_var("NAMIDB_PARALLEL_EDGES", "0");
     let mut w = open(store, "pe-safety-default").await;
     let (a, b) = committed_pair(&mut w).await;
     let (_, ordinal) = w.create_edge("R", a, b, &record(1), false).await.unwrap();
@@ -113,6 +137,7 @@ async fn default_is_the_3_5_5_replace(store: Arc<dyn ObjectStore>, fails: &mut V
     );
     let got = weights(&w, a, b).await;
     check!(fails, got == vec![1], "DMS-2: default weights {got:?}");
+    std::env::remove_var("NAMIDB_PARALLEL_EDGES");
 }
 
 /// 2. Opt in, build three relationships, opt out again: a CREATE then
@@ -278,10 +303,11 @@ async fn rewrites_are_bounded(store: Arc<dyn ObjectStore>, fails: &mut Vec<Strin
 }
 
 #[tokio::test]
-async fn parallel_edges_are_opt_in_bounded_and_never_collapsed() {
+async fn parallel_edges_are_default_on_bounded_and_never_collapsed() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut fails = Vec::new();
-    default_is_the_3_5_5_replace(store.clone(), &mut fails).await;
+    default_adds_a_relationship(store.clone(), &mut fails).await;
+    knob_off_is_the_3_5_5_replace(store.clone(), &mut fails).await;
     knob_off_never_collapses(store.clone(), &mut fails).await;
     rollback_drops_parallel_types(store.clone(), &mut fails).await;
     discard_after_seal_drops_parallel_types(store.clone(), &mut fails).await;

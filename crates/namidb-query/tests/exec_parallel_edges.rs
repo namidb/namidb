@@ -15,9 +15,10 @@ use namidb_storage::{NamespacePaths, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
-/// Parallel relationships are opt-in (`NAMIDB_PARALLEL_EDGES`, off by
-/// default since the 3.6 release review). Every test in this binary wants
-/// them on, so the process-wide knob is set once before any writer opens.
+/// Parallel relationships are on by default (`NAMIDB_PARALLEL_EDGES`, 3.6
+/// c-edges). Every test in this binary wants them on whatever the
+/// environment says, so the process-wide knob is set once before any writer
+/// opens.
 fn parallel_edges_on() {
     static ON: std::sync::Once = std::sync::Once::new();
     ON.call_once(|| std::env::set_var("NAMIDB_PARALLEL_EDGES", "1"));
