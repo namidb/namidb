@@ -131,6 +131,9 @@ mod cold_lookup;
 mod search_lsm_read;
 #[path = "warm_published.rs"]
 pub mod warm_published;
+// 3.6 c-cold: paged sidecar navigation and leaves.
+#[path = "warm_sidecars.rs"]
+pub mod warm_sidecars;
 // 3.6 r
 #[path = "ordered_prefix_read.rs"]
 mod ordered_prefix_read;
@@ -11641,8 +11644,18 @@ impl<'mt> Snapshot<'mt> {
             #[cfg(feature = "text-index")]
             &mut text_segments,
         );
-        let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts) =
-            futures::try_join!(node_ssts, node_records, search, edges)?;
+        // 3.6 c-cold: the paged sidecars a point lookup walks first.
+        let sidecar_descs: Vec<&SstDescriptor> = self
+            .manifest
+            .index
+            .node_descriptors()
+            .into_iter()
+            .take(PREFETCH_NODE_SST_LIMIT)
+            .map(|idx| &self.manifest.manifest.ssts[idx])
+            .collect();
+        let sidecars = self.prefetch_node_sidecar_navigation(&sidecar_descs);
+        let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts, sidecars) =
+            futures::try_join!(node_ssts, node_records, search, edges, sidecars)?;
         let metadata_elapsed = started.elapsed();
         // Phase 2, the bulk tiers: every span waits for running statements
         // first (bounded per span), one span at a time (see `crate::warm`).
@@ -11661,6 +11674,9 @@ impl<'mt> Snapshot<'mt> {
                 } else {
                     None
                 };
+                // 3.6 c-cold: sidecar leaves before the (much larger)
+                // vector codes.
+                self.prefetch_node_sidecar_leaves(sidecars).await?;
                 #[cfg(feature = "vector-index")]
                 let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
                 #[cfg(not(feature = "vector-index"))]

@@ -100,6 +100,28 @@ pub fn default_max_inflight_reads(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(64, 1024)
 }
 
+/// 3.6 c-cold: environment variable sizing the statement-only read lane
+/// ([`StoreLimits::with_foreground_reads`]); `0` restores one shared lane.
+pub const STORE_FOREGROUND_READS_ENV: &str = "NAMIDB_STORE_FOREGROUND_READS";
+
+/// Default statement-only read permits: a quarter of the shared read cap,
+/// at least 16, at most 256.
+pub fn default_foreground_reads(reads: usize) -> usize {
+    if reads == 0 {
+        return 0;
+    }
+    (reads / 4).clamp(16, 256)
+}
+
+/// Statement reads served by the statement-only lane because every shared
+/// read permit was held.
+static FOREGROUND_LANE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// How many statement reads took a statement-only permit (3.6 c-cold).
+pub fn foreground_lane_reads() -> u64 {
+    FOREGROUND_LANE_READS.load(Ordering::Relaxed)
+}
+
 /// Permits of both classes; `None` is unbounded.
 #[derive(Clone, Default)]
 pub struct StoreLimits {
@@ -109,6 +131,10 @@ pub struct StoreLimits {
     write_limit: usize,
     /// Single-shot puts up to this size take no write slot (`0`: none).
     small_put_bypass_bytes: usize,
+    /// 3.6 c-cold: read permits only a statement may take, once `reads` is
+    /// exhausted (see [`STORE_FOREGROUND_READS_ENV`]).
+    foreground_reads: Option<Arc<Semaphore>>,
+    foreground_read_limit: usize,
 }
 
 impl fmt::Debug for StoreLimits {
@@ -117,6 +143,7 @@ impl fmt::Debug for StoreLimits {
             .field("reads", &self.read_limit)
             .field("writes", &self.write_limit)
             .field("small_put_bypass_bytes", &self.small_put_bypass_bytes)
+            .field("foreground_reads", &self.foreground_read_limit)
             .finish()
     }
 }
@@ -131,7 +158,23 @@ impl StoreLimits {
             read_limit: reads,
             write_limit: writes,
             small_put_bypass_bytes: 0,
+            foreground_reads: None,
+            foreground_read_limit: 0,
         }
+    }
+
+    /// 3.6 c-cold: `permits` more read permits that only a statement (a
+    /// task with a deadline, cancel flag or memory budget in scope) takes,
+    /// and only once the shared read permits are all held. Background work
+    /// (compaction inputs, warm-ups, seeds) can then hold every shared
+    /// permit without a point read queueing behind it. `0`: none. No effect
+    /// when reads are unbounded.
+    pub fn with_foreground_reads(mut self, permits: usize) -> Self {
+        if self.reads.is_some() && permits > 0 {
+            self.foreground_reads = Some(Arc::new(Semaphore::new(permits)));
+            self.foreground_read_limit = permits;
+        }
+        self
     }
 
     /// Let single-shot puts of at most `bytes` skip the write slots.
@@ -159,13 +202,18 @@ impl StoreLimits {
                 .unwrap_or(DEFAULT_STORE_MAX_INFLIGHT_WRITES);
             let small_puts = env_limit(STORE_SMALL_PUT_BYPASS_ENV)
                 .unwrap_or(DEFAULT_STORE_SMALL_PUT_BYPASS_BYTES);
+            let foreground = env_limit(STORE_FOREGROUND_READS_ENV)
+                .unwrap_or_else(|| default_foreground_reads(reads));
             tracing::info!(
                 store_max_inflight_reads = reads,
                 store_max_inflight_writes = writes,
                 store_small_put_bypass_bytes = small_puts,
+                store_foreground_reads = foreground,
                 "object-store request limits"
             );
-            StoreLimits::new(reads, writes).with_small_put_bypass(small_puts)
+            StoreLimits::new(reads, writes)
+                .with_small_put_bypass(small_puts)
+                .with_foreground_reads(foreground)
         })
     }
 
@@ -208,6 +256,19 @@ impl StoreLimits {
         if let Ok(permit) = semaphore.clone().try_acquire_owned() {
             return Ok(Some(ClassPermit::new(class, permit)));
         }
+        // 3.6 c-cold: a statement whose shared permits are all held (by a
+        // compaction's inputs, a warm-up, other statements) takes one of
+        // the statement-only permits instead of queueing behind them.
+        let foreground = match (class, &self.foreground_reads) {
+            (StoreClass::Read, Some(lane)) if cancel::guarded() => Some(lane),
+            _ => None,
+        };
+        if let Some(lane) = foreground {
+            if let Ok(permit) = lane.clone().try_acquire_owned() {
+                FOREGROUND_LANE_READS.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(ClassPermit::new(class, permit)));
+            }
+        }
         let started = Instant::now();
         STATS.waits[class.index()].fetch_add(1, Ordering::Relaxed);
         let record_wait = || {
@@ -225,6 +286,15 @@ impl StoreLimits {
             record_wait();
             return Ok(Some(ClassPermit::new(class, permit)));
         }
+        // Whichever lane frees a permit first (the statement-only lane
+        // never resolves when there is none).
+        let lane_acquire = async {
+            match foreground {
+                Some(lane) => lane.clone().acquire_owned().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(lane_acquire);
         loop {
             if let Some(interrupt) = cancel::interrupted() {
                 record_wait();
@@ -239,8 +309,15 @@ impl StoreLimits {
                 None => INTERRUPT_POLL,
             };
             tokio::select! {
+                biased;
                 permit = &mut acquire => {
                     record_wait();
+                    let permit = permit.expect("store limit semaphore is never closed");
+                    return Ok(Some(ClassPermit::new(class, permit)));
+                }
+                permit = &mut lane_acquire => {
+                    record_wait();
+                    FOREGROUND_LANE_READS.fetch_add(1, Ordering::Relaxed);
                     let permit = permit.expect("store limit semaphore is never closed");
                     return Ok(Some(ClassPermit::new(class, permit)));
                 }
@@ -900,6 +977,60 @@ mod tests {
         assert!(!StoreLimits::new(1, 0)
             .with_small_put_bypass(1024)
             .bypasses_put(1));
+    }
+
+    /// 3.6 c-cold: background reads holding every shared read permit do not
+    /// hold up a statement's read, which takes a statement-only permit; a
+    /// background read still waits, and without the lane so does the
+    /// statement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn statement_reads_skip_shared_permits_held_by_background_reads() {
+        let slow = SlowPeakStore::new(Duration::ZERO, Duration::from_millis(900));
+        let location = seeded(&slow).await;
+        for (lane, statement_waits) in [(1, false), (0, true)] {
+            let limits = StoreLimits::new(2, 1).with_foreground_reads(lane);
+            let store: Arc<dyn ObjectStore> = Arc::new(LimitedStore::new(slow.clone(), limits));
+            let background: Vec<_> = (0..2)
+                .map(|_| {
+                    let store = store.clone();
+                    let location = location.clone();
+                    tokio::spawn(async move { store.get(&location).await.unwrap().bytes().await })
+                })
+                .collect();
+            while slow.inflight.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // A third background read queues for a shared permit; it never
+            // takes the statement lane.
+            let queued = {
+                let store = store.clone();
+                let location = location.clone();
+                tokio::spawn(async move { store.get_range(&location, 0..16).await })
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let lane_before = foreground_lane_reads();
+            let started = Instant::now();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let read = cancel::with_deadline(Some(deadline), async {
+                store.get_range(&location, 0..16).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(read.len(), 16);
+            let waited = started.elapsed() >= Duration::from_millis(1500);
+            assert_eq!(waited, statement_waits, "lane {lane}: {:?}", started.elapsed());
+            assert_eq!(foreground_lane_reads() > lane_before, !statement_waits);
+            for read in background {
+                read.await.unwrap().unwrap();
+            }
+            queued.await.unwrap().unwrap();
+        }
+        let peak = slow.peak.load(Ordering::SeqCst);
+        assert!(peak <= 3, "two shared permits and one statement permit: peak {peak}");
+        assert_eq!(default_foreground_reads(64), 16);
+        assert_eq!(default_foreground_reads(1024), 256);
+        assert_eq!(default_foreground_reads(0), 0);
+        assert!(StoreLimits::new(0, 1).with_foreground_reads(8).foreground_reads.is_none());
     }
 
     #[tokio::test]

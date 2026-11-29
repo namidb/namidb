@@ -49,6 +49,35 @@ const CGROUP_V1_UNLIMITED_FLOOR: u128 = 1u128 << 60;
 const RECLAIM_PERCENT: usize = 90;
 const RESUME_PERCENT: usize = 80;
 const HARD_RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
+
+// 3.6 c-cold: trim the allocator before clearing the read caches.
+/// `NAMIDB_RECLAIM_TRIM_FIRST=0`: every reclaim clears the caches (3.5.5).
+pub const RECLAIM_TRIM_FIRST_ENV: &str = "NAMIDB_RECLAIM_TRIM_FIRST";
+/// Shortest gap between two trim-only reclaims.
+const TRIM_ONLY_MIN_INTERVAL: Duration = Duration::from_secs(30);
+static RECLAIM_TRIM_ONLY: AtomicU64 = AtomicU64::new(0);
+static RECLAIM_CLEARED: AtomicU64 = AtomicU64::new(0);
+
+fn reclaim_trim_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var(RECLAIM_TRIM_FIRST_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Reclaim passes that only trimmed the allocator, and passes that cleared
+/// the read caches (3.6 c-cold).
+pub fn reclaim_outcomes() -> (u64, u64) {
+    (
+        RECLAIM_TRIM_ONLY.load(Ordering::Relaxed),
+        RECLAIM_CLEARED.load(Ordering::Relaxed),
+    )
+}
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 /// How often a statement waiting for memory headroom re-samples it.
 const ADMISSION_POLL: Duration = Duration::from_millis(25);
@@ -277,6 +306,9 @@ pub struct MemoryGovernor {
     /// When the last refusal arrived, so a run can expire on a quiet gap
     /// rather than on a single successful admission.
     last_rejection_secs: AtomicU64,
+    /// 3.6 c-cold: when the last trim-only reclaim ran, in milliseconds
+    /// since `created_at` plus one (zero: never).
+    last_trim_only_millis: AtomicU64,
     /// In-flight statements, for naming the queries that are actually holding
     /// the memory when an admission is refused. Set once at server start;
     /// absent in embedded/unit contexts, which simply log without statements.
@@ -351,6 +383,7 @@ impl MemoryGovernor {
             last_rejection_warn_secs: AtomicU64::new(0),
             rejection_streak_started_secs: AtomicU64::new(0),
             last_rejection_secs: AtomicU64::new(0),
+            last_trim_only_millis: AtomicU64::new(0),
             query_registry: std::sync::OnceLock::new(),
             reserved_headroom_bytes: AtomicUsize::new(0),
             admin_flush_gate: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -956,14 +989,41 @@ impl MemoryGovernor {
                 .is_ok();
         let reclaim = self.try_begin_reclaim(new_pressure_episode, resident >= self.max_bytes);
         if reclaim {
-            namidb_storage::clear_shared_caches();
-            trim_allocator();
-            self.reclaim_events.fetch_add(1, Ordering::Relaxed);
-            if let Some(after) = sample_resident_bytes() {
-                resident = after;
-                self.resident_bytes.store(after, Ordering::Relaxed);
-                self.publish_pressure(after);
+            // 3.6 c-cold: return the allocator's free pages first. Much of a
+            // high resident set after an ingest burst is memory already
+            // freed but still mapped; when trimming alone brings the process
+            // back under the reclaim threshold, the warm read caches (which
+            // otherwise cost every following statement its cold round trips
+            // again) stay. Bounded to one trim-only pass per
+            // `TRIM_ONLY_MIN_INTERVAL`, so a process that keeps refilling
+            // its heap still clears caches.
+            let trimmed_enough = reclaim_trim_first()
+                && self.trim_only_due()
+                && {
+                    trim_allocator();
+                    match sample_resident_bytes() {
+                        Some(after) => {
+                            resident = after;
+                            self.resident_bytes.store(after, Ordering::Relaxed);
+                            self.publish_pressure(after);
+                            after < self.reclaim_bytes
+                        }
+                        None => false,
+                    }
+                };
+            if trimmed_enough {
+                RECLAIM_TRIM_ONLY.fetch_add(1, Ordering::Relaxed);
+            } else {
+                namidb_storage::clear_shared_caches();
+                trim_allocator();
+                RECLAIM_CLEARED.fetch_add(1, Ordering::Relaxed);
+                if let Some(after) = sample_resident_bytes() {
+                    resident = after;
+                    self.resident_bytes.store(after, Ordering::Relaxed);
+                    self.publish_pressure(after);
+                }
             }
+            self.reclaim_events.fetch_add(1, Ordering::Relaxed);
             self.finish_reclaim(resident);
         }
 
@@ -1073,6 +1133,19 @@ impl MemoryGovernor {
             .acquire_owned()
             .await
             .expect("admin flush semaphore is never closed")
+    }
+
+    /// 3.6 c-cold: whether a trim-only reclaim may run now (at most one per
+    /// [`TRIM_ONLY_MIN_INTERVAL`]); records the attempt.
+    fn trim_only_due(&self) -> bool {
+        let now = self.created_at.elapsed().as_millis() as u64 + 1;
+        let last = self.last_trim_only_millis.load(Ordering::Relaxed);
+        let interval = TRIM_ONLY_MIN_INTERVAL.as_millis() as u64;
+        if last != 0 && now.saturating_sub(last) < interval {
+            return false;
+        }
+        self.last_trim_only_millis.store(now, Ordering::Relaxed);
+        true
     }
 
     fn try_begin_reclaim(&self, new_pressure_episode: bool, at_hard_limit: bool) -> bool {
@@ -1533,6 +1606,25 @@ mod tests {
             governor.try_schedule_reclaim(1_000).is_some(),
             "one hard-pressure retry is admitted after the cooldown"
         );
+    }
+
+    /// 3.6 c-cold: at most one trim-only reclaim per interval; the next
+    /// pass inside it clears the caches.
+    #[test]
+    fn trim_only_reclaims_are_rate_limited() {
+        let mut governor = MemoryGovernor::new(1_000);
+        // As if the process had been up for two intervals.
+        if let Some(earlier) = Instant::now().checked_sub(TRIM_ONLY_MIN_INTERVAL * 2) {
+            governor.created_at = earlier;
+        }
+        assert!(governor.trim_only_due(), "the first pass may trim only");
+        assert!(!governor.trim_only_due(), "a second pass within the interval clears");
+        let interval = TRIM_ONLY_MIN_INTERVAL.as_millis() as u64;
+        let last = governor.last_trim_only_millis.load(Ordering::Relaxed);
+        governor
+            .last_trim_only_millis
+            .store(last.saturating_sub(interval + 1).max(1), Ordering::Relaxed);
+        assert!(governor.trim_only_due(), "after the interval it may again");
     }
 
     #[test]

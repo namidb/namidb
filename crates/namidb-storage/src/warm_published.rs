@@ -140,7 +140,10 @@ impl Snapshot<'_> {
             Ok::<_, Error>(count)
         };
         let search = self.open_published_search_segments(&fresh);
-        let (node_ssts, edge_ssts, search) = futures::try_join!(nodes, edges, search)?;
+        // 3.6 c-cold: the new SSTs' paged sidecars.
+        let sidecars = self.prefetch_node_sidecar_navigation(&node_descs);
+        let (node_ssts, edge_ssts, search, sidecars) =
+            futures::try_join!(nodes, edges, search, sidecars)?;
         #[allow(unused_variables)]
         let (vector_bases, text_segments) = search;
         summary.node_ssts = node_ssts;
@@ -164,6 +167,7 @@ impl Snapshot<'_> {
                 let (meta, heads) = self.prefetch_text_metadata(&text_segments).await?;
                 bytes = bytes.saturating_add(meta).saturating_add(heads);
             }
+            bytes = bytes.saturating_add(self.prefetch_node_sidecar_leaves(sidecars).await?);
             #[cfg(feature = "vector-index")]
             if !vector_bases.is_empty() {
                 bytes = bytes.saturating_add(self.prefetch_vector_codes(&vector_bases).await?);
