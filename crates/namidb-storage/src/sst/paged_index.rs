@@ -24,6 +24,12 @@ use object_store::{GetOptions, GetRange, ObjectStore};
 use crate::error::{Error, Result};
 use crate::range_cache::PinnedObjectRangeSource;
 
+// 3.6 c-cold: whole-tree warm-up (navigation, then leaves and short postings).
+mod warm;
+pub use warm::{
+    warm_paged_leaves, warm_paged_navigation, PagedLeafPlan, PagedTreeShape,
+};
+
 const MAGIC_V1: &[u8; 8] = b"NAMIPG01";
 const MAGIC_V2: &[u8; 8] = b"NAMIPG02";
 const HEADER_SIZE: usize = 64;

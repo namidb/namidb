@@ -2257,9 +2257,9 @@ impl PinnedObjectRangeSource {
     }
 
     /// Whether reads may consult the shared range cache. False for inferred
-    /// immutability, whose constructor refuses the cache by contract. A test
-    /// observability hook: production code never branches on it.
-    #[cfg(test)]
+    /// immutability, whose constructor refuses the cache by contract. Read
+    /// paths never branch on it; the sidecar warm-up (3.6 c-cold) does, so
+    /// it does not read what it could not keep.
     pub(crate) fn has_range_cache(&self) -> bool {
         self.range_cache.is_some()
     }
