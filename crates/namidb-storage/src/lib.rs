@@ -38,6 +38,7 @@ pub mod mem_estimate;
 pub mod memtable;
 pub mod node_cache;
 pub mod parallel_edges;
+pub mod parallel_meta; // 3.6 c-edges
 pub mod parquet_loader;
 pub mod paths;
 pub mod pin;
@@ -127,6 +128,11 @@ pub use ingest::{
 pub use ingest::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
+};
+// 3.6 c-edges: relationship rows read and staged once per write operator.
+pub use ingest::{
+    edge_row_batch_enabled, edge_row_global_stats, EdgeRowPreload, EdgeRowStats,
+    EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV,
 };
 // 3.6 fmw: concurrent write statements.
 pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};

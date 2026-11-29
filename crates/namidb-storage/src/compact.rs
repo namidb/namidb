@@ -1541,8 +1541,24 @@ fn any_bucket_plans(manifest: &crate::manifest::Manifest, base_bytes: u64, ratio
             )
             .is_some()
         } else if *kind == SstKind::EdgesFwd {
-            plan_fwd_edge_bucket(sources, base_bytes, ratio, &manifest.relationship_indexes)
-                .is_some()
+            plan_fwd_edge_bucket(
+                sources,
+                base_bytes,
+                ratio,
+                &manifest.relationship_indexes,
+                crate::parallel_meta::needs_backfill(manifest, sources),
+            )
+            .is_some()
+        } else if *kind == SstKind::EdgesInv {
+            // 3.6 c-edges: the multiplicity-sidecar backfill.
+            plan_fwd_edge_bucket(
+                sources,
+                base_bytes,
+                ratio,
+                &[],
+                crate::parallel_meta::needs_backfill(manifest, sources),
+            )
+            .is_some()
         } else {
             plan_bucket_merge(sources, base_bytes, ratio).is_some()
         }
@@ -1551,20 +1567,24 @@ fn any_bucket_plans(manifest: &crate::manifest::Manifest, base_bytes: u64, ratio
 
 /// A forward edge bucket's merge plan, or — when a relationship index of the
 /// type is missing from one of its SSTs (an index created over existing
-/// data) — a rewrite of the whole bucket that builds the sidecars.
+/// data), or `par_backfill` (3.6 c-edges: a parallel-relationship type
+/// whose SSTs lack the multiplicity sidecar; inverse buckets too) — a
+/// rewrite of the whole bucket that builds the sidecars.
 fn plan_fwd_edge_bucket<'a>(
     sources: &[&'a SstDescriptor],
     base: u64,
     ratio: u64,
     rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_backfill: bool,
 ) -> Option<BucketPlan<'a>> {
     if let Some(plan) = plan_bucket_merge(sources, base, ratio) {
         return Some(plan);
     }
     if sources.is_empty()
-        || !sources
-            .iter()
-            .any(|desc| crate::rel_index::needs_backfill(rel_indexes, desc))
+        || (!par_backfill
+            && !sources
+                .iter()
+                .any(|desc| crate::rel_index::needs_backfill(rel_indexes, desc)))
     {
         return None;
     }
@@ -3045,12 +3065,14 @@ async fn prepare_leveled_scoped(
     }
 
     // Edges (forward).
+    let par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
     for (edge_type, sources) in fwd_buckets {
         let Some(plan) = plan_fwd_edge_bucket(
             &sources,
             base_bytes,
             ratio,
             &base.manifest.relationship_indexes,
+            crate::parallel_meta::needs_backfill(&base.manifest, &sources),
         ) else {
             continue;
         };
@@ -3065,6 +3087,7 @@ async fn prepare_leveled_scoped(
             plan.target_level,
             plan.is_deepest,
             &base.manifest.relationship_indexes,
+            par_backfill.contains(&edge_type),
         )
         .await?;
         if wrote_bloom {
@@ -3080,7 +3103,13 @@ async fn prepare_leveled_scoped(
 
     // Edges (inverse).
     for (edge_type, sources) in inv_buckets {
-        let Some(plan) = plan_bucket_merge(&sources, base_bytes, ratio) else {
+        let Some(plan) = plan_fwd_edge_bucket(
+            &sources,
+            base_bytes,
+            ratio,
+            &[],
+            crate::parallel_meta::needs_backfill(&base.manifest, &sources),
+        ) else {
             continue;
         };
         note_planned_merge(&plan);
@@ -3094,6 +3123,7 @@ async fn prepare_leveled_scoped(
             plan.target_level,
             plan.is_deepest,
             &[],
+            par_backfill.contains(&edge_type),
         )
         .await?;
         if wrote_bloom {
@@ -4217,6 +4247,8 @@ pub async fn install_prepared(
     let removed_set: HashSet<Uuid> = prepared.removed_ids.into_iter().collect();
     next.ssts.retain(|d| !removed_set.contains(&d.id));
     next.ssts.extend(prepared.new_descs);
+    // 3.6 c-edges: adopt / unflag parallel relationship types.
+    crate::parallel_meta::settle_after_compaction(&mut next);
     next.search_lsm.retain(|state| {
         !prepared
             .replaced_search_lsm
@@ -4432,6 +4464,7 @@ async fn compact_and_write_edges(
     level: u32,
     gc_tombstones: bool,
     rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_force: bool,
 ) -> Result<(Option<SstDescriptor>, bool, Vec<Uuid>)> {
     let edge_def = schema.edge_type(edge_type).cloned();
     let declared_property_names: Vec<String> = edge_def
@@ -4455,7 +4488,10 @@ async fn compact_and_write_edges(
         )?,
         EdgeDirection::Inverse => None,
     };
-    let (finish, harvest) = run_cpu(move || {
+    // 3.6 c-edges: the multiplicity sidecar of the output.
+    let mut par =
+        crate::parallel_meta::ParallelMetaCollector::new(&declared_property_names, direction, par_force);
+    let (finish, harvest, par) = run_cpu(move || {
         let finish = merge_edge_sources_with(
             bodies,
             &merge_type,
@@ -4464,8 +4500,9 @@ async fn compact_and_write_edges(
             direction,
             gc_tombstones,
             harvest.as_mut(),
+            par.as_mut(),
         )?;
-        Ok::<_, Error>((finish, harvest))
+        Ok::<_, Error>((finish, harvest, par))
     })
     .await??;
     let removed: Vec<Uuid> = sources.iter().map(|d| d.id).collect();
@@ -4480,6 +4517,12 @@ async fn compact_and_write_edges(
             crate::flush::put_sidecar_payload(store.clone(), &path, body).await?;
         }
         descriptor.equality_property_indices = indices;
+    }
+    if let Some((index, path, body)) =
+        par.and_then(|par| par.finish(paths, level, &descriptor.id, edge_type))
+    {
+        crate::flush::put_sidecar_payload(store.clone(), &path, body.into()).await?;
+        descriptor.equality_property_indices.push(index);
     }
     Ok((Some(descriptor), wrote_bloom, removed))
 }
@@ -5769,6 +5812,7 @@ fn merge_edge_sources(
         direction,
         gc_tombstones,
         None,
+        None,
     )
 }
 
@@ -5782,6 +5826,7 @@ fn merge_edge_sources_with(
     direction: EdgeDirection,
     gc_tombstones: bool,
     mut harvest: Option<&mut crate::rel_index::RelIndexCollector>,
+    mut par: Option<&mut crate::parallel_meta::ParallelMetaCollector>,
 ) -> Result<EdgeSstBuild> {
     let mut cursors: Vec<EdgeSourceCursor> = Vec::with_capacity(bodies.len());
     let mut total_keys: u64 = 0;
@@ -5833,6 +5878,9 @@ fn merge_edge_sources_with(
             if !(gc_tombstones && record.tombstone) {
                 if let Some(harvest) = harvest.as_deref_mut() {
                     harvest.observe(&record)?;
+                }
+                if let Some(par) = par.as_deref_mut() {
+                    par.observe(&record)?;
                 }
                 writer.append(record)?;
             }

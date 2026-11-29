@@ -140,14 +140,26 @@ fn describe_writer(format: &StorageFormat) -> String {
 
 /// Refuse a manifest this build cannot read.
 pub fn ensure_readable(manifest: &Manifest) -> Result<()> {
+    ensure_readable_by(manifest, NEWEST_STORAGE_FORMAT_VERSION)
+}
+
+/// Refuse to commit on top of a manifest this build cannot write.
+pub fn ensure_writable(manifest: &Manifest) -> Result<()> {
+    ensure_writable_by(manifest, NEWEST_STORAGE_FORMAT_VERSION)
+}
+
+/// [`ensure_readable`] for a build that supports formats up to `supported`
+/// (3.6 c-edges: lets tests state what an older release, e.g. 3.5.5 at
+/// format 2, decides on a manifest this build writes).
+pub fn ensure_readable_by(manifest: &Manifest, supported: u32) -> Result<()> {
     let Some(format) = &manifest.storage_format else {
         return Ok(());
     };
-    if format.min_reader_version > NEWEST_STORAGE_FORMAT_VERSION {
+    if format.min_reader_version > supported {
         return Err(Error::NewerStorageFormat {
             found: format.version,
             required: format.min_reader_version,
-            supported: NEWEST_STORAGE_FORMAT_VERSION,
+            supported,
             written_by: describe_writer(format),
             access: "read",
         });
@@ -155,17 +167,17 @@ pub fn ensure_readable(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to commit on top of a manifest this build cannot write.
-pub fn ensure_writable(manifest: &Manifest) -> Result<()> {
-    ensure_readable(manifest)?;
+/// [`ensure_writable`] for a build that supports formats up to `supported`.
+pub fn ensure_writable_by(manifest: &Manifest, supported: u32) -> Result<()> {
+    ensure_readable_by(manifest, supported)?;
     let Some(format) = &manifest.storage_format else {
         return Ok(());
     };
-    if format.min_writer_version > NEWEST_STORAGE_FORMAT_VERSION {
+    if format.min_writer_version > supported {
         return Err(Error::NewerStorageFormat {
             found: format.version,
             required: format.min_writer_version,
-            supported: NEWEST_STORAGE_FORMAT_VERSION,
+            supported,
             written_by: describe_writer(format),
             access: "write",
         });
@@ -248,7 +260,11 @@ pub fn relax_after_language_index_drop(next: &mut Manifest) {
     let rel_sidecars = next.ssts.iter().any(|sst| {
         sst.equality_property_indices
             .iter()
-            .any(|index| crate::rel_index::is_descriptor_property(&index.property))
+            .any(|index| {
+                crate::rel_index::is_descriptor_property(&index.property)
+                    // 3.6 c-edges: parallel-relationship multiplicity sidecars.
+                    || crate::parallel_meta::is_descriptor_property(&index.property)
+            })
     });
     if rel_sidecars {
         return;

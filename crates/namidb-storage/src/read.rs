@@ -131,6 +131,9 @@ mod cold_lookup;
 mod search_lsm_read;
 #[path = "warm_published.rs"]
 pub mod warm_published;
+// 3.6 c-edges: topology reads of parallel relationships from metadata.
+#[path = "parallel_topology_read.rs"]
+mod parallel_topology_read;
 // 3.6 r
 #[path = "ordered_prefix_read.rs"]
 mod ordered_prefix_read;
@@ -6553,6 +6556,37 @@ impl<'mt> Snapshot<'mt> {
         Ok(out)
     }
 
+    /// Live relationship count of each `(src, dst)` row of `edge_type`,
+    /// aligned with `pairs` (0 when the pair holds none): one batched lookup
+    /// on this snapshot (3.6 c-edges: `DETACH DELETE` counts what it
+    /// removes without a point read per row).
+    pub async fn batch_edge_instance_counts(
+        &self,
+        edge_type: &str,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<Vec<u64>> {
+        if self.edge_type_has_parallel_rows(edge_type) {
+            if let Some(counts) = self.parallel_instance_counts(edge_type, pairs).await? {
+                return Ok(counts);
+            }
+        } else {
+            return Ok(self
+                .batch_edge_point_lookup_via_sst(edge_type, pairs, false)
+                .await?
+                .into_iter()
+                .map(|row| u64::from(row.is_some()))
+                .collect());
+        }
+        self.batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await?
+            .into_iter()
+            .map(|row| match row {
+                Some(view) => crate::parallel_edges::instance_count(&view.properties),
+                None => Ok(0),
+            })
+            .collect()
+    }
+
     /// Whether `edge_type` may hold parallel relationship rows at this
     /// snapshot; topology-only routes cannot see their multiplicity.
     pub fn edge_type_has_parallel_rows(&self, edge_type: &str) -> bool {
@@ -9532,11 +9566,25 @@ impl<'mt> Snapshot<'mt> {
     #[instrument(skip(self), fields(edge_type = edge_type))]
     pub async fn count_edge_type(&self, edge_type: &str) -> Result<u64> {
         if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: rows plus the relationships the multiplicity
+            // metadata says the parallel rows add.
+            if let Some(parallel) = self.parallel_ordinals_of_type(edge_type).await? {
+                let extra: u64 = parallel
+                    .values()
+                    .map(|ordinals| ordinals.len().saturating_sub(1) as u64)
+                    .sum();
+                return Ok(self.count_edge_rows(edge_type).await? + extra);
+            }
             // Multiplicity lives in the row properties: count relationships,
             // not rows.
             crate::parallel_edges::note_topology_reroute();
             return Ok(self.scan_edge_type(edge_type).await?.len() as u64);
         }
+        self.count_edge_rows(edge_type).await
+    }
+
+    /// Live physical rows of `edge_type` (one per related pair).
+    async fn count_edge_rows(&self, edge_type: &str) -> Result<u64> {
         // Steady-state fast path (the 25 TB shape): one compacted forward
         // SST per type. The manifest already carries exact edge and
         // tombstone counts, and every memtable entry is newer than any
@@ -9657,8 +9705,17 @@ impl<'mt> Snapshot<'mt> {
     /// a memory error instead of growing without bound.
     #[instrument(skip(self), fields(edge_type = edge_type))]
     pub async fn live_edge_pairs(&self, edge_type: &str) -> Result<Vec<(NodeId, NodeId)>> {
-        const PAIR_BYTES: usize = 32;
         if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: one pair per relationship from the metadata.
+            if let Some(parallel) = self.parallel_ordinals_of_type(edge_type).await? {
+                let mut pairs = self.live_edge_rows(edge_type).await?;
+                for (pair, ordinals) in parallel {
+                    for _ in 1..ordinals.len() {
+                        pairs.push(pair);
+                    }
+                }
+                return Ok(pairs);
+            }
             // One pair per relationship, so path counts keep multiplicity.
             crate::parallel_edges::note_topology_reroute();
             return Ok(self
@@ -9668,6 +9725,12 @@ impl<'mt> Snapshot<'mt> {
                 .map(|edge| (edge.src, edge.dst))
                 .collect());
         }
+        self.live_edge_rows(edge_type).await
+    }
+
+    /// Live `(src, dst)` rows of `edge_type` (one per related pair).
+    async fn live_edge_rows(&self, edge_type: &str) -> Result<Vec<(NodeId, NodeId)>> {
+        const PAIR_BYTES: usize = 32;
         let mut retained = crate::cancel::RetainMeter::new();
         let fwd: Vec<usize> = self
             .manifest
@@ -10033,13 +10096,35 @@ impl<'mt> Snapshot<'mt> {
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
         if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: the slim route plus the multiplicity metadata.
+            if let Some(tables) = self.parallel_tables(edge_type).await? {
+                let rows = self
+                    .edge_lookup_topology_rows(edge_type, key, direction)
+                    .await?;
+                let edges = self
+                    .expand_parallel_topology(edge_type, &tables, rows.edges)
+                    .await?;
+                return Ok(EdgeListView { edges });
+            }
+            crate::parallel_meta::note_fallback();
             crate::parallel_edges::note_topology_reroute();
             return self.edge_lookup_via_sst(edge_type, key, direction).await;
         }
+        self.edge_lookup_topology_rows(edge_type, key, direction)
+            .await
+    }
+
+    /// [`Self::edge_lookup_topology`], one view per physical row.
+    async fn edge_lookup_topology_rows(
+        &self,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+    ) -> Result<EdgeListView> {
         if adjacency_enabled() {
             if let Some(cache) = self.adjacency_cache.clone() {
                 return self
-                    .edge_lookup_via_csr(cache, edge_type, key, direction)
+                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
                     .await;
             }
         }
@@ -10235,12 +10320,35 @@ impl<'mt> Snapshot<'mt> {
     ) -> Result<EdgeListView> {
         namidb_core::profile_scope!("Snapshot::edge_lookup_via_csr");
         if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: the CSR plus the multiplicity metadata.
+            if let Some(tables) = self.parallel_tables(edge_type).await? {
+                let rows = self
+                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
+                    .await?;
+                let edges = self
+                    .expand_parallel_topology(edge_type, &tables, rows.edges)
+                    .await?;
+                return Ok(EdgeListView { edges });
+            }
+            crate::parallel_meta::note_fallback();
             // The CSR carries one entry per physical row; the property path
             // sees every relationship of a parallel row.
             crate::parallel_edges::note_topology_reroute();
             let _ = cache;
             return self.edge_lookup_via_sst(edge_type, key, direction).await;
         }
+        self.edge_lookup_via_csr_rows(cache, edge_type, key, direction)
+            .await
+    }
+
+    /// [`Self::edge_lookup_via_csr`], one view per physical row.
+    async fn edge_lookup_via_csr_rows(
+        &self,
+        cache: Arc<AdjacencyCache>,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+    ) -> Result<EdgeListView> {
         let key_bytes = *key.as_bytes();
 
         // 1. Resolve (build on miss) the CSR for this (manifest_version,

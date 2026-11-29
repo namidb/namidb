@@ -315,6 +315,9 @@ pub(super) fn next_manifest(
     for edge_type in parallel_types {
         next.mark_parallel_edges(edge_type);
     }
+    // 3.6 c-edges: the type cannot return to plain before this segment is
+    // flushed.
+    crate::parallel_meta::note_commit(&mut next, parallel_types, seq);
     next.wal_segments.push(WalSegmentDescriptor {
         seq,
         path: segment_path.as_ref().to_string(),
