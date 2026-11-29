@@ -10136,7 +10136,7 @@ impl<'mt> Snapshot<'mt> {
     ) -> Result<EdgeListView> {
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: the slim route plus the multiplicity metadata.
-            if let Some(tables) = self.parallel_tables(edge_type).await? {
+            if let Some(tables) = self.parallel_tables_narrow(edge_type).await? {
                 let rows = self
                     .edge_lookup_topology_rows(edge_type, key, direction)
                     .await?;
@@ -10360,7 +10360,7 @@ impl<'mt> Snapshot<'mt> {
         namidb_core::profile_scope!("Snapshot::edge_lookup_via_csr");
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: the CSR plus the multiplicity metadata.
-            if let Some(tables) = self.parallel_tables(edge_type).await? {
+            if let Some(tables) = self.parallel_tables_narrow(edge_type).await? {
                 let rows = self
                     .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
                     .await?;

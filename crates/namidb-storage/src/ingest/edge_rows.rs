@@ -61,6 +61,57 @@ pub const EDGE_ROW_SCOPE_MAX_ROWS_ENV: &str = "NAMIDB_EDGE_ROW_SCOPE_MAX_ROWS";
 
 const DEFAULT_MAX_ROWS: usize = 65_536;
 
+/// `NAMIDB_EDGE_ROW_SCOPE_MAX_BYTES` (default 32 MiB, 3.6 cf-edges PE-4):
+/// estimated decoded bytes one scope keeps; past it the changed rows are
+/// staged (where the staged-bytes caps apply) and the cache restarts, and
+/// a preload stops hydrating (the rest is read row by row). `0` lifts the
+/// bound (the earlier behaviour, rows only).
+pub const EDGE_ROW_SCOPE_MAX_BYTES_ENV: &str = "NAMIDB_EDGE_ROW_SCOPE_MAX_BYTES";
+
+const DEFAULT_MAX_BYTES: usize = 32 << 20;
+
+/// Pairs in the first committed read of a bounded preload; later reads
+/// are sized from the bytes per row seen so far, so one read overshoots
+/// the bound by about one row.
+const HYDRATE_FIRST_CHUNK: usize = 16;
+const HYDRATE_MAX_CHUNK: usize = 4096;
+
+static PRELOAD_BYTE_STOPS: AtomicU64 = AtomicU64::new(0);
+static SCOPE_BYTE_SETTLES: AtomicU64 = AtomicU64::new(0);
+
+/// `(preloads that stopped hydrating at the byte bound, scope settles the
+/// byte bound forced)` since start (3.6 cf-edges).
+pub fn edge_row_byte_bound_stats() -> (u64, u64) {
+    (
+        PRELOAD_BYTE_STOPS.load(Ordering::Relaxed),
+        SCOPE_BYTE_SETTLES.load(Ordering::Relaxed),
+    )
+}
+
+fn max_bytes() -> Option<usize> {
+    let bound = std::env::var(EDGE_ROW_SCOPE_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_BYTES);
+    (bound > 0).then_some(bound)
+}
+
+/// Estimated decoded bytes of a cached row.
+fn row_bytes(row: &Option<ParallelRow>) -> usize {
+    let Some(row) = row else {
+        return 96;
+    };
+    let maps = row
+        .primary
+        .iter()
+        .chain(row.extra.iter().map(|(_, map)| map))
+        .fold(0usize, |acc, map| {
+            acc.saturating_add(crate::mem_estimate::map_heap_bytes(map))
+                .saturating_add(32)
+        });
+    maps.saturating_add(96)
+}
+
 /// `NAMIDB_EDGE_ROW_SETTLE_DROP_BATCH` (default on, 3.6 c-int2): `0` keeps
 /// a batch staged after its seal-time relationship-row settle failed.
 pub const SETTLE_DROP_BATCH_ENV: &str = "NAMIDB_EDGE_ROW_SETTLE_DROP_BATCH";
@@ -178,6 +229,8 @@ struct CachedRow {
     /// A `CREATE` added or replaced a relationship (the row-size cap
     /// applies when it is staged).
     created: bool,
+    /// 3.6 cf-edges: [`row_bytes`] when cached.
+    bytes: usize,
 }
 
 /// Decoded relationship rows of the open write-operator scope.
@@ -188,6 +241,8 @@ pub(crate) struct EdgeRowCache {
     dirty: usize,
     settling: bool,
     stats: EdgeRowStats,
+    /// 3.6 cf-edges (PE-4): estimated decoded bytes of `rows`.
+    bytes: usize,
 }
 
 impl EdgeRowCache {
@@ -255,6 +310,19 @@ impl WriterSession {
         self.edge_rows.dirty > 0
     }
 
+    /// 3.6 cf-edges: types of the changed, unstaged rows that are parallel.
+    pub(super) fn dirty_parallel_row_types(&self) -> BTreeSet<String> {
+        if self.edge_rows.dirty == 0 {
+            return BTreeSet::new();
+        }
+        self.edge_rows
+            .rows
+            .iter()
+            .filter(|(_, cached)| cached.dirty && cached.row.as_ref().is_some_and(ParallelRow::is_parallel))
+            .map(|((edge_type, _, _), _)| edge_type.clone())
+            .collect()
+    }
+
     /// Stage every changed cached row (one record each) and forget every
     /// cached row; the scope, if any, stays open. Returns the last LSN
     /// staged. A failure drops the rows not staged yet (the caller's
@@ -269,6 +337,7 @@ impl WriterSession {
         }
         let rows = std::mem::take(&mut self.edge_rows.rows);
         self.edge_rows.dirty = 0;
+        self.edge_rows.bytes = 0;
         self.edge_rows.settling = true;
         let mut staged = 0u64;
         let mut last = None;
@@ -351,6 +420,7 @@ impl WriterSession {
     pub(crate) fn abandon_edge_rows(&mut self) {
         self.edge_rows.rows.clear();
         self.edge_rows.dirty = 0;
+        self.edge_rows.bytes = 0;
         self.edge_rows.depth = 0;
     }
 
@@ -369,21 +439,36 @@ impl WriterSession {
                 if old.dirty {
                     self.edge_rows.dirty -= 1;
                 }
+                self.edge_rows.bytes = self.edge_rows.bytes.saturating_sub(old.bytes);
             }
         }
     }
 
-    fn insert_cached_row(&mut self, key: RowKey, row: CachedRow) -> Result<()> {
-        if !self.edge_rows.rows.contains_key(&key) && self.edge_rows.rows.len() >= max_rows() {
-            // Bounded memory: stage what changed and start over.
-            self.settle_edge_rows()?;
+    fn insert_cached_row(&mut self, key: RowKey, mut row: CachedRow) -> Result<()> {
+        row.bytes = row_bytes(&row.row);
+        if !self.edge_rows.rows.contains_key(&key) {
+            let over_rows = self.edge_rows.rows.len() >= max_rows();
+            // 3.6 cf-edges (PE-4): decoded bytes are bounded too.
+            let over_bytes = !self.edge_rows.rows.is_empty()
+                && max_bytes()
+                    .is_some_and(|bound| self.edge_rows.bytes.saturating_add(row.bytes) > bound);
+            if over_rows || over_bytes {
+                if over_bytes && !over_rows {
+                    SCOPE_BYTE_SETTLES.fetch_add(1, Ordering::Relaxed);
+                }
+                // Bounded memory: stage what changed and start over.
+                self.settle_edge_rows()?;
+            }
         }
         let dirty = row.dirty;
+        let bytes = row.bytes;
         if let Some(old) = self.edge_rows.rows.insert(key, row) {
             if old.dirty {
                 self.edge_rows.dirty -= 1;
             }
+            self.edge_rows.bytes = self.edge_rows.bytes.saturating_sub(old.bytes);
         }
+        self.edge_rows.bytes = self.edge_rows.bytes.saturating_add(bytes);
         if dirty {
             self.edge_rows.dirty += 1;
         }
@@ -456,6 +541,7 @@ impl WriterSession {
                 schema_version,
                 dirty: false,
                 created: false,
+                bytes: 0,
             },
         )
     }
@@ -497,6 +583,8 @@ impl WriterSession {
             }
         }
         let mut loaded: Vec<(RowKey, Option<ParallelRow>)> = Vec::new();
+        let mut loaded_bytes = 0usize;
+        let mut hydrated = 0usize;
         if !need.is_empty() {
             stats.snapshots += 1;
             let snapshot = self.snapshot();
@@ -524,16 +612,42 @@ impl WriterSession {
                 if existing.is_empty() {
                     continue;
                 }
-                stats.hydrated_rows += existing.len() as u64;
-                let rows = snapshot
-                    .batch_lookup_edge_rows_raw(edge_type, &existing)
-                    .await?;
-                for (&(src, dst), view) in existing.iter().zip(rows) {
-                    let row = match view {
-                        Some(view) => Some(ParallelRow::from_properties(view.properties)?),
-                        None => None,
+                // 3.6 cf-edges (PE-4): hydrate in chunks and stop at the
+                // scope's byte bound; the pairs left are read row by row
+                // when the operator reaches them (the cache settles first).
+                let bound = max_bytes();
+                let mut at = 0usize;
+                while at < existing.len() {
+                    let take = match bound {
+                        None => existing.len() - at,
+                        Some(bound) => {
+                            let used = self.edge_rows.bytes.saturating_add(loaded_bytes);
+                            if used > bound {
+                                PRELOAD_BYTE_STOPS.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            if hydrated == 0 || loaded_bytes == 0 {
+                                HYDRATE_FIRST_CHUNK
+                            } else {
+                                let per_row = (loaded_bytes / hydrated).max(1);
+                                ((bound - used) / per_row).clamp(1, HYDRATE_MAX_CHUNK)
+                            }
+                        }
                     };
-                    loaded.push((row_key(edge_type, src, dst), row));
+                    let part = &existing[at..(at + take).min(existing.len())];
+                    at += part.len();
+                    crate::cancel::check()?;
+                    stats.hydrated_rows += part.len() as u64;
+                    let rows = snapshot.batch_lookup_edge_rows_raw(edge_type, part).await?;
+                    for (&(src, dst), view) in part.iter().zip(rows) {
+                        let row = match view {
+                            Some(view) => Some(ParallelRow::from_properties(view.properties)?),
+                            None => None,
+                        };
+                        loaded_bytes = loaded_bytes.saturating_add(row_bytes(&row));
+                        hydrated += 1;
+                        loaded.push((row_key(edge_type, src, dst), row));
+                    }
                 }
             }
         }
@@ -546,6 +660,7 @@ impl WriterSession {
                     schema_version,
                     dirty: false,
                     created: false,
+                    bytes: 0,
                 },
             )?;
         }
@@ -557,6 +672,7 @@ impl WriterSession {
                     schema_version: 1,
                     dirty: false,
                     created: false,
+                    bytes: 0,
                 },
             )?;
         }
@@ -685,6 +801,7 @@ impl WriterSession {
                 schema_version: record.schema_version,
                 dirty: false,
                 created: false,
+                bytes: 0,
             },
         )?;
         Ok((Some(lsn), 0))
@@ -763,6 +880,7 @@ impl WriterSession {
                 schema_version: record.schema_version,
                 dirty: false,
                 created: false,
+                bytes: 0,
             },
         )?;
         Ok(Some(lsn))

@@ -150,6 +150,12 @@ pub use ingest::{
     edge_row_batch_enabled, edge_row_global_stats, edge_row_settle_stats, EdgeRowPreload,
     EdgeRowStats, EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV, SETTLE_DROP_BATCH_ENV,
 };
+// 3.6 cf-edges: parallel types of a batch, per-request bytes, scope bytes.
+pub use ingest::{
+    edge_row_byte_bound_stats, parallel_staging_stats, EDGE_ROW_SCOPE_MAX_BYTES_ENV,
+    PARALLEL_MAX_BATCH_STAGED_BYTES_ENV, PARALLEL_STAGED_PER_REQUEST_ENV,
+    PARALLEL_TYPES_FROM_FOLD_ENV,
+};
 // 3.6 fmw: concurrent write statements.
 pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};
 pub use ingest::ForkOutcome;

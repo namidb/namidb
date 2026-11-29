@@ -58,6 +58,9 @@ pub const PARALLEL_EDGES_UNFLAG_ENV: &str = "NAMIDB_PARALLEL_EDGES_UNFLAG";
 /// kept in memory, process-wide.
 pub const PARALLEL_EDGE_META_CACHE_ENV: &str = "NAMIDB_PARALLEL_EDGE_META_CACHE_BYTES";
 
+/// `NAMIDB_PARALLEL_EDGE_META_DROP_WHEN_OFF` (default on, 3.6 cf-edges).
+pub const PARALLEL_EDGE_META_DROP_WHEN_OFF_ENV: &str = "NAMIDB_PARALLEL_EDGE_META_DROP_WHEN_OFF";
+
 /// Reserved equality-descriptor name of the sidecar.
 pub const DESCRIPTOR_PROPERTY: &str = "__namidb_par";
 
@@ -93,6 +96,8 @@ static TYPES_UNFLAGGED: AtomicU64 = AtomicU64::new(0);
 static TYPES_ADOPTED: AtomicU64 = AtomicU64::new(0);
 static PAIRS_RESOLVED: AtomicU64 = AtomicU64::new(0);
 static FEATURE_ORPHANS_ADOPTED: AtomicU64 = AtomicU64::new(0);
+static CLAIMS_DROPPED: AtomicU64 = AtomicU64::new(0);
+static NARROW_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide counters of this module.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -113,6 +118,13 @@ pub struct ParallelMetaStats {
     /// Interrupted commits (manifest body without pointer) adopted at claim
     /// whose body raised the namespace's feature format (FMT-7).
     pub feature_orphans_adopted: u64,
+    /// 3.6 cf-edges: maintenance claims dropped by a manifest written with
+    /// `NAMIDB_PARALLEL_EDGE_META=0` (PE-2).
+    pub claims_dropped: u64,
+    /// 3.6 cf-edges: single-pair / single-node reads that took the property
+    /// path because the type's sidecars are not cached and too large to
+    /// fetch for one read (PE-3).
+    pub narrow_fallbacks: u64,
 }
 
 pub fn stats() -> ParallelMetaStats {
@@ -124,6 +136,8 @@ pub fn stats() -> ParallelMetaStats {
         types_adopted: TYPES_ADOPTED.load(Ordering::Relaxed),
         pairs_resolved: PAIRS_RESOLVED.load(Ordering::Relaxed),
         feature_orphans_adopted: FEATURE_ORPHANS_ADOPTED.load(Ordering::Relaxed),
+        claims_dropped: CLAIMS_DROPPED.load(Ordering::Relaxed),
+        narrow_fallbacks: NARROW_FALLBACKS.load(Ordering::Relaxed),
     }
 }
 
@@ -151,6 +165,10 @@ pub(crate) fn note_answer() {
 
 pub(crate) fn note_fallback() {
     META_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_narrow_fallback() {
+    NARROW_FALLBACKS.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn note_resolved(pairs: usize) {
@@ -196,6 +214,24 @@ pub(crate) fn note_flagged(manifest: &mut Manifest, edge_type: &str) {
             .entry(edge_type.to_string())
             .or_default();
     }
+}
+
+/// 3.6 cf-edges (PE-2): with the knob off this process writes SSTs without
+/// sidecars, so every manifest it writes stops claiming maintenance
+/// (`parallel_edge_meta` is cleared). A maintained type's SST without a
+/// sidecar is trusted to hold no reserved row; once the knob is back on the
+/// types go through the backfill again before they are trusted (or
+/// unflagged). `NAMIDB_PARALLEL_EDGE_META_DROP_WHEN_OFF=0` keeps the
+/// entries (the earlier behaviour).
+pub(crate) fn drop_claims_when_disabled(next: &mut Manifest) {
+    if next.parallel_edge_meta.is_empty()
+        || enabled()
+        || crate::background::env_flag_off(PARALLEL_EDGE_META_DROP_WHEN_OFF_ENV)
+    {
+        return;
+    }
+    CLAIMS_DROPPED.fetch_add(next.parallel_edge_meta.len() as u64, Ordering::Relaxed);
+    next.parallel_edge_meta.clear();
 }
 
 /// A commit at WAL segment `seq` staged reserved rows of `types`.
@@ -501,7 +537,7 @@ impl ParTable {
             .is_some_and(|entry| entry.src == *src && entry.dst == *dst)
     }
 
-    fn approx_bytes(&self) -> usize {
+    pub(crate) fn approx_bytes(&self) -> usize {
         64 + self
             .entries
             .iter()

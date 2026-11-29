@@ -231,6 +231,9 @@ impl Manifest {
             parallel_edge_meta: self.parallel_edge_meta.clone(),
             relationship_indexes: self.relationship_indexes.clone(),
         };
+        // 3.6 cf-edges (PE-2): a process that writes no sidecar must not
+        // pass on a claim that every SST of a type has one.
+        crate::parallel_meta::drop_claims_when_disabled(&mut next);
         crate::format::stamp_feature_formats(&mut next);
         next
     }
