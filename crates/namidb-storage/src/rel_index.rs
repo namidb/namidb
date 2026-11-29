@@ -87,6 +87,12 @@ pub fn descriptor_property(property: &str) -> String {
     format!("{DESCRIPTOR_PREFIX}{property}")
 }
 
+/// Whether a sidecar descriptor name is a relationship index's
+/// ([`descriptor_property`]).
+pub fn is_descriptor_property(name: &str) -> bool {
+    name.starts_with(DESCRIPTOR_PREFIX)
+}
+
 /// Default index name, mirroring the node form.
 pub fn default_name(edge_type: &str, property: &str) -> String {
     format!("index_rel_{edge_type}_{property}")

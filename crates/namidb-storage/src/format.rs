@@ -22,8 +22,14 @@
 //! that never used them stays readable and writable by 3.5.x. Once used,
 //! `min_reader_version` / `min_writer_version` become 3 and a 3.5.x binary
 //! refuses the namespace with its `NewerStorageFormat` error instead of
-//! mis-serving it. The raise is sticky: dropping the index later does not
-//! lower `min_reader_version` again.
+//! mis-serving it. Dropping the last language-analyzer full-text index
+//! lowers the stamp again when nothing else needs format 3
+//! ([`relax_after_language_index_drop`]), so a rollback to 3.5.x can serve
+//! the namespace after `DROP INDEX`; a raise for parallel relationships or a
+//! relationship index (whose sidecars outlive its `DROP INDEX`) stays.
+//! `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps every raise (sticky). A feature
+//! that 3.6 reads but 3.5.x does not must be named in
+//! [`required_feature_format`], or that drop could lower its stamp.
 //!
 //! A manifest without a stamp was written by NamiDB 3.3.1 or older. Its
 //! format is inferred from the data it references (see
@@ -204,6 +210,50 @@ pub fn stamp_feature_formats(manifest: &mut Manifest) {
     stamp.version = stamp.version.max(required);
     stamp.min_reader_version = stamp.min_reader_version.max(required);
     stamp.min_writer_version = stamp.min_writer_version.max(required);
+}
+
+/// `NAMIDB_STORAGE_FORMAT_RELAX` (default on): `0` keeps a format-3 raise
+/// after the last feature that needed it is gone (3.6.0 before this switch).
+pub const STORAGE_FORMAT_RELAX_ENV: &str = "NAMIDB_STORAGE_FORMAT_RELAX";
+
+fn relax_enabled() -> bool {
+    !crate::background::env_flag_off(STORAGE_FORMAT_RELAX_ENV)
+}
+
+/// The commit that drops a language-analyzer full-text index
+/// ([`crate::WriterSession::drop_text_index`]): lower a format-3 stamp back
+/// to the base format when nothing left in `next` needs format 3. The
+/// index's descriptor, build states, Search-LSM generations and `.ft` SSTs
+/// leave the manifest in that same commit, so nothing a 3.5.x reader would
+/// mis-serve is left, and a rollback to 3.5.x can serve the namespace again.
+/// Kept: a stamp above format 3 (a newer writer's requirement this build
+/// cannot judge), any remaining format-3 feature
+/// ([`required_feature_format`]), and relationship-index sidecars still in
+/// SSTs after their index was dropped (they stay until compaction rewrites
+/// those SSTs; a 3.5.x compaction must not see them). Only this commit
+/// lowers a stamp: a raise for any other reason is never undone.
+pub fn relax_after_language_index_drop(next: &mut Manifest) {
+    if !relax_enabled() || required_feature_format(next) != 0 {
+        return;
+    }
+    let Some(stamp) = next.storage_format.as_ref() else {
+        return;
+    };
+    if stamp.min_reader_version != TEXT_LANGUAGE_ANALYZER_FORMAT
+        || stamp.min_writer_version != TEXT_LANGUAGE_ANALYZER_FORMAT
+        || stamp.version != TEXT_LANGUAGE_ANALYZER_FORMAT
+    {
+        return;
+    }
+    let rel_sidecars = next.ssts.iter().any(|sst| {
+        sst.equality_property_indices
+            .iter()
+            .any(|index| crate::rel_index::is_descriptor_property(&index.property))
+    });
+    if rel_sidecars {
+        return;
+    }
+    next.storage_format = Some(StorageFormat::current());
 }
 
 /// Refuse to write a manifest whose stamp does not cover its contents: a
