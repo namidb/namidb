@@ -7651,6 +7651,32 @@ impl<'mt> Snapshot<'mt> {
         Ok(result)
     }
 
+    // 3.6 c-plan
+    /// The exact live node count of `label` (every label with `None`) when
+    /// it is known without reading any data: the snapshot's exact count
+    /// cell, the property-index cache at this generation, or the manifest
+    /// in the compacted / disjoint case. `None` when only a read could
+    /// tell; [`Self::count_nodes`] then reconciles.
+    pub fn cached_node_count(&self, label: Option<&str>) -> Option<u64> {
+        if let Some(count) = self
+            .exact_node_counts
+            .as_ref()
+            .and_then(|counts| counts.count(label))
+        {
+            return Some(count);
+        }
+        if let Some((cache, generation)) = self
+            .property_index_cache
+            .as_ref()
+            .zip(self.property_index_generation)
+        {
+            if let Some(count) = cache.node_count_at(label, generation) {
+                return Some(count);
+            }
+        }
+        self.metadata_node_count(label)
+    }
+
     /// Count live nodes exactly, using manifest metadata in the compacted /
     /// disjoint case and the ordinary last-write-wins reconciliation
     /// otherwise. A writer-attached snapshot caches the reconciled total and

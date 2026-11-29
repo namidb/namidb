@@ -138,6 +138,18 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
         }
         ExpressionKind::In { item, list } => {
             let item_v = evaluate_ref(item, row, params)?;
+            // 3.6 c-plan: a long `IN $list` probes a set built once per
+            // statement (see `exec::in_sets`).
+            if let ExpressionKind::Parameter(name) = &list.kind {
+                if let Some(answer) = crate::exec::in_sets::probe(params, name, &item_v) {
+                    return Ok(answer);
+                }
+            }
+            if let ExpressionKind::List(items) = &list.kind {
+                if let Some(answer) = eval_in_literals(&item_v, items) {
+                    return Ok(answer);
+                }
+            }
             let list_v = evaluate_ref(list, row, params)?;
             Ok(eval_in(&item_v, &list_v))
         }
@@ -761,6 +773,58 @@ pub fn order_for_sort(a: &RuntimeValue, b: &RuntimeValue, direction_desc: bool) 
     } else {
         base
     }
+}
+
+// 3.6 c-plan
+/// `item IN [literal, ...]` without building the list: a long literal list
+/// (a procedure `filter: {k: [...]}` becomes one) was materialised, every
+/// string cloned, once per evaluated row. Compares exactly as [`is_equal`]
+/// over [`literal_to_runtime`] does; `None` (evaluate the list) for a short
+/// list, a non-literal element or an item that is not a number, string or
+/// boolean.
+fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<RuntimeValue> {
+    if items.len() < crate::exec::in_sets::MIN_SET_LEN
+        || !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::InParamSets)
+        || !matches!(
+            item,
+            RuntimeValue::Integer(_)
+                | RuntimeValue::Float(_)
+                | RuntimeValue::String(_)
+                | RuntimeValue::Bool(_)
+        )
+    {
+        return None;
+    }
+    let mut has_null = false;
+    let mut hit = false;
+    for element in items {
+        let ExpressionKind::Literal(literal) = &element.kind else {
+            return None;
+        };
+        if hit {
+            continue;
+        }
+        hit = match (item, literal) {
+            (_, Literal::Null) => {
+                has_null = true;
+                false
+            }
+            (RuntimeValue::Integer(x), Literal::Integer(y)) => x == y,
+            (RuntimeValue::Integer(x), Literal::Float(y)) => (*x as f64) == *y,
+            (RuntimeValue::Float(x), Literal::Float(y)) => x == y,
+            (RuntimeValue::Float(x), Literal::Integer(y)) => (*y as f64) == *x,
+            (RuntimeValue::Bool(x), Literal::Boolean(y)) => x == y,
+            (RuntimeValue::String(x), Literal::String(y)) => x == y,
+            _ => false,
+        };
+    }
+    Some(if hit {
+        RuntimeValue::Bool(true)
+    } else if has_null {
+        RuntimeValue::Null
+    } else {
+        RuntimeValue::Bool(false)
+    })
 }
 
 fn eval_in(item: &RuntimeValue, list: &RuntimeValue) -> RuntimeValue {

@@ -1398,6 +1398,8 @@ impl Metrics {
         render_text_prefix_and_gaps(&mut out);
         // 3.6 c-bolt
         render_bolt_timeouts(&mut out);
+        // 3.6 c-plan
+        render_plan_limits(&mut out);
         out
     }
 }
@@ -3769,5 +3771,41 @@ fn render_bolt_timeouts(out: &mut String) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
+}
+
+// 3.6 c-plan
+/// Work- and memory-bounding routes from [`namidb_query::exec::plan_limits`].
+fn render_plan_limits(out: &mut String) {
+    use std::fmt::Write as _;
+    let c = namidb_query::exec::plan_limits::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_plan_limit_route_total 3.6 routes that bound work before doing it \
+         (subquery_limit_pushed: plans whose LIMIT moved below one-row subqueries; \
+         expand_aggregate_streamed: aggregates that folded their Expand input as it was \
+         produced; early_row_cap_refused: reads refused before running because their result \
+         provably exceeded the row cap; expand_scan_targets: expands that resolved their \
+         endpoints from one projected scan of the target label; \
+         expand_scan_targets_abandoned: such scans skipped or dropped as too large; \
+         in_param_sets_built / in_param_set_probes: long IN $list filters answered from a \
+         per-statement hash set)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_plan_limit_route_total counter");
+    for (route, value) in [
+        ("subquery_limit_pushed", c.subquery_limit_pushed),
+        ("expand_aggregate_streamed", c.expand_aggregate_streamed),
+        ("early_row_cap_refused", c.early_row_cap_refused),
+        ("expand_scan_targets", c.expand_scan_targets),
+        (
+            "expand_scan_targets_abandoned",
+            c.expand_scan_targets_abandoned,
+        ),
+        ("in_param_sets_built", c.in_param_sets_built),
+        ("in_param_set_probes", c.in_param_set_probes),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_plan_limit_route_total{{route=\"{route}\"}} {value}"
+        );
     }
 }

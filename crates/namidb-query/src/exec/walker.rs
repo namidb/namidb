@@ -220,7 +220,15 @@ pub async fn execute_with_limits(
     deadline: Option<std::time::Instant>,
     row_cap: Option<usize>,
 ) -> Result<Vec<Row>, ExecError> {
-    crate::exec::limits::with_limits(deadline, row_cap, execute(plan, snapshot, params)).await
+    // 3.6 c-plan: a result that provably holds more rows than the cap is
+    // refused before any of it is read.
+    crate::exec::early_refusal::refuse_over_row_cap(plan, snapshot, params, row_cap)?;
+    crate::exec::limits::with_limits(
+        deadline,
+        row_cap,
+        crate::exec::in_sets::with_param_sets(params, execute(plan, snapshot, params)),
+    )
+    .await
 }
 
 /// Always-flat entry point — bypasses the `NAMIDB_FACTORIZE` env check.
@@ -292,8 +300,12 @@ pub(crate) fn execute_inner_with_routing<'a>(
             // big producers already failed fast if the operator outgrew the
             // budget mid-flight; this boundary check covers every operator.
             if let Some(base) = mem_base {
+                // 3.6 c-plan: an aggregate's memory stop counts the rows it
+                // read (set where it folds them), not the groups it built.
+                let produced =
+                    (!matches!(plan, LogicalPlan::Aggregate { .. })).then_some(rows.len());
                 crate::exec::memory::settle(base, rows, operator_output_kind(plan)).map_err(
-                    |e| crate::exec::memory::attribute(e, plan.operator_name(), Some(rows.len())),
+                    |e| crate::exec::memory::attribute(e, plan.operator_name(), produced),
                 )?;
             }
         }
@@ -1388,9 +1400,23 @@ fn execute_operator<'a>(
                         .await?
                 {
                     Ok(rows)
+                } else if let Some(rows) = try_fused_expand_aggregate(
+                    input,
+                    group_by,
+                    aggregations,
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    Ok(rows)
                 } else {
                     let rows =
                         execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                    // 3.6 c-plan: a memory stop names the rows it had read.
+                    let read = rows.len();
                     // 3.6 fpl: the input was charged at its operator
                     // boundary, and this operator settles its own output.
                     if aggregations_stream(aggregations) || aggregations_fold(aggregations) {
@@ -1398,6 +1424,7 @@ fn execute_operator<'a>(
                     } else {
                         execute_aggregate(rows, group_by, aggregations, params)
                     }
+                    .map_err(|e| crate::exec::memory::attribute(e, "Aggregate", Some(read)))
                 }
             }
 
@@ -2554,6 +2581,68 @@ pub(crate) async fn execute_expand_projected(
     projection: Option<&BTreeSet<String>>,
     semi: Option<&SemiProbe<'_>>,
 ) -> Result<Vec<Row>, ExecError> {
+    execute_expand_projected_into(
+        rows,
+        source,
+        edge_type,
+        direction,
+        rel_alias,
+        target_alias,
+        target_labels,
+        length,
+        optional,
+        back_reference,
+        shortest,
+        path_binding,
+        unique_rels,
+        snapshot,
+        edge_read_mode,
+        skip_target_materialize,
+        cap,
+        endpoint_distinct,
+        projection,
+        semi,
+        None,
+    )
+    .await
+}
+
+// 3.6 c-plan
+/// Where a streamed Expand hands each row it produces (see
+/// [`try_fused_expand_aggregate`]).
+pub(crate) type ExpandSink<'s> = dyn FnMut(Row) -> Result<(), ExecError> + Send + 's;
+
+/// [`execute_expand_projected`] that, with `sink`, hands every row of the
+/// single-hop path to `sink` as it is produced instead of collecting it, and
+/// hydrates the endpoints in waves of
+/// [`plan_limits::aggregate_expand_wave`](crate::exec::plan_limits::aggregate_expand_wave)
+/// edges. The returned rows are the ones the routes that do not stream
+/// produced (none on the single-hop path); a caller folds them after the
+/// streamed ones, which keeps the emission order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_expand_projected_into(
+    rows: Vec<Row>,
+    source: &str,
+    edge_type: Option<&[String]>,
+    direction: RelationshipDirection,
+    rel_alias: Option<&str>,
+    target_alias: &str,
+    target_labels: &[String],
+    length: Option<crate::parser::RelationshipLength>,
+    optional: bool,
+    back_reference: bool,
+    shortest: crate::plan::ShortestMode,
+    path_binding: Option<&str>,
+    unique_rels: &[String],
+    snapshot: &Snapshot<'_>,
+    edge_read_mode: EdgeReadMode,
+    skip_target_materialize: bool,
+    cap: Option<usize>,
+    endpoint_distinct: bool,
+    projection: Option<&BTreeSet<String>>,
+    semi: Option<&SemiProbe<'_>>,
+    mut sink: Option<&mut ExpandSink<'_>>,
+) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
@@ -2708,9 +2797,40 @@ pub(crate) async fn execute_expand_projected(
     // Endpoints of the current seed window, resolved once for all of its
     // seeds; see `window_expand_targets`.
     let mut window_targets: Option<WindowTargets> = None;
+    // 3.6 c-plan: once the hop has resolved a large share of its target
+    // label batch by batch, read the label's projected columns once and
+    // answer every later endpoint from them (see `exec::expand_scan`).
+    let mut scan_plan = crate::exec::expand_scan::ScanTargetsPlan::new(
+        snapshot,
+        target_labels,
+        projection,
+        max == 1
+            && min == 1
+            && !back_reference
+            && shortest == crate::plan::ShortestMode::None
+            && path_binding.is_none()
+            && !endpoint_bfs,
+        skip_target_materialize,
+        cap.is_some(),
+        rows.len(),
+    );
+    let mut scanned_targets: Option<HashMap<NodeId, namidb_storage::NodeView>> = None;
     for row_index in 0..rows.len() {
         if row_index >= prefetched_until {
             window_targets = None;
+        }
+        if row_index >= prefetched_until
+            && scanned_targets.is_none()
+            && scan_plan
+                .as_ref()
+                .is_some_and(|plan| plan.due(row_index, rows.len()))
+        {
+            if let Some(plan) = scan_plan.as_mut() {
+                if let Some((map, bytes)) = plan.scan(snapshot).await? {
+                    meter.add(bytes)?;
+                    scanned_targets = Some(map);
+                }
+            }
         }
         if row_index >= prefetched_until && (exact_prefetch || seed_prefetch) {
             let window_len = if cap.is_some() {
@@ -2756,7 +2876,7 @@ pub(crate) async fn execute_expand_projected(
                     hub_read_ahead || memtable_edges,
                 )
                 .await?;
-                if seed_prefetch && max == 1 && !back_reference {
+                if seed_prefetch && max == 1 && !back_reference && scanned_targets.is_none() {
                     let (targets, cut) = window_expand_targets(
                         window,
                         source,
@@ -2768,6 +2888,11 @@ pub(crate) async fn execute_expand_projected(
                         cap.is_some().then_some(capped_target_budget),
                     )
                     .await?;
+                    if let (Some(plan), Some(window)) = (scan_plan.as_mut(), targets.as_ref()) {
+                        for (covered, resolved) in &window.subs {
+                            plan.observe(resolved, covered.len());
+                        }
+                    }
                     window_targets = targets;
                     // A capped window cut at its endpoint budget: the next
                     // window starts at the first seed left out (at least one
@@ -2807,13 +2932,17 @@ pub(crate) async fn execute_expand_projected(
             // nothing: OPTIONAL pads again, a plain MATCH drops the row.
             Some(RuntimeValue::Null) => {
                 if optional {
-                    out.push(optional_null_row(
+                    let padded = optional_null_row(
                         row,
                         rel_alias,
                         target_alias,
                         back_reference,
                         path_binding,
-                    ));
+                    );
+                    match sink.as_mut() {
+                        Some(sink) => sink(padded)?,
+                        None => out.push(padded),
+                    }
                 }
                 continue;
             }
@@ -3119,11 +3248,20 @@ pub(crate) async fn execute_expand_projected(
             // endpoint BFS (all three carry pruning state whose meaning
             // depends on seeing a whole level).
             let total_edges: usize = step_neighbours.iter().map(|(_, n)| n.len()).sum();
-            let wave_hydration = cap.is_some()
+            // 3.6 c-plan: a streamed Expand (rows folded as they are
+            // produced) hydrates in fixed waves too, so it holds one wave of
+            // endpoint views at a time instead of every endpoint of a hub.
+            let sink_waves = sink.is_some()
                 && max == 1
                 && !back_reference
                 && shortest == crate::plan::ShortestMode::None
                 && !endpoint_bfs;
+            let wave_hydration = (cap.is_some()
+                && max == 1
+                && !back_reference
+                && shortest == crate::plan::ShortestMode::None
+                && !endpoint_bfs)
+                || sink_waves;
             let mut wave_start = 0usize;
             // An identity-only, unlabelled endpoint is only proven to exist,
             // and is rejected only when it was deleted, so the first window
@@ -3136,10 +3274,15 @@ pub(crate) async fn execute_expand_projected(
             let mut wave_size = match cap {
                 Some(cap) if wave_hydration && identity_endpoints => cap.max(1),
                 Some(cap) if wave_hydration => cap.saturating_mul(4).max(512),
+                _ if sink_waves => crate::exec::plan_limits::aggregate_expand_wave(),
                 _ => total_edges,
             };
             while wave_start < total_edges || wave_start == 0 {
                 let wave_end = wave_start.saturating_add(wave_size).min(total_edges);
+                // Storage charges the endpoint views it hydrates for this
+                // wave; a streamed wave drops them before the next one.
+                let wave_storage_mark =
+                    sink_waves.then(crate::exec::memory::storage_retained_bytes);
                 // Collect the endpoints of THIS window only.
                 let mut unique_targets: Vec<NodeId> = Vec::new();
                 let mut seen_targets: std::collections::HashSet<NodeId> =
@@ -3179,15 +3322,27 @@ pub(crate) async fn execute_expand_projected(
                 let target_membership = match window_hit {
                     Some(targets) => targets,
                     None => {
-                        own_targets = prepare_expand_targets(
-                            snapshot,
-                            target_labels,
-                            &unique_targets,
-                            skip_target_materialize,
-                            true,
-                            max > 1,
-                        )
-                        .await?;
+                        own_targets = match scanned_targets.as_ref() {
+                            // 3.6 c-plan: answered by the label scan.
+                            Some(map) => {
+                                crate::exec::expand_scan::targets_from_scan(map, &unique_targets)
+                            }
+                            None => {
+                                let resolved = prepare_expand_targets(
+                                    snapshot,
+                                    target_labels,
+                                    &unique_targets,
+                                    skip_target_materialize,
+                                    true,
+                                    max > 1,
+                                )
+                                .await?;
+                                if let Some(plan) = scan_plan.as_mut() {
+                                    plan.observe(&resolved, unique_targets.len());
+                                }
+                                resolved
+                            }
+                        };
                         &own_targets
                     }
                 };
@@ -3500,8 +3655,12 @@ pub(crate) async fn execute_expand_projected(
                                         continue;
                                     }
                                 }
-                                hop_results.push(hit_row);
                                 matched_any = true;
+                                match sink.as_mut() {
+                                    // 3.6 c-plan: streamed, never collected.
+                                    Some(sink) => sink(hit_row)?,
+                                    None => hop_results.push(hit_row),
+                                }
                                 // shortestPath: at most one row per
                                 // (source, target). Stop the whole BFS
                                 // for this seed row.
@@ -3531,6 +3690,9 @@ pub(crate) async fn execute_expand_projected(
                     }
                 }
                 wave_start = wave_end;
+                if let Some(mark) = wave_storage_mark {
+                    crate::exec::memory::release_storage_since(mark);
+                }
                 if !wave_hydration || wave_start >= total_edges {
                     break;
                 }
@@ -3542,7 +3704,9 @@ pub(crate) async fn execute_expand_projected(
                         break;
                     }
                 }
-                wave_size = wave_size.saturating_mul(2);
+                if !sink_waves {
+                    wave_size = wave_size.saturating_mul(2);
+                }
             }
             if cap_met {
                 crate::exec::graph_routes::record_cap_exit();
@@ -3586,13 +3750,12 @@ pub(crate) async fn execute_expand_projected(
         if matched_any {
             out.append(&mut hop_results);
         } else if optional {
-            out.push(optional_null_row(
-                row,
-                rel_alias,
-                target_alias,
-                back_reference,
-                path_binding,
-            ));
+            let padded =
+                optional_null_row(row, rel_alias, target_alias, back_reference, path_binding);
+            match sink.as_mut() {
+                Some(sink) => sink(padded)?,
+                None => out.push(padded),
+            }
         }
     }
     Ok(out)
@@ -16233,6 +16396,136 @@ async fn try_fused_unwind_aggregate(
     fold.finish().map(Some)
 }
 
+// 3.6 c-plan
+/// `MATCH (a)-[:R]->(b) [WHERE ...] RETURN <keys>, <aggregates>` (every
+/// aggregate with an exact streamed fold, a single-hop Expand under at most
+/// a chain of Filters): fold each expanded row as the Expand produces it
+/// instead of materialising every row first. The Expand hydrates its
+/// endpoints in waves of `NAMIDB_AGGREGATE_EXPAND_WAVE` edges and drops each
+/// wave's views before the next, so a `collect()` over a hub's neighbours
+/// holds what it gathers plus one wave, not every expanded row (each a copy
+/// of the seed row plus the endpoint) on top of it. Rows are folded in the
+/// order the Expand emits them, the Filters run in plan order on each row,
+/// and the row cap counts the rows the Expand would have produced, so the
+/// result and the errors are those of the two-step path.
+/// `None` when the shape does not fuse (`NAMIDB_AGGREGATE_EXPAND_STREAM=0`,
+/// or `NAMIDB_AGGREGATE_ACCOUNTING=0`).
+async fn try_fused_expand_aggregate(
+    input: &LogicalPlan,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    outer: Option<&Row>,
+    routing: &PlanRouting,
+) -> Result<Option<Vec<Row>>, ExecError> {
+    if !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::ExpandAggregateStream)
+        || !aggregate_accounting_enabled()
+        || !(aggregations_stream(aggregations) || aggregations_fold(aggregations))
+    {
+        return Ok(None);
+    }
+    let mut filters: Vec<&Expression> = Vec::new();
+    let mut cursor = input;
+    while let LogicalPlan::Filter { input, predicate } = cursor {
+        filters.push(predicate);
+        cursor = input;
+    }
+    let LogicalPlan::Expand {
+        input: seeds,
+        source,
+        edge_type,
+        direction,
+        rel_alias,
+        target_alias,
+        target_labels,
+        length,
+        optional,
+        back_reference,
+        shortest,
+        path_binding,
+        unique_rels,
+    } = cursor
+    else {
+        return Ok(None);
+    };
+    if length.is_some()
+        || *back_reference
+        || *shortest != crate::plan::ShortestMode::None
+        || path_binding.is_some()
+    {
+        return Ok(None);
+    }
+    // Stacked Filters apply bottom-up.
+    filters.reverse();
+    let rows = execute_inner_with_routing(seeds, snapshot, params, outer, routing).await?;
+    crate::exec::plan_limits::record_expand_aggregate_streamed();
+    let mut fold = StreamFold::new(group_by, aggregations, params);
+    let mut produced = 0usize;
+    // The fold's state moved into the charged total as it grows, so the
+    // Expand's own meters and the storage reads see it too.
+    let mut charged = 0usize;
+    let mut process = |row: Row| -> Result<(), ExecError> {
+        if produced.is_multiple_of(namidb_storage::cancel::CHECK_STRIDE) {
+            crate::exec::limits::check_row_cap(produced)?;
+        }
+        produced += 1;
+        for predicate in &filters {
+            if evaluate(predicate, &row, params)?.as_bool() != Some(true) {
+                return Ok(());
+            }
+        }
+        fold.fold(&row)?;
+        let grown = fold.meter.bytes();
+        if grown >= crate::exec::memory::METER_FLUSH_BYTES {
+            crate::exec::memory::exchange(0, grown)?;
+            fold.meter.release(grown);
+            charged = charged.saturating_add(grown);
+        }
+        Ok(())
+    };
+    let streamed = {
+        let sink: &mut ExpandSink<'_> = &mut process;
+        execute_expand_projected_into(
+            rows,
+            source,
+            edge_type.as_deref(),
+            *direction,
+            rel_alias.as_deref(),
+            target_alias,
+            target_labels,
+            None,
+            *optional,
+            false,
+            *shortest,
+            None,
+            unique_rels,
+            snapshot,
+            routing.edge_read_mode(rel_alias.as_deref(), None),
+            should_skip_target_materialize(routing, target_alias, None, None, false),
+            None,
+            false,
+            routing.target_projection(target_alias, None),
+            None,
+            Some(sink),
+        )
+        .await
+    };
+    let outcome = streamed.and_then(|leftover| {
+        for row in leftover {
+            process(row)?;
+        }
+        Ok(())
+    });
+    let read = produced;
+    outcome
+        .and_then(|()| crate::exec::limits::check_row_cap(read))
+        .map_err(|e| crate::exec::memory::attribute(e, "Aggregate", Some(read)))?;
+    // `finish` accounts the groups once, as output.
+    crate::exec::memory::exchange(charged, 0)?;
+    fold.finish().map(Some)
+}
+
 /// `NAMIDB_FUSED_SCAN_VISIT=1`: a fused scan aggregate with no pushed
 /// predicate streams the label through the charged SST visitor
 /// (3.6.0-rc1). Off by default: on a label with a large text property that
@@ -20197,12 +20490,36 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                 walk(left, live.clone(), out);
                 walk(right, live, out);
             }
+            // 3.6 c-plan: a per-row node lookup (`UNWIND ... MATCH (b:L {k:
+            // x})`) reads its key expressions and adds its alias to each
+            // row; every other binding passes through untouched. Its alias
+            // stays live too, so a row that already binds it keeps it.
+            LogicalPlan::NodeById { input, id, .. } if lookups_pass_liveness() => {
+                let mut child = live;
+                read(id, &mut child);
+                walk(input, child, out);
+            }
+            LogicalPlan::NodeByPropertyValue { input, value, .. } if lookups_pass_liveness() => {
+                let mut child = live;
+                read(value, &mut child);
+                walk(input, child, out);
+            }
+            LogicalPlan::NodeByPropertyTuple { input, values, .. } if lookups_pass_liveness() => {
+                let mut child = live;
+                for value in values {
+                    read(value, &mut child);
+                }
+                walk(input, child, out);
+            }
             other => {
                 for child in other.children() {
                     walk(child, None, out);
                 }
             }
         }
+    }
+    fn lookups_pass_liveness() -> bool {
+        crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::UnwindThroughLookups)
     }
     let mut out = HashMap::new();
     let root = plan_result_names_its_columns(plan).then(BTreeSet::new);
