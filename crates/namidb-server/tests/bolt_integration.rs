@@ -2255,3 +2255,296 @@ async fn bolt_reset_interrupts_a_running_read() {
     goodbye(&mut stream).await;
     task.abort();
 }
+
+// ─── 3.6 c-bolt: per-request timeouts over Bolt ──────────────────────────
+
+/// Send RUN with `extra` and return its first answer.
+async fn run_with_extra(
+    stream: &mut TcpStream,
+    cypher: &str,
+    extra: BTreeMap<String, Value>,
+) -> Response {
+    let run = Value::Struct {
+        tag: struct_tag::RUN,
+        fields: vec![
+            Value::String(cypher.into()),
+            Value::Map(BTreeMap::new()),
+            Value::Map(extra),
+        ],
+    };
+    send_msg(stream, &pack(&run)).await;
+    recv_msg(stream).await
+}
+
+fn tx_timeout_extra(ms: i64) -> BTreeMap<String, Value> {
+    BTreeMap::from([("tx_timeout".to_string(), Value::Int(ms))])
+}
+
+async fn send_reset(stream: &mut TcpStream) {
+    let reset = Value::Struct {
+        tag: struct_tag::RESET,
+        fields: vec![],
+    };
+    send_msg(stream, &pack(&reset)).await;
+}
+
+/// Read answers until a SUCCESS (the RESET's), returning them all.
+async fn answers_until_success(stream: &mut TcpStream, within: Duration) -> Vec<Response> {
+    tokio::time::timeout(within, async {
+        let mut responses = Vec::new();
+        loop {
+            let response = recv_msg(stream).await;
+            let done = matches!(response, Response::Success(_));
+            responses.push(response);
+            if done {
+                return responses;
+            }
+        }
+    })
+    .await
+    .expect("no SUCCESS in time")
+}
+
+fn failure_of(response: &Response) -> (String, String) {
+    let Response::Failure(meta) = response else {
+        panic!("expected FAILURE, got {response:?}");
+    };
+    let text = |key: &str| match meta.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    (text("code"), text("message"))
+}
+
+async fn count_label(stream: &mut TcpStream, label: &str) -> i64 {
+    let (_, rows) = pull_all(stream, &format!("MATCH (n:{label}) RETURN count(n) AS c")).await;
+    match rows[0].get("c") {
+        Some(Value::Int(c)) => *c,
+        other => panic!("count answered {other:?}"),
+    }
+}
+
+/// An auto-commit RUN's `tx_timeout` lowers the server's write timeout, a
+/// larger one is clamped to it (no `NAMIDB_WRITE_TIMEOUT_MAX` here), and the
+/// timeout failure carries the limit, the elapsed time and the progress, as
+/// the HTTP 504 does. Nothing is committed.
+#[tokio::test]
+async fn bolt_run_tx_timeout_lowers_the_write_timeout_and_is_clamped() {
+    // Server read/write timeout 1.5 s.
+    let (bolt_addr, task) = boot_bolt_full(
+        "bolt-c-run-timeout",
+        Duration::ZERO,
+        Duration::from_millis(1500),
+    )
+    .await;
+    let mut stream = TcpStream::connect(bolt_addr).await.expect("connect bolt");
+    handshake(&mut stream).await;
+    hello_and_logon(&mut stream, "test-token").await;
+    let endless = "UNWIND range(1, 50000000) AS i \
+                   CREATE (:Doc {i: i, v: reduce(s = 0, x IN range(1, 200) | s + x)})";
+
+    // Lowered to 200 ms.
+    let started = std::time::Instant::now();
+    let answer = run_with_extra(&mut stream, endless, tx_timeout_extra(200)).await;
+    let took = started.elapsed();
+    let (code, message) = failure_of(&answer);
+    assert_eq!(code, "Neo.ClientError.Transaction.TransactionTimedOut");
+    for part in ["(limit 200 ms)", "nothing was committed", "nodes created"] {
+        assert!(message.contains(part), "{part:?} missing from {message:?}");
+    }
+    assert!(
+        took < Duration::from_millis(1400),
+        "the lowered timeout fired after {took:?}"
+    );
+    send_reset(&mut stream).await;
+    answers_until_success(&mut stream, Duration::from_secs(5)).await;
+
+    // An hour asked, the server's 1.5 s granted.
+    let started = std::time::Instant::now();
+    let answer = run_with_extra(&mut stream, endless, tx_timeout_extra(3_600_000)).await;
+    let took = started.elapsed();
+    let (code, message) = failure_of(&answer);
+    assert_eq!(code, "Neo.ClientError.Transaction.TransactionTimedOut");
+    assert!(message.contains("(limit 1500 ms)"), "{message:?}");
+    assert!(
+        took < Duration::from_secs(10),
+        "the clamped timeout fired after {took:?}"
+    );
+    send_reset(&mut stream).await;
+    answers_until_success(&mut stream, Duration::from_secs(5)).await;
+
+    // A read RUN is bounded by its tx_timeout too.
+    let answer = run_with_extra(
+        &mut stream,
+        "UNWIND range(1, 50000000) AS i RETURN sum(reduce(s = 0, x IN range(1, 200) | s + x)) AS t",
+        tx_timeout_extra(200),
+    )
+    .await;
+    assert_eq!(
+        failure_of(&answer).0,
+        "Neo.ClientError.Transaction.TransactionTimedOut"
+    );
+    send_reset(&mut stream).await;
+    answers_until_success(&mut stream, Duration::from_secs(5)).await;
+
+    assert_eq!(
+        count_label(&mut stream, "Doc").await,
+        0,
+        "nothing was committed"
+    );
+    goodbye(&mut stream).await;
+    task.abort();
+}
+
+/// A BEGIN `tx_timeout` bounds the whole transaction: an idle transaction
+/// is rolled back at its deadline, releasing the writer to the next client
+/// at once, and its COMMIT then fails with the timeout. No server timeouts
+/// and no idle timeout are set, so only the client's budget can do this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bolt_begin_tx_timeout_expires_the_transaction_and_releases_the_writer() {
+    let (bolt_addr, task) = boot_bolt("bolt-c-begin-timeout", Duration::ZERO).await;
+    let mut a = TcpStream::connect(bolt_addr).await.expect("connect a");
+    handshake(&mut a).await;
+    hello_and_logon(&mut a, "test-token").await;
+    let begin = Value::Struct {
+        tag: struct_tag::BEGIN,
+        fields: vec![Value::Map(tx_timeout_extra(400))],
+    };
+    send_msg(&mut a, &pack(&begin)).await;
+    assert!(matches!(recv_msg(&mut a).await, Response::Success(_)));
+    pull_all(&mut a, "CREATE (:Person {name: 'Staged'})").await;
+
+    // B's write waits for A's writer, and gets it when A's budget runs out.
+    let mut b = TcpStream::connect(bolt_addr).await.expect("connect b");
+    handshake(&mut b).await;
+    hello_and_logon(&mut b, "test-token").await;
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        pull_all(&mut b, "CREATE (:Person {name: 'After'})"),
+    )
+    .await
+    .expect("the expired transaction kept the writer");
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(3), "B waited {waited:?}");
+
+    // A's COMMIT is answered with the timeout (no unsolicited FAILURE came
+    // before it), and nothing of A was committed.
+    let commit_msg = Value::Struct {
+        tag: struct_tag::COMMIT,
+        fields: vec![],
+    };
+    send_msg(&mut a, &pack(&commit_msg)).await;
+    let (code, message) = failure_of(&recv_msg(&mut a).await);
+    assert_eq!(code, "Neo.ClientError.Transaction.TransactionTimedOut");
+    assert!(message.contains("400 ms"), "{message:?}");
+    send_reset(&mut a).await;
+    assert!(matches!(recv_msg(&mut a).await, Response::Success(_)));
+    let (_, rows) = pull_all(&mut a, "MATCH (p:Person) RETURN p.name AS name").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].get("name"), Some(&Value::String("After".into())));
+
+    // A statement inside a transaction runs under the transaction's
+    // deadline, and its timeout reports progress.
+    let begin = Value::Struct {
+        tag: struct_tag::BEGIN,
+        fields: vec![Value::Map(tx_timeout_extra(300))],
+    };
+    send_msg(&mut a, &pack(&begin)).await;
+    assert!(matches!(recv_msg(&mut a).await, Response::Success(_)));
+    let answer = run_with_extra(
+        &mut a,
+        "UNWIND range(1, 50000000) AS i \
+         CREATE (:Doc {i: i, v: reduce(s = 0, x IN range(1, 200) | s + x)})",
+        BTreeMap::new(),
+    )
+    .await;
+    let (code, message) = failure_of(&answer);
+    assert_eq!(code, "Neo.ClientError.Transaction.TransactionTimedOut");
+    for part in [
+        "(limit 300 ms)",
+        "the transaction was rolled back",
+        "nodes created",
+    ] {
+        assert!(message.contains(part), "{part:?} missing from {message:?}");
+    }
+    send_reset(&mut a).await;
+    answers_until_success(&mut a, Duration::from_secs(5)).await;
+    assert_eq!(count_label(&mut b, "Doc").await, 0);
+
+    // Inside its budget a transaction commits normally.
+    let begin = Value::Struct {
+        tag: struct_tag::BEGIN,
+        fields: vec![Value::Map(tx_timeout_extra(10_000))],
+    };
+    send_msg(&mut a, &pack(&begin)).await;
+    assert!(matches!(recv_msg(&mut a).await, Response::Success(_)));
+    pull_all(&mut a, "CREATE (:Person {name: 'InTime'})").await;
+    commit(&mut a).await;
+    assert_eq!(count_label(&mut b, "Person").await, 2);
+
+    goodbye(&mut a).await;
+    goodbye(&mut b).await;
+    task.abort();
+}
+
+/// A CPU-bound statement inside an explicit transaction no longer keeps the
+/// connection from seeing a RESET: the statement stops at once, the
+/// transaction is rolled back and the writer is free for the next client.
+/// No timeouts are set, so only the RESET can stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bolt_reset_interrupts_a_running_in_tx_statement_and_frees_the_writer() {
+    let (bolt_addr, task) = boot_bolt("bolt-c-tx-reset", Duration::ZERO).await;
+    let mut a = TcpStream::connect(bolt_addr).await.expect("connect a");
+    handshake(&mut a).await;
+    hello_and_logon(&mut a, "test-token").await;
+    let mut b = TcpStream::connect(bolt_addr).await.expect("connect b");
+    handshake(&mut b).await;
+    hello_and_logon(&mut b, "test-token").await;
+
+    for statement in [
+        // A write: every input row is a cooperative check.
+        "UNWIND range(1, 1000000) AS i \
+         CREATE (:Spin {v: reduce(s = 0, x IN range(1, 20000) | s + x)})",
+        // A read against the transaction's overlay.
+        "UNWIND range(1, 1000000) AS i \
+         RETURN sum(reduce(s = 0, x IN range(1, 5000) | s + x)) AS t",
+    ] {
+        begin(&mut a).await;
+        let run = Value::Struct {
+            tag: struct_tag::RUN,
+            fields: vec![
+                Value::String(statement.into()),
+                Value::Map(BTreeMap::new()),
+                Value::Map(BTreeMap::new()),
+            ],
+        };
+        send_msg(&mut a, &pack(&run)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let sent = std::time::Instant::now();
+        send_reset(&mut a).await;
+        let answers = answers_until_success(&mut a, Duration::from_secs(10)).await;
+        let latency = sent.elapsed();
+        assert!(
+            matches!(answers.first(), Some(Response::Failure(_))),
+            "{statement}: the interrupted RUN must fail: {answers:?}"
+        );
+        assert!(
+            latency < Duration::from_secs(3),
+            "{statement}: RESET took {latency:?}"
+        );
+        // The writer is free.
+        tokio::time::timeout(Duration::from_secs(5), pull_all(&mut b, "CREATE (:Free)"))
+            .await
+            .expect("the reset transaction kept the writer");
+    }
+    assert_eq!(
+        count_label(&mut b, "Spin").await,
+        0,
+        "nothing was committed"
+    );
+    assert_eq!(count_label(&mut b, "Free").await, 2);
+    goodbye(&mut a).await;
+    goodbye(&mut b).await;
+    task.abort();
+}
