@@ -38,6 +38,8 @@ const PAGE_PAYLOAD_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const EXTERNAL_LEAF_OVERHEAD_V1: usize = 2 + 8 + 4;
 const EXTERNAL_LEAF_OVERHEAD_V2: usize = EXTERNAL_LEAF_OVERHEAD_V1 + 4;
 const EQUALITY_LEAF_OVERHEAD: usize = EXTERNAL_LEAF_OVERHEAD_V2;
+/// Widest key an equality builder accepts without declining the build.
+pub(crate) const MAX_EQUALITY_KEY_LEN: usize = PAGE_PAYLOAD_SIZE - EQUALITY_LEAF_OVERHEAD;
 const SEPARATOR_SPOOL_HEADER_BYTES: usize = 12;
 const LABEL_FOOTER_MAGIC: &[u8; 8] = b"NAMILF02";
 const LABEL_FOOTER_BYTES: usize = 72;
