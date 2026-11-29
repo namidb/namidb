@@ -105,7 +105,62 @@ pub(super) struct PipelineState {
     /// removed only staged rows with an LSN above `floor`. With a sealed
     /// batch in flight a discard drops the rows staged after the seal only,
     /// so "the drop count changed" no longer means "my rows are gone".
-    drop_floors: std::collections::VecDeque<(u64, u64)>,
+    drop_floors: std::collections::VecDeque<DropRecord>,
+}
+
+/// One recorded drop of staged rows (see [`PipelineState::drop_floors`]).
+#[derive(Debug, Clone)]
+pub(super) struct DropRecord {
+    /// `dropped_batches` after the drop.
+    count: u64,
+    /// The drop removed only staged rows with an LSN above `floor`.
+    floor: u64,
+    /// Set when the drop followed a failed in-flight commit (rv-commit
+    /// CP-1): the rows in `(floor, sealed_last_lsn]` were in that commit,
+    /// whose outcome may be unknown (a lost pointer-CAS response, a
+    /// panicked I/O task). Their waiters must get the commit's error, never
+    /// "rolled back, safe to retry".
+    failure: Option<Arc<CommitFailure>>,
+}
+
+#[derive(Debug)]
+pub(super) struct CommitFailure {
+    sealed_last_lsn: u64,
+    /// `Some(m)` when the error was `Error::Precondition(m)` (every
+    /// "commit outcome indeterminate" error is): rebuilt as the same variant.
+    precondition: Option<String>,
+    display: String,
+}
+
+impl CommitFailure {
+    fn of(sealed_last_lsn: u64, error: &Error) -> Self {
+        Self {
+            sealed_last_lsn,
+            precondition: match error {
+                Error::Precondition(message) => Some(message.clone()),
+                _ => None,
+            },
+            display: error.to_string(),
+        }
+    }
+
+    fn error(&self) -> Error {
+        match &self.precondition {
+            Some(message) => Error::Precondition(message.clone()),
+            None => Error::precondition(format!(
+                "the group commit this write joined failed: {}",
+                self.display
+            )),
+        }
+    }
+}
+
+/// `NAMIDB_DROP_KEEPS_COMMIT_ERROR` (default on; `0` = 3.6 pre-fix: a
+/// failed in-flight commit settled by a DDL, a maintenance install or a
+/// reopen is reported to its group waiters as "rolled back").
+fn drop_keeps_commit_error() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_DROP_KEEPS_COMMIT_ERROR"))
 }
 
 /// How many recent drops [`WriterSession::rows_dropped_since`] can tell
@@ -606,8 +661,10 @@ impl CommitPlan {
             last_lsn,
             committed_node_mutations,
         } = self;
-        let (outcome, (node_count_changes, claimant_delta)) =
-            tokio::join!(Box::pin(io.run()), Box::pin(deltas.resolve()));
+        let (outcome, (node_count_changes, claimant_delta)) = tokio::join!(
+            Box::pin(crate::store_limit::commit_zone(io.run())),
+            Box::pin(deltas.resolve())
+        );
         DurableCommit {
             outcome,
             poisoned: io.poisoned,
@@ -783,7 +840,9 @@ impl WriterSession {
             Err(error) => {
                 if on_failure == OnFailure::DropAll {
                     PIPELINE_FAILURES.fetch_add(1, Ordering::Relaxed);
-                    self.drop_all_staged();
+                    let failure = drop_keeps_commit_error()
+                        .then(|| Arc::new(CommitFailure::of(durable.last_lsn, &error)));
+                    self.drop_all_staged(failure);
                 }
                 return Err(error);
             }
@@ -903,11 +962,11 @@ impl WriterSession {
 
     /// Drop every staged row (the in-flight prefix included) after a failed
     /// in-flight commit.
-    fn drop_all_staged(&mut self) {
+    fn drop_all_staged(&mut self, failure: Option<Arc<CommitFailure>>) {
         self.fw1.in_flight = None;
         self.fw1.point_seeds.store(0, Ordering::Relaxed);
         if !self.pending.records.is_empty() || !self.pending_payloads.is_empty() {
-            self.note_drop(self.durable_lsn);
+            self.note_drop_with(self.durable_lsn, failure);
         }
         self.pending.records.clear();
         self.pending_payloads.clear();
@@ -1128,6 +1187,10 @@ impl WriterSession {
 
     /// Count one drop of the staged rows with an LSN above `floor`.
     pub(super) fn note_drop(&mut self, floor: u64) {
+        self.note_drop_with(floor, None);
+    }
+
+    fn note_drop_with(&mut self, floor: u64, failure: Option<Arc<CommitFailure>>) {
         // 3.6 fmw: staged rows a concurrent-write fork may have read are gone.
         self.concurrent_log.bump_epoch();
         self.dropped_batches = self.dropped_batches.saturating_add(1);
@@ -1135,16 +1198,44 @@ impl WriterSession {
         if drops.len() == DROP_FLOORS_KEPT {
             drops.pop_front();
         }
-        drops.push_back((self.dropped_batches, floor));
+        drops.push_back(DropRecord {
+            count: self.dropped_batches,
+            floor,
+            failure,
+        });
     }
 
     /// Carry the drop history across a reopen (which replaces the session).
-    pub(super) fn take_drop_floors(&mut self) -> std::collections::VecDeque<(u64, u64)> {
+    pub(super) fn take_drop_floors(&mut self) -> std::collections::VecDeque<DropRecord> {
         std::mem::take(&mut self.fw1.drop_floors)
     }
 
-    pub(super) fn restore_drop_floors(&mut self, drops: std::collections::VecDeque<(u64, u64)>) {
+    pub(super) fn restore_drop_floors(&mut self, drops: std::collections::VecDeque<DropRecord>) {
         self.fw1.drop_floors = drops;
+    }
+
+    /// The error of the failed in-flight commit that dropped the record
+    /// staged at `lsn` (registered while [`Self::dropped_batches`] was
+    /// `registered`), when it was part of that commit. Whoever installed
+    /// the failure (the committer, a DDL, a maintenance install or a
+    /// reopen), the record's group waiter must get this error rather than
+    /// "rolled back": the outcome may be unknown and the rows may already
+    /// be durable. `None` when the record was not dropped, or was dropped
+    /// by a discard or by a failed commit it did not belong to.
+    pub fn dropped_by_failed_commit(&self, registered: u64, lsn: u64) -> Option<Error> {
+        if registered == self.dropped_batches {
+            return None;
+        }
+        self.fw1
+            .drop_floors
+            .iter()
+            .filter(|drop| drop.count > registered && lsn > drop.floor)
+            .find_map(|drop| {
+                drop.failure
+                    .as_ref()
+                    .filter(|failure| lsn <= failure.sealed_last_lsn)
+                    .map(|failure| failure.error())
+            })
     }
 
     /// Was the record staged at `lsn`, while [`Self::dropped_batches`] was
@@ -1157,9 +1248,9 @@ impl WriterSession {
         }
         let drops = &self.fw1.drop_floors;
         match drops.front() {
-            Some(&(oldest, _)) if oldest <= registered.saturating_add(1) => drops
+            Some(oldest) if oldest.count <= registered.saturating_add(1) => drops
                 .iter()
-                .any(|&(count, floor)| count > registered && lsn > floor),
+                .any(|drop| drop.count > registered && lsn > drop.floor),
             _ => true,
         }
     }
