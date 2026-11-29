@@ -492,6 +492,50 @@ pub(super) fn hoist_in_projection(
                     .unwrap_or(SourceSpan::point(0)),
             ));
         }
+        // The keys' subqueries are lowered over the projection's INPUT, so
+        // a body naming a column the projection introduces (`… AS k`, or an
+        // alias that shadows an input variable) would resolve it against
+        // the input. ORDER BY sees the projected column first: refuse
+        // instead of answering from the wrong binding.
+        let projected: BTreeSet<&str> = items
+            .iter()
+            .filter_map(|item| {
+                let alias = item.alias.as_ref()?;
+                let pass_through = matches!(&item.expression.kind,
+                    ExpressionKind::Variable(v) if v.name == alias.name);
+                (!pass_through).then_some(alias.name.as_str())
+            })
+            .collect();
+        if !projected.is_empty() {
+            for key in &order_by {
+                let mut clash: Option<String> = None;
+                visit_hoistable(&key.expression, &mut |sq| {
+                    let mut named = BTreeSet::new();
+                    crate::optimize::visit_query_aliases(&sq.query, &mut named);
+                    if clash.is_none() {
+                        clash = if named.contains(crate::optimize::OPAQUE_ALIAS) {
+                            projected.iter().next().map(|s| s.to_string())
+                        } else {
+                            projected
+                                .iter()
+                                .find(|p| named.contains(**p))
+                                .map(|s| s.to_string())
+                        };
+                    }
+                });
+                if let Some(name) = clash {
+                    return Err(LowerError::new(
+                        LowerErrorKind::UnsupportedFeature,
+                        format!(
+                            "COUNT {{ … }} / COLLECT {{ … }} in ORDER BY cannot read `{name}`, \
+                             a column introduced by the projection; use WITH to project it \
+                             first and order the next clause by the subquery"
+                        ),
+                        key.expression.span,
+                    ));
+                }
+            }
+        }
         for key in order_by.iter_mut() {
             if contains_hoistable_subquery(&key.expression) {
                 plan = hoist_subqueries(&mut key.expression, plan, ctx, &mut introduced)?;

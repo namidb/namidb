@@ -434,3 +434,30 @@ fn in_transactions_and_scope_syntax_round_trip() {
     assert!(q.as_call_in_transactions().is_none());
     assert!(q.has_call_in_transactions());
 }
+
+/// QR-4: a COUNT / COLLECT body in ORDER BY that names a column the
+/// projection introduces (`… AS k`) would be resolved before the projection,
+/// against the input's variables: refused with a clear error rather than
+/// answered from a same-named input variable. Input variables passed
+/// through keep working.
+#[tokio::test]
+async fn order_by_subquery_naming_a_projection_alias_is_refused() {
+    for q in [
+        "MATCH (n:A) WITH n, n.k AS v RETURN v AS n ORDER BY COUNT { (n)-->() }",
+        "MATCH (a:A) RETURN a.k AS k ORDER BY COUNT { MATCH (b:B) WHERE b.v = k } DESC",
+        "MATCH (a:A) WITH a.k AS k ORDER BY COLLECT { MATCH (b:B) WHERE b.v = k RETURN b.v } \
+         RETURN k",
+    ] {
+        let err = lower(&parse(q).unwrap_or_else(|e| panic!("parse {q}: {e:?}")))
+            .expect_err(q)
+            .to_string();
+        assert!(err.contains("projection"), "{q}: {err}");
+    }
+    let w = graph("fcy-order-alias").await;
+    let passed = read(
+        &w,
+        "MATCH (a:A) RETURN a, a.k AS k ORDER BY COUNT { (a)-->() } DESC, k",
+    )
+    .await;
+    assert_eq!(col(&passed, "k"), vec![int(1), int(3), int(2)]);
+}
