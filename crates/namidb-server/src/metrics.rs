@@ -1396,6 +1396,8 @@ impl Metrics {
         render_concurrent_writes(&mut out);
         // 3.6 c-text
         render_text_prefix_and_gaps(&mut out);
+        // 3.6 c-bolt
+        render_bolt_timeouts(&mut out);
         out
     }
 }
@@ -3733,4 +3735,39 @@ fn render_text_prefix_and_gaps(out: &mut String) {
     );
     let _ = writeln!(out, "# TYPE namidb_text_stopword_gap_phrases_total counter");
     let _ = writeln!(out, "namidb_text_stopword_gap_phrases_total {gap_phrases}");
+}
+
+// 3.6 c-bolt: Bolt per-request timeouts and explicit-transaction statements
+// ([`crate::bolt_timeout`]).
+fn render_bolt_timeouts(out: &mut String) {
+    use std::fmt::Write as _;
+    let counters: [(&str, &str, u64); 4] = [
+        (
+            "namidb_bolt_tx_timeout_requests_total",
+            "Bolt RUN/BEGIN requests whose tx_timeout set the statement's or the transaction's \
+             timeout.",
+            crate::bolt_timeout::timeout_requests(),
+        ),
+        (
+            "namidb_bolt_tx_timeout_clamped_total",
+            "Bolt tx_timeout requests above what the server allows, capped at its limit.",
+            crate::bolt_timeout::timeout_clamped(),
+        ),
+        (
+            "namidb_bolt_tx_expired_at_commit_total",
+            "Bolt COMMITs refused because the transaction's tx_timeout had run out; nothing was \
+             committed.",
+            crate::bolt_timeout::tx_expired_at_commit(),
+        ),
+        (
+            "namidb_bolt_tx_statements_off_runtime_total",
+            "Bolt explicit-transaction statements that ran on a blocking-pool thread.",
+            crate::bolt_timeout::tx_statements_off_runtime(),
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }

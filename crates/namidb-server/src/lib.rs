@@ -10,6 +10,8 @@ pub mod auth;
 pub mod authz;
 mod auto_index;
 pub mod bolt;
+// 3.6 c-bolt
+pub mod bolt_timeout;
 // 3.6 fcy: CALL { } IN TRANSACTIONS and multi-statement requests.
 mod in_transactions;
 // 3.6 fddl
