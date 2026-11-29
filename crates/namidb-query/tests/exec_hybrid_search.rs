@@ -1077,8 +1077,16 @@ mod indexed_sparse_filter {
         let mut docs = other_docs(16);
         docs.extend([
             ("eligible-a".into(), "acme".into(), "alpha a1 a2 a3".into()),
-            ("eligible-b".into(), "acme".into(), "alpha b1 b2 b3 b4".into()),
-            ("eligible-c".into(), "acme".into(), "alpha c1 c2 c3 c4 c5".into()),
+            (
+                "eligible-b".into(),
+                "acme".into(),
+                "alpha b1 b2 b3 b4".into(),
+            ),
+            (
+                "eligible-c".into(),
+                "acme".into(),
+                "alpha c1 c2 c3 c4 c5".into(),
+            ),
         ]);
         let borrowed = borrowed_docs(&docs);
         let (writer, _ids, _probe) = indexed_corpus("hybrid-ft-member-cap", &borrowed).await;
@@ -1094,14 +1102,26 @@ mod indexed_sparse_filter {
         let scanned = run(&writer, cypher, vec![]).await;
         let took = thread_counts().since(&before);
         std::env::remove_var(MAX_IDS_ENV);
-        assert_eq!(took.text_fallback(TextFallback::MemberScored), 0, "{took:?}");
-        assert_eq!(took.text_fallback(TextFallback::CandidateCap), 1, "{took:?}");
+        assert_eq!(
+            took.text_fallback(TextFallback::MemberScored),
+            0,
+            "{took:?}"
+        );
+        assert_eq!(
+            took.text_fallback(TextFallback::CandidateCap),
+            1,
+            "{took:?}"
+        );
         assert_eq!(titles(&scanned), titles(&uncapped));
         // Under the bound (the default) the members are scored.
         let before = thread_counts();
         let scored = run(&writer, cypher, vec![]).await;
         let took = thread_counts().since(&before);
-        assert_eq!(took.text_fallback(TextFallback::MemberScored), 1, "{took:?}");
+        assert_eq!(
+            took.text_fallback(TextFallback::MemberScored),
+            1,
+            "{took:?}"
+        );
         assert_eq!(titles(&scored), titles(&uncapped));
     }
 

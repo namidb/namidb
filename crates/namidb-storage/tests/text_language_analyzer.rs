@@ -295,20 +295,25 @@ async fn dropping_the_last_language_index_lowers_the_format_again() {
 
     writer.drop_text_index("doc_ft", false).await.unwrap();
     let manifest = writer.current_manifest();
-    assert_eq!(
-        namidb_storage::format::required_feature_format(manifest),
-        0
-    );
+    assert_eq!(namidb_storage::format::required_feature_format(manifest), 0);
     let stamp = manifest.storage_format.clone().unwrap();
-    assert_eq!(stamp.min_reader_version, STORAGE_FORMAT_VERSION, "{stamp:?}");
-    assert_eq!(stamp.min_writer_version, STORAGE_FORMAT_VERSION, "{stamp:?}");
+    assert_eq!(
+        stamp.min_reader_version, STORAGE_FORMAT_VERSION,
+        "{stamp:?}"
+    );
+    assert_eq!(
+        stamp.min_writer_version, STORAGE_FORMAT_VERSION,
+        "{stamp:?}"
+    );
     assert_eq!(stamp.version, STORAGE_FORMAT_VERSION, "{stamp:?}");
     let json = head_json(&store, &paths, &writer).await;
     assert_eq!(json["storage_format"]["min_reader_version"], 2);
     assert_eq!(json["storage_format"]["min_writer_version"], 2);
 
     // Later commits keep the base format, and the namespace still works.
-    writer.upsert_node("Doc", NodeId::new(), &doc("Otro documento")).unwrap();
+    writer
+        .upsert_node("Doc", NodeId::new(), &doc("Otro documento"))
+        .unwrap();
     writer.commit_batch().await.unwrap();
     let stamp = writer.current_manifest().storage_format.clone().unwrap();
     assert_eq!(stamp.min_reader_version, STORAGE_FORMAT_VERSION);
