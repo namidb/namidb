@@ -1243,6 +1243,7 @@ impl Metrics {
         render_fedge_counters(&mut out);
         render_c_edges_counters(&mut out); // 3.6 c-edges
         render_c_int2_counters(&mut out); // 3.6 c-int2
+        render_cf_writes_counters(&mut out); // 3.6 cf-writes
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -4286,4 +4287,27 @@ fn render_c_int2_counters(out: &mut String) {
         "namidb_compaction_input_ndv_fold_tolerated_total {}",
         namidb_storage::ndv_fold::fold_tolerated_inputs()
     );
+}
+
+// 3.6 cf-writes
+fn render_cf_writes_counters(out: &mut String) {
+    use std::fmt::Write as _;
+    for (name, help, value) in [
+        (
+            "namidb_staging_request_exemptions_total",
+            "Statements that staged past the staging-during-commit caps because they were \
+             admitted behind the in-flight commit before (or had nothing staged ahead of them).",
+            namidb_storage::staging_request_exemptions(),
+        ),
+        (
+            "namidb_background_flush_parallel_seq_tolerated_total",
+            "Off-lock flush installs kept although commits moved a parallel relationship \
+             type's last WAL segment while the flush was built.",
+            namidb_storage::flush_parallel_seq_tolerated(),
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }

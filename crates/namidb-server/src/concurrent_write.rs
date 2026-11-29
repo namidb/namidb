@@ -25,8 +25,9 @@
 //! describe. `NAMIDB_CONCURRENT_WRITES=0` restores 3.5.5 exactly;
 //! `NAMIDB_CONCURRENT_WRITES_MAX` (default 64) bounds the forks in flight per
 //! namespace (beyond it statements wait for the writer, as before); 3.6
-//! c-write sizes it from the CPU count and adds a process-wide bound
-//! (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`).
+//! c-write adds a process-wide bound (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`,
+//! default 128) and, with `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=1`, sizes
+//! the per-namespace bound from the CPU count.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,22 +64,37 @@ pub(crate) fn max_in_flight() -> usize {
 /// Default of [`max_in_flight`]. 3.6 c-write (SRV-6): sized from the CPUs
 /// the process may use, 32 per CPU within 32..=256 (64 on two CPUs, the
 /// fixed default before). `NAMIDB_CONCURRENT_WRITES_MAX=64` restores it.
+///
+/// 3.6 cf-writes (WP-6): each fork pins a blocking-pool thread for its whole
+/// run (I/O waits included), next to the reads and the off-runtime writes on
+/// the same 512-thread pool; until a high-CPU stress run is clean the
+/// default is the fixed 64 again. `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=1`
+/// sizes it from the CPUs (3.6 pre-fix).
 fn default_max_in_flight() -> usize {
+    if !scale_by_cpu() {
+        return 64;
+    }
     let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
     max_in_flight_for_cpus(cpus)
+}
+
+fn scale_by_cpu() -> bool {
+    std::env::var("NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU").is_ok_and(|value| value.trim() == "1")
 }
 
 fn max_in_flight_for_cpus(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(32, 256)
 }
 
-/// 3.6 c-write (SRV-6): `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` (default 256;
-/// `0` = no process-wide bound, 3.6.0-rc1): forks in flight across every
-/// namespace of the process. Each runs on a blocking thread and buffers its
-/// write set; beyond the bound statements wait for their writer, as in
-/// 3.5.5.
+/// 3.6 c-write (SRV-6): `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` (default 128,
+/// 256 before 3.6 cf-writes; `0` = no process-wide bound, 3.6.0-rc1): forks
+/// in flight across every namespace of the process. Each runs on a blocking
+/// thread and buffers its write set; beyond the bound statements wait for
+/// their writer, as in 3.5.5. 3.6 cf-writes (WP-6): 128 leaves most of the
+/// 512-thread blocking pool to the reads, the off-runtime writes (one per
+/// active namespace) and the blocking file I/O they wait on.
 pub(crate) fn max_in_flight_total() -> usize {
-    env_usize("NAMIDB_CONCURRENT_WRITES_MAX_TOTAL", 256)
+    env_usize("NAMIDB_CONCURRENT_WRITES_MAX_TOTAL", 128)
 }
 
 /// 3.6 c-write (FMW-3): `NAMIDB_CONCURRENT_WRITES_RELOCK_BOUNDED` (default
@@ -1067,6 +1083,10 @@ mod tests {
         assert_eq!(max_in_flight_for_cpus(4), 128);
         assert_eq!(max_in_flight_for_cpus(64), 256);
         assert!(default_max_in_flight() >= 32);
+        // 3.6 cf-writes (WP-6): the fixed 64 unless scaling is asked for.
+        if !scale_by_cpu() {
+            assert_eq!(default_max_in_flight(), 64);
+        }
     }
 
     /// 3.6 c-write (FMW-3): a retake of the writer that outlasts the
