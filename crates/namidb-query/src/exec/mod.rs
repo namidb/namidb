@@ -21,6 +21,11 @@ pub mod math_fns;
 pub mod memory;
 pub mod path_count;
 pub mod pipeline;
+// 3.6 c-plan
+pub(crate) mod early_refusal;
+pub(crate) mod expand_scan;
+pub mod in_sets;
+pub mod plan_limits;
 // 3.6 fpl
 pub(crate) mod correlated_probe;
 pub mod plan_routes;

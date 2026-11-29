@@ -140,7 +140,12 @@ impl fmt::Display for QueryMemoryExceeded {
                 if let Some(operator) = self.operator {
                     write!(f, " in {operator}")?;
                     if let Some(rows) = self.rows {
-                        write!(f, " (after producing {rows} rows)")?;
+                        // 3.6 c-plan: an aggregate reports the rows it read.
+                        if operator == "Aggregate" {
+                            write!(f, " (after reading {rows} input rows)")?;
+                        } else {
+                            write!(f, " (after producing {rows} rows)")?;
+                        }
                     }
                 }
                 write!(
@@ -631,6 +636,33 @@ fn with_budget<R>(f: impl FnOnce(&QueryMemoryBudget) -> R) -> Option<R> {
 /// is charged for every row it ever read, as if it had kept them all.
 pub(crate) fn release_storage_rows() {
     let _ = with_budget(|budget| budget.storage_bytes.store(0, Ordering::Release));
+}
+
+// 3.6 c-plan
+/// Bytes storage reads have reported kept for the running operator since its
+/// boundary (0 without a budget). A mark for [`release_storage_since`].
+pub(crate) fn storage_retained_bytes() -> usize {
+    with_budget(|budget| budget.storage_bytes.load(Ordering::Acquire)).unwrap_or(0)
+}
+
+/// Bytes the query may still be charged before its own budget refuses
+/// (`None` without a budget). Other queries can still exhaust the shared
+/// pool first.
+pub(crate) fn budget_headroom() -> Option<usize> {
+    with_budget(|budget| budget.limit.saturating_sub(budget.used_bytes()))
+}
+
+/// The rows storage reported since `mark` ([`storage_retained_bytes`]) were
+/// dropped by the running operator (a streamed wave's endpoint views), so
+/// they stop counting against the query. What was reported before the mark
+/// stays charged.
+pub(crate) fn release_storage_since(mark: usize) {
+    let _ = with_budget(|budget| {
+        let now = budget.storage_bytes.load(Ordering::Acquire);
+        if now > mark {
+            budget.release_storage(now - mark);
+        }
+    });
 }
 
 /// Hold exactly `bytes` charged for background work with no operator
