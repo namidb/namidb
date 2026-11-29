@@ -224,24 +224,39 @@ impl Snapshot<'_> {
         if sidecar_warm_mode() != SidecarWarmMode::Leaves || trees.is_empty() {
             return Ok(0);
         }
-        // Each selected tree may spend twice its leaf bytes (leaves, then
-        // postings), and the selection fits the budget, so the pass does.
+        // Leaves first, smallest trees first, as many as fit; then the
+        // short postings of the selected equality trees, again smallest
+        // first. Each tree spends at most its allowance, and the
+        // allowances fit the budget, so the pass does.
         let mut budget = leaf_budget_bytes();
-        trees.sort_by_key(|tree| tree.plan.leaf_bytes());
-        let mut selected = Vec::new();
+        trees.sort_by_key(|tree| tree.plan.leaf_cost());
+        let mut selected: Vec<(WarmedTree, bool, u64)> = Vec::new();
         for tree in trees {
-            let allowance = tree.plan.leaf_bytes().saturating_mul(2);
-            if allowance == 0 || allowance > budget {
+            let cost = tree.plan.leaf_cost();
+            if cost == 0 || cost > budget {
                 continue;
             }
-            budget -= allowance;
-            selected.push((tree, allowance));
+            budget -= cost;
+            selected.push((tree, false, cost));
         }
-        let warms = selected.into_iter().map(|(tree, allowance)| async move {
+        let mut by_postings: Vec<usize> = (0..selected.len())
+            .filter(|&index| selected[index].0.plan.posting_cost() > 0)
+            .collect();
+        by_postings.sort_by_key(|&index| selected[index].0.plan.posting_cost());
+        for index in by_postings {
+            let cost = selected[index].0.plan.posting_cost();
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            selected[index].1 = true;
+            selected[index].2 += cost;
+        }
+        let warms = selected.into_iter().map(|(tree, postings, allowance)| async move {
             prefetch_check()?;
             let _ = crate::warm::yield_to_foreground().await;
             let mut remaining = allowance;
-            match warm_paged_leaves(&tree.source, &tree.plan, &mut remaining).await {
+            match warm_paged_leaves(&tree.source, &tree.plan, postings, &mut remaining).await {
                 Ok(warmed) => Ok(warmed),
                 Err(error) if is_interrupt(&error) => Err(error),
                 Err(error) => {

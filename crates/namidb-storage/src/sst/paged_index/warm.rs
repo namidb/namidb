@@ -59,17 +59,31 @@ pub struct PagedLeafPlan {
     kind: PagedIndexKind,
     format: PagedFormat,
     leaf_count: u32,
+    entry_count: u64,
     values_offset: u64,
     /// Bytes tier 1 warmed.
     pub navigation_bytes: u64,
 }
 
 impl PagedLeafPlan {
-    /// Bytes of the tree's leaf pages.
-    pub fn leaf_bytes(&self) -> u64 {
-        u64::from(self.leaf_count).saturating_mul(PAGE_SIZE as u64)
+    /// What warming the tree's leaf pages charges against a budget.
+    pub fn leaf_cost(&self) -> u64 {
+        u64::from(self.leaf_count).saturating_mul(PAGE_SIZE as u64 + ENTRY_OVERHEAD_BYTES)
+    }
+
+    /// Estimated charge of its short postings (one cached block per key,
+    /// unique-sized); zero for a tree without external postings.
+    pub fn posting_cost(&self) -> u64 {
+        if self.kind != PagedIndexKind::Equality {
+            return 0;
+        }
+        self.entry_count
+            .saturating_mul(UNIQUE_POSTING_BYTES + ENTRY_OVERHEAD_BYTES)
     }
 }
+
+/// A single-id posting.
+const UNIQUE_POSTING_BYTES: u64 = 16;
 
 async fn prime(source: &PinnedObjectRangeSource, blocks: &[Range<u64>]) -> Result<Vec<bytes::Bytes>> {
     if blocks.is_empty() {
@@ -186,6 +200,7 @@ pub async fn warm_paged_navigation(
         kind: header.kind,
         format: header.format,
         leaf_count: header.leaf_count,
+        entry_count: header.entry_count,
         values_offset,
         navigation_bytes: bytes,
     }))
@@ -199,71 +214,87 @@ pub struct PagedLeafWarm {
     pub bytes: u64,
 }
 
-/// Tier 2: every leaf page of `plan`'s tree, when they fit `remaining`
-/// (which is charged), then the short postings of an equality tree, as many
-/// as still fit. Nothing is read when the leaves do not fit.
+/// Leaf pages tier 2 reads (and parses) at a time, so a tree's leaves
+/// never sit in memory at once outside the cache (1 MiB).
+const LEAF_CHUNK_PAGES: u32 = 256;
+/// What a cached block costs beyond its bytes (its key and the cache's own
+/// entry), charged against the budget so millions of short postings cannot
+/// pass for a few megabytes.
+const ENTRY_OVERHEAD_BYTES: u64 = 256;
+
+/// Tier 2: every leaf page of `plan`'s tree, when [`PagedLeafPlan::leaf_cost`]
+/// fits `remaining` (which is charged), then, with `postings`, the short
+/// postings of an equality tree, as many as still fit, [`LEAF_CHUNK_PAGES`]
+/// leaves at a time. Nothing is read when the leaves do not fit.
 pub async fn warm_paged_leaves(
     source: &PinnedObjectRangeSource,
     plan: &PagedLeafPlan,
+    postings: bool,
     remaining: &mut u64,
 ) -> Result<PagedLeafWarm> {
     let mut warmed = PagedLeafWarm::default();
-    let leaf_bytes = plan.leaf_bytes();
-    if leaf_bytes == 0 || leaf_bytes > *remaining {
+    let leaf_cost = plan.leaf_cost();
+    if plan.leaf_count == 0 || leaf_cost > *remaining {
         return Ok(warmed);
     }
-    crate::cancel::check()?;
-    let ranges = (0..plan.leaf_count)
-        .map(|page| page_range_at(plan.base_offset, page))
-        .collect::<Result<Vec<_>>>()?;
-    let pages = prime(source, &ranges).await?;
-    *remaining = remaining.saturating_sub(leaf_bytes);
-    warmed.leaf_pages = pages.len();
-    warmed.bytes = leaf_bytes;
-    if plan.kind != PagedIndexKind::Equality {
-        return Ok(warmed);
-    }
-    let mut postings: Vec<Range<u64>> = Vec::new();
-    let mut posting_bytes = 0u64;
-    'pages: for page in &pages {
-        // A page that fails validation is left to the probe, which reports it.
-        let Ok(entries) = parse_leaf(page, plan.kind, plan.format) else {
+    *remaining -= leaf_cost;
+    let mut postings_fit = postings && plan.kind == PagedIndexKind::Equality;
+    let mut first = 0u32;
+    while first < plan.leaf_count {
+        crate::cancel::check()?;
+        let end = first.saturating_add(LEAF_CHUNK_PAGES).min(plan.leaf_count);
+        let ranges = (first..end)
+            .map(|page| page_range_at(plan.base_offset, page))
+            .collect::<Result<Vec<_>>>()?;
+        first = end;
+        let pages = prime(source, &ranges).await?;
+        warmed.leaf_pages += pages.len();
+        warmed.bytes = warmed.bytes.saturating_add((pages.len() * PAGE_SIZE) as u64);
+        if !postings_fit {
             continue;
-        };
-        for entry in entries {
-            let LeafValue::External(offset, len, _) = entry.value else {
+        }
+        // Postings are written in key order, so a chunk's postings are
+        // neighbours in the value region.
+        let mut postings: Vec<Range<u64>> = Vec::new();
+        'pages: for page in &pages {
+            // A page that fails validation is left to the probe, which
+            // reports it.
+            let Ok(entries) = parse_leaf(page, plan.kind, plan.format) else {
                 continue;
             };
-            if len == 0 || len > WARM_MAX_POSTING_BYTES {
+            for entry in entries {
+                let LeafValue::External(offset, len, _) = entry.value else {
+                    continue;
+                };
+                if len == 0 || len > WARM_MAX_POSTING_BYTES {
+                    continue;
+                }
+                let cost = u64::from(len) + ENTRY_OVERHEAD_BYTES;
+                if cost > *remaining {
+                    postings_fit = false;
+                    break 'pages;
+                }
+                *remaining -= cost;
+                postings.push(external_value_range(plan.values_offset, offset, len as usize)?);
+            }
+        }
+        drop(pages);
+        postings.sort_by_key(|range| (range.start, range.end));
+        postings.dedup();
+        // Priming needs disjoint blocks; overlapping postings (never written
+        // by the builders) are left to the probe.
+        let mut disjoint: Vec<Range<u64>> = Vec::with_capacity(postings.len());
+        for range in postings {
+            if disjoint.last().is_some_and(|last| range.start < last.end) {
                 continue;
             }
-            let next = posting_bytes.saturating_add(u64::from(len));
-            if next > *remaining {
-                break 'pages;
-            }
-            posting_bytes = next;
-            postings.push(external_value_range(
-                plan.values_offset,
-                offset,
-                len as usize,
-            )?);
+            disjoint.push(range);
         }
+        let primed = prime(source, &disjoint).await?;
+        warmed.postings += primed.len();
+        warmed.bytes = warmed
+            .bytes
+            .saturating_add(disjoint.iter().map(|range| range.end - range.start).sum::<u64>());
     }
-    postings.sort_by_key(|range| (range.start, range.end));
-    postings.dedup();
-    // Priming needs disjoint blocks; overlapping postings (never written by
-    // the builders) are left to the probe.
-    let mut disjoint: Vec<Range<u64>> = Vec::with_capacity(postings.len());
-    for range in postings {
-        if disjoint.last().is_some_and(|last| range.start < last.end) {
-            continue;
-        }
-        disjoint.push(range);
-    }
-    let charged: u64 = disjoint.iter().map(|range| range.end - range.start).sum();
-    let primed = prime(source, &disjoint).await?;
-    *remaining = remaining.saturating_sub(charged);
-    warmed.postings = primed.len();
-    warmed.bytes = warmed.bytes.saturating_add(charged);
     Ok(warmed)
 }

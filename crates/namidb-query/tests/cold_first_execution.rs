@@ -257,8 +257,28 @@ async fn run(
 
 struct Measured {
     requests: usize,
+    /// Elapsed time over the store latency (includes CPU time).
     rounds: f64,
+    /// Waves of requests: a request that starts after an earlier wave's
+    /// first request could have completed opens a new wave. The longest
+    /// chain of dependent requests, independent of CPU speed.
+    waves: usize,
     rows: Vec<String>,
+}
+
+fn waves(gets: &[Get]) -> usize {
+    let mut starts: Vec<u128> = gets.iter().map(|get| get.at_ms).collect();
+    starts.sort_unstable();
+    let latency = LATENCY.as_millis();
+    let mut waves = 0;
+    let mut wave_end = 0u128;
+    for start in starts {
+        if waves == 0 || start >= wave_end {
+            waves += 1;
+            wave_end = start + latency;
+        }
+    }
+    waves
 }
 
 async fn measure(
@@ -282,6 +302,7 @@ async fn measure(
     Measured {
         requests: gets.len(),
         rounds: elapsed.as_secs_f64() / LATENCY.as_secs_f64(),
+        waves: waves(&gets),
         rows,
     }
 }
@@ -409,10 +430,18 @@ async fn cold_first_execution_is_a_few_concurrent_rounds() {
     for (name, flushes, compact) in [("cold-compacted", 6, true), ("cold-deep", 12, false)] {
         let (cold, warm, bm25_cold, bm25_warm, published) = scenario(name, flushes, compact).await;
         eprintln!(
-            "{name}: lookup cold {} req / {:.1} rounds, warm {} req; bm25 cold {} req / {:.1} rounds; \
-             published {} req / {:.1} rounds",
-            cold.requests, cold.rounds, warm.requests, bm25_cold.requests, bm25_cold.rounds,
-            published.requests, published.rounds
+            "{name}: lookup cold {} req / {} waves / {:.1} rounds, warm {} req; bm25 cold {} req / \
+             {} waves / {:.1} rounds; published {} req / {} waves / {:.1} rounds",
+            cold.requests,
+            cold.waves,
+            cold.rounds,
+            warm.requests,
+            bm25_cold.requests,
+            bm25_cold.waves,
+            bm25_cold.rounds,
+            published.requests,
+            published.waves,
+            published.rounds
         );
         assert_eq!(cold.rows.len(), 1, "{name}");
         assert_eq!(cold.rows, warm.rows, "{name}: the cold answer is the warm one");
@@ -420,15 +449,17 @@ async fn cold_first_execution_is_a_few_concurrent_rounds() {
         assert_eq!(bm25_cold.rows.len(), 10, "{name}");
         assert_eq!(published.rows.len(), 1, "{name}");
         assert_eq!(warm.requests, 0, "{name}: the repeat reads nothing");
-        // 3.6 before this change: 13 requests in 13-14 rounds, all but the
-        // two record reads navigation. Now: the records only.
-        assert!(cold.rounds <= 4.5, "{name}: cold lookup took {:.1} rounds", cold.rounds);
+        // 3.6 before this change: 13 requests in 13 waves (13-14 rounds),
+        // all but the two record reads navigation (`NAMIDB_WARM_SIDECARS=0`
+        // reproduces it). Now: the item's record, then the document's.
         assert!(cold.requests <= 4, "{name}: {} requests", cold.requests);
-        assert!(bm25_cold.rounds <= 4.5, "{name}: cold bm25 took {:.1} rounds", bm25_cold.rounds);
+        assert!(cold.waves <= 3, "{name}: cold lookup took {} waves", cold.waves);
+        assert!(bm25_cold.waves <= 3, "{name}: cold bm25 took {} waves", bm25_cold.waves);
+        assert!(published.requests <= 4, "{name}: {} requests", published.requests);
         assert!(
-            published.rounds <= 4.5,
-            "{name}: lookup into the published SST took {:.1} rounds",
-            published.rounds
+            published.waves <= 3,
+            "{name}: lookup into the published SST took {} waves",
+            published.waves
         );
     }
 }
