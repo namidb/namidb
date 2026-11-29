@@ -5833,6 +5833,7 @@ fn merge_edge_sources(
 
 /// The k-way edge merge; `harvest` (forward SSTs of a type with a
 /// relationship index) observes every record the output keeps.
+#[allow(clippy::too_many_arguments)]
 fn merge_edge_sources_with(
     bodies: Vec<Bytes>,
     edge_type: &str,

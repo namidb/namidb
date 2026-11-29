@@ -264,6 +264,10 @@ pub(crate) fn note_merge_node(writer: &WriterSession, key: MergeNodeKey<'_>) {
 }
 
 /// How one statement ran against a fork.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per statement, moved once from the fork to the writer"
+)]
 pub enum ConcurrentRun {
     /// Executed: validate and apply `set`, then answer with `outcome`.
     Ready {

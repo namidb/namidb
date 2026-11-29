@@ -385,7 +385,7 @@ async fn min_version_waits_then_answers_replica_behind() {
     let read = cypher(&replica_app, "MATCH (d:Doc) RETURN count(d) AS c", Some(v1 + 1)).await;
     let v2 = writer.await.unwrap();
     assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
-    assert!(read.version.unwrap() >= v1 + 1);
+    assert!(read.version.unwrap() > v1);
     assert_eq!(int(&read, "c"), 2);
 
     // Never committed: refused at the budget, typed and retryable.

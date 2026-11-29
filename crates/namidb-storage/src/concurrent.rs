@@ -975,7 +975,7 @@ impl ForkState {
         // 3.6 c-write (FMW-4): the read set is the statement's memory too,
         // and counts toward the process-wide bound; both are charged every
         // READ_HOLD_KEYS new keys (no shared atomic per key).
-        if len % READ_HOLD_KEYS != 0 {
+        if !len.is_multiple_of(READ_HOLD_KEYS) {
             return;
         }
         let total = self.read_charge.add(READ_HOLD_KEYS);

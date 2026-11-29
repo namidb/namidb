@@ -348,6 +348,10 @@ impl Drop for InFlight {
 // ─── The optimistic phase ────────────────────────────────────────────────
 
 /// Where the optimistic phase left a statement.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per statement, consumed at once by the caller"
+)]
 pub(crate) enum Prephase {
     /// The writer is held again. With `prepared`, the statement executed on
     /// a fork and its write set validated a moment ago: stage it with

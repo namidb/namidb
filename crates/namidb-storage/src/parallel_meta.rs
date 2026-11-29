@@ -425,8 +425,7 @@ impl ParallelMetaCollector {
         if self.reserved_rows == 0 && !self.force {
             return None;
         }
-        self.entries
-            .sort_by(|a, b| (a.src, a.dst, a.lsn).cmp(&(b.src, b.dst, b.lsn)));
+        self.entries.sort_by_key(|e| (e.src, e.dst, e.lsn));
         let body = encode(self.reserved_rows, &self.entries);
         let file_name = format!(
             "{}-{}-{}.parmeta",
@@ -519,8 +518,10 @@ impl ParTable {
                 .ok_or_else(|| corrupt("truncated"))?;
             at += n * 4;
             let ordinals: Box<[u32]> = raw
-                .chunks_exact(4)
-                .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
                 .collect();
             entries.push(Entry {
                 src,

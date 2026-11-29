@@ -828,7 +828,7 @@ pub(crate) fn spawn_follow_loop(
                         if announced && link.follower.manifest_version() <= version {
                             misses = misses.saturating_add(1);
                             COUNTERS.long_poll_misses.fetch_add(1, Ordering::Relaxed);
-                            if misses == 1 || misses % MISS_FALLBACK_AFTER == 0 {
+                            if misses == 1 || misses.is_multiple_of(MISS_FALLBACK_AFTER) {
                                 debug!(
                                     namespace = %link.namespace,
                                     version,

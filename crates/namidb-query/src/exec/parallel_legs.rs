@@ -295,7 +295,7 @@ mod tests {
         let started = std::time::Instant::now();
         let (first, second) = runtime.block_on(async move {
             tokio::spawn(namidb_storage::cancel::with_cancel_flag(flag, async {
-                run_pair(spin_until_cancelled(), || spin_until_cancelled())
+                run_pair(spin_until_cancelled(), spin_until_cancelled)
             }))
             .await
             .unwrap()

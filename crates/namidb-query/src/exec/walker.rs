@@ -16814,6 +16814,8 @@ async fn try_fused_scan_aggregate(
             push(view)?;
         }
     }
+    // Ends the closure's borrow of `scanned`.
+    #[allow(clippy::drop_non_drop)]
     drop(push);
     crate::exec::limits::check_row_cap(scanned)?;
     fold.finish().map(Some)

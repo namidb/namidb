@@ -976,12 +976,10 @@ fn en_step_1a(w: &mut Vec<u8>) {
                 replace_suffix(w, 3, "ie");
             }
         }
-        "s" => {
-            // Delete when the part before the letter preceding the `s`
-            // contains a vowel.
-            if len >= 2 && w[..len - 2].iter().any(|&b| en_vowel(b)) {
-                w.truncate(len - 1);
-            }
+        // Delete when the part before the letter preceding the `s`
+        // contains a vowel.
+        "s" if len >= 2 && w[..len - 2].iter().any(|&b| en_vowel(b)) => {
+            w.truncate(len - 1);
         }
         _ => {}
     }
