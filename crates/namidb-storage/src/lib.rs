@@ -23,6 +23,8 @@ pub mod cold_path; // 3.6 fcold
 pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
+pub mod deferred_counters; // 3.6 c-write
+pub mod ndv_fold; // 3.6 c-write
 pub mod error;
 pub mod fence;
 pub mod flush;
@@ -127,6 +129,13 @@ pub use ingest::{
 pub use ingest::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
+};
+// 3.6 c-write: any-type unique point seeds and the staging backlog bound.
+pub use ingest::{
+    set_staging_during_commit_cap_for_tests, staged_during_commit_bytes,
+    staging_backlog_refusals, staging_during_commit_cap_bytes,
+    staging_during_commit_total_cap_bytes, unique_point_seed_any_type_enabled,
+    unique_point_seed_any_type_stats,
 };
 // 3.6 fmw: concurrent write statements.
 pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};

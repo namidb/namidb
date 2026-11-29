@@ -452,7 +452,18 @@ impl UploadedFlush {
     /// `next`. The caller decides which WAL segments the flush retires.
     pub(crate) fn apply(self, next: &mut Manifest) {
         next.schema = self.schema;
+        // 3.6 c-write (stress-5): the new level-0 node SSTs take over the
+        // older level-0 sketches, so the per-commit body stops carrying them.
+        let new_l0_nodes: Vec<Uuid> = self
+            .new_ssts
+            .iter()
+            .filter(|d| d.kind == SstKind::Nodes && d.level == SstLevel::L0)
+            .map(|d| d.id)
+            .collect();
         next.ssts.extend(self.new_ssts);
+        if crate::ndv_fold::fold_enabled() && !new_l0_nodes.is_empty() {
+            crate::ndv_fold::fold_l0_sketches(next, &new_l0_nodes);
+        }
         self.search.apply(next);
     }
 

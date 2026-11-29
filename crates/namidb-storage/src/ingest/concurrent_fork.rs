@@ -238,6 +238,8 @@ impl WriterSession {
             ticket,
             reads,
             read_cap,
+            read_charge,
+            memory,
             ..
         } = *fork;
         let mut reads = reads
@@ -310,6 +312,8 @@ impl WriterSession {
         if reads.len() > read_cap {
             return Ok(ForkOutcome::Unsupported("read set over its cap".into()));
         }
+        // 3.6 c-write: the written keys joined the read set.
+        read_charge.set(reads.len());
         // Only the fork's own parallel types: the writer's were cloned in.
         let parallel_types = self
             .pending_parallel_types
@@ -326,6 +330,9 @@ impl WriterSession {
             ops,
             bytes,
             parallel_types,
+            read_charge,
+            held_bytes: memory.staged_held(),
+            counters: crate::deferred_counters::current(),
         }))
     }
 
@@ -400,6 +407,11 @@ impl WriterSession {
             }
         }
         crate::concurrent::note_applied(set.ops.len());
+        // 3.6 c-write (FMW-7): the attempt's route counters count now that
+        // its work is applied.
+        if let Some(counters) = &set.counters {
+            counters.publish();
+        }
         Ok(Ok(set.ops.len()))
     }
 }

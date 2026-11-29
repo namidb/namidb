@@ -129,7 +129,8 @@ pub fn note_create(parallel: bool) {
     } else {
         &CREATES_FIRST
     };
-    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // 3.6 c-write (FMW-7): a discarded fork attempt does not count.
+    crate::deferred_counters::add(counter, 1);
 }
 
 /// Count one topology-only read that took the property path because its

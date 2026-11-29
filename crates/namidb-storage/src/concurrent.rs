@@ -38,7 +38,7 @@
 //! one. Value canonicalisation is coarser than value equality for the same
 //! reason: two values that compare equal always hash equal.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -205,6 +205,135 @@ const LOG_KEYS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_LOG_KEYS";
 const DEFAULT_READ_KEYS: usize = 1_000_000;
 const READ_KEYS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_READ_KEYS";
 
+// 3.6 c-write (FMW-4 / SRV-6): process-wide bounds and memory accounting.
+//
+// The per-namespace caps above bound one log and one fork; with many active
+// namespaces their sum was unbounded and invisible to the memory budgets.
+/// Default cap on the keys every footprint log of the process retains
+/// together (about 64 MiB); past it a log evicts its oldest chunks (their
+/// forks conflict and re-run). `0` = no process-wide cap (3.6.0-rc1).
+const DEFAULT_LOG_KEYS_TOTAL: usize = 4_000_000;
+const LOG_KEYS_TOTAL_ENV: &str = "NAMIDB_CONCURRENT_WRITES_LOG_KEYS_TOTAL";
+/// Default cap on the keys every live fork's read set holds together; past
+/// it a fork is re-run the pessimistic way. `0` = no process-wide cap.
+const DEFAULT_READ_KEYS_TOTAL: usize = 4_000_000;
+const READ_KEYS_TOTAL_ENV: &str = "NAMIDB_CONCURRENT_WRITES_READ_KEYS_TOTAL";
+/// `NAMIDB_CONCURRENT_WRITES_FORK_MEMORY` (default on): a fork charges its
+/// staged rows and its read set to the statement's memory budget (and so to
+/// the shared query pool) as they grow, and stops early when they do not
+/// fit. `0` charges the write set once, after the fork (3.6.0-rc1).
+const FORK_MEMORY_ENV: &str = "NAMIDB_CONCURRENT_WRITES_FORK_MEMORY";
+/// `NAMIDB_CONCURRENT_WRITES_SCAN_MEMO_SKIPS` (default 64): how many
+/// statements over a label the population-scan memo sends to the writer
+/// before one is tried on a fork again. `0` keeps the memo until the next
+/// epoch bump (3.6.0-rc1).
+const SCAN_MEMO_SKIPS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_SCAN_MEMO_SKIPS";
+const DEFAULT_SCAN_MEMO_SKIPS: usize = 64;
+/// Bytes one read-set key costs (hash-set slot plus overhead).
+pub(crate) const READ_KEY_BYTES: usize = 16;
+/// Granularity of the fork's budget charges.
+const STAGED_HOLD_CHUNK: usize = 64 * 1024;
+const READ_HOLD_KEYS: usize = 1024;
+
+/// `name` as a count where `0` is a meaningful value (off / unbounded).
+fn env_usize_or(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn log_keys_total_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_usize_or(LOG_KEYS_TOTAL_ENV, DEFAULT_LOG_KEYS_TOTAL))
+}
+
+fn read_keys_total_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_usize_or(READ_KEYS_TOTAL_ENV, DEFAULT_READ_KEYS_TOTAL))
+}
+
+/// Whether forks charge their memory to the statement budget as it grows.
+pub fn fork_memory_accounting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(FORK_MEMORY_ENV))
+}
+
+fn scan_memo_skips() -> u32 {
+    static SKIPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SKIPS.get_or_init(|| {
+        match env_usize_or(SCAN_MEMO_SKIPS_ENV, DEFAULT_SCAN_MEMO_SKIPS) {
+            0 => u32::MAX,
+            n => u32::try_from(n).unwrap_or(u32::MAX),
+        }
+    })
+}
+
+/// Keys retained by every footprint log of the process.
+static LOG_KEYS_TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// Keys held by every live fork read set (and unapplied write set).
+static READ_KEYS_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static SCAN_MEMO_NOTES: AtomicU64 = AtomicU64::new(0);
+static SCAN_MEMO_EXPIRIES: AtomicU64 = AtomicU64::new(0);
+static BUDGET_STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// 3.6 c-write: process-wide memory and memo gauges of the concurrent
+/// write path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConcurrentMemoryStats {
+    /// Keys every footprint log retains (`x 16` bytes, about).
+    pub log_keys: usize,
+    /// Keys every live fork read set holds.
+    pub read_keys: usize,
+    /// Labels noted by the population-scan memo, and memo entries expired.
+    pub scan_memo_notes: u64,
+    pub scan_memo_expiries: u64,
+    /// Forks stopped because their staged rows or read set did not fit the
+    /// statement's memory budget or the process read-set cap.
+    pub budget_stops: u64,
+}
+
+pub fn memory_stats() -> ConcurrentMemoryStats {
+    ConcurrentMemoryStats {
+        log_keys: LOG_KEYS_TOTAL.load(Ordering::Relaxed),
+        read_keys: READ_KEYS_TOTAL.load(Ordering::Relaxed),
+        scan_memo_notes: SCAN_MEMO_NOTES.load(Ordering::Relaxed),
+        scan_memo_expiries: SCAN_MEMO_EXPIRIES.load(Ordering::Relaxed),
+        budget_stops: BUDGET_STOPS.load(Ordering::Relaxed),
+    }
+}
+
+/// A share of [`READ_KEYS_TOTAL`]: what one read set holds. Moves with the
+/// read set (fork, then write set) and returns its share when dropped.
+#[derive(Debug, Default)]
+pub(crate) struct KeyCharge(AtomicUsize);
+
+impl KeyCharge {
+    /// Account `keys` more; returns the process-wide total after it.
+    fn add(&self, keys: usize) -> usize {
+        self.0.fetch_add(keys, Ordering::Relaxed);
+        READ_KEYS_TOTAL
+            .fetch_add(keys, Ordering::Relaxed)
+            .saturating_add(keys)
+    }
+
+    /// Account exactly `keys`.
+    pub(crate) fn set(&self, keys: usize) {
+        let old = self.0.swap(keys, Ordering::Relaxed);
+        if keys >= old {
+            READ_KEYS_TOTAL.fetch_add(keys - old, Ordering::Relaxed);
+        } else {
+            READ_KEYS_TOTAL.fetch_sub(old - keys, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for KeyCharge {
+    fn drop(&mut self) {
+        READ_KEYS_TOTAL.fetch_sub(*self.0.get_mut(), Ordering::Relaxed);
+    }
+}
+
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -283,9 +412,21 @@ struct LogInner {
     /// `start chunk -> live tickets`.
     starts: BTreeMap<u64, usize>,
     cap: usize,
+    /// 3.6 c-write: this log's share of [`LOG_KEYS_TOTAL`].
+    accounted: usize,
 }
 
 impl LogInner {
+    /// Bring this log's share of the process-wide key count up to date.
+    fn sync_total(&mut self) {
+        if self.keys >= self.accounted {
+            LOG_KEYS_TOTAL.fetch_add(self.keys - self.accounted, Ordering::Relaxed);
+        } else {
+            LOG_KEYS_TOTAL.fetch_sub(self.accounted - self.keys, Ordering::Relaxed);
+        }
+        self.accounted = self.keys;
+    }
+
     fn trim(&mut self) {
         match self.starts.keys().next().copied() {
             None => {
@@ -303,9 +444,12 @@ impl LogInner {
                 }
             }
         }
+        self.sync_total();
     }
 
     fn enforce_cap(&mut self) {
+        self.sync_total();
+        self.enforce_total_cap();
         if self.keys <= self.cap {
             return;
         }
@@ -326,6 +470,34 @@ impl LogInner {
             self.floor = self.open_id;
             LOG_EVICTIONS.fetch_add(1, Ordering::Relaxed);
         }
+        self.sync_total();
+    }
+
+    /// 3.6 c-write: while every log of the process together retains more
+    /// than [`log_keys_total_cap`], evict this log's oldest chunks (their
+    /// tickets conflict, exactly as at the per-log cap).
+    fn enforce_total_cap(&mut self) {
+        let cap = log_keys_total_cap();
+        if cap == 0 || LOG_KEYS_TOTAL.load(Ordering::Relaxed) <= cap {
+            return;
+        }
+        while LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap {
+            let Some((id, set)) = self.sealed.pop_front() else {
+                break;
+            };
+            self.keys = self.keys.saturating_sub(set.len());
+            self.floor = self.floor.max(id + 1);
+            LOG_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            self.sync_total();
+        }
+        if LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap && !self.open.is_empty() {
+            self.keys = 0;
+            self.open.clear();
+            self.open_id += 1;
+            self.floor = self.open_id;
+            LOG_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            self.sync_total();
+        }
     }
 }
 
@@ -338,8 +510,10 @@ pub struct ConcurrentLog {
     live: AtomicUsize,
     /// Labels whose unique/equality index a fork would have had to populate
     /// with a label scan: statements over them run the pessimistic way,
-    /// where the writer's warm index answers them.
-    scan_labels: Mutex<HashSet<String>>,
+    /// where the writer's warm index answers them. 3.6 c-write: each entry
+    /// counts down the statements it still sends to the writer
+    /// ([`scan_memo_skips`]); at zero a fork is tried again.
+    scan_labels: Mutex<HashMap<String, u32>>,
 }
 
 impl Default for ConcurrentLog {
@@ -354,10 +528,22 @@ impl Default for ConcurrentLog {
                 floor: 0,
                 starts: BTreeMap::new(),
                 cap: env_usize(LOG_KEYS_ENV, DEFAULT_LOG_KEYS),
+                accounted: 0,
             }),
             live: AtomicUsize::new(0),
-            scan_labels: Mutex::new(HashSet::new()),
+            scan_labels: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+impl Drop for ConcurrentLog {
+    fn drop(&mut self) {
+        let inner = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        LOG_KEYS_TOTAL.fetch_sub(inner.accounted, Ordering::Relaxed);
+        inner.accounted = 0;
     }
 }
 
@@ -475,19 +661,52 @@ impl ConcurrentLog {
 
     /// Remember that a fork needed a population scan over `label`.
     pub(crate) fn note_scan_label(&self, label: &str) {
+        SCAN_MEMO_NOTES.fetch_add(1, Ordering::Relaxed);
         self.scan_labels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(label.to_string());
+            .insert(label.to_string(), scan_memo_skips());
     }
 
-    /// Whether any of `labels` needed a population scan in a fork.
+    /// Whether any of `labels` needed a population scan in a fork. Each
+    /// call counts one statement against the labels' memo entries; an entry
+    /// that has sent its share of statements to the writer expires, so the
+    /// next statement over the label tries a fork again (a point seed may
+    /// answer it now, 3.6 c-write).
     pub fn needs_scan(&self, labels: &[&str]) -> bool {
-        let set = self
+        let mut map = self
             .scan_labels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !set.is_empty() && labels.iter().any(|label| set.contains(*label))
+        if map.is_empty() {
+            return false;
+        }
+        let mut needed = false;
+        for label in labels {
+            let Some(left) = map.get_mut(*label) else {
+                continue;
+            };
+            if *left == u32::MAX {
+                needed = true;
+                continue;
+            }
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                map.remove(*label);
+                SCAN_MEMO_EXPIRIES.fetch_add(1, Ordering::Relaxed);
+            } else {
+                needed = true;
+            }
+        }
+        needed
+    }
+
+    /// Labels the population-scan memo currently holds.
+    pub fn scan_memo_len(&self) -> usize {
+        self.scan_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Forget the population-scan labels (they describe one writer's
@@ -579,6 +798,10 @@ pub(crate) struct ForkState {
     pub(crate) flags: Arc<ForkFlags>,
     pub(crate) reads: Mutex<KeySet>,
     pub(crate) read_cap: usize,
+    /// 3.6 c-write: the read set's share of the process-wide key count.
+    pub(crate) read_charge: KeyCharge,
+    /// 3.6 c-write: what the fork charged to the statement's budget.
+    pub(crate) memory: ForkMemory,
     /// Property-index generation and cells captured at the fork: every
     /// snapshot the fork emits is pinned to them, exactly like an
     /// `OwnedSnapshot`, so no shared cache entry is keyed by a generation
@@ -609,6 +832,8 @@ impl ForkState {
             flags: Arc::new(ForkFlags::default()),
             reads: Mutex::new(KeySet::default()),
             read_cap: env_usize(READ_KEYS_ENV, DEFAULT_READ_KEYS),
+            read_charge: KeyCharge::default(),
+            memory: ForkMemory::default(),
             generation,
             counts,
             claimants,
@@ -616,6 +841,11 @@ impl ForkState {
     }
 
     pub(crate) fn note(&self, key: u64) {
+        // 3.6 c-write: a fork already bound for the pessimistic path keeps
+        // nothing more (its read set cannot be used).
+        if self.flags.unsupported.load(Ordering::Acquire) {
+            return;
+        }
         let mut reads = self
             .reads
             .lock()
@@ -625,7 +855,92 @@ impl ForkState {
             self.flags.mark_unsupported("read set over its cap");
             return;
         }
-        reads.insert(key);
+        if !reads.insert(key) {
+            return;
+        }
+        let len = reads.len();
+        drop(reads);
+        // 3.6 c-write (FMW-4): the read set is the statement's memory too,
+        // and counts toward the process-wide bound; both are charged every
+        // READ_HOLD_KEYS new keys (no shared atomic per key).
+        if len % READ_HOLD_KEYS != 0 {
+            return;
+        }
+        let total = self.read_charge.add(READ_HOLD_KEYS);
+        let cap = read_keys_total_cap();
+        if cap > 0 && total > cap {
+            BUDGET_STOPS.fetch_add(1, Ordering::Relaxed);
+            self.flags
+                .mark_unsupported("budget: concurrent-write read sets over their process cap");
+            return;
+        }
+        if !self.memory.hold_reads(READ_HOLD_KEYS * READ_KEY_BYTES) {
+            BUDGET_STOPS.fetch_add(1, Ordering::Relaxed);
+            self.flags
+                .mark_unsupported("budget: read set over the statement's memory budget");
+        }
+    }
+
+    /// 3.6 c-write (SRV-6): the fork staged `bytes` more. Charged to the
+    /// statement's budget in chunks as they accumulate, so an oversized
+    /// fork stops early instead of after building its whole write set.
+    pub(crate) fn hold_staged(&self, bytes: usize) -> crate::error::Result<()> {
+        if self.memory.hold_staged(bytes) {
+            return Ok(());
+        }
+        BUDGET_STOPS.fetch_add(1, Ordering::Relaxed);
+        self.flags
+            .mark_unsupported("budget: write set over the statement's memory budget");
+        Err(crate::error::Error::Precondition(
+            "concurrent write: the write set does not fit the statement's memory budget".into(),
+        ))
+    }
+}
+
+/// 3.6 c-write: what a fork charged through the memory hook in scope (the
+/// statement's budget). Charges are kept until the budget is dropped,
+/// exactly like the write-set charge the caller made after the fork before.
+#[derive(Debug, Default)]
+pub(crate) struct ForkMemory {
+    staged_pending: AtomicUsize,
+    staged_held: AtomicUsize,
+}
+
+impl ForkMemory {
+    fn hold(bytes: usize) -> bool {
+        match crate::cancel::current_memory_hook() {
+            Some(hook) => hook.hold(bytes),
+            None => true,
+        }
+    }
+
+    fn hold_staged(&self, bytes: usize) -> bool {
+        if !fork_memory_accounting() {
+            return true;
+        }
+        let pending = self
+            .staged_pending
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        if pending < STAGED_HOLD_CHUNK {
+            return true;
+        }
+        self.staged_pending.fetch_sub(pending, Ordering::Relaxed);
+        if Self::hold(pending) {
+            self.staged_held.fetch_add(pending, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn hold_reads(&self, bytes: usize) -> bool {
+        !fork_memory_accounting() || Self::hold(bytes)
+    }
+
+    /// Staged bytes already charged to the budget.
+    pub(crate) fn staged_held(&self) -> usize {
+        self.staged_held.load(Ordering::Relaxed)
     }
 }
 
@@ -664,6 +979,16 @@ pub struct ConcurrentWriteSet {
     /// 3.6 fedge: edge types the fork wrote parallel relationship rows for;
     /// the apply flags them on the writer so the commit marks them.
     pub(crate) parallel_types: Vec<String>,
+    /// 3.6 c-write: the read set's share of the process-wide key count,
+    /// held for its `Drop`.
+    #[allow(dead_code)]
+    pub(crate) read_charge: KeyCharge,
+    /// 3.6 c-write: staged bytes the fork already charged to the
+    /// statement's budget.
+    pub(crate) held_bytes: usize,
+    /// 3.6 c-write (FMW-7): the attempt's buffered route counters,
+    /// published when the writer applies the set.
+    pub(crate) counters: Option<Arc<crate::deferred_counters::Deferred>>,
 }
 
 impl ConcurrentWriteSet {
@@ -685,6 +1010,13 @@ impl ConcurrentWriteSet {
     pub fn read_keys(&self) -> usize {
         self.reads.len()
     }
+
+    /// 3.6 c-write: staged bytes the fork already charged to the
+    /// statement's memory budget while it ran; the caller charges only the
+    /// rest of [`Self::bytes`].
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes.min(self.bytes)
+    }
 }
 
 /// Count one applied write set.
@@ -695,6 +1027,32 @@ pub(crate) fn note_applied(ops: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// 3.6 c-write (FMW-6): the population-scan memo sends a bounded number
+    /// of statements to the writer, then lets a fork try the label again.
+    #[test]
+    fn the_scan_memo_expires_after_its_share_of_statements() {
+        let log = super::ConcurrentLog::default();
+        assert!(!log.needs_scan(&["A"]));
+        log.note_scan_label("A");
+        let skips = super::scan_memo_skips();
+        if skips == u32::MAX {
+            // `NAMIDB_CONCURRENT_WRITES_SCAN_MEMO_SKIPS=0`: sticky.
+            assert!(log.needs_scan(&["A"]));
+            return;
+        }
+        for _ in 1..skips {
+            assert!(log.needs_scan(&["A", "B"]));
+        }
+        assert!(!log.needs_scan(&["A"]), "the last skip expires the entry");
+        assert_eq!(log.scan_memo_len(), 0);
+        assert!(!log.needs_scan(&["A"]));
+        // A new note restarts the count; an epoch bump clears it.
+        log.note_scan_label("A");
+        assert!(log.needs_scan(&["A"]));
+        log.bump_epoch();
+        assert!(!log.needs_scan(&["A"]));
+    }
+
     use super::*;
 
     fn nid(n: u8) -> NodeId {

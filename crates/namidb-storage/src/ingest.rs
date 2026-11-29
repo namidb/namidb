@@ -94,6 +94,14 @@ mod pipeline;
 // 3.6 fmw: concurrent write statements (forks, write sets, validated apply).
 mod concurrent_fork;
 pub use concurrent_fork::ForkOutcome;
+// 3.6 c-write: unique point seeds for every indexable key type.
+mod unique_seed;
+pub use unique_seed::{unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats};
+pub use pipeline::{
+    set_staging_during_commit_cap_for_tests, staged_during_commit_bytes,
+    staging_backlog_refusals, staging_during_commit_cap_bytes,
+    staging_during_commit_total_cap_bytes,
+};
 pub use pipeline::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
@@ -1321,6 +1329,14 @@ impl WriterSession {
                 if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
                     return Ok(answer);
                 }
+            }
+        } else if self
+            .try_point_seed_unique_any(label, &names, &values)
+            .await?
+        {
+            // 3.6 c-write (stress-4): any other indexable key or tuple.
+            if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
+                return Ok(answer);
             }
         }
         // 3.6 fmw: a concurrent-write fork never pays a population scan.
@@ -4779,6 +4795,21 @@ impl WriterSession {
 
     fn append_pending(&mut self, entry: WalEntry, op: MemOp, lsn: u64, key: MemKey) -> Result<()> {
         let payload = entry.encode()?;
+        // 3.6 c-write: a fork charges its staged rows to the statement's
+        // budget as they grow (SRV-6); the writer bounds what it stages
+        // while a sealed commit is in flight (CP-6).
+        let op_bytes = match &op {
+            MemOp::Upsert(bytes) => bytes.len(),
+            MemOp::Tombstone => 0,
+        };
+        if let Some(fork) = &self.concurrent_fork {
+            // The row bytes, the measure of `ConcurrentWriteSet::bytes` the
+            // caller charged after the fork before: the total charged for a
+            // fork's write set is unchanged, only charged as it grows.
+            fork.hold_staged(op_bytes)?;
+        } else {
+            self.admit_staging_during_commit(payload.len().saturating_add(op_bytes))?;
+        }
         self.pending.push(WalRecord { lsn, payload });
         self.pending_payloads.push((key.clone(), lsn, op.clone()));
         if matches!(key, MemKey::Node { .. }) {
