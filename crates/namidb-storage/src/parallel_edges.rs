@@ -37,10 +37,31 @@ use crate::read::EdgeView;
 /// Reserved edge-row property carrying the relationships after the first.
 pub const PARALLEL_PROPERTY: &str = "__namidb_parallel";
 
-/// `NAMIDB_PARALLEL_EDGES` (default on). `0`/`off` restores the 3.5.5 write
-/// behaviour: a second `CREATE` of `(a)-[:T]->(b)` replaces the first. Reads
-/// always understand parallel rows already written.
+/// `NAMIDB_PARALLEL_EDGES` (default OFF since the 3.6 release review). Off
+/// keeps the 3.5.5 write behaviour: a second `CREATE` of `(a)-[:T]->(b)`
+/// replaces the first, and the namespace keeps the format the 3.5.5 rollback
+/// image opens. `1`/`on` opts in: the first parallel relationship of a type
+/// raises the namespace's storage format to 3 for good (a 3.5.5 binary then
+/// refuses it). Reads always understand parallel rows already written, and
+/// a `CREATE` with the knob off on such a pair replaces only its first
+/// relationship (the others are kept).
 pub const PARALLEL_EDGES_ENV: &str = "NAMIDB_PARALLEL_EDGES";
+
+/// `NAMIDB_PARALLEL_EDGES_MAX_ROW_BYTES` (default 4 MiB): largest encoded
+/// physical row (every relationship of one pair) a write may stage.
+pub const PARALLEL_EDGES_MAX_ROW_BYTES_ENV: &str = "NAMIDB_PARALLEL_EDGES_MAX_ROW_BYTES";
+
+/// `NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES` (default 128 MiB): most bytes of
+/// rewritten parallel rows one uncommitted batch may stage. Every `CREATE`,
+/// `SET` or `DELETE` of one relationship of a parallel pair rewrites the
+/// whole row and the batch keeps every version until commit (WAL record
+/// plus overlay payload, about twice this figure resident), so many
+/// relationships between one pair in one statement cost O(n^2) bytes; this
+/// turns that into a typed refusal instead of unbounded memory.
+pub const PARALLEL_EDGES_MAX_STAGED_BYTES_ENV: &str = "NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES";
+
+const DEFAULT_MAX_ROW_BYTES: usize = 4 << 20;
+const DEFAULT_MAX_STAGED_BYTES: usize = 128 << 20;
 
 /// `NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR` (default 4096): most relationships of
 /// one type one pair of nodes may hold. Every relationship of a pair lives in
@@ -55,7 +76,31 @@ pub const PARALLEL_EDGES_MIN_FORMAT: u32 = 3;
 /// Whether `CREATE` adds a new relationship next to an existing one of the
 /// same type between the same nodes.
 pub fn enabled() -> bool {
-    !crate::background::env_flag_off(PARALLEL_EDGES_ENV)
+    matches!(
+        std::env::var(PARALLEL_EDGES_ENV)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("1" | "true" | "on" | "yes")
+    )
+}
+
+fn env_bytes(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|cap| *cap >= 1)
+        .unwrap_or(default)
+}
+
+/// Cap on one encoded parallel row ([`PARALLEL_EDGES_MAX_ROW_BYTES_ENV`]).
+pub fn max_row_bytes() -> usize {
+    env_bytes(PARALLEL_EDGES_MAX_ROW_BYTES_ENV, DEFAULT_MAX_ROW_BYTES)
+}
+
+/// Cap on rewritten parallel-row bytes per batch
+/// ([`PARALLEL_EDGES_MAX_STAGED_BYTES_ENV`]).
+pub fn max_staged_bytes() -> usize {
+    env_bytes(PARALLEL_EDGES_MAX_STAGED_BYTES_ENV, DEFAULT_MAX_STAGED_BYTES)
 }
 
 /// Cap on relationships of one type between one pair of nodes.

@@ -15,7 +15,16 @@ use namidb_storage::{NamespacePaths, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
+/// Parallel relationships are opt-in (`NAMIDB_PARALLEL_EDGES`, off by
+/// default since the 3.6 release review). Every test in this binary wants
+/// them on, so the process-wide knob is set once before any writer opens.
+fn parallel_edges_on() {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| std::env::set_var("NAMIDB_PARALLEL_EDGES", "1"));
+}
+
 async fn open(name: &str) -> WriterSession {
+    parallel_edges_on();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     WriterSession::open(store, paths).await.unwrap()
