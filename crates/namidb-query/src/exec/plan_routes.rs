@@ -36,14 +36,23 @@ pub enum Route {
     /// releases its input rows as it folds them and charges what it built
     /// once, not twice (`NAMIDB_AGGREGATE_ACCOUNTING`).
     AggregateAccounting = 3,
+    /// 3.6 c-call: `CALL <procedure>(...)` after a write clause, over the
+    /// statement's own staged writes (`NAMIDB_CALL_AFTER_WRITE`).
+    CallAfterWrite = 4,
+    /// 3.6 c-call: a write statement with a search procedure or graph
+    /// algorithm may run on a concurrent-write fork, the procedure recorded
+    /// as a scan read (`NAMIDB_CONCURRENT_PROCEDURES`).
+    ConcurrentProcedures = 5,
 }
 
 impl Route {
-    const ALL: [Route; 4] = [
+    const ALL: [Route; 6] = [
         Route::AnchorSelectivity,
         Route::CorrelatedLookup,
         Route::CallAfterClauses,
         Route::AggregateAccounting,
+        Route::CallAfterWrite,
+        Route::ConcurrentProcedures,
     ];
 
     fn env_name(self) -> &'static str {
@@ -52,6 +61,8 @@ impl Route {
             Route::CorrelatedLookup => "NAMIDB_CORRELATED_LOOKUP",
             Route::CallAfterClauses => "NAMIDB_CALL_AFTER_CLAUSES",
             Route::AggregateAccounting => "NAMIDB_AGGREGATE_ACCOUNTING",
+            Route::CallAfterWrite => "NAMIDB_CALL_AFTER_WRITE",
+            Route::ConcurrentProcedures => "NAMIDB_CONCURRENT_PROCEDURES",
         }
     }
 

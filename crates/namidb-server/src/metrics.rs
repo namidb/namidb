@@ -1406,6 +1406,8 @@ impl Metrics {
         render_search_tiers_c_v2(&mut out);
         // 3.6 c-t2b
         render_build_open_sweep(&mut out);
+        // 3.6 c-call
+        render_procedure_writes(&mut out);
         out
     }
 }
@@ -4043,5 +4045,28 @@ pub(crate) fn render_build_open_sweep(out: &mut String) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
+    }
+}
+
+// 3.6 c-call
+/// Procedures inside write statements, from
+/// [`namidb_query::exec::procedure_writes`].
+fn render_procedure_writes(out: &mut String) {
+    use std::fmt::Write as _;
+    let c = namidb_query::exec::procedure_writes::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_procedure_write_total Procedures inside write statements \
+         (after_write: a CALL that read the statement's own staged writes; fork_reads: a \
+         procedure whose label or graph scan a concurrent-write statement recorded as a read; \
+         fork_whole_graph: of those, recorded as a read of every node)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_procedure_write_total counter");
+    for (kind, value) in [
+        ("after_write", c.after_write),
+        ("fork_reads", c.fork_reads),
+        ("fork_whole_graph", c.fork_whole_graph),
+    ] {
+        let _ = writeln!(out, "namidb_procedure_write_total{{kind=\"{kind}\"}} {value}");
     }
 }

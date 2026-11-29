@@ -16,10 +16,15 @@
 //! * writes: the storage layer adds every written key (a replaced version,
 //!   a deleted node's adjacency, a claimed unique value) itself.
 //!
-//! Everything else — label scans, expansions, joins, subqueries, procedures,
-//! vector search, counts, a MERGE without a key — keeps the pessimistic
-//! path. A statement that discovers at run time that it read something it
-//! cannot describe marks the fork unsupported and is re-run pessimistically.
+//! * 3.6 c-call: a search procedure or graph algorithm: a scan of its
+//!   label (or of every node) and, for an algorithm, of its relationship
+//!   types (see [`super::procedure_writes`]).
+//!
+//! Everything else — label scans, expansions, joins, other subqueries and
+//! procedures, vector search, counts, a MERGE without a key — keeps the
+//! pessimistic path. A statement that discovers at run time that it read
+//! something it cannot describe marks the fork unsupported and is re-run
+//! pessimistically.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +80,21 @@ pub fn concurrent_ineligibility(plan: &LogicalPlan) -> Option<&'static str> {
         LogicalPlan::Apply { input, subplan, .. } if subplan.contains_write() => {
             concurrent_ineligibility(input).or_else(|| concurrent_ineligibility(subplan))
         }
+        // 3.6 c-call: a read-only Apply over a writing input runs the input
+        // here and hands the subplan to the walker; any other read-only Apply
+        // and a procedure leaf are handed to the walker whole. Only procedures
+        // (recorded as scan reads when handed over) and row operators may be
+        // in what the walker runs: it records nothing itself.
+        LogicalPlan::Apply { input, subplan, .. }
+            if input.contains_write() && super::procedure_writes::on_forks() =>
+        {
+            concurrent_ineligibility(input).or_else(|| delegated_ineligibility(subplan))
+        }
+        LogicalPlan::Apply { .. } | LogicalPlan::CallProcedure { .. }
+            if super::procedure_writes::on_forks() =>
+        {
+            delegated_ineligibility(plan)
+        }
         LogicalPlan::NodeScan { .. } => Some("label scan"),
         LogicalPlan::Expand { .. } => Some("relationship traversal"),
         LogicalPlan::HashJoin { .. } | LogicalPlan::HashSemiJoin { .. } => Some("join"),
@@ -86,6 +106,33 @@ pub fn concurrent_ineligibility(plan: &LogicalPlan) -> Option<&'static str> {
         LogicalPlan::CallProcedure { .. } => Some("procedure"),
         #[allow(unreachable_patterns)]
         _ => Some("operator"),
+    }
+}
+
+/// 3.6 c-call: why a read-only subtree the write executor hands whole to the
+/// walker cannot run on a fork. The walker records no read, so the subtree
+/// may hold only row operators and procedures whose reads
+/// [`super::procedure_writes::note_reads`] records when it is handed over.
+fn delegated_ineligibility(plan: &LogicalPlan) -> Option<&'static str> {
+    match plan {
+        LogicalPlan::Empty | LogicalPlan::Argument { .. } => None,
+        LogicalPlan::Unwind { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::TopN { input, .. }
+        | LogicalPlan::Distinct { input }
+        | LogicalPlan::Aggregate { input, .. } => delegated_ineligibility(input),
+        LogicalPlan::Apply { input, subplan, .. } => {
+            delegated_ineligibility(input).or_else(|| delegated_ineligibility(subplan))
+        }
+        LogicalPlan::Union { left, right, .. } | LogicalPlan::CrossProduct { left, right } => {
+            delegated_ineligibility(left).or_else(|| delegated_ineligibility(right))
+        }
+        LogicalPlan::CallProcedure {
+            namespace, name, ..
+        } if super::procedure_writes::describable(namespace.as_deref(), name) => None,
+        LogicalPlan::CallProcedure { .. } => Some("procedure"),
+        _ => Some("subquery"),
     }
 }
 
