@@ -24,7 +24,9 @@
 //! scan to populate an index, and anything a fork reports it cannot
 //! describe. `NAMIDB_CONCURRENT_WRITES=0` restores 3.5.5 exactly;
 //! `NAMIDB_CONCURRENT_WRITES_MAX` (default 64) bounds the forks in flight per
-//! namespace (beyond it statements wait for the writer, as before).
+//! namespace (beyond it statements wait for the writer, as before); 3.6
+//! c-write sizes it from the CPU count and adds a process-wide bound
+//! (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,11 +57,38 @@ pub(crate) fn enabled() -> bool {
 /// third of their statements to the writer on admission, which made 32
 /// clients slower than 16 and their p99 worse than 3.5.5.
 pub(crate) fn max_in_flight() -> usize {
-    env_usize("NAMIDB_CONCURRENT_WRITES_MAX", DEFAULT_MAX_IN_FLIGHT)
+    env_usize("NAMIDB_CONCURRENT_WRITES_MAX", default_max_in_flight())
 }
 
-/// Default of [`max_in_flight`].
-const DEFAULT_MAX_IN_FLIGHT: usize = 64;
+/// Default of [`max_in_flight`]. 3.6 c-write (SRV-6): sized from the CPUs
+/// the process may use, 32 per CPU within 32..=256 (64 on two CPUs, the
+/// fixed default before). `NAMIDB_CONCURRENT_WRITES_MAX=64` restores it.
+fn default_max_in_flight() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    max_in_flight_for_cpus(cpus)
+}
+
+fn max_in_flight_for_cpus(cpus: usize) -> usize {
+    cpus.saturating_mul(32).clamp(32, 256)
+}
+
+/// 3.6 c-write (SRV-6): `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` (default 256;
+/// `0` = no process-wide bound, 3.6.0-rc1): forks in flight across every
+/// namespace of the process. Each runs on a blocking thread and buffers its
+/// write set; beyond the bound statements wait for their writer, as in
+/// 3.5.5.
+pub(crate) fn max_in_flight_total() -> usize {
+    env_usize("NAMIDB_CONCURRENT_WRITES_MAX_TOTAL", 256)
+}
+
+/// 3.6 c-write (FMW-3): `NAMIDB_CONCURRENT_WRITES_RELOCK_BOUNDED` (default
+/// on): the relocks after the forks wait within the optimistic share of the
+/// deadline; past it the statement takes the writer once more with the
+/// ordinary lock wait, as a 3.5.5 statement does, and no attempt follows.
+/// `0` gives every relock its own full lock wait (3.6.0-rc1).
+fn relock_bounded() -> bool {
+    std::env::var("NAMIDB_CONCURRENT_WRITES_RELOCK_BOUNDED").map_or(true, |v| v.trim() != "0")
+}
 
 /// `NAMIDB_WRITE_CONFLICT_RETRIES`: re-runs after a conflict before the
 /// pessimistic path (default 2).
@@ -106,6 +135,10 @@ static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 static GROUP_BATCHES: AtomicU64 = AtomicU64::new(0);
 static GROUP_BATCH_MEMBERS: AtomicU64 = AtomicU64::new(0);
 static GROUP_BATCH_MAX: AtomicU64 = AtomicU64::new(0);
+// 3.6 c-write
+static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static RELOCKS: AtomicU64 = AtomicU64::new(0);
+static RELOCK_DEADLINE: AtomicU64 = AtomicU64::new(0);
 
 /// Why a write statement ran the pessimistic way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +245,11 @@ pub(crate) struct ConcurrentWriteMetrics {
     pub(crate) group_batches: u64,
     pub(crate) group_batch_members: u64,
     pub(crate) group_batch_max: u64,
+    /// 3.6 c-write: fork attempts, writer retakes after them, and retakes
+    /// that ran past the optimistic share of the deadline.
+    pub(crate) attempts: u64,
+    pub(crate) relocks: u64,
+    pub(crate) relock_deadline: u64,
 }
 
 pub(crate) fn metrics() -> ConcurrentWriteMetrics {
@@ -238,7 +276,42 @@ pub(crate) fn metrics() -> ConcurrentWriteMetrics {
         group_batches: GROUP_BATCHES.load(Ordering::Relaxed),
         group_batch_members: GROUP_BATCH_MEMBERS.load(Ordering::Relaxed),
         group_batch_max: GROUP_BATCH_MAX.load(Ordering::Relaxed),
+        attempts: ATTEMPTS.load(Ordering::Relaxed),
+        relocks: RELOCKS.load(Ordering::Relaxed),
+        relock_deadline: RELOCK_DEADLINE.load(Ordering::Relaxed),
     }
+}
+
+/// 3.6 c-write (FMW-3): retake the writer after a fork. Within the
+/// optimistic deadline when [`relock_bounded`]; once that passes, one
+/// ordinary bounded retake (the 3.5.5 statement's single lock wait), after
+/// which the loop runs no further attempt (the deadline is spent). `None`
+/// when the writer could not be retaken.
+async fn relock_after_fork<R, F>(
+    relock: &mut R,
+    deadline: Option<Instant>,
+) -> Option<OwnedMutexGuard<WriterSession>>
+where
+    R: FnMut() -> F,
+    F: Future<Output = Option<OwnedMutexGuard<WriterSession>>>,
+{
+    let held = match deadline.filter(|_| relock_bounded()) {
+        Some(deadline) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), relock()).await
+            {
+                Ok(held) => held,
+                Err(_) => {
+                    RELOCK_DEADLINE.fetch_add(1, Ordering::Relaxed);
+                    relock().await
+                }
+            }
+        }
+        None => relock().await,
+    };
+    if held.is_some() {
+        RELOCKS.fetch_add(1, Ordering::Relaxed);
+    }
+    held
 }
 
 struct InFlight;
@@ -355,6 +428,17 @@ where
         if writer.concurrent_log().live_forks() >= max {
             break Fallback::Admission;
         }
+        let total = max_in_flight_total();
+        if total > 0 && IN_FLIGHT.load(Ordering::Relaxed) >= total as u64 {
+            break Fallback::Admission;
+        }
+        // 3.6 c-write (SRV-6): the budget exists before the fork, and a
+        // shared pool without room for one more statement sends this one to
+        // the writer instead of starting a fork that buffers a write set.
+        let budget = new_budget();
+        if budget.as_deref().is_some_and(|budget| !budget.pool_has_room()) {
+            break Fallback::Memory;
+        }
         let fork = match writer.fork_for_concurrent_write() {
             Ok(fork) => fork,
             Err(_) => break Fallback::Error,
@@ -363,7 +447,7 @@ where
         // janitor until it is done.
         let pin = snapshot.pin_version(writer.manifest_version());
         drop(writer);
-        let budget = new_budget();
+        ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         let (returned_plan, returned_params, run) = {
             let _in_flight = InFlight::enter();
@@ -402,19 +486,25 @@ where
                     "error" => Fallback::Error,
                     "timeout" => Fallback::Timeout,
                     "memory" => Fallback::Memory,
+                    // 3.6 c-write: a fork stopped by the statement's memory
+                    // budget or the process read-set cap.
+                    budget if budget.starts_with("budget") => Fallback::Budget,
                     _ => Fallback::Unsupported,
                 };
-                match relock().await {
+                match relock_after_fork(&mut relock, deadline).await {
                     Some(held) => writer = held,
                     None => return (Prephase::Busy, plan, params),
                 }
                 break reason;
             }
         };
-        // The buffered write set is the statement's working memory too.
-        let over_budget = budget
-            .as_deref()
-            .is_some_and(|budget| budget.charge(set.bytes()).is_err());
+        // The buffered write set is the statement's working memory too
+        // (3.6 c-write: minus what the fork charged while it staged).
+        let over_budget = budget.as_deref().is_some_and(|budget| {
+            budget
+                .charge(set.bytes().saturating_sub(set.held_bytes()))
+                .is_err()
+        });
         if cancel_raised() {
             return (
                 Prephase::Failed {
@@ -426,7 +516,7 @@ where
                 params,
             );
         }
-        match relock().await {
+        match relock_after_fork(&mut relock, deadline).await {
             Some(held) => writer = held,
             None => return (Prephase::Busy, plan, params),
         }
@@ -967,6 +1057,71 @@ mod tests {
         finish(prephase, &plan, &params).await;
         let (items, _) = state(&*writer.lock().await).await;
         assert_eq!(items.len(), 401);
+    }
+
+    /// 3.6 c-write (SRV-6): the per-namespace fork bound follows the CPUs.
+    #[test]
+    fn the_fork_bound_follows_the_cpu_count() {
+        assert_eq!(max_in_flight_for_cpus(1), 32);
+        assert_eq!(max_in_flight_for_cpus(2), 64, "the 3.6.0-rc1 default");
+        assert_eq!(max_in_flight_for_cpus(4), 128);
+        assert_eq!(max_in_flight_for_cpus(64), 256);
+        assert!(default_max_in_flight() >= 32);
+    }
+
+    /// 3.6 c-write (FMW-3): a retake of the writer that outlasts the
+    /// optimistic share of the deadline is abandoned at it; the statement
+    /// then takes the writer once with the ordinary wait and runs no further
+    /// attempt. It retakes at most once per attempt (plus that one), and the
+    /// stalled wait does not add to its latency.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_retake_is_bounded_by_the_optimistic_deadline() {
+        if !enabled() || !relock_bounded() {
+            return;
+        }
+        let writer = open(Arc::new(InMemory::new()), "fmw-relock-bound").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let params = unwind_keys(50);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        let calls = Arc::new(AtomicU64::new(0));
+        let before = metrics();
+        let started = Instant::now();
+        let (prephase, plan, params) = prepare(
+            held,
+            plan,
+            params,
+            Some(Instant::now() + std::time::Duration::from_millis(400)),
+            &snapshot,
+            || None,
+            || {
+                let writer = Arc::clone(&writer);
+                let calls = Arc::clone(&calls);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // The writer queue is stuck for longer than the
+                        // whole statement may take.
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                    Some(writer.lock_owned().await)
+                }
+            },
+        )
+        .await;
+        let waited = started.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(10),
+            "the stalled retake was waited out: {waited:?}"
+        );
+        let after = metrics();
+        let attempts = after.attempts - before.attempts;
+        assert!(attempts >= 1);
+        assert!(calls.load(Ordering::SeqCst) <= attempts + 1);
+        assert!(after.relock_deadline > before.relock_deadline);
+        finish(prephase, &plan, &params).await;
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 51);
     }
 
     #[test]

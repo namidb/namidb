@@ -96,7 +96,10 @@ pub(crate) fn encode_probe_key(values: &[&Value]) -> Option<UniqueKey> {
 /// Encode a node's key for a constraint over `names` (sorted) from its
 /// property map. `None` when any property is absent or unindexable — such a
 /// node cannot equal an indexable probe tuple, so it is simply not filed.
-fn encode_node_key(names: &[String], props: &BTreeMap<String, Value>) -> Option<UniqueKey> {
+pub(crate) fn encode_node_key(
+    names: &[String],
+    props: &BTreeMap<String, Value>,
+) -> Option<UniqueKey> {
     names
         .iter()
         .map(|n| props.get(n).and_then(key_part))

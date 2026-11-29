@@ -95,10 +95,93 @@ pub fn unique_point_seeds() -> u64 {
     UNIQUE_POINT_SEEDS.load(Ordering::Relaxed)
 }
 
+/// 3.6 c-write (CP-6): `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` (default
+/// 256 MiB): the most a writer stages (WAL record plus row, bytes) behind a
+/// sealed commit whose durable I/O is still in flight. A statement that
+/// would pass it fails with the retryable [`Error::StagingBacklog`] instead
+/// of growing the staged batch for as long as the I/O stalls. `0` = no
+/// bound (3.6.0-rc1).
+pub fn staging_during_commit_cap_bytes() -> usize {
+    let forced = STAGING_CAP_OVERRIDE.load(Ordering::Relaxed);
+    if forced != usize::MAX {
+        return forced;
+    }
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(256 << 20)
+    })
+}
+
+static STAGING_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Tests: force [`staging_during_commit_cap_bytes`] (`None` = the knob).
+#[doc(hidden)]
+pub fn set_staging_during_commit_cap_for_tests(cap: Option<usize>) {
+    STAGING_CAP_OVERRIDE.store(cap.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+/// Statements refused by [`staging_during_commit_cap_bytes`].
+static STAGING_BACKLOG_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+pub fn staging_backlog_refusals() -> u64 {
+    STAGING_BACKLOG_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// 3.6 c-write (CP-6): `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES`
+/// (default 1 GiB; `0` = no process-wide bound): what every writer of the
+/// process together stages behind commits in flight.
+pub fn staging_during_commit_total_cap_bytes() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(1 << 30)
+    })
+}
+
+/// Bytes every writer of the process stages behind a commit in flight (the
+/// memory the commit pipeline holds beyond the sealed batches).
+static STAGED_BEHIND_TOTAL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn staged_during_commit_bytes() -> usize {
+    STAGED_BEHIND_TOTAL.load(Ordering::Relaxed)
+}
+
+/// One writer's share of [`STAGED_BEHIND_TOTAL`].
+#[derive(Debug, Default)]
+struct StagedBehind(usize);
+
+impl StagedBehind {
+    fn add(&mut self, bytes: usize) {
+        self.0 = self.0.saturating_add(bytes);
+        STAGED_BEHIND_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn reset(&mut self) {
+        STAGED_BEHIND_TOTAL.fetch_sub(self.0, Ordering::Relaxed);
+        self.0 = 0;
+    }
+}
+
+impl Drop for StagedBehind {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
 /// Session-side pipeline state (a field of [`WriterSession`]).
 #[derive(Debug, Default)]
 pub(super) struct PipelineState {
     in_flight: Option<InFlight>,
+    /// 3.6 c-write (CP-6): bytes staged since the in-flight batch was
+    /// sealed.
+    staged_since_seal: StagedBehind,
     /// Point seeds taken by unique checks since the staged batch began.
     point_seeds: std::sync::atomic::AtomicU32,
     /// Recent drops as `(dropped_batches after the drop, floor)`: the drop
@@ -967,6 +1050,7 @@ impl WriterSession {
     /// in-flight commit.
     fn drop_all_staged(&mut self, failure: Option<Arc<CommitFailure>>) {
         self.fw1.in_flight = None;
+        self.fw1.staged_since_seal.reset();
         self.fw1.point_seeds.store(0, Ordering::Relaxed);
         if !self.pending.records.is_empty() || !self.pending_payloads.is_empty() {
             self.note_drop_with(self.durable_lsn, failure);
@@ -1013,6 +1097,7 @@ impl WriterSession {
             durable
         });
         PIPELINED_COMMITS.fetch_add(1, Ordering::Relaxed);
+        self.fw1.staged_since_seal.reset();
         self.fw1.in_flight = Some(InFlight {
             records,
             payloads,
@@ -1041,6 +1126,9 @@ impl WriterSession {
             .in_flight
             .take()
             .expect("in-flight batch present while settling");
+        // 3.6 c-write (CP-6): what was staged behind it is no longer behind
+        // a commit in flight.
+        self.fw1.staged_since_seal.reset();
         let durable = match joined {
             Ok(durable) => durable,
             Err(join_error) => DurableCommit {
@@ -1086,6 +1174,7 @@ impl WriterSession {
             in_flight.node_mutations,
         );
         let discarded = self.pending.records.len().saturating_sub(records);
+        self.fw1.staged_since_seal.reset();
         if discarded > 0 {
             let floor = in_flight.last_lsn;
             self.note_drop(floor);
@@ -1136,7 +1225,7 @@ impl WriterSession {
             return Ok(false);
         }
         self.note_point_seed();
-        UNIQUE_POINT_SEEDS.fetch_add(1, Ordering::Relaxed);
+        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6 c-write: FMW-7
         // Boxed: keeps the layout of every caller's future (each unique check
         // of a write plan) shallow.
         let single = [value.to_string()];
@@ -1175,9 +1264,38 @@ impl WriterSession {
         if unknown.is_empty() || !self.snapshot().has_string_sidecar_coverage(label, property) {
             return Ok(0);
         }
-        UNIQUE_POINT_SEEDS.fetch_add(1, Ordering::Relaxed);
+        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6 c-write: FMW-7
         Box::pin(self.seed_unique_string_candidates(label, property, &unknown)).await?;
         Ok(unknown.len())
+    }
+
+    /// 3.6 c-write (CP-6): admit `bytes` more staging. Unbounded when no
+    /// batch is in flight (the commit then holds the writer, as before);
+    /// behind an in-flight batch, bounded by
+    /// [`staging_during_commit_cap_bytes`].
+    pub(super) fn admit_staging_during_commit(&mut self, bytes: usize) -> Result<()> {
+        if self.fw1.in_flight.is_none() {
+            return Ok(());
+        }
+        let cap = staging_during_commit_cap_bytes();
+        let staged = self.fw1.staged_since_seal.0;
+        let over_session = cap > 0 && staged.saturating_add(bytes) > cap;
+        let total_cap = staging_during_commit_total_cap_bytes();
+        let over_process =
+            total_cap > 0 && staged_during_commit_bytes().saturating_add(bytes) > total_cap;
+        if over_session || over_process {
+            STAGING_BACKLOG_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::StagingBacklog {
+                staged_bytes: if over_session {
+                    staged
+                } else {
+                    staged_during_commit_bytes()
+                },
+                cap_bytes: if over_session { cap } else { total_cap },
+            });
+        }
+        self.fw1.staged_since_seal.add(bytes);
+        Ok(())
     }
 
     /// The sealed prefix `(records, payloads)` while a batch is in flight.
@@ -1262,11 +1380,11 @@ impl WriterSession {
         }
     }
 
-    fn point_seeds_taken(&self) -> u32 {
+    pub(super) fn point_seeds_taken(&self) -> u32 {
         self.fw1.point_seeds.load(Ordering::Relaxed)
     }
 
-    fn note_point_seed(&self) {
+    pub(super) fn note_point_seed(&self) {
         self.fw1.point_seeds.fetch_add(1, Ordering::Relaxed);
     }
 }

@@ -4225,6 +4225,9 @@ pub async fn install_prepared(
     let mut installed_activation_count = 0usize;
     let mut next = current.manifest.next_version(fence.writer_id);
     let removed_set: HashSet<Uuid> = prepared.removed_ids.into_iter().collect();
+    // 3.6 c-write (stress-5): a removed level-0 sketch holder hands its
+    // union to a surviving descriptor its markers name.
+    crate::ndv_fold::rehome_before_remove(&mut next, &removed_set);
     next.ssts.retain(|d| !removed_set.contains(&d.id));
     next.ssts.extend(prepared.new_descs);
     next.search_lsm.retain(|state| {

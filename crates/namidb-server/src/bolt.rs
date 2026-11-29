@@ -2538,11 +2538,13 @@ impl Backend for ServerBackend {
                 .await
                 .map_err(crate::replica::Refusal::into_bolt);
         }
-        crate::version_token::observe_bookmarks(
+        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        crate::version_token::await_bookmarks(
             &self.state.namespace,
             bookmarks,
-            Some(self.state.snapshot.manifest_version()),
-        );
+            &self.state.snapshot,
+        )
+        .await;
         Ok(())
     }
 }
@@ -2992,6 +2994,13 @@ impl Backend for MultiTenantBackend {
         }
         // A primary never waits; the namespace is not opened just to count.
         let namespace = db.unwrap_or(self.shared.default_namespace.as_str());
+        // 3.6 c-write (SRV-8): bookmarks naming this namespace open it (the
+        // statement that follows would) so a pending claim is waited for.
+        if namidb_bolt::Bookmark::min_version_for(bookmarks, namespace).is_some() {
+            if let Ok(delegate) = self.delegate_for(db).await {
+                return delegate.await_version(db, bookmarks).await;
+            }
+        }
         crate::version_token::observe_bookmarks(namespace, bookmarks, None);
         Ok(())
     }

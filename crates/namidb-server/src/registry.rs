@@ -614,7 +614,14 @@ impl NamespaceRegistry {
             let guard = Arc::clone(&state.writer)
                 .try_lock_owned()
                 .expect("a new namespace's writer mutex is free");
-            tokio::spawn(complete_deferred_claim(Arc::clone(&state), guard));
+            // 3.6 c-write (SRV-8): reads asking for a newer version wait for
+            // the claim; the marker is released when the claim task ends.
+            let pending = crate::claim_wait::register(&state.snapshot);
+            let claim_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _pending = pending;
+                complete_deferred_claim(claim_state, guard).await;
+            });
         }
 
         // Spawn per-namespace background maintenance (flush / compaction /

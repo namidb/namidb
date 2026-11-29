@@ -55,10 +55,17 @@ pub(crate) async fn preseed_create_unique_keys(
     }
     for (label, property, expr) in work {
         let mut values = Vec::with_capacity(rows.len());
+        // 3.6 c-write (stress-4): integer, float, boolean, date and bytes
+        // keys are seeded too, through the any-type point seed.
+        let mut others: Vec<Vec<namidb_core::Value>> = Vec::new();
         for row in rows {
             match evaluate(expr, row, params) {
                 Ok(RuntimeValue::String(value)) => values.push(value),
-                Ok(_) => {}
+                Ok(other) => {
+                    if let Some(value) = super::walker::indexable_probe_value(&other) {
+                        others.push(vec![value]);
+                    }
+                }
                 // The per-row path reports the error with its usual context.
                 Err(_) => return Ok(()),
             }
@@ -69,6 +76,13 @@ pub(crate) async fn preseed_create_unique_keys(
             .prime_unique_string_keys(&label, &property, &values)
             .await
             .map_err(ExecError::from)?;
+        if !others.is_empty() {
+            others.dedup();
+            writer
+                .prime_unique_keys(&label, std::slice::from_ref(&property), &others)
+                .await
+                .map_err(ExecError::from)?;
+        }
     }
     Ok(())
 }

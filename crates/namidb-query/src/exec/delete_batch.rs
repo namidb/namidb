@@ -107,7 +107,7 @@ pub(crate) async fn apply_delete_rows(
     params: &Params,
     outcome: &mut WriteOutcome,
 ) -> Result<(), ExecError> {
-    STATEMENTS.fetch_add(1, Ordering::Relaxed);
+    namidb_storage::deferred_counters::add(&STATEMENTS, 1); // 3.6 c-write: FMW-7
     // 1. Evaluate every target. Relationships are staged at once (a memtable
     // insert each); nodes are collected, distinct, in first-seen order.
     let mut nodes: Vec<NodeId> = Vec::new();
@@ -150,7 +150,7 @@ pub(crate) async fn apply_delete_rows(
                             .map_err(ExecError::from)?;
                         if live {
                             outcome.edges_deleted += 1;
-                            EDGES.fetch_add(1, Ordering::Relaxed);
+                            namidb_storage::deferred_counters::add(&EDGES, 1);
                         }
                     }
                 }
@@ -184,7 +184,7 @@ pub(crate) async fn apply_delete_rows(
                 .map_err(ExecError::from)?;
             outcome.nodes_deleted += 1;
         }
-        NODES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        namidb_storage::deferred_counters::add(&NODES, chunk.len() as u64);
     }
     Ok(())
 }
@@ -262,7 +262,7 @@ async fn resolve_incident_edges(
                 .tombstone_edge(edge_types[t].clone(), src, dst)
                 .map_err(ExecError::from)?;
             outcome.edges_deleted += removed;
-            EDGES.fetch_add(removed, Ordering::Relaxed);
+            namidb_storage::deferred_counters::add(&EDGES, removed);
         }
     }
     Ok(())

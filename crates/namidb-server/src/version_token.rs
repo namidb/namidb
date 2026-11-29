@@ -129,6 +129,28 @@ pub(crate) fn observe_min_version(headers: &HeaderMap, current: impl FnOnce() ->
     }
 }
 
+/// 3.6 c-write (SRV-8): [`observe_min_version`], after waiting (bounded)
+/// for a pending writer claim when the request asks for a version above the
+/// published one. See [`crate::claim_wait`].
+pub(crate) async fn await_min_version(headers: &HeaderMap, cell: &namidb_storage::SnapshotCell) {
+    if let Ok(Some(min)) = min_version_from_headers(headers) {
+        crate::claim_wait::wait_for_version(cell, min).await;
+    }
+    observe_min_version(headers, || cell.manifest_version());
+}
+
+/// 3.6 c-write (SRV-8): the Bolt counterpart of [`await_min_version`].
+pub(crate) async fn await_bookmarks(
+    namespace: &str,
+    bookmarks: &[Bookmark],
+    cell: &namidb_storage::SnapshotCell,
+) {
+    if let Some(min) = Bookmark::min_version_for(bookmarks, namespace) {
+        crate::claim_wait::wait_for_version(cell, min).await;
+    }
+    observe_bookmarks(namespace, bookmarks, Some(cell.manifest_version()));
+}
+
 /// The bookmark string for `version` of `namespace`.
 pub(crate) fn bookmark_for(namespace: &str, version: u64) -> String {
     if legacy_bookmark_format() {

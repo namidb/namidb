@@ -88,7 +88,7 @@ fn enabled() -> bool {
 
 /// The caller fell back to the whole-label scan.
 pub(super) fn note_full_scan() {
-    FULL_SCAN.fetch_add(1, Ordering::Relaxed);
+    namidb_storage::deferred_counters::add(&FULL_SCAN, 1);
 }
 
 /// A storage-index probe for a value whose physical equality is Cypher
@@ -150,7 +150,7 @@ pub(super) async fn unkeyed_merge_candidates(
             .await
             .map_err(ExecError::from)?
         {
-            INDEX.fetch_add(1, Ordering::Relaxed);
+            namidb_storage::deferred_counters::add(&INDEX, 1);
             let ids: BTreeSet<NodeId> = ids.into_iter().collect();
             return hydrate(snap, label, ids).await.map(Some);
         }
@@ -163,9 +163,9 @@ pub(super) async fn unkeyed_merge_candidates(
         .filter_map(|(property, value)| pushed_equality(property, value))
         .collect();
     if predicates.is_empty() {
-        PROJECTED_SCAN.fetch_add(1, Ordering::Relaxed);
+        namidb_storage::deferred_counters::add(&PROJECTED_SCAN, 1);
     } else {
-        PUSHDOWN_SCAN.fetch_add(1, Ordering::Relaxed);
+        namidb_storage::deferred_counters::add(&PUSHDOWN_SCAN, 1);
     }
     let views = snap
         .scan_label_with_predicates_and_projection(label, &predicates, Some(&projection))

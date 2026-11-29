@@ -20,6 +20,11 @@ mod in_transactions;
 mod drop_constraint;
 // 3.6 fmw: concurrent auto-commit write statements.
 mod concurrent_write;
+// 3.6 c-write: min-version waits on a pending claim, oversized-body drains,
+// compact JSON parameters.
+mod claim_wait;
+mod http_oversize;
+mod json_params;
 mod introspect;
 mod isolate;
 mod multi_statement;
@@ -2411,7 +2416,7 @@ async fn admit_http_cypher_request(
                 .into_response();
         }
         Err(HttpBodyAdmissionError::TooLarge { observed }) => {
-            return (
+            let response = (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(ErrorBody {
                     error: format!(
@@ -2421,6 +2426,9 @@ async fn admit_http_cypher_request(
                 }),
             )
                 .into_response();
+            // 3.6 c-write (ab-11): read the body away first so the client
+            // gets the 413 instead of a broken pipe.
+            return http_oversize::respond_after_drain(req, response).await;
         }
     };
     let started = std::time::Instant::now();
@@ -2624,6 +2632,11 @@ fn exec_error_classification(
             StatusCode::SERVICE_UNAVAILABLE,
             Some("search_index_cache_capacity"),
         ),
+        // 3.6 c-write (CP-6): staged behind a commit whose I/O is slow;
+        // nothing was applied, retry (transient, like the taxonomy says).
+        ExecError::Storage(namidb_storage::Error::StagingBacklog { .. }) => {
+            (StatusCode::SERVICE_UNAVAILABLE, Some("write_backlog"))
+        }
         ExecError::Storage(namidb_storage::Error::QueryWorkspaceExceeded { .. }) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Some("search_workspace_capacity"),
@@ -4219,7 +4232,8 @@ struct CypherRequest {
     /// top-level `params` points at the same parsed tree (3.6 review: a
     /// deep copy per statement let one small request ask for statements x
     /// params bytes at once).
-    params: Arc<serde_json::Map<String, serde_json::Value>>,
+    /// 3.6 c-write: number arrays parsed flat ([`json_params`]).
+    params: Arc<json_params::ParamMap>,
     /// Per-request statement timeout in milliseconds (3.6): lowers the
     /// server's read/write timeout, or raises it up to
     /// `NAMIDB_QUERY_TIMEOUT_MAX` / `NAMIDB_WRITE_TIMEOUT_MAX`. Absent or `0`
@@ -5380,7 +5394,8 @@ async fn cypher(
             return refusal.into_response();
         }
     } else {
-        version_token::observe_min_version(&headers, || state.snapshot.manifest_version());
+        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        version_token::await_min_version(&headers, &state.snapshot).await;
     }
     // 3.6 fcy: one `query`, or a `statements` list run in order.
     match envelope.split() {
@@ -5687,7 +5702,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         }
     };
 
-    let params = match params_from_json(&req.params) {
+    let params = match req.params.to_runtime() {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
@@ -7681,7 +7696,8 @@ async fn dispatch_cypher_multi(
             return refusal.into_response();
         }
     } else {
-        version_token::observe_min_version(headers, || ns_state.snapshot.manifest_version());
+        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        version_token::await_min_version(headers, &ns_state.snapshot).await;
     }
 
     let registered = shared
@@ -8051,7 +8067,7 @@ async fn run_cypher_multi(
         }
     };
 
-    let params = match params_from_json(&req.params) {
+    let params = match req.params.to_runtime() {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
@@ -14286,7 +14302,7 @@ mod tests {
         let active_writer = state.writer.lock().await;
         let request = CypherRequest {
             query: "CREATE (:Person {name: 'must-not-commit'})".to_string(),
-            params: Arc::new(serde_json::Map::new()),
+            params: Arc::new(json_params::ParamMap::default()),
             timeout_ms: None,
         };
         let principal = Principal::anonymous_rw();
