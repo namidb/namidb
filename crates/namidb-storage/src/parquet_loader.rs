@@ -214,6 +214,17 @@ fn ingest_edge_batch(
         let src = NodeId::from_uuid(Uuid::from_bytes(fixed16_at(src_array, row)));
         let dst = NodeId::from_uuid(Uuid::from_bytes(fixed16_at(dst_array, row)));
         let properties = build_row_properties(batch, &prop_indices, row)?;
+        // 3.6 gate (FMT-4): a column named like the reserved parallel-row
+        // property would write data 3.6 reads as relationship metadata.
+        if properties
+            .keys()
+            .any(|name| crate::parallel_edges::is_reserved_property(name))
+        {
+            return Err(Error::precondition(format!(
+                "relationship property name `{}` is reserved",
+                crate::parallel_edges::PARALLEL_PROPERTY
+            )));
+        }
         let record = EdgeWriteRecord {
             properties,
             schema_version: 1,

@@ -678,7 +678,8 @@ impl Client {
             self.runtime.block_on(async {
                 let mut session = session.lock().await;
                 session
-                    .upsert_edge(edge_type, src, dst, &record)
+                    .upsert_edge_checked(edge_type, src, dst, &record)
+                    .await
                     .map_err(map_storage_err)
             })
         })?;
@@ -1227,7 +1228,8 @@ impl Client {
                         schema_version: 0,
                     };
                     guard
-                        .upsert_edge(&edge_type, *src, *dst, &record)
+                        .upsert_edge_checked(&edge_type, *src, *dst, &record)
+                        .await
                         .map_err(map_storage_err)?;
                 }
                 Ok::<_, PyErr>(parsed.len())
