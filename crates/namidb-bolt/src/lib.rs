@@ -36,7 +36,7 @@ pub use mapping::{bolt_to_runtime, params_from_bolt_map, runtime_to_bolt, Elemen
 pub use message::{bookmarks_from_extra, Bookmark, Request, Response};
 pub use session::{
     AuthPolicy, Authenticator, Backend, BackendError, DecodeAdmissionGuard, RunCancellation,
-    RunOutcome, ServerInfo, Session, StatementType,
+    RunOutcome, ServerInfo, Session, StatementType, TxConfig,
 };
 pub use state::State;
 pub use value::{struct_tag, Node, Relationship, Value};

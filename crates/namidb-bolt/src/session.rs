@@ -750,6 +750,44 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Auto-commit RUN carrying the transaction configuration from the
+    /// message's `extra` map (`tx_timeout`, `tx_metadata`; see [`TxConfig`])
+    /// as well as the `db` routing field. The default ignores the
+    /// configuration and delegates to [`Backend::run_with_cancellation_on`],
+    /// so a backend that does not support per-request timeouts keeps its own.
+    async fn run_with_config(
+        &self,
+        db: Option<&str>,
+        cypher: &str,
+        params: Params,
+        cancellation: RunCancellation,
+        config: &TxConfig,
+    ) -> std::result::Result<RunOutcome, BackendError> {
+        let _ = config;
+        self.run_with_cancellation_on(db, cypher, params, cancellation)
+            .await
+    }
+
+    /// BEGIN carrying the transaction configuration (see [`TxConfig`]) along
+    /// with the `db` routing field and the access mode. Returns the time the
+    /// backend granted the whole transaction (its `tx_timeout` after the
+    /// backend's own clamping), or `None` for no per-transaction budget. When
+    /// a budget is returned the session rolls the transaction back once it
+    /// is spent, even while the client is idle, so the writer it holds is
+    /// released at that moment; the next request in the transaction then
+    /// fails with `Neo.ClientError.Transaction.TransactionTimedOut`. The
+    /// default ignores the configuration, delegates to
+    /// [`Backend::begin_tx_on_mode`] and grants no budget.
+    async fn begin_tx_with_config(
+        &self,
+        db: Option<&str>,
+        read_only: bool,
+        config: &TxConfig,
+    ) -> std::result::Result<Option<std::time::Duration>, BackendError> {
+        let _ = config;
+        self.begin_tx_on_mode(db, read_only).await.map(|()| None)
+    }
+
     /// Called when the client issues LOGOFF, returning the connection to the
     /// unauthenticated state. The default is a no-op. An embedder that binds
     /// per-connection identity to its [`Backend`] out of band — e.g. a cloud
@@ -775,6 +813,58 @@ fn db_from_extra(extra: &BTreeMap<String, Value>) -> Option<String> {
 /// Absent means write mode, the Bolt default.
 fn read_only_from_extra(extra: &BTreeMap<String, Value>) -> bool {
     matches!(extra.get("mode"), Some(Value::String(m)) if m == "r")
+}
+
+/// The transaction configuration a driver sends in the `extra` map of an
+/// auto-commit RUN or of BEGIN (`session.run(q, timeout=...)`,
+/// `session.begin_transaction(timeout=..., metadata=...)`,
+/// `@unit_of_work(timeout=...)`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TxConfig {
+    /// `tx_timeout`, in milliseconds on the wire. `None` when absent or not
+    /// a non-negative integer. `Some(ZERO)` is what drivers send for "no
+    /// timeout"; a backend treats it as "the server's own timeout" (it never
+    /// lifts the server's limits).
+    pub timeout: Option<std::time::Duration>,
+    /// `tx_metadata`, the free-form map drivers attach to a transaction
+    /// (for logs and monitoring). `None` when absent or not a map.
+    pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+impl TxConfig {
+    /// Read `tx_timeout` and `tx_metadata` from a RUN/BEGIN `extra` map,
+    /// moving the metadata out of it (the map is not read for it again).
+    pub fn take_from_extra(extra: &mut BTreeMap<String, Value>) -> Self {
+        let timeout = match extra.get("tx_timeout") {
+            Some(Value::Int(ms)) if *ms >= 0 => Some(std::time::Duration::from_millis(*ms as u64)),
+            _ => None,
+        };
+        let metadata = match extra.remove("tx_metadata") {
+            Some(Value::Map(map)) => Some(map),
+            _ => None,
+        };
+        Self { timeout, metadata }
+    }
+}
+
+/// `NAMIDB_BOLT_TX_TIMEOUT=0` makes the session ignore RUN/BEGIN
+/// `tx_timeout` / `tx_metadata` (and the backend never sees them), which is
+/// the 3.5.5 behaviour. Read per request so tests can flip it.
+fn tx_config_enabled() -> bool {
+    !matches!(
+        std::env::var("NAMIDB_BOLT_TX_TIMEOUT")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
+
+fn tx_config_from_extra(extra: &mut BTreeMap<String, Value>) -> TxConfig {
+    if tx_config_enabled() {
+        TxConfig::take_from_extra(extra)
+    } else {
+        TxConfig::default()
+    }
 }
 
 /// Bound valid Bolt pipelining while a long RUN is in flight. A normal driver
@@ -853,6 +943,16 @@ pub struct Session<S: AsyncReadExt + AsyncWriteExt + Unpin> {
     /// When the currently-open transaction first blocked on a read. Reset to
     /// `None` whenever no transaction is open. Used to enforce `max_tx_lifetime`.
     tx_started: Option<tokio::time::Instant>,
+    /// When the open transaction's granted `tx_timeout` budget (see
+    /// [`Backend::begin_tx_with_config`]) runs out. `None` with no budget,
+    /// outside a transaction, and once the transaction has been expired.
+    tx_deadline: Option<tokio::time::Instant>,
+    /// The budget behind `tx_deadline`, for the failure message.
+    tx_budget: Option<std::time::Duration>,
+    /// The open transaction ran out of its `tx_timeout` budget and was
+    /// rolled back (releasing the writer) while no request was in flight.
+    /// The next request in it answers `TransactionTimedOut`; RESET clears it.
+    tx_expired: bool,
     /// Whether this session has completed authentication (the v5 HELLO +
     /// LOGON handshake, or the v4 HELLO that carries auth). RESET only
     /// recovers a session to READY once this is set: before auth a RESET
@@ -888,6 +988,9 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
             handshake_timeout: None,
             max_tx_lifetime: None,
             tx_started: None,
+            tx_deadline: None,
+            tx_budget: None,
+            tx_expired: false,
             authenticated: false,
         }
     }
@@ -1000,8 +1103,19 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                         continue;
                     }
                 }
+                // The client's own tx_timeout: roll back the moment it is
+                // spent and answer the next request with the timeout.
+                if self
+                    .tx_deadline
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                {
+                    self.expire_tx().await;
+                }
             } else {
                 self.tx_started = None;
+                self.tx_deadline = None;
+                self.tx_budget = None;
+                self.tx_expired = false;
             }
             let pre_auth = !self.authenticated;
             let read_result = if let Some(body) = self.prefetched_messages.pop_front() {
@@ -1023,9 +1137,28 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                     partial_timeout,
                 );
                 if in_tx {
-                    match self.tx_idle_timeout {
-                        Some(t) => match tokio::time::timeout(t, read).await {
+                    // Wake at the transaction's tx_timeout deadline as well
+                    // as at the idle timeout, whichever comes first.
+                    let idle_deadline = self
+                        .tx_idle_timeout
+                        .map(|t| tokio::time::Instant::now() + t);
+                    let wake = match (idle_deadline, self.tx_deadline) {
+                        (Some(idle), Some(tx)) => Some(idle.min(tx)),
+                        (idle, tx) => idle.or(tx),
+                    };
+                    match wake {
+                        Some(wake) => match tokio::time::timeout_at(wake, read).await {
                             Ok(r) => r,
+                            Err(_elapsed)
+                                if self
+                                    .tx_deadline
+                                    .is_some_and(|tx| tokio::time::Instant::now() >= tx) =>
+                            {
+                                // Not answered now (no request is in flight);
+                                // the next one in this transaction fails.
+                                self.expire_tx().await;
+                                continue;
+                            }
                             Err(_elapsed) => {
                                 self.fail_request(
                                     "Neo.TransientError.Transaction.LockClientStopped",
@@ -1162,6 +1295,32 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         }
     }
 
+    /// The open transaction ran out of its granted `tx_timeout` budget while
+    /// no request was executing: roll it back now (discarding what it staged
+    /// and releasing the writer it holds) and remember to fail the next
+    /// request in it. Nothing is written to the client here: Bolt answers
+    /// requests, and an unsolicited FAILURE would shift every later answer.
+    async fn expire_tx(&mut self) {
+        let _ = self.backend.rollback_tx().await;
+        drop(std::mem::take(&mut self.pending_rows));
+        drop(self.pending_retained.take());
+        self.tx_deadline = None;
+        self.tx_expired = true;
+    }
+
+    fn tx_expired_message(&self) -> String {
+        match self.tx_budget {
+            Some(budget) => format!(
+                "the transaction exceeded its timeout of {} ms (tx_timeout) and was rolled \
+                 back; nothing it ran was committed",
+                budget.as_millis()
+            ),
+            None => "the transaction exceeded its timeout and was rolled back; nothing it ran \
+                     was committed"
+                .to_string(),
+        }
+    }
+
     async fn do_handshake(&mut self) -> Result<()> {
         // Bound the 20-byte version handshake read: a client that connects and
         // sends nothing must not pin this task forever (slowloris).
@@ -1234,6 +1393,15 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         if self.state == State::Failed {
             return self.write_response(Response::Ignored).await;
         }
+        // The transaction ran out of its tx_timeout while idle and has
+        // already been rolled back: this request is its answer.
+        if self.tx_expired && matches!(self.state, State::TxReady | State::TxStreaming) {
+            self.tx_expired = false;
+            let message = self.tx_expired_message();
+            return self
+                .fail_request("Neo.ClientError.Transaction.TransactionTimedOut", message)
+                .await;
+        }
 
         match self.state {
             State::Connected => self.handle_in_connected(req).await,
@@ -1304,22 +1472,26 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
             Request::Run {
                 cypher,
                 params,
-                extra,
+                mut extra,
             } => {
                 let db = db_from_extra(&extra);
                 let bookmarks = bookmarks_from_extra(&extra);
+                let config = tx_config_from_extra(&mut extra);
+                drop(extra);
                 if !bookmarks.is_empty() {
                     if let Err(e) = self.backend.await_version(db.as_deref(), &bookmarks).await {
                         return self.fail_request(e.code(), e.message().to_string()).await;
                     }
                 }
-                self.execute_run(&cypher, params, element_mode, false, db)
+                self.execute_run_with(&cypher, params, element_mode, false, db, config)
                     .await
             }
-            Request::Begin(extra) => {
+            Request::Begin(mut extra) => {
                 let db = db_from_extra(&extra);
                 let read_only = read_only_from_extra(&extra);
                 let bookmarks = bookmarks_from_extra(&extra);
+                let config = tx_config_from_extra(&mut extra);
+                drop(extra);
                 if !bookmarks.is_empty() {
                     if let Err(e) = self.backend.await_version(db.as_deref(), &bookmarks).await {
                         return self.fail_request(e.code(), e.message().to_string()).await;
@@ -1327,10 +1499,17 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                 }
                 match self
                     .backend
-                    .begin_tx_on_mode(db.as_deref(), read_only)
+                    .begin_tx_with_config(db.as_deref(), read_only, &config)
                     .await
                 {
-                    Ok(()) => {
+                    Ok(budget) => {
+                        // The budget counts from the moment the backend
+                        // opened the transaction (after any writer wait).
+                        let budget = budget.filter(|budget| !budget.is_zero());
+                        self.tx_budget = budget;
+                        self.tx_deadline =
+                            budget.map(|budget| tokio::time::Instant::now() + budget);
+                        self.tx_expired = false;
                         self.state = State::TxReady;
                         self.write_response(Response::success_empty()).await
                     }
@@ -1484,14 +1663,36 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_run(
+        &mut self,
+        cypher: &str,
+        bolt_params: BTreeMap<String, Value>,
+        element_mode: ElementIdMode,
+        inside_tx: bool,
+        db: Option<String>,
+    ) -> Result<()> {
+        self.execute_run_with(
+            cypher,
+            bolt_params,
+            element_mode,
+            inside_tx,
+            db,
+            TxConfig::default(),
+        )
+        .await
+    }
+
+    /// [`Self::execute_run`] with an auto-commit RUN's transaction
+    /// configuration (3.6 c-bolt).
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_run_with(
         &mut self,
         cypher: &str,
         bolt_params: BTreeMap<String, Value>,
         _element_mode: ElementIdMode,
         inside_tx: bool,
         db: Option<String>,
+        config: TxConfig,
     ) -> Result<()> {
         let params = params_from_bolt_map_owned(bolt_params);
         // Inside an explicit transaction the statement stages into the open
@@ -1508,11 +1709,12 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         let run = if inside_tx {
             Box::pin(backend.run_in_tx_with_cancellation(cypher, params, cancellation.clone()))
         } else {
-            Box::pin(backend.run_with_cancellation_on(
+            Box::pin(backend.run_with_config(
                 db.as_deref(),
                 cypher,
                 params,
                 cancellation.clone(),
+                &config,
             ))
         };
         tokio::pin!(run);
@@ -4692,6 +4894,218 @@ mod tests {
             awaited,
             vec![(Some("ns".to_string()), expected.clone()), (None, expected)]
         );
+        drop(client);
+        let _ = task.await.expect("session task panicked");
+    }
+
+    /// 3.6 c-bolt: RUN and BEGIN `tx_timeout` / `tx_metadata` reach the
+    /// backend; a granted transaction budget rolls an idle transaction back
+    /// at its deadline (releasing the writer) without an unsolicited answer,
+    /// and the next request in it fails with the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn tx_timeout_reaches_the_backend_and_expires_an_idle_transaction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct ConfigBackend {
+            runs: StdMutex<Vec<TxConfig>>,
+            begins: StdMutex<Vec<TxConfig>>,
+            rollbacks: AtomicUsize,
+            commits: AtomicUsize,
+        }
+        #[async_trait]
+        impl Backend for ConfigBackend {
+            async fn run(
+                &self,
+                _cypher: &str,
+                _params: Params,
+            ) -> std::result::Result<RunOutcome, BackendError> {
+                Ok(RunOutcome::default())
+            }
+            async fn run_with_config(
+                &self,
+                _db: Option<&str>,
+                _cypher: &str,
+                _params: Params,
+                _cancellation: RunCancellation,
+                config: &TxConfig,
+            ) -> std::result::Result<RunOutcome, BackendError> {
+                self.runs.lock().unwrap().push(config.clone());
+                Ok(RunOutcome::default())
+            }
+            async fn begin_tx_with_config(
+                &self,
+                _db: Option<&str>,
+                _read_only: bool,
+                config: &TxConfig,
+            ) -> std::result::Result<Option<std::time::Duration>, BackendError> {
+                self.begins.lock().unwrap().push(config.clone());
+                // Grants what was asked, capped at 2 s (a server maximum).
+                Ok(config
+                    .timeout
+                    .map(|t| t.min(std::time::Duration::from_secs(2))))
+            }
+            async fn commit_tx(&self) -> std::result::Result<(), BackendError> {
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn rollback_tx(&self) -> std::result::Result<(), BackendError> {
+                self.rollbacks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(ConfigBackend::default());
+        let (mut client, server) = duplex(64 * 1024);
+        let session = Session::new(
+            server,
+            ServerInfo {
+                agent: "NamiDB/test".into(),
+                connection_id: "test-conn".into(),
+            },
+            AuthPolicy::Open,
+            Arc::clone(&backend) as Arc<dyn Backend>,
+        );
+        let task = tokio::spawn(async move { session.run().await });
+        send_handshake(&mut client).await;
+        let _ = read_handshake_reply(&mut client).await;
+        for (tag, fields) in [
+            (crate::value::struct_tag::HELLO, BTreeMap::new()),
+            (
+                crate::value::struct_tag::LOGON,
+                BTreeMap::from([("scheme".into(), Value::String("none".into()))]),
+            ),
+        ] {
+            write_msg(
+                &mut client,
+                &pack_request(&Value::Struct {
+                    tag,
+                    fields: vec![Value::Map(fields)],
+                }),
+            )
+            .await;
+            let _ = read_msg(&mut client).await;
+        }
+        let metadata = BTreeMap::from([("app".into(), Value::String("A".into()))]);
+
+        // Auto-commit RUN with tx_timeout and tx_metadata.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::RUN,
+                fields: vec![
+                    Value::String("RETURN 1".into()),
+                    Value::Map(BTreeMap::new()),
+                    Value::Map(BTreeMap::from([
+                        ("tx_timeout".into(), Value::Int(1500)),
+                        ("tx_metadata".into(), Value::Map(metadata.clone())),
+                    ])),
+                ],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::DISCARD,
+                fields: vec![Value::Map(BTreeMap::from([("n".into(), Value::Int(-1))]))],
+            }),
+        )
+        .await;
+        let _ = read_msg(&mut client).await;
+        assert_eq!(
+            backend.runs.lock().unwrap().clone(),
+            vec![TxConfig {
+                timeout: Some(std::time::Duration::from_millis(1500)),
+                metadata: Some(metadata.clone()),
+            }]
+        );
+
+        // BEGIN asking for 60 s: the backend grants 2 s.
+        let begin = |ms: i64| {
+            pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::BEGIN,
+                fields: vec![Value::Map(BTreeMap::from([(
+                    "tx_timeout".into(),
+                    Value::Int(ms),
+                )]))],
+            })
+        };
+        write_msg(&mut client, &begin(60_000)).await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        assert_eq!(
+            backend.begins.lock().unwrap()[0].timeout,
+            Some(std::time::Duration::from_secs(60))
+        );
+
+        // Idle past the granted budget: rolled back at the deadline, with
+        // nothing sent to the client.
+        tokio::time::sleep(std::time::Duration::from_millis(1900)).await;
+        assert_eq!(backend.rollbacks.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            backend.rollbacks.load(Ordering::SeqCst),
+            1,
+            "the transaction must be rolled back the moment its budget is spent"
+        );
+
+        // The next request (COMMIT) is answered with the timeout, not
+        // committed; then RESET recovers the session.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::COMMIT,
+                fields: vec![],
+            }),
+        )
+        .await;
+        match decode_response(&read_msg(&mut client).await) {
+            Response::Failure(meta) => assert_eq!(
+                meta.get("code"),
+                Some(&Value::String(
+                    "Neo.ClientError.Transaction.TransactionTimedOut".into()
+                ))
+            ),
+            other => panic!("COMMIT after the tx_timeout answered {other:?}"),
+        }
+        assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::RESET,
+                fields: vec![],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+
+        // A transaction inside its budget commits normally.
+        write_msg(&mut client, &begin(1000)).await;
+        let _ = read_msg(&mut client).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::COMMIT,
+                fields: vec![],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        assert_eq!(backend.commits.load(Ordering::SeqCst), 1);
         drop(client);
         let _ = task.await.expect("session task panicked");
     }
