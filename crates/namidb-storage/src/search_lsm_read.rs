@@ -2744,6 +2744,9 @@ pub(super) async fn text_search_members(
 #[cfg(feature = "text-index")]
 struct SegmentMemberMasks {
     masks: Vec<Option<crate::sst::text::v4::TextV4MemberMask>>,
+    /// The masks' resident bytes, charged to the query's memory hook for as
+    /// long as the search holds them (PCSB-6).
+    _charge: crate::cancel::TransientCharge,
 }
 
 #[cfg(feature = "text-index")]
@@ -2754,13 +2757,26 @@ impl SegmentMemberMasks {
 }
 
 /// Build every non-empty segment's member mask; `None` when a segment
-/// cannot map members (an FT3 base) or its version table disagrees with
-/// its document table.
+/// cannot map members (an FT3 base), its version table disagrees with its
+/// document table, or members x non-empty segments exceeds
+/// [`crate::search_tiers::text_member_mask_max_probes`]. The masks are
+/// charged to the query's memory hook as they are built and while they are
+/// held; a refusal stops the search with the memory error.
 #[cfg(feature = "text-index")]
 async fn segment_member_masks(
     generation: &OpenedTextGeneration,
     members: &[[u8; 16]],
 ) -> Result<Option<SegmentMemberMasks>> {
+    let segments_with_documents = generation
+        .segments
+        .iter()
+        .filter(|segment| segment.local_document_count() > 0)
+        .count();
+    let max_probes = crate::search_tiers::text_member_mask_max_probes();
+    if max_probes > 0 && members.len().saturating_mul(segments_with_documents) > max_probes {
+        return Ok(None);
+    }
+    let mut charge = crate::cancel::TransientCharge::new(0)?;
     let mut masks = Vec::with_capacity(generation.segments.len());
     for segment in &generation.segments {
         if segment.local_document_count() == 0 {
@@ -2771,12 +2787,18 @@ async fn segment_member_masks(
             return Ok(None);
         };
         match reader.member_mask(members).await {
-            Ok(mask) => masks.push(Some(mask)),
+            Ok(mask) => {
+                charge.grow(mask.resident_bytes())?;
+                masks.push(Some(mask));
+            }
             Err(error) if optional_accelerator_fallback(&error) => return Ok(None),
             Err(error) => return Err(error),
         }
     }
-    Ok(Some(SegmentMemberMasks { masks }))
+    Ok(Some(SegmentMemberMasks {
+        masks,
+        _charge: charge,
+    }))
 }
 
 #[cfg(feature = "text-index")]
@@ -4772,6 +4794,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// PCSB-6: a member search charges its masks to the query's memory hook
+    /// while it holds them (all released when it ends), and a generation
+    /// whose members x segments exceeds the cap declines the route.
+    #[cfg(feature = "text-index")]
+    #[tokio::test]
+    async fn member_masks_are_charged_and_capped() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Default)]
+        struct Counting {
+            held: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        impl crate::cancel::MemoryHook for Counting {
+            fn retain(&self, bytes: usize) -> bool {
+                let now = self.held.fetch_add(bytes, AtomicOrdering::SeqCst) + bytes;
+                self.peak.fetch_max(now, AtomicOrdering::SeqCst);
+                true
+            }
+            fn probe(&self) -> bool {
+                true
+            }
+            fn release(&self, bytes: usize) {
+                self.held.fetch_sub(bytes, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let fixture = text_fixture().await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        let query = crate::text::parse_query("alpha");
+        let members: Vec<NodeId> = (1u128..=6)
+            .map(|value| NodeId(Uuid::from_u128(value)))
+            .collect();
+        let hook = Arc::new(Counting::default());
+        let dyn_hook: Arc<dyn crate::cancel::MemoryHook> = hook.clone();
+        let served = crate::cancel::with_memory_hook(
+            Some(dyn_hook),
+            snapshot.text_search_members("law_text", "Articulo", &query, 10, &members),
+        )
+        .await
+        .unwrap();
+        assert!(served.is_some(), "the fixture serves a member search");
+        assert!(hook.peak.load(AtomicOrdering::SeqCst) > 0, "the masks were charged");
+        assert_eq!(hook.held.load(AtomicOrdering::SeqCst), 0, "and released at the end");
+
+        // Six members over at least one segment: more probes than one.
+        crate::search_tiers::set_text_member_mask_max_probes_for_tests(Some(1));
+        let declined = snapshot
+            .text_search_members("law_text", "Articulo", &query, 10, &members)
+            .await;
+        crate::search_tiers::set_text_member_mask_max_probes_for_tests(Some(0));
+        let uncapped = snapshot
+            .text_search_members("law_text", "Articulo", &query, 10, &members)
+            .await;
+        crate::search_tiers::set_text_member_mask_max_probes_for_tests(None);
+        assert_eq!(declined.unwrap(), None, "over the cap: the caller keeps widening");
+        assert_eq!(uncapped.unwrap(), served);
     }
 
     #[cfg(feature = "text-index")]
