@@ -650,6 +650,9 @@ fn execute_write_inner_mode<'a>(
                 optional,
             } if input.contains_write() => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
+                // 3.6 c-call: a CALL after the write reads the staged rows;
+                // on a fork, record what its procedures read.
+                crate::exec::procedure_writes::note_reads(writer, subplan, params);
                 let snap = snapshot_for_write_read(writer, routing);
                 let out = crate::exec::walker::apply_rows(
                     rows,
@@ -1323,6 +1326,8 @@ fn execute_write_inner_mode<'a>(
             | LogicalPlan::MultiwayJoin { .. }
             | LogicalPlan::VectorSearch { .. }
             | LogicalPlan::CallProcedure { .. } => {
+                // 3.6 c-call: on a fork, record what the procedures read.
+                crate::exec::procedure_writes::note_reads(writer, plan, params);
                 let snap = snapshot_for_write_read(writer, routing);
                 execute_inner_with_routing(plan, &snap, params, None, routing).await
             }
@@ -3610,6 +3615,11 @@ async fn apply_remove(
                     schema_version: 1,
                     ..Default::default()
                 };
+                // 3.6 c-call: the staged row no longer shows these labels;
+                // log the label scans the node leaves for concurrent forks.
+                if removed > 0 {
+                    writer.note_concurrent_label_removal(labels);
+                }
                 writer
                     .upsert_node_with_labels(n.labels.iter().cloned(), n.id, &record)
                     .map_err(ExecError::from)?;

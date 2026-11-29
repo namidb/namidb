@@ -25,6 +25,8 @@ pub mod pipeline;
 pub(crate) mod correlated_probe;
 pub mod plan_routes;
 pub(crate) mod procedure_apply;
+// 3.6 c-call: procedures inside write statements.
+pub mod procedure_writes;
 pub mod rel_index;
 pub(crate) mod rel_page;
 pub mod row;

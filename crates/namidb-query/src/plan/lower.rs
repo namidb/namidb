@@ -356,8 +356,14 @@ fn lower_clause_seq(
                 // `NAMIDB_CALL_AFTER_CLAUSES=0` a later CALL is rejected.
                 match plan.take() {
                     None => plan = Some(lower_call(c, ctx)?),
+                    // 3.6 c-call: after a write clause too, over the
+                    // statement's own staged writes (`NAMIDB_CALL_AFTER_WRITE=0`
+                    // refuses it again).
                     Some(base)
-                        if !base.contains_write()
+                        if (!base.contains_write()
+                            || crate::exec::plan_routes::enabled(
+                                crate::exec::plan_routes::Route::CallAfterWrite,
+                            ))
                             && crate::exec::plan_routes::enabled(
                                 crate::exec::plan_routes::Route::CallAfterClauses,
                             ) =>
@@ -369,6 +375,23 @@ fn lower_clause_seq(
                             return Err(LowerError::new(
                                 LowerErrorKind::InvalidPattern,
                                 "a CALL after other clauses must name its columns with YIELD",
+                                clause.span(),
+                            ));
+                        }
+                        // 3.6 c-call: after a write, only the procedures that
+                        // read the staged rows exactly like a MATCH (search,
+                        // graph algorithms). Schema introspection lists the
+                        // committed schema and runs as its own statement.
+                        if base.contains_write()
+                            && !crate::exec::procedure_writes::describable(
+                                c.namespace.as_deref(),
+                                &c.name,
+                            )
+                        {
+                            return Err(LowerError::new(
+                                LowerErrorKind::UnsupportedFeature,
+                                "only search.* and algo.* procedures can follow a write \
+                                 clause; run this CALL as its own statement",
                                 clause.span(),
                             ));
                         }
