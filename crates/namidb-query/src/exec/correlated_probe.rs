@@ -211,6 +211,13 @@ async fn scan_values(
         unkeyed: Vec::new(),
     };
     let mut guard = crate::exec::limits::DeadlineProbe::new();
+    // The map lives for the whole operator, beside its output: it counts
+    // against the query's working-memory budget (a label larger than the
+    // budget stops cleanly, as the hash join build it replaces did).
+    let mut meter = super::memory::GrowthMeter::new();
+    const ENTRY: usize = std::mem::size_of::<(NodeId, RuntimeValue)>();
+    // A new key: its String, the map slot (key + Vec) and the Vec's buffer.
+    const SLOT: usize = std::mem::size_of::<(String, Vec<(NodeId, RuntimeValue)>)>() + 16;
     for view in views {
         guard.tick()?;
         let Some(stored) = view.properties.get(property) else {
@@ -220,14 +227,20 @@ async fn scan_values(
         if stored.is_null() {
             continue;
         }
+        // Vec growth doubles: count each entry's slot twice, once for
+        // itself and once for the spare capacity a doubling keeps.
+        let mut bytes = 2 * ENTRY + super::memory::estimate_value_bytes(&stored);
         match probe_key(&stored) {
-            Some(key) => scanned
-                .by_key
-                .entry(key)
-                .or_default()
-                .push((view.id, stored)),
+            Some(key) => match scanned.by_key.get_mut(&key) {
+                Some(entries) => entries.push((view.id, stored)),
+                None => {
+                    bytes += SLOT + key.capacity();
+                    scanned.by_key.insert(key, vec![(view.id, stored)]);
+                }
+            },
             None => scanned.unkeyed.push((view.id, stored)),
         }
+        meter.add(bytes)?;
     }
     Ok(scanned)
 }
