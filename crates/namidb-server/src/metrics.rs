@@ -1242,6 +1242,7 @@ impl Metrics {
         render_memory_bound_counters(&mut out);
         render_fedge_counters(&mut out);
         render_c_edges_counters(&mut out); // 3.6 c-edges
+        render_c_int2_counters(&mut out); // 3.6 c-int2
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -4247,4 +4248,42 @@ fn render_c_write(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} gauge");
         let _ = writeln!(out, "{name} {value}");
     }
+}
+
+// 3.6 c-int2
+fn render_c_int2_counters(out: &mut String) {
+    use std::fmt::Write as _;
+    let (dropped_batches, abandoned) = namidb_storage::edge_row_settle_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_relationship_row_settle_total Relationship rows a write operator had \
+         not staged: batches dropped because staging them at a seal or commit failed \
+         (dropped_batch), and unfinished statements whose rows were dropped before the next \
+         statement (abandoned_statement)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_relationship_row_settle_total counter");
+    for (event, value) in [
+        ("dropped_batch", dropped_batches),
+        ("abandoned_statement", abandoned),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_relationship_row_settle_total{{event=\"{event}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_compaction_input_ndv_fold_tolerated_total Compaction Nodes inputs \
+         installed although a flush folded their NDV sketches into a newer level-0 holder \
+         during the prepare."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_compaction_input_ndv_fold_tolerated_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_compaction_input_ndv_fold_tolerated_total {}",
+        namidb_storage::ndv_fold::fold_tolerated_inputs()
+    );
 }

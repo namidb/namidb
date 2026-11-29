@@ -3370,7 +3370,9 @@ fn verify_node_rewrite_inputs(
                 .filter(|descriptor| descriptor.kind == SstKind::Nodes)
                 .count();
             match (matches.next(), matches.next()) {
-                (Some(current), None) if current == input => {}
+                // 3.6 c-int2: a flush's sketch fold is not a change.
+                (Some(current), None)
+                    if crate::ndv_fold::same_input_modulo_fold(current, input) => {}
                 (Some(_), None) => {
                     return Err(Error::precondition(format!(
                         "abandoning prepared compaction (basis v{base_version}): Nodes input {} \

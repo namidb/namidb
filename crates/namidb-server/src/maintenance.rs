@@ -2385,12 +2385,26 @@ mod tests {
             );
         }
         let rendered = state.metrics.render();
-        assert!(rendered
-            .contains("namidb_compactions_total{trigger=\"periodic\",status=\"applied\"} 1"));
-        assert!(rendered
-            .contains("namidb_compactions_total{trigger=\"reactive\",status=\"applied\"} 1"));
-        assert!(rendered
-            .contains("namidb_compactions_total{trigger=\"reactive\",status=\"coalesced\"} 63"));
+        let compactions: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("namidb_compactions_total{"))
+            .collect();
+        assert!(
+            rendered
+                .contains("namidb_compactions_total{trigger=\"periodic\",status=\"applied\"} 1"),
+            "{compactions:?}"
+        );
+        assert!(
+            rendered
+                .contains("namidb_compactions_total{trigger=\"reactive\",status=\"applied\"} 1"),
+            "{compactions:?}"
+        );
+        assert!(
+            rendered.contains(
+                "namidb_compactions_total{trigger=\"reactive\",status=\"coalesced\"} 63"
+            ),
+            "{compactions:?}"
+        );
     }
 
     /// `wait_idle()` alone cannot protect a janitor: a reactive trigger may

@@ -70,6 +70,64 @@ pub fn marker_target(bytes: &HllSketchBytes) -> Option<[u8; 16]> {
     Some(id)
 }
 
+/// 3.6 c-int2: whether a compaction install accepts a Nodes input whose
+/// descriptor changed only because a flush folded its sketches into a newer
+/// level-0 holder (`NAMIDB_COMPACT_INPUT_NDV_FOLD_TOLERANT`, default on;
+/// `0` requires the exact descriptor again, so any flush that lands during
+/// a compaction's prepare abandons that compaction as stale).
+fn fold_tolerant_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::background::env_flag_off("NAMIDB_COMPACT_INPUT_NDV_FOLD_TOLERANT")
+    })
+}
+
+static FOLD_TOLERATED: AtomicU64 = AtomicU64::new(0);
+
+/// Compaction inputs accepted although a flush had folded their sketches
+/// since the prepare (3.6 c-int2).
+pub fn fold_tolerated_inputs() -> u64 {
+    FOLD_TOLERATED.load(Ordering::Relaxed)
+}
+
+/// Whether `current` (in the manifest a compaction installs into) is the
+/// prepare's `input`, allowing only the change [`fold_l0_sketches`] makes:
+/// a sketch replaced by a marker (HLL union is idempotent, and the holder
+/// the marker names keeps those values). Every other field must be equal.
+pub(crate) fn same_input_modulo_fold(
+    current: &crate::manifest::SstDescriptor,
+    input: &crate::manifest::SstDescriptor,
+) -> bool {
+    if current == input {
+        return true;
+    }
+    if !fold_tolerant_enabled()
+        || !is_l0_nodes(current.kind, current.level)
+        || current.per_label_property_stats.len() != input.per_label_property_stats.len()
+    {
+        return false;
+    }
+    let mut adopted = current.clone();
+    let mut folded = false;
+    for (mine, theirs) in adopted
+        .per_label_property_stats
+        .iter_mut()
+        .zip(&input.per_label_property_stats)
+    {
+        if mine.ndv_estimate != theirs.ndv_estimate
+            && mine.ndv_estimate.as_ref().and_then(marker_target).is_some()
+        {
+            mine.ndv_estimate = theirs.ndv_estimate.clone();
+            folded = true;
+        }
+    }
+    let same = folded && &adopted == input;
+    if same {
+        FOLD_TOLERATED.fetch_add(1, Ordering::Relaxed);
+    }
+    same
+}
+
 fn is_l0_nodes(kind: SstKind, level: SstLevel) -> bool {
     kind == SstKind::Nodes && level == SstLevel::L0
 }
