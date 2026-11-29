@@ -1394,6 +1394,8 @@ impl Metrics {
         render_delete_batch(&mut out);
         // 3.6 fmw
         render_concurrent_writes(&mut out);
+        // 3.6 c-cold
+        render_c_cold(&mut out);
         out
     }
 }
@@ -3707,4 +3709,103 @@ fn render_statement_lifecycle(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
+}
+
+// 3.6 c-cold
+static SINGLE_TENANT_WARM: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Count one single-tenant warm-up event (`started`, `warmed`, `failed`).
+pub(crate) fn count_single_tenant_warm(outcome: &str) {
+    let slot = match outcome {
+        "started" => 0,
+        "warmed" => 1,
+        _ => 2,
+    };
+    SINGLE_TENANT_WARM[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Cold-path leftovers: the single-tenant warm-up, the statement-only read
+/// lane and trim-first memory reclaims.
+fn render_c_cold(out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_single_tenant_warm_total Single-tenant open-time read-metadata warm-ups, by outcome."
+    );
+    let _ = writeln!(out, "# TYPE namidb_single_tenant_warm_total counter");
+    for (outcome, slot) in [("started", 0), ("warmed", 1), ("failed", 2)] {
+        let _ = writeln!(
+            out,
+            "namidb_single_tenant_warm_total{{outcome=\"{outcome}\"}} {}",
+            SINGLE_TENANT_WARM[slot].load(Ordering::Relaxed)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_foreground_lane_reads_total Statement reads that took a statement-only \
+         object-store permit because every shared read permit was held."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_foreground_lane_reads_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_store_foreground_lane_reads_total {}",
+        namidb_storage::store_limit::foreground_lane_reads()
+    );
+    let sidecars = namidb_storage::read::warm_sidecars::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_sidecar_warm_trees_total Paged node sidecars (property, label, record \
+         trees) the warm-ups read, by tier (navigation: header and internal levels; leaves)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_sidecar_warm_trees_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_sidecar_warm_trees_total{{tier=\"navigation\"}} {}",
+        sidecars.trees
+    );
+    let _ = writeln!(
+        out,
+        "namidb_sidecar_warm_trees_total{{tier=\"leaves\"}} {}",
+        sidecars.leaf_trees
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_sidecar_warm_bytes_total Bytes the paged sidecar warm-up loaded, by tier."
+    );
+    let _ = writeln!(out, "# TYPE namidb_sidecar_warm_bytes_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_sidecar_warm_bytes_total{{tier=\"navigation\"}} {}",
+        sidecars.navigation_bytes
+    );
+    let _ = writeln!(
+        out,
+        "namidb_sidecar_warm_bytes_total{{tier=\"leaves\"}} {}",
+        sidecars.leaf_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_sidecar_warm_postings_total Short equality postings the warm-up loaded."
+    );
+    let _ = writeln!(out, "# TYPE namidb_sidecar_warm_postings_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_sidecar_warm_postings_total {}",
+        sidecars.postings
+    );
+    let (trim_only, cleared) = crate::memory::reclaim_outcomes();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_reclaim_passes_total Resident-memory reclaims, by what they did \
+         (trim_only kept the read caches)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_reclaim_passes_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_memory_reclaim_passes_total{{outcome=\"trim_only\"}} {trim_only}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_memory_reclaim_passes_total{{outcome=\"cleared\"}} {cleared}"
+    );
 }

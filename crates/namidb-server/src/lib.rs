@@ -30,6 +30,7 @@ pub mod registry;
 #[cfg(test)]
 mod rv_commit_tests;
 pub mod shared;
+mod single_tenant_warm;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
 // on disconnect, per-request timeouts, inline group commit, trivial reads,
 // packed vector parameters).
@@ -1703,6 +1704,9 @@ pub async fn run_with_memory_limits(
         }
         None => state,
     };
+    // 3.6 c-cold: warm the namespace's read metadata and follow what each
+    // flush or compaction publishes, as the multi-tenant registry does.
+    single_tenant_warm::spawn(Arc::clone(&state.snapshot), state.namespace.clone());
 
     // Periodic flush task — keeps the WAL bounded and L0 SSTs current.
     if config.flush_interval > Duration::ZERO {
