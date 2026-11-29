@@ -44,6 +44,8 @@ pub mod procedure_limit;
 pub mod projection_pushdown;
 pub mod pushdown;
 pub mod rel_index_seek;
+// 3.6 c-plan
+pub mod subquery_limit;
 mod unique_lookup;
 #[cfg(feature = "vector-index")]
 pub mod vector_search;
@@ -157,6 +159,10 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         // it inspects is in its final shape, and before projection
         // pushdown so the new operator sees the right column hint.
         let multiway = detect_multiway_join(reordered);
+        // 3.6 c-plan: a LIMIT moves below the one-row subqueries it sits on
+        // (COUNT { }, COLLECT { }, pattern comprehensions), so they run for
+        // the rows it keeps only.
+        let multiway = subquery_limit::apply_subquery_limit_pushdown(multiway);
         // A LIMIT that keeps a prefix of a ranking procedure's output bounds
         // the ranking (3.6). Recomputed from the shape every round.
         let multiway = procedure_limit::apply_procedure_limit(multiway);
