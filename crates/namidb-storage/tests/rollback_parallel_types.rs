@@ -24,6 +24,9 @@ fn record(w: i64) -> EdgeWriteRecord {
 }
 
 async fn open(name: &str) -> WriterSession {
+    // Parallel relationships are opt-in since the 3.6 review; every test in
+    // this binary needs them, so the knob is set once and never cleared.
+    std::env::set_var("NAMIDB_PARALLEL_EDGES", "1");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     WriterSession::open(store, paths).await.unwrap()

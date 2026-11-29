@@ -1,7 +1,7 @@
 //! Format gating for parallel relationships and relationship indexes.
 //!
-//! One sequential test: it toggles `NAMIDB_PARALLEL_EDGES`, which no other
-//! test in this binary may observe.
+//! One sequential test: it toggles `NAMIDB_PARALLEL_EDGES` (off by
+//! default), which no other test in this binary may observe.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -86,8 +86,10 @@ async fn unused_features_write_the_old_format_and_used_ones_gate_it() {
         2
     );
 
-    // 3. A parallel relationship marks the type and raises the stamp in the
-    //    same commit, so a 3.5.5 reader refuses the store.
+    // 3. Opted in (NAMIDB_PARALLEL_EDGES=1, off by default since the 3.6
+    //    review): a parallel relationship marks the type and raises the
+    //    stamp in the same commit, so a 3.5.5 reader refuses the store.
+    std::env::set_var("NAMIDB_PARALLEL_EDGES", "1");
     let (_, ordinal) = w.create_edge("R", a, b, &record(6), false).await.unwrap();
     assert_eq!(ordinal, 1);
     w.commit_batch().await.unwrap();
@@ -119,6 +121,8 @@ async fn unused_features_write_the_old_format_and_used_ones_gate_it() {
     bad.properties
         .insert("__namidb_parallel".into(), Value::Bool(true));
     assert!(w.create_edge("R", a, b, &bad, false).await.is_err());
+
+    std::env::remove_var("NAMIDB_PARALLEL_EDGES");
 
     // 4. A relationship index on a fresh store raises the stamp too.
     let mut w2 = open(store.clone(), "fedge-compat-rix").await;

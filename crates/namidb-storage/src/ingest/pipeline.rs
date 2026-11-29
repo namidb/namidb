@@ -895,6 +895,9 @@ impl WriterSession {
             self.pending_parallel_types
                 .retain(|edge_type| !manifest.has_parallel_edges(edge_type));
         }
+        // 3.6 review: only the rows staged after the seal still count
+        // against the batch's parallel-row byte cap.
+        self.recount_parallel_staging(false);
         // A node commit makes every cached value→NodeId map stale. Clear it
         // before publishing the new memtable so no fresh reader can pair new
         // node state with an old negative-answer cache.
@@ -973,6 +976,7 @@ impl WriterSession {
         self.staged_memtable = Memtable::new();
         self.pending_node_mutations = false;
         self.pending_parallel_types.clear();
+        self.pending_parallel_bytes = 0;
         self.unique_index.rollback_all();
         self.pending_types.rollback_to(0);
     }
@@ -1097,9 +1101,9 @@ impl WriterSession {
         // Restores the layer staged after the seal; the sealed layer stays.
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(records);
-        // The sealed batch carries its own parallel types; keep pending only
-        // those a surviving row still writes.
-        self.retain_surviving_parallel_types();
+        // 3.6 review: types only the dropped rows wrote parallel rows for
+        // must not reach the next commit (the sealed prefix keeps its own).
+        self.recount_parallel_staging(true);
         Some(discarded)
     }
 
