@@ -926,10 +926,13 @@ pub(crate) fn resolve_http_request_timeout(config: &Config) -> Duration {
         }
         None => {
             // 3.6 fw2: a request may raise its timeout up to these maxima.
+            // 3.6 fmw: a write may spend an optimistic share of its timeout
+            // on forks before its pessimistic run gets the full timeout.
+            let write = config.write_timeout.max(statement::write_timeout_max());
+            let write = write.saturating_add(concurrent_write::optimistic_ceiling(write));
             let largest = config
                 .query_timeout
-                .max(config.write_timeout)
-                .max(statement::write_timeout_max())
+                .max(write)
                 .max(statement::query_timeout_max());
             if largest.is_zero() {
                 // Budgets disabled: keep the historical ceiling rather than
