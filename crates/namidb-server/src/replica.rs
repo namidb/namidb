@@ -121,6 +121,11 @@ pub struct ReplicaSettings {
     /// Serve a write-mode Bolt BEGIN as a read transaction instead of
     /// refusing it (`NAMIDB_REPLICA_WRITE_BEGIN=read`).
     pub write_begin_as_read: bool,
+    // 3.6 cf-replica (REP-4)
+    /// The primary's Bolt address (`host:port`) that a Bolt ROUTE answer
+    /// names as the WRITE server (`NAMIDB_REPLICA_PRIMARY_BOLT_ADDRESS`);
+    /// `None` announces no writer.
+    pub primary_bolt_address: Option<String>,
 }
 
 impl std::fmt::Debug for ReplicaSettings {
@@ -134,6 +139,7 @@ impl std::fmt::Debug for ReplicaSettings {
             .field("primary_token", &self.primary_token.is_some())
             .field("head_wait", &self.head_wait)
             .field("write_begin_as_read", &self.write_begin_as_read)
+            .field("primary_bolt_address", &self.primary_bolt_address)
             .finish()
     }
 }
@@ -149,6 +155,7 @@ impl Default for ReplicaSettings {
             primary_token: None,
             head_wait: Duration::from_secs(25),
             write_begin_as_read: false,
+            primary_bolt_address: None,
         }
     }
 }
@@ -194,8 +201,58 @@ impl ReplicaSettings {
                 .unwrap_or(d.head_wait),
             write_begin_as_read: std::env::var("NAMIDB_REPLICA_WRITE_BEGIN")
                 .is_ok_and(|v| v.trim().eq_ignore_ascii_case("read")),
+            primary_bolt_address: non_empty("NAMIDB_REPLICA_PRIMARY_BOLT_ADDRESS"),
         }
     }
+
+    // 3.6 cf-replica (REP-3)
+    /// How long one head long-poll waits at the primary: `head_wait`, capped
+    /// at half the staleness bound so that an idle primary's answer comes
+    /// back in time for the store check that keeps the bound
+    /// (`NAMIDB_REPLICA_HEAD_WAIT_CAP=0`: `head_wait` as is).
+    pub(crate) fn long_poll_wait(&self) -> Duration {
+        if env_off("NAMIDB_REPLICA_HEAD_WAIT_CAP") {
+            return self.head_wait;
+        }
+        self.head_wait
+            .min(self.max_staleness / 2)
+            .max(MIN_LONG_POLL_WAIT)
+    }
+
+    /// The longest a read (or readiness) waits for a staleness refresh:
+    /// the version wait, but never under [`STALE_REFRESH_FLOOR`] (a zero
+    /// `NAMIDB_REPLICA_MIN_VERSION_WAIT` must not cancel every refresh).
+    pub(crate) fn stale_refresh_budget(&self) -> Duration {
+        self.min_version_wait.max(STALE_REFRESH_FLOOR)
+    }
+}
+
+fn env_off(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+}
+
+/// Shortest head long-poll wait the staleness cap leaves.
+const MIN_LONG_POLL_WAIT: Duration = Duration::from_millis(100);
+/// Shortest budget of a staleness refresh.
+const STALE_REFRESH_FLOOR: Duration = Duration::from_secs(1);
+
+// 3.6 cf-replica (REP-8)
+/// `NAMIDB_REPLICA_REFUSE_WRITES_EARLY=0`: a replica refuses a write only
+/// after the version wait and the staleness check (the 3.6 c-replica order).
+pub(crate) fn refuse_writes_early() -> bool {
+    !env_off("NAMIDB_REPLICA_REFUSE_WRITES_EARLY")
+}
+
+// 3.6 cf-replica (REP-4)
+/// `NAMIDB_REPLICA_ROUTE_SELF_WRITER=1`: a replica's Bolt ROUTE names
+/// itself as the WRITE server (the 3.6 c-replica answer).
+pub(crate) fn route_writers(settings: &ReplicaSettings) -> Option<Vec<String>> {
+    if std::env::var("NAMIDB_REPLICA_ROUTE_SELF_WRITER")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    {
+        return None;
+    }
+    Some(settings.primary_bolt_address.iter().cloned().collect())
 }
 
 static BOOT: OnceLock<Option<ReplicaSettings>> = OnceLock::new();
@@ -241,6 +298,8 @@ struct Counters {
     head_route_timeout: AtomicU64,
     head_route_closed: AtomicU64,
     head_route_busy: AtomicU64,
+    // 3.6 cf-replica (REP-2)
+    long_poll_misses: AtomicU64,
 }
 
 static COUNTERS: Counters = Counters {
@@ -257,6 +316,7 @@ static COUNTERS: Counters = Counters {
     head_route_timeout: AtomicU64::new(0),
     head_route_closed: AtomicU64::new(0),
     head_route_busy: AtomicU64::new(0),
+    long_poll_misses: AtomicU64::new(0),
 };
 
 /// Every live link, for the metrics page (pruned as links drop).
@@ -377,6 +437,45 @@ pub(crate) fn refuses_before_plan(parsed: &CypherQuery) -> bool {
         || parsed.has_call_in_transactions()
 }
 
+// 3.6 cf-replica (REP-8)
+/// Whether `parsed` writes by its clauses alone (CREATE, MERGE, SET, REMOVE,
+/// DELETE at any nesting, schema DDL, `IN TRANSACTIONS`), so a replica can
+/// refuse it before it waits for a version or refreshes. `EXPLAIN` runs
+/// nothing and is never refused here. Anything this misses is still
+/// refused once its plan shows a write.
+pub(crate) fn writes_syntactically(parsed: &CypherQuery) -> bool {
+    use namidb_query::parser::ast::{Clause, Query, SingleQuery};
+    fn clauses_write(clauses: &[Clause]) -> bool {
+        clauses.iter().any(|c| match c {
+            Clause::Create(_)
+            | Clause::Merge(_)
+            | Clause::Set(_)
+            | Clause::Remove(_)
+            | Clause::Delete(_) => true,
+            Clause::Foreach(f) => clauses_write(&f.body),
+            Clause::CallSubquery(cs) => query_writes(&cs.query),
+            _ => false,
+        })
+    }
+    fn single_writes(q: &SingleQuery) -> bool {
+        clauses_write(&q.clauses)
+    }
+    fn query_writes(q: &Query) -> bool {
+        single_writes(&q.head) || q.tail.iter().any(|p| single_writes(&p.query))
+    }
+    !parsed.explain && (refuses_before_plan(parsed) || query_writes(parsed))
+}
+
+/// Whether a replica refuses the statement `cypher` before admitting it
+/// (see [`writes_syntactically`]); a statement that does not parse is left
+/// to the normal path, which reports the error.
+pub(crate) fn refuses_statement_early(cypher: &str) -> bool {
+    refuse_writes_early()
+        && namidb_query::parse(cypher)
+            .ok()
+            .is_some_and(|parsed| writes_syntactically(&parsed))
+}
+
 // ---------------------------------------------------------------------------
 // The per-namespace link.
 
@@ -415,6 +514,10 @@ const IDLE_AFTER: Duration = Duration::from_secs(30);
 const LONG_POLL_BACKOFF: Duration = Duration::from_secs(5);
 /// Lease upkeep cadence of the follow loop.
 const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
+/// After this many consecutive announced-but-unseen versions, the follow
+/// loop polls the store for [`LONG_POLL_BACKOFF`] (at least the idle poll
+/// interval) before it asks the primary again.
+const MISS_FALLBACK_AFTER: u32 = 3;
 
 /// Open `namespace` for following. `store` must already be the replica's
 /// read-only store. A namespace that does not exist is `NotFound` (never
@@ -524,7 +627,12 @@ impl ReplicaLink {
         }
         if self.follower.head_age() > self.settings.max_staleness || self.follower.needs_refresh()
         {
-            match tokio::time::timeout(budget, self.follower.refresh()).await {
+            // 3.6 cf-replica (REP-3): single-flight (a refresh that confirmed
+            // the head while this one queued answers it), and a budget a zero
+            // version wait cannot cancel.
+            let since = now_ms();
+            let refresh = self.follower.refresh_unless_confirmed_since(since);
+            match tokio::time::timeout(self.settings.stale_refresh_budget(), refresh).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     COUNTERS.refresh_errors.fetch_add(1, Ordering::Relaxed);
@@ -560,9 +668,12 @@ impl ReplicaLink {
         self.admit(wanted).await
     }
 
-    /// Delete the follower's lease (eviction, shutdown).
+    /// Delete the follower's lease for good (eviction, shutdown): requests
+    /// still holding this link are served from the published snapshot
+    /// until it is stale, and never write a lease again.
     pub(crate) async fn release(&self) {
-        if let Err(e) = self.follower.release().await {
+        // 3.6 cf-replica (REP-6): close, not just release.
+        if let Err(e) = self.follower.close().await {
             debug!(error = %e, namespace = %self.namespace, "replica lease release failed");
         }
     }
@@ -577,7 +688,7 @@ impl ReplicaLink {
         COUNTERS.long_polls.fetch_add(1, Ordering::Relaxed);
         let url = format!(
             "{base}/v0/replication/head?after={after}&wait_ms={}",
-            self.settings.head_wait.as_millis()
+            self.settings.long_poll_wait().as_millis()
         );
         let mut request = http.get(url).header("x-namidb-namespace", &self.namespace);
         if let Some(token) = &self.settings.primary_token {
@@ -612,6 +723,9 @@ pub(crate) fn spawn_follow_loop(
         let mut long_poll_after: Option<tokio::time::Instant> = None;
         let mut last_maintain = tokio::time::Instant::now();
         let mut failing = false;
+        // 3.6 cf-replica (REP-2): consecutive "changed" answers of the
+        // primary whose refresh found nothing newer in the store.
+        let mut misses: u32 = 0;
         loop {
             if *cancel.borrow() {
                 break;
@@ -619,6 +733,7 @@ pub(crate) fn spawn_follow_loop(
             let version = link.follower.manifest_version();
             let long_poll_ready = link.http.is_some()
                 && long_poll_after.is_none_or(|at| tokio::time::Instant::now() >= at);
+            let mut announced = false;
             // Wait for a reason to look at the head.
             let refresh_now = if long_poll_ready {
                 let asked = tokio::time::Instant::now();
@@ -628,13 +743,16 @@ pub(crate) fn spawn_follow_loop(
                     outcome = link.long_poll(version) => outcome,
                 };
                 let unchanged = match outcome {
-                    Ok(Some(v)) if v > version => None,
+                    Ok(Some(v)) if v > version => {
+                        announced = true;
+                        None
+                    }
                     Ok(Some(v)) if v == version => {
                         // Nothing new at the primary. The store stays the
                         // authority for staleness: one pointer check once
                         // half the bound has passed (a primary's view is a
                         // hint, never a confirmation).
-                        Some(link.follower.head_age() > link.settings.max_staleness / 2)
+                        Some(link.follower.head_age() >= link.settings.max_staleness / 2)
                     }
                     Ok(_) => {
                         // Closed at the primary, or behind us (a restarted
@@ -656,7 +774,15 @@ pub(crate) fn spawn_follow_loop(
                         // A primary that answers at once (its waiter cap is
                         // full, or a proxy cuts the wait) must not turn this
                         // loop into a busy one.
-                        let spacing = link.settings.poll_interval.saturating_sub(asked.elapsed());
+                        // 3.6 cf-replica (REP-3): a store check that is due
+                        // runs first (the staleness bound depends on it);
+                        // the next answer is spaced, as that check resets
+                        // the head's age.
+                        let spacing = if check_store {
+                            Duration::ZERO
+                        } else {
+                            link.settings.poll_interval.saturating_sub(asked.elapsed())
+                        };
                         if !spacing.is_zero() {
                             tokio::select! {
                                 biased;
@@ -693,6 +819,42 @@ pub(crate) fn spawn_follow_loop(
                             info!(namespace = %link.namespace, version = outcome.version, "replica refresh recovered");
                         }
                         failing = false;
+                        // 3.6 cf-replica (REP-2): the primary announced a
+                        // version the store does not show (another store or
+                        // root, or not visible yet). Space the next ask, back
+                        // off on repeats and poll the store for a while
+                        // instead, rather than spin on an answer that comes
+                        // back at once.
+                        if announced && link.follower.manifest_version() <= version {
+                            misses = misses.saturating_add(1);
+                            COUNTERS.long_poll_misses.fetch_add(1, Ordering::Relaxed);
+                            if misses == 1 || misses % MISS_FALLBACK_AFTER == 0 {
+                                debug!(
+                                    namespace = %link.namespace,
+                                    version,
+                                    misses,
+                                    "the primary announced a version the store does not show"
+                                );
+                            }
+                            if misses >= MISS_FALLBACK_AFTER {
+                                long_poll_after = Some(
+                                    tokio::time::Instant::now()
+                                        + LONG_POLL_BACKOFF.max(link.settings.idle_poll_interval),
+                                );
+                            }
+                            let spacing = link
+                                .settings
+                                .poll_interval
+                                .saturating_mul(1u32 << (misses - 1).min(4))
+                                .min(LONG_POLL_BACKOFF);
+                            tokio::select! {
+                                biased;
+                                _ = cancel.changed() => break,
+                                _ = tokio::time::sleep(spacing) => {}
+                            }
+                        } else if announced {
+                            misses = 0;
+                        }
                     }
                     Err(e) => {
                         COUNTERS.refresh_errors.fetch_add(1, Ordering::Relaxed);
@@ -742,9 +904,11 @@ pub(crate) async fn health_response(
     memory: &crate::memory::MemoryGovernor,
 ) -> Response {
     let _ = memory.sample();
-    let fresh = match tokio::time::timeout(link.settings.min_version_wait, async {
+    // 3.6 cf-replica (REP-3): single-flight, with a non-zero budget.
+    let since = now_ms();
+    let fresh = match tokio::time::timeout(link.settings.stale_refresh_budget(), async {
         if link.follower.head_age() > link.settings.max_staleness {
-            let _ = link.follower.refresh().await;
+            let _ = link.follower.refresh_unless_confirmed_since(since).await;
         }
     })
     .await
@@ -1036,6 +1200,8 @@ pub(crate) fn render_metrics(out: &mut String) {
         ("long_poll_error", &c.long_poll_errors),
         ("head_check", &c.head_polls),
         ("refresh_error", &c.refresh_errors),
+        // 3.6 cf-replica
+        ("long_poll_miss", &c.long_poll_misses),
     ] {
         let _ = writeln!(
             out,
@@ -1076,6 +1242,29 @@ pub(crate) fn render_metrics(out: &mut String) {
         out,
         "namidb_follower_cache_total{{kind=\"rebuilt\"}} {}",
         f.cache_rebuilds
+    );
+    // 3.6 cf-replica
+    let _ = writeln!(
+        out,
+        "namidb_follower_cache_total{{kind=\"shed\"}} {}",
+        f.cache_sheds
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_follower_checks_total Follower head work avoided or added: staleness \
+         refreshes answered by another caller's confirmation (coalesced) and pointer checks \
+         of a version another writer produced (lineage)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_follower_checks_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_follower_checks_total{{kind=\"coalesced\"}} {}",
+        f.refreshes_coalesced
+    );
+    let _ = writeln!(
+        out,
+        "namidb_follower_checks_total{{kind=\"lineage\"}} {}",
+        f.lineage_checks
     );
     let _ = writeln!(
         out,

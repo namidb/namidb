@@ -5387,9 +5387,26 @@ async fn cypher(
     headers: axum::http::HeaderMap,
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
+    let requests = envelope.split();
     // 3.6 p2: a primary is at its own head; the token is only counted.
     // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
     if let Some(link) = &state.replica {
+        // 3.6 cf-replica (REP-8): a request that writes is refused before
+        // it waits for a version or refreshes (nothing in it runs).
+        if let Ok(reqs) = &requests {
+            let writes = match reqs {
+                multi_statement::Requests::One(r) => replica::refuses_statement_early(&r.query),
+                multi_statement::Requests::Many(rs) => rs
+                    .iter()
+                    .any(|r| replica::refuses_statement_early(&r.query)),
+            };
+            if writes {
+                return replica::stamp(
+                    replica::Refusal::NotPrimary.into_response(),
+                    state.replica.as_ref(),
+                );
+            }
+        }
         if let Err(refusal) = link.admit_http(&headers).await {
             return refusal.into_response();
         }
@@ -5398,7 +5415,7 @@ async fn cypher(
         version_token::await_min_version(&headers, &state.snapshot).await;
     }
     // 3.6 fcy: one `query`, or a `statements` list run in order.
-    match envelope.split() {
+    match requests {
         Ok(multi_statement::Requests::One(req)) => cypher_one(&state, &principal, req).await,
         Ok(multi_statement::Requests::Many(reqs)) => {
             multi_statement::run(reqs, |req| cypher_one(&state, &principal, req)).await
@@ -7692,6 +7709,13 @@ async fn dispatch_cypher_multi(
     // 3.6 p2: a primary is at its own head; the token is only counted.
     // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
     if let Some(link) = &ns_state.replica {
+        // 3.6 cf-replica (REP-8): a write is refused before it waits.
+        if replica::refuses_statement_early(&req.query) {
+            return replica::stamp(
+                replica::Refusal::NotPrimary.into_response(),
+                ns_state.replica.as_ref(),
+            );
+        }
         if let Err(refusal) = link.admit_http(headers).await {
             return refusal.into_response();
         }

@@ -29,6 +29,11 @@ struct WriteLog {
     other: AtomicUsize,
     /// Set: every read fails (the store is unreachable).
     unreachable: std::sync::atomic::AtomicBool,
+    // 3.6 cf-replica
+    /// GETs and HEADs that reached the store.
+    reads: AtomicUsize,
+    /// Set: every GET/HEAD takes a few ms (a remote store).
+    slow: std::sync::atomic::AtomicBool,
 }
 
 impl WriteLog {
@@ -90,6 +95,10 @@ impl ObjectStore for Recording {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         self.log.check(location.as_ref())?;
+        self.log.reads.fetch_add(1, Ordering::SeqCst);
+        if self.log.slow.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.inner.get_opts(location, options).await
     }
     fn list(
@@ -801,5 +810,249 @@ async fn multi_tenant_replica_never_creates_a_namespace() {
     let link = ns.replica.clone().unwrap();
     drop(ns);
     link.release().await;
+    assert!(link.follower.lease_version().await.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 3.6 cf-replica: follow loop pacing, staleness bound, early refusals.
+
+/// A stand-in primary head route: `ahead` answers a version above `after`
+/// at once (a primary on another store); otherwise it holds the long-poll
+/// for its `wait_ms` and answers `after` (an idle primary). Counts requests.
+async fn stub_primary(ahead: bool) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use std::collections::HashMap;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/v0/replication/head",
+        axum::routing::get(
+            move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let num = |k: &str| q.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let after = num("after");
+                    if ahead {
+                        return axum::Json(serde_json::json!({ "version": after + 1 }));
+                    }
+                    tokio::time::sleep(Duration::from_millis(num("wait_ms").min(25_000))).await;
+                    axum::Json(serde_json::json!({ "version": after }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), hits, server)
+}
+
+/// REP-2: a primary that keeps announcing a version the replica's store
+/// does not show (another store or root) must not turn the follow loop
+/// into a busy loop: the asks are spaced, then the loop polls the store.
+#[tokio::test]
+async fn a_primary_ahead_of_the_store_does_not_spin_the_follow_loop() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("rep-ahead");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
+    let (url, hits, server) = stub_primary(true).await;
+    let mut s = (*settings()).clone();
+    s.poll_interval = Duration::from_millis(100);
+    s.idle_poll_interval = Duration::from_secs(4);
+    s.primary_url = Some(url);
+    s.head_wait = Duration::from_secs(10);
+    let (replica, log) = replica_on(store.clone(), paths.clone(), Arc::new(s)).await;
+    let link = replica.replica.clone().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let reads_before = log.reads.load(Ordering::SeqCst);
+    let follow = replica::spawn_follow_loop(Arc::clone(&link), stop_rx);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    stop_tx.send(true).unwrap();
+    follow.await.unwrap();
+    server.abort();
+    let asked = hits.load(Ordering::SeqCst);
+    assert!(asked <= 12, "{asked} head asks in 1 s");
+    let reads = log.reads.load(Ordering::SeqCst) - reads_before;
+    assert!(reads <= 40, "{reads} store reads in 1 s");
+}
+
+/// REP-3 (a): long-poll mode keeps the staleness bound against an idle
+/// primary that holds every long-poll for as long as it is asked to: the
+/// wait is capped at half the bound, so the store check comes in time,
+/// and reads are served (even with a zero version wait).
+#[tokio::test]
+async fn long_poll_mode_keeps_the_staleness_bound_with_an_idle_primary() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("rep-idle");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
+    let (url, _hits, server) = stub_primary(false).await;
+    let mut s = (*settings()).clone();
+    s.poll_interval = Duration::from_secs(60);
+    s.idle_poll_interval = Duration::from_secs(60);
+    s.max_staleness = Duration::from_millis(600);
+    s.min_version_wait = Duration::ZERO;
+    s.primary_url = Some(url);
+    s.head_wait = Duration::from_secs(25);
+    let (replica, _) = replica_on(store.clone(), paths.clone(), Arc::new(s)).await;
+    let app = build_router(replica.clone());
+    let link = replica.replica.clone().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let follow = replica::spawn_follow_loop(Arc::clone(&link), stop_rx);
+    let mut worst = 0;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        worst = worst.max(link.lag_ms());
+    }
+    assert!(worst < 600, "head unconfirmed for {worst} ms");
+    let read = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", None).await;
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
+    stop_tx.send(true).unwrap();
+    follow.await.unwrap();
+    server.abort();
+}
+
+/// REP-3 (b, c): a stale read refreshes inline even with a zero version
+/// wait, and concurrent stale reads share one head check instead of
+/// queueing one store round trip each.
+#[tokio::test]
+async fn stale_reads_refresh_once_and_a_zero_wait_does_not_cancel_it() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("rep-stale");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
+    let mut s = (*settings()).clone();
+    s.max_staleness = Duration::from_millis(200);
+    s.min_version_wait = Duration::ZERO;
+    let (replica, log) = replica_on(store.clone(), paths.clone(), Arc::new(s)).await;
+    log.slow.store(true, Ordering::SeqCst);
+    let app = build_router(replica.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = cypher(&app, "RETURN 1 AS one", None).await;
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
+
+    let link = replica.replica.clone().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = log.reads.load(Ordering::SeqCst);
+    let admitted = futures::future::join_all((0..32).map(|_| link.admit(None))).await;
+    assert!(admitted.iter().all(Result::is_ok), "{admitted:?}");
+    let reads = log.reads.load(Ordering::SeqCst) - before;
+    assert!(reads <= 4, "32 stale reads cost {reads} store reads");
+}
+
+/// REP-8: a write sent to a replica with a read-your-writes version is
+/// refused as `not_primary` at once, not after the version wait.
+#[tokio::test]
+async fn a_write_is_refused_before_the_version_wait() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("rep-early");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
+    let (replica, _) = replica_on(store.clone(), paths.clone(), settings()).await;
+    let app = build_router(replica.clone());
+    let future = replica.snapshot.manifest_version() + 1000;
+    let started = std::time::Instant::now();
+    let write = cypher(&app, "MATCH (d:Doc) SET d.k = 2", Some(future)).await;
+    assert_eq!(write.status, StatusCode::MISDIRECTED_REQUEST, "{:?}", write.body);
+    assert_eq!(write.body["code"], "not_primary");
+    assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+    // EXPLAIN of a write runs nothing and is still answered.
+    let explain = cypher(&app, "EXPLAIN CREATE (:Doc {k: 3})", None).await;
+    assert_ne!(explain.status, StatusCode::MISDIRECTED_REQUEST, "{:?}", explain.body);
+    // A read with the same version still waits and answers replica_behind.
+    let read = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", Some(future)).await;
+    assert_eq!(read.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(read.body["code"], "replica_behind");
+
+    // Bolt: a write auto-commit RUN or write BEGIN with bookmarks is
+    // refused before the wait.
+    let backend = crate::bolt::ServerBackend::new(
+        replica.clone(),
+        Arc::new(std::sync::Mutex::new(None)),
+    );
+    let refused = backend
+        .refuse_before_bookmark_wait(None, false, Some("CREATE (:Doc {k: 4})"))
+        .await
+        .expect("a write is refused early");
+    assert_eq!(refused.code(), "Neo.ClientError.Cluster.NotALeader");
+    assert!(backend
+        .refuse_before_bookmark_wait(None, false, Some("MATCH (d:Doc) RETURN d"))
+        .await
+        .is_none());
+    assert!(backend.refuse_before_bookmark_wait(None, false, None).await.is_some());
+    assert!(backend.refuse_before_bookmark_wait(None, true, None).await.is_none());
+}
+
+/// REP-4, REP-5: on a replica, Bolt ROUTE names no writer (or the primary
+/// when its address is configured); a write BEGIN served as a read
+/// transaction gets the read budget, and a write inside it is a routing
+/// error (`NotALeader`), not `AccessMode`.
+#[tokio::test]
+async fn bolt_on_a_replica_routes_writes_away_and_reads_under_the_read_budget() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("rep-route");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
+    let mut s = (*settings()).clone();
+    s.write_begin_as_read = true;
+    let (replica, _) = replica_on(store.clone(), paths.clone(), Arc::new(s.clone())).await;
+    let backend = crate::bolt::ServerBackend::new(
+        replica.clone(),
+        Arc::new(std::sync::Mutex::new(None)),
+    );
+    assert_eq!(backend.route_writers(), Some(Vec::new()));
+    s.primary_bolt_address = Some("primary.internal:7687".into());
+    assert_eq!(
+        replica::route_writers(&s),
+        Some(vec!["primary.internal:7687".to_string()])
+    );
+
+    let config = namidb_bolt::TxConfig {
+        timeout: Some(Duration::from_secs(600)),
+        metadata: None,
+    };
+    let budget = backend
+        .begin_tx_with_config(None, false, &config)
+        .await
+        .unwrap();
+    let read_budget = crate::bolt_timeout::tx_budget(
+        &config,
+        true,
+        replica.write_timeout,
+        replica.query_timeout,
+    );
+    assert_eq!(budget, read_budget);
+    let rows = backend
+        .run_in_tx("MATCH (d:Doc) RETURN count(d) AS c", Default::default())
+        .await;
+    assert!(rows.is_ok(), "{:?}", rows.err());
+    let write = backend
+        .run_in_tx("CREATE (:Doc {k: 2})", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(write.code(), "Neo.ClientError.Cluster.NotALeader", "{write:?}");
+    backend.rollback_tx().await.unwrap();
+}
+
+/// REP-6: once a replica link is released (eviction, shutdown), a request
+/// still holding it never writes a lease again.
+#[tokio::test]
+async fn a_released_link_never_writes_a_lease_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("rep-closed");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
+    let (replica, log) = replica_on(store.clone(), paths.clone(), settings()).await;
+    let link = replica.replica.clone().unwrap();
+    link.release().await;
+    let leases = log.leases.load(Ordering::SeqCst);
+    cypher(&primary_app, "CREATE (:Doc {k: 2})", None).await;
+    let _ = link.admit(None).await;
+    let _ = link.admit(Some(replica.snapshot.manifest_version() + 1)).await;
+    link.follower.maintain().await;
+    assert_eq!(log.leases.load(Ordering::SeqCst), leases);
     assert!(link.follower.lease_version().await.is_none());
 }

@@ -940,7 +940,12 @@ impl ServerBackend {
         // transactions before anything runs, and admits reads against its
         // staleness bound.
         if let Some(link) = &self.state.replica {
-            if crate::replica::refuses_before_plan(&parsed) {
+            // 3.6 cf-replica (REP-8): writes by their clauses are refused
+            // before the staleness check too.
+            if crate::replica::refuses_before_plan(&parsed)
+                || (crate::replica::refuse_writes_early()
+                    && crate::replica::writes_syntactically(&parsed))
+            {
                 return RunObservation {
                     kind: Some(QueryKind::Write),
                     elapsed: started.elapsed(),
@@ -1848,12 +1853,20 @@ impl ServerBackend {
             match slot.as_ref() {
                 Some(TxState::Write { .. }) => {}
                 Some(TxState::Read { .. }) => {
+                    // 3.6 cf-replica (REP-5): on a read replica the write
+                    // belongs on the primary (a routing error drivers act
+                    // on), not to a read transaction.
+                    let result = if self.state.replica.is_some() {
+                        Err(crate::replica::Refusal::NotPrimary.into_bolt())
+                    } else {
+                        Err(BackendError::AccessMode(
+                            "writing in a read access mode transaction is not allowed".into(),
+                        ))
+                    };
                     return RunObservation {
                         kind: Some(QueryKind::Write),
                         elapsed: started.elapsed(),
-                        result: Err(BackendError::AccessMode(
-                            "writing in a read access mode transaction is not allowed".into(),
-                        )),
+                        result,
                     };
                 }
                 None => {
@@ -2309,6 +2322,14 @@ impl Backend for ServerBackend {
         read_only: bool,
         config: &TxConfig,
     ) -> std::result::Result<Option<std::time::Duration>, BackendError> {
+        // 3.6 cf-replica (REP-5): a write BEGIN a replica serves as a read
+        // transaction is one, budget included (the read ceiling).
+        let read_only = read_only
+            || self
+                .state
+                .replica
+                .as_ref()
+                .is_some_and(|link| link.settings.write_begin_as_read);
         self.begin_tx_on_mode(db, read_only).await?;
         let budget = crate::bolt_timeout::tx_budget(
             config,
@@ -2555,6 +2576,30 @@ impl Backend for ServerBackend {
         )
         .await;
         Ok(())
+    }
+
+    // 3.6 cf-replica (REP-8)
+    async fn refuse_before_bookmark_wait(
+        &self,
+        _db: Option<&str>,
+        read_only: bool,
+        cypher: Option<&str>,
+    ) -> Option<BackendError> {
+        let link = self.state.replica.as_ref()?;
+        if !crate::replica::refuse_writes_early() {
+            return None;
+        }
+        let writes = match cypher {
+            Some(cypher) => crate::replica::refuses_statement_early(cypher),
+            None => !read_only && !link.settings.write_begin_as_read,
+        };
+        writes.then(|| crate::replica::Refusal::NotPrimary.into_bolt())
+    }
+
+    // 3.6 cf-replica (REP-4)
+    fn route_writers(&self) -> Option<Vec<String>> {
+        let link = self.state.replica.as_ref()?;
+        crate::replica::route_writers(&link.settings)
     }
 }
 
@@ -3012,6 +3057,30 @@ impl Backend for MultiTenantBackend {
         }
         crate::version_token::observe_bookmarks(namespace, bookmarks, None);
         Ok(())
+    }
+
+    // 3.6 cf-replica (REP-8): every namespace of a replica process follows
+    // the same settings; no namespace is opened to refuse.
+    async fn refuse_before_bookmark_wait(
+        &self,
+        _db: Option<&str>,
+        read_only: bool,
+        cypher: Option<&str>,
+    ) -> Option<BackendError> {
+        let settings = self.shared.registry.replica_settings()?;
+        if !crate::replica::refuse_writes_early() {
+            return None;
+        }
+        let writes = match cypher {
+            Some(cypher) => crate::replica::refuses_statement_early(cypher),
+            None => !read_only && !settings.write_begin_as_read,
+        };
+        writes.then(|| crate::replica::Refusal::NotPrimary.into_bolt())
+    }
+
+    // 3.6 cf-replica (REP-4)
+    fn route_writers(&self) -> Option<Vec<String>> {
+        crate::replica::route_writers(self.shared.registry.replica_settings()?)
     }
 
     async fn begin_tx(&self) -> std::result::Result<(), BackendError> {
