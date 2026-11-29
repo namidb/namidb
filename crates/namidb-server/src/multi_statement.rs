@@ -244,8 +244,8 @@ fn body_with_results(
     results: Vec<Bytes>,
 ) -> Body {
     object.remove("results");
-    let head = serde_json::to_vec(&serde_json::Value::Object(object))
-        .unwrap_or_else(|_| b"{}".to_vec());
+    let head =
+        serde_json::to_vec(&serde_json::Value::Object(object)).unwrap_or_else(|_| b"{}".to_vec());
     // `head` is `{...}`: reopen it.
     let mut open = head[..head.len() - 1].to_vec();
     if head.len() > 2 {
@@ -254,9 +254,7 @@ fn body_with_results(
     open.extend_from_slice(b"\"results\":[");
     // Sized once (pages are touched as they are written) and each body is
     // freed once copied, so the resident peak stays near one copy.
-    let total = open.len()
-        + results.iter().map(|r| r.len() + 1).sum::<usize>()
-        + 2;
+    let total = open.len() + results.iter().map(|r| r.len() + 1).sum::<usize>() + 2;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&open);
     drop(open);
@@ -292,8 +290,7 @@ fn raw_json(body: Bytes) -> Bytes {
         body
     } else {
         Bytes::from(
-            serde_json::to_vec(&serde_json::Value::Object(json_object(&body)))
-                .unwrap_or_default(),
+            serde_json::to_vec(&serde_json::Value::Object(json_object(&body))).unwrap_or_default(),
         )
     }
 }

@@ -4256,9 +4256,7 @@ mod tests {
             .lock_writer_for_write(WriterLockKind::Http)
             .await
             .is_none());
-        let write = backend
-            .run("CREATE (:After {k: 2})", Params::new())
-            .await;
+        let write = backend.run("CREATE (:After {k: 2})", Params::new()).await;
         assert!(write.is_err(), "retired view wrote: {write:?}");
         let batched = backend
             .run(

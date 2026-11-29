@@ -3668,7 +3668,7 @@ mod tests {
             VectorFilterPostings::new(),
         );
         let reader = open(&body).await;
-        let member = |id: &[u8; 16]| row_of(id) % 2 == 0;
+        let member = |id: &[u8; 16]| row_of(id).is_multiple_of(2);
         let k = 10;
         for (_, query) in rows.iter().step_by(701) {
             let truth = exact_top(&reader, query, k, member).await;

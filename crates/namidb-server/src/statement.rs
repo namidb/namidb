@@ -573,7 +573,9 @@ fn expressions_bounded(value: &serde_json::Value, nodes: &mut usize) -> bool {
             }
             true
         }
-        serde_json::Value::Array(items) => items.iter().all(|item| expressions_bounded(item, nodes)),
+        serde_json::Value::Array(items) => {
+            items.iter().all(|item| expressions_bounded(item, nodes))
+        }
         _ => true,
     }
 }

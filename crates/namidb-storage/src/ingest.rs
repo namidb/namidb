@@ -1972,8 +1972,7 @@ impl WriterSession {
         self.pending_parallel_bytes = bytes;
         // `NAMIDB_ROLLBACK_PARALLEL_TYPES=0` keeps every pending flag (the
         // earlier 3.6 behaviour); the byte count is always recomputed.
-        if retype
-            && !std::env::var("NAMIDB_ROLLBACK_PARALLEL_TYPES").is_ok_and(|v| v.trim() == "0")
+        if retype && !std::env::var("NAMIDB_ROLLBACK_PARALLEL_TYPES").is_ok_and(|v| v.trim() == "0")
         {
             self.pending_parallel_types = types;
         }
