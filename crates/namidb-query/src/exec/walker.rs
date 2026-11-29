@@ -16182,6 +16182,22 @@ async fn try_fused_unwind_aggregate(
     fold.finish().map(Some)
 }
 
+/// `NAMIDB_FUSED_SCAN_VISIT=1`: a fused scan aggregate with no pushed
+/// predicate streams the label through the charged SST visitor
+/// (3.6.0-rc1). Off by default: on a label with a large text property that
+/// visitor took 1.2-1.75x the time of the slim label scan the operator path
+/// (and 3.5.5) reads, which the fold now consumes too; rows, row cap and
+/// deadline are the same either way.
+fn fused_scan_visit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NAMIDB_FUSED_SCAN_VISIT").as_deref(),
+            Ok("1" | "true" | "on")
+        )
+    })
+}
+
 /// One stage of [`try_fused_scan_aggregate`], innermost first.
 enum ScanFoldStage<'p> {
     Filter(&'p Expression),
@@ -16290,7 +16306,7 @@ async fn try_fused_scan_aggregate(
         }
         fold.fold(&row)
     };
-    if predicates.is_empty() {
+    if predicates.is_empty() && fused_scan_visit_enabled() {
         // Charged: the decoded SSTs wait for the fold uncharged otherwise,
         // so a grouping fold could sit at its budget while several SSTs'
         // worth of decoded values sat beside it.
