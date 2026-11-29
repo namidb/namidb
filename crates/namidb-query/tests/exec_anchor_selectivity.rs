@@ -377,3 +377,44 @@ async fn an_in_list_of_a_bound_node_is_looked_up_per_element() {
         assert_eq!(dedup.len(), new.len(), "{query}: duplicated rows");
     }
 }
+
+/// Rows of `query` against the 3.5.5 plan: equal row sets, empty allowed.
+async fn assert_parity_any(writer: &WriterSession, query: &str) -> Vec<String> {
+    let new = rows(writer, query, &[]).await;
+    let old = rows(writer, query, &OFF).await;
+    assert_eq!(new, old, "{query}: rows must equal the 3.5.5 plan's");
+    new
+}
+
+/// QR-1: an unnamed variable-length hop whose uniqueness pairs it with an
+/// EARLIER named hop of the same MATCH cannot be moved before that hop (the
+/// later hop cannot name it), so re-anchoring there must keep the check.
+#[tokio::test]
+async fn an_unnamed_var_length_hop_keeps_its_uniqueness_when_reanchored() {
+    let writer = corpus("fpl-varlen-unique").await;
+    // Each person has exactly one HAS_ID edge: the path to its main id must
+    // use an edge other than `r`, so nothing matches (flushed and delta).
+    for uid in ["u14", "u90"] {
+        let query = format!(
+            "MATCH (p:Person)-[r:HAS_ID]->(j), (p)-[:HAS_ID*1..3]->(i:Identifier {{uid: '{uid}'}}) \
+             RETURN p.name AS name, j.uid AS other"
+        );
+        let new = assert_parity_any(&writer, &query).await;
+        assert!(new.is_empty(), "{query}: {new:?}");
+        let count = format!(
+            "MATCH (p:Person)-[r:HAS_ID]->(j), (p)-[:HAS_ID*1..3]->(i:Identifier {{uid: '{uid}'}}) \
+             RETURN count(*) AS n"
+        );
+        assert_parity_any(&writer, &count).await;
+    }
+    // Two candidate edges: `r` must be the other one (one row, not two).
+    for uid in ["u14", "u90"] {
+        let query = format!(
+            "MATCH (p:Person)-[r:HAS_ID|ALT_ID]->(j), \
+                   (p)-[:HAS_ID|ALT_ID*1..1]->(i:Identifier {{uid: '{uid}'}}) \
+             RETURN p.name AS name, j.uid AS other"
+        );
+        let new = assert_parity_any(&writer, &query).await;
+        assert_eq!(new.len(), 1, "{query}: {new:?}");
+    }
+}

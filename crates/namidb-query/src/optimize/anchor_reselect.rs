@@ -242,6 +242,29 @@ fn try_reselect(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<LogicalPla
             .filter(|(i, _)| !on_path.contains(i))
             .map(|(i, _)| (*i, false)),
     );
+    // A hop without a relationship name (an unnamed variable-length hop
+    // paired with an earlier hop of its MATCH) cannot be named by the hops
+    // placed after it, so its uniqueness only holds while every tree
+    // relationship it lists stays bound before it. Otherwise keep the
+    // left-to-right plan (rows equal to 3.5.5's).
+    let mut bound_rels: BTreeSet<&String> = BTreeSet::new();
+    for &(index, _) in &order {
+        let hop = hop_at(&ops, index);
+        match hop.rel_alias {
+            Some(name) => {
+                bound_rels.insert(name);
+            }
+            None => {
+                if hop
+                    .unique_rels
+                    .iter()
+                    .any(|r| tree_rels.contains(r) && !bound_rels.contains(r))
+                {
+                    return None;
+                }
+            }
+        }
+    }
     let labels_of = |alias: &String| -> Vec<String> {
         if *alias == root.alias {
             return root.labels.clone();
