@@ -599,6 +599,16 @@ impl crate::sst::vector::v5::VectorV5RangeSource for SearchObjectRangeSource {
             .await
     }
 
+    fn prime_budget_bytes(&self) -> u64 {
+        // 3.6 c-v2: the open-time code warm-up's share of the cache (half
+        // its RAM budget), and nothing when this object is read uncached.
+        if !self.pinned.caches_ranges() {
+            return 0;
+        }
+        crate::range_cache::shared_range_cache_snapshot()
+            .map_or(0, |cache| (cache.ram_budget_bytes as u64) / 2)
+    }
+
     async fn prime_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         // 8 MiB spans, four at a time: a 50 MB code tier is about seven
         // requests in two round trips instead of one request per page. On
@@ -12517,6 +12527,51 @@ impl<'mt> Snapshot<'mt> {
             changed,
         });
         Ok(Some(cell.install_text_changed(index_name, built)))
+    }
+
+    /// Exact Search-LSM BM25 top `k` among `members` only (3.6 c-v2):
+    /// `members` are the sorted, distinct ids of every node the caller's
+    /// filter admits in this snapshot (unflushed writes included). Each
+    /// FT4 segment's postings are restricted to its documents of `members`,
+    /// so the answer is the filtered top-k with the same scores as the
+    /// unfiltered ranking (corpus statistics stay unfiltered), in one pass
+    /// and without hydrating a node. `None` when the index cannot serve the
+    /// query (another analyzer, an FT3 base, a legacy index, too many
+    /// unflushed documents); the caller keeps its own route.
+    #[cfg(feature = "text-index")]
+    pub async fn text_search_members(
+        &self,
+        index_name: &str,
+        label: &str,
+        query: &crate::text::TextQuery,
+        k: usize,
+        members: &[NodeId],
+    ) -> Result<Option<Vec<(NodeId, f64)>>> {
+        let members: Vec<[u8; 16]> = members.iter().map(|id| *id.0.as_bytes()).collect();
+        if members.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Ok(None);
+        }
+        let Some(fresh) = self
+            .text_freshness(index_name, label, query.analyzer, &[])
+            .await?
+        else {
+            crate::search_tiers::record_text_member_mask(false, members.len());
+            return Ok(None);
+        };
+        let outcome =
+            search_lsm_read::text_search_members(self, index_name, query, k, &members, &fresh)
+                .await?;
+        match outcome {
+            search_lsm_read::ActiveSearch::Ready(hits) => {
+                crate::search_tiers::record_text_member_mask(true, members.len());
+                Ok(Some(hits))
+            }
+            search_lsm_read::ActiveSearch::Unavailable
+            | search_lsm_read::ActiveSearch::NotActive => {
+                crate::search_tiers::record_text_member_mask(false, members.len());
+                Ok(None)
+            }
+        }
     }
 
     /// Exact Search-LSM BM25 with native equality prefilters.

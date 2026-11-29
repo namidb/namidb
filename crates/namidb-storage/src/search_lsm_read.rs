@@ -2708,12 +2708,105 @@ pub(super) async fn text_search(
     groups: &[(String, Vec<Value>)],
     fresh: &TextFreshness,
 ) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    text_search_with(snapshot, index_name, query, k, groups, fresh, None).await
+}
+
+/// [`text_search`] of the top `k` among `members` only (3.6 c-v2): sorted,
+/// distinct NodeIds of every node the caller's filter admits, unflushed
+/// writes included. Each FT4 segment's postings are restricted to its
+/// documents of `members` (an ordinal mask from its version table), so the
+/// result is the exact filtered top-k under the unfiltered corpus
+/// statistics, with no widening. Unavailable on a generation that still
+/// has an FT3 base (it has no version table to map members with).
+#[cfg(feature = "text-index")]
+pub(super) async fn text_search_members(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &crate::text::TextQuery,
+    k: usize,
+    members: &[[u8; 16]],
+    fresh: &TextFreshness,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    text_search_with(
+        snapshot,
+        index_name,
+        query,
+        Some(k),
+        &[],
+        fresh,
+        Some(members),
+    )
+    .await
+}
+
+/// Per-segment member masks of one [`text_search_members`] call, aligned
+/// with the generation's segments (`None` for an empty segment).
+#[cfg(feature = "text-index")]
+struct SegmentMemberMasks {
+    masks: Vec<Option<crate::sst::text::v4::TextV4MemberMask>>,
+}
+
+#[cfg(feature = "text-index")]
+impl SegmentMemberMasks {
+    fn get(&self, segment: usize) -> Option<&crate::sst::text::v4::TextV4MemberMask> {
+        self.masks.get(segment).and_then(Option::as_ref)
+    }
+}
+
+/// Build every non-empty segment's member mask; `None` when a segment
+/// cannot map members (an FT3 base) or its version table disagrees with
+/// its document table.
+#[cfg(feature = "text-index")]
+async fn segment_member_masks(
+    generation: &OpenedTextGeneration,
+    members: &[[u8; 16]],
+) -> Result<Option<SegmentMemberMasks>> {
+    let mut masks = Vec::with_capacity(generation.segments.len());
+    for segment in &generation.segments {
+        if segment.local_document_count() == 0 {
+            masks.push(None);
+            continue;
+        }
+        let Some(reader) = segment.v4() else {
+            return Ok(None);
+        };
+        match reader.member_mask(members).await {
+            Ok(mask) => masks.push(Some(mask)),
+            Err(error) if optional_accelerator_fallback(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(SegmentMemberMasks { masks }))
+}
+
+#[cfg(feature = "text-index")]
+#[allow(clippy::too_many_arguments)]
+async fn text_search_with(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &crate::text::TextQuery,
+    k: Option<usize>,
+    groups: &[(String, Vec<Value>)],
+    fresh: &TextFreshness,
+    members: Option<&[[u8; 16]]>,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
     let generation = match open_text_generation_with(snapshot, index_name, fresh.is_dirty()).await?
     {
         ActiveSearch::NotActive => return Ok(ActiveSearch::NotActive),
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
         ActiveSearch::Ready(generation) => generation,
     };
+    // A member search needs a version table in every segment that holds
+    // documents, and a bounded result.
+    if members.is_some()
+        && (k.is_none()
+            || generation
+                .segments
+                .iter()
+                .any(|segment| segment.local_document_count() > 0 && segment.v4().is_none()))
+    {
+        return Ok(ActiveSearch::Unavailable);
+    }
     // Resolving the shadowed ids (version probes, then their persisted
     // text) and expanding the query with its corpus statistics (dictionary
     // reads) are independent: overlap them. Each outcome is still examined
@@ -2800,15 +2893,23 @@ pub(super) async fn text_search(
         }
         Err(error) => return Err(error),
     };
+    let member_masks = match members {
+        Some(members) => match segment_member_masks(&generation, members).await? {
+            Some(masks) => Some(masks),
+            None => return Ok(ActiveSearch::Unavailable),
+        },
+        None => None,
+    };
     if !merging {
         unbounded_union_within_cap(&expanded, &global, k, &canonical_groups)?;
-        return search_text_generation(
+        return search_text_generation_with(
             &generation,
             index_name,
             &expanded,
             &global,
             k,
             &canonical_groups,
+            member_masks.as_ref(),
         )
         .await;
     }
@@ -2828,13 +2929,14 @@ pub(super) async fn text_search(
     let mut hits = if generation.document_count == 0 {
         Vec::new()
     } else {
-        match search_text_generation(
+        match search_text_generation_with(
             &generation,
             index_name,
             &expanded,
             &merge.global,
             fetch,
             &canonical_groups,
+            member_masks.as_ref(),
         )
         .await?
         {
@@ -2844,7 +2946,16 @@ pub(super) async fn text_search(
     };
     let shadowed_ids = fresh.shadowed.iter().copied().collect::<BTreeSet<_>>();
     hits.retain(|(id, _)| !shadowed_ids.contains(id.0.as_bytes()));
-    hits.extend(merge.score_current(fresh, &canonical_groups));
+    let current = merge.score_current(fresh, &canonical_groups);
+    match members {
+        // Unflushed documents of a member search: only members rank.
+        Some(members) => hits.extend(
+            current
+                .into_iter()
+                .filter(|(id, _)| members.binary_search(id.0.as_bytes()).is_ok()),
+        ),
+        None => hits.extend(current),
+    }
     hits.sort_by(|left, right| {
         right
             .1
@@ -2930,6 +3041,7 @@ fn unbounded_union_within_cap(
 /// candidates the segment produced and the ones that survive, or `None` when
 /// the generation cannot serve the query (the caller takes the exact path).
 #[cfg(feature = "text-index")]
+#[allow(clippy::too_many_arguments)]
 async fn text_segment_round(
     generation: &OpenedTextGeneration,
     segment: &OpenedTextSegment,
@@ -2938,13 +3050,25 @@ async fn text_segment_round(
     global: &crate::sst::text::v4::TextV4GlobalStats,
     segment_limit: usize,
     canonical_groups: &[(String, Vec<SearchFilterValue>)],
+    member_mask: Option<&crate::sst::text::v4::TextV4MemberMask>,
+    member_search: bool,
 ) -> Result<Option<(usize, Vec<TextCandidate>)>> {
+    // A member search whose segment has no mask cannot restrict it.
+    if member_search && member_mask.is_none() {
+        return Ok(None);
+    }
     let searched = match &segment.reader {
         // Block-max / MaxScore over this segment's own blocks: the
         // same local top-`segment_limit` as the exhaustive scorer,
         // without reading the posting blocks that cannot reach it.
         OpenedTextReader::V4(reader) => reader
-            .search_query_segment_block_max_exact(expanded, global, segment_limit, canonical_groups)
+            .search_query_segment_block_max_members(
+                expanded,
+                global,
+                segment_limit,
+                canonical_groups,
+                member_mask,
+            )
             .await
             .map(|result| {
                 if result.applied_filter_groups != canonical_groups.len()
@@ -3008,7 +3132,7 @@ async fn text_segment_round(
 }
 
 /// The ranked search of the generation itself under `global` statistics.
-#[cfg(feature = "text-index")]
+#[cfg(all(test, feature = "text-index"))]
 async fn search_text_generation(
     generation: &OpenedTextGeneration,
     index_name: &str,
@@ -3017,6 +3141,32 @@ async fn search_text_generation(
     k: Option<usize>,
     canonical_groups: &[(String, Vec<SearchFilterValue>)],
 ) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    search_text_generation_with(
+        generation,
+        index_name,
+        expanded,
+        global,
+        k,
+        canonical_groups,
+        None,
+    )
+    .await
+}
+
+/// The ranked search of the generation itself under `global` statistics,
+/// each segment restricted to its member mask when `member_masks` is given
+/// (3.6 c-v2).
+#[cfg(feature = "text-index")]
+async fn search_text_generation_with(
+    generation: &OpenedTextGeneration,
+    index_name: &str,
+    expanded: &crate::text::TextQuery,
+    global: &crate::sst::text::v4::TextV4GlobalStats,
+    k: Option<usize>,
+    canonical_groups: &[(String, Vec<SearchFilterValue>)],
+    member_masks: Option<&SegmentMemberMasks>,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    let member_search = member_masks.is_some();
     let result_cap = crate::search_workspace::search_max_text_result_hits();
     let segment_limit_cap = result_cap.saturating_add(1);
     let retained = match k {
@@ -3046,8 +3196,19 @@ async fn search_text_generation(
         } else {
             crate::sst::text::v4::TextResultBound::TopK(retained)
         };
+        // The single base is segment 0 of the generation.
+        let member_mask = member_masks.and_then(|masks| masks.get(0));
+        if member_search && member_mask.is_none() {
+            return Ok(ActiveSearch::Unavailable);
+        }
         let result = match base_reader
-            .search_query_base_block_max_bounded(expanded, global, bound, canonical_groups)
+            .search_query_base_block_max_members(
+                expanded,
+                global,
+                bound,
+                canonical_groups,
+                member_mask,
+            )
             .await
         {
             Ok(result) => result,
@@ -3120,8 +3281,9 @@ async fn search_text_generation(
         let rounds = generation
             .segments
             .iter()
-            .filter(|segment| segment.local_document_count() > 0)
-            .map(|segment| {
+            .enumerate()
+            .filter(|(_, segment)| segment.local_document_count() > 0)
+            .map(|(position, segment)| {
                 let local_documents =
                     usize::try_from(segment.local_document_count()).unwrap_or(usize::MAX);
                 let segment_limit = first_round_limit
@@ -3135,6 +3297,8 @@ async fn search_text_generation(
                     global,
                     segment_limit,
                     canonical_groups,
+                    member_masks.and_then(|masks| masks.get(position)),
+                    member_search,
                 )
             })
             .collect::<Vec<_>>();
@@ -3149,11 +3313,12 @@ async fn search_text_generation(
     } else {
         None
     };
-    for segment in &generation.segments {
+    for (position, segment) in generation.segments.iter().enumerate() {
         let local_documents = usize::try_from(segment.local_document_count()).unwrap_or(usize::MAX);
         if local_documents == 0 {
             continue;
         }
+        let member_mask = member_masks.and_then(|masks| masks.get(position));
         let mut prefetched = match first_rounds.as_mut() {
             Some(rounds) => Some(rounds.next().ok_or_else(|| {
                 Error::invariant("Search-LSM text first round missing for a segment")
@@ -3184,6 +3349,8 @@ async fn search_text_generation(
                         global,
                         segment_limit,
                         canonical_groups,
+                        member_mask,
+                        member_search,
                     )
                     .await
                 }
@@ -4552,6 +4719,59 @@ mod tests {
             Uuid::from_u128(5),
             "the top surviving document must win after the refill"
         );
+    }
+
+    /// 3.6 c-v2: a member search equals the unfiltered ranking restricted
+    /// to the members (same ids, order and scores), on a generation of three
+    /// FT4 deltas (superseded, deleted and moved documents) and on an
+    /// authoritative single base, for every member subset of six ids.
+    #[cfg(feature = "text-index")]
+    #[tokio::test]
+    async fn member_search_equals_the_ranking_restricted_to_its_members() {
+        for (name, fixture) in [
+            ("deltas", text_fixture().await),
+            ("base", authoritative_text_base_fixture().await),
+        ] {
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            for text in ["alpha", "gamma", "alp*", "omega alpha", "beta"] {
+                let query = crate::text::parse_query(text);
+                let all = snapshot
+                    .text_search("law_text", "Articulo", &query, Some(100))
+                    .await
+                    .unwrap()
+                    .expect("the fixture serves");
+                for subset in 0u32..64 {
+                    let members: Vec<NodeId> = (1u128..=6)
+                        .filter(|value| subset & (1 << (value - 1)) != 0)
+                        .map(|value| NodeId(Uuid::from_u128(value)))
+                        .collect();
+                    let expected: Vec<(NodeId, f64)> = all
+                        .iter()
+                        .filter(|(id, _)| members.contains(id))
+                        .copied()
+                        .collect();
+                    for k in [1usize, 2, 10] {
+                        let got = snapshot
+                            .text_search_members("law_text", "Articulo", &query, k, &members)
+                            .await
+                            .unwrap()
+                            .expect("the fixture serves a member search");
+                        let want = &expected[..expected.len().min(k)];
+                        assert_eq!(
+                            got.iter()
+                                .map(|(id, score)| (*id, score.to_bits()))
+                                .collect::<Vec<_>>(),
+                            want.iter()
+                                .map(|(id, score)| (*id, score.to_bits()))
+                                .collect::<Vec<_>>(),
+                            "{name} {text:?} members {subset:#08b} k {k}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "text-index")]

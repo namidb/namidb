@@ -150,6 +150,13 @@ pub trait VectorV5RangeSource: Send + Sync {
     async fn prime_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
         self.read_blocks(ranges).await
     }
+
+    /// Bytes of blocks a search may prime ([`Self::prime_blocks`]) for one
+    /// round before reading them (3.6 c-v2). Zero, the default, for a source
+    /// that keeps nothing: priming would only read the blocks twice.
+    fn prime_budget_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Deterministic build controls. They are arguments rather than process-global
