@@ -20,7 +20,7 @@
 //! [`namidb_query::exec::concurrent`], statements that would need a label
 //! scan to populate an index, and anything a fork reports it cannot
 //! describe. `NAMIDB_CONCURRENT_WRITES=0` restores 3.5.5 exactly;
-//! `NAMIDB_CONCURRENT_WRITES_MAX` (default 16) bounds the forks in flight per
+//! `NAMIDB_CONCURRENT_WRITES_MAX` (default 64) bounds the forks in flight per
 //! namespace (beyond it statements wait for the writer, as before).
 
 use std::future::Future;
@@ -48,10 +48,15 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// `NAMIDB_CONCURRENT_WRITES_MAX`: forks in flight per namespace (default
-/// 16; `0` disables).
+/// 64; `0` disables; 3.6.0-rc1 had 16). At 16, 32 small-MERGE clients sent a
+/// third of their statements to the writer on admission, which made 32
+/// clients slower than 16 and their p99 worse than 3.5.5.
 pub(crate) fn max_in_flight() -> usize {
-    env_usize("NAMIDB_CONCURRENT_WRITES_MAX", 16)
+    env_usize("NAMIDB_CONCURRENT_WRITES_MAX", DEFAULT_MAX_IN_FLIGHT)
 }
+
+/// Default of [`max_in_flight`].
+const DEFAULT_MAX_IN_FLIGHT: usize = 64;
 
 /// `NAMIDB_WRITE_CONFLICT_RETRIES`: re-runs after a conflict before the
 /// pessimistic path (default 2).
