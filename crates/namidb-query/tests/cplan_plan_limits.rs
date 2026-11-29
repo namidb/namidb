@@ -29,7 +29,7 @@ use namidb_core::value::Value as CoreValue;
 use namidb_query::exec::graph_routes::thread_expand_hydrated_ids;
 use namidb_query::exec::plan_limits::{self, Switch};
 use namidb_query::{
-    execute_with_limits, lower, optimize, parse, with_query_memory, LogicalPlan, Params,
+    execute_with_limits, execute_write, lower, optimize, parse, with_query_memory, LogicalPlan, Params,
     QueryMemoryBudget, Row, RuntimeValue, StatsCatalog,
 };
 use namidb_storage::{EdgeWriteRecord, NamespacePaths, NodeWriteRecord, WriterSession};
@@ -280,6 +280,67 @@ async fn subqueries_under_a_limit_read_only_the_kept_rows() {
         off.hydrated
     );
     assert!(off.hydrated >= 300 * 4, "off {}", off.hydrated);
+}
+
+/// PCSB-1: a subquery that writes runs for every outer row whatever the
+/// `LIMIT`; the pushdown must not cut its side effects short. Each shape is
+/// run with the switch on and off on twin stores and must end the same way:
+/// the same error (the write executor refuses a `RETURN` in a writing
+/// subquery body today), or the same rows and one write per outer row.
+#[tokio::test]
+async fn a_limit_does_not_cut_the_writes_of_a_subquery() {
+    let _serial = serial();
+    let shapes = [
+        (
+            "MATCH (n:A) CALL { WITH n CREATE (:B {k: -1 - n.k}) RETURN count(*) AS c } \
+             RETURN n.k AS k, c LIMIT 5",
+            "MATCH (b:B) WHERE b.k < 0 RETURN count(b) AS c",
+        ),
+        (
+            "MATCH (n:A) CALL { WITH n SET n.body = 'done' RETURN count(*) AS c } \
+             RETURN n.k AS k, c LIMIT 1",
+            "MATCH (n:A) WHERE n.body = 'done' RETURN count(n) AS c",
+        ),
+        (
+            "MATCH (n:A) WITH n, n.k AS k \
+             CALL { WITH n MERGE (:B {k: -1000 - n.k}) RETURN count(*) AS c } \
+             RETURN k, c ORDER BY k SKIP 2 LIMIT 5",
+            "MATCH (b:B) WHERE b.k <= -1000 RETURN count(b) AS c",
+        ),
+    ];
+    for (index, (write, check)) in shapes.into_iter().enumerate() {
+        let mut outcomes = Vec::new();
+        for off in [&[][..], &[Switch::SubqueryLimit][..]] {
+            let name = format!("cplan-subquery-write-{index}-{}", off.len());
+            let mut writer = subquery_corpus(&name).await;
+            let _off = Off::set(off);
+            let plan = plan_of(&writer, write);
+            let pushed = plan_has(&plan, &|node| {
+                matches!(node, LogicalPlan::Apply { input, .. }
+                    if matches!(&**input, LogicalPlan::TopN { .. }))
+            });
+            assert!(!pushed, "{write}: the LIMIT moved below a writing subquery");
+            let result = execute_write(&plan, &mut writer, &Params::new())
+                .await
+                .map(|outcome| outcome.rows.len())
+                .map_err(|e| e.to_string());
+            if result.is_ok() {
+                writer.commit_batch().await.unwrap();
+            } else {
+                writer.discard_batch();
+            }
+            let rows = run(&writer, check, &Params::new(), off, 256 * MIB, None)
+                .await
+                .result
+                .unwrap_or_else(|e| panic!("{check}: {e}"));
+            let written = format!("{:?}", rows[0].bindings);
+            if result.is_ok() {
+                assert!(written.contains("300"), "{write}: {written}");
+            }
+            outcomes.push((result, written));
+        }
+        assert_eq!(outcomes[0], outcomes[1], "{write}");
+    }
 }
 
 // ------------------------------------------------------------ FIELD-6
@@ -678,6 +739,45 @@ async fn a_label_scan_over_its_allowance_is_abandoned() {
     );
     assert_eq!(after.expand_scan_targets, before.expand_scan_targets);
     assert_eq!(on.hydrated, full.hydrated);
+}
+
+/// PCSB-3: on a store being written to (a node in the memtable) the label
+/// scan would materialise the whole label before its cap could stop it, so
+/// the route is not taken there; the hop resolves its endpoints batch by
+/// batch under its meter, with the same rows.
+#[tokio::test]
+async fn a_label_scan_is_not_taken_over_an_unflushed_write() {
+    let _serial = serial();
+    let mut writer = scan_corpus("cplan-scan-targets-memtable").await;
+    writer
+        .upsert_node("B", NodeId::new(), &node("b-late", 3, 0, 2000))
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+    // The label's exact size is still known, so only the streaming check
+    // keeps the route off.
+    assert!(writer.snapshot().cached_node_count(Some("B")).is_some());
+    assert!(!writer.snapshot().label_projection_streams());
+    let shape = "MATCH (a:A)-[:R]->(b:B) WHERE b.k = a.k RETURN count(*) AS c";
+    let before = plan_limits::counters();
+    let on = run(&writer, shape, &Params::new(), &[], 1024 * MIB, None).await;
+    let after = plan_limits::counters();
+    let off = run(
+        &writer,
+        shape,
+        &Params::new(),
+        &[Switch::ExpandScanTargets],
+        1024 * MIB,
+        None,
+    )
+    .await;
+    assert!(off.result.is_ok(), "{:?}", off.result);
+    assert_eq!(on.result, off.result);
+    assert_eq!(after.expand_scan_targets, before.expand_scan_targets);
+    assert_eq!(
+        after.expand_scan_targets_abandoned,
+        before.expand_scan_targets_abandoned
+    );
+    assert_eq!(on.hydrated, off.hydrated);
 }
 
 // ------------------------------------------------------- ab-06 (IN)

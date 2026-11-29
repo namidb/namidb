@@ -21,8 +21,14 @@
 //! endpoints already resolved, and capped while it is built at
 //! `NAMIDB_EXPAND_SCAN_TARGETS_MAX_BYTES` (default 512 MiB) and half of the
 //! query's remaining memory budget; a scan over the cap is dropped and the
-//! hop goes on batch by batch, as before. `NAMIDB_EXPAND_SCAN_TARGETS=0`
-//! turns the route off.
+//! hop goes on batch by batch, as before. While it is built the map is
+//! checked against the query's budget (and reserved from the shared pool)
+//! every few thousand views, so concurrent statements see it; a refusal
+//! drops it the same way. The route is taken only where storage streams
+//! the label SST by SST: with nodes in the memtable or overlapping node
+//! SSTs (a store being written to) the scan would first materialise the
+//! whole label, uncharged, before the cap could stop it (PCSB-3).
+//! `NAMIDB_EXPAND_SCAN_TARGETS=0` turns the route off.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -91,7 +97,7 @@ impl ScanTargetsPlan {
         let keep = projection?.clone();
         let label = target_labels.first()?.clone();
         let label_nodes = snapshot.cached_node_count(Some(&label))?;
-        if label_nodes < MIN_LABEL_NODES {
+        if label_nodes < MIN_LABEL_NODES || !snapshot.label_projection_streams() {
             return None;
         }
         Some(Self {
@@ -168,7 +174,8 @@ impl ScanTargetsPlan {
                 &self.projection,
                 |view| -> Result<(), ExecError> {
                     since_check += 1;
-                    if since_check >= 4096 {
+                    let stride = since_check >= 4096;
+                    if stride {
                         since_check = 0;
                         crate::exec::limits::check_deadline()?;
                     }
@@ -176,7 +183,11 @@ impl ScanTargetsPlan {
                         return Ok(());
                     }
                     bytes = bytes.saturating_add(view.estimated_bytes() + MAP_ENTRY_OVERHEAD);
-                    if bytes > allowance {
+                    // The map held so far must fit the query's budget and
+                    // the shared pool now, not only once it is finished.
+                    if bytes > allowance
+                        || (stride && !crate::exec::memory::transient_fits(bytes))
+                    {
                         over = true;
                         map = HashMap::new();
                         return Ok(());

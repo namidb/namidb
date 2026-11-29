@@ -97,6 +97,37 @@ pub fn text_member_mask_enabled() -> bool {
     *ON.get_or_init(|| !env_off("NAMIDB_TEXT_FILTER_MEMBER_MASK"))
 }
 
+// 3.6 c-v2 (PCSB-6)
+thread_local! {
+    static MASK_PROBES_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Largest product of members and non-empty FT4 segments a full-text member
+/// search maps (`NAMIDB_TEXT_FILTER_MEMBER_MASK_MAX_PROBES`, default
+/// 4,194,304: the largest member set over 16 segments). Every segment
+/// probes its version table for every member and keeps a mask for the whole
+/// search, so a generation with many delta segments declines the route and
+/// the caller keeps its widening route. `0` maps any product (3.6 rc).
+pub fn text_member_mask_max_probes() -> usize {
+    if let Some(max) = MASK_PROBES_OVERRIDE.with(Cell::get) {
+        return max;
+    }
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("NAMIDB_TEXT_FILTER_MEMBER_MASK_MAX_PROBES")
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok())
+            .unwrap_or(1 << 22)
+    })
+}
+
+/// Test hook: force [`text_member_mask_max_probes`] on the current thread
+/// (`None` restores the environment).
+#[doc(hidden)]
+pub fn set_text_member_mask_max_probes_for_tests(max: Option<usize>) {
+    MASK_PROBES_OVERRIDE.with(|cell| cell.set(max));
+}
+
 /// Test hook: force [`member_prime_enabled`] on the current thread (`None`
 /// restores the environment).
 #[doc(hidden)]

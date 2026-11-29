@@ -2162,13 +2162,18 @@ async fn apply_rows_concurrent(
         while consumed < end {
             let capped = cap.is_some_and(|cap| out.len() >= cap);
             while !capped && started < end && started - consumed < concurrency {
-                window.push_back(execute_inner_with_routing(
-                    subplan,
-                    snapshot,
-                    params,
-                    Some(&rows[started]),
-                    routing,
-                ));
+                // 3.6 c-plan (PCSB-5): the runs share the budget's storage
+                // counter; a streamed wave in one must not release another's.
+                window.push_back(
+                    crate::exec::memory::with_concurrent_siblings(execute_inner_with_routing(
+                        subplan,
+                        snapshot,
+                        params,
+                        Some(&rows[started]),
+                        routing,
+                    ))
+                    .boxed(),
+                );
                 started += 1;
             }
             let Some(sub_rows) = window.next().await else {

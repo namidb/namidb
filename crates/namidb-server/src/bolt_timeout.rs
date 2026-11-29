@@ -9,11 +9,18 @@
 //!   the server's timeout, and can raise it only up to
 //!   `NAMIDB_WRITE_TIMEOUT_MAX` / `NAMIDB_QUERY_TIMEOUT_MAX`. An auto-commit
 //!   RUN gets it per statement (reads, writes, their group ACK and commit
-//!   tail, and each batch of `CALL { … } IN TRANSACTIONS`). BEGIN gets it for
-//!   the whole transaction: its statements run under the transaction's
+//!   tail, and each batch of `CALL { … } IN TRANSACTIONS`). A BEGIN's
+//!   `tx_timeout` below the server's per-statement timeout (the write
+//!   timeout, or the read timeout for a read-mode transaction) becomes the
+//!   whole transaction's budget: its statements run under the transaction's
 //!   deadline, and the session rolls the transaction back (releasing the
-//!   writer) the moment it is spent, idle or not. `NAMIDB_BOLT_TX_TIMEOUT=0`
-//!   ignores the field (3.5.5).
+//!   writer) the moment it is spent, idle or not. A BEGIN `tx_timeout` at or
+//!   above that timeout grants no budget: the transaction keeps the 3.5.5
+//!   limits (each statement its server timeout, the transaction the idle and
+//!   lifetime limits), because a whole-transaction budget capped at a
+//!   per-statement timeout would end, sooner than 3.5.5 did, a transaction
+//!   whose client asked for more time. `NAMIDB_BOLT_TX_TIMEOUT=0` ignores the
+//!   field (3.5.5).
 //! * **Explicit-transaction statements off the runtime.** A statement inside
 //!   an explicit transaction used to execute on the connection's own task.
 //!   That task is also the one that reads the socket, so while a CPU-bound
@@ -149,8 +156,15 @@ impl BoltTimeouts {
 }
 
 /// The budget a BEGIN's `tx_timeout` grants the whole transaction, `None`
-/// when it asked for none: a write transaction is clamped like a write
-/// statement, a read-mode one like a read.
+/// when it asked for none or for at least the server's per-statement timeout
+/// (`write`, or `query` for a read-mode transaction; zero means none).
+///
+/// The budget only ever lowers what the transaction had in 3.5.5: there each
+/// statement got the full per-statement timeout and the transaction lived
+/// until the idle or lifetime limits. Clamping a larger request to the
+/// per-statement timeout and applying it to the whole transaction, think
+/// time included, would roll back sooner a transaction whose client asked
+/// for more time (PCSB-2), so such a request keeps the server's limits.
 pub(crate) fn tx_budget(
     config: &TxConfig,
     read_only: bool,
@@ -158,13 +172,13 @@ pub(crate) fn tx_budget(
     query: Duration,
 ) -> Option<Duration> {
     let ms = requested_ms(config)?;
-    let budget = if read_only {
-        effective_timeout(Some(ms), query, query_timeout_max())
-    } else {
-        effective_timeout(Some(ms), write, write_timeout_max())
-    };
-    note_request(ms, &[budget]);
-    (!budget.is_zero()).then_some(budget)
+    let statement = if read_only { query } else { write };
+    let requested = Duration::from_millis(ms);
+    let lowers = statement.is_zero() || requested < statement;
+    let budget = lowers.then_some(requested);
+    // Without a budget each statement still runs under `statement`.
+    note_request(ms, &[budget.unwrap_or(statement)]);
+    budget
 }
 
 // ─── A stopped write says how far it got ─────────────────────────────────
@@ -299,9 +313,29 @@ mod tests {
             Some(Duration::from_millis(400))
         );
         assert_eq!(
+            tx_budget(&config(Some(5_000)), true, write, query),
+            Some(Duration::from_millis(5_000)),
+            "a read-mode transaction is lowered below the read timeout"
+        );
+        // PCSB-2: a request at or above the per-statement timeout must not
+        // become a whole-transaction budget capped at that timeout (3.5.5
+        // kept such a transaction open across many statements).
+        assert_eq!(
             tx_budget(&config(Some(60_000)), true, write, query),
-            Some(query),
-            "a read-mode transaction is clamped by the read timeout"
+            None,
+            "a read-mode transaction asking for more than the read timeout keeps 3.5.5 limits"
+        );
+        for ms in [30_000, 600_000] {
+            assert_eq!(
+                tx_budget(&config(Some(ms)), false, write, query),
+                None,
+                "BEGIN tx_timeout {ms} ms >= the write timeout grants no budget"
+            );
+        }
+        // A server without a per-statement timeout: any request lowers it.
+        assert_eq!(
+            tx_budget(&config(Some(600_000)), false, Duration::ZERO, query),
+            Some(Duration::from_millis(600_000))
         );
         assert_eq!(
             tx_budget(&config(Some(0)), false, write, query),

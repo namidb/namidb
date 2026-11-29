@@ -19,7 +19,10 @@
 //! sides. The subqueries then run for at most `skip + limit` rows.
 //!
 //! Only a bounded `TopN` moves (a pure `ORDER BY` without `LIMIT` gains
-//! nothing). `NAMIDB_SUBQUERY_LIMIT_PUSHDOWN=0` disables the pass.
+//! nothing). A plan that writes is left alone: a side effect in a
+//! subquery (or anywhere in the query part) runs for every row whatever the
+//! `LIMIT`, and running the subquery for `skip + limit` rows only would drop
+//! the other writes. `NAMIDB_SUBQUERY_LIMIT_PUSHDOWN=0` disables the pass.
 
 use std::collections::BTreeSet;
 
@@ -30,7 +33,7 @@ use crate::plan::logical::{LogicalPlan, RowCount};
 /// Apply the rewrite everywhere in `plan`. Idempotent: a moved `TopN` sits
 /// on the chain's input, which is not a one-row subquery chain.
 pub fn apply_subquery_limit_pushdown(mut plan: LogicalPlan) -> LogicalPlan {
-    if plan_limits::enabled(Switch::SubqueryLimit) {
+    if plan_limits::enabled(Switch::SubqueryLimit) && !plan.contains_write() {
         rewrite(&mut plan);
     }
     plan
@@ -111,11 +114,18 @@ fn movable_depth(plan: &LogicalPlan) -> Option<usize> {
     let mut cursor: &LogicalPlan = input;
     loop {
         match cursor {
-            LogicalPlan::Apply { input, subplan, .. } if one_row(subplan) => {
+            LogicalPlan::Apply { input, subplan, .. }
+                if one_row(subplan) && !subplan.contains_write() =>
+            {
                 introduced.extend(produced_aliases(subplan));
                 cursor = input;
             }
-            LogicalPlan::PatternList { input, alias, .. } => {
+            LogicalPlan::PatternList {
+                input,
+                alias,
+                subplan,
+                ..
+            } if !subplan.contains_write() => {
                 introduced.insert(alias.clone());
                 cursor = input;
             }
@@ -239,6 +249,26 @@ mod tests {
     fn a_pure_order_by_stays() {
         let q = "MATCH (n:A) RETURN n.k AS k, COUNT { MATCH (n)-->() } AS c ORDER BY k";
         assert_eq!(topn_below_apply(&plan_of(q, true), false), Some(false));
+    }
+
+    /// A subquery that writes must run for every outer row: the `LIMIT`
+    /// stays above it (PCSB-1).
+    #[test]
+    fn a_writing_subquery_keeps_the_limit_above_it() {
+        for q in [
+            "MATCH (n:A) CALL { WITH n CREATE (:B {k: n.k}) RETURN count(*) AS c } \
+             RETURN n.k AS k, c LIMIT 5",
+            "MATCH (n:A) CALL { WITH n SET n.done = true RETURN count(*) AS c } \
+             RETURN n.k AS k, c LIMIT 1",
+            "MATCH (n:A) CALL { WITH n MERGE (:B {k: n.k}) RETURN count(*) AS c } \
+             RETURN n.k AS k, c SKIP 1 LIMIT 2",
+            "MATCH (n:A) WITH n, n.k AS k CALL { WITH n CREATE (:B) RETURN count(*) AS c } \
+             RETURN k, c ORDER BY k LIMIT 5",
+            "MATCH (n:A) SET n.seen = true WITH n \
+             RETURN n.k AS k, COUNT { MATCH (n)-->() } AS c LIMIT 5",
+        ] {
+            assert_eq!(topn_below_apply(&plan_of(q, true), false), Some(false), "{q}");
+        }
     }
 
     #[test]

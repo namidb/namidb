@@ -2313,9 +2313,10 @@ impl Backend for ServerBackend {
             .await
     }
 
-    // 3.6 c-bolt: the BEGIN's `tx_timeout` becomes the whole transaction's
-    // budget: its statements run under its deadline, COMMIT refuses once it
-    // has passed, and the session rolls back at it.
+    // 3.6 c-bolt: a BEGIN `tx_timeout` below the per-statement timeout
+    // becomes the whole transaction's budget: its statements run under its
+    // deadline, COMMIT refuses once it has passed, and the session rolls back
+    // at it. A larger one grants no budget (3.5.5 limits; PCSB-2).
     async fn begin_tx_with_config(
         &self,
         db: Option<&str>,

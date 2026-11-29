@@ -576,6 +576,25 @@ tokio::task_local! {
     static BUDGET: Arc<QueryMemoryBudget>;
 }
 
+// 3.6 c-plan (PCSB-5)
+tokio::task_local! {
+    /// Set while a future runs beside sibling futures of the same statement
+    /// in one task (the concurrent correlated-subquery window), which charge
+    /// the same budget's storage counter between its awaits.
+    static CONCURRENT_SIBLINGS: ();
+}
+
+/// Run `fut` marked as running beside sibling futures that share the
+/// statement's budget ([`release_storage_since`] then keeps what storage
+/// reported).
+pub(crate) async fn with_concurrent_siblings<F: Future>(fut: F) -> F::Output {
+    CONCURRENT_SIBLINGS.scope((), fut).await
+}
+
+fn concurrent_siblings() -> bool {
+    CONCURRENT_SIBLINGS.try_with(|_| ()).is_ok()
+}
+
 /// The budget as storage sees it: rows a storage read keeps for the query
 /// are charged as they are decoded, and every cooperative probe consults
 /// the budget (sticky refusals, time-based process probe).
@@ -674,7 +693,16 @@ pub(crate) fn budget_headroom() -> Option<usize> {
 /// dropped by the running operator (a streamed wave's endpoint views), so
 /// they stop counting against the query. What was reported before the mark
 /// stays charged.
+///
+/// Under [`with_concurrent_siblings`] nothing is released: the shared
+/// storage counter then also holds what sibling runs of the same statement
+/// reported since the mark, for views they still hold, and releasing it
+/// would under-count them (PCSB-5). The wave's views stay charged as on the
+/// plain (unstreamed) path until the operator boundary settles them.
 pub(crate) fn release_storage_since(mark: usize) {
+    if concurrent_siblings() {
+        return;
+    }
     let _ = with_budget(|budget| {
         let now = budget.storage_bytes.load(Ordering::Acquire);
         if now > mark {
@@ -730,6 +758,21 @@ pub(crate) fn check_transient(extra: usize) -> Result<(), ExecError> {
         Some(Err(exceeded)) => Err(ExecError::MemoryLimit(exceeded)),
         _ => Ok(()),
     }
+}
+
+// 3.6 c-plan (PCSB-3)
+/// Whether `extra` transient bytes on top of what the query holds fit its
+/// budget and the shared pool (reserving pool chunks as [`check_transient`]
+/// does). Unlike [`check_transient`] a refusal is not recorded: the caller
+/// drops optional state and goes on, so the query must not stop later at a
+/// sticky refusal it never reported. `true` without a budget.
+pub(crate) fn transient_fits(extra: usize) -> bool {
+    with_budget(|budget| {
+        budget
+            .ensure_inner(budget.used_bytes().saturating_add(extra))
+            .is_ok()
+    })
+    .unwrap_or(true)
 }
 
 /// [`check_transient`] for an operator whose working state sits beside rows
@@ -1450,6 +1493,22 @@ pub fn estimate_rows_text_bytes(rows: &[Row]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PCSB-5: a streamed wave under the concurrent apply window must not
+    /// release what sibling runs reported to the shared storage counter.
+    #[tokio::test]
+    async fn a_wave_beside_siblings_keeps_their_storage_charges() {
+        let budget = Arc::new(QueryMemoryBudget::new(1 << 30));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let mark = storage_retained_bytes();
+            assert!(budget.retain_storage(1000), "a sibling's views");
+            with_concurrent_siblings(async { release_storage_since(mark) }).await;
+            assert_eq!(storage_retained_bytes(), mark + 1000);
+            release_storage_since(mark);
+            assert_eq!(storage_retained_bytes(), mark);
+        })
+        .await;
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -262,6 +262,49 @@ mod tests {
         assert!(!auto_parallel(1, || Pressure::Idle));
     }
 
+    /// A leg that spins until its statement's cancel flag is raised.
+    async fn spin_until_cancelled() -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(30) {
+            if namidb_storage::cancel::check().is_err() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+
+    /// PCSB-4: the server runs a read on a thread of its own and cancels it
+    /// by raising its cancel flag when the client goes away
+    /// (`isolate::run_read_isolated`), not by dropping the blocked future.
+    /// That flag reaches both parallel legs, so both stop at once.
+    #[test]
+    fn a_raised_cancel_flag_stops_both_parallel_legs() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let raiser = {
+            let flag = Arc::clone(&flag);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                flag.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = std::time::Instant::now();
+        let (first, second) = runtime.block_on(async move {
+            tokio::spawn(namidb_storage::cancel::with_cancel_flag(flag, async {
+                run_pair(spin_until_cancelled(), || spin_until_cancelled())
+            }))
+            .await
+            .unwrap()
+        });
+        raiser.join().unwrap();
+        assert!(first && second, "both legs saw the cancel");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
     #[test]
     fn off_and_a_current_thread_runtime_keep_the_legs_sequential() {
         let runtime = tokio::runtime::Builder::new_current_thread()

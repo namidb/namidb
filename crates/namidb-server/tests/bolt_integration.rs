@@ -2488,6 +2488,40 @@ async fn bolt_begin_tx_timeout_expires_the_transaction_and_releases_the_writer()
     task.abort();
 }
 
+/// PCSB-2: a BEGIN asking for a `tx_timeout` above the server's write
+/// timeout must not get a whole-transaction budget capped at that timeout.
+/// 3.5.5 ignored the field, so each statement got the write timeout and a
+/// transaction that runs longer than it in all (think time included)
+/// committed; it still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bolt_begin_tx_timeout_above_the_write_timeout_keeps_the_transaction_open() {
+    // Server read/write timeout 600 ms, no idle limit.
+    let (bolt_addr, task) = boot_bolt_full(
+        "bolt-c-begin-long",
+        Duration::ZERO,
+        Duration::from_millis(600),
+    )
+    .await;
+    let mut a = TcpStream::connect(bolt_addr).await.expect("connect a");
+    handshake(&mut a).await;
+    hello_and_logon(&mut a, "test-token").await;
+    let begin = Value::Struct {
+        tag: struct_tag::BEGIN,
+        fields: vec![Value::Map(tx_timeout_extra(600_000))],
+    };
+    send_msg(&mut a, &pack(&begin)).await;
+    assert!(matches!(recv_msg(&mut a).await, Response::Success(_)));
+    for i in 0..3 {
+        pull_all(&mut a, &format!("CREATE (:Person {{name: 'Long{i}'}})")).await;
+        // Think time: the transaction outlives the per-statement timeout.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    commit(&mut a).await;
+    assert_eq!(count_label(&mut a, "Person").await, 3);
+    goodbye(&mut a).await;
+    task.abort();
+}
+
 /// A CPU-bound statement inside an explicit transaction no longer keeps the
 /// connection from seeing a RESET: the statement stops at once, the
 /// transaction is rolled back and the writer is free for the next client.
