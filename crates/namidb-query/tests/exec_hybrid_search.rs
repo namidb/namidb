@@ -525,6 +525,9 @@ mod indexed_sparse_filter {
             let previous_selective = std::env::var(SELECTIVE_CAP_ENV).ok();
             std::env::set_var(CAP_ENV, value.to_string());
             std::env::set_var(SELECTIVE_CAP_ENV, selective.to_string());
+            // 3.6 c-v2: the member mask would answer these filters before
+            // any widening round; the tests that want it turn it back on.
+            namidb_storage::search_tiers::set_text_member_mask_for_tests(Some(false));
             Self {
                 previous,
                 previous_selective,
@@ -539,6 +542,7 @@ mod indexed_sparse_filter {
 
     impl Drop for CapEnvGuard {
         fn drop(&mut self) {
+            namidb_storage::search_tiers::set_text_member_mask_for_tests(None);
             match &self.previous {
                 Some(value) => std::env::set_var(CAP_ENV, value),
                 None => std::env::remove_var(CAP_ENV),
@@ -1066,6 +1070,175 @@ mod indexed_sparse_filter {
         );
     }
 
+    fn member_mask_cypher(k: usize) -> String {
+        format!(
+            "CALL search.hybrid({{ label: 'Doc', query_text: 'alpha', \
+             text_property: 'body', k: {k}, k_sparse: {k}, \
+             filter: {{ rank: 7 }} }}) \
+             YIELD node, score RETURN node.title AS title, score"
+        )
+    }
+
+    /// `member_mask_cypher(k)` with the member mask switched on. This
+    /// fixture's text index is not an FT4-only Search-LSM generation (see
+    /// the test), so the mask must decline, counted, and leave the widening
+    /// routes to answer.
+    async fn mask_on(writer: &WriterSession, k: usize) -> Vec<namidb_query::Row> {
+        use namidb_query::exec::vector_routes::{thread_counts, TextFallback};
+        use namidb_storage::search_tiers;
+        search_tiers::set_text_member_mask_for_tests(Some(true));
+        let before = thread_counts();
+        let served_before = search_tiers::thread_counts().1;
+        let declined_before = search_tiers::counters().text_member_mask_declined;
+        let rows = run(writer, &member_mask_cypher(k), vec![]).await;
+        let took = thread_counts().since(&before);
+        search_tiers::set_text_member_mask_for_tests(Some(false));
+        assert_eq!(took.text_fallback(TextFallback::MemberMask), 0, "{took:?}");
+        assert_eq!(search_tiers::thread_counts().1, served_before);
+        assert!(search_tiers::counters().text_member_mask_declined > declined_before);
+        rows
+    }
+
+    /// The same search with the member mask off (the widening routes).
+    async fn widened(writer: &WriterSession, k: usize) -> Vec<namidb_query::Row> {
+        run(writer, &member_mask_cypher(k), vec![]).await
+    }
+
+    /// Title and score of every row, in order.
+    fn title_scores(rows: &[namidb_query::Row]) -> Vec<(String, f64)> {
+        rows.iter()
+            .map(|row| {
+                let title = match row.get("title") {
+                    Some(RuntimeValue::String(title)) => title.clone(),
+                    other => panic!("title: {other:?}"),
+                };
+                let score = match row.get("score") {
+                    Some(RuntimeValue::Float(score)) => *score,
+                    other => panic!("score: {other:?}"),
+                };
+                (title, score)
+            })
+            .collect()
+    }
+
+    /// 3.6 c-v2 (E): on a generation the member mask cannot serve, the
+    /// switch on changes nothing: the rows and scores equal the widening
+    /// routes' (uncapped, capped with member scoring, capped with the exact
+    /// scan), also after unflushed writes add, remove and re-score members.
+    /// (FT4 generations, which it serves, are covered against the flat
+    /// oracle in `search_fresh_merge_parity`.)
+    #[tokio::test]
+    async fn hybrid_filtered_bm25_member_mask_declines_without_changing_rows() {
+        use namidb_query::exec::vector_routes::{all_but, set_switches_for_tests, Switch};
+        let cap = CapEnvGuard::with_selective(64, 0);
+        let mut docs = other_docs(16);
+        docs.extend([
+            (
+                "eligible-a".into(),
+                "acme".into(),
+                "alpha a1 a2 a3 a4 a5".into(),
+            ),
+            (
+                "eligible-b".into(),
+                "acme".into(),
+                "alpha b1 b2 b3 b4 b5 b6 b7".into(),
+            ),
+            (
+                "eligible-c".into(),
+                "acme".into(),
+                "alpha c1 c2 c3 c4 c5 c6 c7 c8 c9".into(),
+            ),
+            ("eligible-d".into(), "acme".into(), "beta d1".into()),
+        ]);
+        let borrowed = borrowed_docs(&docs);
+        let (mut writer, ids, _probe) = indexed_corpus("hybrid-ft-member-mask", &borrowed).await;
+        let ft4_only = writer
+            .snapshot()
+            .manifest()
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.index_name == INDEX_NAME)
+            .is_some_and(|state| {
+                state.segments.iter().all(|segment| {
+                    segment.format == namidb_storage::search_lsm::SearchSegmentFormat::TextV4
+                })
+            });
+        assert!(!ft4_only, "this fixture covers the declining path");
+        for k in [1usize, 2, 3, 4, 10] {
+            cap.update(64);
+            let uncapped = widened(&writer, k).await;
+            cap.update(8);
+            let scored = widened(&writer, k).await;
+            set_switches_for_tests(Some(all_but(&[Switch::TextMemberScore])));
+            let scanned = widened(&writer, k).await;
+            set_switches_for_tests(None);
+            let mask = mask_on(&writer, k).await;
+            assert_eq!(title_scores(&mask), title_scores(&uncapped), "k={k}");
+            assert_eq!(title_scores(&mask), title_scores(&scored), "k={k}");
+            assert_eq!(title_scores(&mask), title_scores(&scanned), "k={k}");
+        }
+        assert_eq!(
+            titles(&mask_on(&writer, 3).await),
+            ["eligible-a", "eligible-b", "eligible-c"]
+        );
+
+        // Unflushed writes: a new member, a document that becomes one, a
+        // member that leaves, a member whose text changes.
+        let upsert =
+            |writer: &mut WriterSession, id: NodeId, title: &str, rank: i64, body: &str| {
+                let mut properties = BTreeMap::new();
+                properties.insert("title".into(), CoreValue::Str(title.into()));
+                properties.insert("tenant".into(), CoreValue::Str("acme".into()));
+                properties.insert("rank".into(), CoreValue::I64(rank));
+                properties.insert("body".into(), CoreValue::Str(body.into()));
+                writer
+                    .upsert_node(
+                        "Doc",
+                        id,
+                        &NodeWriteRecord {
+                            properties,
+                            schema_version: 1,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            };
+        upsert(&mut writer, NodeId::new(), "fresh-e", 7, "alpha e1 e2");
+        upsert(
+            &mut writer,
+            ids["other-03"],
+            "other-03",
+            7,
+            "alpha alpha alpha alpha",
+        );
+        upsert(
+            &mut writer,
+            ids["eligible-a"],
+            "eligible-a",
+            0,
+            "alpha a1 a2 a3 a4 a5",
+        );
+        upsert(
+            &mut writer,
+            ids["eligible-d"],
+            "eligible-d",
+            7,
+            "alpha alpha d1",
+        );
+        cap.update(64);
+        for k in [1usize, 2, 3, 5, 10] {
+            let uncapped = widened(&writer, k).await;
+            let mask = mask_on(&writer, k).await;
+            assert_eq!(title_scores(&mask), title_scores(&uncapped), "fresh k={k}");
+        }
+        let top = titles(&mask_on(&writer, 10).await);
+        assert!(top.contains(&"fresh-e".to_string()), "{top:?}");
+        assert!(top.contains(&"other-03".to_string()), "{top:?}");
+        assert!(!top.contains(&"eligible-a".to_string()), "{top:?}");
+        assert_eq!(top.len(), 5, "{top:?}");
+    }
+
     /// The member-scored route has an absolute bound: a member set larger
     /// than `NAMIDB_TEXT_FILTER_MEMBER_SCORE_MAX_IDS` (point lookups of whole
     /// nodes) keeps the two-pass scan, with the same rows.
@@ -1573,4 +1746,67 @@ async fn hybrid_hydrates_the_fused_ranking_of_its_legs() {
         assert_eq!(ids_scores(&rows), expected, "depth {depth}");
         assert_eq!(titles(&rows).len(), k, "every fused hit is hydrated");
     }
+}
+
+/// 3.6 c-v2 (F): the hybrid legs on two threads return exactly the rows of
+/// the sequential legs, with and without a filter and for both fusions;
+/// `NAMIDB_HYBRID_PARALLEL_LEGS=0` (here the thread switch) keeps them
+/// sequential and a one-leg search never takes a second thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_parallel_legs_return_the_sequential_rows() {
+    use namidb_query::exec::parallel_legs::{set_mode_for_tests, thread_parallel_runs, LegsMode};
+    let w = seed("hybrid-parallel-legs").await;
+    let both = [
+        "CALL search.hybrid({ label: 'Doc', query_text: 'quantum pasta', \
+         text_property: 'body', vector_property: 'embedding', query_vector: $q, k: 3 }) \
+         YIELD node, score RETURN node.title AS title, score",
+        "CALL search.hybrid({ label: 'Doc', query_text: 'quantum', \
+         text_property: 'body', vector_property: 'embedding', query_vector: $q, k: 2, \
+         alpha: 0.3 }) YIELD node, score RETURN node.title AS title, score",
+        "CALL search.hybrid({ label: 'Doc', query_text: 'pasta', \
+         text_property: 'body', vector_property: 'embedding', query_vector: $q, k: 3, \
+         filter: { title: 'gamma' } }) YIELD node, score RETURN node.title AS title, score",
+    ];
+    let rows = |rows: &[namidb_query::Row]| -> Vec<(String, u64)> {
+        rows.iter()
+            .map(|row| {
+                let title = match row.get("title") {
+                    Some(RuntimeValue::String(title)) => title.clone(),
+                    other => panic!("title: {other:?}"),
+                };
+                let score = match row.get("score") {
+                    Some(RuntimeValue::Float(score)) => score.to_bits(),
+                    other => panic!("score: {other:?}"),
+                };
+                (title, score)
+            })
+            .collect()
+    };
+    for cypher in both {
+        for q in [vec![1.0, 0.0, 0.0], vec![0.2, 0.9, 0.1]] {
+            set_mode_for_tests(Some(LegsMode::Off));
+            let before = thread_parallel_runs();
+            let sequential = run(&w, cypher, q.clone()).await;
+            assert_eq!(thread_parallel_runs(), before, "{cypher}");
+            set_mode_for_tests(Some(LegsMode::On));
+            let parallel = run(&w, cypher, q.clone()).await;
+            assert_eq!(thread_parallel_runs(), before + 1, "{cypher}");
+            set_mode_for_tests(None);
+            assert!(!sequential.is_empty(), "{cypher}");
+            assert_eq!(rows(&parallel), rows(&sequential), "{cypher}");
+        }
+    }
+    // One leg: nothing to overlap.
+    set_mode_for_tests(Some(LegsMode::On));
+    let before = thread_parallel_runs();
+    let dense_only = run(
+        &w,
+        "CALL search.hybrid({ label: 'Doc', vector_property: 'embedding', query_vector: $q, \
+         k: 2 }) YIELD node, score RETURN node.title AS title, score",
+        vec![1.0, 0.0, 0.0],
+    )
+    .await;
+    set_mode_for_tests(None);
+    assert_eq!(thread_parallel_runs(), before);
+    assert_eq!(titles(&dense_only), ["alpha", "gamma"]);
 }

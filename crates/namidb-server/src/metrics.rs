@@ -1402,6 +1402,8 @@ impl Metrics {
         render_plan_limits(&mut out);
         // 3.6 c-cold
         render_c_cold(&mut out);
+        // 3.6 c-v2
+        render_search_tiers_c_v2(&mut out);
         out
     }
 }
@@ -3909,5 +3911,94 @@ fn render_c_cold(out: &mut String) {
     let _ = writeln!(
         out,
         "namidb_memory_reclaim_passes_total{{outcome=\"cleared\"}} {cleared}"
+    );
+}
+
+// 3.6 c-v2
+/// Parallel hybrid legs, member-scan code priming, re-rank read coalescing
+/// and the full-text member mask.
+fn render_search_tiers_c_v2(out: &mut String) {
+    use std::fmt::Write as _;
+    let legs = namidb_query::exec::parallel_legs::counters();
+    let tiers = namidb_storage::search_tiers::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_hybrid_legs_total Two-leg search.hybrid statements by how their legs ran \
+         (parallel: the sparse leg on a second thread; spawn_failed: chosen but run inline)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_hybrid_legs_total counter");
+    for (mode, value) in [
+        ("parallel", legs.parallel),
+        ("sequential", legs.sequential),
+        ("spawn_failed", legs.spawn_failed),
+    ] {
+        let _ = writeln!(out, "namidb_hybrid_legs_total{{mode=\"{mode}\"}} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_vector_member_prime_total Member-search rounds by whether they primed \
+         their code-tier blocks into the range cache first."
+    );
+    let _ = writeln!(out, "# TYPE namidb_vector_member_prime_total counter");
+    for (outcome, value) in [
+        ("primed", tiers.member_prime_rounds),
+        ("over_budget", tiers.member_prime_over_budget),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_vector_member_prime_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_vector_member_prime_bytes_total Code-tier bytes primed by member searches \
+         (cache hits included)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_vector_member_prime_bytes_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_vector_member_prime_bytes_total {}",
+        tiers.member_prime_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_vector_rerank_coalesced_total Exact re-ranks that saved a dependent read \
+         round (single_wave: every candidate in one read; unsplit: no wave smaller than a step)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_vector_rerank_coalesced_total counter");
+    for (kind, value) in [
+        ("single_wave", tiers.rerank_single_wave),
+        ("unsplit", tiers.rerank_unsplit),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_vector_rerank_coalesced_total{{kind=\"{kind}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_member_mask_total Filtered full-text rankings restricted to the \
+         filter's members inside the postings, by outcome."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_member_mask_total counter");
+    for (outcome, value) in [
+        ("served", tiers.text_member_mask_served),
+        ("declined", tiers.text_member_mask_declined),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_member_mask_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_member_mask_members_total Members the served member-mask rankings \
+         were restricted to."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_member_mask_members_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_text_member_mask_members_total {}",
+        tiers.text_member_mask_members
     );
 }

@@ -79,6 +79,12 @@ pub mod row_route;
 // 3.6 v1
 #[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub mod vector_telemetry;
+// 3.6 c-v2
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "text-index")),
+    allow(dead_code)
+)]
+pub mod search_tiers;
 // 3.6 t2
 #[cfg_attr(
     not(any(feature = "vector-index", feature = "text-index")),

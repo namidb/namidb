@@ -2240,6 +2240,11 @@ impl PinnedObjectRangeSource {
         })
     }
 
+    /// Whether reads of this object go through a range cache (3.6 c-v2).
+    pub fn caches_ranges(&self) -> bool {
+        self.range_cache.is_some()
+    }
+
     pub fn metadata(&self) -> &ObjectMeta {
         &self.meta
     }

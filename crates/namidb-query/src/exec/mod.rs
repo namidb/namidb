@@ -26,6 +26,8 @@ pub(crate) mod early_refusal;
 pub(crate) mod expand_scan;
 pub mod in_sets;
 pub mod plan_limits;
+// 3.6 c-v2
+pub mod parallel_legs;
 // 3.6 fpl
 pub(crate) mod correlated_probe;
 pub mod plan_routes;

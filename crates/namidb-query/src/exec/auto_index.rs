@@ -57,6 +57,12 @@ pub async fn with_auto_index_hints<F: Future>(hints: AutoIndexHints, fut: F) -> 
     HINTS.scope(hints, fut).await
 }
 
+/// The hint sink in scope, if any (3.6 c-v2: re-scoped onto a hybrid
+/// search's second leg thread).
+pub(crate) fn current_hints() -> Option<AutoIndexHints> {
+    HINTS.try_with(Clone::clone).ok()
+}
+
 /// Note that `property` of `label` was filtered by a scan. Ignored when no
 /// sink is in scope or when an index or unique constraint already covers it.
 pub(crate) fn note_unindexed(snapshot: &Snapshot<'_>, label: &str, property: &str) {

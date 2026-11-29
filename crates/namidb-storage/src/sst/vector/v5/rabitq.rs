@@ -1690,6 +1690,14 @@ impl VectorV5Reader {
         // half of what it probed improves the set too little to matter).
         let mut page_improved: Vec<u32> = Vec::new();
         loop {
+            // 3.6 c-v2: a member search reads the code and id blocks of every
+            // page it probes; a wide round fetches them with a few span reads
+            // into the range cache first (cache hits cost nothing), so the
+            // batches below find them resident.
+            if members.is_some() {
+                self.prime_member_round(index, &leaf_order[fetched..target], filtered)
+                    .await?;
+            }
             for batch in leaf_order[fetched..target].chunks(plan.code_batch_pages.max(1)) {
                 // One probe per batch: a query past its deadline (or
                 // cancelled) stops before its next read, not after the
@@ -1925,10 +1933,22 @@ impl VectorV5Reader {
         uncut: bool,
     ) -> Result<usize, Error> {
         let step = (k / 2).max(RERANK_WAVE_STEP_MIN);
-        let mut wave = if k <= RERANK_SMALL_K {
+        let split = k.saturating_add(step).min(rerank_k);
+        // 3.6 c-v2: a split that would leave less than one step for the
+        // next wave saves fewer rows than a wave reads, and costs a
+        // dependent read round almost always (the rows it defers are the
+        // next-best estimates): take the whole pool at once.
+        let unsplit = k > RERANK_SMALL_K
+            && split < rerank_k
+            && rerank_k - split < step
+            && crate::search_tiers::rerank_coalesce_enabled();
+        if unsplit {
+            crate::search_tiers::record_rerank_unsplit();
+        }
+        let mut wave = if k <= RERANK_SMALL_K || unsplit {
             rerank_k
         } else {
-            k.saturating_add(step).min(rerank_k)
+            split
         }
         .max(k);
         let budget = k
@@ -2081,9 +2101,6 @@ impl VectorV5Reader {
         let allowance = page_peak
             .saturating_mul(exact_batch_pages.max(1))
             .saturating_sub(page_peak);
-        // Pipelined, the wave being read and the wave being scored are
-        // resident together.
-        let budget = if legacy { allowance } else { allowance / 2 };
         let mut pages = Vec::with_capacity(groups.len());
         for &(page, start, end) in &groups {
             let exact = &self.footer.pages[page as usize].exact;
@@ -2139,6 +2156,24 @@ impl VectorV5Reader {
                 cost,
             });
         }
+        // Pipelined, the wave being read and the wave being scored are
+        // resident together. 3.6 c-v2: when every page fits the allowance
+        // at once there is nothing to overlap, and one wave (one read
+        // round) holds no more than two pipelined half-waves would.
+        let total_cost = pages.iter().map(|page| page.cost).sum::<usize>();
+        let single = !legacy
+            && pages.len() <= MAX_RERANK_WAVE_PAGES
+            && total_cost > allowance / 2
+            && total_cost <= allowance
+            && crate::search_tiers::rerank_coalesce_enabled();
+        if single {
+            crate::search_tiers::record_rerank_single_wave();
+        }
+        let budget = if legacy || single {
+            allowance
+        } else {
+            allowance / 2
+        };
         let mut waves: Vec<Range<usize>> = Vec::new();
         let mut wave_start = 0usize;
         let mut wave_cost = 0usize;
@@ -2410,6 +2445,85 @@ impl VectorV5Reader {
 /// Blocks per `prime_blocks` call while prefetching the resident tier: one
 /// call covers a few 8 MiB spans, which bounds the bytes held at once.
 const PREFETCH_BLOCKS_PER_CALL: usize = 2048;
+
+/// Priming calls running at once, process-wide (3.6 c-v2): a round that
+/// finds none free reads its blocks the ordinary way, so priming never
+/// waits and never holds more than a few spans per call.
+static MEMBER_PRIME_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+impl VectorV5Reader {
+    /// Prime the code, id (and filter) blocks of `pages`, the pages one
+    /// round of a member search is about to score, into the source's range
+    /// cache with a few large span reads (3.6 c-v2, member-scan code tier
+    /// warming). Blocks already cached cost no request. Nothing is read when
+    /// the round is short, when the source does not cache, when the blocks
+    /// exceed the share of the cache the source allows
+    /// ([`VectorV5RangeSource::prime_budget_bytes`], half the RAM budget as
+    /// for the open-time warm-up), or when two other rounds are priming:
+    /// the round then reads its blocks per batch as before. Results never
+    /// depend on it: the batches read the same blocks either way.
+    async fn prime_member_round(
+        &self,
+        index: &RabitqIndex,
+        pages: &[u32],
+        filtered: bool,
+    ) -> Result<(), Error> {
+        if pages.len() < crate::search_tiers::MEMBER_PRIME_MIN_PAGES
+            || !crate::search_tiers::member_prime_enabled()
+        {
+            return Ok(());
+        }
+        let budget = self.source.prime_budget_bytes();
+        if budget == 0 {
+            return Ok(());
+        }
+        let mut blocks: Vec<Range<u64>> = Vec::with_capacity(pages.len() * 3);
+        for &page in pages {
+            let Some(entry) = index.directory.pages.get(page as usize) else {
+                return Err(Error::invariant("vector v5 rabitq page out of range"));
+            };
+            blocks.push(entry.codes.range());
+            blocks.push(entry.ids.range());
+            if filtered && entry.filters.len > 0 {
+                blocks.push(entry.filters.range());
+            }
+        }
+        let total: u64 = blocks.iter().map(|block| block.end - block.start).sum();
+        if total > budget {
+            crate::search_tiers::record_member_prime_over_budget();
+            return Ok(());
+        }
+        let Ok(_permit) = MEMBER_PRIME_PERMITS.try_acquire() else {
+            return Ok(());
+        };
+        blocks.sort_by_key(|block| block.start);
+        blocks.dedup();
+        let mut start = 0usize;
+        while start < blocks.len() {
+            crate::cancel::check()?;
+            let mut end = start;
+            let mut bytes = 0u64;
+            while end < blocks.len()
+                && (end == start
+                    || bytes + (blocks[end].end - blocks[end].start)
+                        <= crate::search_tiers::MEMBER_PRIME_CALL_BYTES)
+            {
+                bytes += blocks[end].end - blocks[end].start;
+                end += 1;
+            }
+            let primed = self.source.prime_blocks(&blocks[start..end]).await?;
+            if primed.len() != end - start {
+                return Err(Error::invariant(
+                    "vector v5 range source returned wrong primed block count",
+                ));
+            }
+            drop(primed);
+            start = end;
+        }
+        crate::search_tiers::record_member_prime(total);
+        Ok(())
+    }
+}
 
 /// Outcome of [`VectorV5Reader::prefetch_resident_codes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4263,5 +4377,267 @@ mod tests {
             assert_eq!(seen[0], seen[2]);
             assert_eq!(seen[0].0.len(), 10);
         }
+    }
+
+    /// A source with a block cache (3.6 c-v2 tests): `prime_blocks` is one
+    /// request per call and keeps every block; `read_blocks` serves cached
+    /// blocks free and counts one request per missing block; `read_small`
+    /// and `read_ranges` (the re-rank's row and page reads) count one read
+    /// round per call.
+    #[derive(Debug)]
+    struct BlockCacheSource {
+        body: Bytes,
+        budget: u64,
+        cache: std::sync::Mutex<std::collections::HashMap<(u64, u64), Bytes>>,
+        block_requests: std::sync::atomic::AtomicU64,
+        prime_requests: std::sync::atomic::AtomicU64,
+        small_rounds: std::sync::atomic::AtomicU64,
+    }
+
+    impl BlockCacheSource {
+        fn new(body: Bytes, budget: u64) -> Self {
+            Self {
+                body,
+                budget,
+                cache: Default::default(),
+                block_requests: Default::default(),
+                prime_requests: Default::default(),
+                small_rounds: Default::default(),
+            }
+        }
+
+        fn slice(&self, range: &Range<u64>) -> Bytes {
+            self.body.slice(range.start as usize..range.end as usize)
+        }
+
+        fn clear(&self) {
+            self.cache.lock().unwrap().clear();
+            for counter in [
+                &self.block_requests,
+                &self.prime_requests,
+                &self.small_rounds,
+            ] {
+                counter.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        fn counts(&self) -> (u64, u64, u64) {
+            use std::sync::atomic::Ordering::Relaxed;
+            (
+                self.block_requests.load(Relaxed),
+                self.prime_requests.load(Relaxed),
+                self.small_rounds.load(Relaxed),
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorV5RangeSource for BlockCacheSource {
+        async fn read_range(&self, range: Range<u64>) -> Result<Bytes, Error> {
+            Ok(self.slice(&range))
+        }
+
+        async fn read_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            let cache = self.cache.lock().unwrap();
+            Ok(ranges
+                .iter()
+                .map(|range| match cache.get(&(range.start, range.end)) {
+                    Some(block) => block.clone(),
+                    None => {
+                        self.block_requests
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.slice(range)
+                    }
+                })
+                .collect())
+        }
+
+        async fn read_small(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            self.small_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ranges.iter().map(|range| self.slice(range)).collect())
+        }
+
+        async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            self.small_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ranges.iter().map(|range| self.slice(range)).collect())
+        }
+
+        async fn prime_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            self.prime_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut cache = self.cache.lock().unwrap();
+            Ok(ranges
+                .iter()
+                .map(|range| {
+                    let block = self.slice(range);
+                    cache.insert((range.start, range.end), block.clone());
+                    block
+                })
+                .collect())
+        }
+
+        fn prime_budget_bytes(&self) -> u64 {
+            self.budget
+        }
+    }
+
+    /// 3.6 c-v2 (G): a member scan over a caching source primes each wide
+    /// round's code and id blocks with span reads instead of one request
+    /// per block, with the same hits; with the switch off, a source that
+    /// does not cache, or blocks over the budget, it reads as before.
+    #[tokio::test]
+    async fn member_scan_priming_saves_block_requests_with_identical_hits() {
+        let members = clustered(12_000, 32, 24, 47);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let source = Arc::new(BlockCacheSource::new(body.clone(), u64::MAX));
+        let reader = VectorV5Reader::open(source.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        assert!(reader.has_rabitq());
+        assert!(reader.page_count() >= 2 * crate::search_tiers::MEMBER_PRIME_MIN_PAGES);
+        // Every fourth row is a member: every page holds some.
+        let admitted: HashSet<[u8; 16]> = members.iter().step_by(4).map(|(id, _)| *id).collect();
+        let admit = |id: &[u8; 16]| admitted.contains(id);
+        for (_, query) in members.iter().step_by(3_001).take(3) {
+            for k in [1usize, 10, 100] {
+                let run = |prime: bool| {
+                    let (reader, source) = (&reader, &source);
+                    async move {
+                        source.clear();
+                        crate::search_tiers::set_member_prime_for_tests(Some(prime));
+                        let before = crate::search_tiers::thread_counts().0;
+                        let result = reader
+                            .search_members(query, k, 8, &admit)
+                            .await
+                            .unwrap()
+                            .expect("rabitq section");
+                        let rounds = crate::search_tiers::thread_counts().0 - before;
+                        crate::search_tiers::set_member_prime_for_tests(None);
+                        (result, source.counts(), rounds)
+                    }
+                };
+                let (plain, (plain_blocks, plain_primes, _), plain_rounds) = run(false).await;
+                let (primed, (primed_blocks, primed_primes, _), rounds) = run(true).await;
+                assert_eq!(primed.hits, plain.hits, "k={k}");
+                assert_eq!(primed.reranked_rows, plain.reranked_rows, "k={k}");
+                assert_eq!(primed.probed_pages, plain.probed_pages, "k={k}");
+                assert_eq!((plain_primes, plain_rounds), (0, 0));
+                assert!(rounds >= 1, "k={k}: a full member scan is one wide round");
+                assert_eq!(primed_blocks, 0, "k={k}: every block was primed");
+                assert!(
+                    primed_primes * 16 <= plain_blocks,
+                    "k={k}: {primed_primes} priming requests vs {plain_blocks} block requests"
+                );
+                let truth = exact_top(&reader, query, k, admit).await;
+                assert_eq!(
+                    primed.hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    truth.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    "k={k}: the member scan stays exact"
+                );
+            }
+        }
+
+        // A budget below the round's blocks: no priming, counted.
+        let tight = Arc::new(BlockCacheSource::new(body.clone(), 1024));
+        let reader = VectorV5Reader::open(tight.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        let over_before = crate::search_tiers::counters().member_prime_over_budget;
+        let query = &members[11].1;
+        let result = reader
+            .search_members(query, 10, 8, &admit)
+            .await
+            .unwrap()
+            .unwrap();
+        let (blocks, primes, _) = tight.counts();
+        assert_eq!(primes, 0);
+        assert!(blocks > 0);
+        assert!(crate::search_tiers::counters().member_prime_over_budget > over_before);
+        assert_eq!(
+            result.hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            exact_top(&reader, query, 10, admit)
+                .await
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 3.6 c-v2 (ab-08/ab-09): at a mid `k` (above the small-`k` first
+    /// wave, below one step past it) the re-rank reads its whole pool in
+    /// one wave instead of splitting off a second dependent one; the hits
+    /// equal the split re-rank's, in no more read rounds.
+    #[tokio::test]
+    async fn mid_k_rerank_coalesces_its_waves_with_identical_hits() {
+        let members = clustered(12_000, 32, 24, 53);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let source = Arc::new(BlockCacheSource::new(body.clone(), 0));
+        let reader = VectorV5Reader::open(source.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        let options = all_pages(&reader, 8);
+        let mut fewer_rounds = 0usize;
+        let mut seen = Vec::new();
+        let unsplit_before = crate::search_tiers::counters().rerank_unsplit;
+        let single_before = crate::search_tiers::counters().rerank_single_wave;
+        for k in [20usize, 129, 160, 200] {
+            for (_, query) in members.iter().step_by(2_003).take(4) {
+                let run = |coalesce: bool| {
+                    let (reader, source) = (&reader, &source);
+                    async move {
+                        source.clear();
+                        crate::search_tiers::set_rerank_coalesce_for_tests(Some(coalesce));
+                        let result = reader
+                            .search_filter_groups(query, k, options, &[])
+                            .await
+                            .unwrap();
+                        crate::search_tiers::set_rerank_coalesce_for_tests(None);
+                        (result, source.counts().2)
+                    }
+                };
+                let (split, split_rounds) = run(false).await;
+                let (whole, whole_rounds) = run(true).await;
+                assert_eq!(whole.hits, split.hits, "k={k}");
+                assert!(
+                    whole_rounds <= split_rounds,
+                    "k={k}: {whole_rounds} read rounds coalesced vs {split_rounds}"
+                );
+                if whole_rounds < split_rounds {
+                    fewer_rounds += 1;
+                }
+                seen.push((
+                    k,
+                    split_rounds,
+                    whole_rounds,
+                    split.reranked_rows,
+                    whole.reranked_rows,
+                ));
+                if k <= RERANK_SMALL_K {
+                    assert_eq!(whole.reranked_rows, split.reranked_rows, "k={k}");
+                }
+            }
+        }
+        let counters = crate::search_tiers::counters();
+        eprintln!(
+            "rounds (k, split, whole, split rows, whole rows): {seen:?}; unsplit {} single {}",
+            counters.rerank_unsplit - unsplit_before,
+            counters.rerank_single_wave - single_before
+        );
+        assert!(
+            fewer_rounds > 0,
+            "coalescing must save a read round: {seen:?}"
+        );
     }
 }

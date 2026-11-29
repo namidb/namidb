@@ -365,7 +365,33 @@ struct DocRecord {
     doc_len: u32,
 }
 
-#[derive(Debug)]
+/// Members probed per version-table batch while building a
+/// [`TextV4MemberMask`].
+const MEMBER_MASK_PROBE_BATCH: usize = 65_536;
+
+/// The documents of one FT4 segment that belong to a caller's member set
+/// (see [`TextV4Reader::member_mask`]): sparse ordinals or a bitmap,
+/// whichever is smaller.
+#[derive(Debug, Clone)]
+pub struct TextV4MemberMask {
+    mask: QueryMask,
+    row_count: u64,
+    members_found: usize,
+}
+
+impl TextV4MemberMask {
+    /// Members this segment holds live.
+    pub fn members_found(&self) -> usize {
+        self.members_found
+    }
+
+    /// Bytes the mask keeps resident.
+    pub fn resident_bytes(&self) -> usize {
+        self.mask.resident_bytes()
+    }
+}
+
+#[derive(Debug, Clone)]
 enum QueryMask {
     Sparse(Vec<u64>),
     Dense(Vec<u8>),
@@ -1711,6 +1737,20 @@ impl TextV4Reader {
         bound: TextResultBound,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_exact_masked(query, global, bound, groups, None)
+            .await
+    }
+
+    /// [`Self::search_query_exact_bounded`] restricted to the documents of
+    /// `members` (3.6 c-v2), when given.
+    async fn search_query_exact_masked(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<TextV4SearchResult> {
         let k = bound.retained();
         let fail_above = bound.fail_above();
         if k == 0 || query.is_empty() || self.footer.doc_table.row_count == 0 {
@@ -1767,6 +1807,7 @@ impl TextV4Reader {
             .await?;
         let (allowed, applied_filter_groups, filter_peak_bytes) =
             self.load_filter_mask(groups).await?;
+        let allowed = self.restrict_to_members(allowed, members)?;
         let n_docs = usize::try_from(global.document_count)
             .map_err(|_| Error::invariant("global BM25 document count does not fit usize"))?;
         let corpus_avg_len = avg_len(global.total_document_len, n_docs);
@@ -2049,6 +2090,21 @@ impl TextV4Reader {
         bound: TextResultBound,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_base_block_max_members(query, global, bound, groups, None)
+            .await
+    }
+
+    /// [`Self::search_query_base_block_max_bounded`] restricted to the
+    /// documents of `members` (3.6 c-v2): the exact top-k among them, with
+    /// the same scores, from the same postings.
+    pub async fn search_query_base_block_max_members(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<TextV4SearchResult> {
         if !self.is_authoritative_base_for(global) {
             return self
                 .search_query_exact_with_block_max_fallback(
@@ -2056,11 +2112,12 @@ impl TextV4Reader {
                     global,
                     bound,
                     groups,
+                    members,
                     "non_authoritative_base",
                 )
                 .await;
         }
-        self.search_query_segment_block_max_bounded(query, global, bound, groups)
+        self.search_query_segment_block_max_bounded(query, global, bound, groups, members)
             .await
     }
 
@@ -2081,8 +2138,34 @@ impl TextV4Reader {
         k: usize,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
-        self.search_query_segment_block_max_bounded(query, global, TextResultBound::TopK(k), groups)
-            .await
+        self.search_query_segment_block_max_bounded(
+            query,
+            global,
+            TextResultBound::TopK(k),
+            groups,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::search_query_segment_block_max_exact`] restricted to the
+    /// documents of `members` (3.6 c-v2).
+    pub async fn search_query_segment_block_max_members(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        k: usize,
+        groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<TextV4SearchResult> {
+        self.search_query_segment_block_max_bounded(
+            query,
+            global,
+            TextResultBound::TopK(k),
+            groups,
+            members,
+        )
+        .await
     }
 
     /// [`Self::search_query_segment_block_max_exact`] under an explicit
@@ -2095,6 +2178,7 @@ impl TextV4Reader {
         global: &TextV4GlobalStats,
         bound: TextResultBound,
         groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
     ) -> Result<TextV4SearchResult> {
         let k = bound.retained();
         let fail_above = bound.fail_above();
@@ -2225,6 +2309,7 @@ impl TextV4Reader {
                     global,
                     bound,
                     groups,
+                    members,
                     "unsafe_block_bound",
                 )
                 .await;
@@ -2253,6 +2338,7 @@ impl TextV4Reader {
             .await?;
         let (allowed, applied_filter_groups, filter_peak_bytes) =
             self.load_filter_mask(groups).await?;
+        let allowed = self.restrict_to_members(allowed, members)?;
         let mask_bytes = allowed.as_ref().map(QueryMask::resident_bytes).unwrap_or(0);
         let mut peak_live_bytes = filter_peak_bytes.max(mask_bytes);
         let mut postings_decoded = 0usize;
@@ -2496,10 +2582,11 @@ impl TextV4Reader {
         global: &TextV4GlobalStats,
         bound: TextResultBound,
         groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
         reason: &'static str,
     ) -> Result<TextV4SearchResult> {
         let mut result = self
-            .search_query_exact_bounded(query, global, bound, groups)
+            .search_query_exact_masked(query, global, bound, groups, members)
             .await?;
         result.block_max_fallback = Some(reason);
         Ok(result)
@@ -3710,6 +3797,84 @@ impl TextV4Reader {
             applied += 1;
         }
         Ok((combined, applied, peak_live_bytes))
+    }
+
+    /// The documents of this segment among `members` (sorted ascending,
+    /// distinct NodeIds), as an ordinal mask a scorer ANDs with its filter
+    /// mask (3.6 c-v2). Resolved through the version table: a member this
+    /// segment holds live maps to its payload ordinal, which is its
+    /// document ordinal; suppressed and absent members map to nothing.
+    /// Ordinals must rise with the members (the document table is
+    /// NodeId-sorted), so a version table that disagrees with the document
+    /// table is an invariant error (the caller falls back), never a wrong
+    /// mask.
+    pub async fn member_mask(&self, members: &[[u8; 16]]) -> Result<TextV4MemberMask> {
+        let row_count = self.footer.doc_table.row_count;
+        if members.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::invariant(
+                "text v4 member mask needs sorted distinct members",
+            ));
+        }
+        let mut ordinals: Vec<u64> = Vec::new();
+        for chunk in members.chunks(MEMBER_MASK_PROBE_BATCH) {
+            crate::cancel::check()?;
+            let versions = self.version_reader.point_probe_many(chunk).await?;
+            if versions.len() != chunk.len() {
+                return Err(Error::invariant(
+                    "text v4 member probe returned the wrong record count",
+                ));
+            }
+            for (member, version) in chunk.iter().zip(versions) {
+                let Some(version) = version else {
+                    continue;
+                };
+                if version.node_id != *member {
+                    return Err(Error::invariant(
+                        "text v4 member probe returned another node's version",
+                    ));
+                }
+                let SearchVersionOperation::Live { payload_ordinal } = version.operation else {
+                    continue;
+                };
+                if payload_ordinal >= row_count
+                    || ordinals.last().is_some_and(|last| *last >= payload_ordinal)
+                {
+                    return Err(Error::invariant(
+                        "text v4 member ordinals disagree with the document table",
+                    ));
+                }
+                ordinals.push(payload_ordinal);
+            }
+        }
+        let members_found = ordinals.len();
+        Ok(TextV4MemberMask {
+            mask: QueryMask::from_sorted_sparse(ordinals, row_count)?,
+            row_count,
+            members_found,
+        })
+    }
+
+    /// `allowed` (the filter-group mask, `None` = every document) ANDed
+    /// with `members`, when given.
+    fn restrict_to_members(
+        &self,
+        allowed: Option<QueryMask>,
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<Option<QueryMask>> {
+        let Some(members) = members else {
+            return Ok(allowed);
+        };
+        let row_count = self.footer.doc_table.row_count;
+        if members.row_count != row_count {
+            return Err(Error::invariant(
+                "text v4 member mask belongs to another segment",
+            ));
+        }
+        let restricted = match allowed {
+            None => members.mask.clone(),
+            Some(allowed) => allowed.intersect(members.mask.clone(), row_count)?,
+        };
+        Ok(Some(restricted))
     }
 
     async fn read_doc_records(&self, ordinals: &[u64]) -> Result<Vec<DocRecord>> {

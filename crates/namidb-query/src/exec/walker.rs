@@ -6883,6 +6883,21 @@ async fn bm25_ranked_filtered(
             // candidate costs a lookup, not a record hydration; the set's
             // selectivity sizes the first round so one round usually does.
             let membership = filter_membership(snapshot, label, "node", "", filter, params).await?;
+            // 3.6 c-v2: a small member set is ranked inside the postings,
+            // restricted to its members: exact in one pass, nothing hydrated.
+            let mut member_mask_tried = false;
+            if let Some(membership) = membership
+                .as_ref()
+                .filter(|membership| membership.ids.len() <= FILTERED_FLAT_ELIGIBLE_CAP)
+            {
+                member_mask_tried = true;
+                if let Some(hits) =
+                    bm25_member_masked(snapshot, label, &parsed, &index_name, target, membership)
+                        .await?
+                {
+                    return Ok(hits);
+                }
+            }
             let first_round = match membership.as_ref() {
                 Some(membership) => {
                     ((target as f64 / membership.selectivity()) * 1.5).ceil() as usize
@@ -7022,6 +7037,25 @@ async fn bm25_ranked_filtered(
                 if exhausted {
                     return Ok(survivors);
                 }
+                // 3.6 c-v2: the ranked prefix under-filled; rank the members
+                // themselves instead of widening it.
+                if !member_mask_tried {
+                    if let Some(membership) = membership.as_ref() {
+                        member_mask_tried = true;
+                        if let Some(hits) = bm25_member_masked(
+                            snapshot,
+                            label,
+                            &parsed,
+                            &index_name,
+                            target,
+                            membership,
+                        )
+                        .await?
+                        {
+                            return Ok(hits);
+                        }
+                    }
+                }
                 if fetch >= candidate_cap {
                     fallback = super::vector_routes::TextFallback::CandidateCap;
                     break;
@@ -7077,6 +7111,52 @@ async fn bm25_ranked_filtered(
         Some((filter, params, filter_properties)),
     )
     .await
+}
+
+/// Largest member set the filtered text ranking restricts the postings to
+/// (`NAMIDB_TEXT_FILTER_MEMBER_MASK_MAX_IDS`, default 262,144): the ids are
+/// copied once per search and mapped to each segment's ordinals.
+#[cfg(feature = "text-index")]
+fn text_member_mask_max_ids() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("NAMIDB_TEXT_FILTER_MEMBER_MASK_MAX_IDS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(1 << 18)
+    })
+}
+
+/// 3.6 c-v2: the filtered top-`target` of a full-text ranking whose filter
+/// has a known member set, from the index restricted to those members
+/// (each FT4 segment's postings ANDed with an ordinal mask of its member
+/// documents). The set is exact for the snapshot, unflushed writes
+/// included, so every hit passes the filter and the result is exactly the
+/// first `target` members of the unfiltered ranking (the scores are the
+/// index's: corpus statistics stay unfiltered). `None` when the switch is
+/// off (`NAMIDB_TEXT_FILTER_MEMBER_MASK=0`), the set is too large, or the
+/// index cannot serve it; the caller keeps its widening route.
+#[cfg(feature = "text-index")]
+async fn bm25_member_masked(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    parsed: &crate::exec::text_scoring::TextQuery,
+    index_name: &str,
+    target: usize,
+    membership: &FilterMembership,
+) -> Result<Option<Vec<(NodeId, f64)>>, ExecError> {
+    if !namidb_storage::search_tiers::text_member_mask_enabled()
+        || membership.ids.len() > text_member_mask_max_ids()
+    {
+        return Ok(None);
+    }
+    let hits = snapshot
+        .text_search_members(index_name, label, parsed, target, &membership.ids)
+        .await?;
+    if hits.is_some() {
+        super::vector_routes::record_text_fallback(super::vector_routes::TextFallback::MemberMask);
+    }
+    Ok(hits)
 }
 
 /// Selective-filter route of the filtered sparse leg: when the filter admits
@@ -8888,34 +8968,50 @@ async fn hybrid_search_procedure(
         .await?;
         Ok((rows_to_id_score(&rows), started.elapsed()))
     };
-    // Sparse leg (BM25), best-first.
-    let sparse_leg = async {
-        let Some((qtext, props)) = sparse_input.as_ref() else {
-            return Ok::<_, ExecError>((Vec::new(), std::time::Duration::ZERO));
-        };
-        // Apply the residual predicate before the sparse leg's own top-k.
-        // Indexed retrieval widens adaptively under a configurable candidate
-        // cap, then falls back to an exact filtered corpus scan if the cap
-        // cannot produce `k_sparse` survivors. A cap therefore changes the
-        // fast-path cost, never recall.
-        let hits = if let Some(filter) = pf.as_ref() {
-            bm25_ranked_filtered(
-                snapshot,
-                &label,
-                props,
-                qtext,
-                k_sparse,
-                (filter, params, &filter_properties),
-                &prefilter.groups,
-            )
-            .await?
-        } else {
-            bm25_ranked(snapshot, &label, props, qtext, Some(k_sparse)).await?
-        };
-        Ok((hits, started.elapsed()))
+    // Sparse leg (BM25), best-first. A closure, so a second thread can
+    // build it (3.6 c-v2 parallel legs); it captures only shared references.
+    let sparse_leg = {
+        let (sparse_input, pf, label, filter_properties, prefilter) =
+            (&sparse_input, &pf, &label, &filter_properties, &prefilter);
+        move || async move {
+            let Some((qtext, props)) = sparse_input.as_ref() else {
+                return Ok::<_, ExecError>((Vec::new(), std::time::Duration::ZERO));
+            };
+            // Apply the residual predicate before the sparse leg's own top-k.
+            // Indexed retrieval widens adaptively under a configurable candidate
+            // cap, then falls back to an exact filtered corpus scan if the cap
+            // cannot produce `k_sparse` survivors. A cap therefore changes the
+            // fast-path cost, never recall.
+            let hits = if let Some(filter) = pf.as_ref() {
+                bm25_ranked_filtered(
+                    snapshot,
+                    label,
+                    props,
+                    qtext,
+                    k_sparse,
+                    (filter, params, filter_properties),
+                    &prefilter.groups,
+                )
+                .await?
+            } else {
+                bm25_ranked(snapshot, label, props, qtext, Some(k_sparse)).await?
+            };
+            Ok((hits, started.elapsed()))
+        }
     };
-    let ((dense, dense_elapsed), (sparse, sparse_elapsed)) =
-        with_eligibility_memo(futures::future::try_join(dense_leg, sparse_leg)).await?;
+    // 3.6 c-v2: with idle CPU the sparse leg runs on a second thread, so
+    // the legs' CPU sections overlap too (see `parallel_legs`).
+    let parallel =
+        dense_input.is_some() && sparse_input.is_some() && super::parallel_legs::choose_parallel();
+    let ((dense, dense_elapsed), (sparse, sparse_elapsed)) = if parallel {
+        with_eligibility_memo(async {
+            let (dense, sparse) = super::parallel_legs::run_pair(dense_leg, sparse_leg);
+            Ok::<_, ExecError>((dense?, sparse?))
+        })
+        .await?
+    } else {
+        with_eligibility_memo(futures::future::try_join(dense_leg, sparse_leg())).await?
+    };
 
     let legs_done = std::time::Instant::now();
     // Both legs are filtered before fusion. RRF therefore uses ranks within the
@@ -9002,6 +9098,7 @@ async fn hybrid_search_procedure(
         sparse_ms = sparse_elapsed.as_secs_f64() * 1e3,
         hydrate_ms = legs_done.elapsed().as_secs_f64() * 1e3,
         dense_route = dense_route.map_or("unfiltered", |route| route.as_str()),
+        parallel_legs = parallel,
         "search.hybrid timing"
     );
     project_proc_rows("search.hybrid", &["node", "score"], raw, yield_items)
@@ -10142,6 +10239,38 @@ async fn with_eligibility_memo<F: std::future::Future>(fut: F) -> F::Output {
     ELIGIBILITY_MEMO
         .scope(EligibilityMemo::default(), fut)
         .await
+}
+
+/// The statement's eligibility and membership memos in scope, captured to
+/// be shared by a hybrid leg running on another thread (3.6 c-v2, see
+/// [`super::parallel_legs`]): both legs then still resolve one filter set
+/// once.
+pub(crate) struct StatementMemos {
+    eligibility: Option<EligibilityMemo>,
+    membership: Option<MembershipMemo>,
+}
+
+impl StatementMemos {
+    pub(crate) fn capture() -> Self {
+        Self {
+            eligibility: ELIGIBILITY_MEMO.try_with(Arc::clone).ok(),
+            membership: MEMBERSHIP_MEMO.try_with(Arc::clone).ok(),
+        }
+    }
+
+    /// Run `fut` with the captured memos in scope (the same maps).
+    pub(crate) async fn scope<F: std::future::Future>(self, fut: F) -> F::Output {
+        let fut = async move {
+            match self.membership {
+                Some(memo) => MEMBERSHIP_MEMO.scope(memo, fut).await,
+                None => fut.await,
+            }
+        };
+        match self.eligibility {
+            Some(memo) => ELIGIBILITY_MEMO.scope(memo, fut).await,
+            None => fut.await,
+        }
+    }
 }
 
 async fn selective_filter_eligible(
