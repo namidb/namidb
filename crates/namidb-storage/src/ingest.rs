@@ -942,6 +942,44 @@ impl WriterSession {
         }
     }
 
+    // 3.6 c-replica
+    /// A session that holds no writer claim and never takes one, for a host
+    /// that serves the namespace from a read-only follower (a read replica)
+    /// but whose plumbing expects a writer handle. Built without I/O from a
+    /// manifest the caller loaded, with an empty memtable and no caches: it
+    /// serves no reads (the follower publishes those) and refuses every
+    /// mutation and reopen, as an abandoned claim does
+    /// ([`Self::abandon_claim`]).
+    pub fn detached(
+        store: Arc<dyn ObjectStore>,
+        paths: NamespacePaths,
+        current: LoadedManifest,
+    ) -> Result<Self> {
+        let manifest_store = ManifestStore::new(store.clone(), paths.clone());
+        let wal_store = WalStore::new(store.clone(), paths);
+        let fence = WriterFence::with_writer_id(current.manifest.epoch, Uuid::now_v7());
+        let property_index_generation = current.manifest.version;
+        Self::assemble(OpenParts {
+            store,
+            manifest_store,
+            wal_store,
+            caches: SessionCaches::none(),
+            current,
+            fence,
+            recovered: crate::recovery::RecoveredMemtable {
+                memtable: Memtable::new(),
+                max_lsn: 0,
+                records_replayed: 0,
+                used_snapshot: false,
+                lsn_ascending: true,
+            },
+            next_wal_seq: 0,
+            property_index_generation,
+            report: OpenReport::default(),
+            claim: ClaimState::Abandoned,
+        })
+    }
+
     /// Claim first when the session is pending (see [`Self::open_prepared`]).
     /// Every mutating async entry point starts with this.
     async fn ensure_claimed(&mut self) -> Result<()> {

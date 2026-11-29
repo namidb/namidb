@@ -45,6 +45,7 @@ pub mod property_index;
 pub mod range_cache;
 pub mod read;
 pub mod reader;
+pub mod replica_store; // 3.6 c-replica
 pub mod recovery;
 pub mod rel_index;
 pub mod restore_point;
