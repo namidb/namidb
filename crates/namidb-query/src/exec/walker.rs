@@ -6347,7 +6347,7 @@ async fn bm25_ranked_flat_scan(
     filter: Option<(&Expression, &Params, &[String])>,
     building: Option<&BuildingTextScan>,
 ) -> Result<Vec<(NodeId, f64)>, ExecError> {
-    use crate::exec::text_scoring::{bm25_idf, bm25_term_score, PREFIX_EXPANSION_LIMIT};
+    use crate::exec::text_scoring::{bm25_term_score, PREFIX_EXPANSION_LIMIT};
     use namidb_storage::search_workspace::{
         bm25_max_document_bytes, estimated_bm25_document_workspace_bytes,
         estimated_text_result_bytes, reserve_search_workspace, search_max_result_bytes,
@@ -6459,15 +6459,17 @@ async fn bm25_ranked_flat_scan(
     // Deterministic scored-term order, identical to the persisted text index.
     let mut scored_terms: BTreeMap<String, f64> = BTreeMap::new();
     for (index, term) in fixed.iter().enumerate() {
-        scored_terms.insert(term.clone(), bm25_idf(n_docs, df[index]));
+        scored_terms.insert(
+            term.clone(),
+            namidb_storage::text::bm25_term_idf(term, n_docs, df[index]),
+        );
     }
     let mut expanded_max_df = 0usize;
     for selected in expanded_df {
         for (term, term_df) in selected {
             expanded_max_df = expanded_max_df.max(term_df);
-            scored_terms
-                .entry(term)
-                .or_insert_with(|| bm25_idf(n_docs, term_df));
+            let idf = namidb_storage::text::bm25_term_idf(&term, n_docs, term_df);
+            scored_terms.entry(term).or_insert(idf);
         }
     }
 
@@ -6985,7 +6987,7 @@ async fn bm25_score_admitted(
     filter: (&Expression, &Params),
     ids: &[NodeId],
 ) -> Result<Option<Vec<(NodeId, f64)>>, ExecError> {
-    use crate::exec::text_scoring::{bm25_idf, bm25_term_score};
+    use crate::exec::text_scoring::bm25_term_score;
     use futures::stream::{self, StreamExt};
     use namidb_storage::search_workspace::bm25_max_document_bytes;
     use std::collections::BTreeMap;
@@ -7009,7 +7011,11 @@ async fn bm25_score_admitted(
         };
         scored_terms.insert(
             term.to_string(),
-            bm25_idf(n_docs, usize::try_from(*df).unwrap_or(usize::MAX)),
+            namidb_storage::text::bm25_term_idf(
+                term,
+                n_docs,
+                usize::try_from(*df).unwrap_or(usize::MAX),
+            ),
         );
     }
     let phrase_plan = Bm25PhrasePlan::new(&expanded.phrases);

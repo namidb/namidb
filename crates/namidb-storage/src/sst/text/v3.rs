@@ -38,7 +38,7 @@ use crate::search_workspace::{
     MATERIALISED_TEXT_RESULT_BYTES_PER_HIT as MATERIALISED_RESULT_BYTES_PER_HIT,
 };
 use crate::text::{
-    avg_len, bm25_idf, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery,
+    avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery,
     PREFIX_EXPANSION_LIMIT,
 };
 
@@ -754,7 +754,7 @@ impl TextIndexV3Reader {
                             .map_err(|_| Error::invariant("global BM25 df does not fit usize"))?
                     }
                 };
-                Some(bm25_idf(n, doc_freq))
+                Some(crate::text::bm25_term_idf(&term, n, doc_freq))
             } else {
                 None
             };

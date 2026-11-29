@@ -1394,6 +1394,8 @@ impl Metrics {
         render_delete_batch(&mut out);
         // 3.6 fmw
         render_concurrent_writes(&mut out);
+        // 3.6 c-text
+        render_text_prefix_and_gaps(&mut out);
         out
     }
 }
@@ -3707,4 +3709,28 @@ fn render_statement_lifecycle(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
+}
+
+// 3.6 c-text
+/// Prefix completion under language analyzers and stop-word position gaps.
+fn render_text_prefix_and_gaps(out: &mut String) {
+    use std::fmt::Write as _;
+    let (completion_terms, gap_phrases) = namidb_storage::text::c_text_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_prefix_completion_terms_total Stems a trailing-* prefix admitted \
+         beyond its own stem under a language analyzer."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_prefix_completion_terms_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_text_prefix_completion_terms_total {completion_terms}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_stopword_gap_phrases_total Quoted phrases that kept a position gap \
+         for a dropped stop word."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_stopword_gap_phrases_total counter");
+    let _ = writeln!(out, "namidb_text_stopword_gap_phrases_total {gap_phrases}");
 }
