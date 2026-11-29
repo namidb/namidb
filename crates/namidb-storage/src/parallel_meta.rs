@@ -267,7 +267,10 @@ pub(crate) fn same_maintained_types(
     }
 }
 
-fn type_ssts<'a>(manifest: &'a Manifest, edge_type: &'a str) -> impl Iterator<Item = &'a SstDescriptor> {
+fn type_ssts<'a>(
+    manifest: &'a Manifest,
+    edge_type: &'a str,
+) -> impl Iterator<Item = &'a SstDescriptor> {
     manifest.ssts.iter().filter(move |desc| {
         matches!(desc.kind, SstKind::EdgesFwd | SstKind::EdgesInv) && desc.scope == edge_type
     })
@@ -328,7 +331,10 @@ pub(crate) fn settle_after_compaction(next: &mut Manifest) -> Vec<String> {
         let last_seq = next.parallel_edge_meta[&edge_type].last_seq;
         let clean = type_ssts(next, &edge_type)
             .all(|desc| descriptor(desc).is_none_or(|index| index.distinct_values == 0));
-        let wal_clear = !next.wal_segments.iter().any(|segment| segment.seq <= last_seq);
+        let wal_clear = !next
+            .wal_segments
+            .iter()
+            .any(|segment| segment.seq <= last_seq);
         if clean && wal_clear {
             next.parallel_edge_types.retain(|t| *t != edge_type);
             next.parallel_edge_meta.remove(&edge_type);
@@ -507,7 +513,9 @@ impl ParTable {
         let mut at = 24;
         let mut entries = Vec::with_capacity(count.min(payload.len() / 44));
         for _ in 0..count {
-            let head = payload.get(at..at + 44).ok_or_else(|| corrupt("truncated"))?;
+            let head = payload
+                .get(at..at + 44)
+                .ok_or_else(|| corrupt("truncated"))?;
             let src: [u8; 16] = head[..16].try_into().expect("16 bytes");
             let dst: [u8; 16] = head[16..32].try_into().expect("16 bytes");
             let lsn = u64::from_le_bytes(head[32..40].try_into().expect("8 bytes"));
@@ -649,9 +657,10 @@ mod tests {
 
     #[test]
     fn collector_round_trips_entries_and_reserved_rows() {
-        let mut collector =
-            ParallelMetaCollector::new(&[], EdgeDirection::Forward, false).unwrap();
-        collector.observe(&record(1, 2, 5, BTreeMap::new())).unwrap();
+        let mut collector = ParallelMetaCollector::new(&[], EdgeDirection::Forward, false).unwrap();
+        collector
+            .observe(&record(1, 2, 5, BTreeMap::new()))
+            .unwrap();
         collector.observe(&record(1, 3, 6, parallel(3))).unwrap();
         // A row that handed out an ordinal but holds only ordinal 0 again
         // is reserved (FMT-6) but not an entry.
@@ -661,7 +670,8 @@ mod tests {
         collector
             .observe(&record(2, 1, 7, single.into_properties().unwrap()))
             .unwrap();
-        let paths = NamespacePaths::new("tenants", namidb_core::id::NamespaceId::new("ns").unwrap());
+        let paths =
+            NamespacePaths::new("tenants", namidb_core::id::NamespaceId::new("ns").unwrap());
         let (desc, _path, body) = collector
             .finish(&paths, 0, &Uuid::nil(), "R")
             .expect("reserved rows need a sidecar");
@@ -669,7 +679,10 @@ mod tests {
         let table = ParTable::decode("t", &body).unwrap();
         assert_eq!(table.reserved_rows, 2);
         assert_eq!(table.entries.len(), 1);
-        assert_eq!(&*table.find(&[1; 16], &[3; 16], 6).unwrap().ordinals, &[0, 1, 2]);
+        assert_eq!(
+            &*table.find(&[1; 16], &[3; 16], 6).unwrap().ordinals,
+            &[0, 1, 2]
+        );
         assert!(table.find(&[1; 16], &[3; 16], 5).is_none());
         assert!(table.names_pair(&[1; 16], &[3; 16]));
         assert!(!table.names_pair(&[1; 16], &[2; 16]));
@@ -677,10 +690,12 @@ mod tests {
 
     #[test]
     fn plain_sst_gets_no_sidecar_unless_forced() {
-        let mut collector =
-            ParallelMetaCollector::new(&[], EdgeDirection::Inverse, false).unwrap();
-        collector.observe(&record(1, 2, 5, BTreeMap::new())).unwrap();
-        let paths = NamespacePaths::new("tenants", namidb_core::id::NamespaceId::new("ns").unwrap());
+        let mut collector = ParallelMetaCollector::new(&[], EdgeDirection::Inverse, false).unwrap();
+        collector
+            .observe(&record(1, 2, 5, BTreeMap::new()))
+            .unwrap();
+        let paths =
+            NamespacePaths::new("tenants", namidb_core::id::NamespaceId::new("ns").unwrap());
         assert!(collector.finish(&paths, 0, &Uuid::nil(), "R").is_none());
         let forced = ParallelMetaCollector::new(&[], EdgeDirection::Inverse, true).unwrap();
         let (desc, _, body) = forced.finish(&paths, 0, &Uuid::nil(), "R").unwrap();
@@ -690,11 +705,11 @@ mod tests {
 
     #[test]
     fn inverse_entries_are_keyed_by_src_dst() {
-        let mut collector =
-            ParallelMetaCollector::new(&[], EdgeDirection::Inverse, false).unwrap();
+        let mut collector = ParallelMetaCollector::new(&[], EdgeDirection::Inverse, false).unwrap();
         // Inverse record: key = dst (9), partner = src (4).
         collector.observe(&record(9, 4, 3, parallel(2))).unwrap();
-        let paths = NamespacePaths::new("tenants", namidb_core::id::NamespaceId::new("ns").unwrap());
+        let paths =
+            NamespacePaths::new("tenants", namidb_core::id::NamespaceId::new("ns").unwrap());
         let (_, _, body) = collector.finish(&paths, 0, &Uuid::nil(), "R").unwrap();
         let table = ParTable::decode("t", &body).unwrap();
         assert!(table.find(&[4; 16], &[9; 16], 3).is_some());

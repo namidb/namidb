@@ -19343,7 +19343,10 @@ async fn existing_edges_between<'t>(
         };
         if snapshot.edge_type_has_parallel_rows(et) {
             // One choice per parallel relationship of the pair.
-            for edge in snapshot.lookup_edge_instances_topology(et, src, dst).await? {
+            for edge in snapshot
+                .lookup_edge_instances_topology(et, src, dst)
+                .await?
+            {
                 found.push((et.as_str(), src, dst, edge.ordinal));
             }
         } else if snapshot.contains_edge_via_sst(et, src, dst).await? {

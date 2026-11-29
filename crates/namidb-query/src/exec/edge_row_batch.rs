@@ -105,7 +105,10 @@ pub(crate) async fn preload_create(
             if outcome.created_node_ids.contains(&src) || outcome.created_node_ids.contains(&dst) {
                 continue;
             }
-            groups.entry(edge_type.clone()).or_default().insert((src, dst));
+            groups
+                .entry(edge_type.clone())
+                .or_default()
+                .insert((src, dst));
         }
     }
     if groups.is_empty() {

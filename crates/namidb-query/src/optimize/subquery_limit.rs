@@ -267,7 +267,11 @@ mod tests {
             "MATCH (n:A) SET n.seen = true WITH n \
              RETURN n.k AS k, COUNT { MATCH (n)-->() } AS c LIMIT 5",
         ] {
-            assert_eq!(topn_below_apply(&plan_of(q, true), false), Some(false), "{q}");
+            assert_eq!(
+                topn_below_apply(&plan_of(q, true), false),
+                Some(false),
+                "{q}"
+            );
         }
     }
 

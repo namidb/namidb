@@ -50,7 +50,12 @@ async fn read(writer: &WriterSession, text: &str, column: &str) -> Vec<String> {
     let collect = |rows: Vec<namidb_query::Row>| {
         let mut out: Vec<String> = rows
             .into_iter()
-            .map(|row| format!("{:?}", row.get(column).cloned().unwrap_or(RuntimeValue::Null)))
+            .map(|row| {
+                format!(
+                    "{:?}",
+                    row.get(column).cloned().unwrap_or(RuntimeValue::Null)
+                )
+            })
             .collect();
         out.sort();
         out
@@ -99,7 +104,11 @@ fn delta(after: EdgeRowStats, before: EdgeRowStats) -> EdgeRowStats {
 /// the knob off, nothing at all.
 async fn create_cost(fails: &mut Vec<String>) {
     let mut w = open(Arc::new(InMemory::new()), "q-c-edges-cost").await;
-    write(&mut w, "UNWIND range(1, 300) AS i CREATE (:A {k: i}), (:B {k: i})").await;
+    write(
+        &mut w,
+        "UNWIND range(1, 300) AS i CREATE (:A {k: i}), (:B {k: i})",
+    )
+    .await;
 
     let before = w.edge_row_stats();
     let out = write(
@@ -115,7 +124,9 @@ async fn create_cost(fails: &mut Vec<String>) {
         fails.push(format!("bound endpoints: one batched probe, got {on:?}"));
     }
     if on.point_reads != 0 || on.hydrated_rows != 0 {
-        fails.push(format!("bound endpoints: no point read, nothing hydrated, got {on:?}"));
+        fails.push(format!(
+            "bound endpoints: no point read, nothing hydrated, got {on:?}"
+        ));
     }
 
     let before = w.edge_row_stats();
@@ -138,7 +149,9 @@ async fn create_cost(fails: &mut Vec<String>) {
     .await;
     let off = delta(w.edge_row_stats(), before);
     if off != EdgeRowStats::default() {
-        fails.push(format!("knob off: the 3.5.5 blind upsert reads nothing, got {off:?}"));
+        fails.push(format!(
+            "knob off: the 3.5.5 blind upsert reads nothing, got {off:?}"
+        ));
     }
     std::env::remove_var("NAMIDB_PARALLEL_EDGES");
     if w.snapshot().manifest().manifest.has_parallel_edges("R") {
@@ -161,7 +174,9 @@ async fn create_cost(fails: &mut Vec<String>) {
     // 100 parallel pairs restaged once each; the 200 single ones are
     // written as plain rows directly.
     if !(set.snapshots == 1 && set.point_reads == 0 && set.rows_staged == 100) {
-        fails.push(format!("SET r: one snapshot, one row per parallel pair, got {set:?}"));
+        fails.push(format!(
+            "SET r: one snapshot, one row per parallel pair, got {set:?}"
+        ));
     }
     let before = w.edge_row_stats();
     let out = write(&mut w, "MATCH (a:A)-[r:R]->(:B) WHERE a.k <= 50 DELETE r").await;
@@ -170,7 +185,9 @@ async fn create_cost(fails: &mut Vec<String>) {
         fails.push(format!("DELETE removed {}", out.edges_deleted));
     }
     if !(del.snapshots == 1 && del.point_reads == 0 && del.rows_staged == 50) {
-        fails.push(format!("DELETE r: one snapshot, one row per pair, got {del:?}"));
+        fails.push(format!(
+            "DELETE r: one snapshot, one row per pair, got {del:?}"
+        ));
     }
     let c = count(&w, "MATCH (:A)-[r:R]->(:B) RETURN count(r) AS c").await;
     if c != 300 {
@@ -204,7 +221,11 @@ async fn one_pair(fails: &mut Vec<String>) {
     let ids = read(&w, "MATCH (:A)-[r:R]->(:B) RETURN id(r) AS c", "c").await;
     let distinct: BTreeSet<&String> = ids.iter().collect();
     if ids.len() != 2000 || distinct.len() != 2000 {
-        fails.push(format!("ids: {} rows, {} distinct", ids.len(), distinct.len()));
+        fails.push(format!(
+            "ids: {} rows, {} distinct",
+            ids.len(),
+            distinct.len()
+        ));
     }
     std::env::set_var("NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR", "2010");
     let error = write_err(
@@ -228,19 +249,34 @@ async fn semantics(fails: &mut Vec<String>) {
     let mut w = open(store.clone(), "q-c-edges-sem").await;
     write(&mut w, "CREATE (:A {k: 1}), (:B {k: 1}), (:C {k: 1})").await;
     for weight in [1, 2, 3] {
-        write(&mut w, &format!("MATCH (a:A), (b:B) CREATE (a)-[:R {{w: {weight}}}]->(b)")).await;
+        write(
+            &mut w,
+            &format!("MATCH (a:A), (b:B) CREATE (a)-[:R {{w: {weight}}}]->(b)"),
+        )
+        .await;
     }
     write(&mut w, "MATCH (b:B), (c:C) CREATE (b)-[:R {w: 10}]->(c)").await;
 
-    async fn check_all(w: &WriterSession, stage: &str, fails: &mut Vec<String>, ids: &mut Option<Vec<String>>) {
+    async fn check_all(
+        w: &WriterSession,
+        stage: &str,
+        fails: &mut Vec<String>,
+        ids: &mut Option<Vec<String>>,
+    ) {
         let checks: [(&str, i64); 7] = [
             ("MATCH ()-[r:R]->() RETURN count(r) AS c", 4),
             ("MATCH (:A)-[r:R]->(:B) RETURN count(*) AS c", 3),
             ("MATCH (:B)<-[r:R]-(:A) RETURN count(r) AS c", 3),
             ("MATCH (a:A)-[:R*1..2]->(x) RETURN count(*) AS c", 6),
             ("MATCH (a:A)-[:R]->(b)-[:R]->(c) RETURN count(*) AS c", 3),
-            ("MATCH (a:A)-[r:R]->() WITH a, count(r) AS n RETURN n AS c", 3),
-            ("MATCH (a:A) WHERE exists((a)-[:R]->(:B)) RETURN count(a) AS c", 1),
+            (
+                "MATCH (a:A)-[r:R]->() WITH a, count(r) AS n RETURN n AS c",
+                3,
+            ),
+            (
+                "MATCH (a:A) WHERE exists((a)-[:R]->(:B)) RETURN count(a) AS c",
+                1,
+            ),
         ];
         for (query, want) in checks {
             let got = count(w, query).await;
@@ -248,7 +284,9 @@ async fn semantics(fails: &mut Vec<String>) {
                 fails.push(format!("{stage}: {query} = {got}, want {want}"));
             }
         }
-        let scanned = read(w, "MATCH ()-[r:R]->() RETURN r.w AS c", "c").await.len();
+        let scanned = read(w, "MATCH ()-[r:R]->() RETURN r.w AS c", "c")
+            .await
+            .len();
         if scanned != 4 {
             fails.push(format!("{stage}: full scan sees {scanned}"));
         }
@@ -280,9 +318,17 @@ async fn semantics(fails: &mut Vec<String>) {
     // MERGE matches every parallel relationship, creates when none fits.
     let out = write(&mut w, "MATCH (a:A), (b:B) MERGE (a)-[r:R]->(b) RETURN r").await;
     if (out.edges_created, out.rows.len()) != (0, 3) {
-        fails.push(format!("MERGE: created {}, rows {}", out.edges_created, out.rows.len()));
+        fails.push(format!(
+            "MERGE: created {}, rows {}",
+            out.edges_created,
+            out.rows.len()
+        ));
     }
-    let out = write(&mut w, "MATCH (a:A), (b:B) MERGE (a)-[r:R {w: 9}]->(b) RETURN r").await;
+    let out = write(
+        &mut w,
+        "MATCH (a:A), (b:B) MERGE (a)-[r:R {w: 9}]->(b) RETURN r",
+    )
+    .await;
     if out.edges_created != 1 {
         fails.push(format!("MERGE w=9 created {}", out.edges_created));
     }

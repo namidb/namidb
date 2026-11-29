@@ -84,9 +84,7 @@ pub fn marker_target(bytes: &HllSketchBytes) -> Option<[u8; 16]> {
 /// a compaction's prepare abandons that compaction as stale).
 fn fold_tolerant_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !crate::background::env_flag_off("NAMIDB_COMPACT_INPUT_NDV_FOLD_TOLERANT")
-    })
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_COMPACT_INPUT_NDV_FOLD_TOLERANT"))
 }
 
 static FOLD_TOLERATED: AtomicU64 = AtomicU64::new(0);
@@ -329,11 +327,17 @@ mod tests {
             fold_l0_sketches(&mut next, &[id]);
             let holder = next.ssts.iter().find(|d| d.id == id).unwrap();
             assert_eq!(
-                Hll::from_bytes(sketch(holder).as_bytes()).unwrap().estimate(),
+                Hll::from_bytes(sketch(holder).as_bytes())
+                    .unwrap()
+                    .estimate(),
                 union.estimate(),
                 "the holder carries the union of every level-0 sketch"
             );
-            for other in next.ssts.iter().filter(|d| d.level == SstLevel::L0 && d.id != id) {
+            for other in next
+                .ssts
+                .iter()
+                .filter(|d| d.level == SstLevel::L0 && d.id != id)
+            {
                 assert_eq!(marker_target(sketch(other)), Some(*id.as_bytes()));
             }
         }
@@ -354,8 +358,7 @@ mod tests {
         // descriptors hands the union to the newest of them.
         let holder_id = next.ssts.last().unwrap().id;
         let survivors: Vec<Uuid> = next.ssts[1..3].iter().map(|d| d.id).collect();
-        let mut removed: std::collections::HashSet<Uuid> =
-            next.ssts.iter().map(|d| d.id).collect();
+        let mut removed: std::collections::HashSet<Uuid> = next.ssts.iter().map(|d| d.id).collect();
         for id in &survivors {
             removed.remove(id);
         }
@@ -376,7 +379,9 @@ mod tests {
             .collect();
         assert_eq!(real.len(), 1, "one survivor carries the union");
         assert_eq!(
-            Hll::from_bytes(sketch(real[0]).as_bytes()).unwrap().estimate(),
+            Hll::from_bytes(sketch(real[0]).as_bytes())
+                .unwrap()
+                .estimate(),
             union.estimate()
         );
         for d in &heirs {

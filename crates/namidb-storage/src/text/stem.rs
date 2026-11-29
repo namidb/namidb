@@ -505,7 +505,9 @@ fn spanish_completion_suffixes() -> Vec<String> {
         ES_STEP2A,
         ES_STEP2B_GU,
         ES_STEP2B_DELETE,
-        &["os", "a", "o", "e", "iendo", "ando", "ar", "er", "ir", "yendo"],
+        &[
+            "os", "a", "o", "e", "iendo", "ando", "ar", "er", "ir", "yendo",
+        ],
     ];
     for list in lists {
         out.extend(list.iter().map(|s| (*s).to_owned()));

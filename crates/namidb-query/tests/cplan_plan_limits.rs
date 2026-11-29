@@ -29,8 +29,8 @@ use namidb_core::value::Value as CoreValue;
 use namidb_query::exec::graph_routes::thread_expand_hydrated_ids;
 use namidb_query::exec::plan_limits::{self, Switch};
 use namidb_query::{
-    execute_with_limits, execute_write, lower, optimize, parse, with_query_memory, LogicalPlan, Params,
-    QueryMemoryBudget, Row, RuntimeValue, StatsCatalog,
+    execute_with_limits, execute_write, lower, optimize, parse, with_query_memory, LogicalPlan,
+    Params, QueryMemoryBudget, Row, RuntimeValue, StatsCatalog,
 };
 use namidb_storage::{EdgeWriteRecord, NamespacePaths, NodeWriteRecord, WriterSession};
 use object_store::memory::InMemory;

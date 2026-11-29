@@ -57,7 +57,9 @@ async fn fork_staging_and_read_sets_are_charged_and_bounded() {
     let mut writer = WriterSession::open(Arc::new(InMemory::new()), paths)
         .await
         .unwrap();
-    writer.upsert_node("Doc", NodeId::new(), &record(0)).unwrap();
+    writer
+        .upsert_node("Doc", NodeId::new(), &record(0))
+        .unwrap();
     writer.commit_batch().await.unwrap();
 
     // Within the account: the holds track the staged bytes and the reads.
@@ -81,10 +83,16 @@ async fn fork_staging_and_read_sets_are_charged_and_bounded() {
     let held = account.held.load(Ordering::SeqCst);
     // 400 rows of > 500 bytes (charged in 64 KiB chunks) and 5 000 keys
     // of 16 bytes (charged 1 024 at a time).
-    assert!(held >= 400 * 500 - 64 * 1024 + 4 * 1024 * 16 - 8 * 1024, "held {held}");
+    assert!(
+        held >= 400 * 500 - 64 * 1024 + 4 * 1024 * 16 - 8 * 1024,
+        "held {held}"
+    );
     let reading = namidb_storage::concurrent::memory_stats().read_keys;
     // Counted 1 024 keys at a time.
-    assert!(reading >= gauge_before + 4_096, "{gauge_before} -> {reading}");
+    assert!(
+        reading >= gauge_before + 4_096,
+        "{gauge_before} -> {reading}"
+    );
     let ForkOutcome::Ready(set) = fork.into_concurrent_write_set().unwrap() else {
         panic!("the fork is describable");
     };
@@ -119,7 +127,9 @@ async fn fork_staging_and_read_sets_are_charged_and_bounded() {
         staged_before_stop < 400,
         "stopped near 100 KiB, not after {staged_before_stop} rows"
     );
-    let reason = fork.concurrent_unsupported().expect("marked for the writer");
+    let reason = fork
+        .concurrent_unsupported()
+        .expect("marked for the writer");
     assert!(reason.starts_with("budget"), "{reason}");
     assert!(namidb_storage::concurrent::memory_stats().budget_stops > stops);
     assert!(matches!(

@@ -4504,8 +4504,11 @@ async fn compact_and_write_edges(
         EdgeDirection::Inverse => None,
     };
     // 3.6 c-edges: the multiplicity sidecar of the output.
-    let mut par =
-        crate::parallel_meta::ParallelMetaCollector::new(&declared_property_names, direction, par_force);
+    let mut par = crate::parallel_meta::ParallelMetaCollector::new(
+        &declared_property_names,
+        direction,
+        par_force,
+    );
     let (finish, harvest, par) = run_cpu(move || {
         let finish = merge_edge_sources_with(
             bodies,

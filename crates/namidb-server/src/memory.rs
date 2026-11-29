@@ -997,20 +997,18 @@ impl MemoryGovernor {
             // again) stay. Bounded to one trim-only pass per
             // `TRIM_ONLY_MIN_INTERVAL`, so a process that keeps refilling
             // its heap still clears caches.
-            let trimmed_enough = reclaim_trim_first()
-                && self.trim_only_due()
-                && {
-                    trim_allocator();
-                    match sample_resident_bytes() {
-                        Some(after) => {
-                            resident = after;
-                            self.resident_bytes.store(after, Ordering::Relaxed);
-                            self.publish_pressure(after);
-                            after < self.reclaim_bytes
-                        }
-                        None => false,
+            let trimmed_enough = reclaim_trim_first() && self.trim_only_due() && {
+                trim_allocator();
+                match sample_resident_bytes() {
+                    Some(after) => {
+                        resident = after;
+                        self.resident_bytes.store(after, Ordering::Relaxed);
+                        self.publish_pressure(after);
+                        after < self.reclaim_bytes
                     }
-                };
+                    None => false,
+                }
+            };
             if trimmed_enough {
                 RECLAIM_TRIM_ONLY.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -1618,7 +1616,10 @@ mod tests {
             governor.created_at = earlier;
         }
         assert!(governor.trim_only_due(), "the first pass may trim only");
-        assert!(!governor.trim_only_due(), "a second pass within the interval clears");
+        assert!(
+            !governor.trim_only_due(),
+            "a second pass within the interval clears"
+        );
         let interval = TRIM_ONLY_MIN_INTERVAL.as_millis() as u64;
         let last = governor.last_trim_only_millis.load(Ordering::Relaxed);
         governor

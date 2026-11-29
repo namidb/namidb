@@ -24,9 +24,9 @@ mod concurrent_write;
 // compact JSON parameters.
 mod claim_wait;
 mod http_oversize;
-mod json_params;
 mod introspect;
 mod isolate;
+mod json_params;
 mod multi_statement;
 #[doc(hidden)]
 pub use isolate::running_isolated_reads;
@@ -1158,14 +1158,8 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
     // routers (both roles). Outside the request cap and timeout: waiting
     // long-polls are bounded by their own cap (`replica::head_on_cell`).
     let namespace_replication = Router::new()
-        .route(
-            "/:namespace/v0/replication/head",
-            get(replica::head_multi),
-        )
-        .route(
-            "/v0/replication/head",
-            get(replica::head_multi_unprefixed),
-        )
+        .route("/:namespace/v0/replication/head", get(replica::head_multi))
+        .route("/v0/replication/head", get(replica::head_multi_unprefixed))
         .layer(middleware::from_fn_with_state(
             shared.clone(),
             require_auth_multi,

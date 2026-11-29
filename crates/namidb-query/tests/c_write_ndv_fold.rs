@@ -89,7 +89,10 @@ async fn level0_sketches_fold_into_one_holder_with_the_same_ndv() {
     let a = item.properties["a"].ndv.expect("a ndv");
     let b = item.properties["b"].ndv.expect("b ndv");
     let total = (rounds * per_round) as u64;
-    assert!(a * 10 >= total * 9 && a * 10 <= total * 11, "a ndv {a} vs {total}");
+    assert!(
+        a * 10 >= total * 9 && a * 10 <= total * 11,
+        "a ndv {a} vs {total}"
+    );
     assert!((45..=55).contains(&b), "b ndv {b}");
     // Each body carries at most one ~1 KiB sketch per property for level 0.
     let body = serde_json::to_vec(manifest).unwrap().len();

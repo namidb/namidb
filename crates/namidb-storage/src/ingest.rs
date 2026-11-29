@@ -96,27 +96,26 @@ mod concurrent_fork;
 pub use concurrent_fork::ForkOutcome;
 // 3.6 c-write: unique point seeds for every indexable key type.
 mod unique_seed;
-pub use unique_seed::{unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats};
 pub use pipeline::{
-    set_staging_during_commit_cap_for_tests, staged_during_commit_bytes,
-    staging_backlog_refusals, staging_during_commit_cap_bytes,
-    staging_during_commit_total_cap_bytes,
+    set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
+    staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
 };
+pub use unique_seed::{unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats};
 // 3.6 cf-writes
 pub use pipeline::{set_staging_during_commit_total_cap_for_tests, staging_request_exemptions};
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
 mod edge_rows;
 // 3.6 cf-edges: parallel types of a batch and the rewritten-bytes caps.
 mod parallel_staging;
-pub use parallel_staging::{
-    parallel_staging_stats, PARALLEL_MAX_BATCH_STAGED_BYTES_ENV, PARALLEL_STAGED_PER_REQUEST_ENV,
-    PARALLEL_TYPES_FROM_FOLD_ENV,
-};
 pub use edge_rows::{
     edge_row_batch_enabled, edge_row_global_stats, edge_row_settle_stats, EdgeRowPreload,
     EdgeRowStats, EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV, SETTLE_DROP_BATCH_ENV,
 };
 pub use edge_rows::{edge_row_byte_bound_stats, EDGE_ROW_SCOPE_MAX_BYTES_ENV};
+pub use parallel_staging::{
+    parallel_staging_stats, PARALLEL_MAX_BATCH_STAGED_BYTES_ENV, PARALLEL_STAGED_PER_REQUEST_ENV,
+    PARALLEL_TYPES_FROM_FOLD_ENV,
+};
 pub use pipeline::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
@@ -4727,9 +4726,7 @@ fn flush_basis_unchanged(base: &Manifest, current: &Manifest) -> Result<bool> {
 /// away and redone under the writer lock).
 fn flush_tolerates_parallel_seq() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !crate::background::env_flag_off("NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ")
-    })
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ"))
 }
 
 /// Off-lock flush installs whose basis differed only in `last_seq`.

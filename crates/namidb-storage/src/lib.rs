@@ -24,10 +24,10 @@ pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
 pub mod deferred_counters; // 3.6 c-write
-pub mod ndv_fold; // 3.6 c-write
 pub mod error;
 pub mod fence;
 pub mod flush;
+pub mod ndv_fold; // 3.6 c-write
 // 3.6 p2
 pub mod follower;
 pub mod format;
@@ -48,9 +48,9 @@ pub mod property_index;
 pub mod range_cache;
 pub mod read;
 pub mod reader;
-pub mod replica_store; // 3.6 c-replica
 pub mod recovery;
 pub mod rel_index;
+pub mod replica_store; // 3.6 c-replica
 pub mod restore_point;
 pub mod route_telemetry;
 pub mod search_freshness;
@@ -140,10 +140,9 @@ pub use ingest::{
 };
 // 3.6 c-write: any-type unique point seeds and the staging backlog bound.
 pub use ingest::{
-    set_staging_during_commit_cap_for_tests, staged_during_commit_bytes,
-    staging_backlog_refusals, staging_during_commit_cap_bytes,
-    staging_during_commit_total_cap_bytes, unique_point_seed_any_type_enabled,
-    unique_point_seed_any_type_stats,
+    set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
+    staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
+    unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats,
 };
 // 3.6 cf-writes: staging-cap test hook and counters.
 pub use ingest::{

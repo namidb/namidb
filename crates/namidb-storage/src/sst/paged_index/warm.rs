@@ -85,12 +85,20 @@ impl PagedLeafPlan {
 /// A single-id posting.
 const UNIQUE_POSTING_BYTES: u64 = 16;
 
-async fn prime(source: &PinnedObjectRangeSource, blocks: &[Range<u64>]) -> Result<Vec<bytes::Bytes>> {
+async fn prime(
+    source: &PinnedObjectRangeSource,
+    blocks: &[Range<u64>],
+) -> Result<Vec<bytes::Bytes>> {
     if blocks.is_empty() {
         return Ok(Vec::new());
     }
     source
-        .prime_blocks_with_gap(blocks, WARM_SPAN_BYTES, WARM_MAX_GAP_BYTES, WARM_PARALLEL_SPANS)
+        .prime_blocks_with_gap(
+            blocks,
+            WARM_SPAN_BYTES,
+            WARM_MAX_GAP_BYTES,
+            WARM_PARALLEL_SPANS,
+        )
         .await
 }
 
@@ -125,7 +133,10 @@ pub async fn warm_paged_navigation(
             let Ok(header) = decode_any(&raw) else {
                 return Ok(None);
             };
-            if !matches!(header.kind, PagedIndexKind::Unique | PagedIndexKind::Equality) {
+            if !matches!(
+                header.kind,
+                PagedIndexKind::Unique | PagedIndexKind::Equality
+            ) {
                 return Ok(None);
             }
             (header, 0)
@@ -249,7 +260,9 @@ pub async fn warm_paged_leaves(
         first = end;
         let pages = prime(source, &ranges).await?;
         warmed.leaf_pages += pages.len();
-        warmed.bytes = warmed.bytes.saturating_add((pages.len() * PAGE_SIZE) as u64);
+        warmed.bytes = warmed
+            .bytes
+            .saturating_add((pages.len() * PAGE_SIZE) as u64);
         if !postings_fit {
             continue;
         }
@@ -275,7 +288,11 @@ pub async fn warm_paged_leaves(
                     break 'pages;
                 }
                 *remaining -= cost;
-                postings.push(external_value_range(plan.values_offset, offset, len as usize)?);
+                postings.push(external_value_range(
+                    plan.values_offset,
+                    offset,
+                    len as usize,
+                )?);
             }
         }
         drop(pages);
@@ -292,9 +309,12 @@ pub async fn warm_paged_leaves(
         }
         let primed = prime(source, &disjoint).await?;
         warmed.postings += primed.len();
-        warmed.bytes = warmed
-            .bytes
-            .saturating_add(disjoint.iter().map(|range| range.end - range.start).sum::<u64>());
+        warmed.bytes = warmed.bytes.saturating_add(
+            disjoint
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum::<u64>(),
+        );
     }
     Ok(warmed)
 }

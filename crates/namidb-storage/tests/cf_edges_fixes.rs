@@ -18,7 +18,9 @@ use std::sync::Arc;
 use namidb_core::id::{NamespaceId, NodeId};
 use namidb_core::value::Value;
 use namidb_storage::sst::edges::EdgeDirection;
-use namidb_storage::{EdgeRowPreload, EdgeWriteRecord, NamespacePaths, NodeWriteRecord, WriterSession};
+use namidb_storage::{
+    EdgeRowPreload, EdgeWriteRecord, NamespacePaths, NodeWriteRecord, WriterSession,
+};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
@@ -179,7 +181,10 @@ async fn staged_behind_seal(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>
     check(
         fails,
         last_seq(&w, "R").is_some_and(|s| s >= seq),
-        format!("PE-1: last_seq {:?} must reach the commit's segment {seq}", last_seq(&w, "R")),
+        format!(
+            "PE-1: last_seq {:?} must reach the commit's segment {seq}",
+            last_seq(&w, "R")
+        ),
     );
     check(
         fails,
@@ -187,13 +192,23 @@ async fn staged_behind_seal(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>
         "PE-1: count(r) is 2",
     );
     // SET of ordinal 0 keeps ordinal 1.
-    w.update_edge_instance("R", c, d, 0, &record(7)).await.unwrap();
+    w.update_edge_instance("R", c, d, 0, &record(7))
+        .await
+        .unwrap();
     w.commit_batch().await.unwrap();
     flush(&mut w).await;
     compact(&mut w).await;
     let got = live(&w, "R", c, d).await;
-    check(fails, got == vec![(0, 7), (1, 1)], format!("PE-1: (c, d) holds {got:?}"));
-    check(fails, flagged(&w, "R"), "PE-1: still flagged after flush + compaction");
+    check(
+        fails,
+        got == vec![(0, 7), (1, 1)],
+        format!("PE-1: (c, d) holds {got:?}"),
+    );
+    check(
+        fails,
+        flagged(&w, "R"),
+        "PE-1: still flagged after flush + compaction",
+    );
 
     // Staged behind a seal without any unflag in between: last_seq moves to
     // the later commit even though the manifest already flags R.
@@ -225,14 +240,30 @@ async fn parallel_then_deleted(store: Arc<dyn ObjectStore>, fails: &mut Vec<Stri
         assert!(w.delete_edge_instance("R", a, b, ordinal).await.unwrap());
     }
     w.commit_batch().await.unwrap();
-    check(fails, !flagged(&w, "R"), "PE-6: a batch ending with no parallel row flags nothing");
-    check(fails, min_reader(&w) == 2, format!("PE-6: min reader {}", min_reader(&w)));
-    check(fails, live(&w, "R", a, b).await.is_empty(), "PE-6: the pair holds nothing");
+    check(
+        fails,
+        !flagged(&w, "R"),
+        "PE-6: a batch ending with no parallel row flags nothing",
+    );
+    check(
+        fails,
+        min_reader(&w) == 2,
+        format!("PE-6: min reader {}", min_reader(&w)),
+    );
+    check(
+        fails,
+        live(&w, "R", a, b).await.is_empty(),
+        "PE-6: the pair holds nothing",
+    );
     // A batch that ends parallel still flags.
     w.create_edge("R", a, b, &record(0), false).await.unwrap();
     w.create_edge("R", a, b, &record(1), false).await.unwrap();
     w.commit_batch().await.unwrap();
-    check(fails, flagged(&w, "R"), "PE-6: a parallel final row flags R");
+    check(
+        fails,
+        flagged(&w, "R"),
+        "PE-6: a parallel final row flags R",
+    );
 }
 
 /// PE-5: one request is not blamed for another's bytes.
@@ -243,14 +274,18 @@ async fn per_request_bytes(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>)
     let ids = nodes(&mut w, 40).await;
     let pairs: Vec<(NodeId, NodeId)> = (0..20).map(|i| (ids[i], ids[i + 20])).collect();
     for (i, (a, b)) in pairs.iter().enumerate() {
-        w.create_edge("R", *a, *b, &blob(i as i64, 8000), false).await.unwrap();
+        w.create_edge("R", *a, *b, &blob(i as i64, 8000), false)
+            .await
+            .unwrap();
     }
     w.commit_batch().await.unwrap();
 
     // Request 1: five ~16 KB rows (~80 KB).
     let _r1 = w.begin_staged_request();
     for (a, b) in &pairs[0..5] {
-        w.create_edge("R", *a, *b, &blob(100, 8000), false).await.unwrap();
+        w.create_edge("R", *a, *b, &blob(100, 8000), false)
+            .await
+            .unwrap();
     }
     w.commit_staged_request();
     // Request 2: two more rows; the batch passes 100 KB, the request does not.
@@ -265,7 +300,9 @@ async fn per_request_bytes(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>)
     match &second {
         Ok(()) => w.commit_staged_request(),
         Err(error) => {
-            fails.push(format!("PE-5: a small request failed for the batch's bytes: {error}"));
+            fails.push(format!(
+                "PE-5: a small request failed for the batch's bytes: {error}"
+            ));
             w.rollback_staged_request(r2);
         }
     }
@@ -284,7 +321,9 @@ async fn per_request_bytes(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>)
         Some(error) => check(
             fails,
             matches!(error, namidb_storage::Error::Precondition(_))
-                && error.to_string().contains("NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES"),
+                && error
+                    .to_string()
+                    .contains("NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES"),
             format!("PE-5: over-cap request refusal {error:?}"),
         ),
         None => fails.push("PE-5: a request over the cap must be refused".into()),
@@ -315,10 +354,16 @@ async fn per_request_bytes(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>)
         }
     }
     let expected = if second.is_ok() { 7 } else { 5 };
-    check(fails, doubled == expected, format!("PE-5: {doubled} pairs doubled, want {expected}"));
+    check(
+        fails,
+        doubled == expected,
+        format!("PE-5: {doubled} pairs doubled, want {expected}"),
+    );
     // A fresh batch has the whole cap again.
     for (a, b) in &pairs[7..12] {
-        w.create_edge("R", *a, *b, &blob(100, 8000), false).await.unwrap();
+        w.create_edge("R", *a, *b, &blob(100, 8000), false)
+            .await
+            .unwrap();
     }
     w.commit_batch().await.unwrap();
     std::env::remove_var("NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES");
@@ -342,29 +387,59 @@ async fn meta_knob_round_trip(store: Arc<dyn ObjectStore>, fails: &mut Vec<Strin
     flush(&mut w).await;
     check(
         fails,
-        w.snapshot().manifest().manifest.parallel_edge_meta.is_empty(),
+        w.snapshot()
+            .manifest()
+            .manifest
+            .parallel_edge_meta
+            .is_empty(),
         "PE-2: a manifest written with the knob off claims no maintenance",
     );
     std::env::remove_var("NAMIDB_PARALLEL_EDGE_META");
 
     let count = w.snapshot().count_edge_type("R").await.unwrap();
-    check(fails, count == 4, format!("PE-2: count after the knob round trip {count}"));
+    check(
+        fails,
+        count == 4,
+        format!("PE-2: count after the knob round trip {count}"),
+    );
     let topo = w
         .snapshot()
         .identity_edge_instances_via_sst("R", c, EdgeDirection::Forward)
         .await
         .unwrap()
         .len();
-    check(fails, topo == 2, format!("PE-2: identity expansion of c {topo}"));
+    check(
+        fails,
+        topo == 2,
+        format!("PE-2: identity expansion of c {topo}"),
+    );
     compact(&mut w).await;
-    check(fails, flagged(&w, "R"), "PE-2: still flagged after compaction");
-    check(fails, last_seq(&w, "R").is_some(), "PE-2: adopted again after the backfill");
+    check(
+        fails,
+        flagged(&w, "R"),
+        "PE-2: still flagged after compaction",
+    );
+    check(
+        fails,
+        last_seq(&w, "R").is_some(),
+        "PE-2: adopted again after the backfill",
+    );
     let count = w.snapshot().count_edge_type("R").await.unwrap();
-    check(fails, count == 4, format!("PE-2: count after adoption {count}"));
-    w.update_edge_instance("R", c, d, 0, &record(9)).await.unwrap();
+    check(
+        fails,
+        count == 4,
+        format!("PE-2: count after adoption {count}"),
+    );
+    w.update_edge_instance("R", c, d, 0, &record(9))
+        .await
+        .unwrap();
     w.commit_batch().await.unwrap();
     let got = live(&w, "R", c, d).await;
-    check(fails, got == vec![(0, 9), (1, 1)], format!("PE-2: (c, d) holds {got:?}"));
+    check(
+        fails,
+        got == vec![(0, 9), (1, 1)],
+        format!("PE-2: (c, d) holds {got:?}"),
+    );
 }
 
 async fn expand(w: &WriterSession, a: NodeId) -> usize {
@@ -401,7 +476,8 @@ async fn narrow_budget(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     check(fails, n == 2, format!("PE-3: within budget expansion {n}"));
     check(
         fails,
-        after.meta_answers > before.meta_answers && after.narrow_fallbacks == before.narrow_fallbacks,
+        after.meta_answers > before.meta_answers
+            && after.narrow_fallbacks == before.narrow_fallbacks,
         "PE-3: a small sidecar answers from the metadata",
     );
     // Once cached it costs no fetch, whatever the budget.
@@ -412,7 +488,8 @@ async fn narrow_budget(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     check(fails, n == 2, format!("PE-3: cached expansion {n}"));
     check(
         fails,
-        after.narrow_fallbacks == before.narrow_fallbacks && after.meta_answers > before.meta_answers,
+        after.narrow_fallbacks == before.narrow_fallbacks
+            && after.meta_answers > before.meta_answers,
         "PE-3: cached sidecars answer",
     );
     std::env::remove_var("NAMIDB_PARALLEL_EDGE_META_NARROW_MAX_BYTES");
@@ -424,8 +501,12 @@ async fn scope_byte_bound(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) 
     let ids = nodes(&mut w, 100).await;
     let pairs: Vec<(NodeId, NodeId)> = (0..50).map(|i| (ids[i], ids[i + 50])).collect();
     for (a, b) in &pairs {
-        w.create_edge("R", *a, *b, &blob(0, 2000), false).await.unwrap();
-        w.create_edge("R", *a, *b, &blob(1, 2000), false).await.unwrap();
+        w.create_edge("R", *a, *b, &blob(0, 2000), false)
+            .await
+            .unwrap();
+        w.create_edge("R", *a, *b, &blob(1, 2000), false)
+            .await
+            .unwrap();
     }
     w.commit_batch().await.unwrap();
     flush(&mut w).await;
@@ -439,7 +520,9 @@ async fn scope_byte_bound(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) 
         .unwrap();
     let hydrated = w.edge_row_stats().hydrated_rows - before.hydrated_rows;
     for (a, b) in &pairs {
-        w.update_edge_instance("R", *a, *b, 1, &record(5)).await.unwrap();
+        w.update_edge_instance("R", *a, *b, 1, &record(5))
+            .await
+            .unwrap();
     }
     w.end_edge_row_scope().unwrap();
     w.commit_batch().await.unwrap();
@@ -460,7 +543,11 @@ async fn scope_byte_bound(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) 
             exact += 1;
         }
     }
-    check(fails, exact == pairs.len(), format!("PE-4: {exact} of 50 pairs exact"));
+    check(
+        fails,
+        exact == pairs.len(),
+        format!("PE-4: {exact} of 50 pairs exact"),
+    );
 }
 
 #[tokio::test]
@@ -475,5 +562,10 @@ async fn cf_edges_fixes() {
     meta_knob_round_trip(store.clone(), &mut fails).await;
     narrow_budget(store.clone(), &mut fails).await;
     scope_byte_bound(store.clone(), &mut fails).await;
-    assert!(fails.is_empty(), "{} failures:\n{}", fails.len(), fails.join("\n"));
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
 }

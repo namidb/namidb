@@ -258,13 +258,11 @@ pub fn relax_after_language_index_drop(next: &mut Manifest) {
         return;
     }
     let rel_sidecars = next.ssts.iter().any(|sst| {
-        sst.equality_property_indices
-            .iter()
-            .any(|index| {
-                crate::rel_index::is_descriptor_property(&index.property)
+        sst.equality_property_indices.iter().any(|index| {
+            crate::rel_index::is_descriptor_property(&index.property)
                     // 3.6 c-edges: parallel-relationship multiplicity sidecars.
                     || crate::parallel_meta::is_descriptor_property(&index.property)
-            })
+        })
     });
     if rel_sidecars {
         return;

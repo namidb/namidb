@@ -334,9 +334,7 @@ impl WriterSession {
         names: &[String],
         values: &[&Value],
     ) -> Result<bool> {
-        if !unique_point_seed_any_type_enabled()
-            || !unique_point_seed_enabled()
-            || label.is_empty()
+        if !unique_point_seed_any_type_enabled() || !unique_point_seed_enabled() || label.is_empty()
         {
             return Ok(false);
         }
@@ -403,7 +401,10 @@ mod tests {
             vec![Value::F64(-3.0), Value::I64(-3)]
         );
         assert_eq!(strict_variants(&Value::F64(2.5)), vec![Value::F64(2.5)]);
-        assert_eq!(strict_variants(&Value::I64(i64::MAX)), vec![Value::I64(i64::MAX)]);
+        assert_eq!(
+            strict_variants(&Value::I64(i64::MAX)),
+            vec![Value::I64(i64::MAX)]
+        );
         assert_eq!(
             strict_variants(&Value::Str("a".into())),
             vec![Value::Str("a".into())]
@@ -411,6 +412,9 @@ mod tests {
         let tuple = [Value::I64(1), Value::I64(2), Value::Str("x".into())];
         assert_eq!(tuple_variants(&tuple).unwrap().len(), 4);
         let wide: Vec<Value> = (0..5).map(Value::I64).collect();
-        assert!(tuple_variants(&wide).is_none(), "32 variants is past the cap");
+        assert!(
+            tuple_variants(&wide).is_none(),
+            "32 variants is past the cap"
+        );
     }
 }

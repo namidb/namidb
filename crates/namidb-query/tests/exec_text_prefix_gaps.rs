@@ -104,7 +104,10 @@ async fn search(writer: &WriterSession, query: &str) -> Vec<(NodeId, f64)> {
 
 fn record(body: &str) -> NodeWriteRecord {
     let mut properties = BTreeMap::new();
-    properties.insert("body".to_string(), namidb_core::Value::Str(body.to_string()));
+    properties.insert(
+        "body".to_string(),
+        namidb_core::Value::Str(body.to_string()),
+    );
     NodeWriteRecord {
         properties,
         schema_version: 1,
@@ -237,9 +240,18 @@ async fn spanish_prefixes_and_stopword_gaps_agree_on_every_path() {
     assert_eq!(plain[5], vec![3], "\"pensión de la vejez\"");
     assert_eq!(plain[6], vec![1, 2, 3], "pensión vejez");
 
-    let gaps = TextAnalyzer::Spanish.with_stopwords_and_gaps(true, true).unwrap();
+    let gaps = TextAnalyzer::Spanish
+        .with_stopwords_and_gaps(true, true)
+        .unwrap();
     assert_eq!(gaps, TextAnalyzer::SpanishStopwordGaps);
-    let gapped = differential("c-text-es-gaps", gaps, SPANISH, SPANISH_FRESH, SPANISH_QUERIES).await;
+    let gapped = differential(
+        "c-text-es-gaps",
+        gaps,
+        SPANISH,
+        SPANISH_FRESH,
+        SPANISH_QUERIES,
+    )
+    .await;
     assert_eq!(gapped[0], vec![0, 4], "jubilacio* (stop words)");
     // VHT-7: one stop word between `pensión` and `vejez`, as typed. Not doc
     // 2 (no stop word) nor doc 3 (two of them).
@@ -276,9 +288,18 @@ async fn english_prefixes_and_stopword_gaps_agree_on_every_path() {
     assert_eq!(plain[1], vec![1, 2], "connecti*");
     assert_eq!(plain[2], vec![2], "\"state of the art\"");
 
-    let gaps = TextAnalyzer::English.with_stopwords_and_gaps(true, true).unwrap();
+    let gaps = TextAnalyzer::English
+        .with_stopwords_and_gaps(true, true)
+        .unwrap();
     assert_eq!(gaps, TextAnalyzer::EnglishStopwordGaps);
-    let gapped = differential("c-text-en-gaps", gaps, ENGLISH, ENGLISH_FRESH, ENGLISH_QUERIES).await;
+    let gapped = differential(
+        "c-text-en-gaps",
+        gaps,
+        ENGLISH,
+        ENGLISH_FRESH,
+        ENGLISH_QUERIES,
+    )
+    .await;
     assert_eq!(gapped[0], vec![0, 4], "runn* (stop words)");
     assert_eq!(gapped[1], vec![1, 2], "connecti* (stop words)");
     // Not `state art`.

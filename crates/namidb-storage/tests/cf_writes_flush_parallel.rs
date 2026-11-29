@@ -37,7 +37,10 @@ fn last_seq(writer: &WriterSession) -> Option<u64> {
 async fn relationships(writer: &WriterSession, a: NodeId, b: NodeId) -> (usize, u64) {
     let snap = writer.snapshot();
     (
-        snap.lookup_edge_instances_via_sst("R", a, b).await.unwrap().len(),
+        snap.lookup_edge_instances_via_sst("R", a, b)
+            .await
+            .unwrap()
+            .len(),
         snap.count_edge_type("R").await.unwrap(),
     )
 }
@@ -69,7 +72,10 @@ async fn a_parallel_write_during_a_background_flush_does_not_supersede_it() {
     assert_eq!(ordinal, 2);
     w.commit_batch().await.unwrap();
     let moved = last_seq(&w).unwrap();
-    assert!(moved > flagged, "the commit moved last_seq: {flagged} -> {moved}");
+    assert!(
+        moved > flagged,
+        "the commit moved last_seq: {flagged} -> {moved}"
+    );
     w.upsert_node("A", NodeId::new(), &NodeWriteRecord::default())
         .unwrap();
     w.commit_batch().await.unwrap();
@@ -80,7 +86,11 @@ async fn a_parallel_write_during_a_background_flush_does_not_supersede_it() {
         matches!(outcome, BackgroundFlushInstall::Installed(_)),
         "superseded by a last_seq move"
     );
-    assert_eq!(last_seq(&w), Some(moved), "the install keeps the newer last_seq");
+    assert_eq!(
+        last_seq(&w),
+        Some(moved),
+        "the install keeps the newer last_seq"
+    );
     assert_eq!(relationships(&w, a, b).await, (3, 3));
 
     drop(w);

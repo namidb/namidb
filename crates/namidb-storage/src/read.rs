@@ -15897,7 +15897,10 @@ impl SnapshotCell {
     pub fn store(&self, snap: Arc<OwnedSnapshot>) {
         // 3.6 c-replica: a follower's cell takes the follower's snapshots
         // only.
-        if self.follower_only.load(std::sync::atomic::Ordering::Acquire) {
+        if self
+            .follower_only
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             FOLLOWER_CELL_STORES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 version = snap.manifest_version(),

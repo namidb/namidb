@@ -150,8 +150,7 @@ pub fn staging_during_commit_total_cap_bytes() -> usize {
 
 /// Bytes every writer of the process stages behind a commit in flight (the
 /// memory the commit pipeline holds beyond the sealed batches).
-static STAGED_BEHIND_TOTAL: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static STAGED_BEHIND_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub fn staged_during_commit_bytes() -> usize {
     STAGED_BEHIND_TOTAL.load(Ordering::Relaxed)
@@ -203,9 +202,7 @@ fn rollback_releases() -> bool {
 /// (3.6 pre-fix).
 fn process_fair_share() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !crate::background::env_flag_off("NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE")
-    })
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE"))
 }
 
 /// Statements admitted past the staging caps by [`request_exempt`].
@@ -1338,8 +1335,8 @@ impl WriterSession {
         }
         self.note_point_seed();
         crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6 c-write: FMW-7
-        // Boxed: keeps the layout of every caller's future (each unique check
-        // of a write plan) shallow.
+                                                               // Boxed: keeps the layout of every caller's future (each unique check
+                                                               // of a write plan) shallow.
         let single = [value.to_string()];
         Ok(
             Box::pin(self.seed_unique_string_candidates(label, property, &single))

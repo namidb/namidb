@@ -36,8 +36,7 @@ use crate::sst::search_delta::{
     SearchVersionTableReader, SearchVersionTableRef, SearchVersionTableWriter,
 };
 use crate::text::{
-    avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery,
-    PREFIX_EXPANSION_LIMIT,
+    avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery, PREFIX_EXPANSION_LIMIT,
 };
 
 #[path = "v4_external.rs"]

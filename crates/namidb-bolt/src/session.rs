@@ -1521,7 +1521,11 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                 if !bookmarks.is_empty() {
                     if let Some(e) = self
                         .backend
-                        .refuse_before_bookmark_wait(db.as_deref(), read_only, Some(cypher.as_str()))
+                        .refuse_before_bookmark_wait(
+                            db.as_deref(),
+                            read_only,
+                            Some(cypher.as_str()),
+                        )
                         .await
                     {
                         return self.fail_request(e.code(), e.message().to_string()).await;

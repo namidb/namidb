@@ -92,7 +92,10 @@ pub fn add(counter: &'static AtomicU64, by: u64) {
     if by == 0 {
         return;
     }
-    if DEFERRED.try_with(|deferred| deferred.push(counter, by)).is_err() {
+    if DEFERRED
+        .try_with(|deferred| deferred.push(counter, by))
+        .is_err()
+    {
         counter.fetch_add(by, Ordering::Relaxed);
     }
 }
@@ -124,7 +127,11 @@ mod tests {
 
         let applied = Arc::new(Deferred::default());
         scope(Arc::clone(&applied), async { add(&PROBE, 3) }).await;
-        assert_eq!(PROBE.load(Ordering::Relaxed), before + 1, "not yet published");
+        assert_eq!(
+            PROBE.load(Ordering::Relaxed),
+            before + 1,
+            "not yet published"
+        );
         applied.publish();
         applied.publish();
         assert_eq!(PROBE.load(Ordering::Relaxed), before + 4, "published once");

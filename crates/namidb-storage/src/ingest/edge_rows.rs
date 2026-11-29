@@ -318,7 +318,9 @@ impl WriterSession {
         self.edge_rows
             .rows
             .iter()
-            .filter(|(_, cached)| cached.dirty && cached.row.as_ref().is_some_and(ParallelRow::is_parallel))
+            .filter(|(_, cached)| {
+                cached.dirty && cached.row.as_ref().is_some_and(ParallelRow::is_parallel)
+            })
             .map(|((edge_type, _, _), _)| edge_type.clone())
             .collect()
     }
@@ -478,7 +480,11 @@ impl WriterSession {
     /// The staged batch's state for `key`: `None` when the batch holds
     /// nothing for it, `Some(None)` for a staged tombstone.
     fn staged_edge_row(&self, key: &RowKey) -> Result<Option<(Option<ParallelRow>, u64)>> {
-        match self.staged_memtable.get(&mem_key(key)).map(|entry| &entry.op) {
+        match self
+            .staged_memtable
+            .get(&mem_key(key))
+            .map(|entry| &entry.op)
+        {
             Some(MemOp::Upsert(payload)) => {
                 let record = EdgeWriteRecord::decode(payload)?;
                 Ok(Some((
@@ -734,7 +740,9 @@ impl WriterSession {
             ));
         }
         let own = self.begin_op_scope();
-        let result = self.create_edge_cached(&key, record, committed_absent).await;
+        let result = self
+            .create_edge_cached(&key, record, committed_absent)
+            .await;
         let staged = self.end_op_scope(own);
         let (lsn, ordinal) = result?;
         let staged = staged?;
@@ -897,8 +905,7 @@ impl WriterSession {
         ordinal: u32,
     ) -> Result<bool> {
         let key = row_key(edge_type, src, dst);
-        if !self.edge_type_has_parallel_rows(edge_type) && !self.edge_rows.rows.contains_key(&key)
-        {
+        if !self.edge_type_has_parallel_rows(edge_type) && !self.edge_rows.rows.contains_key(&key) {
             self.tombstone_edge(edge_type.to_string(), src, dst)?;
             return Ok(true);
         }
@@ -1047,8 +1054,7 @@ impl WriterSession {
     ) -> Result<u64> {
         Self::reject_reserved_edge_properties(record)?;
         let key = row_key(edge_type, src, dst);
-        if !self.edge_type_has_parallel_rows(edge_type) && !self.edge_rows.rows.contains_key(&key)
-        {
+        if !self.edge_type_has_parallel_rows(edge_type) && !self.edge_rows.rows.contains_key(&key) {
             return self.upsert_edge(edge_type.to_string(), src, dst, record);
         }
         let row = match self.edge_rows.rows.get(&key) {

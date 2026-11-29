@@ -1097,7 +1097,10 @@ mod indexed_sparse_filter {
         search_tiers::set_text_member_mask_for_tests(Some(false));
         if serves {
             assert_eq!(took.text_fallback(TextFallback::MemberMask), 1, "{took:?}");
-            assert!(search_tiers::thread_counts().1 > served_before, "k={k}: served");
+            assert!(
+                search_tiers::thread_counts().1 > served_before,
+                "k={k}: served"
+            );
         } else {
             assert_eq!(took.text_fallback(TextFallback::MemberMask), 0, "{took:?}");
             assert_eq!(search_tiers::thread_counts().1, served_before);

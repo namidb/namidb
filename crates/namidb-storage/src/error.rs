@@ -191,7 +191,10 @@ pub enum Error {
         "writer backlog: {staged_bytes} bytes are already staged behind the commit in \
          flight (cap {cap_bytes} bytes); nothing was applied, retry"
     )]
-    StagingBacklog { staged_bytes: usize, cap_bytes: usize },
+    StagingBacklog {
+        staged_bytes: usize,
+        cap_bytes: usize,
+    },
 
     /// A CRC or schema check on a stored artefact failed.
     #[error("corrupted artefact at {path}: {detail}")]

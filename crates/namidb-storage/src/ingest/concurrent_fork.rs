@@ -9,9 +9,9 @@ use namidb_core::{ConstraintKind, LabelId, NodeId, Schema, Value};
 
 use super::{next_flush_lineage, ClaimState, PendingTypes, WriterSession};
 use crate::concurrent::{
-    adjacency_key, edge_footprint, edge_key, edge_scan_any_key, edge_type_scan_key,
-    label_scan_key, node_key, node_removal_any_key, node_scan_any_key, property_key,
-    ConcurrentConflict, ConcurrentLog, ConcurrentWriteSet, ForkState, StagedOp,
+    adjacency_key, edge_footprint, edge_key, edge_scan_any_key, edge_type_scan_key, label_scan_key,
+    node_key, node_removal_any_key, node_scan_any_key, property_key, ConcurrentConflict,
+    ConcurrentLog, ConcurrentWriteSet, ForkState, StagedOp,
 };
 use crate::error::{Error, Result};
 use crate::flush::{EdgeWriteRecord, NodeWriteRecord};

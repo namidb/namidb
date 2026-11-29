@@ -34,7 +34,9 @@ async fn staging_behind_an_in_flight_commit_is_bounded_and_retryable() {
 
     // No batch in flight: staging is not bounded by the cap.
     for i in 0..40 {
-        writer.upsert_node("Doc", NodeId::new(), &record(i)).unwrap();
+        writer
+            .upsert_node("Doc", NodeId::new(), &record(i))
+            .unwrap();
     }
     let sealed = writer.seal_commit().await.unwrap();
     assert!(sealed.is_some(), "a batch is in flight");
@@ -50,7 +52,13 @@ async fn staging_behind_an_in_flight_commit_is_bounded_and_retryable() {
         assert!(staged < 1000, "the cap never refused");
     };
     assert!(
-        matches!(refused, namidb_storage::Error::StagingBacklog { cap_bytes: 4096, .. }),
+        matches!(
+            refused,
+            namidb_storage::Error::StagingBacklog {
+                cap_bytes: 4096,
+                ..
+            }
+        ),
         "{refused}"
     );
     assert!(staged > 0 && staged < 40, "{staged} rows fit 4 KiB");

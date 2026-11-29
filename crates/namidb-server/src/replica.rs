@@ -625,8 +625,7 @@ impl ReplicaLink {
                 }
             }
         }
-        if self.follower.head_age() > self.settings.max_staleness || self.follower.needs_refresh()
-        {
+        if self.follower.head_age() > self.settings.max_staleness || self.follower.needs_refresh() {
             // 3.6 cf-replica (REP-3): single-flight (a refresh that confirmed
             // the head while this one queued answers it), and a budget a zero
             // version wait cannot cancel.
@@ -699,7 +698,11 @@ impl ReplicaLink {
             return Err(format!("primary answered {}", response.status()));
         }
         let body: HeadBody = response.json().await.map_err(|e| e.to_string())?;
-        if body.namespace.as_deref().is_some_and(|ns| ns != self.namespace) {
+        if body
+            .namespace
+            .as_deref()
+            .is_some_and(|ns| ns != self.namespace)
+        {
             return Err("primary answered for another namespace".into());
         }
         Ok(body.version)
@@ -1116,8 +1119,7 @@ pub(crate) async fn refuse_admin_single(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if state.replica.is_some()
-        && !admin_allowed_on_replica(request.method(), request.uri().path())
+    if state.replica.is_some() && !admin_allowed_on_replica(request.method(), request.uri().path())
     {
         return Refusal::NotPrimary.into_response();
     }

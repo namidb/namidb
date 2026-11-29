@@ -128,7 +128,8 @@ pub struct Manifest {
     /// that does not know the field drops it on rewrite, which only sends
     /// the type back through the sidecar backfill.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub parallel_edge_meta: std::collections::BTreeMap<String, crate::parallel_meta::ParallelEdgeMeta>,
+    pub parallel_edge_meta:
+        std::collections::BTreeMap<String, crate::parallel_meta::ParallelEdgeMeta>,
     /// Declared relationship-property indexes
     /// (`CREATE INDEX FOR ()-[r:T]-() ON (r.p)`). Their postings are
     /// sidecars of the forward edge SSTs ([`crate::rel_index`]). Absent
@@ -979,9 +980,7 @@ impl From<TextIndexDescriptor> for TextIndexDescriptorWire {
             analyzer,
             language,
             stopwords: descriptor.analyzer.is_some_and(TextAnalyzer::stopwords),
-            stopword_gaps: descriptor
-                .analyzer
-                .is_some_and(TextAnalyzer::stopword_gaps),
+            stopword_gaps: descriptor.analyzer.is_some_and(TextAnalyzer::stopword_gaps),
         }
     }
 }

@@ -4840,8 +4840,15 @@ mod tests {
         .await
         .unwrap();
         assert!(served.is_some(), "the fixture serves a member search");
-        assert!(hook.peak.load(AtomicOrdering::SeqCst) > 0, "the masks were charged");
-        assert_eq!(hook.held.load(AtomicOrdering::SeqCst), 0, "and released at the end");
+        assert!(
+            hook.peak.load(AtomicOrdering::SeqCst) > 0,
+            "the masks were charged"
+        );
+        assert_eq!(
+            hook.held.load(AtomicOrdering::SeqCst),
+            0,
+            "and released at the end"
+        );
 
         // Six members over at least one segment: more probes than one.
         crate::search_tiers::set_text_member_mask_max_probes_for_tests(Some(1));
@@ -4853,7 +4860,11 @@ mod tests {
             .text_search_members("law_text", "Articulo", &query, 10, &members)
             .await;
         crate::search_tiers::set_text_member_mask_max_probes_for_tests(None);
-        assert_eq!(declined.unwrap(), None, "over the cap: the caller keeps widening");
+        assert_eq!(
+            declined.unwrap(),
+            None,
+            "over the cap: the caller keeps widening"
+        );
         assert_eq!(uncapped.unwrap(), served);
     }
 

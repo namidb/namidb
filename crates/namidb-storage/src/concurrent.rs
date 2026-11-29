@@ -325,12 +325,12 @@ pub fn fork_memory_accounting() -> bool {
 
 fn scan_memo_skips() -> u32 {
     static SKIPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *SKIPS.get_or_init(|| {
-        match env_usize_or(SCAN_MEMO_SKIPS_ENV, DEFAULT_SCAN_MEMO_SKIPS) {
+    *SKIPS.get_or_init(
+        || match env_usize_or(SCAN_MEMO_SKIPS_ENV, DEFAULT_SCAN_MEMO_SKIPS) {
             0 => u32::MAX,
             n => u32::try_from(n).unwrap_or(u32::MAX),
-        }
-    })
+        },
+    )
 }
 
 /// Keys retained by every footprint log of the process.
@@ -591,9 +591,7 @@ impl LogInner {
             LOG_EVICTIONS.fetch_add(1, Ordering::Relaxed);
             self.sync_total();
         }
-        if LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap
-            && !self.open.is_empty()
-            && over_share(self)
+        if LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap && !self.open.is_empty() && over_share(self)
         {
             self.keys = 0;
             self.open.clear();

@@ -188,6 +188,10 @@ async fn discarded_fork_attempts_do_not_count() {
     );
     apply(&mut writer, &delete, &p, retried).await.unwrap();
     let after = namidb_query::exec::delete_batch_stats();
-    assert_eq!(after.nodes - before.nodes, 1, "one deleted node, counted once");
+    assert_eq!(
+        after.nodes - before.nodes,
+        1,
+        "one deleted node, counted once"
+    );
     assert_eq!(after.operators - before.operators, 1);
 }

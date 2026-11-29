@@ -152,7 +152,11 @@ impl ParamJson {
                 .collect::<Vec<_>>()
                 .into(),
             ParamJson::Nums(values) => values.iter().map(|n| num(*n)).collect::<Vec<_>>().into(),
-            ParamJson::List(items) => items.iter().map(ParamJson::to_json).collect::<Vec<_>>().into(),
+            ParamJson::List(items) => items
+                .iter()
+                .map(ParamJson::to_json)
+                .collect::<Vec<_>>()
+                .into(),
             ParamJson::Map(entries) => serde_json::Value::Object(
                 entries
                     .iter()
@@ -260,7 +264,10 @@ impl<'de> Visitor<'de> for ValueVisitor {
                 (other, _) => {
                     let mut list: Vec<ParamJson> = match nums.take() {
                         Some(nums) => nums.into_iter().map(ParamJson::Num).collect(),
-                        None => floats.drain(..).map(|f| ParamJson::Num(JsonNum::F64(f))).collect(),
+                        None => floats
+                            .drain(..)
+                            .map(|f| ParamJson::Num(JsonNum::F64(f)))
+                            .collect(),
                     };
                     list.push(other);
                     while let Some(item) = seq.next_element::<ParamJson>()? {
@@ -335,7 +342,8 @@ mod tests {
 
     fn both(text: &str) -> (Result<Params, String>, Result<Params, String>) {
         let compact: ParamMap = serde_json::from_str(text).unwrap();
-        let legacy: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).unwrap();
+        let legacy: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(text).unwrap();
         (compact.to_runtime(), crate::params_from_json(&legacy))
     }
 
@@ -379,8 +387,8 @@ mod tests {
         }
         // A non-object `params` fails the same way.
         let compact = serde_json::from_str::<ParamMap>("[1, 2]").unwrap_err();
-        let legacy =
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>("[1, 2]").unwrap_err();
+        let legacy = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>("[1, 2]")
+            .unwrap_err();
         assert_eq!(compact.to_string(), legacy.to_string());
     }
 }

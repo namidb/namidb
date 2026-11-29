@@ -108,7 +108,8 @@ impl Snapshot<'_> {
         &self,
         edge_type: &str,
     ) -> Result<Option<ParallelTables>> {
-        self.load_parallel_tables(edge_type, narrow_max_bytes()).await
+        self.load_parallel_tables(edge_type, narrow_max_bytes())
+            .await
     }
 
     async fn load_parallel_tables(
@@ -259,7 +260,12 @@ impl Snapshot<'_> {
         // to the query's memory hook.
         let mut meter = crate::cancel::RetainMeter::new();
         let mut candidates: BTreeSet<Pair> = BTreeSet::new();
-        for (index, entry) in tables.0.iter().flat_map(|table| table.entries.iter()).enumerate() {
+        for (index, entry) in tables
+            .0
+            .iter()
+            .flat_map(|table| table.entries.iter())
+            .enumerate()
+        {
             if index % crate::cancel::CHECK_STRIDE == 0 {
                 crate::cancel::check()?;
             }
@@ -272,8 +278,13 @@ impl Snapshot<'_> {
                 meter.add(2 * CANDIDATE_BYTES + entry.ordinals.len() * 4)?;
             }
         }
-        self.resolve_parallel_candidates(edge_type, &tables, candidates.into_iter().collect(), &mut out)
-            .await?;
+        self.resolve_parallel_candidates(
+            edge_type,
+            &tables,
+            candidates.into_iter().collect(),
+            &mut out,
+        )
+        .await?;
         parallel_meta::note_answer();
         Ok(Some(out))
     }
@@ -381,7 +392,9 @@ impl Snapshot<'_> {
         }
         let Some(tables) = self.parallel_tables_narrow(edge_type).await? else {
             parallel_meta::note_fallback();
-            return self.lookup_edge_instances_via_sst(edge_type, src, dst).await;
+            return self
+                .lookup_edge_instances_via_sst(edge_type, src, dst)
+                .await;
         };
         parallel_meta::note_answer();
         if let Some(entry) = self.edge_mem_entry(edge_type, src, dst) {
@@ -454,7 +467,10 @@ impl Snapshot<'_> {
             })
             .collect();
         match tables {
-            Some(tables) => self.expand_parallel_topology(edge_type, &tables, edges).await,
+            Some(tables) => {
+                self.expand_parallel_topology(edge_type, &tables, edges)
+                    .await
+            }
             None => Ok(edges),
         }
     }

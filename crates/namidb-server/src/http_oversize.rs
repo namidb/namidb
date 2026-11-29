@@ -52,8 +52,7 @@ async fn drain(mut body: Body, max_bytes: u64, max_time: Duration) -> bool {
     let read = async {
         let mut seen: u64 = 0;
         loop {
-            let frame =
-                std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
             match frame {
                 None => return true,
                 Some(Err(_)) => return false,
@@ -126,7 +125,9 @@ mod tests {
             return;
         }
         let (store, paths) = namidb_storage::parse_uri("memory://c-write-oversize").unwrap();
-        let writer = namidb_storage::WriterSession::open(store, paths).await.unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
         let state = crate::AppState::new(writer, None, "c-write-oversize".into())
             .with_http_body_limit(64 * 1024);
         let app = crate::build_router(state);
@@ -176,10 +177,7 @@ mod tests {
         let before = drained();
         let response = respond_after_drain_body(
             chunked(4, 1024),
-            Response::builder()
-                .status(413)
-                .body(Body::empty())
-                .unwrap(),
+            Response::builder().status(413).body(Body::empty()).unwrap(),
         )
         .await;
         assert_eq!(response.status(), 413);
@@ -193,10 +191,7 @@ mod tests {
             .unwrap();
         let response = respond_after_drain(
             request,
-            Response::builder()
-                .status(413)
-                .body(Body::empty())
-                .unwrap(),
+            Response::builder().status(413).body(Body::empty()).unwrap(),
         )
         .await;
         assert_eq!(response.headers()[header::CONNECTION], "close");

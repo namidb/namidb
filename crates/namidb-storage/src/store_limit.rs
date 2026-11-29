@@ -1018,7 +1018,12 @@ mod tests {
             .unwrap();
             assert_eq!(read.len(), 16);
             let waited = started.elapsed() >= Duration::from_millis(1500);
-            assert_eq!(waited, statement_waits, "lane {lane}: {:?}", started.elapsed());
+            assert_eq!(
+                waited,
+                statement_waits,
+                "lane {lane}: {:?}",
+                started.elapsed()
+            );
             assert_eq!(foreground_lane_reads() > lane_before, !statement_waits);
             for read in background {
                 read.await.unwrap().unwrap();
@@ -1026,11 +1031,17 @@ mod tests {
             queued.await.unwrap().unwrap();
         }
         let peak = slow.peak.load(Ordering::SeqCst);
-        assert!(peak <= 3, "two shared permits and one statement permit: peak {peak}");
+        assert!(
+            peak <= 3,
+            "two shared permits and one statement permit: peak {peak}"
+        );
         assert_eq!(default_foreground_reads(64), 16);
         assert_eq!(default_foreground_reads(1024), 256);
         assert_eq!(default_foreground_reads(0), 0);
-        assert!(StoreLimits::new(0, 1).with_foreground_reads(8).foreground_reads.is_none());
+        assert!(StoreLimits::new(0, 1)
+            .with_foreground_reads(8)
+            .foreground_reads
+            .is_none());
     }
 
     #[tokio::test]

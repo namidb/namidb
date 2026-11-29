@@ -51,7 +51,10 @@ pub enum SidecarWarmMode {
 }
 
 fn parse_mode(raw: Option<&str>) -> SidecarWarmMode {
-    match raw.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+    match raw
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("0" | "off" | "false" | "no") => SidecarWarmMode::Off,
         Some("navigation" | "nav") => SidecarWarmMode::Navigation,
         _ => SidecarWarmMode::Leaves,
@@ -120,23 +123,47 @@ fn paged_sidecars(desc: &SstDescriptor) -> Vec<(&str, u64, PagedTreeShape)> {
     let mut out = Vec::new();
     for index in &desc.unique_property_indices {
         if let Some(paged) = &index.paged {
-            out.push((paged.path.as_str(), paged.size_bytes, PagedTreeShape::Property));
+            out.push((
+                paged.path.as_str(),
+                paged.size_bytes,
+                PagedTreeShape::Property,
+            ));
         } else if index.format == PropertyIndexFormat::PagedV1 {
-            out.push((index.path.as_str(), index.size_bytes, PagedTreeShape::Property));
+            out.push((
+                index.path.as_str(),
+                index.size_bytes,
+                PagedTreeShape::Property,
+            ));
         }
     }
     for index in &desc.equality_property_indices {
         if let Some(paged) = &index.paged {
-            out.push((paged.path.as_str(), paged.size_bytes, PagedTreeShape::Property));
+            out.push((
+                paged.path.as_str(),
+                paged.size_bytes,
+                PagedTreeShape::Property,
+            ));
         } else if index.format == PropertyIndexFormat::PagedV1 {
-            out.push((index.path.as_str(), index.size_bytes, PagedTreeShape::Property));
+            out.push((
+                index.path.as_str(),
+                index.size_bytes,
+                PagedTreeShape::Property,
+            ));
         }
     }
     for index in &desc.composite_equality_indices {
         if let Some(paged) = &index.paged {
-            out.push((paged.path.as_str(), paged.size_bytes, PagedTreeShape::Property));
+            out.push((
+                paged.path.as_str(),
+                paged.size_bytes,
+                PagedTreeShape::Property,
+            ));
         } else if index.format == PropertyIndexFormat::PagedV1 {
-            out.push((index.path.as_str(), index.size_bytes, PagedTreeShape::Property));
+            out.push((
+                index.path.as_str(),
+                index.size_bytes,
+                PagedTreeShape::Property,
+            ));
         }
     }
     if let Some(label) = &desc.label_index {
@@ -220,7 +247,10 @@ impl Snapshot<'_> {
     /// first, within [`leaf_budget_bytes`]. Call inside
     /// [`crate::warm::background_scope`]: each tree waits for running
     /// statements first. Returns the bytes warmed.
-    pub(crate) async fn prefetch_node_sidecar_leaves(&self, mut trees: Vec<WarmedTree>) -> Result<u64> {
+    pub(crate) async fn prefetch_node_sidecar_leaves(
+        &self,
+        mut trees: Vec<WarmedTree>,
+    ) -> Result<u64> {
         if sidecar_warm_mode() != SidecarWarmMode::Leaves || trees.is_empty() {
             return Ok(0);
         }
@@ -252,19 +282,21 @@ impl Snapshot<'_> {
             selected[index].1 = true;
             selected[index].2 += cost;
         }
-        let warms = selected.into_iter().map(|(tree, postings, allowance)| async move {
-            prefetch_check()?;
-            let _ = crate::warm::yield_to_foreground().await;
-            let mut remaining = allowance;
-            match warm_paged_leaves(&tree.source, &tree.plan, postings, &mut remaining).await {
-                Ok(warmed) => Ok(warmed),
-                Err(error) if is_interrupt(&error) => Err(error),
-                Err(error) => {
-                    tracing::debug!(%error, "sidecar leaf warm-up skipped a tree");
-                    Ok(Default::default())
+        let warms = selected
+            .into_iter()
+            .map(|(tree, postings, allowance)| async move {
+                prefetch_check()?;
+                let _ = crate::warm::yield_to_foreground().await;
+                let mut remaining = allowance;
+                match warm_paged_leaves(&tree.source, &tree.plan, postings, &mut remaining).await {
+                    Ok(warmed) => Ok(warmed),
+                    Err(error) if is_interrupt(&error) => Err(error),
+                    Err(error) => {
+                        tracing::debug!(%error, "sidecar leaf warm-up skipped a tree");
+                        Ok(Default::default())
+                    }
                 }
-            }
-        });
+            });
         let mut warming = futures::stream::iter(warms).buffer_unordered(LEAF_FANOUT);
         let mut bytes = 0u64;
         while let Some(result) = warming.next().await {

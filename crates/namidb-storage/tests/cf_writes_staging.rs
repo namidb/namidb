@@ -37,7 +37,9 @@ async fn open(store: &Arc<dyn ObjectStore>, name: &str) -> (WriterSession, Names
 /// `settle_in_flight`.
 async fn in_flight(writer: &mut WriterSession, from: usize, n: usize) {
     for i in from..from + n {
-        writer.upsert_node("Doc", NodeId::new(), &record(i)).unwrap();
+        writer
+            .upsert_node("Doc", NodeId::new(), &record(i))
+            .unwrap();
     }
     assert!(writer.seal_commit().await.unwrap().is_some());
 }
@@ -73,7 +75,13 @@ async fn staging_caps_bound_the_backlog_not_the_statement() {
         .upsert_node("Doc", NodeId::new(), &record(9_000))
         .unwrap_err();
     assert!(
-        matches!(refused, Error::StagingBacklog { cap_bytes: 4096, .. }),
+        matches!(
+            refused,
+            Error::StagingBacklog {
+                cap_bytes: 4096,
+                ..
+            }
+        ),
         "{refused}"
     );
     a.rollback_staged_request(mark);
@@ -86,7 +94,8 @@ async fn staging_caps_bound_the_backlog_not_the_statement() {
     in_flight(&mut a, 2_000, 5).await;
     let mark = a.begin_staged_request();
     for i in 0..50 {
-        a.upsert_node("Doc", NodeId::new(), &record(3_000 + i)).unwrap();
+        a.upsert_node("Doc", NodeId::new(), &record(3_000 + i))
+            .unwrap();
     }
     assert!(namidb_storage::staged_during_commit_bytes() > 4 * 1024);
     a.rollback_staged_request(mark);
@@ -120,7 +129,8 @@ async fn staging_caps_bound_the_backlog_not_the_statement() {
     in_flight(&mut a, 6_000, 5).await;
     let _mark = a.begin_staged_request();
     for i in 0..100 {
-        a.upsert_node("Doc", NodeId::new(), &record(7_000 + i)).unwrap();
+        a.upsert_node("Doc", NodeId::new(), &record(7_000 + i))
+            .unwrap();
     }
     a.commit_staged_request();
     assert!(namidb_storage::staged_during_commit_bytes() > 8 * 1024);
@@ -133,7 +143,13 @@ async fn staging_caps_bound_the_backlog_not_the_statement() {
         .upsert_node("Doc", NodeId::new(), &record(8_000))
         .unwrap_err();
     assert!(
-        matches!(refused, Error::StagingBacklog { cap_bytes: 8192, .. }),
+        matches!(
+            refused,
+            Error::StagingBacklog {
+                cap_bytes: 8192,
+                ..
+            }
+        ),
         "{refused}"
     );
     e.settle_in_flight().await.unwrap();

@@ -284,7 +284,10 @@ async fn a_replica_sees_every_commit_in_order_and_never_a_torn_state() {
                 assert_eq!(answer.role.as_deref(), Some("replica"));
                 assert!(answer.lag.is_some());
                 let version = answer.version.unwrap();
-                assert!(version >= last, "a replica read went back: {version} < {last}");
+                assert!(
+                    version >= last,
+                    "a replica read went back: {version} < {last}"
+                );
                 last = version;
                 assert_eq!(
                     int(&answer, "docs"),
@@ -346,7 +349,11 @@ async fn a_replica_sees_every_commit_in_order_and_never_a_torn_state() {
         )
         .await;
         let version = written.version.unwrap();
-        assert!(link.follower.await_version(version, Duration::from_secs(5)).await.unwrap());
+        assert!(link
+            .follower
+            .await_version(version, Duration::from_secs(5))
+            .await
+            .unwrap());
         versions.push(*seen.borrow_and_update());
         assert!(versions.windows(2).all(|w| w[0] < w[1]), "{versions:?}");
     }
@@ -379,10 +386,18 @@ async fn min_version_waits_then_answers_replica_behind() {
         let app = primary_app.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            cypher(&app, "CREATE (:Doc {k: 2})", None).await.version.unwrap()
+            cypher(&app, "CREATE (:Doc {k: 2})", None)
+                .await
+                .version
+                .unwrap()
         })
     };
-    let read = cypher(&replica_app, "MATCH (d:Doc) RETURN count(d) AS c", Some(v1 + 1)).await;
+    let read = cypher(
+        &replica_app,
+        "MATCH (d:Doc) RETURN count(d) AS c",
+        Some(v1 + 1),
+    )
+    .await;
     let v2 = writer.await.unwrap();
     assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
     assert!(read.version.unwrap() > v1);
@@ -390,7 +405,12 @@ async fn min_version_waits_then_answers_replica_behind() {
 
     // Never committed: refused at the budget, typed and retryable.
     let started = std::time::Instant::now();
-    let behind = cypher(&replica_app, "MATCH (d:Doc) RETURN count(d) AS c", Some(v2 + 50)).await;
+    let behind = cypher(
+        &replica_app,
+        "MATCH (d:Doc) RETURN count(d) AS c",
+        Some(v2 + 50),
+    )
+    .await;
     assert!(started.elapsed() >= Duration::from_millis(350));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(behind.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -436,7 +456,12 @@ async fn every_write_surface_is_refused_and_nothing_is_written() {
         "UNWIND range(1, 3) AS i CALL { WITH i CREATE (:Doc {k: i}) } IN TRANSACTIONS OF 1 ROWS",
     ] {
         let answer = cypher(&app, query, None).await;
-        assert_eq!(answer.status, StatusCode::MISDIRECTED_REQUEST, "{query}: {:?}", answer.body);
+        assert_eq!(
+            answer.status,
+            StatusCode::MISDIRECTED_REQUEST,
+            "{query}: {:?}",
+            answer.body
+        );
         assert_eq!(answer.body["code"], "not_primary", "{query}");
         assert_eq!(answer.role.as_deref(), Some("replica"));
         let message = answer.body["error"].as_str().unwrap();
@@ -447,7 +472,12 @@ async fn every_write_surface_is_refused_and_nothing_is_written() {
     assert_eq!(read.status, StatusCode::OK);
     assert_eq!(int(&read, "c"), 1);
     // Admin routes that write are refused; the query list is served.
-    for uri in ["/v0/admin/flush", "/v0/admin/compact", "/v0/admin/sweep", "/v0/admin/backup"] {
+    for uri in [
+        "/v0/admin/flush",
+        "/v0/admin/compact",
+        "/v0/admin/sweep",
+        "/v0/admin/backup",
+    ] {
         let request = Request::builder()
             .method("POST")
             .uri(uri)
@@ -464,23 +494,30 @@ async fn every_write_surface_is_refused_and_nothing_is_written() {
     assert_eq!(send(&app, request).await.status, StatusCode::OK);
 
     // Bolt: write statements and write-mode BEGIN.
-    let backend = crate::bolt::ServerBackend::new(
-        replica.clone(),
-        Arc::new(std::sync::Mutex::new(None)),
-    );
+    let backend =
+        crate::bolt::ServerBackend::new(replica.clone(), Arc::new(std::sync::Mutex::new(None)));
     let refused = backend
         .run("CREATE (:Doc {k: 9})", Default::default())
         .await
         .unwrap_err();
-    assert!(matches!(refused, BackendError::NotALeader(_)), "{refused:?}");
+    assert!(
+        matches!(refused, BackendError::NotALeader(_)),
+        "{refused:?}"
+    );
     assert_eq!(refused.code(), "Neo.ClientError.Cluster.NotALeader");
     let refused = backend
         .run("CREATE INDEX FOR (d:Doc) ON (d.k)", Default::default())
         .await
         .unwrap_err();
-    assert!(matches!(refused, BackendError::NotALeader(_)), "{refused:?}");
+    assert!(
+        matches!(refused, BackendError::NotALeader(_)),
+        "{refused:?}"
+    );
     let refused = backend.begin_tx().await.unwrap_err();
-    assert!(matches!(refused, BackendError::NotALeader(_)), "{refused:?}");
+    assert!(
+        matches!(refused, BackendError::NotALeader(_)),
+        "{refused:?}"
+    );
     // A read-mode transaction serves; a write inside it keeps the access
     // mode error.
     backend.begin_tx_on_mode(None, true).await.unwrap();
@@ -501,7 +538,11 @@ async fn every_write_surface_is_refused_and_nothing_is_written() {
     assert_eq!(read.rows.len(), 1);
 
     assert_eq!(replica.snapshot.manifest_version(), version_before);
-    assert_eq!(log.other.load(Ordering::SeqCst), 0, "a replica wrote a namespace object");
+    assert_eq!(
+        log.other.load(Ordering::SeqCst),
+        0,
+        "a replica wrote a namespace object"
+    );
     assert_eq!(
         namidb_storage::replica_store::refused_writes(),
         refused_before,
@@ -521,10 +562,8 @@ async fn bolt_bookmarks_wait_on_a_replica() {
     let mut s = (*settings()).clone();
     s.min_version_wait = Duration::from_millis(300);
     let (replica, _) = replica_on(store.clone(), paths.clone(), Arc::new(s)).await;
-    let backend = crate::bolt::ServerBackend::new(
-        replica.clone(),
-        Arc::new(std::sync::Mutex::new(None)),
-    );
+    let backend =
+        crate::bolt::ServerBackend::new(replica.clone(), Arc::new(std::sync::Mutex::new(None)));
     let v2 = cypher(&primary_app, "CREATE (:Doc {k: 2})", None)
         .await
         .version
@@ -545,7 +584,10 @@ async fn bolt_bookmarks_wait_on_a_replica() {
         .await
         .unwrap_err();
     assert!(matches!(late, BackendError::BookmarkTimeout(_)), "{late:?}");
-    assert_eq!(late.code(), "Neo.TransientError.Transaction.BookmarkTimeout");
+    assert_eq!(
+        late.code(),
+        "Neo.TransientError.Transaction.BookmarkTimeout"
+    );
 }
 
 /// The primary compacts and sweeps under the replica's reads: a read in
@@ -579,22 +621,20 @@ async fn primary_compaction_and_sweep_during_replica_reads() {
         .await
         .unwrap();
     // The old version still reads (its files are leased).
-    assert_eq!(
-        in_flight.borrow().scan_label("Doc").await.unwrap().len(),
-        3
-    );
+    assert_eq!(in_flight.borrow().scan_label("Doc").await.unwrap().len(), 3);
     drop(in_flight);
-    let read = cypher(
-        &app,
-        "MATCH (d:Doc) RETURN count(d) AS c",
-        after.version,
-    )
-    .await;
+    let read = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", after.version).await;
     assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
     assert_eq!(int(&read, "c"), 4);
-    namidb_storage::sweep_orphans(&ms, primary.snapshot.retention_horizon(), Duration::ZERO, 4, true)
-        .await
-        .unwrap();
+    namidb_storage::sweep_orphans(
+        &ms,
+        primary.snapshot.retention_horizon(),
+        Duration::ZERO,
+        4,
+        true,
+    )
+    .await
+    .unwrap();
     let read = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", None).await;
     assert_eq!(int(&read, "c"), 4);
 }
@@ -610,7 +650,13 @@ async fn restart_of_primary_or_replica_is_followed() {
     cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
     let (replica, _) = replica_on(store.clone(), paths.clone(), settings()).await;
     let app = build_router(replica.clone());
-    assert_eq!(int(&cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", None).await, "c"), 1);
+    assert_eq!(
+        int(
+            &cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", None).await,
+            "c"
+        ),
+        1
+    );
 
     // The primary restarts: the old session goes, a new one claims.
     drop(primary_app);
@@ -629,9 +675,18 @@ async fn restart_of_primary_or_replica_is_followed() {
     drop(replica);
     let written = cypher(&primary_app, "CREATE (:Doc {k: 3})", None).await;
     let (replica, _) = replica_on(store.clone(), paths.clone(), settings()).await;
-    assert_eq!(replica.snapshot.manifest_version(), written.version.unwrap());
+    assert_eq!(
+        replica.snapshot.manifest_version(),
+        written.version.unwrap()
+    );
     let app = build_router(replica);
-    assert_eq!(int(&cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", None).await, "c"), 3);
+    assert_eq!(
+        int(
+            &cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", None).await,
+            "c"
+        ),
+        3
+    );
 }
 
 /// Readiness reports role, version and lag; a store that stops answering
@@ -649,12 +704,18 @@ async fn health_reports_lag_and_goes_stale_without_the_store() {
     let app = build_router(replica.clone());
     let health = send(
         &app,
-        Request::builder().uri("/v0/health").body(Body::empty()).unwrap(),
+        Request::builder()
+            .uri("/v0/health")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(health.status, StatusCode::OK, "{:?}", health.body);
     assert_eq!(health.body["role"], "replica");
-    assert_eq!(health.body["manifest_version"], replica.snapshot.manifest_version());
+    assert_eq!(
+        health.body["manifest_version"],
+        replica.snapshot.manifest_version()
+    );
     assert!(health.body["lag_ms"].as_u64().unwrap() < 200);
 
     // The store becomes unreachable: the head cannot be confirmed any more.
@@ -662,10 +723,18 @@ async fn health_reports_lag_and_goes_stale_without_the_store() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let health = send(
         &app,
-        Request::builder().uri("/v0/health").body(Body::empty()).unwrap(),
+        Request::builder()
+            .uri("/v0/health")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
-    assert_eq!(health.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", health.body);
+    assert_eq!(
+        health.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        health.body
+    );
     assert_eq!(health.body["stale"], true);
     let read = cypher(&app, "RETURN 1 AS one", None).await;
     assert_eq!(read.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -687,7 +756,10 @@ async fn the_head_long_poll_carries_commits_to_the_replica() {
     cypher(&primary_app, "CREATE (:Doc {k: 1})", None).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(std::future::IntoFuture::into_future(axum::serve(listener, primary_app.clone())));
+    let server = tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
+        listener,
+        primary_app.clone(),
+    )));
 
     // The route itself: waits for a newer version, or answers at the wait.
     let v1 = primary_state.snapshot.manifest_version();
@@ -777,7 +849,11 @@ async fn multi_tenant_replica_never_creates_a_namespace() {
     let missing = send(&app, post("/rep-missing/v0/cypher", "RETURN 1 AS one")).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND, "{:?}", missing.body);
     assert_eq!(missing.body["code"], "namespace_not_found");
-    let read = send(&app, post("/rep-mt/v0/cypher", "MATCH (d:Doc) RETURN count(d) AS c")).await;
+    let read = send(
+        &app,
+        post("/rep-mt/v0/cypher", "MATCH (d:Doc) RETURN count(d) AS c"),
+    )
+    .await;
     assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
     assert_eq!(int(&read, "c"), 1);
     assert_eq!(read.role.as_deref(), Some("replica"));
@@ -956,12 +1032,26 @@ async fn a_write_is_refused_before_the_version_wait() {
     let future = replica.snapshot.manifest_version() + 1000;
     let started = std::time::Instant::now();
     let write = cypher(&app, "MATCH (d:Doc) SET d.k = 2", Some(future)).await;
-    assert_eq!(write.status, StatusCode::MISDIRECTED_REQUEST, "{:?}", write.body);
+    assert_eq!(
+        write.status,
+        StatusCode::MISDIRECTED_REQUEST,
+        "{:?}",
+        write.body
+    );
     assert_eq!(write.body["code"], "not_primary");
-    assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(1000),
+        "{:?}",
+        started.elapsed()
+    );
     // EXPLAIN of a write runs nothing and is still answered.
     let explain = cypher(&app, "EXPLAIN CREATE (:Doc {k: 3})", None).await;
-    assert_ne!(explain.status, StatusCode::MISDIRECTED_REQUEST, "{:?}", explain.body);
+    assert_ne!(
+        explain.status,
+        StatusCode::MISDIRECTED_REQUEST,
+        "{:?}",
+        explain.body
+    );
     // A read with the same version still waits and answers replica_behind.
     let read = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", Some(future)).await;
     assert_eq!(read.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -969,10 +1059,8 @@ async fn a_write_is_refused_before_the_version_wait() {
 
     // Bolt: a write auto-commit RUN or write BEGIN with bookmarks is
     // refused before the wait.
-    let backend = crate::bolt::ServerBackend::new(
-        replica.clone(),
-        Arc::new(std::sync::Mutex::new(None)),
-    );
+    let backend =
+        crate::bolt::ServerBackend::new(replica.clone(), Arc::new(std::sync::Mutex::new(None)));
     let refused = backend
         .refuse_before_bookmark_wait(None, false, Some("CREATE (:Doc {k: 4})"))
         .await
@@ -982,8 +1070,14 @@ async fn a_write_is_refused_before_the_version_wait() {
         .refuse_before_bookmark_wait(None, false, Some("MATCH (d:Doc) RETURN d"))
         .await
         .is_none());
-    assert!(backend.refuse_before_bookmark_wait(None, false, None).await.is_some());
-    assert!(backend.refuse_before_bookmark_wait(None, true, None).await.is_none());
+    assert!(backend
+        .refuse_before_bookmark_wait(None, false, None)
+        .await
+        .is_some());
+    assert!(backend
+        .refuse_before_bookmark_wait(None, true, None)
+        .await
+        .is_none());
 }
 
 /// REP-4, REP-5: on a replica, Bolt ROUTE names no writer (or the primary
@@ -999,10 +1093,8 @@ async fn bolt_on_a_replica_routes_writes_away_and_reads_under_the_read_budget() 
     let mut s = (*settings()).clone();
     s.write_begin_as_read = true;
     let (replica, _) = replica_on(store.clone(), paths.clone(), Arc::new(s.clone())).await;
-    let backend = crate::bolt::ServerBackend::new(
-        replica.clone(),
-        Arc::new(std::sync::Mutex::new(None)),
-    );
+    let backend =
+        crate::bolt::ServerBackend::new(replica.clone(), Arc::new(std::sync::Mutex::new(None)));
     assert_eq!(backend.route_writers(), Some(Vec::new()));
     s.primary_bolt_address = Some("primary.internal:7687".into());
     assert_eq!(
@@ -1018,12 +1110,8 @@ async fn bolt_on_a_replica_routes_writes_away_and_reads_under_the_read_budget() 
         .begin_tx_with_config(None, false, &config)
         .await
         .unwrap();
-    let read_budget = crate::bolt_timeout::tx_budget(
-        &config,
-        true,
-        replica.write_timeout,
-        replica.query_timeout,
-    );
+    let read_budget =
+        crate::bolt_timeout::tx_budget(&config, true, replica.write_timeout, replica.query_timeout);
     assert_eq!(budget, read_budget);
     let rows = backend
         .run_in_tx("MATCH (d:Doc) RETURN count(d) AS c", Default::default())
@@ -1033,7 +1121,11 @@ async fn bolt_on_a_replica_routes_writes_away_and_reads_under_the_read_budget() 
         .run_in_tx("CREATE (:Doc {k: 2})", Default::default())
         .await
         .unwrap_err();
-    assert_eq!(write.code(), "Neo.ClientError.Cluster.NotALeader", "{write:?}");
+    assert_eq!(
+        write.code(),
+        "Neo.ClientError.Cluster.NotALeader",
+        "{write:?}"
+    );
     backend.rollback_tx().await.unwrap();
 }
 
@@ -1051,7 +1143,9 @@ async fn a_released_link_never_writes_a_lease_again() {
     let leases = log.leases.load(Ordering::SeqCst);
     cypher(&primary_app, "CREATE (:Doc {k: 2})", None).await;
     let _ = link.admit(None).await;
-    let _ = link.admit(Some(replica.snapshot.manifest_version() + 1)).await;
+    let _ = link
+        .admit(Some(replica.snapshot.manifest_version() + 1))
+        .await;
     link.follower.maintain().await;
     assert_eq!(log.leases.load(Ordering::SeqCst), leases);
     assert!(link.follower.lease_version().await.is_none());

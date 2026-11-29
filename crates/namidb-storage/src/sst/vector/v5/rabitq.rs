@@ -4601,7 +4601,10 @@ mod tests {
         };
         let one_page =
             rabitq_plan(&reader.footer, index, 10, 400, &[], false, false, 0).required_bytes;
-        assert!(!crate::search_tiers::rerank_unsplit_enabled(), "unsplit is off by default");
+        assert!(
+            !crate::search_tiers::rerank_unsplit_enabled(),
+            "unsplit is off by default"
+        );
         let run = |coalesce: bool, unsplit: bool, budget: Option<usize>, k: usize, query| {
             let (reader, source) = (&reader, &source);
             async move {
@@ -4634,7 +4637,10 @@ mod tests {
                 for (_, query) in members.iter().step_by(2_003).take(4) {
                     let (split, split_rounds, _) = run(false, false, budget, k, query).await;
                     let (whole, whole_rounds, single) = run(true, false, budget, k, query).await;
-                    assert_eq!(whole.hits, split.hits, "single wave k={k} budget={budget:?}");
+                    assert_eq!(
+                        whole.hits, split.hits,
+                        "single wave k={k} budget={budget:?}"
+                    );
                     assert_eq!(whole.reranked_rows, split.reranked_rows, "k={k}");
                     assert!(
                         whole_rounds <= split_rounds,
@@ -4650,7 +4656,10 @@ mod tests {
             }
         }
         eprintln!("single wave (k, budget, split rounds, whole rounds): {seen:?}");
-        assert!(single_saved > 0, "a single-wave re-rank must save a read round: {seen:?}");
+        assert!(
+            single_saved > 0,
+            "a single-wave re-rank must save a read round: {seen:?}"
+        );
 
         // Unsplit (default off): identical hits, never more rounds.
         let mut unsplit_seen = Vec::new();

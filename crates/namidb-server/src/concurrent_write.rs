@@ -456,7 +456,10 @@ where
         // shared pool without room for one more statement sends this one to
         // the writer instead of starting a fork that buffers a write set.
         let budget = new_budget();
-        if budget.as_deref().is_some_and(|budget| !budget.pool_has_room()) {
+        if budget
+            .as_deref()
+            .is_some_and(|budget| !budget.pool_has_room())
+        {
             break Fallback::Memory;
         }
         let fork = match writer.fork_for_concurrent_write() {

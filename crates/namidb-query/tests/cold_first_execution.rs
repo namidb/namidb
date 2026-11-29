@@ -19,7 +19,9 @@ use namidb_core::value::Value as CoreValue;
 use namidb_query::{execute, lower, optimize, parse, Params, RuntimeValue, StatsCatalog};
 use namidb_storage::manifest::TextIndexDescriptor;
 use namidb_storage::read::SnapshotCell;
-use namidb_storage::{EdgeWriteRecord, NamespacePaths, NodeWriteRecord, SessionCaches, WriterSession};
+use namidb_storage::{
+    EdgeWriteRecord, NamespacePaths, NodeWriteRecord, SessionCaches, WriterSession,
+};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -199,7 +201,11 @@ async fn build(store: Arc<dyn ObjectStore>, paths: NamespacePaths, flushes: usiz
             let item = NodeId::new();
             let doc = NodeId::new();
             writer
-                .upsert_node("Item", item, &rec(vec![("uid", CoreValue::Str(format!("u-{n}")))]))
+                .upsert_node(
+                    "Item",
+                    item,
+                    &rec(vec![("uid", CoreValue::Str(format!("u-{n}")))]),
+                )
                 .unwrap();
             writer
                 .upsert_node(
@@ -241,7 +247,12 @@ fn summarize(label: &str, gets: &[Get], elapsed: Duration) {
     );
     for g in gets {
         let short = g.path.rsplit('/').take(2).collect::<Vec<_>>();
-        eprintln!("   {:>5} ms  {:<70} {}", g.at_ms, format!("{}/{}", short.get(1).unwrap_or(&""), short[0]), g.range);
+        eprintln!(
+            "   {:>5} ms  {:<70} {}",
+            g.at_ms,
+            format!("{}/{}", short.get(1).unwrap_or(&""), short[0]),
+            g.range
+        );
     }
 }
 
@@ -362,10 +373,38 @@ async fn scenario(
         namidb_storage::read::warm_published::manifest_sst_ids(&snapshot.manifest().manifest)
     };
     let x = flushes * 600 / 2 + 7;
-    let cold = measure(&recording, &cell, &format!("{name} lookup cold"), LOOKUP, &lookup_params(x)).await;
-    let warm = measure(&recording, &cell, &format!("{name} lookup warm"), LOOKUP, &lookup_params(x)).await;
-    let bm25_cold = measure(&recording, &cell, &format!("{name} bm25 cold"), BM25, &text_params()).await;
-    let bm25_warm = measure(&recording, &cell, &format!("{name} bm25 warm"), BM25, &text_params()).await;
+    let cold = measure(
+        &recording,
+        &cell,
+        &format!("{name} lookup cold"),
+        LOOKUP,
+        &lookup_params(x),
+    )
+    .await;
+    let warm = measure(
+        &recording,
+        &cell,
+        &format!("{name} lookup warm"),
+        LOOKUP,
+        &lookup_params(x),
+    )
+    .await;
+    let bm25_cold = measure(
+        &recording,
+        &cell,
+        &format!("{name} bm25 cold"),
+        BM25,
+        &text_params(),
+    )
+    .await;
+    let bm25_warm = measure(
+        &recording,
+        &cell,
+        &format!("{name} bm25 warm"),
+        BM25,
+        &text_params(),
+    )
+    .await;
 
     // A later write burst and flush publish a new node SST; the
     // published-state warm-up warms it, then nothing happens for a while.
@@ -375,7 +414,11 @@ async fn scenario(
         let item = NodeId::new();
         let doc = NodeId::new();
         writer
-            .upsert_node("Item", item, &rec(vec![("uid", CoreValue::Str(format!("u-{n}")))]))
+            .upsert_node(
+                "Item",
+                item,
+                &rec(vec![("uid", CoreValue::Str(format!("u-{n}")))]),
+            )
             .unwrap();
         writer
             .upsert_node(
@@ -444,8 +487,14 @@ async fn cold_first_execution_is_a_few_concurrent_rounds() {
             published.rounds
         );
         assert_eq!(cold.rows.len(), 1, "{name}");
-        assert_eq!(cold.rows, warm.rows, "{name}: the cold answer is the warm one");
-        assert_eq!(bm25_cold.rows, bm25_warm.rows, "{name}: the cold ranking is the warm one");
+        assert_eq!(
+            cold.rows, warm.rows,
+            "{name}: the cold answer is the warm one"
+        );
+        assert_eq!(
+            bm25_cold.rows, bm25_warm.rows,
+            "{name}: the cold ranking is the warm one"
+        );
         assert_eq!(bm25_cold.rows.len(), 10, "{name}");
         assert_eq!(published.rows.len(), 1, "{name}");
         assert_eq!(warm.requests, 0, "{name}: the repeat reads nothing");
@@ -453,9 +502,21 @@ async fn cold_first_execution_is_a_few_concurrent_rounds() {
         // all but the two record reads navigation (`NAMIDB_WARM_SIDECARS=0`
         // reproduces it). Now: the item's record, then the document's.
         assert!(cold.requests <= 4, "{name}: {} requests", cold.requests);
-        assert!(cold.waves <= 3, "{name}: cold lookup took {} waves", cold.waves);
-        assert!(bm25_cold.waves <= 3, "{name}: cold bm25 took {} waves", bm25_cold.waves);
-        assert!(published.requests <= 4, "{name}: {} requests", published.requests);
+        assert!(
+            cold.waves <= 3,
+            "{name}: cold lookup took {} waves",
+            cold.waves
+        );
+        assert!(
+            bm25_cold.waves <= 3,
+            "{name}: cold bm25 took {} waves",
+            bm25_cold.waves
+        );
+        assert!(
+            published.requests <= 4,
+            "{name}: {} requests",
+            published.requests
+        );
         assert!(
             published.waves <= 3,
             "{name}: lookup into the published SST took {} waves",

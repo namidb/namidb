@@ -108,23 +108,61 @@ async fn create_cost(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     // one snapshot and one probe batch for the 200 relationships.
     let before = w.edge_row_stats();
     w.begin_edge_row_scope();
-    w.preload_edge_rows(&[("R".to_string(), pairs.clone())], EdgeRowPreload::Existence)
-        .await
-        .unwrap();
+    w.preload_edge_rows(
+        &[("R".to_string(), pairs.clone())],
+        EdgeRowPreload::Existence,
+    )
+    .await
+    .unwrap();
     for (i, (a, b)) in pairs.iter().enumerate() {
-        let (_, ordinal) = w.create_edge("R", *a, *b, &record(i as i64), false).await.unwrap();
-        check(fails, ordinal == 0, "first relationship of a pair is ordinal 0");
+        let (_, ordinal) = w
+            .create_edge("R", *a, *b, &record(i as i64), false)
+            .await
+            .unwrap();
+        check(
+            fails,
+            ordinal == 0,
+            "first relationship of a pair is ordinal 0",
+        );
     }
     w.end_edge_row_scope().unwrap();
     w.commit_batch().await.unwrap();
     let on = delta(w.edge_row_stats(), before);
-    check(fails, on.snapshots == 1, format!("on: one snapshot for 200 creates, got {on:?}"));
-    check(fails, on.probe_batches == 1, format!("on: one probe batch, got {on:?}"));
-    check(fails, on.point_reads == 0, format!("on: no point read, got {on:?}"));
-    check(fails, on.hydrated_rows == 0, format!("on: nothing hydrated, got {on:?}"));
-    check(fails, on.rows_staged == 0, format!("on: new pairs are blind upserts, got {on:?}"));
-    check(fails, !flagged(&w, "R"), "single relationships do not flag the type");
-    check(fails, stamp(&w) == (2, 2, 2), "single relationships keep format 2");
+    check(
+        fails,
+        on.snapshots == 1,
+        format!("on: one snapshot for 200 creates, got {on:?}"),
+    );
+    check(
+        fails,
+        on.probe_batches == 1,
+        format!("on: one probe batch, got {on:?}"),
+    );
+    check(
+        fails,
+        on.point_reads == 0,
+        format!("on: no point read, got {on:?}"),
+    );
+    check(
+        fails,
+        on.hydrated_rows == 0,
+        format!("on: nothing hydrated, got {on:?}"),
+    );
+    check(
+        fails,
+        on.rows_staged == 0,
+        format!("on: new pairs are blind upserts, got {on:?}"),
+    );
+    check(
+        fails,
+        !flagged(&w, "R"),
+        "single relationships do not flag the type",
+    );
+    check(
+        fails,
+        stamp(&w) == (2, 2, 2),
+        "single relationships keep format 2",
+    );
 
     // ON, endpoints created by the statement (`committed_absent`): no probe.
     let fresh = nodes(&mut w, 2).await;
@@ -147,11 +185,17 @@ async fn create_cost(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     std::env::set_var("NAMIDB_PARALLEL_EDGES", "0");
     let before = w.edge_row_stats();
     for (i, (a, b)) in pairs.iter().enumerate() {
-        w.create_edge("S", *a, *b, &record(i as i64), false).await.unwrap();
+        w.create_edge("S", *a, *b, &record(i as i64), false)
+            .await
+            .unwrap();
     }
     w.commit_batch().await.unwrap();
     let off = delta(w.edge_row_stats(), before);
-    check(fails, off == EdgeRowStats::default(), format!("off: no edge-row work, got {off:?}"));
+    check(
+        fails,
+        off == EdgeRowStats::default(),
+        format!("off: no edge-row work, got {off:?}"),
+    );
     std::env::remove_var("NAMIDB_PARALLEL_EDGES");
 
     // Without a preload (per-row route, NAMIDB_EDGE_ROW_BATCH=0) the same
@@ -160,7 +204,9 @@ async fn create_cost(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     std::env::set_var("NAMIDB_EDGE_ROW_BATCH", "0");
     let before = w.edge_row_stats();
     for (i, (a, b)) in pairs.iter().take(20).enumerate() {
-        w.create_edge("T", *a, *b, &record(i as i64), false).await.unwrap();
+        w.create_edge("T", *a, *b, &record(i as i64), false)
+            .await
+            .unwrap();
     }
     w.commit_batch().await.unwrap();
     let per_row = delta(w.edge_row_stats(), before);
@@ -174,23 +220,41 @@ async fn create_cost(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     // A duplicate CREATE in a scope reads the row once from the preload.
     let before = w.edge_row_stats();
     w.begin_edge_row_scope();
-    w.preload_edge_rows(&[("R".to_string(), pairs[..10].to_vec())], EdgeRowPreload::Existence)
-        .await
-        .unwrap();
+    w.preload_edge_rows(
+        &[("R".to_string(), pairs[..10].to_vec())],
+        EdgeRowPreload::Existence,
+    )
+    .await
+    .unwrap();
     for (a, b) in &pairs[..10] {
         let (_, ordinal) = w.create_edge("R", *a, *b, &record(7), false).await.unwrap();
-        check(fails, ordinal == 1, "second relationship of a pair is ordinal 1");
+        check(
+            fails,
+            ordinal == 1,
+            "second relationship of a pair is ordinal 1",
+        );
     }
     w.end_edge_row_scope().unwrap();
     w.commit_batch().await.unwrap();
     let dup = delta(w.edge_row_stats(), before);
     check(
         fails,
-        dup.snapshots == 1 && dup.point_reads == 0 && dup.hydrated_rows == 10 && dup.rows_staged == 10,
+        dup.snapshots == 1
+            && dup.point_reads == 0
+            && dup.hydrated_rows == 10
+            && dup.rows_staged == 10,
         format!("duplicates: one snapshot, ten rows hydrated and staged, got {dup:?}"),
     );
-    check(fails, flagged(&w, "R"), "the first parallel row flags the type");
-    check(fails, stamp(&w) == (3, 3, 3), "the first parallel row raises the format to 3");
+    check(
+        fails,
+        flagged(&w, "R"),
+        "the first parallel row flags the type",
+    );
+    check(
+        fails,
+        stamp(&w) == (3, 3, 3),
+        "the first parallel row raises the format to 3",
+    );
     check(
         fails,
         w.snapshot()
@@ -215,9 +279,12 @@ async fn many_on_one_pair(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) 
     std::env::set_var("NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR", "1000");
     let before = w.edge_row_stats();
     w.begin_edge_row_scope();
-    w.preload_edge_rows(&[("R".to_string(), vec![(a, b)])], EdgeRowPreload::Existence)
-        .await
-        .unwrap();
+    w.preload_edge_rows(
+        &[("R".to_string(), vec![(a, b)])],
+        EdgeRowPreload::Existence,
+    )
+    .await
+    .unwrap();
     let mut ordinals = Vec::new();
     for i in 0..1000 {
         ordinals.push(w.create_edge("R", a, b, &record(i), false).await.unwrap().1);
@@ -250,7 +317,11 @@ async fn many_on_one_pair(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) 
         .await
         .unwrap()
         .len();
-    check(fails, live == 1000, format!("1000 relationships live, got {live}"));
+    check(
+        fails,
+        live == 1000,
+        format!("1000 relationships live, got {live}"),
+    );
 
     // The per-row route (NAMIDB_EDGE_ROW_BATCH=0) restages the whole row on
     // every create and hits the staged-bytes cap: the quadratic the scope
@@ -260,11 +331,17 @@ async fn many_on_one_pair(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) 
     let mut refused = false;
     for i in 0..1000 {
         if let Err(error) = w.create_edge("R", ids[0], ids[1], &record(i), false).await {
-            refused = error.to_string().contains("NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES");
+            refused = error
+                .to_string()
+                .contains("NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES");
             break;
         }
     }
-    check(fails, refused, "per-row restaging hits the staged-bytes cap");
+    check(
+        fails,
+        refused,
+        "per-row restaging hits the staged-bytes cap",
+    );
     let _ = w.discard_batch();
     std::env::remove_var("NAMIDB_EDGE_ROW_BATCH");
     std::env::remove_var("NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES");
@@ -292,7 +369,9 @@ async fn set_delete_batched(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>
         .await
         .unwrap();
     for (a, b) in &pairs {
-        w.update_edge_instance("R", *a, *b, 1, &record(99)).await.unwrap();
+        w.update_edge_instance("R", *a, *b, 1, &record(99))
+            .await
+            .unwrap();
         w.delete_edge_instance("R", *a, *b, 0).await.unwrap();
     }
     w.end_edge_row_scope().unwrap();
@@ -305,15 +384,26 @@ async fn set_delete_batched(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>
     );
     let snap = w.snapshot();
     for (a, b) in &pairs {
-        let live = snap.lookup_edge_instances_via_sst("R", *a, *b).await.unwrap();
+        let live = snap
+            .lookup_edge_instances_via_sst("R", *a, *b)
+            .await
+            .unwrap();
         let ok = live.len() == 1
             && live[0].ordinal == 1
             && live[0].properties.get("w") == Some(&Value::I64(99));
-        check(fails, ok, format!("pair keeps ordinal 1 with w=99, got {live:?}"));
+        check(
+            fails,
+            ok,
+            format!("pair keeps ordinal 1 with w=99, got {live:?}"),
+        );
     }
     // DETACH-style counts without a decode per row.
     let counts = snap.batch_edge_instance_counts("R", &pairs).await.unwrap();
-    check(fails, counts.iter().all(|c| *c == 1), format!("counts {counts:?}"));
+    check(
+        fails,
+        counts.iter().all(|c| *c == 1),
+        format!("counts {counts:?}"),
+    );
 }
 
 /// Item 3 (DMS-4): counts, live pairs and topology expansion carry
@@ -329,7 +419,9 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     let p6 = (ids[4], ids[5]); // two, ordinal 1 deleted later (FMT-6 row)
     for (pair, n) in [(p3, 3), (p1, 1), (p2, 2), (p6, 2)] {
         for k in 0..n {
-            w.create_edge("R", pair.0, pair.1, &record(k), false).await.unwrap();
+            w.create_edge("R", pair.0, pair.1, &record(k), false)
+                .await
+                .unwrap();
         }
     }
     w.commit_batch().await.unwrap();
@@ -346,8 +438,16 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
         let mut scanned_pairs: Vec<_> = scanned.iter().map(|e| (e.src, e.dst)).collect();
         pairs.sort();
         scanned_pairs.sort();
-        check(fails, count == scanned.len() as u64, format!("{stage}: count {count} vs scan {}", scanned.len()));
-        check(fails, pairs == scanned_pairs, format!("{stage}: live pairs keep multiplicity"));
+        check(
+            fails,
+            count == scanned.len() as u64,
+            format!("{stage}: count {count} vs scan {}", scanned.len()),
+        );
+        check(
+            fails,
+            pairs == scanned_pairs,
+            format!("{stage}: live pairs keep multiplicity"),
+        );
         let mut nodes: Vec<NodeId> = scanned.iter().flat_map(|e| [e.src, e.dst]).collect();
         nodes.sort();
         nodes.dedup();
@@ -371,7 +471,11 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
                     .collect();
                 topo.sort();
                 want.sort();
-                check(fails, topo == want, format!("{stage}: topology of {node:?} {direction:?}"));
+                check(
+                    fails,
+                    topo == want,
+                    format!("{stage}: topology of {node:?} {direction:?}"),
+                );
                 let mut identity: Vec<_> = snap
                     .identity_edge_instances_via_sst("R", node, direction)
                     .await
@@ -380,7 +484,11 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
                     .map(|e| (e.src, e.dst, e.ordinal))
                     .collect();
                 identity.sort();
-                check(fails, identity == want, format!("{stage}: identity of {node:?} {direction:?}"));
+                check(
+                    fails,
+                    identity == want,
+                    format!("{stage}: identity of {node:?} {direction:?}"),
+                );
             }
         }
         for e in &scanned {
@@ -391,7 +499,11 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
                 .into_iter()
                 .map(|v| v.ordinal)
                 .collect();
-            check(fails, exact.contains(&e.ordinal), format!("{stage}: exact pair sees {}", e.ordinal));
+            check(
+                fails,
+                exact.contains(&e.ordinal),
+                format!("{stage}: exact pair sees {}", e.ordinal),
+            );
         }
         check(
             fails,
@@ -402,13 +514,23 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
 
     // 3 + 1 + 1 + 1 relationships.
     agree(&w, "memtable", fails).await;
-    check(fails, w.snapshot().count_edge_type("R").await.unwrap() == 6, "six relationships");
+    check(
+        fails,
+        w.snapshot().count_edge_type("R").await.unwrap() == 6,
+        "six relationships",
+    );
     flush(&mut w).await;
     let meta = namidb_storage::parallel_meta::stats().sidecars_written;
-    check(fails, meta >= 2, "the flush wrote forward and inverse sidecars");
+    check(
+        fails,
+        meta >= 2,
+        "the flush wrote forward and inverse sidecars",
+    );
     agree(&w, "flushed", fails).await;
     // A second flush on top: the newer SST shadows a row the older lists.
-    w.create_edge("R", p1.0, p1.1, &record(5), false).await.unwrap();
+    w.create_edge("R", p1.0, p1.1, &record(5), false)
+        .await
+        .unwrap();
     w.delete_edge_instance("R", p3.0, p3.1, 2).await.unwrap();
     w.commit_batch().await.unwrap();
     agree(&w, "memtable over SSTs", fails).await;
@@ -427,22 +549,34 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     // flagged until it is gone too.
     for (pair, ordinals) in [(p3, vec![0, 1]), (p1, vec![0, 1]), (p2, vec![1])] {
         for ordinal in ordinals {
-            w.delete_edge_instance("R", pair.0, pair.1, ordinal).await.unwrap();
+            w.delete_edge_instance("R", pair.0, pair.1, ordinal)
+                .await
+                .unwrap();
         }
     }
     w.commit_batch().await.unwrap();
     flush(&mut w).await;
     compact(&mut w).await;
     agree(&w, "after deletes", fails).await;
-    check(fails, flagged(&w, "R"), "a reserved row keeps the type flagged");
+    check(
+        fails,
+        flagged(&w, "R"),
+        "a reserved row keeps the type flagged",
+    );
     let unflagged_before = namidb_storage::parallel_meta::stats().types_unflagged;
     w.delete_edge_instance("R", p6.0, p6.1, 0).await.unwrap();
     // A plain relationship of the type survives.
-    w.create_edge("R", ids[6], ids[7], &record(1), false).await.unwrap();
+    w.create_edge("R", ids[6], ids[7], &record(1), false)
+        .await
+        .unwrap();
     w.commit_batch().await.unwrap();
     flush(&mut w).await;
     compact(&mut w).await;
-    check(fails, !flagged(&w, "R"), "the last parallel row compacted away unflags the type");
+    check(
+        fails,
+        !flagged(&w, "R"),
+        "the last parallel row compacted away unflags the type",
+    );
     check(
         fails,
         namidb_storage::parallel_meta::stats().types_unflagged > unflagged_before,
@@ -450,16 +584,34 @@ async fn multiplicity(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     );
     check(
         fails,
-        !w.snapshot().manifest().manifest.parallel_edge_meta.contains_key("R"),
+        !w.snapshot()
+            .manifest()
+            .manifest
+            .parallel_edge_meta
+            .contains_key("R"),
         "metadata entry removed with the flag",
     );
     let count = w.snapshot().count_edge_type("R").await.unwrap();
-    check(fails, count == 1, format!("one plain relationship left, got {count}"));
+    check(
+        fails,
+        count == 1,
+        format!("one plain relationship left, got {count}"),
+    );
     // A new duplicate flags it again.
-    w.create_edge("R", ids[6], ids[7], &record(2), false).await.unwrap();
+    w.create_edge("R", ids[6], ids[7], &record(2), false)
+        .await
+        .unwrap();
     w.commit_batch().await.unwrap();
-    check(fails, flagged(&w, "R"), "a new parallel row flags the type again");
-    check(fails, w.snapshot().count_edge_type("R").await.unwrap() == 2, "two again");
+    check(
+        fails,
+        flagged(&w, "R"),
+        "a new parallel row flags the type again",
+    );
+    check(
+        fails,
+        w.snapshot().count_edge_type("R").await.unwrap() == 2,
+        "two again",
+    );
 }
 
 /// A type flagged without metadata (an older 3.6 build, simulated with
@@ -471,14 +623,22 @@ async fn backfill_adoption(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>)
     let mut w = open(store.clone(), "c-edges-backfill").await;
     let ids = nodes(&mut w, 4).await;
     for k in 0..3 {
-        w.create_edge("R", ids[0], ids[1], &record(k), false).await.unwrap();
+        w.create_edge("R", ids[0], ids[1], &record(k), false)
+            .await
+            .unwrap();
     }
-    w.create_edge("R", ids[2], ids[3], &record(0), false).await.unwrap();
+    w.create_edge("R", ids[2], ids[3], &record(0), false)
+        .await
+        .unwrap();
     w.commit_batch().await.unwrap();
     flush(&mut w).await;
     check(
         fails,
-        !w.snapshot().manifest().manifest.parallel_edge_meta.contains_key("R"),
+        !w.snapshot()
+            .manifest()
+            .manifest
+            .parallel_edge_meta
+            .contains_key("R"),
         "meta off: no metadata entry",
     );
     std::env::remove_var("NAMIDB_PARALLEL_EDGE_META");
@@ -494,7 +654,11 @@ async fn backfill_adoption(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>)
     compact(&mut w).await;
     check(
         fails,
-        w.snapshot().manifest().manifest.parallel_edge_meta.contains_key("R"),
+        w.snapshot()
+            .manifest()
+            .manifest
+            .parallel_edge_meta
+            .contains_key("R"),
         "compaction backfilled the sidecars and adopted the type",
     );
     check(
@@ -528,8 +692,16 @@ async fn format_marker(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     w.rollback_staged_request(mark);
     w.create_edge("Q", a, b, &record(1), false).await.unwrap();
     w.commit_batch().await.unwrap();
-    check(fails, stamp(&w) == (2, 2, 2), "rolled-back duplicate: still format 2");
-    check(fails, !flagged(&w, "R"), "rolled-back duplicate: type not flagged");
+    check(
+        fails,
+        stamp(&w) == (2, 2, 2),
+        "rolled-back duplicate: still format 2",
+    );
+    check(
+        fails,
+        !flagged(&w, "R"),
+        "rolled-back duplicate: type not flagged",
+    );
 
     // A rolled-back request inside an open operator scope (the scope's
     // rows are abandoned, never staged later).
@@ -539,12 +711,18 @@ async fn format_marker(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     w.rollback_staged_request(mark);
     w.end_edge_row_scope().unwrap();
     w.commit_batch().await.unwrap();
-    check(fails, stamp(&w) == (2, 2, 2), "rolled-back scoped duplicate: still format 2");
+    check(
+        fails,
+        stamp(&w) == (2, 2, 2),
+        "rolled-back scoped duplicate: still format 2",
+    );
 
     // A fork's duplicate: flagged by the commit that applies it.
     let mut fork = w.fork_for_concurrent_write().unwrap();
     fork.begin_edge_row_scope();
-    fork.create_edge("R", a, b, &record(3), false).await.unwrap();
+    fork.create_edge("R", a, b, &record(3), false)
+        .await
+        .unwrap();
     // Left open: into_concurrent_write_set stages it.
     let set = match fork.into_concurrent_write_set().unwrap() {
         ForkOutcome::Ready(set) => set,
@@ -553,13 +731,29 @@ async fn format_marker(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
             return;
         }
     };
-    check(fails, stamp(&w) == (2, 2, 2), "an unapplied fork changes nothing");
+    check(
+        fails,
+        stamp(&w) == (2, 2, 2),
+        "an unapplied fork changes nothing",
+    );
     w.apply_concurrent_write_set(&set).unwrap().unwrap();
     w.commit_batch().await.unwrap();
-    check(fails, stamp(&w) == (3, 3, 3), "the applied fork's commit raises the format");
+    check(
+        fails,
+        stamp(&w) == (3, 3, 3),
+        "the applied fork's commit raises the format",
+    );
     check(fails, flagged(&w, "R"), "and flags the type");
-    let live = w.snapshot().lookup_edge_instances_via_sst("R", a, b).await.unwrap();
-    check(fails, live.len() == 2, format!("fork added one relationship, got {}", live.len()));
+    let live = w
+        .snapshot()
+        .lookup_edge_instances_via_sst("R", a, b)
+        .await
+        .unwrap();
+    check(
+        fails,
+        live.len() == 2,
+        format!("fork added one relationship, got {}", live.len()),
+    );
 
     // Two forks creating on the same pair: the second conflicts.
     let mut f1 = w.fork_for_concurrent_write().unwrap();
@@ -580,21 +774,39 @@ async fn format_marker(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
         "concurrent creates on one pair conflict",
     );
     w.commit_batch().await.unwrap();
-    let live = w.snapshot().lookup_edge_instances_via_sst("R", a, b).await.unwrap();
+    let live = w
+        .snapshot()
+        .lookup_edge_instances_via_sst("R", a, b)
+        .await
+        .unwrap();
     let mut ordinals: Vec<u32> = live.iter().map(|e| e.ordinal).collect();
     ordinals.sort();
-    check(fails, ordinals == vec![0, 1, 2], format!("distinct ordinals {ordinals:?}"));
+    check(
+        fails,
+        ordinals == vec![0, 1, 2],
+        format!("distinct ordinals {ordinals:?}"),
+    );
 
     // A store that never issues a duplicate stays at format 2 through
     // flush and compaction, with no new manifest key.
     let mut plain = open(store.clone(), "c-edges-never").await;
     let ids = nodes(&mut plain, 3).await;
-    plain.create_edge("R", ids[0], ids[1], &record(0), false).await.unwrap();
-    plain.create_edge("R", ids[1], ids[2], &record(0), false).await.unwrap();
+    plain
+        .create_edge("R", ids[0], ids[1], &record(0), false)
+        .await
+        .unwrap();
+    plain
+        .create_edge("R", ids[1], ids[2], &record(0), false)
+        .await
+        .unwrap();
     plain.commit_batch().await.unwrap();
     flush(&mut plain).await;
     compact(&mut plain).await;
-    check(fails, stamp(&plain) == (2, 2, 2), "never-duplicate store: format 2");
+    check(
+        fails,
+        stamp(&plain) == (2, 2, 2),
+        "never-duplicate store: format 2",
+    );
     let json = serde_json::to_string(&plain.snapshot().manifest().manifest).unwrap();
     check(
         fails,
@@ -603,7 +815,8 @@ async fn format_marker(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
     );
     check(
         fails,
-        namidb_storage::format::ensure_writable_by(&plain.snapshot().manifest().manifest, 2).is_ok(),
+        namidb_storage::format::ensure_writable_by(&plain.snapshot().manifest().manifest, 2)
+            .is_ok(),
         "never-duplicate store: a format-2 build (3.5.5) opens it",
     );
     check(

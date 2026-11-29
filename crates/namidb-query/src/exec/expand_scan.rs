@@ -185,8 +185,7 @@ impl ScanTargetsPlan {
                     bytes = bytes.saturating_add(view.estimated_bytes() + MAP_ENTRY_OVERHEAD);
                     // The map held so far must fit the query's budget and
                     // the shared pool now, not only once it is finished.
-                    if bytes > allowance
-                        || (stride && !crate::exec::memory::transient_fits(bytes))
+                    if bytes > allowance || (stride && !crate::exec::memory::transient_fits(bytes))
                     {
                         over = true;
                         map = HashMap::new();

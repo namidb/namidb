@@ -228,7 +228,9 @@ impl TextAnalyzer {
     const fn is_spanish(self) -> bool {
         matches!(
             self,
-            TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords | TextAnalyzer::SpanishStopwordGaps
+            TextAnalyzer::Spanish
+                | TextAnalyzer::SpanishStopwords
+                | TextAnalyzer::SpanishStopwordGaps
         )
     }
 
@@ -688,7 +690,10 @@ fn prefix_completion(analyzer: TextAnalyzer, typed: &str, stem: &str) -> Option<
     }
     let folded_root = (!typed.starts_with(stem)).then(|| typed.to_owned());
     let covered = |candidate: &str| {
-        candidate.starts_with(stem) || folded_root.as_deref().is_some_and(|r| candidate.starts_with(r))
+        candidate.starts_with(stem)
+            || folded_root
+                .as_deref()
+                .is_some_and(|r| candidate.starts_with(r))
     };
     let mut stems = BTreeSet::new();
     let mut word = String::with_capacity(typed.len() + 16);
@@ -1598,7 +1603,10 @@ mod tests {
     /// completion added (as the read paths treat them: plain terms).
     fn prefix_admits(query: &TextQuery, stem: &str) -> bool {
         query.terms.iter().any(|term| term == stem)
-            || query.prefixes.iter().any(|prefix| stem.starts_with(prefix.as_str()))
+            || query
+                .prefixes
+                .iter()
+                .any(|prefix| stem.starts_with(prefix.as_str()))
     }
 
     #[test]
@@ -1713,7 +1721,11 @@ mod tests {
             vec![gap.clone(), "pension".into(), gap.clone(), "vejez".into()]
         );
         assert_eq!(
-            visit_tokens_with(TextAnalyzer::SpanishStopwordGaps, "La pensión de vejez", |_| {}),
+            visit_tokens_with(
+                TextAnalyzer::SpanishStopwordGaps,
+                "La pensión de vejez",
+                |_| {}
+            ),
             4
         );
         let q = parse_query_with(TextAnalyzer::SpanishStopwordGaps, "\"pensión de vejez\" la");
@@ -1723,12 +1735,21 @@ mod tests {
         );
         // A stop word alone is never a term; the gap is never a term either.
         assert!(q.terms.is_empty());
-        assert!(contains_phrase(&gapped("La pensión de vejez"), &q.phrases[0]));
+        assert!(contains_phrase(
+            &gapped("La pensión de vejez"),
+            &q.phrases[0]
+        ));
         assert!(!contains_phrase(&gapped("pensión vejez"), &q.phrases[0]));
         // Any stop word fills the gap; a content word or two stop words do not.
         assert!(contains_phrase(&gapped("pensión y vejez"), &q.phrases[0]));
-        assert!(!contains_phrase(&gapped("pensión de la vejez"), &q.phrases[0]));
-        assert!(!contains_phrase(&gapped("pensión anual vejez"), &q.phrases[0]));
+        assert!(!contains_phrase(
+            &gapped("pensión de la vejez"),
+            &q.phrases[0]
+        ));
+        assert!(!contains_phrase(
+            &gapped("pensión anual vejez"),
+            &q.phrases[0]
+        ));
         // Leading and trailing stop words of a phrase constrain nothing.
         let q = parse_query_with(TextAnalyzer::SpanishStopwordGaps, "\"de la pensión de\"");
         assert_eq!(q.phrases, vec![strs(&["pension"])]);
@@ -1749,14 +1770,20 @@ mod tests {
                 .all(|t| !is_position_gap(t)));
         }
         let q = parse_query_with(TextAnalyzer::SpanishStopwordGaps, "\u{E000}* de*");
-        assert!(q.prefixes.iter().all(|p| !POSITION_GAP.starts_with(p.as_str())));
+        assert!(q
+            .prefixes
+            .iter()
+            .all(|p| !POSITION_GAP.starts_with(p.as_str())));
         // English.
         let q = parse_query_with(TextAnalyzer::EnglishStopwordGaps, "\"state of the art\"");
         let english = |t| tokenize_with(TextAnalyzer::EnglishStopwordGaps, t);
         assert_eq!(q.phrases, vec![english("state of the art")]);
         assert_eq!(q.phrases[0][1], gap);
         assert_eq!(q.phrases[0][2], gap);
-        assert!(contains_phrase(&english("The state of the art"), &q.phrases[0]));
+        assert!(contains_phrase(
+            &english("The state of the art"),
+            &q.phrases[0]
+        ));
         assert!(!contains_phrase(&english("state art"), &q.phrases[0]));
         assert!(!contains_phrase(&english("state of art"), &q.phrases[0]));
     }
@@ -1767,7 +1794,10 @@ mod tests {
         assert_eq!(TextAnalyzer::EnglishStopwordGaps.version(), 8);
         assert_eq!(TextAnalyzer::SpanishStopwords.version(), 4);
         assert_eq!(TextAnalyzer::EnglishStopwords.version(), 6);
-        for analyzer in [TextAnalyzer::SpanishStopwordGaps, TextAnalyzer::EnglishStopwordGaps] {
+        for analyzer in [
+            TextAnalyzer::SpanishStopwordGaps,
+            TextAnalyzer::EnglishStopwordGaps,
+        ] {
             assert!(analyzer.is_language() && analyzer.stopwords() && analyzer.stopword_gaps());
         }
         assert_eq!(TextAnalyzer::SpanishStopwordGaps.as_str(), "spanish");
@@ -1783,6 +1813,9 @@ mod tests {
             TextAnalyzer::EnglishStopwordGaps.with_stopwords_and_gaps(false, true),
             Some(TextAnalyzer::English)
         );
-        assert_eq!(TextAnalyzer::Folded.with_stopwords_and_gaps(true, true), None);
+        assert_eq!(
+            TextAnalyzer::Folded.with_stopwords_and_gaps(true, true),
+            None
+        );
     }
 }

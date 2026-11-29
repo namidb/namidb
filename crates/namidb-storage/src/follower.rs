@@ -1369,12 +1369,15 @@ fn carries_node_caches(
         .unwrap_or(0)
         .max(prev.max_lsn);
     let old_ids: std::collections::HashSet<_> = old.iter().map(|sst| sst.id).collect();
-    n.ssts.iter().filter(|sst| !old_ids.contains(&sst.id)).all(|sst| {
-        matches!(
-            sst.kind,
-            SstKind::Nodes | SstKind::EdgesFwd | SstKind::EdgesInv
-        ) && sst.max_lsn <= high_water
-    })
+    n.ssts
+        .iter()
+        .filter(|sst| !old_ids.contains(&sst.id))
+        .all(|sst| {
+            matches!(
+                sst.kind,
+                SstKind::Nodes | SstKind::EdgesFwd | SstKind::EdgesInv
+            ) && sst.max_lsn <= high_water
+        })
 }
 
 /// The published snapshot of `applied`. With read caches: a fresh
@@ -2384,7 +2387,11 @@ mod tests {
             for i in 0..10 {
                 let name = format!("old{b}_{i}");
                 writer
-                    .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(&name, i))
+                    .upsert_node(
+                        "Person",
+                        NodeId::from_uuid(Uuid::now_v7()),
+                        &person(&name, i),
+                    )
                     .unwrap();
             }
             writer.commit_batch().await.unwrap();
@@ -2468,7 +2475,11 @@ mod tests {
         let names: Vec<String> = (0..4).map(|i| format!("p{i}")).collect();
         for (i, name) in names.iter().enumerate() {
             writer
-                .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(name, i as i64))
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(name, i as i64),
+                )
                 .unwrap();
         }
         writer.commit_batch().await.unwrap();
@@ -2534,7 +2545,11 @@ mod tests {
             .await_version(u64::MAX, Duration::from_millis(120))
             .await
             .unwrap());
-        assert_eq!(counting.counts(), (0, 0, 0, 0), "a closed follower used the store");
+        assert_eq!(
+            counting.counts(),
+            (0, 0, 0, 0),
+            "a closed follower used the store"
+        );
         assert_eq!(pin_versions(&store, &paths).await, pins);
     }
 }

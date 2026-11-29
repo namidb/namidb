@@ -108,8 +108,8 @@ pub(crate) async fn apply_delete_rows(
     outcome: &mut WriteOutcome,
 ) -> Result<(), ExecError> {
     namidb_storage::deferred_counters::add(&STATEMENTS, 1); // 3.6 c-write: FMW-7
-    // 1. Evaluate every target. Relationships are staged at once (a memtable
-    // insert each); nodes are collected, distinct, in first-seen order.
+                                                            // 1. Evaluate every target. Relationships are staged at once (a memtable
+                                                            // insert each); nodes are collected, distinct, in first-seen order.
     let mut nodes: Vec<NodeId> = Vec::new();
     let mut seen_nodes: HashSet<NodeId> = HashSet::new();
     // Keyed by the relationship's identity, ordinal included (3.6 fedge:
@@ -313,9 +313,7 @@ async fn resolve_incident_edges(
                 start = end;
             }
         }
-        for (index, ((t, src, dst), removed)) in
-            found.into_iter().zip(removed_counts).enumerate()
-        {
+        for (index, ((t, src, dst), removed)) in found.into_iter().zip(removed_counts).enumerate() {
             if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
                 crate::exec::limits::check_deadline()?;
             }

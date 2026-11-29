@@ -38,8 +38,7 @@ use crate::search_workspace::{
     MATERIALISED_TEXT_RESULT_BYTES_PER_HIT as MATERIALISED_RESULT_BYTES_PER_HIT,
 };
 use crate::text::{
-    avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery,
-    PREFIX_EXPANSION_LIMIT,
+    avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery, PREFIX_EXPANSION_LIMIT,
 };
 
 #[path = "v3_external.rs"]

@@ -21,8 +21,8 @@ use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, ObjectStoreExt as _, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
 };
 
 static REFUSED_WRITES: AtomicU64 = AtomicU64::new(0);
@@ -192,7 +192,10 @@ mod tests {
     async fn only_leases_are_written_and_deleted() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let data = Path::from("ns/a/manifest/pointer/p1.json");
-        inner.put(&data, PutPayload::from_static(b"x")).await.unwrap();
+        inner
+            .put(&data, PutPayload::from_static(b"x"))
+            .await
+            .unwrap();
         let store = ReplicaStore::wrap(Arc::clone(&inner));
         let before = refused_writes();
 
@@ -202,7 +205,10 @@ mod tests {
         // store untouched.
         let other = Path::from("ns/a/wal/00001.wal");
         let err = store.put(&other, PutPayload::from_static(b"y")).await;
-        assert!(matches!(err, Err(object_store::Error::PermissionDenied { .. })));
+        assert!(matches!(
+            err,
+            Err(object_store::Error::PermissionDenied { .. })
+        ));
         assert!(store.copy(&data, &other).await.is_err());
         assert!(store.delete(&data).await.is_err());
         assert!(inner.head(&data).await.is_ok());
@@ -220,7 +226,9 @@ mod tests {
             .collect()
             .await;
         assert_eq!(deleted.len(), 2);
-        assert!(deleted.iter().any(|r| r.as_ref().is_ok_and(|p| *p == lease)));
+        assert!(deleted
+            .iter()
+            .any(|r| r.as_ref().is_ok_and(|p| *p == lease)));
         assert!(deleted.iter().any(|r| r.is_err()));
         assert!(inner.head(&lease).await.is_err());
         assert!(inner.head(&data).await.is_ok());

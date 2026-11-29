@@ -2711,7 +2711,9 @@ fn attach_parallel_meta(
         collector.finish(paths, descriptor.level.as_u32(), &descriptor.id, edge_type)
     {
         pending.descriptor.equality_property_indices.push(index);
-        pending.index_sidecars.push((path, SidecarPayload::from(body)));
+        pending
+            .index_sidecars
+            .push((path, SidecarPayload::from(body)));
     }
     Ok(())
 }

@@ -76,11 +76,7 @@ async fn a_compaction_prepared_before_a_flush_installs_after_it() {
     let after = l0_nodes(&w);
     let folded = before
         .iter()
-        .filter(|input| {
-            after
-                .iter()
-                .any(|now| now.id == input.id && now != *input)
-        })
+        .filter(|input| after.iter().any(|now| now.id == input.id && now != *input))
         .count();
     assert!(
         namidb_storage::ndv_fold::fold_enabled(),

@@ -3795,7 +3795,10 @@ fn render_text_prefix_and_gaps(out: &mut String) {
         "# HELP namidb_text_prefix_completion_terms_total Stems a trailing-* prefix admitted \
          beyond its own stem under a language analyzer."
     );
-    let _ = writeln!(out, "# TYPE namidb_text_prefix_completion_terms_total counter");
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_text_prefix_completion_terms_total counter"
+    );
     let _ = writeln!(
         out,
         "namidb_text_prefix_completion_terms_total {completion_terms}"
@@ -3882,7 +3885,8 @@ fn render_plan_limits(out: &mut String) {
 }
 
 // 3.6 c-cold
-static SINGLE_TENANT_WARM: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static SINGLE_TENANT_WARM: [AtomicU64; 3] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Count one single-tenant warm-up event (`started`, `warmed`, `failed`).
 pub(crate) fn count_single_tenant_warm(outcome: &str) {
@@ -3915,7 +3919,10 @@ fn render_c_cold(out: &mut String) {
         "# HELP namidb_store_foreground_lane_reads_total Statement reads that took a statement-only \
          object-store permit because every shared read permit was held."
     );
-    let _ = writeln!(out, "# TYPE namidb_store_foreground_lane_reads_total counter");
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_store_foreground_lane_reads_total counter"
+    );
     let _ = writeln!(
         out,
         "namidb_store_foreground_lane_reads_total {}",
@@ -4129,7 +4136,10 @@ fn render_procedure_writes(out: &mut String) {
         ("fork_reads", c.fork_reads),
         ("fork_whole_graph", c.fork_whole_graph),
     ] {
-        let _ = writeln!(out, "namidb_procedure_write_total{{kind=\"{kind}\"}} {value}");
+        let _ = writeln!(
+            out,
+            "namidb_procedure_write_total{{kind=\"{kind}\"}} {value}"
+        );
     }
 }
 

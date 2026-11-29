@@ -2400,9 +2400,8 @@ mod tests {
             "{compactions:?}"
         );
         assert!(
-            rendered.contains(
-                "namidb_compactions_total{trigger=\"reactive\",status=\"coalesced\"} 63"
-            ),
+            rendered
+                .contains("namidb_compactions_total{trigger=\"reactive\",status=\"coalesced\"} 63"),
             "{compactions:?}"
         );
     }

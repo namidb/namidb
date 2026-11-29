@@ -42,7 +42,12 @@ fn schema() -> namidb_core::Schema {
 }
 
 /// The strict answer from a scan: the holder of exactly `value`.
-async fn expected(writer: &WriterSession, label: &str, property: &str, value: &Value) -> UniqueProbe {
+async fn expected(
+    writer: &WriterSession,
+    label: &str,
+    property: &str,
+    value: &Value,
+) -> UniqueProbe {
     let rows = writer.overlay_snapshot().scan_label(label).await.unwrap();
     let holders: Vec<NodeId> = rows
         .iter()
@@ -174,7 +179,10 @@ async fn integer_and_float_unique_keys_are_point_seeded_with_exact_answers() {
     // Batch priming, then a differential against the scan for every key.
     let tuples: Vec<Vec<Value>> = (0..80i64).map(|code| vec![Value::I64(code)]).collect();
     let names = vec!["code".to_string()];
-    writer.prime_unique_keys("Acct", &names, &tuples).await.unwrap();
+    writer
+        .prime_unique_keys("Acct", &names, &tuples)
+        .await
+        .unwrap();
     for code in 0..80i64 {
         let value = Value::I64(code);
         assert_eq!(
