@@ -2146,7 +2146,15 @@ impl ServerBackend {
         );
         let obs = namidb_storage::cancel::with_cancel_flag(
             registered.cancel_flag(),
-            request.scope(self.run_query(cypher, params, &cancellation, timeouts)),
+            // 3.6 c-int2: boxed, so the RUN future (and every caller's
+            // frame that moves it) stays a pointer, not the whole statement
+            // state: the merged 3.6 statement path overflowed a 2 MiB stack.
+            request.scope(Box::pin(self.run_query(
+                cypher,
+                params,
+                &cancellation,
+                timeouts,
+            ))),
         )
         .await;
         drop(registered);
@@ -2202,7 +2210,8 @@ impl ServerBackend {
         );
         let obs = namidb_storage::cancel::with_cancel_flag(
             registered.cancel_flag(),
-            self.run_query_in_tx(cypher, params, &cancellation),
+            // 3.6 c-int2: boxed, as the auto-commit RUN.
+            Box::pin(self.run_query_in_tx(cypher, params, &cancellation)),
         )
         .await;
         drop(registered);
