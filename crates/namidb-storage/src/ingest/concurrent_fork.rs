@@ -145,6 +145,7 @@ impl WriterSession {
             pending_parallel_types: self.pending_parallel_types.clone(),
             // The fork's own rewrites count against its own cap.
             pending_parallel_bytes: 0,
+            edge_rows: Default::default(),
             open_report: self.open_report,
             // The fork never claims: it never commits (poisoned) and its
             // writes reach the store only through the claimed writer.
@@ -226,6 +227,8 @@ impl WriterSession {
     /// label name, and the read set with every written key added. Consumes
     /// the fork.
     pub fn into_concurrent_write_set(mut self) -> Result<ForkOutcome> {
+        // 3.6 c-edges: the fork's rows still in a scope are part of its set.
+        self.settle_edge_rows()?;
         let Some(fork) = self.concurrent_fork.take() else {
             return Err(Error::invariant(
                 "into_concurrent_write_set on a session that is not a fork",
@@ -357,6 +360,10 @@ impl WriterSession {
                 "a concurrent write set is applied to the writer, not to a fork",
             ));
         }
+        // 3.6 c-edges: no write-operator scope is open on the writer while a
+        // set is applied; rows a cancelled statement left behind are dropped
+        // (its request failed).
+        self.abandon_edge_rows();
         if let Err(conflict) = self.validate_concurrent_write_set(set) {
             return Ok(Err(conflict));
         }

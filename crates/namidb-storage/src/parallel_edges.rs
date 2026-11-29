@@ -40,14 +40,16 @@ use crate::read::EdgeView;
 /// Reserved edge-row property carrying the relationships after the first.
 pub const PARALLEL_PROPERTY: &str = "__namidb_parallel";
 
-/// `NAMIDB_PARALLEL_EDGES` (default OFF since the 3.6 release review). Off
-/// keeps the 3.5.5 write behaviour: a second `CREATE` of `(a)-[:T]->(b)`
-/// replaces the first, and the namespace keeps the format the 3.5.5 rollback
-/// image opens. `1`/`on` opts in: the first parallel relationship of a type
-/// raises the namespace's storage format to 3 for good (a 3.5.5 binary then
-/// refuses it). Reads always understand parallel rows already written, and
-/// a `CREATE` with the knob off on such a pair replaces only its first
-/// relationship (the others are kept).
+/// `NAMIDB_PARALLEL_EDGES` (default ON, 3.6 c-edges: the owner's release
+/// decision). On: a second `CREATE` of `(a)-[:T]->(b)` adds a relationship,
+/// and the commit that writes a namespace's first parallel relationship
+/// raises its storage format to 3 (a 3.5.5 binary then refuses it cleanly);
+/// a namespace that never creates two relationships of one type between the
+/// same nodes keeps the format 3.5.5 opens. `0`/`false`/`off`/`no` keep the
+/// 3.5.5 write behaviour (a second `CREATE` replaces the first). Reads
+/// always understand parallel rows already written, and a `CREATE` with the
+/// knob off on such a pair replaces only its first relationship (the others
+/// are kept).
 pub const PARALLEL_EDGES_ENV: &str = "NAMIDB_PARALLEL_EDGES";
 
 /// `NAMIDB_PARALLEL_EDGES_MAX_ROW_BYTES` (default 4 MiB): largest encoded
@@ -79,12 +81,7 @@ pub const PARALLEL_EDGES_MIN_FORMAT: u32 = 3;
 /// Whether `CREATE` adds a new relationship next to an existing one of the
 /// same type between the same nodes.
 pub fn enabled() -> bool {
-    matches!(
-        std::env::var(PARALLEL_EDGES_ENV)
-            .map(|value| value.trim().to_ascii_lowercase())
-            .as_deref(),
-        Ok("1" | "true" | "on" | "yes")
-    )
+    !crate::background::env_flag_off(PARALLEL_EDGES_ENV)
 }
 
 fn env_bytes(name: &str, default: usize) -> usize {

@@ -6508,6 +6508,17 @@ impl<'mt> Snapshot<'mt> {
             .flatten())
     }
 
+    /// Batched [`Self::lookup_edge_row_raw`], aligned with `pairs` (3.6
+    /// c-edges: the writer's batched relationship-row preload).
+    pub(crate) async fn batch_lookup_edge_rows_raw(
+        &self,
+        edge_type: &str,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<Vec<Option<EdgeView>>> {
+        self.batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await
+    }
+
     /// Every live relationship of type `edge_type` from `src` to `dst`, in
     /// ordinal order (empty when there is none). Unlike
     /// [`Self::lookup_edge_via_sst`] this sees parallel relationships.
@@ -6676,6 +6687,35 @@ impl<'mt> Snapshot<'mt> {
             if desc_pairs.is_empty() {
                 continue;
             }
+            // 3.6 c-edges: an existence-only probe (a relationship CREATE asking
+            // whether the pair already holds one) asks the source bloom first,
+            // so a source this SST holds no edge for reads no point page.
+            let desc_pairs = if !materialize_properties
+                && desc.bloom.is_some()
+                && crate::ingest::edge_row_batch_enabled()
+            {
+                let mut admitted: BTreeMap<NodeId, bool> = BTreeMap::new();
+                let mut kept = Vec::with_capacity(desc_pairs.len());
+                for pair in desc_pairs {
+                    let admits = match admitted.get(&pair.0) {
+                        Some(admits) => *admits,
+                        None => {
+                            let admits = self.bloom_admits(desc, pair.0.as_bytes()).await?;
+                            admitted.insert(pair.0, admits);
+                            admits
+                        }
+                    };
+                    if admits {
+                        kept.push(pair);
+                    }
+                }
+                if kept.is_empty() {
+                    continue;
+                }
+                kept
+            } else {
+                desc_pairs
+            };
 
             // Current `.ep.csr` bodies have a deterministic optional point
             // sidecar. It is an accelerator, never the authority: any missing,
