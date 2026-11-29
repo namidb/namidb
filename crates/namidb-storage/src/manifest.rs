@@ -2072,6 +2072,40 @@ impl ManifestStore {
                     }
                 }
                 Err(Error::ManifestCommitCas { .. }) => {
+                    // 3.6: ask the one key that tells whether the pointer
+                    // advanced before paying a LIST of the pointer family
+                    // per round (tens of seconds with a long retention).
+                    // No pointer past the base after a lost create is the
+                    // orphan signature: give a live writer a short grace,
+                    // then repair, without reloading in between.
+                    if claim_stall_probe_enabled() {
+                        let next = base.pointer.version.saturating_add(1);
+                        if let Err(object_store::Error::NotFound { .. }) =
+                            self.store.head(&self.paths.pointer_version(next)).await
+                        {
+                            if last_version != Some(base.pointer.version) {
+                                last_version = Some(base.pointer.version);
+                                stalled_rounds = 0;
+                            }
+                            stalled_rounds += 1;
+                            if stalled_rounds >= CLAIM_STALL_PROBE_ROUNDS {
+                                if repair_passes >= MAX_REPAIR_PASSES {
+                                    return Err(Error::OrphanManifestBody { version: next });
+                                }
+                                repair_passes += 1;
+                                self.repair_stalled_commit(&base).await?;
+                                stalled_rounds = 0;
+                                // The pointer may have advanced (an adopted
+                                // orphan): reload.
+                                continue;
+                            }
+                            tokio::time::sleep(CLAIM_STALL_GRACE).await;
+                            loaded = Some(base);
+                            continue;
+                        }
+                        // The pointer advanced (or the probe failed): reload
+                        // as before.
+                    }
                     // Reload and retry while we keep making progress (the
                     // pointer version advances). If it stalls at the same
                     // version, we are colliding with an orphan body: repair
@@ -2633,6 +2667,27 @@ static POINTER_RESOLVES: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// Claim rounds lost at the same pointer version, with no pointer past it,
+/// before the orphan repair runs ([`claim_stall_probe_enabled`]).
+const CLAIM_STALL_PROBE_ROUNDS: usize = 2;
+/// Pause between two such rounds: the grace a live writer between its body
+/// PUT and its pointer create gets to finish on its own.
+const CLAIM_STALL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `NAMIDB_CLAIM_STALL_PROBE=0`: a lost claim reloads through the LIST of
+/// the pointer family every round and repairs an orphan body after eight
+/// stalled rounds (3.5.5). After a crash mid-commit that held writes for
+/// 22-201 s on a namespace with a few thousand retained pointers.
+fn claim_stall_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_CLAIM_STALL_PROBE").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
 
 fn record_pointer_resolve(route: PointerResolveRoute) {
     POINTER_RESOLVES[route as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3378,6 +3433,20 @@ mod tests {
         let next = loaded.manifest.next_version(fence.writer_id);
         let committed = ms.commit(&fence, &loaded, next).await.unwrap();
         assert_eq!(committed.manifest.version, 3);
+    }
+
+    /// The orphan repair runs after two stalled rounds probed with one HEAD
+    /// each, not after eight LIST reloads: the claim lands in a few rounds.
+    #[tokio::test]
+    async fn claim_repairs_an_orphan_after_two_probed_rounds() {
+        let (store, paths) = store();
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+        let orphan = base.manifest.next_version(Uuid::now_v7());
+        plant_orphan_body(&store, &paths, &orphan).await;
+        let (loaded, _fence, report) = ms.claim_writer_reported(None, None).await.unwrap();
+        assert_eq!(loaded.manifest.version, 2);
+        assert!(report.rounds <= 3, "{} claim rounds", report.rounds);
     }
 
     #[tokio::test]
