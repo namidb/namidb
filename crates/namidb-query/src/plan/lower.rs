@@ -375,12 +375,15 @@ fn lower_clause_seq(
                         for arg in &c.args {
                             check_expression_bindings(arg, ctx)?;
                         }
-                        let call = lower_call(c, ctx)?;
-                        plan = Some(LogicalPlan::Apply {
+                        // `YIELD … WHERE` goes above the Apply, where the
+                        // outer row is merged in: the predicate may read it.
+                        let call = lower_call_procedure(c, ctx)?;
+                        let applied = LogicalPlan::Apply {
                             input: Box::new(base),
                             subplan: Box::new(call),
                             optional: None,
-                        });
+                        };
+                        plan = Some(yield_where(c, applied, ctx)?);
                     }
                     Some(_) => {
                         return Err(LowerError::new(
@@ -532,6 +535,16 @@ fn subquery_produced(query: &SingleQuery, subplan: &LogicalPlan) -> Vec<String> 
 /// YIELD items into `(source_column, binding_name)` and introduces the
 /// binding names so a following `RETURN`/`WITH` can see them.
 fn lower_call(c: &ast::CallClause, ctx: &mut LowerCtx) -> Result<LogicalPlan, LowerError> {
+    let plan = lower_call_procedure(c, ctx)?;
+    yield_where(c, plan, ctx)
+}
+
+/// The `CallProcedure` of a CALL clause, its YIELD columns introduced,
+/// without its `YIELD … WHERE`.
+fn lower_call_procedure(
+    c: &ast::CallClause,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
     let yield_items: Vec<(String, String)> = c
         .yield_items
         .iter()
@@ -548,8 +561,17 @@ fn lower_call(c: &ast::CallClause, ctx: &mut LowerCtx) -> Result<LogicalPlan, Lo
         limit_hint: None,
         node_projection: Default::default(),
     };
-    // 3.6 fcy: `YIELD … WHERE <pred>` filters the yielded rows, like a
-    // `WITH * WHERE <pred>` right after the call.
+    Ok(plan)
+}
+
+/// 3.6 fcy: `YIELD … WHERE <pred>` filters the yielded rows, like a
+/// `WITH * WHERE <pred>` right after the call (over `plan`, which binds the
+/// YIELD columns and, for a later CALL, the outer row).
+fn yield_where(
+    c: &ast::CallClause,
+    plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
     match &c.where_ {
         Some(pred) => {
             check_expression_bindings(pred, ctx)?;
