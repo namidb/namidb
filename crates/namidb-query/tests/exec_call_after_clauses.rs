@@ -208,3 +208,44 @@ fn the_switch_restores_the_first_clause_rule() {
     .unwrap();
     assert!(lower(&unbound).is_err());
 }
+
+/// QR-2: `YIELD … WHERE` of a later CALL may read the outer row, whether
+/// or not the procedure's arguments do; it is the `WITH * WHERE` spelling.
+#[tokio::test]
+async fn a_later_yield_where_reads_the_outer_row() {
+    let writer = corpus("fpl-call-yield-where").await;
+    let pairs = [
+        (
+            "UNWIND ['alpha', 'beta'] AS q \
+             CALL search.bm25({label: 'Doc', text_property: 'body', query: q}) YIELD node, score \
+             WHERE node.title <> 't1' AND q <> 'zz' RETURN q, node.title AS t",
+            "UNWIND ['alpha', 'beta'] AS q \
+             CALL search.bm25({label: 'Doc', text_property: 'body', query: q}) YIELD node, score \
+             WITH * WHERE node.title <> 't1' AND q <> 'zz' RETURN q, node.title AS t",
+        ),
+        (
+            "MATCH (d:Doc) \
+             CALL search.bm25({label: 'Doc', text_property: 'body', query: 'alpha'}) \
+             YIELD node, score WHERE node.title <> d.title RETURN d.title AS d, node.title AS t",
+            "MATCH (d:Doc) \
+             CALL search.bm25({label: 'Doc', text_property: 'body', query: 'alpha'}) \
+             YIELD node, score WITH * WHERE node.title <> d.title \
+             RETURN d.title AS d, node.title AS t",
+        ),
+        // A filter on the yielded columns only.
+        (
+            "UNWIND ['alpha', 'delta'] AS q \
+             CALL search.bm25({label: 'Doc', text_property: 'body', query: q}) YIELD node, score \
+             WHERE node.title <> 't5' RETURN q, node.title AS t",
+            "UNWIND ['alpha', 'delta'] AS q \
+             CALL search.bm25({label: 'Doc', text_property: 'body', query: q}) YIELD node, score \
+             WITH * WHERE node.title <> 't5' RETURN q, node.title AS t",
+        ),
+    ];
+    for (yield_where, with_where) in pairs {
+        let got = run(&writer, yield_where, &Params::new()).await;
+        let expected = run(&writer, with_where, &Params::new()).await;
+        assert!(!expected.is_empty(), "{with_where}");
+        assert_eq!(got, expected, "{yield_where}");
+    }
+}
