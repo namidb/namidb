@@ -75,6 +75,12 @@ const TAG_ADJACENCY: u8 = 2;
 const TAG_KEY: u8 = 3;
 const TAG_ANY_LABEL_KEY: u8 = 4;
 const TAG_EDGE: u8 = 5;
+// 3.6 c-call: scan footprints (a procedure reads a whole label or graph).
+const TAG_LABEL_SCAN: u8 = 6;
+const TAG_NODE_SCAN_ANY: u8 = 7;
+const TAG_NODE_REMOVAL_ANY: u8 = 8;
+const TAG_EDGE_TYPE_SCAN: u8 = 9;
+const TAG_EDGE_SCAN_ANY: u8 = 10;
 
 const VALUE_STRING: u8 = 1;
 const VALUE_NUMBER: u8 = 2;
@@ -161,6 +167,53 @@ pub fn edge_key(edge_type: &str, src: NodeId, dst: NodeId) -> u64 {
     h.digest()
 }
 
+/// 3.6 c-call: key of "the nodes labelled `label`" (a label scan). Every
+/// node upsert logs it for each label of the node's new state, and a
+/// `REMOVE n:L` logs it for the labels it removes
+/// ([`crate::WriterSession::note_concurrent_label_removal`]); a delete is
+/// covered by [`node_removal_any_key`], which every label-scan read notes
+/// too.
+pub fn label_scan_key(label: &str) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_LABEL_SCAN]);
+    write_str(&mut h, label);
+    h.digest()
+}
+
+/// 3.6 c-call: key of "every node" (a scan of all nodes, any label). Logged
+/// by every node upsert and delete.
+pub fn node_scan_any_key() -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_NODE_SCAN_ANY]);
+    h.digest()
+}
+
+/// 3.6 c-call: key of "some node was deleted" (its labels are not known
+/// where the delete is staged). Logged by every node delete; a label-scan
+/// read notes it next to its [`label_scan_key`].
+pub fn node_removal_any_key() -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_NODE_REMOVAL_ANY]);
+    h.digest()
+}
+
+/// 3.6 c-call: key of "the relationships of type `edge_type`". Logged by
+/// every relationship write of that type.
+pub fn edge_type_scan_key(edge_type: &str) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_EDGE_TYPE_SCAN]);
+    write_str(&mut h, edge_type);
+    h.digest()
+}
+
+/// 3.6 c-call: key of "every relationship". Logged by every relationship
+/// write.
+pub fn edge_scan_any_key() -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&[TAG_EDGE_SCAN_ANY]);
+    h.digest()
+}
+
 /// Footprint of a full-record node upsert: the node, and every
 /// `(label, property, value)` (and any-label `(property, value)`) of its new
 /// state. The old state needs no key: whoever read it by a key also read
@@ -172,6 +225,11 @@ pub(crate) fn node_upsert_footprint(
     properties: &BTreeMap<String, Value>,
 ) {
     out.push(node_key(id));
+    // 3.6 c-call: the label scans and the all-node scan this write changes.
+    out.push(node_scan_any_key());
+    for label in labels {
+        out.push(label_scan_key(label));
+    }
     for (property, value) in properties {
         if let Some(key) = property_key("", property, value) {
             out.push(key);
@@ -187,12 +245,18 @@ pub(crate) fn node_upsert_footprint(
 pub(crate) fn node_tombstone_footprint(out: &mut Vec<u64>, id: NodeId) {
     out.push(node_key(id));
     out.push(adjacency_key(id));
+    // 3.6 c-call: a delete changes every scan the node was in.
+    out.push(node_scan_any_key());
+    out.push(node_removal_any_key());
 }
 
 pub(crate) fn edge_footprint(out: &mut Vec<u64>, edge_type: &str, src: NodeId, dst: NodeId) {
     out.push(edge_key(edge_type, src, dst));
     out.push(adjacency_key(src));
     out.push(adjacency_key(dst));
+    // 3.6 c-call: the relationship scans this write changes.
+    out.push(edge_type_scan_key(edge_type));
+    out.push(edge_scan_any_key());
 }
 
 // ─── Knobs and counters ──────────────────────────────────────────────────
@@ -579,6 +643,10 @@ pub(crate) struct ForkState {
     pub(crate) flags: Arc<ForkFlags>,
     pub(crate) reads: Mutex<KeySet>,
     pub(crate) read_cap: usize,
+    /// 3.6 c-call: footprint keys the fork's writes add beyond what their
+    /// staged rows show (the labels a `REMOVE n:L` took away). The apply
+    /// logs them for the forks still in flight.
+    pub(crate) extra_footprint: Mutex<KeySet>,
     /// Property-index generation and cells captured at the fork: every
     /// snapshot the fork emits is pinned to them, exactly like an
     /// `OwnedSnapshot`, so no shared cache entry is keyed by a generation
@@ -609,6 +677,7 @@ impl ForkState {
             flags: Arc::new(ForkFlags::default()),
             reads: Mutex::new(KeySet::default()),
             read_cap: env_usize(READ_KEYS_ENV, DEFAULT_READ_KEYS),
+            extra_footprint: Mutex::new(KeySet::default()),
             generation,
             counts,
             claimants,
@@ -664,6 +733,9 @@ pub struct ConcurrentWriteSet {
     /// 3.6 fedge: edge types the fork wrote parallel relationship rows for;
     /// the apply flags them on the writer so the commit marks them.
     pub(crate) parallel_types: Vec<String>,
+    /// 3.6 c-call: footprint keys to log on apply besides the staged rows'
+    /// own (see `ForkState::extra_footprint`).
+    pub(crate) extra_footprint: Vec<u64>,
 }
 
 impl ConcurrentWriteSet {

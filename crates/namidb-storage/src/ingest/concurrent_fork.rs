@@ -9,8 +9,9 @@ use namidb_core::{ConstraintKind, LabelId, NodeId, Schema, Value};
 
 use super::{next_flush_lineage, ClaimState, PendingTypes, WriterSession};
 use crate::concurrent::{
-    adjacency_key, edge_footprint, edge_key, node_key, property_key, ConcurrentConflict,
-    ConcurrentLog, ConcurrentWriteSet, ForkState, StagedOp,
+    adjacency_key, edge_footprint, edge_key, edge_scan_any_key, edge_type_scan_key,
+    label_scan_key, node_key, node_removal_any_key, node_scan_any_key, property_key,
+    ConcurrentConflict, ConcurrentLog, ConcurrentWriteSet, ForkState, StagedOp,
 };
 use crate::error::{Error, Result};
 use crate::flush::{EdgeWriteRecord, NodeWriteRecord};
@@ -190,6 +191,64 @@ impl WriterSession {
         }
     }
 
+    /// 3.6 c-call: record that the statement's result depends on every node
+    /// labelled `label` (a search over the label, an algorithm projected on
+    /// it). Any later write of a node that carries `label`, removes it, or
+    /// deletes a node conflicts.
+    pub fn note_concurrent_label_scan(&self, label: &str) {
+        if let Some(fork) = &self.concurrent_fork {
+            fork.note(label_scan_key(label));
+            fork.note(node_removal_any_key());
+        }
+    }
+
+    /// 3.6 c-call: record that the statement's result depends on every node
+    /// (any label): any later node write conflicts.
+    pub fn note_concurrent_node_scan(&self) {
+        if let Some(fork) = &self.concurrent_fork {
+            fork.note(node_scan_any_key());
+        }
+    }
+
+    /// 3.6 c-call: record that the statement's result depends on every
+    /// relationship of `edge_type` (`None`: of every type).
+    pub fn note_concurrent_edge_scan(&self, edge_type: Option<&str>) {
+        if let Some(fork) = &self.concurrent_fork {
+            fork.note(match edge_type {
+                Some(edge_type) => edge_type_scan_key(edge_type),
+                None => edge_scan_any_key(),
+            });
+        }
+    }
+
+    /// 3.6 c-call: a node upsert is about to drop `labels` from a node (a
+    /// `REMOVE n:L`). A staged row shows only the labels a node keeps, so
+    /// the label scans it leaves are logged here: directly on the writer
+    /// while forks are in flight, and on a fork into its write set, which
+    /// logs them when it is applied.
+    pub fn note_concurrent_label_removal(&self, labels: &[String]) {
+        if labels.is_empty() {
+            return;
+        }
+        match &self.concurrent_fork {
+            Some(fork) => {
+                let mut extra = fork
+                    .extra_footprint
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for label in labels {
+                    extra.insert(label_scan_key(label));
+                }
+            }
+            None => {
+                if self.concurrent_log.logging() {
+                    let keys: Vec<u64> = labels.iter().map(|l| label_scan_key(l)).collect();
+                    self.concurrent_log.record(&keys);
+                }
+            }
+        }
+    }
+
     /// The statement read something a fork cannot describe: it must run the
     /// pessimistic way.
     pub fn note_concurrent_unsupported(&self, reason: &str) {
@@ -238,8 +297,14 @@ impl WriterSession {
             ticket,
             reads,
             read_cap,
+            extra_footprint,
             ..
         } = *fork;
+        let extra_footprint: Vec<u64> = extra_footprint
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_iter()
+            .collect();
         let mut reads = reads
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -326,6 +391,7 @@ impl WriterSession {
             ops,
             bytes,
             parallel_types,
+            extra_footprint,
         }))
     }
 
@@ -398,6 +464,10 @@ impl WriterSession {
                     self.tombstone_edge(edge_type.clone(), *src, *dst)?;
                 }
             }
+        }
+        // 3.6 c-call: the label scans the fork's `REMOVE n:L` left.
+        if !set.extra_footprint.is_empty() && self.concurrent_log.logging() {
+            self.concurrent_log.record(&set.extra_footprint);
         }
         crate::concurrent::note_applied(set.ops.len());
         Ok(Ok(set.ops.len()))
