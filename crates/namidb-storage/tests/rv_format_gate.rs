@@ -83,12 +83,24 @@ async fn wide_relationship_index_values_neither_loop_nor_wedge_flush() {
         .unwrap();
     let (a, b) = pair(&mut w).await;
     let (e, f) = pair(&mut w).await;
-    w.create_edge("R", a, b, &record(&[("note", Value::Str("x".repeat(5_000)))]), true)
-        .await
-        .unwrap();
-    w.create_edge("R", e, f, &record(&[("note", Value::Str("short".into()))]), true)
-        .await
-        .unwrap();
+    w.create_edge(
+        "R",
+        a,
+        b,
+        &record(&[("note", Value::Str("x".repeat(5_000)))]),
+        true,
+    )
+    .await
+    .unwrap();
+    w.create_edge(
+        "R",
+        e,
+        f,
+        &record(&[("note", Value::Str("short".into()))]),
+        true,
+    )
+    .await
+    .unwrap();
     w.commit_batch().await.unwrap();
     flush_and_compact(&mut w).await;
     let manifest = w.snapshot().manifest().manifest.clone();
@@ -122,9 +134,15 @@ async fn wide_relationship_index_values_neither_loop_nor_wedge_flush() {
         .await
         .unwrap();
     let (a, b) = pair(&mut w2).await;
-    w2.create_edge("R", a, b, &record(&[("note", Value::Str("short".into()))]), true)
-        .await
-        .unwrap();
+    w2.create_edge(
+        "R",
+        a,
+        b,
+        &record(&[("note", Value::Str("short".into()))]),
+        true,
+    )
+    .await
+    .unwrap();
     w2.commit_batch().await.unwrap();
     flush_and_compact(&mut w2).await;
     let short = namidb_storage::rel_index::equality_range(&Value::Str("short".into())).unwrap();
@@ -148,9 +166,15 @@ async fn relationship_index_value_over_64k_does_not_fail_flush() {
         .await
         .unwrap();
     let (a, b) = pair(&mut w).await;
-    w.create_edge("R", a, b, &record(&[("note", Value::Str("y".repeat(70_000)))]), true)
-        .await
-        .unwrap();
+    w.create_edge(
+        "R",
+        a,
+        b,
+        &record(&[("note", Value::Str("y".repeat(70_000)))]),
+        true,
+    )
+    .await
+    .unwrap();
     w.commit_batch().await.unwrap();
     flush_and_compact(&mut w).await;
     let manifest = w.snapshot().manifest().manifest.clone();
@@ -229,7 +253,12 @@ async fn relationship_index_ddl_can_be_refused() {
     std::env::remove_var("NAMIDB_REL_INDEX_DDL");
     assert!(refused.is_err());
     assert_eq!(stamp(&w), 2);
-    assert!(w.snapshot().manifest().manifest.relationship_indexes.is_empty());
+    assert!(w
+        .snapshot()
+        .manifest()
+        .manifest
+        .relationship_indexes
+        .is_empty());
     w.create_relationship_index_named(None, "R", "w", true)
         .await
         .unwrap();
@@ -284,5 +313,8 @@ async fn overwrite_restore_drops_build_checkpoints() {
     assert!(gone(chunk).await);
     assert!(gone(ckpt).await);
     assert!(gone(lease).await);
-    assert!(!gone(other_pin).await, "non-build pins are not ours to drop");
+    assert!(
+        !gone(other_pin).await,
+        "non-build pins are not ours to drop"
+    );
 }
