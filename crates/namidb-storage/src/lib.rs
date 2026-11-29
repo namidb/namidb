@@ -27,7 +27,6 @@ pub mod deferred_counters; // 3.6 c-write
 pub mod error;
 pub mod fence;
 pub mod flush;
-pub mod ndv_fold; // 3.6 c-write
 // 3.6 p2
 pub mod follower;
 pub mod format;
@@ -38,6 +37,7 @@ pub mod local;
 pub mod manifest;
 pub mod mem_estimate;
 pub mod memtable;
+pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
 pub mod parallel_edges;
 pub mod parallel_meta; // 3.6 c-edges
