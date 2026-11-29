@@ -12,7 +12,7 @@ use std::sync::Arc;
 use namidb_core::id::NamespaceId;
 use namidb_query::cost::StatsCatalog;
 use namidb_query::{execute, execute_write, lower, optimize, parse, Params, RuntimeValue};
-use namidb_storage::{EdgeRowStats, ForkOutcome, NamespacePaths, WriterSession};
+use namidb_storage::{EdgeRowStats, NamespacePaths, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
@@ -319,6 +319,20 @@ async fn semantics(fails: &mut Vec<String>) {
     }
 }
 
+/// Run `plan` on `fork` and take its write set (the server's optimistic
+/// phase: the fork stages, the writer applies).
+async fn fork_set(
+    plan: &namidb_query::LogicalPlan,
+    fork: WriterSession,
+) -> Result<namidb_storage::ConcurrentWriteSet, String> {
+    use namidb_query::exec::concurrent::{run_in_fork, ConcurrentRun};
+    match run_in_fork(plan, fork, &Params::new(), None).await {
+        ConcurrentRun::Ready { set, .. } => Ok(set),
+        ConcurrentRun::Fallback { reason } => Err(format!("fallback: {reason}")),
+        ConcurrentRun::Failed { error, .. } => Err(format!("failed: {error}")),
+    }
+}
+
 /// Item 6: concurrent writers on one pair. Two forks create next to the
 /// same relationship; the second conflicts and is re-run on a fresh fork.
 async fn concurrent(fails: &mut Vec<String>) {
@@ -326,14 +340,15 @@ async fn concurrent(fails: &mut Vec<String>) {
     write(&mut w, "CREATE (:A {k: 1})-[:R {w: 0}]->(:B {k: 1})").await;
     let stmt = "MATCH (a:A), (b:B) CREATE (a)-[:R {w: 1}]->(b)";
     let plan = lower(&parse(stmt).unwrap()).unwrap();
+    // A fork stages only (it can never commit): run the statement through
+    // the concurrent-write path, as the server does.
     let mut sets = Vec::new();
     for _ in 0..2 {
-        let mut fork = w.fork_for_concurrent_write().unwrap();
-        execute_write(&plan, &mut fork, &Params::new()).await.unwrap();
-        match fork.into_concurrent_write_set().unwrap() {
-            ForkOutcome::Ready(set) => sets.push(set),
-            ForkOutcome::Unsupported(reason) => {
-                fails.push(format!("fork unsupported: {reason}"));
+        let fork = w.fork_for_concurrent_write().unwrap();
+        match fork_set(&plan, fork).await {
+            Ok(set) => sets.push(set),
+            Err(reason) => {
+                fails.push(format!("fork: {reason}"));
                 return;
             }
         }
@@ -345,12 +360,14 @@ async fn concurrent(fails: &mut Vec<String>) {
     }
     w.commit_batch().await.unwrap();
     // The conflicting statement re-runs on a fresh fork.
-    let mut fork = w.fork_for_concurrent_write().unwrap();
-    execute_write(&plan, &mut fork, &Params::new()).await.unwrap();
-    if let ForkOutcome::Ready(set) = fork.into_concurrent_write_set().unwrap() {
-        if w.apply_concurrent_write_set(&set).unwrap().is_err() {
-            fails.push("re-run conflicted".into());
+    let fork = w.fork_for_concurrent_write().unwrap();
+    match fork_set(&plan, fork).await {
+        Ok(set) => {
+            if w.apply_concurrent_write_set(&set).unwrap().is_err() {
+                fails.push("re-run conflicted".into());
+            }
         }
+        Err(reason) => fails.push(format!("re-run fork: {reason}")),
     }
     w.commit_batch().await.unwrap();
     let ids = read(&w, "MATCH (:A)-[r:R]->(:B) RETURN elementId(r) AS c", "c").await;

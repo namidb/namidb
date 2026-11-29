@@ -1079,11 +1079,13 @@ mod indexed_sparse_filter {
         )
     }
 
-    /// `member_mask_cypher(k)` with the member mask switched on. This
-    /// fixture's text index is not an FT4-only Search-LSM generation (see
-    /// the test), so the mask must decline, counted, and leave the widening
-    /// routes to answer.
-    async fn mask_on(writer: &WriterSession, k: usize) -> Vec<namidb_query::Row> {
+    /// `member_mask_cypher(k)` with the member mask switched on. `serves`:
+    /// whether the generation can take the mask (every non-empty segment
+    /// FT4). When it can, the mask answers (route and served counter move);
+    /// when it cannot, it declines, counted, and leaves the widening routes
+    /// to answer. Either way the caller compares the rows with the widening
+    /// routes'.
+    async fn mask_on(writer: &WriterSession, k: usize, serves: bool) -> Vec<namidb_query::Row> {
         use namidb_query::exec::vector_routes::{thread_counts, TextFallback};
         use namidb_storage::search_tiers;
         search_tiers::set_text_member_mask_for_tests(Some(true));
@@ -1093,9 +1095,14 @@ mod indexed_sparse_filter {
         let rows = run(writer, &member_mask_cypher(k), vec![]).await;
         let took = thread_counts().since(&before);
         search_tiers::set_text_member_mask_for_tests(Some(false));
-        assert_eq!(took.text_fallback(TextFallback::MemberMask), 0, "{took:?}");
-        assert_eq!(search_tiers::thread_counts().1, served_before);
-        assert!(search_tiers::counters().text_member_mask_declined > declined_before);
+        if serves {
+            assert_eq!(took.text_fallback(TextFallback::MemberMask), 1, "{took:?}");
+            assert!(search_tiers::thread_counts().1 > served_before, "k={k}: served");
+        } else {
+            assert_eq!(took.text_fallback(TextFallback::MemberMask), 0, "{took:?}");
+            assert_eq!(search_tiers::thread_counts().1, served_before);
+            assert!(search_tiers::counters().text_member_mask_declined > declined_before);
+        }
         rows
     }
 
@@ -1121,14 +1128,14 @@ mod indexed_sparse_filter {
             .collect()
     }
 
-    /// 3.6 c-v2 (E): on a generation the member mask cannot serve, the
-    /// switch on changes nothing: the rows and scores equal the widening
-    /// routes' (uncapped, capped with member scoring, capped with the exact
-    /// scan), also after unflushed writes add, remove and re-score members.
-    /// (FT4 generations, which it serves, are covered against the flat
-    /// oracle in `search_fresh_merge_parity`.)
+    /// 3.6 c-v2 (E): on an FT4-only generation the member mask answers the
+    /// filtered BM25 leg, and the rows and scores equal the widening routes'
+    /// (uncapped, capped with member scoring, capped with the exact scan),
+    /// also after unflushed writes add, remove and re-score members. (The
+    /// declining path on an FT3 base is covered against the flat oracle in
+    /// `search_fresh_merge_parity`.)
     #[tokio::test]
-    async fn hybrid_filtered_bm25_member_mask_declines_without_changing_rows() {
+    async fn hybrid_filtered_bm25_member_mask_serves_ft4_without_changing_rows() {
         use namidb_query::exec::vector_routes::{all_but, set_switches_for_tests, Switch};
         let cap = CapEnvGuard::with_selective(64, 0);
         let mut docs = other_docs(16);
@@ -1164,7 +1171,11 @@ mod indexed_sparse_filter {
                     segment.format == namidb_storage::search_lsm::SearchSegmentFormat::TextV4
                 })
             });
-        assert!(!ft4_only, "this fixture covers the declining path");
+        // The compacted fixture is an FT4-only generation (the merged 3.6
+        // compaction writes FT4), so the mask must serve it; a generation
+        // with an FT3 base declines (covered with the flat oracle in
+        // `search_fresh_merge_parity`, layout LoneV3Base).
+        assert!(ft4_only, "this fixture is an FT4-only generation");
         for k in [1usize, 2, 3, 4, 10] {
             cap.update(64);
             let uncapped = widened(&writer, k).await;
@@ -1173,13 +1184,16 @@ mod indexed_sparse_filter {
             set_switches_for_tests(Some(all_but(&[Switch::TextMemberScore])));
             let scanned = widened(&writer, k).await;
             set_switches_for_tests(None);
-            let mask = mask_on(&writer, k).await;
+            // The mask needs no candidates; under a candidate cap below `k`
+            // the leg takes the CandidateCap route before any index read.
+            cap.update(64);
+            let mask = mask_on(&writer, k, ft4_only).await;
             assert_eq!(title_scores(&mask), title_scores(&uncapped), "k={k}");
             assert_eq!(title_scores(&mask), title_scores(&scored), "k={k}");
             assert_eq!(title_scores(&mask), title_scores(&scanned), "k={k}");
         }
         assert_eq!(
-            titles(&mask_on(&writer, 3).await),
+            titles(&mask_on(&writer, 3, ft4_only).await),
             ["eligible-a", "eligible-b", "eligible-c"]
         );
 
@@ -1226,13 +1240,16 @@ mod indexed_sparse_filter {
             7,
             "alpha alpha d1",
         );
+        // Committed, not flushed: the rows live in the memtable, past the
+        // FT4 segments (a read sees committed state only).
+        writer.commit_batch().await.unwrap();
         cap.update(64);
         for k in [1usize, 2, 3, 5, 10] {
             let uncapped = widened(&writer, k).await;
-            let mask = mask_on(&writer, k).await;
+            let mask = mask_on(&writer, k, ft4_only).await;
             assert_eq!(title_scores(&mask), title_scores(&uncapped), "fresh k={k}");
         }
-        let top = titles(&mask_on(&writer, 10).await);
+        let top = titles(&mask_on(&writer, 10, ft4_only).await);
         assert!(top.contains(&"fresh-e".to_string()), "{top:?}");
         assert!(top.contains(&"other-03".to_string()), "{top:?}");
         assert!(!top.contains(&"eligible-a".to_string()), "{top:?}");
