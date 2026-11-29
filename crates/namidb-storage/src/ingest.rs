@@ -4858,6 +4858,8 @@ pub fn clear_shared_caches() {
     #[cfg(feature = "vector-index")]
     crate::sst::vector::v6::clear_resident_codes();
     writer_local_cache_registry().clear();
+    // 3.6 cf-replica (REP-7): followers drop theirs at their next refresh.
+    crate::follower::request_cache_shed();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value
