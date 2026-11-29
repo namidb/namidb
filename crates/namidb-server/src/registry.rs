@@ -596,6 +596,12 @@ impl NamespaceRegistry {
         // orphan sweep) so a multi-tenant namespace is as durable and
         // read-amplification-bounded as a single-tenant process. The tasks
         // hold their own Arc clones and run until eviction cancels them.
+        // 3.6 c-t2b: dead resumable-build jobs, in the background.
+        crate::build_sweep::spawn_open_sweep(
+            ManifestStore::new(self.store.clone(), paths.clone()),
+            state.namespace.clone(),
+            Some(state.cancel_tx.subscribe()),
+        );
         self.spawn_maintenance(Arc::clone(&state), paths);
         spawn_metadata_prefetch(&state);
 

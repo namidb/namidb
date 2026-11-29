@@ -29,6 +29,22 @@
 //!
 //! `NAMIDB_SEARCH_BUILD_CHECKPOINT_SECS=0` disables all of it: builds behave
 //! exactly as in 3.5.4.
+//!
+//! Vector bases (3.6 c-t2b) use the same jobs: [`BuildKind::VectorBase`]. The
+//! V5 collector's state is its append-only spool, so a vector job's chunks
+//! are `build/<job>/<uuid>.spool` slices of that spool (in
+//! [`BuildCheckpoint::docs`]) plus the collector counters in
+//! [`BuildCheckpoint::vector`]. A resume downloads the slices back into a
+//! local spool and the final partitioning reads exactly the bytes an
+//! uninterrupted build would have, so the artifact is byte-identical.
+//! `NAMIDB_VECTOR_BUILD_CHECKPOINT=0` turns checkpoints off for vector bases
+//! only.
+//!
+//! [`sweep_dead_jobs`] (run in the background after a namespace opens)
+//! deletes the jobs and leases no build can ever resume: a checkpoint that no
+//! longer applies to the current manifest (the index was installed by another
+//! engine, dropped, re-created or re-signed), a lost basis, or a lease left
+//! without any job.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -59,6 +75,17 @@ pub const MAX_RESUMES_ENV: &str = "NAMIDB_SEARCH_BUILD_MAX_RESUMES";
 /// ranged GETs during the final merge). Default: a checkpointed run is read
 /// back from the object store and its local file is freed.
 pub const REMOTE_RUNS_ENV: &str = "NAMIDB_SEARCH_BUILD_REMOTE_RUNS";
+/// `0` keeps vector base builds un-checkpointed (3.6.0 behaviour) while
+/// full-text builds still checkpoint.
+pub const VECTOR_CHECKPOINT_ENV: &str = "NAMIDB_VECTOR_BUILD_CHECKPOINT";
+/// `0` disables the background sweep of dead build jobs after a namespace
+/// opens (the periodic janitor still reclaims them after its `min_age`).
+pub const OPEN_SWEEP_ENV: &str = "NAMIDB_SEARCH_BUILD_OPEN_SWEEP";
+/// Delay between a namespace open and its dead-build sweep, in milliseconds.
+pub const OPEN_SWEEP_DELAY_ENV: &str = "NAMIDB_SEARCH_BUILD_OPEN_SWEEP_DELAY_MS";
+/// Most jobs one open sweep inspects (the rest wait for the next open or the
+/// janitor).
+pub const OPEN_SWEEP_MAX_JOBS_ENV: &str = "NAMIDB_SEARCH_BUILD_OPEN_SWEEP_MAX_JOBS";
 
 const DEFAULT_CHECKPOINT_SECS: u64 = 180;
 const DEFAULT_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
@@ -106,6 +133,51 @@ pub fn set_config_override(namespace: &str, config: Option<BuildCheckpointConfig
             overrides.remove(namespace);
         }
     }
+}
+
+static VECTOR_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Test hook: vector base checkpoints off (`true`) or back to the
+/// environment (`false`) for `namespace`, as with
+/// `NAMIDB_VECTOR_BUILD_CHECKPOINT=0`.
+#[doc(hidden)]
+pub fn set_vector_disabled(namespace: &str, disabled: bool) {
+    let mut off = VECTOR_OFF
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if disabled {
+        off.insert(namespace.to_owned());
+    } else {
+        off.remove(namespace);
+    }
+}
+
+/// Whether vector base builds of `paths` checkpoint (on top of
+/// [`config_for`] being `Some`).
+pub fn vector_checkpoints_enabled(paths: &NamespacePaths) -> bool {
+    if VECTOR_OFF
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains(paths.namespace().as_str())
+    {
+        return false;
+    }
+    flag_enabled(|name| std::env::var(name), VECTOR_CHECKPOINT_ENV)
+}
+
+/// A boolean knob that defaults to on: `0`, `false`, `off` or `no` turn it
+/// off.
+pub fn flag_enabled(
+    lookup: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    name: &str,
+) -> bool {
+    !matches!(
+        lookup(name)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
 }
 
 /// Test hook: checkpoints off for the builds of `namespace`, as with
@@ -209,6 +281,9 @@ pub enum BuildKind {
     /// A routine full-text BasePrefix from the node corpus (a Building
     /// activation, a filter rebuild, a legacy base repair).
     TextBase,
+    /// A vector (V5) BasePrefix from the node corpus (a Building activation,
+    /// a filter rebuild, a legacy or shadow base). 3.6 c-t2b.
+    VectorBase,
 }
 
 impl BuildKind {
@@ -216,6 +291,7 @@ impl BuildKind {
         match self {
             Self::TextReanalysis => "text_reanalysis",
             Self::TextBase => "text_base",
+            Self::VectorBase => "vector_base",
         }
     }
 
@@ -223,10 +299,23 @@ impl BuildKind {
         match self {
             Self::TextReanalysis => 0,
             Self::TextBase => 1,
+            Self::VectorBase => 2,
         }
     }
 
-    pub const ALL: [BuildKind; 2] = [BuildKind::TextReanalysis, BuildKind::TextBase];
+    /// The kind of Search-LSM generation the build produces a base for.
+    pub fn search_kind(self) -> crate::search_lsm::SearchLsmKind {
+        match self {
+            Self::TextReanalysis | Self::TextBase => crate::search_lsm::SearchLsmKind::Text,
+            Self::VectorBase => crate::search_lsm::SearchLsmKind::Vector,
+        }
+    }
+
+    pub const ALL: [BuildKind; 3] = [
+        BuildKind::TextReanalysis,
+        BuildKind::TextBase,
+        BuildKind::VectorBase,
+    ];
 }
 
 /// Deterministic job id: a restart derives the same id from the current
@@ -264,6 +353,21 @@ pub struct TextBuilderCounters {
     pub total_len: u64,
     /// Hex NodeId of the last document, if any.
     pub last_node_id: Option<String>,
+}
+
+/// Counters of a V5 vector collector at a checkpoint
+/// ([`crate::sst::vector::v5::external::VectorV5SpoolState`]): what `finish`
+/// reads besides the spool bytes. A resume re-reads the spool and must
+/// reproduce the derivable ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorBuilderCounters {
+    pub dim: Option<u32>,
+    pub input_rows: u64,
+    /// Hex NodeId of the last pushed row, if any.
+    pub last_node_id: Option<String>,
+    pub filter_properties: Vec<String>,
+    pub max_record_wire_bytes: u64,
+    pub peak_logical_memory_bytes: u64,
 }
 
 /// State of one resumable build (`build/<job>/ckpt-<seq>.json`).
@@ -309,7 +413,9 @@ pub struct BuildCheckpoint {
     pub winner_digest_prefix: u64,
     pub builder: TextBuilderCounters,
     pub runs: Vec<ChunkRef>,
+    /// The document stream chunks; for a vector build, the spool slices.
     pub docs: Vec<ChunkRef>,
+    /// Bytes of `docs` (for a vector build, the spool length).
     pub docs_len: u64,
     /// Processes that resumed this job.
     pub attempts: u32,
@@ -317,6 +423,9 @@ pub struct BuildCheckpoint {
     pub rows_at_last_attempt: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The V5 collector's counters ([`BuildKind::VectorBase`] only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector: Option<VectorBuilderCounters>,
 }
 
 impl BuildCheckpoint {
@@ -334,18 +443,29 @@ impl BuildCheckpoint {
     /// re-analysis) the index still uses the pre-folding analyzer. A dropped,
     /// re-created, migrated or filter-re-signed index fails this.
     pub fn applies_to(&self, manifest: &crate::manifest::Manifest) -> bool {
-        let Some(descriptor) = manifest
-            .text_indexes
-            .iter()
-            .find(|descriptor| descriptor.name == self.index)
-        else {
-            return false;
-        };
-        if self.kind == BuildKind::TextReanalysis && !descriptor.is_legacy_analyzer() {
-            return false;
+        if self.kind == BuildKind::VectorBase {
+            if !manifest
+                .vector_indexes
+                .iter()
+                .any(|descriptor| descriptor.name == self.index)
+            {
+                return false;
+            }
+        } else {
+            let Some(descriptor) = manifest
+                .text_indexes
+                .iter()
+                .find(|descriptor| descriptor.name == self.index)
+            else {
+                return false;
+            };
+            if self.kind == BuildKind::TextReanalysis && !descriptor.is_legacy_analyzer() {
+                return false;
+            }
         }
+        let search_kind = self.kind.search_kind();
         manifest.search_lsm.iter().any(|state| {
-            state.kind == crate::search_lsm::SearchLsmKind::Text
+            state.kind == search_kind
                 && state.index_name == self.index
                 && state.generation_id == self.generation_id
                 && state.catalog_signature == self.source_signature
@@ -591,7 +711,16 @@ struct KindCounters {
     completed: AtomicU64,
 }
 
-static COUNTERS: [KindCounters; 2] = [
+static COUNTERS: [KindCounters; 3] = [
+    KindCounters {
+        checkpoints_written: AtomicU64::new(0),
+        checkpoints_failed: AtomicU64::new(0),
+        checkpoint_bytes: AtomicU64::new(0),
+        resumed: AtomicU64::new(0),
+        discarded: AtomicU64::new(0),
+        crashloop: AtomicU64::new(0),
+        completed: AtomicU64::new(0),
+    },
     KindCounters {
         checkpoints_written: AtomicU64::new(0),
         checkpoints_failed: AtomicU64::new(0),
@@ -924,6 +1053,272 @@ impl CheckpointSession {
     }
 }
 
+/// A lease or a checkpoint-less job is only judged dead once it is at least
+/// this old (a build writes its lease, then uploads its first chunk, then
+/// its first checkpoint).
+const OPEN_SWEEP_UNCHECKPOINTED_GUARD_SECS: i64 = 3600;
+const DEFAULT_OPEN_SWEEP_DELAY_MS: u64 = 5_000;
+const DEFAULT_OPEN_SWEEP_MAX_JOBS: usize = 64;
+
+/// Settings of the dead-build sweep a namespace open runs in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenSweepConfig {
+    pub delay: Duration,
+    pub max_jobs: usize,
+}
+
+impl OpenSweepConfig {
+    /// `None` when `NAMIDB_SEARCH_BUILD_OPEN_SWEEP=0`.
+    pub fn from_env() -> Option<Self> {
+        Self::from_lookup(|name| std::env::var(name))
+    }
+
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> Option<Self> {
+        if !flag_enabled(&lookup, OPEN_SWEEP_ENV) {
+            return None;
+        }
+        let delay = env_u64(&lookup, OPEN_SWEEP_DELAY_ENV, DEFAULT_OPEN_SWEEP_DELAY_MS)
+            .unwrap_or(DEFAULT_OPEN_SWEEP_DELAY_MS);
+        let max_jobs = env_u64(
+            &lookup,
+            OPEN_SWEEP_MAX_JOBS_ENV,
+            DEFAULT_OPEN_SWEEP_MAX_JOBS as u64,
+        )
+        .ok()
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(DEFAULT_OPEN_SWEEP_MAX_JOBS)
+        .max(1);
+        Some(Self {
+            delay: Duration::from_millis(delay),
+            max_jobs,
+        })
+    }
+}
+
+/// What one [`sweep_dead_jobs`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeadJobSweep {
+    /// Jobs under `build/` (all of them, inspected or not).
+    pub jobs_listed: usize,
+    /// Jobs inspected and kept (resumable, or not provably dead yet).
+    pub jobs_kept: usize,
+    /// Jobs deleted with their lease.
+    pub jobs_reclaimed: usize,
+    /// Objects deleted under `build/`.
+    pub objects_deleted: usize,
+    /// Leases deleted (of reclaimed jobs, or left without any job).
+    pub leases_deleted: usize,
+    /// More jobs than `max_jobs`: the rest wait for the next sweep.
+    pub truncated: bool,
+}
+
+static OPEN_SWEEP_RUNS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static OPEN_SWEEP_OBJECTS: AtomicU64 = AtomicU64::new(0);
+static OPEN_SWEEP_JOBS: AtomicU64 = AtomicU64::new(0);
+static OPEN_SWEEP_LEASES: AtomicU64 = AtomicU64::new(0);
+
+/// Outcome of one open sweep, for `namidb_search_build_open_sweeps_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSweepOutcome {
+    /// Nothing under `build/` and no build lease.
+    Clean,
+    /// Leftovers found; nothing was provably dead.
+    Kept,
+    /// At least one dead job or lease was deleted.
+    Reclaimed,
+    /// A store error or the deadline stopped it (retried on the next open).
+    Failed,
+}
+
+impl OpenSweepOutcome {
+    pub const ALL: [OpenSweepOutcome; 4] = [
+        OpenSweepOutcome::Clean,
+        OpenSweepOutcome::Kept,
+        OpenSweepOutcome::Reclaimed,
+        OpenSweepOutcome::Failed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Kept => "kept",
+            Self::Reclaimed => "reclaimed",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Clean => 0,
+            Self::Kept => 1,
+            Self::Reclaimed => 2,
+            Self::Failed => 3,
+        }
+    }
+
+    /// The outcome a finished sweep reports.
+    pub fn of(sweep: &DeadJobSweep) -> Self {
+        if sweep.jobs_reclaimed > 0 || sweep.leases_deleted > 0 || sweep.objects_deleted > 0 {
+            Self::Reclaimed
+        } else if sweep.jobs_listed > 0 || sweep.jobs_kept > 0 {
+            Self::Kept
+        } else {
+            Self::Clean
+        }
+    }
+}
+
+/// Count one open sweep (and what it deleted).
+pub fn record_open_sweep(outcome: OpenSweepOutcome, sweep: Option<&DeadJobSweep>) {
+    OPEN_SWEEP_RUNS[outcome.slot()].fetch_add(1, Ordering::Relaxed);
+    if let Some(sweep) = sweep {
+        OPEN_SWEEP_OBJECTS.fetch_add(sweep.objects_deleted as u64, Ordering::Relaxed);
+        OPEN_SWEEP_JOBS.fetch_add(sweep.jobs_reclaimed as u64, Ordering::Relaxed);
+        OPEN_SWEEP_LEASES.fetch_add(sweep.leases_deleted as u64, Ordering::Relaxed);
+    }
+}
+
+/// Process-wide open sweep counters: runs by outcome, then
+/// `(jobs, objects, leases)` reclaimed.
+pub fn open_sweep_counters() -> ([(OpenSweepOutcome, u64); 4], (u64, u64, u64)) {
+    (
+        OpenSweepOutcome::ALL.map(|outcome| {
+            (
+                outcome,
+                OPEN_SWEEP_RUNS[outcome.slot()].load(Ordering::Relaxed),
+            )
+        }),
+        (
+            OPEN_SWEEP_JOBS.load(Ordering::Relaxed),
+            OPEN_SWEEP_OBJECTS.load(Ordering::Relaxed),
+            OPEN_SWEEP_LEASES.load(Ordering::Relaxed),
+        ),
+    )
+}
+
+/// Delete the build jobs and leases of `manifest_store`'s namespace that no
+/// build can ever resume, without waiting for the janitor's `min_age`
+/// (gate F4: a job another engine finished, or one whose index was dropped,
+/// kept its chunks forever and its lease pinned a basis for 72 h).
+///
+/// A job is dead when its latest checkpoint
+/// - was taken at or below the current version and no longer
+///   [applies](BuildCheckpoint::applies_to) to the current manifest (a
+///   generation's identity, signature and status only move forward, so it can
+///   never apply again), or
+/// - names a basis version above the current one that does not exist (a
+///   rewound history), or
+/// - has no live lease (a resume refuses it).
+///
+/// A job without any checkpoint is dead when it has no live lease and all its
+/// objects are older than an hour; a lease without any job object, once it
+/// is an hour old. Everything else (a job that is still resumable, a build
+/// running in another process) is kept. Reads one LIST of `build/` and one of
+/// `manifest/pins/` when there is nothing to do; inspects at most `max_jobs`
+/// jobs. Cancel-safe: every delete is independent.
+pub async fn sweep_dead_jobs(
+    manifest_store: &crate::manifest::ManifestStore,
+    max_jobs: usize,
+) -> Result<DeadJobSweep> {
+    let store = manifest_store.store();
+    let store = store.as_ref();
+    let paths = manifest_store.paths();
+    let mut sweep = DeadJobSweep::default();
+    let mut jobs = list_jobs(store, paths).await?;
+    jobs.sort();
+    let mut leases: std::collections::BTreeMap<String, DateTime<Utc>> = Default::default();
+    let mut pins = store.list(Some(&paths.pins_dir()));
+    while let Some(meta) = pins.try_next().await.map_err(Error::ObjectStore)? {
+        if let Some(job) = meta
+            .location
+            .filename()
+            .and_then(|name| name.strip_prefix(crate::paths::BUILD_PIN_PREFIX))
+            .and_then(|name| name.strip_suffix(".json"))
+        {
+            leases.insert(job.to_owned(), meta.last_modified);
+        }
+    }
+    drop(pins);
+    sweep.jobs_listed = jobs.len();
+    if jobs.is_empty() && leases.is_empty() {
+        return Ok(sweep);
+    }
+    let now = Utc::now();
+    let old = |modified: DateTime<Utc>| {
+        (now - modified).num_seconds() >= OPEN_SWEEP_UNCHECKPOINTED_GUARD_SECS
+    };
+    // Loaded after the listing: a checkpoint read below was written before
+    // this manifest was current or names a version above it.
+    let current = manifest_store.load_current().await?;
+    let current = &current.manifest;
+    sweep.truncated = jobs.len() > max_jobs;
+    for job in jobs.iter().take(max_jobs) {
+        let objects = list_job_objects(store, paths, job).await?;
+        if objects.is_empty() {
+            continue;
+        }
+        let checkpoint = latest_checkpoint_in(store, &objects, job).await?;
+        let lease_live =
+            crate::pin::RetentionPin::read_live_lease(store, &paths.build_pin_object(job))
+                .await?
+                .is_some();
+        let dead = match &checkpoint {
+            Some(checkpoint) if checkpoint.basis_version <= current.version => {
+                !lease_live || !checkpoint.applies_to(current)
+            }
+            Some(checkpoint) => {
+                // A basis above the current version: either a commit raced
+                // this sweep (the version exists) or history was rewound.
+                match manifest_store
+                    .load_manifest_at(checkpoint.basis_version)
+                    .await
+                {
+                    Ok(_) => false,
+                    Err(Error::ManifestNotFound(_))
+                    | Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => true,
+                    Err(error) => return Err(error),
+                }
+            }
+            None => !lease_live && objects.iter().all(|meta| old(meta.last_modified)),
+        };
+        if !dead {
+            sweep.jobs_kept += 1;
+            continue;
+        }
+        let had_lease = leases.contains_key(job);
+        sweep.objects_deleted += discard_job(store, paths, job).await?;
+        sweep.jobs_reclaimed += 1;
+        if had_lease {
+            sweep.leases_deleted += 1;
+        }
+        tracing::info!(
+            job = %job,
+            kind = checkpoint.as_ref().map_or("unknown", |checkpoint| checkpoint.kind.label()),
+            index = checkpoint.as_ref().map_or("", |checkpoint| checkpoint.index.as_str()),
+            "deleted a search index build job no build can resume"
+        );
+    }
+    let listed = jobs.iter().collect::<std::collections::HashSet<_>>();
+    for (job, written) in &leases {
+        if listed.contains(job) || !old(*written) {
+            continue;
+        }
+        match store.delete(&paths.build_pin_object(job)).await {
+            Ok(()) => sweep.leases_deleted += 1,
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(Error::ObjectStore(error)),
+        }
+    }
+    Ok(sweep)
+}
+
 #[cfg(test)]
 mod tests {
     use object_store::memory::InMemory;
@@ -966,6 +1361,7 @@ mod tests {
             rows_at_last_attempt: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            vector: None,
         }
     }
 
@@ -1031,6 +1427,45 @@ mod tests {
         assert!(
             BuildCheckpointConfig::from_lookup(lookup(&[(CHECKPOINT_SECS_ENV, "soon")])).is_err()
         );
+    }
+
+    #[test]
+    fn vector_and_open_sweep_knobs_parse() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+                    .ok_or(std::env::VarError::NotPresent)
+            }
+        };
+        assert!(flag_enabled(lookup(&[]), VECTOR_CHECKPOINT_ENV));
+        assert!(!flag_enabled(
+            lookup(&[(VECTOR_CHECKPOINT_ENV, " Off ")]),
+            VECTOR_CHECKPOINT_ENV
+        ));
+        let defaults = OpenSweepConfig::from_lookup(lookup(&[])).unwrap();
+        assert_eq!(defaults.delay, Duration::from_millis(5_000));
+        assert_eq!(defaults.max_jobs, 64);
+        assert!(OpenSweepConfig::from_lookup(lookup(&[(OPEN_SWEEP_ENV, "0")])).is_none());
+        let set = OpenSweepConfig::from_lookup(lookup(&[
+            (OPEN_SWEEP_DELAY_ENV, "0"),
+            (OPEN_SWEEP_MAX_JOBS_ENV, "0"),
+        ]))
+        .unwrap();
+        assert_eq!((set.delay, set.max_jobs), (Duration::ZERO, 1));
+        assert_eq!(BuildKind::VectorBase.label(), "vector_base");
+        assert_eq!(
+            BuildKind::VectorBase.search_kind(),
+            crate::search_lsm::SearchLsmKind::Vector
+        );
+        // A text checkpoint body without the vector field still decodes.
+        let mut wire = serde_json::to_value(sample("j", 1)).unwrap();
+        assert!(wire.get("vector").is_none());
+        wire.as_object_mut().unwrap().remove("vector");
+        let back: BuildCheckpoint = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.vector, None);
     }
 
     #[test]

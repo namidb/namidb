@@ -460,7 +460,7 @@ impl CompactionBasis {
     /// activations: the long search work, for a caller that runs delta
     /// consolidations in passes of their own meanwhile.
     pub async fn prepare_search_bases(&self, schema: &Schema) -> Result<PreparedCompaction> {
-        #[cfg(feature = "text-index")]
+        #[cfg(any(feature = "vector-index", feature = "text-index"))]
         if let Some(prepared) = self.resume_search_base().await? {
             return Ok(prepared);
         }
@@ -502,10 +502,11 @@ impl CompactionBasis {
         .await
     }
 
-    /// The durable build job of `kind` for full-text index `index` that can
-    /// still install into this basis ([`crate::search_build`]), or `None`.
-    /// A job under the index's key that no longer applies is discarded.
-    #[cfg(feature = "text-index")]
+    /// The durable build job of `kind` for search index `index` (full-text,
+    /// or vector since 3.6 c-t2b) that can still install into this basis
+    /// ([`crate::search_build`]), or `None`. A job under the index's key that
+    /// no longer applies is discarded.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
     async fn lookup_build_job(
         &self,
         kind: crate::search_build::BuildKind,
@@ -515,9 +516,12 @@ impl CompactionBasis {
             return Ok(None);
         }
         let manifest = &self.base.manifest;
-        let Some(state) = manifest.search_lsm.iter().find(|state| {
-            state.kind == crate::search_lsm::SearchLsmKind::Text && state.index_name == index
-        }) else {
+        let search_kind = kind.search_kind();
+        let Some(state) = manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.kind == search_kind && state.index_name == index)
+        else {
             return Ok(None);
         };
         let store = self.manifest_store.store();
@@ -546,20 +550,29 @@ impl CompactionBasis {
         Ok(None)
     }
 
-    /// Continue a durable full-text base build this basis plans (an earlier
-    /// process stopped it): prepare that one base against the basis the job
-    /// started from (its lease kept it), which installs into the current
-    /// manifest with the usual prefix rebase. `None` when there is none.
-    #[cfg(feature = "text-index")]
+    /// Continue a durable base build this basis plans (an earlier process
+    /// stopped it; full-text, or vector since 3.6 c-t2b): prepare that one
+    /// base against the basis the job started from (its lease kept it),
+    /// which installs into the current manifest with the usual prefix
+    /// rebase. `None` when there is none.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
     async fn resume_search_base(&self) -> Result<Option<PreparedCompaction>> {
         for ((kind, index), _) in self.planned_search_bases() {
-            if kind != crate::search_lsm::SearchLsmKind::Text {
-                continue;
-            }
-            let Some(checkpoint) = self
-                .lookup_build_job(crate::search_build::BuildKind::TextBase, &index)
-                .await?
-            else {
+            let build_kind = match kind {
+                #[cfg(feature = "text-index")]
+                crate::search_lsm::SearchLsmKind::Text => crate::search_build::BuildKind::TextBase,
+                #[cfg(feature = "vector-index")]
+                crate::search_lsm::SearchLsmKind::Vector
+                    if crate::search_build::vector_checkpoints_enabled(
+                        self.manifest_store.paths(),
+                    ) =>
+                {
+                    crate::search_build::BuildKind::VectorBase
+                }
+                #[allow(unreachable_patterns)]
+                _ => continue,
+            };
+            let Some(checkpoint) = self.lookup_build_job(build_kind, &index).await? else {
                 continue;
             };
             let job = checkpoint.job_id.clone();
@@ -572,7 +585,7 @@ impl CompactionBasis {
                 Err(Error::ManifestNotFound(_))
                 | Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
                     crate::search_build::record_resume(
-                        crate::search_build::BuildKind::TextBase,
+                        build_kind,
                         crate::search_build::ResumeOutcome::Discarded,
                     );
                     crate::search_build::discard_job(
@@ -589,10 +602,7 @@ impl CompactionBasis {
             let protected = basis
                 .search_lsm
                 .iter()
-                .filter(|state| {
-                    !(state.kind == crate::search_lsm::SearchLsmKind::Text
-                        && state.index_name == index)
-                })
+                .filter(|state| !(state.kind == kind && state.index_name == index))
                 .map(|state| ((state.kind, state.index_name.clone()), 0))
                 .collect::<HashMap<_, _>>();
             let schema = basis.schema.clone();

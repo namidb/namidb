@@ -1404,6 +1404,8 @@ impl Metrics {
         render_c_cold(&mut out);
         // 3.6 c-v2
         render_search_tiers_c_v2(&mut out);
+        // 3.6 c-t2b
+        render_build_open_sweep(&mut out);
         out
     }
 }
@@ -4001,4 +4003,45 @@ fn render_search_tiers_c_v2(out: &mut String) {
         "namidb_text_member_mask_members_total {}",
         tiers.text_member_mask_members
     );
+}
+
+// 3.6 c-t2b: the dead-build sweep a namespace open runs in the background
+// (`namidb_storage::search_build::sweep_dead_jobs`).
+pub(crate) fn render_build_open_sweep(out: &mut String) {
+    use std::fmt::Write as _;
+    let (runs, (jobs, objects, leases)) = namidb_storage::search_build::open_sweep_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_build_open_sweeps_total Dead index build sweeps after a namespace \
+         open, by outcome (clean: nothing under build/)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_build_open_sweeps_total counter");
+    for (outcome, value) in runs {
+        let _ = writeln!(
+            out,
+            "namidb_search_build_open_sweeps_total{{outcome=\"{}\"}} {value}",
+            outcome.label()
+        );
+    }
+    for (name, help, value) in [
+        (
+            "namidb_search_build_open_sweep_jobs_total",
+            "Dead index build jobs deleted by open sweeps.",
+            jobs,
+        ),
+        (
+            "namidb_search_build_open_sweep_objects_total",
+            "build/ objects deleted by open sweeps.",
+            objects,
+        ),
+        (
+            "namidb_search_build_open_sweep_leases_total",
+            "Build leases deleted by open sweeps.",
+            leases,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }

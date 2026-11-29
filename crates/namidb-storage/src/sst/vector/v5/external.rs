@@ -487,6 +487,176 @@ impl VectorV5ExternalCollector {
     }
 }
 
+/// Everything a collector's `finish` reads besides its spool bytes, at a
+/// checkpoint of a durable build (3.6 c-t2b, [`crate::search_build`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VectorV5SpoolState {
+    pub dim: Option<usize>,
+    pub input_rows: u64,
+    pub last_id: Option<[u8; 16]>,
+    /// Every filter property observed (Null-valued ones are not in the
+    /// spool, so a resume cannot rederive this set).
+    pub filter_properties: Vec<String>,
+    pub max_record_wire_bytes: usize,
+    pub peak_logical_memory_bytes: usize,
+    /// Bytes of the spool: header plus every record.
+    pub spool_len: u64,
+}
+
+impl VectorV5ExternalCollector {
+    /// The collector's state for a checkpoint.
+    pub fn spool_state(&self) -> VectorV5SpoolState {
+        VectorV5SpoolState {
+            dim: self.dim,
+            input_rows: self.input_rows,
+            last_id: self.last_id,
+            filter_properties: self.filter_properties.iter().cloned().collect(),
+            max_record_wire_bytes: self.max_record_wire_bytes,
+            peak_logical_memory_bytes: self.peak_logical_memory_bytes,
+            spool_len: self.scratch_bytes_written,
+        }
+    }
+
+    /// Bytes appended to the spool so far (header included).
+    pub fn spool_len(&self) -> u64 {
+        self.scratch_bytes_written
+    }
+
+    /// Copy spool bytes `[from, spool_len)` into a fresh rewound scratch
+    /// file, for upload as one durable chunk: `(file, len, xxh3)`. Reads
+    /// through a second handle, so the collector's append position is
+    /// untouched.
+    pub fn copy_spool_tail(&self, from: u64) -> Result<(File, u64, u64), Error> {
+        let len = self
+            .scratch_bytes_written
+            .checked_sub(from)
+            .ok_or_else(|| Error::invariant("vector v5 spool checkpoint offset is past its end"))?;
+        let mut reader = self.spool.reopen()?;
+        reader.seek(SeekFrom::Start(from))?;
+        let mut reader = reader.take(len);
+        let mut out = tempfile::tempfile_in(&self.config.scratch_dir)?;
+        let mut digest = xxhash_rust::xxh3::Xxh3::new();
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+            out.write_all(&buffer[..read])?;
+            copied += read as u64;
+        }
+        if copied != len {
+            return Err(Error::invariant(
+                "vector v5 spool is shorter than its recorded length",
+            ));
+        }
+        out.flush()?;
+        out.seek(SeekFrom::Start(0))?;
+        Ok((out, len, digest.digest()))
+    }
+
+    /// A named scratch file in `config`'s spool directory for
+    /// [`Self::resume`] to adopt.
+    pub fn resume_spool(config: &VectorV5ExternalBuildConfig) -> Result<NamedTempFile, Error> {
+        config.validate()?;
+        new_named_spool(&config.scratch_dir)
+    }
+
+    /// Continue a collector from a spool restored from its checkpoint
+    /// chunks. Every record is re-read (CRC, NodeId order, dimension) and the
+    /// derivable counters must equal `expected`; the rest is restored from
+    /// it. The result then behaves exactly like the collector that wrote
+    /// the checkpoint, so `finish` emits the same bytes.
+    pub fn resume(
+        config: VectorV5ExternalBuildConfig,
+        mut spool: NamedTempFile,
+        expected: &VectorV5SpoolState,
+    ) -> Result<Self, Error> {
+        config.validate()?;
+        let file = spool.as_file_mut();
+        file.flush()?;
+        let len = file.seek(SeekFrom::End(0))?;
+        if len != expected.spool_len {
+            return Err(Error::invariant(format!(
+                "vector v5 restored spool has {len} bytes, its checkpoint {}",
+                expected.spool_len
+            )));
+        }
+        let mismatch = |what: &str| {
+            Error::invariant(format!(
+                "vector v5 restored spool disagrees with its checkpoint: {what}"
+            ))
+        };
+        let mut observed_properties = BTreeSet::new();
+        let mut input_rows = 0u64;
+        let mut last_id: Option<[u8; 16]> = None;
+        let mut max_wire = 0usize;
+        match expected.dim {
+            None => {
+                if len != 0 || expected.input_rows != 0 {
+                    return Err(mismatch("rows without a dimension"));
+                }
+            }
+            Some(dim) => {
+                validate_spool_header(file, dim)?;
+                while let Some(record) = read_record(file, dim, config.memory_budget_bytes)? {
+                    if last_id.is_some_and(|last| record.id <= last) {
+                        return Err(mismatch("NodeId order"));
+                    }
+                    last_id = Some(record.id);
+                    max_wire = max_wire.max(record.wire_bytes());
+                    for (property, _) in &record.filters {
+                        observed_properties.insert(property.clone());
+                    }
+                    input_rows = input_rows.checked_add(1).ok_or_else(|| {
+                        Error::invariant("vector v5 restored row count overflows")
+                    })?;
+                }
+                if file.stream_position()? != len {
+                    return Err(mismatch("trailing bytes"));
+                }
+            }
+        }
+        let filter_properties = expected
+            .filter_properties
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if input_rows != expected.input_rows
+            || last_id != expected.last_id
+            || max_wire != expected.max_record_wire_bytes
+            || filter_properties.len() != expected.filter_properties.len()
+            || !observed_properties.is_subset(&filter_properties)
+        {
+            return Err(mismatch("row counters"));
+        }
+        // Exactly what `push` accumulated: each property is charged once.
+        let filter_property_bytes = filter_properties
+            .iter()
+            .map(|property| {
+                property
+                    .len()
+                    .saturating_add(std::mem::size_of::<String>() + 48)
+            })
+            .sum::<usize>();
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            config,
+            spool,
+            dim: expected.dim,
+            input_rows,
+            last_id,
+            filter_properties,
+            filter_property_bytes,
+            max_record_wire_bytes: max_wire,
+            peak_logical_memory_bytes: expected.peak_logical_memory_bytes,
+            scratch_bytes_written: len,
+        })
+    }
+}
+
 fn new_named_spool(directory: &Path) -> Result<NamedTempFile, Error> {
     tempfile::Builder::new()
         .prefix("namivg05-spool-")
@@ -2345,5 +2515,140 @@ mod tests {
             "estimated centroid tier is {} MiB",
             estimated / (1024 * 1024)
         );
+    }
+
+    /// 3.6 c-t2b: a collector checkpointed after any prefix of its winner
+    /// stream (its spool shipped as one or two slices) and resumed from those
+    /// slices emits exactly the bytes of the collector that never stopped,
+    /// including a filter property seen only as Null before the cut.
+    #[test]
+    fn resumed_collector_emits_the_uninterrupted_bytes_at_every_cut() {
+        let members = rows(160, 8);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let desc = descriptor(VectorMetric::Cosine, 8);
+        let filters = |ordinal: usize| {
+            let mut filters = BTreeMap::new();
+            // Null for the first rows: only the collector's counters know
+            // the property exists until a value shows up.
+            filters.insert(
+                "city".to_string(),
+                if ordinal < 40 {
+                    Value::Null
+                } else {
+                    Value::Str(["a", "b", "c"][ordinal % 3].to_string())
+                },
+            );
+            filters
+        };
+        let build = |cut: Option<(usize, usize)>| -> Bytes {
+            let mut collector =
+                VectorV5ExternalCollector::new(config(scratch.path(), 96 * 1024)).expect("new");
+            let mut start = 0;
+            if let Some((first_slice, cut)) = cut {
+                for (ordinal, (id, vector)) in members[..cut].iter().enumerate() {
+                    collector
+                        .push(*id, vector, &filters(ordinal))
+                        .expect("push");
+                    if ordinal + 1 == first_slice {
+                        // An earlier checkpoint's slice boundary.
+                        assert_eq!(collector.spool_state().input_rows, first_slice as u64);
+                    }
+                }
+                // Two slices: [0, mid) and [mid, end), as two checkpoints
+                // would upload them.
+                let state = collector.spool_state();
+                let mid = if first_slice == 0 {
+                    0
+                } else {
+                    // Spool length after `first_slice` rows: header + rows.
+                    let mut probe =
+                        VectorV5ExternalCollector::new(config(scratch.path(), 96 * 1024))
+                            .expect("probe");
+                    for (ordinal, (id, vector)) in members[..first_slice].iter().enumerate() {
+                        probe
+                            .push(*id, vector, &filters(ordinal))
+                            .expect("probe push");
+                    }
+                    probe.spool_len()
+                };
+                let (mut head, head_len, head_xxh3) = collector.copy_spool_tail(0).expect("head");
+                let mut whole = Vec::new();
+                head.read_to_end(&mut whole).expect("read head");
+                assert_eq!(whole.len() as u64, head_len);
+                assert_eq!(xxh3_64(&whole), head_xxh3);
+                let (mut tail, tail_len, tail_xxh3) = collector.copy_spool_tail(mid).expect("tail");
+                let mut tail_bytes = Vec::new();
+                tail.read_to_end(&mut tail_bytes).expect("read tail");
+                assert_eq!(tail_bytes.len() as u64, tail_len);
+                assert_eq!(xxh3_64(&tail_bytes), tail_xxh3);
+                assert_eq!(&whole[mid as usize..], &tail_bytes[..]);
+                drop(collector);
+                let build_config = config(scratch.path(), 96 * 1024);
+                let mut spool =
+                    VectorV5ExternalCollector::resume_spool(&build_config).expect("spool");
+                spool
+                    .as_file_mut()
+                    .write_all(&whole[..mid as usize])
+                    .expect("slice 1");
+                spool.as_file_mut().write_all(&tail_bytes).expect("slice 2");
+                collector =
+                    VectorV5ExternalCollector::resume(build_config, spool, &state).expect("resume");
+                assert_eq!(collector.spool_state(), state);
+                start = cut;
+            }
+            for (offset, (id, vector)) in members[start..].iter().enumerate() {
+                collector
+                    .push(*id, vector, &filters(start + offset))
+                    .expect("push rest");
+            }
+            let mut artifact = collector
+                .finish(&desc, options(7))
+                .expect("finish")
+                .expect("artifact");
+            artifact_bytes(&mut artifact)
+        };
+        let reference = build(None);
+        for cut in [
+            (0, 0),
+            (0, 1),
+            (0, 39),
+            (20, 39),
+            (40, 41),
+            (50, 120),
+            (100, 160),
+        ] {
+            assert_eq!(build(Some(cut)), reference, "cut {cut:?}");
+        }
+
+        // A damaged or short spool is refused.
+        let mut collector =
+            VectorV5ExternalCollector::new(config(scratch.path(), 96 * 1024)).expect("new");
+        for (ordinal, (id, vector)) in members[..50].iter().enumerate() {
+            collector
+                .push(*id, vector, &filters(ordinal))
+                .expect("push");
+        }
+        let state = collector.spool_state();
+        let (mut file, _, _) = collector.copy_spool_tail(0).expect("copy");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).expect("read");
+        let build_config = config(scratch.path(), 96 * 1024);
+        let mut flipped = bytes.clone();
+        let last = flipped.len() - 9;
+        flipped[last] ^= 0x55;
+        let mut spool = VectorV5ExternalCollector::resume_spool(&build_config).expect("spool");
+        spool.as_file_mut().write_all(&flipped).expect("write");
+        assert!(VectorV5ExternalCollector::resume(build_config.clone(), spool, &state).is_err());
+        let mut spool = VectorV5ExternalCollector::resume_spool(&build_config).expect("spool");
+        spool
+            .as_file_mut()
+            .write_all(&bytes[..bytes.len() - 4])
+            .expect("write");
+        assert!(VectorV5ExternalCollector::resume(build_config.clone(), spool, &state).is_err());
+        let mut wrong = state.clone();
+        wrong.input_rows += 1;
+        let mut spool = VectorV5ExternalCollector::resume_spool(&build_config).expect("spool");
+        spool.as_file_mut().write_all(&bytes).expect("write");
+        assert!(VectorV5ExternalCollector::resume(build_config, spool, &wrong).is_err());
     }
 }
