@@ -1847,6 +1847,7 @@ impl VectorV5Reader {
                 candidates,
                 &mut exact_hits,
                 &mut kth,
+                member_scan,
             )
             .await?
         } else {
@@ -1886,6 +1887,11 @@ impl VectorV5Reader {
     /// within the code bound, counted as a budget cut. Correct whenever the
     /// bound holds: a true top-`k` row has an upper bound at least its exact
     /// score, at least every `k`-th quality seen, and is never pruned.
+    ///
+    /// `uncut` (the member scan, whose result is the exact top-`k` of its
+    /// members) never cuts: it re-ranks every candidate whose bound still
+    /// reaches the `k`-th score, as 3.5.4 did. Its candidates are already
+    /// capped at [`MEMBER_CANDIDATE_CAP`], so this bounds nothing new.
     #[allow(clippy::too_many_arguments)]
     async fn rerank_in_waves(
         &self,
@@ -1897,6 +1903,7 @@ impl VectorV5Reader {
         mut candidates: Vec<Candidate>,
         exact_hits: &mut BoundedExactHits,
         kth: &mut KthQuality,
+        uncut: bool,
     ) -> Result<usize, Error> {
         let step = (k / 2).max(RERANK_WAVE_STEP_MIN);
         let mut wave = if k <= RERANK_SMALL_K {
@@ -1911,6 +1918,11 @@ impl VectorV5Reader {
             .max(wave);
         #[cfg(test)]
         let budget = RERANK_BUDGET.with(|cell| cell.get()).unwrap_or(budget);
+        let budget = if uncut {
+            candidates.len().max(budget)
+        } else {
+            budget
+        };
         // Best estimates last, so each wave pops them off the end.
         candidates.sort_unstable_by(|a, b| a.estimate.total_cmp(&b.estimate));
         let mut taken = 0usize;
@@ -3607,6 +3619,68 @@ mod tests {
         for (id, score) in &result.hits {
             let (_, exact) = truth.iter().find(|(other, _)| other == id).unwrap();
             assert!((score - exact).abs() < 1e-5);
+        }
+    }
+
+    /// The member scan is the exact top-`k` of its members even when its
+    /// bound set exceeds the wave budget: members that are near-duplicates
+    /// of one point (estimate errors far above their score gaps) are all
+    /// re-ranked, as the two-wave pass re-ranks them, never cut.
+    #[tokio::test]
+    async fn a_member_scan_is_never_cut_by_the_wave_budget() {
+        let mut rng = ChaCha8Rng::seed_from_u64(59);
+        let dim = 32;
+        let centre = normalized(gaussian(&mut rng, dim));
+        let rows: Vec<([u8; 16], Vec<f32>)> = (0..3_000u32)
+            .map(|ordinal| {
+                let noise = gaussian(&mut rng, dim);
+                let vector = centre
+                    .iter()
+                    .zip(noise)
+                    .map(|(c, n)| c + n * 0.05)
+                    .collect();
+                (id(ordinal), normalized(vector))
+            })
+            .collect();
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let member = |id: &[u8; 16]| row_of(id) % 2 == 0;
+        let k = 10;
+        for (_, query) in rows.iter().step_by(701) {
+            let truth = exact_top(&reader, query, k, member).await;
+            let run = |waves: bool| {
+                let reader = &reader;
+                async move {
+                    super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(Some(waves)));
+                    RERANK_BUDGET.with(|cell| cell.set(Some(k + 4)));
+                    let result = reader
+                        .search_members(query, k, 8, &member)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    RERANK_BUDGET.with(|cell| cell.set(None));
+                    super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(None));
+                    result
+                }
+            };
+            let waves = run(true).await;
+            let two_waves = run(false).await;
+            assert!(
+                waves.reranked_rows > k + 4,
+                "the bound set is wider than the budget: {}",
+                waves.reranked_rows
+            );
+            let ids = |hits: &[([u8; 16], f32)]| hits.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            assert_eq!(ids(&waves.hits), ids(&two_waves.hits));
+            assert_eq!(waves.hits.len(), truth.len());
+            for ((_, got), (_, want)) in waves.hits.iter().zip(&truth) {
+                assert!((got - want).abs() < 1e-6, "{got} vs exact {want}");
+            }
         }
     }
 
