@@ -270,6 +270,22 @@ fn fork_failure_reason(error: &ExecError) -> Option<&'static str> {
 /// the cancel flag; `deadline` bounds the apply.
 pub async fn run_in_fork(
     plan: &LogicalPlan,
+    fork: WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+) -> ConcurrentRun {
+    // 3.6 c-write (FMW-7): route counters bumped by this attempt are
+    // buffered with its write set and count only if the writer applies it.
+    let deferred = std::sync::Arc::new(namidb_storage::deferred_counters::Deferred::default());
+    namidb_storage::deferred_counters::scope(
+        deferred,
+        run_in_fork_scoped(plan, fork, params, deadline),
+    )
+    .await
+}
+
+async fn run_in_fork_scoped(
+    plan: &LogicalPlan,
     mut fork: WriterSession,
     params: &Params,
     deadline: Option<Instant>,

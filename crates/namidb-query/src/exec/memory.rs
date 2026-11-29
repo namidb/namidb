@@ -338,6 +338,18 @@ impl QueryMemoryBudget {
         self.limit
     }
 
+    /// 3.6 c-write (SRV-6): whether the shared pool this budget draws from
+    /// can take another statement: an eighth of this budget's limit (never
+    /// more than an eighth of the pool) must be unreserved, the same rule
+    /// the server's admission applies. `true` without a pool.
+    pub fn pool_has_room(&self) -> bool {
+        let Some(pool) = &self.pool else {
+            return true;
+        };
+        let floor = (self.limit / 8).min(pool.capacity_bytes() / 8);
+        pool.reserved_bytes().saturating_add(floor) <= pool.capacity_bytes()
+    }
+
     /// Bytes currently charged.
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
@@ -575,6 +587,12 @@ impl namidb_storage::cancel::MemoryHook for StorageHook {
 
     fn release(&self, bytes: usize) {
         self.0.release_storage(bytes);
+    }
+
+    // 3.6 c-write: a concurrent-write fork's staged rows and read set stay
+    // charged until the statement ends.
+    fn hold(&self, bytes: usize) -> bool {
+        self.0.charge(bytes).is_ok()
     }
 }
 

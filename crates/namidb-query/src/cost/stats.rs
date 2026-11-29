@@ -243,6 +243,9 @@ impl StatsCatalog {
         // one SST carried no sketch for that column — we propagate that
         // gap and emit `ndv = None` (eq selectivity falls back to 0.1).
         let mut hll_merge: BTreeMap<(String, String), HllMerge> = BTreeMap::new();
+        // 3.6 c-write (stress-5): `(holder id, label id, property)` of every
+        // real sketch, for resolving the level-0 fold markers.
+        let sketch_holders = ndv_sketch_holders(m);
 
         for sst in &m.ssts {
             match sst.kind {
@@ -253,6 +256,7 @@ impl StatsCatalog {
                     &mut labels,
                     &mut total_nodes,
                     &mut hll_merge,
+                    &sketch_holders,
                 ),
                 SstKind::EdgesFwd => merge_edge_fwd_sst(
                     sst,
@@ -408,6 +412,26 @@ impl StatsCatalog {
     }
 }
 
+/// 3.6 c-write (stress-5): the node SST sketches a level-0 fold marker may
+/// name (see `namidb_storage::ndv_fold`).
+type SketchHolders = std::collections::HashSet<([u8; 16], u32, String)>;
+
+fn ndv_sketch_holders(m: &Manifest) -> SketchHolders {
+    let mut holders = SketchHolders::new();
+    for sst in m.ssts.iter().filter(|sst| sst.kind == SstKind::Nodes) {
+        for stat in &sst.per_label_property_stats {
+            if stat
+                .ndv_estimate
+                .as_ref()
+                .is_some_and(|bytes| namidb_storage::ndv_fold::marker_target(bytes).is_none())
+            {
+                holders.insert((*sst.id.as_bytes(), stat.label_id, stat.property.clone()));
+            }
+        }
+    }
+    holders
+}
+
 fn merge_node_sst(
     sst: &SstDescriptor,
     schema: &Schema,
@@ -415,6 +439,7 @@ fn merge_node_sst(
     labels: &mut BTreeMap<String, LabelStats>,
     total_nodes: &mut u64,
     hll_merge: &mut BTreeMap<(String, String), HllMerge>,
+    sketch_holders: &SketchHolders,
 ) {
     let tombstones = match sst.kind_specific {
         KindSpecificStats::Nodes { tombstone_count } => tombstone_count,
@@ -486,6 +511,19 @@ fn merge_node_sst(
         prop.null_count = prop.null_count.saturating_add(s.null_count);
         prop.min = merge_min(prop.min.take(), s.min.clone());
         prop.max = merge_max(prop.max.take(), s.max.clone());
+        // 3.6 c-write: a fold marker's values are in its holder's sketch;
+        // with the holder gone (or sketch-less) the NDV is unknown.
+        if let Some(holder) = s
+            .ndv_estimate
+            .as_ref()
+            .and_then(namidb_storage::ndv_fold::marker_target)
+        {
+            if sketch_holders.contains(&(holder, s.label_id, s.property.clone())) {
+                continue;
+            }
+            absorb_hll_sketch(hll_merge, name.to_string(), s.property.clone(), None);
+            continue;
+        }
         absorb_hll_sketch(
             hll_merge,
             name.to_string(),
@@ -812,6 +850,58 @@ mod tests {
             node_locator: None,
             per_label_property_stats: Vec::new(),
         }
+    }
+
+    /// 3.6 c-write (stress-5): fold markers resolve to their holder's
+    /// sketch; a dangling marker leaves the NDV unknown, never wrong.
+    #[test]
+    fn ndv_fold_markers_resolve_to_the_holder_sketch() {
+        use namidb_storage::manifest::PerLabelPropertyStat;
+        let mut dict = LabelDictionary::new();
+        let item = dict.intern("Item").get();
+        let stat = |ndv: Option<HllSketchBytes>| PerLabelPropertyStat {
+            label_id: item,
+            property: "k".into(),
+            null_count: 0,
+            min: None,
+            max: None,
+            ndv_estimate: ndv,
+        };
+        let mut union = Hll::with_default_precision();
+        for v in 0..300i64 {
+            union.add_scalar(&StatScalar::Int64(v));
+        }
+        let mut holder = node_sst("", 300, 0, vec![]);
+        holder.per_label_property_stats = vec![stat(Some(HllSketchBytes(union.to_bytes())))];
+        let mut folded = node_sst("", 100, 0, vec![]);
+        folded.per_label_property_stats =
+            vec![stat(Some(namidb_storage::ndv_fold::marker(&holder.id)))];
+        let manifest = |ssts: Vec<SstDescriptor>| Manifest {
+            version: 0,
+            epoch: namidb_storage::Epoch::ZERO,
+            writer_id: Uuid::now_v7(),
+            created_at: Utc::now(),
+            schema: Schema::empty(),
+            ssts,
+            wal_segments: vec![],
+            label_dict: dict.clone(),
+            vector_indexes: Vec::new(),
+            text_indexes: Vec::new(),
+            search_index_builds: Vec::new(),
+            search_lsm: Vec::new(),
+            storage_format: None,
+            parallel_edge_types: Vec::new(),
+            relationship_indexes: Vec::new(),
+        };
+        let ndv = |m: &Manifest| {
+            StatsCatalog::from_manifest(m)
+                .label("Item")
+                .and_then(|l| l.properties.get("k").and_then(|p| p.ndv))
+        };
+        let resolved = ndv(&manifest(vec![folded.clone(), holder.clone()]));
+        assert_eq!(resolved, Some(union.estimate()));
+        assert_eq!(ndv(&manifest(vec![holder])), Some(union.estimate()));
+        assert_eq!(ndv(&manifest(vec![folded])), None, "dangling marker");
     }
 
     #[test]

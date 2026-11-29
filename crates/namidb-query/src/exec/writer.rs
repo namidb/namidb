@@ -3887,6 +3887,32 @@ async fn prepare_single_node_merge_batch(
         }
     }
 
+    // 3.6 c-write (stress-4): the keys that are not one String (integer,
+    // float, composite tuples) are seeded the same way, one batched sidecar
+    // probe per (label, key), so the per-row probes below hit the index
+    // instead of populating it with a label scan.
+    if namidb_storage::unique_point_seed_any_type_enabled() {
+        let mut tuple_groups: BTreeMap<(String, Vec<String>), Vec<Vec<CoreValue>>> =
+            BTreeMap::new();
+        for expected in &prepared {
+            if covered_single_string_unique_key(writer, labels, expected).is_some() {
+                continue;
+            }
+            for (label, tuple) in covered_merge_unique_keys(writer, labels, expected) {
+                let names: Vec<String> = tuple.iter().map(|(name, _)| name.clone()).collect();
+                let values: Vec<CoreValue> = tuple.into_iter().map(|(_, value)| value).collect();
+                tuple_groups.entry((label, names)).or_default().push(values);
+            }
+        }
+        for ((label, names), mut tuples) in tuple_groups {
+            tuples.dedup();
+            writer
+                .prime_unique_keys(&label, &names, &tuples)
+                .await
+                .map_err(ExecError::from)?;
+        }
+    }
+
     let mut ids_by_label: BTreeMap<String, BTreeSet<NodeId>> = BTreeMap::new();
     for expected in &prepared {
         if let Some((label, ids)) = probe_merge_unique_candidates(writer, labels, expected).await? {

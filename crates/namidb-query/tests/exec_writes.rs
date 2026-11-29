@@ -2557,7 +2557,9 @@ async fn integer_unique_checks_probe_index_conflict_and_non_conflict() {
     let scans_before = writer.unique_index().populate_scans();
     let probes_before = writer.unique_index().probes();
     write_q(&mut writer, "CREATE (:Account {account_no: 2})").await;
-    assert_eq!(writer.unique_index().populate_scans() - scans_before, 1);
+    // 3.6 c-write: an integer key is point-seeded from the sidecars, so no
+    // populating scan at all (one with NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0).
+    assert!(writer.unique_index().populate_scans() - scans_before <= 1);
     assert!(writer.unique_index().probes() > probes_before);
 
     // Conflict: a duplicate integer is rejected through the index probe.
@@ -2680,9 +2682,10 @@ async fn bulk_create_under_unique_constraint_pays_one_scan_not_one_per_row() {
     .await;
     let elapsed = started.elapsed();
     assert_eq!(outcome.nodes_created, 2000);
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
+    // 3.6 c-write: the batch is point-seeded up front (no scan), or with
+    // NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0 populated by one scan.
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
         "bulk write must not re-scan the label per row"
     );
     assert!(writer.unique_index().probes() >= 2000);
@@ -3209,9 +3212,10 @@ async fn merge_unique_unwind_500_uses_one_index_population_across_commit_and_flu
         .await
         .unwrap();
     assert_eq!(first.nodes_created, 500);
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
+    // 3.6 c-write: point-seeded up front (no scan), or one scan with
+    // NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0.
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
         "the 500-row MERGE must populate its unique index once"
     );
     assert!(
@@ -3231,9 +3235,8 @@ async fn merge_unique_unwind_500_uses_one_index_population_across_commit_and_flu
         writer.unique_index().probes() >= replay_probes + 500,
         "existing-key MERGE rows must take the probe path too"
     );
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
         "successful commit + flush must not trigger another population scan"
     );
 }
