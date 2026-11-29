@@ -1941,7 +1941,7 @@ impl VectorV5Reader {
         let unsplit = k > RERANK_SMALL_K
             && split < rerank_k
             && rerank_k - split < step
-            && crate::search_tiers::rerank_coalesce_enabled();
+            && crate::search_tiers::rerank_unsplit_enabled();
         if unsplit {
             crate::search_tiers::record_rerank_unsplit();
         }
@@ -4570,10 +4570,18 @@ mod tests {
         );
     }
 
-    /// 3.6 c-v2 (ab-08/ab-09): at a mid `k` (above the small-`k` first
-    /// wave, below one step past it) the re-rank reads its whole pool in
-    /// one wave instead of splitting off a second dependent one; the hits
-    /// equal the split re-rank's, in no more read rounds.
+    /// 3.6 c-v2 (ab-08/ab-09), counted again in c-int2. Two halves:
+    ///
+    /// * single wave: a re-rank whose pages fit the allowance (but not half
+    ///   of it) is read in one wave instead of two pipelined dependent
+    ///   ones. Swept over planning budgets (which size the allowance): the
+    ///   hits are identical, never more read rounds, and at least one
+    ///   re-rank saves a round. On by default.
+    /// * unsplit: at a mid `k` the first pool is taken whole instead of
+    ///   splitting off less than one step. The hits are identical in no
+    ///   more read rounds, but counted on this fixture it saves none (and
+    ///   can re-rank more rows), so it is off by default
+    ///   (`NAMIDB_VECTOR_RERANK_UNSPLIT=1`).
     #[tokio::test]
     async fn mid_k_rerank_coalesces_its_waves_with_identical_hits() {
         let members = clustered(12_000, 32, 24, 53);
@@ -4588,56 +4596,85 @@ mod tests {
             .await
             .unwrap();
         let options = all_pages(&reader, 8);
-        let mut fewer_rounds = 0usize;
+        let RabitqState::Present(index) = &reader.rabitq else {
+            panic!("the base carries a RaBitQ section");
+        };
+        let one_page =
+            rabitq_plan(&reader.footer, index, 10, 400, &[], false, false, 0).required_bytes;
+        assert!(!crate::search_tiers::rerank_unsplit_enabled(), "unsplit is off by default");
+        let run = |coalesce: bool, unsplit: bool, budget: Option<usize>, k: usize, query| {
+            let (reader, source) = (&reader, &source);
+            async move {
+                source.clear();
+                crate::search_tiers::set_rerank_coalesce_for_tests(Some(coalesce));
+                crate::search_tiers::set_rerank_unsplit_for_tests(Some(unsplit));
+                PLANNING_BUDGET.with(|cell| cell.set(budget));
+                let single_before = crate::search_tiers::counters().rerank_single_wave;
+                let result = reader
+                    .search_filter_groups(query, k, options, &[])
+                    .await
+                    .unwrap();
+                let single = crate::search_tiers::counters().rerank_single_wave > single_before;
+                PLANNING_BUDGET.with(|cell| cell.set(None));
+                crate::search_tiers::set_rerank_unsplit_for_tests(None);
+                crate::search_tiers::set_rerank_coalesce_for_tests(None);
+                (result, source.counts().2, single)
+            }
+        };
+
+        // Single wave, over allowances from one page to the whole pool.
+        let mut single_saved = 0usize;
         let mut seen = Vec::new();
-        let unsplit_before = crate::search_tiers::counters().rerank_unsplit;
-        let single_before = crate::search_tiers::counters().rerank_single_wave;
+        for budget in [2usize, 3, 4, 6, 8, 12]
+            .iter()
+            .map(|m| Some(one_page * m))
+            .chain([None])
+        {
+            for k in [10usize, 20, 40] {
+                for (_, query) in members.iter().step_by(2_003).take(4) {
+                    let (split, split_rounds, _) = run(false, false, budget, k, query).await;
+                    let (whole, whole_rounds, single) = run(true, false, budget, k, query).await;
+                    assert_eq!(whole.hits, split.hits, "single wave k={k} budget={budget:?}");
+                    assert_eq!(whole.reranked_rows, split.reranked_rows, "k={k}");
+                    assert!(
+                        whole_rounds <= split_rounds,
+                        "k={k} budget={budget:?}: {whole_rounds} rounds vs {split_rounds}"
+                    );
+                    if whole_rounds < split_rounds {
+                        single_saved += 1;
+                    }
+                    if single {
+                        seen.push((k, budget, split_rounds, whole_rounds));
+                    }
+                }
+            }
+        }
+        eprintln!("single wave (k, budget, split rounds, whole rounds): {seen:?}");
+        assert!(single_saved > 0, "a single-wave re-rank must save a read round: {seen:?}");
+
+        // Unsplit (default off): identical hits, never more rounds.
+        let mut unsplit_seen = Vec::new();
         for k in [20usize, 129, 160, 200] {
             for (_, query) in members.iter().step_by(2_003).take(4) {
-                let run = |coalesce: bool| {
-                    let (reader, source) = (&reader, &source);
-                    async move {
-                        source.clear();
-                        crate::search_tiers::set_rerank_coalesce_for_tests(Some(coalesce));
-                        let result = reader
-                            .search_filter_groups(query, k, options, &[])
-                            .await
-                            .unwrap();
-                        crate::search_tiers::set_rerank_coalesce_for_tests(None);
-                        (result, source.counts().2)
-                    }
-                };
-                let (split, split_rounds) = run(false).await;
-                let (whole, whole_rounds) = run(true).await;
-                assert_eq!(whole.hits, split.hits, "k={k}");
+                let (split, split_rounds, _) = run(true, false, None, k, query).await;
+                let (whole, whole_rounds, _) = run(true, true, None, k, query).await;
+                assert_eq!(whole.hits, split.hits, "unsplit k={k}");
                 assert!(
                     whole_rounds <= split_rounds,
-                    "k={k}: {whole_rounds} read rounds coalesced vs {split_rounds}"
+                    "unsplit k={k}: {whole_rounds} rounds vs {split_rounds}"
                 );
-                if whole_rounds < split_rounds {
-                    fewer_rounds += 1;
+                if k <= RERANK_SMALL_K {
+                    assert_eq!(whole.reranked_rows, split.reranked_rows, "k={k}");
                 }
-                seen.push((
+                unsplit_seen.push((
                     k,
                     split_rounds,
                     whole_rounds,
                     split.reranked_rows,
                     whole.reranked_rows,
                 ));
-                if k <= RERANK_SMALL_K {
-                    assert_eq!(whole.reranked_rows, split.reranked_rows, "k={k}");
-                }
             }
         }
-        let counters = crate::search_tiers::counters();
-        eprintln!(
-            "rounds (k, split, whole, split rows, whole rows): {seen:?}; unsplit {} single {}",
-            counters.rerank_unsplit - unsplit_before,
-            counters.rerank_single_wave - single_before
-        );
-        assert!(
-            fewer_rounds > 0,
-            "coalescing must save a read round: {seen:?}"
-        );
+        eprintln!("unsplit (k, split, whole, split rows, whole rows): {unsplit_seen:?}");
     }
 }

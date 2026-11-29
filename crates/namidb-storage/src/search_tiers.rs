@@ -13,7 +13,10 @@
 //!   than one wave step (`NAMIDB_VECTOR_RERANK_COALESCE=0` restores the
 //!   3.6.0-rc1 waves). Both remove dependent store round trips from small
 //!   and mid-`k` searches; neither changes which rows are re-ranked beyond
-//!   the order of the waves, and every wave is exact.
+//!   the order of the waves, and every wave is exact. 3.6 c-int2: the
+//!   second half (the unsplit first pool) is off by default
+//!   (`NAMIDB_VECTOR_RERANK_UNSPLIT=1` turns it on): counted on the c-v2
+//!   fixture it never saved a read round and once re-ranked more rows.
 //! - **Full-text member mask**: a filtered full-text ranking whose filter
 //!   has a known member set restricts the FT4 postings to those members (a
 //!   per-segment ordinal mask built from the version table), so the scorer
@@ -37,6 +40,7 @@ thread_local! {
     static PRIME_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static COALESCE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static MASK_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static UNSPLIT_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether a member-restricted vector search primes the code tier it is
@@ -57,6 +61,30 @@ pub fn rerank_coalesce_enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !env_off("NAMIDB_VECTOR_RERANK_COALESCE"))
+}
+
+/// Whether the exact re-rank takes its whole first pool when a split would
+/// leave less than one wave step (`NAMIDB_VECTOR_RERANK_UNSPLIT=1`; default
+/// off since 3.6 c-int2, and never with [`rerank_coalesce_enabled`] off).
+pub fn rerank_unsplit_enabled() -> bool {
+    if !rerank_coalesce_enabled() {
+        return false;
+    }
+    if let Some(on) = UNSPLIT_OVERRIDE.with(Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_RERANK_UNSPLIT")
+            .is_ok_and(|raw| matches!(raw.trim(), "1" | "true" | "on" | "yes"))
+    })
+}
+
+/// Test hook: force [`rerank_unsplit_enabled`] on the current thread
+/// (still off while [`rerank_coalesce_enabled`] is off).
+#[doc(hidden)]
+pub fn set_rerank_unsplit_for_tests(on: Option<bool>) {
+    UNSPLIT_OVERRIDE.with(|cell| cell.set(on));
 }
 
 /// Whether a filtered full-text ranking may restrict the postings to the
