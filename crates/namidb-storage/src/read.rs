@@ -7394,6 +7394,15 @@ impl<'mt> Snapshot<'mt> {
     /// cannot contribute a version and are ignored. Invalid single-descriptor
     /// metadata (`min > max`) is rejected explicitly rather than slipping
     /// through a windows-only overlap check.
+    // 3.6 c-plan (PCSB-3)
+    /// Whether [`Self::visit_label_with_projection`] streams SST by SST here
+    /// (no node in the memtable, pairwise disjoint node SSTs). Otherwise it
+    /// materialises the whole label (and its last-write-wins merge state)
+    /// before the visitor sees one view.
+    pub fn label_projection_streams(&self) -> bool {
+        self.disjoint_node_descriptors().is_some()
+    }
+
     fn disjoint_node_descriptors(&self) -> Option<Vec<usize>> {
         if self.node_entries().next().is_some() {
             return None;
