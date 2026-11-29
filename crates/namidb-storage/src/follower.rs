@@ -1128,6 +1128,9 @@ fn carries_node_caches(
         search_lsm,
         storage_format,
         parallel_edge_types,
+        // 3.6 c-edges metadata: compared like the rest (conservative: a
+        // commit that moves it rebuilds the caches, as before carrying).
+        parallel_edge_meta,
         relationship_indexes,
     } = &prev.manifest.manifest;
     let n = &next.manifest.manifest;
@@ -1139,6 +1142,7 @@ fn carries_node_caches(
         && *search_lsm == n.search_lsm
         && *storage_format == n.storage_format
         && *parallel_edge_types == n.parallel_edge_types
+        && *parallel_edge_meta == n.parallel_edge_meta
         && *relationship_indexes == n.relationship_indexes;
     if !same_metadata {
         return false;

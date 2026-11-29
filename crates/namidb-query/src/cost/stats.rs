@@ -891,6 +891,7 @@ mod tests {
             search_lsm: Vec::new(),
             storage_format: None,
             parallel_edge_types: Vec::new(),
+            parallel_edge_meta: Default::default(),
             relationship_indexes: Vec::new(),
         };
         let ndv = |m: &Manifest| {
