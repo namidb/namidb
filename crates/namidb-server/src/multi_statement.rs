@@ -85,7 +85,7 @@ pub(crate) struct CypherEnvelope {
     #[serde(default, alias = "statement")]
     query: Option<String>,
     #[serde(default, alias = "parameters")]
-    params: Option<serde_json::Map<String, serde_json::Value>>,
+    params: Option<crate::json_params::ParamMap>,
     #[serde(default)]
     statements: Option<Vec<StatementItem>>,
     /// 3.6 fw2: per-request statement timeout (ms); in a list, the default
@@ -102,7 +102,7 @@ enum StatementItem {
         #[serde(alias = "statement")]
         query: String,
         #[serde(default, alias = "parameters")]
-        params: Option<serde_json::Map<String, serde_json::Value>>,
+        params: Option<crate::json_params::ParamMap>,
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
@@ -399,7 +399,7 @@ mod tests {
     fn request_with(id: usize) -> CypherRequest {
         CypherRequest {
             query: format!("RETURN {id}"),
-            params: Arc::new(serde_json::Map::new()),
+            params: Arc::new(crate::json_params::ParamMap::default()),
             timeout_ms: None,
         }
     }
@@ -436,7 +436,10 @@ mod tests {
         };
         assert_eq!(requests.len(), 1_000);
         let first = &requests[0].params;
-        assert_eq!(first["rows"].as_array().unwrap().len(), 2_000);
+        assert_eq!(
+            first.get_json("rows").unwrap().as_array().unwrap().len(),
+            2_000
+        );
         for request in &requests {
             assert!(
                 Arc::ptr_eq(first, &request.params),
@@ -456,8 +459,8 @@ mod tests {
         let Ok(Requests::Many(requests)) = envelope.split() else {
             panic!("expected a statement list");
         };
-        assert_eq!(requests[0].params["x"], 1);
-        assert_eq!(requests[1].params["x"], 2);
+        assert_eq!(requests[0].params.get_json("x").unwrap(), 1);
+        assert_eq!(requests[1].params.get_json("x").unwrap(), 2);
     }
 
     /// SRV-2: the bodies are spliced as raw bytes into one valid JSON

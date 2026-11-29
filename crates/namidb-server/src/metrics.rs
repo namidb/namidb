@@ -1394,6 +1394,8 @@ impl Metrics {
         render_delete_batch(&mut out);
         // 3.6 fmw
         render_concurrent_writes(&mut out);
+        // 3.6 c-write
+        render_c_write(&mut out);
         out
     }
 }
@@ -3705,6 +3707,125 @@ fn render_statement_lifecycle(out: &mut String) {
     for (name, help, value) in counters {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+}
+
+// 3.6 c-write: concurrent-write memory and retake bounds, the staging
+// backlog bound, any-type unique point seeds, the level-0 NDV fold, the
+// min-version wait on a pending claim, oversized-body drains and compact
+// JSON parameters.
+fn render_c_write(out: &mut String) {
+    use std::fmt::Write as _;
+    let writes = crate::concurrent_write::metrics();
+    let memory = namidb_storage::concurrent::memory_stats();
+    let (seeded, declined) = namidb_storage::unique_point_seed_any_type_stats();
+    let (claim_waits, claim_wait_timeouts) = crate::claim_wait::stats();
+    let counters: [(&str, &str, u64); 14] = [
+        (
+            "namidb_concurrent_write_attempts_total",
+            "Write statement attempts executed against a fork.",
+            writes.attempts,
+        ),
+        (
+            "namidb_concurrent_write_relocks_total",
+            "Writer retakes after a fork attempt (at most one per attempt).",
+            writes.relocks,
+        ),
+        (
+            "namidb_concurrent_write_relock_deadline_total",
+            "Writer retakes that outlasted the optimistic share of the deadline and took the \
+             ordinary lock wait instead.",
+            writes.relock_deadline,
+        ),
+        (
+            "namidb_concurrent_write_budget_stops_total",
+            "Forks stopped because their staged rows or read set did not fit the statement's \
+             memory budget or the process read-set cap.",
+            memory.budget_stops,
+        ),
+        (
+            "namidb_concurrent_write_scan_memo_notes_total",
+            "Labels noted as needing an index population scan in a fork.",
+            memory.scan_memo_notes,
+        ),
+        (
+            "namidb_concurrent_write_scan_memo_expiries_total",
+            "Population-scan memo entries that expired, so forks are tried on the label again.",
+            memory.scan_memo_expiries,
+        ),
+        (
+            "namidb_staging_backlog_refusals_total",
+            "Write statements refused (retryable) because too much was staged behind a commit \
+             in flight.",
+            namidb_storage::staging_backlog_refusals(),
+        ),
+        (
+            "namidb_unique_point_seed_any_type_keys_total",
+            "Unique keys other than a single String seeded from the equality sidecars.",
+            seeded,
+        ),
+        (
+            "namidb_unique_point_seed_any_type_declines_total",
+            "Any-type unique point seeds the sidecars could not answer (label scan instead).",
+            declined,
+        ),
+        (
+            "namidb_manifest_ndv_sketches_folded_total",
+            "Level-0 NDV sketches folded into a newer level-0 descriptor's sketch.",
+            namidb_storage::ndv_fold::folded_sketches(),
+        ),
+        (
+            "namidb_min_version_claim_waits_total",
+            "Requests whose minimum version waited for the namespace's pending writer claim.",
+            claim_waits,
+        ),
+        (
+            "namidb_min_version_claim_wait_timeouts_total",
+            "Minimum-version waits on a pending claim that reached their bound.",
+            claim_wait_timeouts,
+        ),
+        (
+            "namidb_http_oversize_body_drained_total",
+            "Oversized HTTP request bodies read and discarded so the 413 reaches the client.",
+            crate::http_oversize::drained(),
+        ),
+        (
+            "namidb_http_compact_params_total",
+            "HTTP requests whose parameters were parsed without a JSON value tree.",
+            crate::json_params::compact_requests(),
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let gauges: [(&str, &str, u64); 4] = [
+        (
+            "namidb_concurrent_write_log_keys",
+            "Keys every concurrent-write footprint log of the process retains.",
+            memory.log_keys as u64,
+        ),
+        (
+            "namidb_concurrent_write_read_keys",
+            "Keys every live concurrent-write fork read set holds.",
+            memory.read_keys as u64,
+        ),
+        (
+            "namidb_staging_during_commit_max_bytes",
+            "Most bytes a writer stages behind a commit in flight (0 = unbounded).",
+            namidb_storage::staging_during_commit_cap_bytes() as u64,
+        ),
+        (
+            "namidb_staged_during_commit_bytes",
+            "Bytes every writer stages behind a commit whose durable I/O is in flight.",
+            namidb_storage::staged_during_commit_bytes() as u64,
+        ),
+    ];
+    for (name, help, value) in gauges {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
         let _ = writeln!(out, "{name} {value}");
     }
 }
