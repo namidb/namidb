@@ -6589,6 +6589,23 @@ fn hybrid_text_filter_candidate_cap() -> usize {
         .unwrap_or(DEFAULT_HYBRID_TEXT_FILTER_CANDIDATE_CAP)
 }
 
+/// Default of [`text_member_score_max_ids`].
+#[cfg(feature = "text-index")]
+const TEXT_MEMBER_SCORE_MAX_IDS: usize = 65_536;
+
+/// Most filter members the capped sparse leg scores by point lookups
+/// (`NAMIDB_TEXT_FILTER_MEMBER_SCORE_MAX_IDS`, default 65,536): each member
+/// is a whole-node lookup, so a broad filter on a large label (a quarter of
+/// millions of documents) keeps 3.5.5's two-pass projected scan instead.
+/// Read on every use (a rare fallback), so tests can change it.
+#[cfg(feature = "text-index")]
+fn text_member_score_max_ids() -> usize {
+    std::env::var("NAMIDB_TEXT_FILTER_MEMBER_SCORE_MAX_IDS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(TEXT_MEMBER_SCORE_MAX_IDS)
+}
+
 /// Largest filter-admitted set the filtered sparse leg scores directly
 /// (`NAMIDB_HYBRID_TEXT_FILTER_SELECTIVE_CAP`, `0` disables the route). Never
 /// above the bounded eligibility scan's own cap.
@@ -6836,6 +6853,7 @@ async fn bm25_ranked_filtered(
             {
                 if let Some(membership) = membership.as_ref().filter(|membership| {
                     membership.ids.len().saturating_mul(4) <= membership.visited
+                        && membership.ids.len() <= text_member_score_max_ids()
                 }) {
                     if let Some(hits) = bm25_score_admitted(
                         snapshot,
