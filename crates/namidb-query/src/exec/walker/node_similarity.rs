@@ -443,14 +443,22 @@ pub(super) async fn node_similarity_procedure(
     } else {
         HashMap::new()
     };
-    let node = |id: NodeId| match hydrated.get(&id) {
-        Some(value) => value.clone(),
-        None => node_runtime(id),
-    };
-    let raw = pairs
-        .into_iter()
-        .map(|(a, b, s)| vec![node(a), node(b), RuntimeValue::Float(s)])
-        .collect();
+    // Every hydrated copy a row carries is charged: a node of many pairs
+    // (and its properties) is cloned into each of them.
+    let mut raw = Vec::with_capacity(pairs.len());
+    for (a, b, s) in pairs {
+        let mut node = |id: NodeId| -> Result<RuntimeValue, ExecError> {
+            match hydrated.get(&id) {
+                Some((value, bytes)) => {
+                    account.add(*bytes)?;
+                    Ok(value.clone())
+                }
+                None => Ok(node_runtime(id)),
+            }
+        };
+        let (a, b) = (node(a)?, node(b)?);
+        raw.push(vec![a, b, RuntimeValue::Float(s)]);
+    }
     project_proc_rows(PROC, &COLUMNS, raw, yield_items)
 }
 
@@ -471,7 +479,7 @@ fn hydrate_enabled() -> bool {
 async fn hydrate_pair_nodes(
     snapshot: &Snapshot<'_>,
     pairs: &[(NodeId, NodeId, f64)],
-) -> Result<HashMap<NodeId, RuntimeValue>, ExecError> {
+) -> Result<HashMap<NodeId, (RuntimeValue, usize)>, ExecError> {
     const CHUNK: usize = 1024;
     let mut ids: Vec<NodeId> = pairs.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
     ids.sort_unstable();
@@ -482,10 +490,9 @@ async fn hydrate_pair_nodes(
         let views = snapshot.batch_lookup_nodes("", chunk).await?;
         for (id, view) in chunk.iter().zip(views) {
             if let Some(view) = view {
-                out.insert(
-                    *id,
-                    RuntimeValue::Node(Box::new(crate::exec::NodeValue::from(view))),
-                );
+                let value = RuntimeValue::Node(Box::new(crate::exec::NodeValue::from(view)));
+                let bytes = crate::exec::memory::estimate_value_bytes(&value);
+                out.insert(*id, (value, bytes));
             }
         }
     }

@@ -1619,9 +1619,12 @@ impl VectorV5Reader {
         // members are often one tight cluster, where estimate errors exceed
         // the score gaps, so it re-ranks every candidate whose bound still
         // reaches the k-th best rather than a multiple of `k` of them.
-        // A partial member probe keeps the unfiltered cap: it widens to every
-        // page only while it has seen fewer admitted rows than `rerank_k`,
-        // so when it ends exhaustive every admitted row fits the cap anyway.
+        // A dense member probe keeps that cap too, so ending on every page
+        // it is the member scan. The rc1 partial probe
+        // (`NAMIDB_VECTOR_MEMBER_PROBE_DENSE=0`) keeps the unfiltered cap: it
+        // widens to every page only while it has seen fewer admitted rows
+        // than `rerank_k`, so when it ends exhaustive every admitted row fits
+        // the cap anyway.
         let cap = if member_scan || dense_member_probe {
             MEMBER_CANDIDATE_CAP
         } else {
