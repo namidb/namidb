@@ -407,8 +407,30 @@ fn index_into(target: &RuntimeValue, index: &RuntimeValue) -> RuntimeValue {
         (RuntimeValue::Map(m), RuntimeValue::String(k)) => {
             m.get(k).cloned().unwrap_or(RuntimeValue::Null)
         }
+        // A typed vector (a packed `$f32_b64` parameter, an indexed vector
+        // property) subscripts like the float list it prints as.
+        (RuntimeValue::Vector(items), RuntimeValue::Integer(i)) if vector_subscript_enabled() => {
+            let len = items.len() as i64;
+            let resolved = if *i < 0 { len + i } else { *i };
+            if resolved < 0 || resolved >= len {
+                RuntimeValue::Null
+            } else {
+                RuntimeValue::Float(items[resolved as usize] as f64)
+            }
+        }
         _ => RuntimeValue::Null,
     }
+}
+
+/// `NAMIDB_VECTOR_SUBSCRIPT=0`: `v[i]` on a typed vector is null (3.5.5).
+fn vector_subscript_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_VECTOR_SUBSCRIPT").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
 }
 
 fn range_into(
@@ -2140,6 +2162,22 @@ mod tests {
             _ => panic!(),
         };
         evaluate(item, row, params).unwrap()
+    }
+
+    /// A typed vector subscripts like the float list it prints as.
+    #[test]
+    fn a_typed_vector_subscripts_like_its_float_list() {
+        let mut params = Params::new();
+        params.insert("v".into(), RuntimeValue::Vector(vec![0.5, -1.25, 2.0]));
+        let row = Row::new();
+        assert_eq!(eval_str("$v[0]", &row, &params), RuntimeValue::Float(0.5));
+        assert_eq!(eval_str("$v[-1]", &row, &params), RuntimeValue::Float(2.0));
+        assert_eq!(eval_str("$v[3]", &row, &params), RuntimeValue::Null);
+        let row = row_with(&[("x", RuntimeValue::Vector(vec![0.5, -1.25, 2.0]))]);
+        assert_eq!(
+            eval_str("x[1]", &row, &Params::new()),
+            RuntimeValue::Float(-1.25)
+        );
     }
 
     /// `reduce`, list comprehensions and quantifiers clone the row per

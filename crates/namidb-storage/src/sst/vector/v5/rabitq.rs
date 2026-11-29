@@ -1594,6 +1594,12 @@ impl VectorV5Reader {
         let pages = self.footer.pages.len();
         let member_scan = members.is_some() && exhaustive;
         let member_probe = members.is_some() && !exhaustive;
+        // A dense member probe (the default) keeps the member scan's
+        // candidate cap and widens until it has seen as many members as an
+        // unfiltered probe sees rows, so its member set is searched as
+        // densely as an unfiltered corpus would be; ending on every page it
+        // is the member scan.
+        let dense_member_probe = member_probe && super::member_probe_dense_enabled();
         let (initial_nprobe, max_nprobe) = if member_scan {
             (pages, pages)
         } else if member_probe {
@@ -1613,10 +1619,13 @@ impl VectorV5Reader {
         // members are often one tight cluster, where estimate errors exceed
         // the score gaps, so it re-ranks every candidate whose bound still
         // reaches the k-th best rather than a multiple of `k` of them.
-        // A partial member probe keeps the unfiltered cap: it widens to every
-        // page only while it has seen fewer admitted rows than `rerank_k`,
-        // so when it ends exhaustive every admitted row fits the cap anyway.
-        let cap = if member_scan {
+        // A dense member probe keeps that cap too, so ending on every page
+        // it is the member scan. The rc1 partial probe
+        // (`NAMIDB_VECTOR_MEMBER_PROBE_DENSE=0`) keeps the unfiltered cap: it
+        // widens to every page only while it has seen fewer admitted rows
+        // than `rerank_k`, so when it ends exhaustive every admitted row fits
+        // the cap anyway.
+        let cap = if member_scan || dense_member_probe {
             MEMBER_CANDIDATE_CAP
         } else {
             rerank_k.saturating_mul(CANDIDATE_CAP_FACTOR)
@@ -1649,6 +1658,13 @@ impl VectorV5Reader {
             let initial = self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows);
             let widest = self.probe_extent(&leaf_order, 0, options.max_probe_rows);
             (initial, max_nprobe.max(initial).max(widest))
+        };
+        // Members a dense member probe must see: the rows its unfiltered
+        // first probe covers.
+        let members_wanted = if dense_member_probe {
+            self.probed_rows(&leaf_order, initial_nprobe)
+        } else {
+            0
         };
 
         let mut scorer = QueryScorer::new(self.metric, query, index.rotation.padded);
@@ -1823,7 +1839,8 @@ impl VectorV5Reader {
                     .iter()
                     .map(|count| *count as usize)
                     .sum();
-                eligible_rows_seen >= rerank_k && far_improved < super::adaptive_step_need(final_k)
+                eligible_rows_seen >= rerank_k.max(members_wanted)
+                    && far_improved < super::adaptive_step_need(final_k)
             } else {
                 eligible_rows_seen >= k
             };
@@ -1847,7 +1864,9 @@ impl VectorV5Reader {
                 candidates,
                 &mut exact_hits,
                 &mut kth,
-                member_scan,
+                // The dense member probe keeps the member scan's cap, so it
+                // is never cut either (its budget already covers the cap).
+                member_scan || dense_member_probe,
             )
             .await?
         } else {
@@ -3806,6 +3825,71 @@ mod tests {
         }
     }
 
+    /// A dense member probe (the default) searches a selective member set
+    /// as densely as an unfiltered probe searches the corpus: it sees at
+    /// least as many members as the unfiltered first probe covers rows (or
+    /// ends on every page), and finds at least what the rc1 stop rule found.
+    #[tokio::test]
+    async fn dense_member_probe_sees_an_unfiltered_width_of_members() {
+        let rows = clustered(8_000, 48, 16, 61);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let pages = reader.page_count();
+        let options = VectorV5SearchOptions {
+            nprobe: (pages / 16).max(1),
+            max_nprobe: pages,
+            rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
+        };
+        // One row in twenty: a selective, spread filter.
+        let member = |id: &[u8; 16]| row_of(id) % 20 == 7;
+        let (mut dense_found, mut rc1_found, mut wanted) = (0usize, 0usize, 0usize);
+        for (_, query) in rows.iter().step_by(397) {
+            let truth: HashSet<[u8; 16]> = exact_top(&reader, query, 10, member)
+                .await
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let run = |dense: bool| {
+                let reader = &reader;
+                async move {
+                    super::super::MEMBER_PROBE_DENSE_OVERRIDE.with(|cell| cell.set(Some(dense)));
+                    let result = reader
+                        .search_members_probed(query, 10, options, &[], &member)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    super::super::MEMBER_PROBE_DENSE_OVERRIDE.with(|cell| cell.set(None));
+                    result
+                }
+            };
+            let dense = run(true).await;
+            let rc1 = run(false).await;
+            let first_rows = reader.probed_rows(
+                &reader.rank_leaf_pages(query).unwrap(),
+                reader.probe_extent(&reader.rank_leaf_pages(query).unwrap(), options.nprobe, 0),
+            );
+            assert!(
+                dense.probed_pages == pages || dense.eligible_rows_seen >= first_rows,
+                "{} members seen, {first_rows} wanted",
+                dense.eligible_rows_seen
+            );
+            assert!(dense.eligible_rows_seen >= rc1.eligible_rows_seen);
+            let count =
+                |hits: &[([u8; 16], f32)]| hits.iter().filter(|(id, _)| truth.contains(id)).count();
+            dense_found += count(&dense.hits);
+            rc1_found += count(&rc1.hits);
+            wanted += truth.len();
+        }
+        assert!(dense_found >= rc1_found, "{dense_found} vs {rc1_found}");
+        assert_eq!(dense_found, wanted, "dense member probe recall");
+    }
+
     /// Native groups and a member predicate apply together: the result is
     /// the exact top-`k` of their intersection.
     #[tokio::test]
@@ -3952,6 +4036,12 @@ mod tests {
             VectorFilterPostings::new(),
         );
         let reader = open(&body).await;
+        // Off by default: the page budget alone (3.5.5).
+        assert_eq!(
+            VectorV5SearchOptions::engine(&reader, 400).min_probe_rows,
+            0
+        );
+        super::super::PROBE_ROWS_OVERRIDE.with(|cell| cell.set(Some(true)));
         let at = |ef| VectorV5SearchOptions::engine(&reader, ef);
         assert_eq!(at(64).nprobe, at(400).nprobe.min(at(64).nprobe));
         assert!(at(400).min_probe_rows > at(64).min_probe_rows);
@@ -3972,6 +4062,7 @@ mod tests {
             .await
             .unwrap();
         assert!(wide.eligible_rows_seen > narrow.eligible_rows_seen);
+        super::super::PROBE_ROWS_OVERRIDE.with(|cell| cell.set(None));
     }
 
     /// Adaptive termination: off (`step_rows = 0`) it is the fixed probe;

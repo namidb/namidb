@@ -190,6 +190,27 @@ pub fn exact_set_cap() -> usize {
     })
 }
 
+/// Default of [`member_probe_max_selectivity`]: the share at which the
+/// 3.5.5 diluted `x8` round is expected to fill `k` (`1.5 / 8`, the same
+/// margin the blind sizing uses), so a broader filter keeps that round.
+pub const DEFAULT_MEMBER_PROBE_MAX_SELECTIVITY: f64 = 1.5 / 8.0;
+
+/// The member probe answers only filters that admit less than this share
+/// of the label (`NAMIDB_VECTOR_MEMBER_PROBE_MAX_SELECTIVITY`, default
+/// 0.1875; `1` restores 3.6.0-rc1, where every known member set was
+/// probed). A broad filter is cheaper on the diluted round, which reads
+/// no id blocks and returns 3.5.5's rows.
+pub fn member_probe_max_selectivity() -> f64 {
+    static CAP: OnceLock<f64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_MEMBER_PROBE_MAX_SELECTIVITY")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|share| share.is_finite() && *share > 0.0)
+            .unwrap_or(DEFAULT_MEMBER_PROBE_MAX_SELECTIVITY)
+    })
+}
+
 /// The route that answered one filtered vector search (or the dense leg of
 /// a filtered hybrid search).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

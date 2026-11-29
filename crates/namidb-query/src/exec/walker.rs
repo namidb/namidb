@@ -727,6 +727,14 @@ fn execute_operator<'a>(
                     let mut guard = crate::exec::limits::DeadlineProbe::new();
                     // 3.6 fpl: one scan fallback for all declined values.
                     let mut memo = crate::exec::correlated_probe::ProbeMemo::default();
+                    let prefetched = memo
+                        .prefetch(
+                            snapshot,
+                            label,
+                            property,
+                            evaluated_rows.iter().map(|(_, value)| value),
+                        )
+                        .await?;
                     for (row, lookup_value) in evaluated_rows {
                         guard.tick()?;
                         let found = if matches!(&lookup_value, RuntimeValue::String(_)) {
@@ -735,6 +743,8 @@ fn execute_operator<'a>(
                                     "batch property lookup result alignment was lost".into(),
                                 )
                             })?
+                        } else if let Some(views) = prefetched.matches(&lookup_value, true) {
+                            views.into_iter().next()
                         } else {
                             memo.lookup(snapshot, label, property, &lookup_value, true)
                                 .await?
@@ -787,6 +797,18 @@ fn execute_operator<'a>(
                 let mut guard = crate::exec::limits::DeadlineProbe::new();
                 // 3.6 fpl: one scan fallback for all declined values.
                 let mut memo = crate::exec::correlated_probe::ProbeMemo::default();
+                // Non-String values of a labeled lookup: resolved through
+                // the index in batches up front.
+                let prefetched = if *multi && !label.is_empty() {
+                    let evaluated = input_rows
+                        .iter()
+                        .filter_map(|row| evaluate(value, row, params).ok())
+                        .collect::<Vec<_>>();
+                    memo.prefetch(snapshot, label, property, evaluated.iter())
+                        .await?
+                } else {
+                    Default::default()
+                };
                 for row in input_rows {
                     guard.tick()?;
                     let lookup_val = evaluate(value, &row, params)?;
@@ -801,10 +823,13 @@ fn execute_operator<'a>(
                                     )
                                 })?
                             }
-                            _ => {
-                                memo.lookup(snapshot, label, property, &lookup_val, false)
-                                    .await?
-                            }
+                            _ => match prefetched.matches(&lookup_val, false) {
+                                Some(views) => views,
+                                None => {
+                                    memo.lookup(snapshot, label, property, &lookup_val, false)
+                                        .await?
+                                }
+                            },
                         };
                         for view in views {
                             let mut new_row = row.clone();
@@ -13043,11 +13068,15 @@ async fn try_index_search(
     // are provably every admitted persisted vector, and the route.
     #[allow(clippy::type_complexity)]
     let mut prepared_round: Option<(Vec<(NodeId, f32)>, bool, bool, Route)> = None;
-    if let Some(membership) = membership.as_ref().filter(|_| {
+    if let Some(membership) = membership.as_ref().filter(|membership| {
         widen
             && !index_decides_filter
             && vector_routes::enabled(Switch::MemberProbe)
             && vector_member_routes_enabled()
+            // A broad filter fills `k` on the diluted round, which reads no
+            // id blocks: probing its members only costs more.
+            && (membership.selectivity() < vector_routes::member_probe_max_selectivity()
+                || vector_routes::member_probe_max_selectivity() >= 1.0)
     }) {
         // Probe like an unfiltered search of `k`, offering only members:
         // every hit is a member (no dilution, no post-filter), and fresh
@@ -16198,6 +16227,22 @@ async fn try_fused_unwind_aggregate(
     fold.finish().map(Some)
 }
 
+/// `NAMIDB_FUSED_SCAN_VISIT=1`: a fused scan aggregate with no pushed
+/// predicate streams the label through the charged SST visitor
+/// (3.6.0-rc1). Off by default: on a label with a large text property that
+/// visitor took 1.2-1.75x the time of the slim label scan the operator path
+/// (and 3.5.5) reads, which the fold now consumes too; rows, row cap and
+/// deadline are the same either way.
+fn fused_scan_visit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NAMIDB_FUSED_SCAN_VISIT").as_deref(),
+            Ok("1" | "true" | "on")
+        )
+    })
+}
+
 /// One stage of [`try_fused_scan_aggregate`], innermost first.
 enum ScanFoldStage<'p> {
     Filter(&'p Expression),
@@ -16306,7 +16351,7 @@ async fn try_fused_scan_aggregate(
         }
         fold.fold(&row)
     };
-    if predicates.is_empty() {
+    if predicates.is_empty() && fused_scan_visit_enabled() {
         // Charged: the decoded SSTs wait for the fold uncharged otherwise,
         // so a grouping fold could sit at its budget while several SSTs'
         // worth of decoded values sat beside it.

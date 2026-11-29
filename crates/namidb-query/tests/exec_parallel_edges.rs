@@ -422,11 +422,15 @@ async fn relationship_index_over_existing_data_is_backfilled_by_compaction() {
             })
     };
     assert!(!has_sidecars(&w));
+    // A building index is not planned: its lookups would all decline to
+    // the slower seek fallback.
+    assert!(!uses_index(&w, INDEXED_QUERIES[0]));
     compact(&mut w).await;
     assert!(
         has_sidecars(&w),
         "compaction must build the missing sidecars"
     );
+    assert!(uses_index(&w, INDEXED_QUERIES[0]));
     let (served_before, _, _) = namidb_storage::rel_index::stats();
     check_indexed_queries(&w).await;
     assert!(namidb_storage::rel_index::stats().0 > served_before);

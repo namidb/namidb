@@ -80,11 +80,43 @@ pub(crate) fn cancel_on_disconnect() -> bool {
 }
 
 /// `NAMIDB_GROUP_COMMIT_INLINE` (default on): the writer-lock holder commits
-/// a group whose window has passed. `0` leaves every group commit to the
+/// a group whose oldest waiter waited past [`group_commit_inline_after`]
+/// (and the window). `0` leaves every group commit to the
 /// committer task (3.5.5).
 pub(crate) fn group_commit_inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cached_knob(&ON, "NAMIDB_GROUP_COMMIT_INLINE")
+}
+
+/// Default of [`group_commit_inline_after`].
+const DEFAULT_GROUP_COMMIT_INLINE_AFTER: Duration = Duration::from_millis(250);
+
+/// How long the oldest group waiter must have waited before the lock holder
+/// commits its group inline (`NAMIDB_GROUP_COMMIT_INLINE_AFTER_MS`, default
+/// 250, never below the group window; `0` is the window alone, as in
+/// 3.6.0-rc1). Committing as soon as the window passed kept groups at one or
+/// two statements under many small writers and cut their throughput below
+/// 3.5.5; past this age the committer is really stuck behind long
+/// statements, which is the case the inline commit is for.
+pub(crate) fn group_commit_inline_after() -> Duration {
+    static AFTER: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| {
+        std::env::var("NAMIDB_GROUP_COMMIT_INLINE_AFTER_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_GROUP_COMMIT_INLINE_AFTER)
+    })
+}
+
+/// Whether a group whose oldest waiter is `age` old is due for an inline
+/// commit under a group window of `window`.
+fn inline_commit_due(age: Duration, window: Duration) -> bool {
+    inline_commit_due_after(age, window, group_commit_inline_after())
+}
+
+fn inline_commit_due_after(age: Duration, window: Duration, after: Duration) -> bool {
+    age >= window.max(after)
 }
 
 /// `NAMIDB_TRIVIAL_READ_BYPASS` (default on): storage-free reads skip the
@@ -429,7 +461,7 @@ pub(crate) async fn commit_group_if_due(
     // that took the lock during that I/O wait for it and commit inline
     // under the lock, undoing the fw1 pipeline on slow stores.
     match group.oldest_waiter_age_after(writer.in_flight_last_lsn()) {
-        Some(age) if age >= group.window => {}
+        Some(age) if inline_commit_due(age, group.window) => {}
         _ => return,
     }
     GROUP_COMMITS_INLINE.fetch_add(1, Ordering::Relaxed);
@@ -692,5 +724,27 @@ mod trivial_tests {
         ] {
             assert!(!trivial(query), "{query} must not be trivial");
         }
+    }
+}
+
+#[cfg(test)]
+mod inline_commit_tests {
+    use super::inline_commit_due_after;
+    use std::time::Duration;
+
+    /// The lock holder commits a group inline only once its oldest waiter
+    /// waited past both the window and the inline threshold; a zero
+    /// threshold is the window alone (3.6.0-rc1).
+    #[test]
+    fn inline_commit_waits_for_the_threshold() {
+        let ms = Duration::from_millis;
+        assert!(!inline_commit_due_after(ms(6), ms(5), ms(250)));
+        assert!(!inline_commit_due_after(ms(249), ms(5), ms(250)));
+        assert!(inline_commit_due_after(ms(250), ms(5), ms(250)));
+        assert!(inline_commit_due_after(ms(6), ms(5), ms(0)));
+        assert!(!inline_commit_due_after(ms(4), ms(5), ms(0)));
+        // A window above the threshold still governs.
+        assert!(!inline_commit_due_after(ms(280), ms(300), ms(250)));
+        assert!(inline_commit_due_after(ms(300), ms(300), ms(250)));
     }
 }

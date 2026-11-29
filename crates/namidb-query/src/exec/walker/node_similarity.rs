@@ -434,11 +434,69 @@ pub(super) async fn node_similarity_procedure(
             MEMORY_STOPS.fetch_add(1, AtomicOrdering::Relaxed);
         }
     })?;
-    let raw = pairs
-        .into_iter()
-        .map(|(a, b, s)| vec![node_runtime(a), node_runtime(b), RuntimeValue::Float(s)])
-        .collect();
+    let wants_nodes = yield_items.is_empty()
+        || yield_items
+            .iter()
+            .any(|(column, _)| column == "node1" || column == "node2");
+    let hydrated = if wants_nodes && hydrate_enabled() {
+        hydrate_pair_nodes(snapshot, &pairs).await?
+    } else {
+        HashMap::new()
+    };
+    // Every hydrated copy a row carries is charged: a node of many pairs
+    // (and its properties) is cloned into each of them.
+    let mut raw = Vec::with_capacity(pairs.len());
+    for (a, b, s) in pairs {
+        let mut node = |id: NodeId| -> Result<RuntimeValue, ExecError> {
+            match hydrated.get(&id) {
+                Some((value, bytes)) => {
+                    account.add(*bytes)?;
+                    Ok(value.clone())
+                }
+                None => Ok(node_runtime(id)),
+            }
+        };
+        let (a, b) = (node(a)?, node(b)?);
+        raw.push(vec![a, b, RuntimeValue::Float(s)]);
+    }
     project_proc_rows(PROC, &COLUMNS, raw, yield_items)
+}
+
+/// `NAMIDB_NODE_SIMILARITY_HYDRATE=0`: `node1` / `node2` are bare node
+/// references (no labels or properties), as in 3.6.0-rc1.
+fn hydrate_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_NODE_SIMILARITY_HYDRATE").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
+/// Nodes of the result pairs read once each, so `node1.prop` and
+/// `RETURN node1` see the stored node like any matched node.
+async fn hydrate_pair_nodes(
+    snapshot: &Snapshot<'_>,
+    pairs: &[(NodeId, NodeId, f64)],
+) -> Result<HashMap<NodeId, (RuntimeValue, usize)>, ExecError> {
+    const CHUNK: usize = 1024;
+    let mut ids: Vec<NodeId> = pairs.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        namidb_storage::cancel::check()?;
+        let views = snapshot.batch_lookup_nodes("", chunk).await?;
+        for (id, view) in chunk.iter().zip(views) {
+            if let Some(view) = view {
+                let value = RuntimeValue::Node(Box::new(crate::exec::NodeValue::from(view)));
+                let bytes = crate::exec::memory::estimate_value_bytes(&value);
+                out.insert(*id, (value, bytes));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The projected adjacency of the all-pairs form: owners (the compared
