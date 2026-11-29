@@ -115,6 +115,33 @@ fn cache_carry_enabled() -> bool {
     !env_flag_off("NAMIDB_FOLLOWER_CACHE_CARRY")
 }
 
+// 3.6 cf-replica (REP-1)
+/// `NAMIDB_FOLLOWER_LINEAGE_CHECK=0`: a newer version written by another
+/// writer (a takeover, or a recreated namespace past the served version) is
+/// applied without first proving that the served version is still part of
+/// its history (the 3.6 c-replica behaviour).
+fn lineage_check_enabled() -> bool {
+    !env_flag_off("NAMIDB_FOLLOWER_LINEAGE_CHECK")
+}
+
+// 3.6 cf-replica (REP-7)
+/// `NAMIDB_FOLLOWER_CACHE_SHED=0`: memory-pressure reclaims leave follower
+/// read caches alone (the 3.6 c-replica behaviour).
+fn cache_shed_enabled() -> bool {
+    !env_flag_off("NAMIDB_FOLLOWER_CACHE_SHED")
+}
+
+/// Bumped by every memory-pressure reclaim ([`request_cache_shed`]); each
+/// follower drops its read caches at its next refresh after a bump.
+static CACHE_SHED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Ask every follower in the process to drop its read caches (property-index
+/// maps, exact-count cells, node views) at its next refresh. Called by the
+/// memory-pressure reclaim; cheap and lock-free.
+pub fn request_cache_shed() {
+    CACHE_SHED_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // Shared apply core (also used by `ReaderSession`).
 
@@ -388,6 +415,10 @@ struct FollowerCounters {
     // 3.6 c-replica
     cache_carries: AtomicU64,
     cache_rebuilds: AtomicU64,
+    // 3.6 cf-replica
+    cache_sheds: AtomicU64,
+    lineage_checks: AtomicU64,
+    refreshes_coalesced: AtomicU64,
 }
 
 static FOLLOWER_COUNTERS: FollowerCounters = FollowerCounters {
@@ -406,6 +437,9 @@ static FOLLOWER_COUNTERS: FollowerCounters = FollowerCounters {
     lease_failures: AtomicU64::new(0),
     cache_carries: AtomicU64::new(0),
     cache_rebuilds: AtomicU64::new(0),
+    cache_sheds: AtomicU64::new(0),
+    lineage_checks: AtomicU64::new(0),
+    refreshes_coalesced: AtomicU64::new(0),
 };
 
 pub(crate) fn record_refresh(route: RefreshRoute, stats: &ApplyStats) {
@@ -447,6 +481,15 @@ pub struct FollowerCountersSnapshot {
     /// version (no node data changed), and those that got fresh ones.
     pub cache_carries: u64,
     pub cache_rebuilds: u64,
+    // 3.6 cf-replica
+    /// Read caches dropped after a memory-pressure reclaim.
+    pub cache_sheds: u64,
+    /// Pointer checks proving that a version from another writer descends
+    /// from the served one.
+    pub lineage_checks: u64,
+    /// Staleness refreshes answered by a confirmation another caller made
+    /// while they queued (no store request).
+    pub refreshes_coalesced: u64,
 }
 
 pub fn follower_counters() -> FollowerCountersSnapshot {
@@ -467,6 +510,9 @@ pub fn follower_counters() -> FollowerCountersSnapshot {
         lease_failures: c.lease_failures.load(Ordering::Relaxed),
         cache_carries: c.cache_carries.load(Ordering::Relaxed),
         cache_rebuilds: c.cache_rebuilds.load(Ordering::Relaxed),
+        cache_sheds: c.cache_sheds.load(Ordering::Relaxed),
+        lineage_checks: c.lineage_checks.load(Ordering::Relaxed),
+        refreshes_coalesced: c.refreshes_coalesced.load(Ordering::Relaxed),
     }
 }
 
@@ -533,6 +579,10 @@ struct FollowState {
     /// read caches), carried to the next version when its node data is the
     /// same.
     property_cache: Option<Arc<PropertyIndexCache>>,
+    // 3.6 cf-replica (REP-7)
+    /// [`CACHE_SHED_EPOCH`] as of the last time the read caches were built
+    /// or dropped.
+    shed_seen: u64,
 }
 
 /// A non-claiming, incrementally refreshed view of a namespace. See the
@@ -554,6 +604,9 @@ pub struct Follower {
     /// without a lease.
     lease_lapses_at: AtomicI64,
     released: AtomicBool,
+    // 3.6 cf-replica (REP-6)
+    /// Set by [`Follower::close`]: no refresh or lease write happens again.
+    closed: AtomicBool,
 }
 
 impl std::fmt::Debug for Follower {
@@ -632,11 +685,13 @@ impl Follower {
                             node_cache,
                             last_identity_check: Instant::now(),
                             property_cache,
+                            shed_seen: CACHE_SHED_EPOCH.load(Ordering::Relaxed),
                         }),
                         version_tx,
                         head_confirmed_ms: AtomicU64::new(now_ms()),
                         lease_lapses_at: AtomicI64::new(lease_lapses_at),
                         released: AtomicBool::new(false),
+                        closed: AtomicBool::new(false),
                         options,
                     });
                 }
@@ -695,6 +750,9 @@ impl Follower {
     /// version it serves may be gone), or its head was last confirmed
     /// [`FOLLOWER_MAX_VERSION_AGE`] ago.
     pub fn needs_refresh(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         let lapses_at = self.lease_lapses_at.load(Ordering::Relaxed);
         self.released.load(Ordering::Acquire)
             || (lapses_at != 0 && unix_now() >= lapses_at)
@@ -711,6 +769,88 @@ impl Follower {
     pub async fn refresh(&self) -> Result<RefreshOutcome> {
         let mut state = self.state.lock().await;
         self.refresh_locked(&mut state).await
+    }
+
+    // 3.6 cf-replica (REP-3)
+    /// [`Self::refresh`] for a caller that only needs the head confirmed
+    /// after `since_ms` (Unix ms, taken when it decided to refresh): when
+    /// another refresh confirmed it while this one queued for the state
+    /// lock, answer `Unchanged` without a store request. Concurrent stale
+    /// reads thus cost one head check, not one each.
+    pub async fn refresh_unless_confirmed_since(&self, since_ms: u64) -> Result<RefreshOutcome> {
+        let mut state = self.state.lock().await;
+        if self.head_confirmed_ms.load(Ordering::Relaxed) >= since_ms && !self.relock_due(&state) {
+            FOLLOWER_COUNTERS
+                .refreshes_coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            let version = state.applied.version();
+            return Ok(RefreshOutcome {
+                from_version: version,
+                version,
+                route: RefreshRoute::Unchanged,
+                stats: ApplyStats::default(),
+                identity_reset: false,
+            });
+        }
+        self.refresh_locked(&mut state).await
+    }
+
+    // 3.6 cf-replica (REP-6)
+    /// Release the standing lease for good (eviction, shutdown): unlike
+    /// [`Self::release`], no later refresh writes a lease again or touches
+    /// the store. Reads still served from the published snapshot age past
+    /// any staleness bound, since the head is never confirmed again.
+    pub async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
+        self.release().await
+    }
+
+    /// Whether the next refresh must write a lease again and confirm the
+    /// served body (after a release or a possible lapse).
+    fn relock_due(&self, state: &FollowState) -> bool {
+        let lapses_at = self.lease_lapses_at.load(Ordering::Relaxed);
+        self.released.load(Ordering::Acquire)
+            || state.lease.is_none() && state.lease_retry_at.is_none()
+            || (lapses_at != 0 && unix_now() >= lapses_at)
+    }
+
+    // 3.6 cf-replica (REP-7)
+    /// Whether a memory-pressure reclaim asked for the read caches to go
+    /// since they were last built or dropped; marks the request seen.
+    fn take_shed_request(&self, state: &mut FollowState) -> bool {
+        let epoch = CACHE_SHED_EPOCH.load(Ordering::Relaxed);
+        if epoch == state.shed_seen {
+            return false;
+        }
+        state.shed_seen = epoch;
+        cache_shed_enabled() && (state.property_cache.is_some() || state.node_cache.is_some())
+    }
+
+    /// Fresh, empty read caches for the published version (its property
+    /// cache generation is that version, above or equal to every generation
+    /// a dropped cache used for the same logical data, and the node-view
+    /// cache is new), republished so the old maps are freed once the reads
+    /// holding them finish.
+    fn shed_caches(&self, state: &mut FollowState) {
+        FOLLOWER_COUNTERS
+            .cache_sheds
+            .fetch_add(1, Ordering::Relaxed);
+        let version = state.applied.version();
+        if state.property_cache.is_some() {
+            state.property_cache = new_property_cache(&self.options, version);
+        }
+        if state.node_cache.is_some() {
+            state.node_cache = new_node_cache(&self.options);
+        }
+        let snapshot = build_snapshot(
+            &state.applied,
+            self.manifest_store.store(),
+            self.manifest_store.paths(),
+            &self.options,
+            state.node_cache.as_ref(),
+            state.property_cache.as_ref(),
+        );
+        self.cell.store_from_follower(snapshot);
     }
 
     /// Wait until the published version is at least `min_version`, kicking
@@ -749,6 +889,9 @@ impl Follower {
     /// Cancel-safe.
     pub async fn maintain(&self) {
         let mut state = self.state.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if self.needs_refresh() {
             if let Err(e) = self.refresh_locked(&mut state).await {
                 warn!(error = %e, "follower could not refresh a stale version");
@@ -774,24 +917,36 @@ impl Follower {
 
     async fn refresh_locked(&self, state: &mut FollowState) -> Result<RefreshOutcome> {
         let from_version = state.applied.version();
-        let lapses_at = self.lease_lapses_at.load(Ordering::Relaxed);
+        // 3.6 cf-replica (REP-6): a closed follower never writes a lease or
+        // reads the store again.
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(RefreshOutcome {
+                from_version,
+                version: from_version,
+                route: RefreshRoute::Unchanged,
+                stats: ApplyStats::default(),
+                identity_reset: false,
+            });
+        }
         // After a release or a possible lapse, the files of the published
         // version are not known to exist: write a lease again and confirm
         // the head's body after it (load-then-pin), even when nothing new
         // was committed.
-        let relock = self.released.load(Ordering::Acquire)
-            || state.lease.is_none() && state.lease_retry_at.is_none()
-            || (lapses_at != 0 && unix_now() >= lapses_at);
+        let relock = self.relock_due(state);
         let identity_due =
             relock || state.last_identity_check.elapsed() >= self.options.identity_check_interval;
 
-        let (head, identity_reset) =
+        let (head, mut identity_reset) =
             find_head(&self.manifest_store, &state.applied.manifest, identity_due).await?;
         let Some(mut head) = head.or_else(|| relock.then(|| state.applied.manifest.clone())) else {
             if identity_due {
                 state.last_identity_check = Instant::now();
             }
             self.head_confirmed_ms.store(now_ms(), Ordering::Relaxed);
+            // 3.6 cf-replica (REP-7)
+            if self.take_shed_request(state) {
+                self.shed_caches(state);
+            }
             self.maintain_lease(state).await;
             let stats = ApplyStats::default();
             record_refresh(RefreshRoute::Unchanged, &stats);
@@ -804,12 +959,41 @@ impl Follower {
             });
         };
 
+        // 3.6 cf-replica (REP-1): a newer version another writer produced
+        // (a takeover, or a namespace dropped and recreated past the served
+        // version, which `newer_pointer` alone cannot tell apart) is applied
+        // on top of the served state only when the served version is still
+        // in its history: its pointer is the one we loaded. A replaced
+        // pointer is a recreated namespace; a pointer that cannot be
+        // compared (pruned, legacy, no e-tags) replays in full with fresh
+        // caches.
+        let mut lineage_unproven = false;
+        {
+            let served = &state.applied.manifest;
+            let other_writer = head.manifest.epoch != served.manifest.epoch
+                || head.manifest.writer_id != served.manifest.writer_id;
+            if !identity_reset
+                && head.manifest.version != from_version
+                && other_writer
+                && lineage_check_enabled()
+            {
+                FOLLOWER_COUNTERS
+                    .lineage_checks
+                    .fetch_add(1, Ordering::Relaxed);
+                match self.manifest_store.pointer_etag(from_version).await? {
+                    Some(Some(now)) if served.pointer_etag.as_deref() == Some(now.as_str()) => {}
+                    Some(Some(_)) => identity_reset = true,
+                    _ => lineage_unproven = true,
+                }
+            }
+        }
+
         let store = self.manifest_store.store().clone();
         let paths = self.manifest_store.paths().clone();
         // The memtable in hand stays valid after a lapse (it is in memory);
         // only a replaced namespace, or a version whose objects vanished
         // mid-load, is replayed from scratch.
-        let mut full = identity_reset;
+        let mut full = identity_reset || lineage_unproven;
         let mut attempt = 1;
         let (applied, route, stats, replaced_lease) = loop {
             let version = head.manifest.version;
@@ -883,8 +1067,19 @@ impl Follower {
         // 3.6 c-replica (D): keep the read caches when the step changed no
         // node data, as the writer keeps its own across edge-only commits,
         // flushes and compactions; fresh ones otherwise.
+        // 3.6 cf-replica (REP-7): a memory-pressure reclaim drops them.
+        let shed = self.take_shed_request(state);
+        if shed {
+            FOLLOWER_COUNTERS
+                .cache_sheds
+                .fetch_add(1, Ordering::Relaxed);
+            if state.node_cache.is_some() {
+                state.node_cache = new_node_cache(&self.options);
+            }
+        }
         if state.property_cache.is_some() {
             let carried = !identity_reset
+                && !shed
                 && cache_carry_enabled()
                 && carries_node_caches(&state.applied, &applied, route, &stats);
             if carried {
@@ -2168,5 +2363,178 @@ mod tests {
         follower.refresh().await.unwrap();
         assert!(!Arc::ptr_eq(&cache, &cache_of(&follower)), "node delete");
         assert_matches_full_replay(&follower, &store, &paths, &names).await;
+    }
+
+    // 3.6 cf-replica (REP-1)
+    /// A namespace dropped and recreated by another writer until its head is
+    /// past the version the follower serves is found by `newer_pointer`
+    /// alone, with every step a carry would accept (same schema and labels,
+    /// no WAL, LSNs below the old high water). The follower must not keep
+    /// the old namespace's caches: it detects the replaced pointer and
+    /// serves exactly what a fresh replay serves. A plain writer takeover
+    /// still carries.
+    #[tokio::test]
+    async fn a_namespace_recreated_past_the_served_version_gets_fresh_caches() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = paths("follow-recreate-past");
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        for b in 0..6 {
+            for i in 0..10 {
+                let name = format!("old{b}_{i}");
+                writer
+                    .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(&name, i))
+                    .unwrap();
+            }
+            writer.commit_batch().await.unwrap();
+        }
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.flush(schema).await.unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
+        let mut names = vec!["old0_0".to_string(), "old5_9".to_string()];
+        // Warm the caches: exact counts and the name -> id map.
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+        let served = follower.manifest_version();
+        drop(writer);
+
+        let all: Vec<_> = store
+            .list(Some(&paths.namespace_prefix()))
+            .try_collect()
+            .await
+            .unwrap();
+        for meta in all {
+            store.delete(&meta.location).await.unwrap();
+        }
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut i = 0;
+        while writer.manifest_version() <= served + 2 {
+            let id = NodeId::from_uuid(Uuid::now_v7());
+            let name = format!("new{i}");
+            writer.upsert_node("Person", id, &person(&name, i)).unwrap();
+            writer.commit_batch().await.unwrap();
+            ids.push(id);
+            names.push(name);
+            i += 1;
+        }
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.flush(schema).await.unwrap();
+        assert!(writer.manifest_version() > served);
+
+        let out = follower.refresh().await.unwrap();
+        assert!(out.identity_reset, "{out:?}");
+        assert_eq!(follower.manifest_version(), writer.manifest_version());
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+
+        // A writer takeover of the same namespace: the served version is in
+        // the new writer's history, so an edge-only step still carries.
+        let cache = Arc::clone(follower.snapshot().property_index_cache.as_ref().unwrap());
+        let checks = follower_counters().lineage_checks;
+        drop(writer);
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        writer
+            .upsert_edge("R", ids[0], ids[1], &EdgeWriteRecord::default())
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+        let out = follower.refresh().await.unwrap();
+        assert!(!out.identity_reset, "{out:?}");
+        assert!(out.advanced());
+        assert!(follower_counters().lineage_checks > checks);
+        assert!(Arc::ptr_eq(
+            &cache,
+            follower.snapshot().property_index_cache.as_ref().unwrap()
+        ));
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+    }
+
+    // 3.6 cf-replica (REP-7)
+    /// A memory-pressure reclaim makes the follower drop its read caches at
+    /// its next refresh, even when nothing new was committed, and the
+    /// fresh caches still read exactly what a full replay reads.
+    #[tokio::test]
+    async fn a_reclaim_drops_the_follower_read_caches() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = paths("follow-shed");
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let names: Vec<String> = (0..4).map(|i| format!("p{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            writer
+                .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person(name, i as i64))
+                .unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+        let cache = Arc::clone(follower.snapshot().property_index_cache.as_ref().unwrap());
+        let version = follower.manifest_version();
+        // Without a reclaim, an unchanged refresh keeps them.
+        follower.refresh().await.unwrap();
+        assert!(Arc::ptr_eq(
+            &cache,
+            follower.snapshot().property_index_cache.as_ref().unwrap()
+        ));
+        // As if `request_cache_shed` ran (the global epoch is left alone so
+        // tests running beside this one keep their caches).
+        follower.state.lock().await.shed_seen = u64::MAX;
+        let out = follower.refresh().await.unwrap();
+        assert_eq!(out.route, RefreshRoute::Unchanged);
+        assert_eq!(follower.manifest_version(), version);
+        let fresh = Arc::clone(follower.snapshot().property_index_cache.as_ref().unwrap());
+        assert!(!Arc::ptr_eq(&cache, &fresh), "the reclaim kept the caches");
+        assert_matches_full_replay(&follower, &store, &paths, &names).await;
+        // Seen once: the next refresh keeps the fresh ones.
+        follower.refresh().await.unwrap();
+        assert!(Arc::ptr_eq(
+            &fresh,
+            follower.snapshot().property_index_cache.as_ref().unwrap()
+        ));
+    }
+
+    // 3.6 cf-replica (REP-6)
+    /// After `close`, no refresh, staleness check or upkeep writes a lease
+    /// (or reads the store) again.
+    #[tokio::test]
+    async fn a_closed_follower_never_writes_a_lease_again() {
+        let counting = CountingStore::new();
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let paths = paths("follow-close");
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        writer
+            .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person("a", 1))
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
+        follower.close().await.unwrap();
+        let pins = pin_versions(&store, &paths).await;
+        counting.reset();
+        writer
+            .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person("b", 2))
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+        counting.reset();
+        assert!(!follower.needs_refresh());
+        follower.refresh().await.unwrap();
+        follower.maintain().await;
+        assert!(!follower
+            .await_version(u64::MAX, Duration::from_millis(120))
+            .await
+            .unwrap());
+        assert_eq!(counting.counts(), (0, 0, 0, 0), "a closed follower used the store");
+        assert_eq!(pin_versions(&store, &paths).await, pins);
     }
 }

@@ -764,6 +764,31 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    // 3.6 cf-replica (REP-8)
+    /// A request this backend refuses whatever version it waits for (a
+    /// write sent to a read replica), checked before the bookmark wait so
+    /// the client learns at once to send it elsewhere. `cypher` is the
+    /// auto-commit statement, `None` for BEGIN; `read_only` is the access
+    /// mode the client sent. Default: nothing is refused early.
+    async fn refuse_before_bookmark_wait(
+        &self,
+        db: Option<&str>,
+        read_only: bool,
+        cypher: Option<&str>,
+    ) -> Option<BackendError> {
+        let _ = (db, read_only, cypher);
+        None
+    }
+
+    // 3.6 cf-replica (REP-4)
+    /// The WRITE servers ROUTE announces: `None` is this server (`self`,
+    /// the single-server default); `Some(addresses)` lists others, and an
+    /// empty list announces no writer (a read replica with no primary
+    /// address to point at).
+    fn route_writers(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// Auto-commit RUN carrying the transaction configuration from the
     /// message's `extra` map (`tx_timeout`, `tx_metadata`; see [`TxConfig`])
     /// as well as the `db` routing field. The default ignores the
@@ -1490,9 +1515,17 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
             } => {
                 let db = db_from_extra(&extra);
                 let bookmarks = bookmarks_from_extra(&extra);
+                let read_only = read_only_from_extra(&extra);
                 let config = tx_config_from_extra(&mut extra);
                 drop(extra);
                 if !bookmarks.is_empty() {
+                    if let Some(e) = self
+                        .backend
+                        .refuse_before_bookmark_wait(db.as_deref(), read_only, Some(cypher.as_str()))
+                        .await
+                    {
+                        return self.fail_request(e.code(), e.message().to_string()).await;
+                    }
                     if let Err(e) = self.backend.await_version(db.as_deref(), &bookmarks).await {
                         return self.fail_request(e.code(), e.message().to_string()).await;
                     }
@@ -1507,6 +1540,13 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                 let config = tx_config_from_extra(&mut extra);
                 drop(extra);
                 if !bookmarks.is_empty() {
+                    if let Some(e) = self
+                        .backend
+                        .refuse_before_bookmark_wait(db.as_deref(), read_only, None)
+                        .await
+                    {
+                        return self.fail_request(e.code(), e.message().to_string()).await;
+                    }
                     if let Err(e) = self.backend.await_version(db.as_deref(), &bookmarks).await {
                         return self.fail_request(e.code(), e.message().to_string()).await;
                     }
@@ -1899,23 +1939,27 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         let mut rt = BTreeMap::new();
         rt.insert("ttl".into(), Value::Int(300));
         rt.insert("db".into(), Value::String("namidb".into()));
-        let server_block = |role: &str| -> BTreeMap<String, Value> {
+        let server_block = |role: &str, addresses: Vec<String>| -> BTreeMap<String, Value> {
             let mut m = BTreeMap::new();
             m.insert("role".into(), Value::String(role.into()));
             m.insert(
                 "addresses".into(),
-                Value::List(vec![Value::String("self".into())]),
+                Value::List(addresses.into_iter().map(Value::String).collect()),
             );
             m
         };
-        rt.insert(
-            "servers".into(),
-            Value::List(vec![
-                Value::Map(server_block("WRITE")),
-                Value::Map(server_block("READ")),
-                Value::Map(server_block("ROUTE")),
-            ]),
-        );
+        let me = || vec!["self".to_string()];
+        // 3.6 cf-replica (REP-4): a read replica does not announce itself
+        // as the writer (a routing driver would retry its writes here until
+        // it gives up); it names the primary, or no writer at all.
+        let writers = self.backend.route_writers().unwrap_or_else(me);
+        let mut servers = Vec::with_capacity(3);
+        if !writers.is_empty() {
+            servers.push(Value::Map(server_block("WRITE", writers)));
+        }
+        servers.push(Value::Map(server_block("READ", me())));
+        servers.push(Value::Map(server_block("ROUTE", me())));
+        rt.insert("servers".into(), Value::List(servers));
         let mut meta = BTreeMap::new();
         meta.insert("rt".into(), Value::Map(rt));
         self.write_response(Response::Success(meta)).await
@@ -5120,6 +5164,176 @@ mod tests {
             Response::Success(_)
         ));
         assert_eq!(backend.commits.load(Ordering::SeqCst), 1);
+        drop(client);
+        let _ = task.await.expect("session task panicked");
+    }
+
+    // 3.6 cf-replica (REP-4, REP-8)
+    /// A backend that announces no writer (a read replica) gets a ROUTE
+    /// table without WRITE servers, and a write it refuses early is refused
+    /// before the bookmark wait (which never runs).
+    #[tokio::test]
+    async fn a_read_replica_routes_no_writes_and_refuses_them_before_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReplicaLike {
+            waits: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Backend for ReplicaLike {
+            async fn run(
+                &self,
+                _cypher: &str,
+                _params: Params,
+            ) -> std::result::Result<RunOutcome, BackendError> {
+                Ok(RunOutcome::default())
+            }
+
+            async fn await_version(
+                &self,
+                _db: Option<&str>,
+                _bookmarks: &[Bookmark],
+            ) -> std::result::Result<(), BackendError> {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn refuse_before_bookmark_wait(
+                &self,
+                _db: Option<&str>,
+                read_only: bool,
+                cypher: Option<&str>,
+            ) -> Option<BackendError> {
+                let writes = match cypher {
+                    Some(c) => c.starts_with("CREATE"),
+                    None => !read_only,
+                };
+                writes.then(|| BackendError::NotALeader("send writes to the primary".into()))
+            }
+
+            fn route_writers(&self) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+        }
+
+        let backend = Arc::new(ReplicaLike {
+            waits: AtomicUsize::new(0),
+        });
+        let (mut client, server) = duplex(64 * 1024);
+        let session = Session::new(
+            server,
+            ServerInfo {
+                agent: "NamiDB/test".into(),
+                connection_id: "test-replica".into(),
+            },
+            AuthPolicy::Open,
+            backend.clone(),
+        );
+        let task = tokio::spawn(async move { session.run().await });
+        send_handshake(&mut client).await;
+        let _ = read_handshake_reply(&mut client).await;
+        for (tag, field) in [
+            (crate::value::struct_tag::HELLO, BTreeMap::new()),
+            (
+                crate::value::struct_tag::LOGON,
+                BTreeMap::from([("scheme".into(), Value::String("none".into()))]),
+            ),
+        ] {
+            write_msg(
+                &mut client,
+                &pack_request(&Value::Struct {
+                    tag,
+                    fields: vec![Value::Map(field)],
+                }),
+            )
+            .await;
+            let _ = read_msg(&mut client).await;
+        }
+
+        // ROUTE: READ and ROUTE are this server, no WRITE entry.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::ROUTE,
+                fields: vec![
+                    Value::Map(BTreeMap::new()),
+                    Value::List(vec![]),
+                    Value::Map(BTreeMap::new()),
+                ],
+            }),
+        )
+        .await;
+        let meta = match decode_response(&read_msg(&mut client).await) {
+            Response::Success(meta) => meta,
+            other => panic!("ROUTE answered {other:?}"),
+        };
+        let Some(Value::Map(rt)) = meta.get("rt") else {
+            panic!("no routing table in {meta:?}");
+        };
+        let Some(Value::List(servers)) = rt.get("servers") else {
+            panic!("no servers in {rt:?}");
+        };
+        let roles: Vec<String> = servers
+            .iter()
+            .filter_map(|s| match s {
+                Value::Map(m) => match m.get("role") {
+                    Some(Value::String(r)) => Some(r.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(roles, vec!["READ".to_string(), "ROUTE".to_string()]);
+
+        // A write-mode BEGIN with a bookmark: refused before any wait.
+        let bookmarks = Value::List(vec![Value::String("namidb:ns:v9".into())]);
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::BEGIN,
+                fields: vec![Value::Map(BTreeMap::from([(
+                    "bookmarks".into(),
+                    bookmarks.clone(),
+                )]))],
+            }),
+        )
+        .await;
+        match decode_response(&read_msg(&mut client).await) {
+            Response::Failure(meta) => assert_eq!(
+                meta.get("code"),
+                Some(&Value::String("Neo.ClientError.Cluster.NotALeader".into()))
+            ),
+            other => panic!("write BEGIN answered {other:?}"),
+        }
+        assert_eq!(backend.waits.load(Ordering::SeqCst), 0);
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::RESET,
+                fields: vec![],
+            }),
+        )
+        .await;
+        let _ = read_msg(&mut client).await;
+
+        // A read-mode BEGIN with the same bookmark waits.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::BEGIN,
+                fields: vec![Value::Map(BTreeMap::from([
+                    ("bookmarks".into(), bookmarks),
+                    ("mode".into(), Value::String("r".into())),
+                ]))],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        assert_eq!(backend.waits.load(Ordering::SeqCst), 1);
         drop(client);
         let _ = task.await.expect("session task panicked");
     }
