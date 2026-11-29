@@ -3935,6 +3935,12 @@ impl WriterSession {
             )));
         }
 
+        let dropped_language = self
+            .current
+            .manifest
+            .text_indexes
+            .iter()
+            .any(|d| d.name == name && d.effective_analyzer().is_language());
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         next.text_indexes.retain(|d| d.name != name);
         next.search_index_builds
@@ -3944,6 +3950,11 @@ impl WriterSession {
         });
         next.ssts
             .retain(|d| !(d.kind == SstKind::TextIndex && d.scope == name));
+        // 3.6 rv-search: the last language-analyzer index gone, the stamp
+        // returns to the 3.5.x format in this same commit.
+        if dropped_language {
+            crate::format::relax_after_language_index_drop(&mut next);
+        }
         let committed = self
             .manifest_store
             .commit(&self.fence, &self.current, next)

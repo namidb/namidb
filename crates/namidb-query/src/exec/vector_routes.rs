@@ -309,6 +309,14 @@ thread_local! {
     static THREAD_HYDRATE_CALLS: Cell<u64> = const { Cell::new(0) };
     static THREAD_HYDRATE_IDS: Cell<u64> = const { Cell::new(0) };
     static THREAD_TEXT_FALLBACKS: [Cell<u64>; 5] = const { [const { Cell::new(0) }; 5] };
+    static THREAD_INDEX_FETCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// One vector index search asked for `count` hits (its `k'`, before the
+/// merge truncates to `k`). Per thread only, for tests of the probe width.
+#[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
+pub(crate) fn record_index_fetch(count: usize) {
+    THREAD_INDEX_FETCH.with(|cell| cell.set(cell.get().saturating_add(count as u64)));
 }
 
 /// One filtered statement answered by `route` after `rounds` index probes.
@@ -407,6 +415,8 @@ pub struct ThreadRouteCounts {
     pub hydrate_calls: u64,
     /// Node ids those calls asked for.
     pub hydrate_ids: u64,
+    /// Hits vector index searches asked for (the sum of their `k'`).
+    pub index_fetch: u64,
 }
 
 impl ThreadRouteCounts {
@@ -424,6 +434,7 @@ impl ThreadRouteCounts {
             rounds: self.rounds - earlier.rounds,
             hydrate_calls: self.hydrate_calls - earlier.hydrate_calls,
             hydrate_ids: self.hydrate_ids - earlier.hydrate_ids,
+            index_fetch: self.index_fetch - earlier.index_fetch,
             ..Default::default()
         };
         for slot in 0..out.routes.len() {
@@ -442,6 +453,7 @@ pub fn thread_counts() -> ThreadRouteCounts {
         rounds: THREAD_ROUNDS.with(Cell::get),
         hydrate_calls: THREAD_HYDRATE_CALLS.with(Cell::get),
         hydrate_ids: THREAD_HYDRATE_IDS.with(Cell::get),
+        index_fetch: THREAD_INDEX_FETCH.with(Cell::get),
         ..Default::default()
     };
     THREAD_ROUTES.with(|cells| {

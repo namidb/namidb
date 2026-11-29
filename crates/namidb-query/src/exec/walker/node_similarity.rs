@@ -713,6 +713,10 @@ async fn pairwise(
     let mut out = Vec::new();
     for (x, &i) in eligible.iter().enumerate() {
         for &j in &eligible[x + 1..] {
+            // One tick per pair too: with `degreeCutoff: 0` empty sets
+            // intersect without a step, and a below-cutoff pair emits no
+            // row, so the deadline and cancel must not rely on either.
+            probe.tick()?;
             let common = sorted_intersection(&sets[i], &sets[j], &mut probe)?;
             let similarity = options.metric.score(common, sets[i].len(), sets[j].len());
             if similarity < options.cutoff {

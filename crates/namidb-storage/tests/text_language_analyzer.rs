@@ -276,3 +276,56 @@ async fn folded_and_stopword_indexes() {
     .await;
     assert_eq!(hits(&found), vec![ids[1]]);
 }
+
+/// Dropping the last language-analyzer index returns the namespace to the
+/// 3.5.x format in the same commit, so a rollback to 3.5.5 can serve it
+/// again; a folded index left behind does not hold the raise.
+#[tokio::test]
+async fn dropping_the_last_language_index_lowers_the_format_again() {
+    let (store, paths, mut writer, _ids) = namespace("drop-ns", TextAnalyzer::Spanish).await;
+    let folded = TextIndexDescriptor::with_analyzer(
+        "note_folded".into(),
+        "Note".into(),
+        vec!["body".into()],
+        TextAnalyzer::Folded,
+    );
+    writer.register_text_index(folded, false).await.unwrap();
+    let stamp = writer.current_manifest().storage_format.clone().unwrap();
+    assert_eq!(stamp.min_reader_version, 3);
+
+    writer.drop_text_index("doc_ft", false).await.unwrap();
+    let manifest = writer.current_manifest();
+    assert_eq!(namidb_storage::format::required_feature_format(manifest), 0);
+    let stamp = manifest.storage_format.clone().unwrap();
+    assert_eq!(
+        stamp.min_reader_version, STORAGE_FORMAT_VERSION,
+        "{stamp:?}"
+    );
+    assert_eq!(
+        stamp.min_writer_version, STORAGE_FORMAT_VERSION,
+        "{stamp:?}"
+    );
+    assert_eq!(stamp.version, STORAGE_FORMAT_VERSION, "{stamp:?}");
+    let json = head_json(&store, &paths, &writer).await;
+    assert_eq!(json["storage_format"]["min_reader_version"], 2);
+    assert_eq!(json["storage_format"]["min_writer_version"], 2);
+
+    // Later commits keep the base format, and the namespace still works.
+    writer
+        .upsert_node("Doc", NodeId::new(), &doc("Otro documento"))
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+    let stamp = writer.current_manifest().storage_format.clone().unwrap();
+    assert_eq!(stamp.min_reader_version, STORAGE_FORMAT_VERSION);
+
+    // A new language index raises it again.
+    let again = TextIndexDescriptor::with_analyzer(
+        "note_en".into(),
+        "Note".into(),
+        vec!["text".into()],
+        TextAnalyzer::English,
+    );
+    writer.register_text_index(again, false).await.unwrap();
+    let stamp = writer.current_manifest().storage_format.clone().unwrap();
+    assert_eq!(stamp.min_reader_version, 3);
+}

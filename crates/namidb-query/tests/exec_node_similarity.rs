@@ -390,3 +390,36 @@ async fn bounded_by_memory_and_deadline_and_validates_options() {
         );
     }
 }
+
+/// The pairwise form honours the deadline inside its pair loop even when
+/// no pair does any intersection work (every listed node isolated,
+/// `degreeCutoff: 0`) and no pair passes the cutoff (no row is emitted).
+#[tokio::test]
+async fn pairwise_form_of_isolated_nodes_stops_at_the_deadline() {
+    let w = writer("sim-isolated").await;
+    let count = 60_000;
+    let mut params = Params::new();
+    params.insert(
+        "nodes".into(),
+        RuntimeValue::List(
+            (0..count)
+                .map(|_| RuntimeValue::String(NodeId::new().to_string()))
+                .collect(),
+        ),
+    );
+    let cypher = "CALL algo.nodeSimilarity({edge_types: ['R'], nodes: $nodes, \
+                  degreeCutoff: 0, similarityCutoff: 0.5}) YIELD node1 RETURN count(*) AS n";
+    let budget = std::time::Duration::from_millis(1_500);
+    let started = std::time::Instant::now();
+    let result = run(&w, cypher, &params, None, Some(started + budget)).await;
+    let took = started.elapsed();
+    eprintln!("isolated pairwise: {took:?} {result:?}");
+    assert!(
+        matches!(result, Err(ExecError::Timeout)),
+        "{result:?} after {took:?}"
+    );
+    assert!(
+        took < budget + std::time::Duration::from_secs(3),
+        "the pair loop ran {took:?} past a {budget:?} deadline"
+    );
+}

@@ -1066,6 +1066,65 @@ mod indexed_sparse_filter {
         );
     }
 
+    /// The member-scored route has an absolute bound: a member set larger
+    /// than `NAMIDB_TEXT_FILTER_MEMBER_SCORE_MAX_IDS` (point lookups of whole
+    /// nodes) keeps the two-pass scan, with the same rows.
+    #[tokio::test]
+    async fn hybrid_filtered_bm25_member_score_is_bounded_by_its_id_cap() {
+        use namidb_query::exec::vector_routes::{thread_counts, TextFallback};
+        const MAX_IDS_ENV: &str = "NAMIDB_TEXT_FILTER_MEMBER_SCORE_MAX_IDS";
+        let cap = CapEnvGuard::with_selective(64, 1);
+        let mut docs = other_docs(16);
+        docs.extend([
+            ("eligible-a".into(), "acme".into(), "alpha a1 a2 a3".into()),
+            (
+                "eligible-b".into(),
+                "acme".into(),
+                "alpha b1 b2 b3 b4".into(),
+            ),
+            (
+                "eligible-c".into(),
+                "acme".into(),
+                "alpha c1 c2 c3 c4 c5".into(),
+            ),
+        ]);
+        let borrowed = borrowed_docs(&docs);
+        let (writer, _ids, _probe) = indexed_corpus("hybrid-ft-member-cap", &borrowed).await;
+        let cypher = "CALL search.hybrid({ label: 'Doc', query_text: 'alpha', \
+             text_property: 'body', k: 3, k_sparse: 3, \
+             filter: { rank: 7 } }) \
+             YIELD node, score RETURN node.title AS title, score";
+        let uncapped = run(&writer, cypher, vec![]).await;
+        cap.update(8);
+        // Three members, at most two scored by lookups: the scan answers.
+        std::env::set_var(MAX_IDS_ENV, "2");
+        let before = thread_counts();
+        let scanned = run(&writer, cypher, vec![]).await;
+        let took = thread_counts().since(&before);
+        std::env::remove_var(MAX_IDS_ENV);
+        assert_eq!(
+            took.text_fallback(TextFallback::MemberScored),
+            0,
+            "{took:?}"
+        );
+        assert_eq!(
+            took.text_fallback(TextFallback::CandidateCap),
+            1,
+            "{took:?}"
+        );
+        assert_eq!(titles(&scanned), titles(&uncapped));
+        // Under the bound (the default) the members are scored.
+        let before = thread_counts();
+        let scored = run(&writer, cypher, vec![]).await;
+        let took = thread_counts().since(&before);
+        assert_eq!(
+            took.text_fallback(TextFallback::MemberScored),
+            1,
+            "{took:?}"
+        );
+        assert_eq!(titles(&scored), titles(&uncapped));
+    }
+
     /// Native filter-group serving: with `tenant` schema-indexed, the FT4
     /// segments advertise the property and the coordinator applies the
     /// equality at the postings level — one probe finds what the residual
