@@ -3773,6 +3773,7 @@ fn render_bolt_timeouts(out: &mut String) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 // 3.6 c-plan
