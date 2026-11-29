@@ -538,6 +538,32 @@ async fn copy_snapshot_pinned(
                 .await
                 .map_err(Error::ObjectStore)?;
         }
+        // 3.6 gate (FMT-8): resumable index builds of the replaced lineage.
+        // Their checkpoints name basis versions of the OLD manifest chain,
+        // which the restored chain renumbers from v0; a resume could
+        // otherwise install chunks built from the old data. Drop every
+        // `build/` object and every `manifest/pins/build-*.json` lease.
+        let mut stale_builds = Vec::new();
+        let mut bs = dst_store.list(Some(&dst_paths.build_dir()));
+        while let Some(meta) = bs.try_next().await.map_err(Error::ObjectStore)? {
+            stale_builds.push(meta.location);
+        }
+        let mut ps = dst_store.list(Some(&dst_paths.pins_dir()));
+        while let Some(meta) = ps.try_next().await.map_err(Error::ObjectStore)? {
+            if meta
+                .location
+                .filename()
+                .is_some_and(|name| name.starts_with(crate::paths::BUILD_PIN_PREFIX))
+            {
+                stale_builds.push(meta.location);
+            }
+        }
+        for loc in stale_builds {
+            match dst_store.delete(&loc).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(Error::ObjectStore(e)),
+            }
+        }
     }
     let pointer = ManifestPointer {
         version: 0,
