@@ -104,10 +104,17 @@ pub use pipeline::{
 };
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
 mod edge_rows;
+// 3.6 cf-edges: parallel types of a batch and the rewritten-bytes caps.
+mod parallel_staging;
+pub use parallel_staging::{
+    parallel_staging_stats, PARALLEL_MAX_BATCH_STAGED_BYTES_ENV, PARALLEL_STAGED_PER_REQUEST_ENV,
+    PARALLEL_TYPES_FROM_FOLD_ENV,
+};
 pub use edge_rows::{
     edge_row_batch_enabled, edge_row_global_stats, edge_row_settle_stats, EdgeRowPreload,
     EdgeRowStats, EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV, SETTLE_DROP_BATCH_ENV,
 };
+pub use edge_rows::{edge_row_byte_bound_stats, EDGE_ROW_SCOPE_MAX_BYTES_ENV};
 pub use pipeline::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
@@ -347,6 +354,9 @@ pub struct WriterSession {
     /// [`crate::parallel_edges::max_staged_bytes`]; recounted from the
     /// surviving payloads whenever the batch is truncated.
     pending_parallel_bytes: usize,
+    /// 3.6 cf-edges (PE-5): the part of [`Self::pending_parallel_bytes`] the
+    /// current request staged (see `parallel_staging`).
+    request_parallel_bytes: usize,
     /// 3.6 c-edges: decoded relationship rows of the open write-operator
     /// scope (see `edge_rows`).
     edge_rows: edge_rows::EdgeRowCache,
@@ -1225,6 +1235,7 @@ impl WriterSession {
             pending_node_mutations: false,
             pending_parallel_types: std::collections::BTreeSet::new(),
             pending_parallel_bytes: 0,
+            request_parallel_bytes: 0,
             edge_rows: Default::default(),
             adjacency_cache,
             node_cache,
@@ -1954,6 +1965,7 @@ impl WriterSession {
         // a request that failed; they are never staged.
         self.abandon_unfinished_edge_rows();
         self.unique_index.begin_request();
+        self.reset_request_parallel_bytes();
         StageMark {
             records: self.pending.records.len(),
             payloads: self.pending_payloads.len(),
@@ -1967,6 +1979,7 @@ impl WriterSession {
     /// still restores committed state.
     pub fn commit_staged_request(&mut self) {
         self.unique_index.merge_request();
+        self.reset_request_parallel_bytes();
     }
 
     /// Roll back everything staged since `mark`, leaving earlier requests'
@@ -2002,6 +2015,7 @@ impl WriterSession {
         // 3.6 review: the rolled-back rows' parallel types must not reach
         // the next commit's manifest (format stamp, fast-path reroute).
         self.recount_parallel_staging(true);
+        self.reset_request_parallel_bytes();
     }
 
     /// Recompute [`Self::pending_parallel_bytes`] (and, with `retype`,
@@ -2042,7 +2056,13 @@ impl WriterSession {
         // earlier 3.6 behaviour); the byte count is always recomputed.
         if retype && !std::env::var("NAMIDB_ROLLBACK_PARALLEL_TYPES").is_ok_and(|v| v.trim() == "0")
         {
-            self.pending_parallel_types = types;
+            // 3.6 cf-edges (PE-6): from the batch's last-write-wins fold, so
+            // a pair made parallel and deleted again flags nothing.
+            self.pending_parallel_types = if parallel_staging::from_fold() {
+                self.staged_parallel_types()
+            } else {
+                types
+            };
         }
     }
 
@@ -2260,6 +2280,7 @@ impl WriterSession {
         self.pending_node_mutations = false;
         self.pending_parallel_types.clear();
         self.pending_parallel_bytes = 0;
+        self.reset_request_parallel_bytes();
         // The unique-value index journals the pre-batch tuple for every
         // touched node. Restore those entries instead of dropping the whole
         // committed index: a timeout after a large write must not make the
@@ -2679,18 +2700,12 @@ impl WriterSession {
                         payload.len()
                     )));
                 }
-                let staged_cap = crate::parallel_edges::max_staged_bytes();
-                let staged = self.pending_parallel_bytes.saturating_add(payload.len());
-                if staged > staged_cap {
-                    return Err(Error::precondition(format!(
-                        "this transaction rewrote {staged} bytes of parallel `{edge_type}` \
-                         relationship rows, over NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES=\
-                         {staged_cap}; split it into smaller transactions"
-                    )));
-                }
+                // 3.6 cf-edges (PE-5): charged to the request that staged it.
+                let len = payload.len();
+                self.admit_parallel_bytes(edge_type, len)?;
                 self.pending_parallel_types.insert(edge_type.to_string());
                 let lsn = self.stage_edge_payload(edge_type.to_string(), src, dst, payload)?;
-                self.pending_parallel_bytes = staged;
+                self.note_parallel_bytes(len);
                 Ok(lsn)
             }
         }

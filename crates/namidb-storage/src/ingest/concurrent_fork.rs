@@ -146,6 +146,7 @@ impl WriterSession {
             pending_parallel_types: self.pending_parallel_types.clone(),
             // The fork's own rewrites count against its own cap.
             pending_parallel_bytes: 0,
+            request_parallel_bytes: 0,
             edge_rows: Default::default(),
             open_report: self.open_report,
             // The fork never claims: it never commits (poisoned) and its
@@ -466,8 +467,8 @@ impl WriterSession {
                     // against this batch's staged-bytes cap too.
                     if crate::parallel_edges::is_parallel_properties(&record.properties) {
                         if let Some((_, _, MemOp::Upsert(payload))) = self.pending_payloads.last() {
-                            self.pending_parallel_bytes =
-                                self.pending_parallel_bytes.saturating_add(payload.len());
+                            let len = payload.len();
+                            self.note_parallel_bytes(len);
                         }
                     }
                 }

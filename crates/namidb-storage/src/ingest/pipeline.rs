@@ -895,7 +895,9 @@ impl WriterSession {
                 fence: self.fence,
                 base: self.current.clone(),
                 label_dict: self.label_dict.clone(),
-                parallel_types: self.pending_parallel_types.clone(),
+                // 3.6 cf-edges (PE-1/PE-6): the types whose final staged row
+                // is parallel (flagged in the manifest already or not).
+                parallel_types: self.commit_parallel_types(),
                 seq,
                 last_lsn,
                 segment,
@@ -974,12 +976,12 @@ impl WriterSession {
         self.current = new_current;
         self.next_wal_seq = committed_seq.saturating_add(1);
         // 3.6 fedge: the committed manifest now flags the batch's parallel
-        // edge types (the flag is sticky); rows staged after a seal keep
-        // theirs pending until their own commit.
-        {
-            let manifest = &self.current.manifest;
-            self.pending_parallel_types
-                .retain(|edge_type| !manifest.has_parallel_edges(edge_type));
+        // edge types; rows staged after a seal keep theirs pending until
+        // their own commit. 3.6 cf-edges (PE-1): even when the manifest
+        // already flags the type, so that commit advances its `last_seq`.
+        self.retype_after_commit();
+        if self.pending_payloads.is_empty() {
+            self.reset_request_parallel_bytes();
         }
         // 3.6 review: only the rows staged after the seal still count
         // against the batch's parallel-row byte cap.
@@ -1065,6 +1067,7 @@ impl WriterSession {
         self.pending_node_mutations = false;
         self.pending_parallel_types.clear();
         self.pending_parallel_bytes = 0;
+        self.reset_request_parallel_bytes();
         self.unique_index.rollback_all();
         self.pending_types.rollback_to(0);
     }
@@ -1202,6 +1205,7 @@ impl WriterSession {
         // 3.6 review: types only the dropped rows wrote parallel rows for
         // must not reach the next commit (the sealed prefix keeps its own).
         self.recount_parallel_staging(true);
+        self.reset_request_parallel_bytes();
         Some(discarded)
     }
 
