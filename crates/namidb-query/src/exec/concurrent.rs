@@ -224,23 +224,45 @@ pub enum ConcurrentRun {
         set: namidb_storage::ConcurrentWriteSet,
     },
     /// The fork cannot decide this statement: run it pessimistically.
+    /// `reason` is `"error"`, `"timeout"`, `"memory"` or what the fork
+    /// reported it could not describe.
     Fallback { reason: String },
-    /// A failure the pessimistic path would meet too (timeout, cancel,
-    /// memory): answer it. Nothing was staged on the writer.
+    /// A failure the pessimistic path would meet too (a cancel, the
+    /// statement's own memory cap): answer it. Nothing was staged on the
+    /// writer.
     Failed {
         error: ExecError,
         progress: WriteProgress,
     },
 }
 
-/// Whether an error from a fork is final. Others (a constraint violation, a
-/// runtime error) are decided by the pessimistic re-run, against the latest
-/// state.
-fn is_final(error: &ExecError) -> bool {
-    matches!(
-        error,
-        ExecError::Timeout | ExecError::Cancelled | ExecError::MemoryLimit(_)
-    )
+/// What a failed fork attempt means for the statement.
+///
+/// Only a cancel, and a stop by the statement's own memory cap, are final:
+/// the writer would meet them too. A timeout of the optimistic attempt (its
+/// deadline is a share of the statement's, spent before the writer was
+/// held) and a stop by the shared pool or the process ceiling (other
+/// statements, other forks among them, hold that memory) are decided by the
+/// pessimistic run, which gets a fresh deadline and budget and runs alone
+/// under the writer, as in 3.5.5. Other errors (a constraint, a runtime
+/// error) are decided by the pessimistic run too, against the latest state.
+/// `NAMIDB_CONCURRENT_WRITES_FINAL_LIMITS=1` makes every timeout and memory
+/// stop final again (the earlier 3.6 behaviour).
+fn fork_failure_reason(error: &ExecError) -> Option<&'static str> {
+    use super::memory::QueryMemoryScope;
+    let legacy = std::env::var("NAMIDB_CONCURRENT_WRITES_FINAL_LIMITS")
+        .is_ok_and(|value| value.trim() == "1");
+    match error {
+        ExecError::Cancelled => None,
+        ExecError::Timeout if legacy => None,
+        ExecError::Timeout => Some("timeout"),
+        ExecError::MemoryLimit(_) if legacy => None,
+        ExecError::MemoryLimit(exceeded) => match exceeded.scope {
+            QueryMemoryScope::Query => None,
+            QueryMemoryScope::Shared | QueryMemoryScope::Process => Some("memory"),
+        },
+        _ => Some("error"),
+    }
 }
 
 /// Run `plan` against `fork` (from [`WriterSession::fork_for_concurrent_write`])
@@ -259,11 +281,11 @@ pub async fn run_in_fork(
             if let Some(reason) = fork.concurrent_unsupported() {
                 return ConcurrentRun::Fallback { reason };
             }
-            if is_final(&error) {
-                return ConcurrentRun::Failed { error, progress };
-            }
-            return ConcurrentRun::Fallback {
-                reason: "error".into(),
+            return match fork_failure_reason(&error) {
+                None => ConcurrentRun::Failed { error, progress },
+                Some(reason) => ConcurrentRun::Fallback {
+                    reason: reason.into(),
+                },
             };
         }
     };

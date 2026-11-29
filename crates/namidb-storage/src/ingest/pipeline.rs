@@ -1097,6 +1097,9 @@ impl WriterSession {
         // Restores the layer staged after the seal; the sealed layer stays.
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(records);
+        // The sealed batch carries its own parallel types; keep pending only
+        // those a surviving row still writes.
+        self.retain_surviving_parallel_types();
         Some(discarded)
     }
 

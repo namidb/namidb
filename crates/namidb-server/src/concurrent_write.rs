@@ -15,7 +15,10 @@
 //!    then commits exactly as any statement (group commit or inline).
 //!
 //! A conflict re-runs the statement on a new fork (`NAMIDB_WRITE_CONFLICT_RETRIES`,
-//! default 2) and then runs it the 3.5.5 way, holding the writer. So do DDL,
+//! default 2) and then runs it the 3.5.5 way, holding the writer. So does a
+//! statement whose optimistic attempts used up their share of the deadline
+//! (`NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT`, default 50) or that the shared
+//! memory pool or the process ceiling stopped on a fork. So do DDL,
 //! explicit transactions, plans outside the whitelist in
 //! [`namidb_query::exec::concurrent`], statements that would need a label
 //! scan to populate an index, and anything a fork reports it cannot
@@ -59,6 +62,35 @@ pub(crate) fn conflict_retries() -> usize {
     env_usize("NAMIDB_WRITE_CONFLICT_RETRIES", 2)
 }
 
+/// `NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT`: the share (percent, 1..=100,
+/// default 50) of a statement's write timeout its optimistic attempts may
+/// spend together. When it runs out the statement runs the pessimistic way
+/// with a fresh write timeout, as in 3.5.5, so a statement 3.5.5 commits is
+/// never failed by time spent on forks. The worst case is this share on top
+/// of the write timeout (see [`optimistic_ceiling`]).
+pub(crate) fn deadline_pct() -> u32 {
+    (env_usize("NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT", 50).clamp(1, 100)) as u32
+}
+
+/// The deadline of the optimistic phase for a statement whose write
+/// deadline is `deadline`: [`deadline_pct`] of the time left.
+fn optimistic_deadline(deadline: Option<Instant>) -> Option<Instant> {
+    let deadline = deadline?;
+    let now = Instant::now();
+    let left = deadline.saturating_duration_since(now);
+    Some(now + left.mul_f64(f64::from(deadline_pct()) / 100.0))
+}
+
+/// The longest a write with timeout `write_timeout` can take before its
+/// pessimistic run starts: the optimistic share on top of it (zero when
+/// concurrent writes are off). The derived HTTP request ceiling covers it.
+pub(crate) fn optimistic_ceiling(write_timeout: std::time::Duration) -> std::time::Duration {
+    if !enabled() || max_in_flight() == 0 {
+        return std::time::Duration::ZERO;
+    }
+    write_timeout.mul_f64(f64::from(deadline_pct()) / 100.0)
+}
+
 // ─── Counters ────────────────────────────────────────────────────────────
 
 static RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -87,10 +119,15 @@ pub(crate) enum Fallback {
     Budget,
     /// Every retry conflicted.
     Retries,
+    /// The optimistic share of the deadline ran out (in a fork, or too
+    /// little was left for a retry).
+    Timeout,
+    /// The shared memory pool or the process ceiling stopped the fork.
+    Memory,
 }
 
 impl Fallback {
-    pub(crate) const ALL: [Fallback; 7] = [
+    pub(crate) const ALL: [Fallback; 9] = [
         Fallback::Plan,
         Fallback::IndexScan,
         Fallback::Admission,
@@ -98,6 +135,8 @@ impl Fallback {
         Fallback::Error,
         Fallback::Budget,
         Fallback::Retries,
+        Fallback::Timeout,
+        Fallback::Memory,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -109,11 +148,15 @@ impl Fallback {
             Fallback::Error => "error",
             Fallback::Budget => "budget",
             Fallback::Retries => "retries",
+            Fallback::Timeout => "timeout",
+            Fallback::Memory => "memory",
         }
     }
 }
 
-static FALLBACKS: [AtomicU64; 7] = [
+static FALLBACKS: [AtomicU64; 9] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -225,8 +268,10 @@ pub(crate) enum Prephase {
     },
     /// The writer could not be retaken in time. Nothing was staged.
     Busy,
-    /// The statement failed in a way the writer would too (timeout, cancel,
-    /// memory). Nothing was staged.
+    /// The statement failed in a way the writer would too (a cancel, its
+    /// own memory cap). Nothing was staged. A timeout of the optimistic
+    /// share, or a stop by the shared pool or the process ceiling, is not
+    /// this: the statement runs on the writer instead.
     Failed {
         error: ExecError,
         progress: WriteProgress,
@@ -242,7 +287,10 @@ fn cancel_raised() -> bool {
 /// and hands back the plan and parameters with the outcome. `relock` retakes
 /// the writer (bounded; `None` when it timed out or the namespace was
 /// retired); `new_budget` makes a fresh statement memory budget, one per
-/// attempt so a re-run is not charged for the one before.
+/// attempt so a re-run is not charged for the one before. `deadline` is the
+/// statement's write deadline: the optimistic attempts together get
+/// [`deadline_pct`] of it, and the caller gives the pessimistic run a fresh
+/// one.
 pub(crate) async fn prepare<R, F>(
     writer: OwnedMutexGuard<WriterSession>,
     plan: LogicalPlan,
@@ -287,6 +335,9 @@ where
         .map(str::to_string)
         .collect();
     let retries = conflict_retries();
+    // The optimistic attempts share a part of the deadline; the pessimistic
+    // run gets a fresh one from the caller.
+    let deadline = optimistic_deadline(deadline);
     let mut writer = writer;
     let mut plan = plan;
     let mut params = params;
@@ -308,6 +359,7 @@ where
         let pin = snapshot.pin_version(writer.manifest_version());
         drop(writer);
         let budget = new_budget();
+        let started = Instant::now();
         let (returned_plan, returned_params, run) = {
             let _in_flight = InFlight::enter();
             crate::statement::run_write_off_runtime({
@@ -324,6 +376,7 @@ where
             .await
         };
         drop(pin);
+        let took = started.elapsed();
         plan = returned_plan;
         params = returned_params;
         let (outcome, set) = match run {
@@ -340,10 +393,11 @@ where
                 );
             }
             ConcurrentRun::Fallback { reason } => {
-                let reason = if reason == "error" {
-                    Fallback::Error
-                } else {
-                    Fallback::Unsupported
+                let reason = match reason.as_str() {
+                    "error" => Fallback::Error,
+                    "timeout" => Fallback::Timeout,
+                    "memory" => Fallback::Memory,
+                    _ => Fallback::Unsupported,
                 };
                 match relock().await {
                     Some(held) => writer = held,
@@ -391,6 +445,11 @@ where
                 drop(set);
                 if attempt >= retries {
                     break Fallback::Retries;
+                }
+                // A retry that cannot finish in the optimistic share left
+                // would only spend it: run on the writer now.
+                if deadline.is_some_and(|deadline| Instant::now() + took >= deadline) {
+                    break Fallback::Timeout;
                 }
                 attempt += 1;
                 RETRIES.fetch_add(1, Ordering::Relaxed);
@@ -737,6 +796,172 @@ mod tests {
             after.conflicts,
             after.fallbacks,
         );
+    }
+
+    const UNWIND_MERGE: &str = "UNWIND $keys AS key MERGE (i:Item {k: key}) \
+                                ON CREATE SET i.n = 1 ON MATCH SET i.n = i.n + 1";
+
+    fn unwind_keys(count: usize) -> Params {
+        let mut params = Params::new();
+        let keys = (0..count)
+            .map(|i| RuntimeValue::String(format!("u{i}")))
+            .collect();
+        params.insert("keys".into(), RuntimeValue::List(keys));
+        params
+    }
+
+    /// Stage what `prepare` handed back (the pessimistic run gets its own
+    /// fresh deadline, as the server callers give it) and commit.
+    async fn finish(prephase: Prephase, plan: &LogicalPlan, params: &Params) {
+        let Prephase::Locked {
+            mut writer,
+            prepared,
+            budget,
+        } = prephase
+        else {
+            panic!(
+                "the statement must reach the writer, got {}",
+                match prephase {
+                    Prephase::Busy => "busy".to_string(),
+                    Prephase::Failed { error, .. } => format!("failed: {error}"),
+                    Prephase::Locked { .. } => unreachable!(),
+                }
+            );
+        };
+        drop(budget);
+        query::stage_write_prepared(prepared, plan, &mut writer, params, None)
+            .await
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+    }
+
+    /// FMW-1: a timeout raised in an optimistic attempt (here its deadline
+    /// had already passed) is not the statement's answer: the writer runs it
+    /// with its own fresh deadline, as 3.5.5 did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_optimistic_timeout_runs_the_statement_on_the_writer() {
+        if !enabled() {
+            return;
+        }
+        let writer = open(Arc::new(InMemory::new()), "fmw-opt-timeout").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let params = unwind_keys(400);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        let (prephase, plan, params) = prepare(
+            held,
+            plan,
+            params,
+            Some(Instant::now()),
+            &snapshot,
+            || None,
+            || {
+                let writer = Arc::clone(&writer);
+                async move { Some(writer.lock_owned().await) }
+            },
+        )
+        .await;
+        finish(prephase, &plan, &params).await;
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 401);
+    }
+
+    /// FMW-1: a retry after a conflict must not inherit a deadline the
+    /// first attempt (and the relock) already spent: the statement still
+    /// commits, on the writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_after_a_conflict_does_not_time_out_on_a_spent_deadline() {
+        if !enabled() {
+            return;
+        }
+        let writer = open(Arc::new(InMemory::new()), "fmw-retry-deadline").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let conflicting = plan_for(&writer, MERGE_INC);
+        let params = unwind_keys(400);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let relocks = Arc::new(AtomicU64::new(0));
+        let (prephase, plan, params) = prepare(
+            held,
+            plan,
+            params,
+            Some(deadline),
+            &snapshot,
+            || None,
+            || {
+                let writer = Arc::clone(&writer);
+                let relocks = Arc::clone(&relocks);
+                let conflicting = conflicting.clone();
+                async move {
+                    let mut held = writer.lock_owned().await;
+                    if relocks.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Another client commits one of the statement's keys
+                        // while it ran on its fork, and the writer queue
+                        // eats the rest of the deadline.
+                        let mut params = Params::new();
+                        params.insert("k".into(), RuntimeValue::String("u7".into()));
+                        namidb_query::execute_write(&conflicting, &mut held, &params)
+                            .await
+                            .unwrap();
+                        tokio::time::sleep_until(
+                            (deadline + std::time::Duration::from_millis(20)).into(),
+                        )
+                        .await;
+                    }
+                    Some(held)
+                }
+            },
+        )
+        .await;
+        finish(prephase, &plan, &params).await;
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 401);
+        assert_eq!(items["u7"], 2, "the conflicting MERGE and the statement's");
+        assert_eq!(items["u8"], 1);
+    }
+
+    /// FMW-2: a fork stopped by the shared pool (other statements hold it)
+    /// is not the statement's answer: the writer runs it alone with a fresh
+    /// budget, as 3.5.5 did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_pool_stop_in_a_fork_runs_the_statement_on_the_writer() {
+        if !enabled() {
+            return;
+        }
+        let writer = open(Arc::new(InMemory::new()), "fmw-opt-pool").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let params = unwind_keys(400);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        // The first budget (the fork's) draws from a pool other statements
+        // have exhausted; the later ones find room.
+        let budgets = AtomicU64::new(0);
+        let exhausted = Arc::new(namidb_query::QueryMemoryPool::new(0));
+        let (prephase, plan, params) = prepare(
+            held,
+            plan,
+            params,
+            None,
+            &snapshot,
+            || {
+                (budgets.fetch_add(1, Ordering::SeqCst) == 0).then(|| {
+                    Arc::new(QueryMemoryBudget::new(usize::MAX).with_pool(Arc::clone(&exhausted)))
+                })
+            },
+            || {
+                let writer = Arc::clone(&writer);
+                async move { Some(writer.lock_owned().await) }
+            },
+        )
+        .await;
+        assert!(exhausted.rejections() > 0, "the fork never met the pool");
+        finish(prephase, &plan, &params).await;
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 401);
     }
 
     #[test]
