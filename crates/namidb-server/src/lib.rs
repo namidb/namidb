@@ -27,6 +27,8 @@ pub mod metrics;
 pub mod panic_log;
 pub mod recovery;
 pub mod registry;
+#[cfg(test)]
+mod rv_commit_tests;
 pub mod shared;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
 // on disconnect, per-request timeouts, inline group commit, trivial reads,
@@ -3535,12 +3537,30 @@ impl GroupCommit {
             .lock()
             .expect("group commit waiters lock poisoned");
         let mut lost: Option<SharedCommitError> = None;
+        let mut failed: Option<SharedCommitError> = None;
         let mut keep = Vec::new();
         let mut acked = 0u64;
         for waiter in waiters.drain(..) {
             // 3.6 fw1: a drop only removes rows above its floor (a discard
             // with a batch in flight keeps the sealed rows).
             if writer.rows_dropped_since(waiter.dropped_batches, waiter.lsn) {
+                // rv-commit CP-1: rows of a failed in-flight commit that some
+                // other path (a DDL, a maintenance install, a reopen) settled
+                // get that commit's error, as the committer would have sent:
+                // its outcome may be unknown, so "rolled back" would be a lie.
+                if let Some(error) =
+                    writer.dropped_by_failed_commit(waiter.dropped_batches, waiter.lsn)
+                {
+                    let shared = failed
+                        .get_or_insert_with(|| {
+                            SharedCommitError(Arc::new(namidb_query::exec::ExecError::Storage(
+                                error,
+                            )))
+                        })
+                        .clone();
+                    let _ = waiter.tx.send(Err(shared));
+                    continue;
+                }
                 let error = lost
                     .get_or_insert_with(|| {
                         SharedCommitError(Arc::new(namidb_query::exec::ExecError::Runtime(
@@ -3592,7 +3612,14 @@ pub(crate) async fn commit_group_locked(
     namespace: &str,
 ) -> Result<(), SharedCommitError> {
     // Waiters whose rows a reopen or a discard dropped, or that some path
-    // committed without settling, are answered before anything else.
+    // committed without settling, are answered before anything else. A
+    // path that installed the in-flight batch (a DDL or maintenance install
+    // that then changed nothing) may not have republished: republish first,
+    // so an acknowledged write is visible to the next read (RFC-021,
+    // rv-commit CP-2), as `seal_group_locked` does.
+    if snapshot.manifest_version() != writer.manifest_version() {
+        snapshot.store(writer.owned_snapshot());
+    }
     group.settle(writer);
     // 3.6 fw1: a batch the committer sealed is installed (and its waiters
     // answered) before this holder touches the staged batch.
@@ -5311,6 +5338,9 @@ async fn run_write_section(
             &state.namespace,
         )
         .await;
+        // rv-commit CP-5: other requests' inline group commit is not charged
+        // to this statement's write timeout.
+        let deadline = statement::deadline_after(write_timeout);
         // RFC-034 group commit: stage inside a request scope and let the
         // namespace committer make the whole group durable with ONE
         // commit. The waiter registers while still holding the lock so
@@ -7631,6 +7661,9 @@ async fn run_write_section_multi(
             &ns_state.namespace,
         )
         .await;
+        // rv-commit CP-5: other requests' inline group commit is not charged
+        // to this statement's write timeout.
+        let deadline = statement::deadline_after(write_timeout);
         // RFC-034 grouped write, multi-tenant flavour: stage inside a
         // request scope, register under the lock, and let this
         // namespace's committer (spawned by the registry, cancelled on
