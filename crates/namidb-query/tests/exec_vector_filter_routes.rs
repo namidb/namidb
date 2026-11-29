@@ -492,6 +492,37 @@ async fn an_int8_descriptor_on_an_exact_base_is_not_rescored() {
     }
 }
 
+/// Skipping the int8 re-score saves only the hydration: the index is still
+/// asked for the 3.5.5 pool of `4k` hits at every `k` (a `k > 16` asked for
+/// `k` probed a quarter of the rows 3.5.5 probed), unfiltered and filtered.
+#[tokio::test]
+async fn a_skipped_int8_rescore_keeps_the_probe_width() {
+    let mut rng = Rng(36_015);
+    let (writer, _model) = corpus("v2-int8-width", 3_000, VectorQuantization::Int8, &mut rng).await;
+    let snapshot = writer.snapshot();
+    for k in [10usize, 100, 400] {
+        let mut params = Params::new();
+        params.insert("v".into(), RuntimeValue::Vector(rng.embedding()));
+        let cypher = format!(
+            "CALL search.vector({{label: '{LABEL}', property: 'embedding', query: $v, k: {k}}}) \
+             YIELD node, score RETURN node, score"
+        );
+        routes::set_switches_for_tests(Some(routes::ALL_ON));
+        let before = routes::thread_counts();
+        let skipped = run(&snapshot, &cypher, &params).await;
+        let on = routes::thread_counts().since(&before);
+        routes::set_switches_for_tests(Some(routes::all_but(&[Switch::SkipExactRescore])));
+        let before = routes::thread_counts();
+        let rescored = run(&snapshot, &cypher, &params).await;
+        let off = routes::thread_counts().since(&before);
+        routes::set_switches_for_tests(None);
+        assert_same(&format!("k={k}"), &skipped, &rescored);
+        assert_eq!(off.index_fetch, 4 * k as u64, "k={k}: {off:?}");
+        assert_eq!(on.index_fetch, off.index_fetch, "k={k}: {on:?}");
+        assert_eq!(on.hydrate_ids, k as u64, "k={k}: {on:?}");
+    }
+}
+
 #[tokio::test]
 async fn filtered_hybrid_fuses_the_same_legs_on_every_route() {
     let mut rng = Rng(36_006);
