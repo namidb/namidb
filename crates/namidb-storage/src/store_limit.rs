@@ -196,6 +196,14 @@ impl StoreLimits {
             STATS.requests[class.index()].fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
+        if in_commit_zone() {
+            // rv-commit CP-4: the WAL-PUT-to-pointer-CAS zone of a commit
+            // takes no permit, so it neither queues behind flush and
+            // compaction uploads nor stops part way at a statement's
+            // deadline, cancel or memory limit.
+            STATS.requests[class.index()].fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
         STATS.requests[class.index()].fetch_add(1, Ordering::Relaxed);
         if let Ok(permit) = semaphore.clone().try_acquire_owned() {
             return Ok(Some(ClassPermit::new(class, permit)));
@@ -239,6 +247,37 @@ impl StoreLimits {
                 () = tokio::time::sleep(tick) => {}
             }
         }
+    }
+}
+
+tokio::task_local! {
+    static COMMIT_ZONE: ();
+}
+
+/// Environment variable: `0` makes the requests of a commit's durable zone
+/// take permits like any other request (3.6 before rv-commit CP-4).
+pub const STORE_COMMIT_BYPASS_ENV: &str = "NAMIDB_STORE_COMMIT_BYPASS";
+
+fn commit_bypass_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(STORE_COMMIT_BYPASS_ENV))
+}
+
+fn in_commit_zone() -> bool {
+    COMMIT_ZONE.try_with(|_| ()).is_ok()
+}
+
+/// Run a commit's durable zone (WAL PUT, manifest body PUT, pointer CAS and
+/// the CAS-failure resolution) without the limiter: none of its requests
+/// waits for a permit, so a statement's deadline, cancel or memory limit
+/// can never stop it between the WAL PUT and the pointer CAS (the zone must
+/// reach a definite outcome). Its requests are bounded by the namespaces
+/// committing at once, as small puts already were.
+pub async fn commit_zone<F: std::future::Future>(fut: F) -> F::Output {
+    if commit_bypass_enabled() {
+        COMMIT_ZONE.scope((), fut).await
+    } else {
+        fut.await
     }
 }
 

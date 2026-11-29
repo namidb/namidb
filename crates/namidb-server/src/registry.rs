@@ -1221,18 +1221,22 @@ impl NamespaceState {
                 self.cancel_and_abort_maintenance().await;
                 {
                     let mut writer = self.writer.lock().await;
+                    // Waiters already durable are answered first, whether
+                    // or not a batch is still in flight: a DDL, a flush or a
+                    // maintenance install may have installed the batch the
+                    // aborted committer sealed without acknowledging it
+                    // (rv-commit CP-7).
+                    if let Some(group) = &self.group_commit {
+                        if self.snapshot.manifest_version() != writer.manifest_version() {
+                            self.snapshot.store(writer.owned_snapshot());
+                        }
+                        group.settle(&writer);
+                    }
                     // 3.6 fw1: an aborted committer may have left a sealed
                     // batch in flight. Let it reach its definite outcome
                     // and answer its waiters before the next incarnation
                     // claims the namespace.
                     if writer.in_flight_last_lsn().is_some() {
-                        // Waiters already durable are answered first.
-                        if let Some(group) = &self.group_commit {
-                            if self.snapshot.manifest_version() != writer.manifest_version() {
-                                self.snapshot.store(writer.owned_snapshot());
-                            }
-                            group.settle(&writer);
-                        }
                         let installed = writer.settle_in_flight().await;
                         if let Some(group) = &self.group_commit {
                             match installed {

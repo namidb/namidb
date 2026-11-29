@@ -392,6 +392,14 @@ pub(crate) async fn commit_group_if_due(
     if !group_commit_inline() {
         return;
     }
+    // rv-commit CP-5: a sealed batch in flight belongs to the pipelined
+    // committer, which seals everything staged meanwhile as soon as it
+    // installs. Waiting for its I/O here, under the writer lock, would
+    // serialize stagers behind the commit again and spend this statement's
+    // write timeout on other requests' commits.
+    if group_commit_inline_skips_in_flight() && writer.in_flight_last_lsn().is_some() {
+        return;
+    }
     match group.oldest_waiter_age() {
         Some(age) if age >= group.window => {}
         _ => return,
@@ -405,6 +413,13 @@ pub(crate) async fn commit_group_if_due(
         namespace,
     ))
     .await;
+}
+
+/// `NAMIDB_GROUP_COMMIT_INLINE_SKIP_IN_FLIGHT` (default on; `0` = the
+/// inline group commit also waits for a pipelined batch in flight).
+fn group_commit_inline_skips_in_flight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cached_knob(&ON, "NAMIDB_GROUP_COMMIT_INLINE_SKIP_IN_FLIGHT")
 }
 
 // ─── Trivial reads ───────────────────────────────────────────────────────
