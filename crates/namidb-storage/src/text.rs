@@ -83,7 +83,70 @@ pub enum TextAnalyzer {
     English,
     /// [`TextAnalyzer::English`] that also drops English stop words.
     EnglishStopwords,
+    /// [`TextAnalyzer::SpanishStopwords`] that keeps a position gap where a
+    /// stop word was dropped (see [`POSITION_GAP`]), so a quoted phrase never
+    /// matches across a removed stop word. What `stopwords: true` creates
+    /// since 3.6 (`NAMIDB_TEXT_STOPWORD_GAPS=0` creates the variant without
+    /// gaps); an index built with the gapless variant keeps it.
+    SpanishStopwordGaps,
+    /// [`TextAnalyzer::EnglishStopwords`] with position gaps, like
+    /// [`TextAnalyzer::SpanishStopwordGaps`].
+    EnglishStopwordGaps,
 }
+
+/// The token a stop-word analyzer with position gaps emits in place of a
+/// dropped stop word. No analyzer can produce it from text (it is a
+/// private-use character, neither alphanumeric nor a combining mark), so it
+/// never equals a real term, never starts with a typed prefix, and a query
+/// can only carry it inside a quoted phrase, between two real tokens. It is
+/// indexed like any token (its postings hold the gap positions), counts in
+/// the document length like the dropped word did before stop-word removal
+/// existed, and scores nothing ([`bm25_term_idf`]).
+pub const POSITION_GAP: &str = "\u{E000}";
+
+/// `true` for [`POSITION_GAP`].
+pub fn is_position_gap(term: &str) -> bool {
+    term == POSITION_GAP
+}
+
+/// `NAMIDB_TEXT_STOPWORD_GAPS=0` (also false/off): `stopwords: true` creates
+/// the 3.6-rc analyzer that renumbers positions after dropping stop words
+/// (a quoted phrase then matches across a removed stop word). Indexes keep
+/// the analyzer they were created with either way.
+pub fn stopword_gaps_enabled() -> bool {
+    !matches!(
+        std::env::var("NAMIDB_TEXT_STOPWORD_GAPS").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+/// `NAMIDB_TEXT_PREFIX_STEM_COMPLETION=0` (also false/off): a trailing-`*`
+/// prefix under a language analyzer is only stemmed like a whole word (the
+/// 3.6-rc behaviour), without the completion expansion of
+/// [`parse_query_with`].
+pub fn prefix_stem_completion_enabled() -> bool {
+    !matches!(
+        std::env::var("NAMIDB_TEXT_PREFIX_STEM_COMPLETION").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+static PREFIX_COMPLETION_TERMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STOPWORD_GAP_PHRASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(stems admitted by prefix completion, quoted phrases that kept a stop-word
+/// gap)` since start.
+pub fn c_text_counters() -> (u64, u64) {
+    (
+        PREFIX_COMPLETION_TERMS.load(std::sync::atomic::Ordering::Relaxed),
+        STOPWORD_GAP_PHRASES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Starred prefixes per query that get the completion expansion of
+/// [`parse_query_with`]; later ones are only stemmed. Bounds the parse-time
+/// work of a query made of thousands of `x*` patterns.
+pub const PREFIX_COMPLETION_QUERY_LIMIT: usize = 64;
 
 /// Turn the `NAMIDB_TEXT_LANGUAGE_ANALYZERS=0` escape hatch into a check:
 /// with it, `CREATE FULLTEXT INDEX … OPTIONS {analyzer: 'spanish'}` (or
@@ -123,6 +186,8 @@ impl TextAnalyzer {
             TextAnalyzer::SpanishStopwords => 4,
             TextAnalyzer::English => 5,
             TextAnalyzer::EnglishStopwords => 6,
+            TextAnalyzer::SpanishStopwordGaps => 7,
+            TextAnalyzer::EnglishStopwordGaps => 8,
         }
     }
 
@@ -132,8 +197,12 @@ impl TextAnalyzer {
         match self {
             TextAnalyzer::Exact => "exact",
             TextAnalyzer::Folded => "folded",
-            TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords => "spanish",
-            TextAnalyzer::English | TextAnalyzer::EnglishStopwords => "english",
+            TextAnalyzer::Spanish
+            | TextAnalyzer::SpanishStopwords
+            | TextAnalyzer::SpanishStopwordGaps => "spanish",
+            TextAnalyzer::English
+            | TextAnalyzer::EnglishStopwords
+            | TextAnalyzer::EnglishStopwordGaps => "english",
         }
     }
 
@@ -155,30 +224,80 @@ impl TextAnalyzer {
         !matches!(self, TextAnalyzer::Exact | TextAnalyzer::Folded)
     }
 
+    /// `true` for the Spanish analyzers.
+    const fn is_spanish(self) -> bool {
+        matches!(
+            self,
+            TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords | TextAnalyzer::SpanishStopwordGaps
+        )
+    }
+
     /// `true` when stop words are dropped.
     pub const fn stopwords(self) -> bool {
         matches!(
             self,
-            TextAnalyzer::SpanishStopwords | TextAnalyzer::EnglishStopwords
+            TextAnalyzer::SpanishStopwords
+                | TextAnalyzer::EnglishStopwords
+                | TextAnalyzer::SpanishStopwordGaps
+                | TextAnalyzer::EnglishStopwordGaps
+        )
+    }
+
+    /// `true` when a dropped stop word leaves a [`POSITION_GAP`] token.
+    pub const fn stopword_gaps(self) -> bool {
+        matches!(
+            self,
+            TextAnalyzer::SpanishStopwordGaps | TextAnalyzer::EnglishStopwordGaps
         )
     }
 
     /// This analyzer with stop-word removal on or off. `None` when asked to
-    /// drop stop words from an analyzer without a language.
-    pub const fn with_stopwords(self, on: bool) -> Option<Self> {
+    /// drop stop words from an analyzer without a language. Turning them on
+    /// selects the variant with position gaps unless
+    /// `NAMIDB_TEXT_STOPWORD_GAPS=0` ([`stopword_gaps_enabled`]).
+    pub fn with_stopwords(self, on: bool) -> Option<Self> {
+        self.with_stopwords_and_gaps(on, stopword_gaps_enabled())
+    }
+
+    /// [`Self::with_stopwords`] with the position-gap choice explicit.
+    pub const fn with_stopwords_and_gaps(self, on: bool, gaps: bool) -> Option<Self> {
         Some(match (self, on) {
-            (TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords, true) => {
-                TextAnalyzer::SpanishStopwords
-            }
-            (TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords, false) => {
+            (
                 TextAnalyzer::Spanish
+                | TextAnalyzer::SpanishStopwords
+                | TextAnalyzer::SpanishStopwordGaps,
+                true,
+            ) => {
+                if gaps {
+                    TextAnalyzer::SpanishStopwordGaps
+                } else {
+                    TextAnalyzer::SpanishStopwords
+                }
             }
-            (TextAnalyzer::English | TextAnalyzer::EnglishStopwords, true) => {
-                TextAnalyzer::EnglishStopwords
-            }
-            (TextAnalyzer::English | TextAnalyzer::EnglishStopwords, false) => {
+            (
+                TextAnalyzer::Spanish
+                | TextAnalyzer::SpanishStopwords
+                | TextAnalyzer::SpanishStopwordGaps,
+                false,
+            ) => TextAnalyzer::Spanish,
+            (
                 TextAnalyzer::English
+                | TextAnalyzer::EnglishStopwords
+                | TextAnalyzer::EnglishStopwordGaps,
+                true,
+            ) => {
+                if gaps {
+                    TextAnalyzer::EnglishStopwordGaps
+                } else {
+                    TextAnalyzer::EnglishStopwords
+                }
             }
+            (
+                TextAnalyzer::English
+                | TextAnalyzer::EnglishStopwords
+                | TextAnalyzer::EnglishStopwordGaps,
+                false,
+            ) => TextAnalyzer::English,
             (other, false) => other,
             (_, true) => return None,
         })
@@ -195,12 +314,12 @@ impl TextAnalyzer {
     /// Stop-word list and stemmer of a language analyzer.
     fn language_rules(self) -> Option<LanguageRules> {
         match self {
-            TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords => {
-                Some((stem::SPANISH_STOPWORDS, stem::spanish))
-            }
-            TextAnalyzer::English | TextAnalyzer::EnglishStopwords => {
-                Some((stem::ENGLISH_STOPWORDS, stem::english))
-            }
+            TextAnalyzer::Spanish
+            | TextAnalyzer::SpanishStopwords
+            | TextAnalyzer::SpanishStopwordGaps => Some((stem::SPANISH_STOPWORDS, stem::spanish)),
+            TextAnalyzer::English
+            | TextAnalyzer::EnglishStopwords
+            | TextAnalyzer::EnglishStopwordGaps => Some((stem::ENGLISH_STOPWORDS, stem::english)),
             TextAnalyzer::Exact | TextAnalyzer::Folded => None,
         }
     }
@@ -411,10 +530,32 @@ pub fn parse_query_with(analyzer: TextAnalyzer, query: &str) -> TextQuery {
     if analyzer.is_language() {
         LANGUAGE_ANALYZER_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let mut completion_budget = if prefix_stem_completion_enabled() {
+        PREFIX_COMPLETION_QUERY_LIMIT
+    } else {
+        0
+    };
     let mut in_quotes = false;
     for span in query.split('"') {
         if in_quotes {
-            let tokens = tokenize_with(analyzer, span);
+            let mut tokens = tokenize_with(analyzer, span);
+            if analyzer.stopword_gaps() {
+                // A gap only constrains the distance between two real tokens:
+                // leading and trailing stop words of a phrase constrain
+                // nothing (as in Lucene), so they are not required.
+                let had_gap = tokens.iter().any(|token| is_position_gap(token));
+                while tokens.last().is_some_and(|token| is_position_gap(token)) {
+                    tokens.pop();
+                }
+                let leading = tokens
+                    .iter()
+                    .take_while(|token| is_position_gap(token))
+                    .count();
+                tokens.drain(..leading);
+                if had_gap && tokens.iter().any(|token| is_position_gap(token)) {
+                    STOPWORD_GAP_PHRASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if !tokens.is_empty() {
                 phrases.push(tokens);
             }
@@ -426,6 +567,7 @@ pub fn parse_query_with(analyzer: TextAnalyzer, query: &str) -> TextQuery {
                     char::is_alphanumeric,
                     &mut terms,
                     &mut prefixes,
+                    &mut completion_budget,
                 ),
                 _ => parse_unquoted_span(
                     analyzer,
@@ -433,6 +575,7 @@ pub fn parse_query_with(analyzer: TextAnalyzer, query: &str) -> TextQuery {
                     is_folded_word_char,
                     &mut terms,
                     &mut prefixes,
+                    &mut completion_budget,
                 ),
             }
         }
@@ -450,15 +593,23 @@ pub fn parse_query_with(analyzer: TextAnalyzer, query: &str) -> TextQuery {
 /// Split one unquoted span into plain terms and trailing-`*` prefixes. A
 /// folded span arrives already folded; combining marks that survive folding
 /// stay inside their word, exactly as [`tokenize_with`] keeps them. A
-/// language analyzer stems terms and prefixes alike (the vocabulary holds
-/// stems, and the stem of a typed prefix is a prefix of the stems of the
-/// words it starts) and drops stop-word terms, never a typed prefix.
+/// language analyzer stems terms and prefixes alike and drops stop-word
+/// terms, never a typed prefix.
+///
+/// The stem of a typed prefix is not always a prefix of the stems of the
+/// words it starts: `jubilacio` stems to `jubilaci`, while `jubilaciones`
+/// is indexed as `jubil`. So a language analyzer also admits, through
+/// [`prefix_completion`], the stems of the typed prefix completed by the
+/// suffixes its stemmer removes. Everything is decided here, at parse time,
+/// so the index, the flat scan, the freshness merge and every member scorer
+/// see the same [`TextQuery`] and agree.
 fn parse_unquoted_span(
     analyzer: TextAnalyzer,
     span: &str,
     is_word: fn(char) -> bool,
     terms: &mut BTreeSet<String>,
     prefixes: &mut BTreeSet<String>,
+    completion_budget: &mut usize,
 ) {
     let mut flush = |run: &mut String, starred: bool| {
         if run.is_empty() {
@@ -470,7 +621,19 @@ fn parse_unquoted_span(
         if starred {
             if let Some(last) = tokens.pop() {
                 if let Some(prefix) = language_token(analyzer, &last, true) {
-                    prefixes.insert(prefix.into_owned());
+                    let prefix = prefix.into_owned();
+                    if *completion_budget > 0 {
+                        if let Some(completion) = prefix_completion(analyzer, &last, &prefix) {
+                            *completion_budget -= 1;
+                            PREFIX_COMPLETION_TERMS.fetch_add(
+                                completion.stems.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            prefixes.extend(completion.folded_root);
+                            terms.extend(completion.stems);
+                        }
+                    }
+                    prefixes.insert(prefix);
                 }
             }
         }
@@ -490,6 +653,63 @@ fn parse_unquoted_span(
         }
     }
     flush(&mut run, false);
+}
+
+/// What a typed prefix adds under a language analyzer, beyond its own stem.
+struct PrefixCompletion {
+    /// The folded typed prefix, when its stem is not a prefix of it (the
+    /// stemmer rewrote a letter, e.g. English `happy` → `happi`): stems that
+    /// start with what the user typed are admitted too.
+    folded_root: Option<String>,
+    /// Exact stems of the typed prefix completed by a suffix of the
+    /// stemmer, that neither root's expansion already covers. Scored as
+    /// plain terms (a prefix expansion term is scored exactly like one), at
+    /// most [`PREFIX_EXPANSION_LIMIT`], lexicographically first.
+    stems: Vec<String>,
+}
+
+/// The completion expansion of the typed (folded) prefix `typed`, whose own
+/// stem is `stem`, under a language `analyzer`: `None` for the other
+/// analyzers and for a token the stemmers leave alone (not ASCII letters).
+///
+/// A word that starts with `typed` is `typed` followed by some ending. Its
+/// stem either starts with `stem` or `typed` (the roots, expanded over the
+/// vocabulary as before), or is shorter than `typed` because the stemmer
+/// removed a suffix that begins inside it (`jubilacio|nes` → `jubil`). The
+/// second kind is enumerated here: for every suffix the stemmer knows and
+/// every way that suffix can begin inside `typed` (its head equals the tail
+/// of `typed`, possibly empty), the stem of `typed` + the rest of the suffix.
+/// This is a pure function of the query, so no read path needs the corpus
+/// to agree on it, and it is bounded: a few hundred stemmer calls.
+fn prefix_completion(analyzer: TextAnalyzer, typed: &str, stem: &str) -> Option<PrefixCompletion> {
+    let (_, stemmer) = analyzer.language_rules()?;
+    if !stem::stemmable(typed) {
+        return None;
+    }
+    let folded_root = (!typed.starts_with(stem)).then(|| typed.to_owned());
+    let covered = |candidate: &str| {
+        candidate.starts_with(stem) || folded_root.as_deref().is_some_and(|r| candidate.starts_with(r))
+    };
+    let mut stems = BTreeSet::new();
+    let mut word = String::with_capacity(typed.len() + 16);
+    for suffix in stem::completion_suffixes(analyzer.is_spanish()) {
+        for head in 0..suffix.len() {
+            if !typed.ends_with(&suffix[..head]) {
+                continue;
+            }
+            word.clear();
+            word.push_str(typed);
+            word.push_str(&suffix[head..]);
+            let candidate = stemmer(&word);
+            if !candidate.is_empty() && !covered(&candidate) {
+                stems.insert(candidate);
+            }
+        }
+    }
+    Some(PrefixCompletion {
+        folded_root,
+        stems: stems.into_iter().take(PREFIX_EXPANSION_LIMIT).collect(),
+    })
 }
 
 /// `true` when `phrase` (a non-empty token sequence) occurs at adjacent token
@@ -557,17 +777,27 @@ pub fn try_visit_tokens_with<E>(
 /// analyzer drops them, then stemmed. Returns the tokens it emitted (the
 /// document length BM25 sees), so a dropped stop word neither scores nor
 /// counts, and phrase positions are those of the emitted tokens on both the
-/// index and the query side.
+/// index and the query side. A stop-word analyzer with position gaps emits
+/// [`POSITION_GAP`] in place of each dropped stop word instead, so positions
+/// keep their distance (and the gap counts in the length).
 fn try_visit_language_tokens<E>(
     analyzer: TextAnalyzer,
     text: &str,
     mut visitor: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<usize, E> {
     let mut emitted = 0usize;
+    let gaps = analyzer.stopword_gaps();
     let folded = |token: &str| -> Result<(), E> {
-        if let Some(token) = language_token(analyzer, token, false) {
-            emitted = emitted.saturating_add(1);
-            visitor(&token)?;
+        match language_token(analyzer, token, false) {
+            Some(token) => {
+                emitted = emitted.saturating_add(1);
+                visitor(&token)?;
+            }
+            None if gaps => {
+                emitted = emitted.saturating_add(1);
+                visitor(POSITION_GAP)?;
+            }
+            None => {}
         }
         Ok(())
     };
@@ -817,6 +1047,18 @@ pub fn bm25_idf(n_docs: usize, doc_freq: usize) -> f64 {
     (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
+/// [`bm25_idf`] of a scored query term: `0.0` for [`POSITION_GAP`], which a
+/// phrase needs for its positions but which must not score (a dropped stop
+/// word never did). Every scorer takes the IDF of a query term from here, so
+/// the index, the flat scan and the freshness merge agree.
+pub fn bm25_term_idf(term: &str, n_docs: usize, doc_freq: usize) -> f64 {
+    if is_position_gap(term) {
+        0.0
+    } else {
+        bm25_idf(n_docs, doc_freq)
+    }
+}
+
 /// One query term's BM25 contribution to a document: the saturated,
 /// length-normalized term score scaled by its IDF weight. `tf == 0` → 0.
 /// `avg_len` is clamped to ≥ 1.0 so the length factor never divides by zero.
@@ -1060,11 +1302,18 @@ mod tests {
             TextAnalyzer::SpanishStopwords,
             TextAnalyzer::English,
             TextAnalyzer::EnglishStopwords,
+            TextAnalyzer::SpanishStopwordGaps,
+            TextAnalyzer::EnglishStopwordGaps,
         ];
         let versions: BTreeSet<u16> = all.iter().map(|a| a.version()).collect();
         assert_eq!(versions.len(), all.len());
+        // `stopwords: true` creates the analyzer with position gaps.
         assert_eq!(
-            TextAnalyzer::Spanish.with_stopwords(true),
+            TextAnalyzer::Spanish.with_stopwords_and_gaps(true, stopword_gaps_enabled()),
+            TextAnalyzer::Spanish.with_stopwords(true)
+        );
+        assert_eq!(
+            TextAnalyzer::Spanish.with_stopwords_and_gaps(true, false),
             Some(TextAnalyzer::SpanishStopwords)
         );
         assert_eq!(TextAnalyzer::Folded.with_stopwords(true), None);
@@ -1342,5 +1591,198 @@ mod tests {
         let phrase = tokenize("東京大");
         assert!(contains_phrase(&tokenize("東京大学"), &phrase));
         assert!(!contains_phrase(&tokenize("東京の大学"), &phrase));
+    }
+
+    /// `true` when `query` admits the indexed `stem` through a prefix: a
+    /// stem starting with one of its prefixes, or one of the exact stems the
+    /// completion added (as the read paths treat them: plain terms).
+    fn prefix_admits(query: &TextQuery, stem: &str) -> bool {
+        query.terms.iter().any(|term| term == stem)
+            || query.prefixes.iter().any(|prefix| stem.starts_with(prefix.as_str()))
+    }
+
+    #[test]
+    fn language_prefix_admits_the_stem_of_every_word_it_starts() {
+        // VHT-5: `jubilacio*` stemmed to `jubilaci` missed `jubil`; `runn*`
+        // missed `run`; `connecti*` missed `connect`. Every cut of every
+        // word must admit the word's indexed stem.
+        let cases: [(TextAnalyzer, &[&str]); 2] = [
+            (
+                TextAnalyzer::Spanish,
+                &[
+                    "jubilaciones",
+                    "jubilación",
+                    "anticipadas",
+                    "trabajadores",
+                    "trabajando",
+                    "pensiones",
+                    "beneficiarias",
+                    "posibilidades",
+                    "rápidamente",
+                    "licencias",
+                    "apelaciones",
+                    "requisitos",
+                ],
+            ),
+            (
+                TextAnalyzer::English,
+                &[
+                    "running",
+                    "runners",
+                    "connection",
+                    "connections",
+                    "connecting",
+                    "happiness",
+                    "flies",
+                    "generalization",
+                    "nationally",
+                    "hopefully",
+                    "relational",
+                    "studies",
+                ],
+            ),
+        ];
+        for (analyzer, words) in cases {
+            for word in words {
+                let stem = tokenize_with(analyzer, word).remove(0);
+                let folded = fold_text(word);
+                for cut in 1..=folded.len() {
+                    let typed = &folded[..cut];
+                    let query = parse_query_with(analyzer, &format!("{typed}*"));
+                    assert!(
+                        prefix_admits(&query, &stem),
+                        "{analyzer:?}: {typed}* must admit {stem} ({word}): {query:?}"
+                    );
+                    // The stop-word variants parse prefixes identically.
+                    let stop = analyzer.with_stopwords_and_gaps(true, true).unwrap();
+                    let stopped = parse_query_with(stop, &format!("{typed}*"));
+                    assert_eq!(stopped.prefixes, query.prefixes, "{typed}");
+                    assert_eq!(stopped.terms, query.terms, "{typed}");
+                }
+            }
+        }
+        // The reported cases, explicitly.
+        let q = parse_query_with(TextAnalyzer::Spanish, "jubilacio*");
+        assert_eq!(q.prefixes, strs(&["jubilaci"]));
+        assert!(q.terms.contains(&"jubil".to_owned()), "{q:?}");
+        let q = parse_query_with(TextAnalyzer::English, "runn*");
+        assert!(q.terms.contains(&"run".to_owned()), "{q:?}");
+        let q = parse_query_with(TextAnalyzer::English, "connecti*");
+        assert!(q.terms.contains(&"connect".to_owned()), "{q:?}");
+        // Bounded, and exact stems only: never a root that would admit
+        // unrelated longer stems.
+        let q = parse_query_with(TextAnalyzer::Spanish, "jubilacio*");
+        assert!(q.terms.len() <= PREFIX_EXPANSION_LIMIT);
+        assert!(!q.prefixes.contains(&"jubil".to_owned()));
+        // The folded and exact analyzers are untouched.
+        let q = parse_query_with(TextAnalyzer::Folded, "jubilacio*");
+        assert_eq!(q.prefixes, strs(&["jubilacio"]));
+        assert!(q.terms.is_empty());
+        // A plain query is unchanged: no prefix, no completion.
+        let q = parse_query_with(TextAnalyzer::Spanish, "jubilaciones");
+        assert_eq!(q.terms, strs(&["jubil"]));
+        assert!(q.prefixes.is_empty());
+    }
+
+    #[test]
+    fn prefix_completion_is_bounded_per_query() {
+        let many = (0..PREFIX_COMPLETION_QUERY_LIMIT + 8)
+            .map(|n| format!("jubilacio{}* ", char::from(b'a' + (n % 26) as u8)))
+            .collect::<String>();
+        // Parses in bounded time and keeps every prefix.
+        let q = parse_query_with(TextAnalyzer::Spanish, &many);
+        assert!(!q.prefixes.is_empty());
+        assert!(q.terms.len() <= PREFIX_COMPLETION_QUERY_LIMIT * PREFIX_EXPANSION_LIMIT);
+    }
+
+    fn gapped(text: &str) -> Vec<String> {
+        tokenize_with(TextAnalyzer::SpanishStopwordGaps, text)
+    }
+
+    #[test]
+    fn stopword_gaps_keep_phrase_distances() {
+        // VHT-7: the gapless stop-word analyzer renumbers positions, so the
+        // phrase "pensión de vejez" matched a body 'pensión vejez'.
+        let legacy = |t| tokenize_with(TextAnalyzer::SpanishStopwords, t);
+        let q = parse_query_with(TextAnalyzer::SpanishStopwords, "\"pensión de vejez\"");
+        assert!(contains_phrase(&legacy("pensión vejez"), &q.phrases[0]));
+
+        let gap = POSITION_GAP.to_owned();
+        assert_eq!(
+            gapped("La pensión de vejez"),
+            vec![gap.clone(), "pension".into(), gap.clone(), "vejez".into()]
+        );
+        assert_eq!(
+            visit_tokens_with(TextAnalyzer::SpanishStopwordGaps, "La pensión de vejez", |_| {}),
+            4
+        );
+        let q = parse_query_with(TextAnalyzer::SpanishStopwordGaps, "\"pensión de vejez\" la");
+        assert_eq!(
+            q.phrases,
+            vec![vec!["pension".to_owned(), gap.clone(), "vejez".to_owned()]]
+        );
+        // A stop word alone is never a term; the gap is never a term either.
+        assert!(q.terms.is_empty());
+        assert!(contains_phrase(&gapped("La pensión de vejez"), &q.phrases[0]));
+        assert!(!contains_phrase(&gapped("pensión vejez"), &q.phrases[0]));
+        // Any stop word fills the gap; a content word or two stop words do not.
+        assert!(contains_phrase(&gapped("pensión y vejez"), &q.phrases[0]));
+        assert!(!contains_phrase(&gapped("pensión de la vejez"), &q.phrases[0]));
+        assert!(!contains_phrase(&gapped("pensión anual vejez"), &q.phrases[0]));
+        // Leading and trailing stop words of a phrase constrain nothing.
+        let q = parse_query_with(TextAnalyzer::SpanishStopwordGaps, "\"de la pensión de\"");
+        assert_eq!(q.phrases, vec![strs(&["pension"])]);
+        let q = parse_query_with(TextAnalyzer::SpanishStopwordGaps, "\"de la\"");
+        assert!(q.is_empty());
+        // The gap scores nothing.
+        assert_eq!(bm25_term_idf(POSITION_GAP, 10, 1), 0.0);
+        assert_eq!(bm25_term_idf("pension", 10, 1), bm25_idf(10, 1));
+        // No analyzer emits it from text, and no typed prefix reaches it.
+        for analyzer in [
+            TextAnalyzer::Exact,
+            TextAnalyzer::Folded,
+            TextAnalyzer::Spanish,
+            TextAnalyzer::SpanishStopwords,
+        ] {
+            assert!(tokenize_with(analyzer, "a \u{E000} b \u{E000}c")
+                .iter()
+                .all(|t| !is_position_gap(t)));
+        }
+        let q = parse_query_with(TextAnalyzer::SpanishStopwordGaps, "\u{E000}* de*");
+        assert!(q.prefixes.iter().all(|p| !POSITION_GAP.starts_with(p.as_str())));
+        // English.
+        let q = parse_query_with(TextAnalyzer::EnglishStopwordGaps, "\"state of the art\"");
+        let english = |t| tokenize_with(TextAnalyzer::EnglishStopwordGaps, t);
+        assert_eq!(q.phrases, vec![english("state of the art")]);
+        assert_eq!(q.phrases[0][1], gap);
+        assert_eq!(q.phrases[0][2], gap);
+        assert!(contains_phrase(&english("The state of the art"), &q.phrases[0]));
+        assert!(!contains_phrase(&english("state art"), &q.phrases[0]));
+        assert!(!contains_phrase(&english("state of art"), &q.phrases[0]));
+    }
+
+    #[test]
+    fn stopword_gap_analyzers_have_their_own_versions() {
+        assert_eq!(TextAnalyzer::SpanishStopwordGaps.version(), 7);
+        assert_eq!(TextAnalyzer::EnglishStopwordGaps.version(), 8);
+        assert_eq!(TextAnalyzer::SpanishStopwords.version(), 4);
+        assert_eq!(TextAnalyzer::EnglishStopwords.version(), 6);
+        for analyzer in [TextAnalyzer::SpanishStopwordGaps, TextAnalyzer::EnglishStopwordGaps] {
+            assert!(analyzer.is_language() && analyzer.stopwords() && analyzer.stopword_gaps());
+        }
+        assert_eq!(TextAnalyzer::SpanishStopwordGaps.as_str(), "spanish");
+        assert_eq!(
+            TextAnalyzer::Spanish.with_stopwords_and_gaps(true, true),
+            Some(TextAnalyzer::SpanishStopwordGaps)
+        );
+        assert_eq!(
+            TextAnalyzer::Spanish.with_stopwords_and_gaps(true, false),
+            Some(TextAnalyzer::SpanishStopwords)
+        );
+        assert_eq!(
+            TextAnalyzer::EnglishStopwordGaps.with_stopwords_and_gaps(false, true),
+            Some(TextAnalyzer::English)
+        );
+        assert_eq!(TextAnalyzer::Folded.with_stopwords_and_gaps(true, true), None);
     }
 }

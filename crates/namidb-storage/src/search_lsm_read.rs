@@ -2612,7 +2612,7 @@ impl FreshTextMerge {
                     .get(term)
                     .copied()
                     .unwrap_or(0);
-                crate::text::bm25_idf(n_docs, usize::try_from(df).unwrap_or(usize::MAX))
+                crate::text::bm25_term_idf(term, n_docs, usize::try_from(df).unwrap_or(usize::MAX))
             })
             .collect::<Vec<_>>();
         let mut hits = Vec::new();

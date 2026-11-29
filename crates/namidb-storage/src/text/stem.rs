@@ -474,6 +474,97 @@ pub(super) fn stemmable(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| b.is_ascii_lowercase())
 }
 
+/// Every ending the stemmer of a language removes or rewrites, spelled as it
+/// appears in a word (folded): what a typed prefix may be the beginning of.
+/// Used by the prefix completion of `parse_query_with`; a superset is
+/// harmless there (it only yields stems of further words that start with the
+/// typed prefix), a missing ending only loses that completion. Built once.
+pub(super) fn completion_suffixes(spanish: bool) -> &'static [String] {
+    static SPANISH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static ENGLISH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if spanish {
+        SPANISH.get_or_init(spanish_completion_suffixes)
+    } else {
+        ENGLISH.get_or_init(english_completion_suffixes)
+    }
+}
+
+fn spanish_completion_suffixes() -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let lists: [&[&str]; 14] = [
+        ES_PRONOUNS,
+        ES_STEP1_DELETE,
+        ES_STEP1_IC,
+        ES_STEP1_LOG,
+        ES_STEP1_U,
+        ES_STEP1_ENTE,
+        ES_STEP1_AMENTE,
+        ES_STEP1_MENTE,
+        ES_STEP1_IDAD,
+        ES_STEP1_IV,
+        ES_STEP2A,
+        ES_STEP2B_GU,
+        ES_STEP2B_DELETE,
+        &["os", "a", "o", "e", "iendo", "ando", "ar", "er", "ir", "yendo"],
+    ];
+    for list in lists {
+        out.extend(list.iter().map(|s| (*s).to_owned()));
+    }
+    // Step-1 endings that take a further ending off before them.
+    for s in ES_STEP1_IC {
+        out.insert(format!("ic{s}"));
+    }
+    for s in ES_STEP1_IDAD {
+        for before in ["abil", "ic", "iv"] {
+            out.insert(format!("{before}{s}"));
+        }
+    }
+    for s in ES_STEP1_IV {
+        out.insert(format!("at{s}"));
+    }
+    for before in ["iv", "ativ", "os", "ic", "ad"] {
+        out.insert(format!("{before}amente"));
+    }
+    for before in ["ante", "able", "ible"] {
+        out.insert(format!("{before}mente"));
+    }
+    // A verb ending followed by an attached pronoun.
+    for verb in ["iendo", "ando", "ar", "er", "ir"] {
+        for pronoun in ES_PRONOUNS {
+            out.insert(format!("{verb}{pronoun}"));
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn english_completion_suffixes() -> Vec<String> {
+    let mut internal = std::collections::BTreeSet::new();
+    internal.extend(
+        [
+            "sses", "ied", "ies", "s", "us", "ss", "eed", "eedly", "ed", "edly", "ing", "ingly",
+            "y", "e", "l", "al", "ance", "ence", "er", "ic", "able", "ible", "ant", "ement",
+            "ment", "ent", "ism", "ate", "iti", "ous", "ive", "ize", "ion",
+        ]
+        .map(str::to_owned),
+    );
+    for (suffix, _) in EN_STEP2_RULES.iter().chain(EN_STEP3_RULES) {
+        internal.insert((*suffix).to_owned());
+    }
+    // Surface spellings: a stem-internal `i` is a `y` or `ies` in the word
+    // (`aliti` ← `ality`/`alities`, `li` ← `ly`), and each ending may carry
+    // a plural or verb `s`.
+    let mut out = std::collections::BTreeSet::new();
+    for suffix in internal {
+        if let Some(head) = suffix.strip_suffix('i') {
+            out.insert(format!("{head}y"));
+            out.insert(format!("{head}ies"));
+        }
+        out.insert(format!("{suffix}s"));
+        out.insert(suffix);
+    }
+    out.into_iter().collect()
+}
+
 // ───────────────────────────── helpers ──────────────────────────────────
 
 fn ends_with(w: &[u8], suffix: &str) -> bool {
@@ -933,33 +1024,35 @@ fn en_step_1c(w: &mut [u8]) {
     }
 }
 
+const EN_STEP2_RULES: &[(&str, &str)] = &[
+    ("tional", "tion"),
+    ("enci", "ence"),
+    ("anci", "ance"),
+    ("abli", "able"),
+    ("entli", "ent"),
+    ("izer", "ize"),
+    ("ization", "ize"),
+    ("ational", "ate"),
+    ("ation", "ate"),
+    ("ator", "ate"),
+    ("alism", "al"),
+    ("aliti", "al"),
+    ("alli", "al"),
+    ("fulness", "ful"),
+    ("ousli", "ous"),
+    ("ousness", "ous"),
+    ("iveness", "ive"),
+    ("iviti", "ive"),
+    ("biliti", "ble"),
+    ("bli", "ble"),
+    ("ogi", "og"),
+    ("fulli", "ful"),
+    ("lessli", "less"),
+    ("li", ""),
+];
+
 fn en_step_2(w: &mut Vec<u8>, p1: usize) {
-    const RULES: &[(&str, &str)] = &[
-        ("tional", "tion"),
-        ("enci", "ence"),
-        ("anci", "ance"),
-        ("abli", "able"),
-        ("entli", "ent"),
-        ("izer", "ize"),
-        ("ization", "ize"),
-        ("ational", "ate"),
-        ("ation", "ate"),
-        ("ator", "ate"),
-        ("alism", "al"),
-        ("aliti", "al"),
-        ("alli", "al"),
-        ("fulness", "ful"),
-        ("ousli", "ous"),
-        ("ousness", "ous"),
-        ("iveness", "ive"),
-        ("iviti", "ive"),
-        ("biliti", "ble"),
-        ("bli", "ble"),
-        ("ogi", "og"),
-        ("fulli", "ful"),
-        ("lessli", "less"),
-        ("li", ""),
-    ];
+    const RULES: &[(&str, &str)] = EN_STEP2_RULES;
     let Some(&(suffix, with)) = RULES
         .iter()
         .filter(|(s, _)| ends_with(w, s))
@@ -991,18 +1084,20 @@ fn en_step_2(w: &mut Vec<u8>, p1: usize) {
     }
 }
 
+const EN_STEP3_RULES: &[(&str, &str)] = &[
+    ("tional", "tion"),
+    ("ational", "ate"),
+    ("alize", "al"),
+    ("icate", "ic"),
+    ("iciti", "ic"),
+    ("ical", "ic"),
+    ("ful", ""),
+    ("ness", ""),
+    ("ative", ""),
+];
+
 fn en_step_3(w: &mut Vec<u8>, p1: usize, p2: usize) {
-    const RULES: &[(&str, &str)] = &[
-        ("tional", "tion"),
-        ("ational", "ate"),
-        ("alize", "al"),
-        ("icate", "ic"),
-        ("iciti", "ic"),
-        ("ical", "ic"),
-        ("ful", ""),
-        ("ness", ""),
-        ("ative", ""),
-    ];
+    const RULES: &[(&str, &str)] = EN_STEP3_RULES;
     let Some(&(suffix, with)) = RULES
         .iter()
         .filter(|(s, _)| ends_with(w, s))

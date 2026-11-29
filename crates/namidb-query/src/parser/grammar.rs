@@ -4165,7 +4165,7 @@ mod tests {
                 "CREATE FULLTEXT INDEX ix ON :Doc(body) \
                  OPTIONS {analyzer: 'spanish', stopwords: true}"
             ),
-            Some(TextAnalyzer::SpanishStopwords)
+            Some(TextAnalyzer::SpanishStopwordGaps)
         );
         assert_eq!(
             analyzer(
@@ -4173,7 +4173,7 @@ mod tests {
                  OPTIONS {indexConfig: {`fulltext.analyzer`: 'english', \
                  `fulltext.stopwords`: true}}"
             ),
-            Some(TextAnalyzer::EnglishStopwords)
+            Some(TextAnalyzer::EnglishStopwordGaps)
         );
         assert_eq!(
             analyzer(
@@ -4203,7 +4203,7 @@ mod tests {
         };
         assert_eq!(
             analyzer(&clause.to_string()),
-            Some(TextAnalyzer::SpanishStopwords)
+            Some(TextAnalyzer::SpanishStopwordGaps)
         );
     }
 

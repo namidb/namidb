@@ -36,7 +36,7 @@ use crate::sst::search_delta::{
     SearchVersionTableReader, SearchVersionTableRef, SearchVersionTableWriter,
 };
 use crate::text::{
-    avg_len, bm25_idf, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery,
+    avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery,
     PREFIX_EXPANSION_LIMIT,
 };
 
@@ -1782,7 +1782,8 @@ impl TextV4Reader {
             }
             idfs.insert(
                 term.clone(),
-                bm25_idf(
+                crate::text::bm25_term_idf(
+                    term,
                     n_docs,
                     usize::try_from(df)
                         .map_err(|_| Error::invariant("global BM25 df does not fit usize"))?,
@@ -2161,7 +2162,8 @@ impl TextV4Reader {
             }
             idfs.insert(
                 term.clone(),
-                bm25_idf(
+                crate::text::bm25_term_idf(
+                    term,
                     n_docs,
                     usize::try_from(df)
                         .map_err(|_| Error::invariant("global BM25 df does not fit usize"))?,
@@ -6864,7 +6866,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.postings_decoded, document_count as usize * 2);
         assert_eq!(result.hits.len(), 10);
-        let idf = bm25_idf(document_count as usize, document_count as usize);
+        let idf = crate::text::bm25_idf(document_count as usize, document_count as usize);
         let expected_score = bm25_term_score(idf, 1, 2, 2.0) + bm25_term_score(idf, 1, 2, 2.0);
         assert!(
             result

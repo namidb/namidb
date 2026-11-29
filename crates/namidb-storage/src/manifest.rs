@@ -899,6 +899,15 @@ struct TextIndexDescriptorWire {
     language: Option<TextLanguage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopwords: bool,
+    /// 3.6 c-text: the stop-word analyzer keeps position gaps
+    /// ([`TextAnalyzer::SpanishStopwordGaps`]). Written only for such an
+    /// index; absent, `stopwords: true` is the gapless analyzer it always
+    /// was. A reader that ignores the field would read the index with the
+    /// wrong analyzer version, which its catalog signature refuses (it
+    /// rebuilds rather than mis-serves); 3.5.x never gets that far, since
+    /// any language index raises the storage format past it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopword_gaps: bool,
 }
 
 /// The stemming language of a full-text index, as stored.
@@ -912,8 +921,14 @@ enum TextLanguage {
 impl From<TextIndexDescriptorWire> for TextIndexDescriptor {
     fn from(wire: TextIndexDescriptorWire) -> Self {
         let analyzer = match wire.language {
+            Some(TextLanguage::Spanish) if wire.stopwords && wire.stopword_gaps => {
+                Some(TextAnalyzer::SpanishStopwordGaps)
+            }
             Some(TextLanguage::Spanish) if wire.stopwords => Some(TextAnalyzer::SpanishStopwords),
             Some(TextLanguage::Spanish) => Some(TextAnalyzer::Spanish),
+            Some(TextLanguage::English) if wire.stopwords && wire.stopword_gaps => {
+                Some(TextAnalyzer::EnglishStopwordGaps)
+            }
             Some(TextLanguage::English) if wire.stopwords => Some(TextAnalyzer::EnglishStopwords),
             Some(TextLanguage::English) => Some(TextAnalyzer::English),
             None => wire.analyzer,
@@ -930,12 +945,18 @@ impl From<TextIndexDescriptorWire> for TextIndexDescriptor {
 impl From<TextIndexDescriptor> for TextIndexDescriptorWire {
     fn from(descriptor: TextIndexDescriptor) -> Self {
         let (analyzer, language) = match descriptor.analyzer {
-            Some(TextAnalyzer::Spanish | TextAnalyzer::SpanishStopwords) => {
-                (Some(TextAnalyzer::Folded), Some(TextLanguage::Spanish))
-            }
-            Some(TextAnalyzer::English | TextAnalyzer::EnglishStopwords) => {
-                (Some(TextAnalyzer::Folded), Some(TextLanguage::English))
-            }
+            Some(
+                TextAnalyzer::Spanish
+                | TextAnalyzer::SpanishStopwords
+                | TextAnalyzer::SpanishStopwordGaps,
+            ) => (Some(TextAnalyzer::Folded), Some(TextLanguage::Spanish)),
+            Some(
+                TextAnalyzer::English
+                | TextAnalyzer::EnglishStopwords
+                | TextAnalyzer::EnglishStopwordGaps,
+            ) => (Some(TextAnalyzer::Folded), Some(TextLanguage::English)),
+            // Only `exact` / `folded` ever reach the `analyzer` field, which
+            // every 3.5.2+ release parses.
             other => (other, None),
         };
         Self {
@@ -945,6 +966,9 @@ impl From<TextIndexDescriptor> for TextIndexDescriptorWire {
             analyzer,
             language,
             stopwords: descriptor.analyzer.is_some_and(TextAnalyzer::stopwords),
+            stopword_gaps: descriptor
+                .analyzer
+                .is_some_and(TextAnalyzer::stopword_gaps),
         }
     }
 }

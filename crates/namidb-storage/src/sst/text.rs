@@ -24,7 +24,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::text::{avg_len, bm25_idf, bm25_term_score, TextQuery, PREFIX_EXPANSION_LIMIT};
+use crate::text::{avg_len, bm25_term_score, TextQuery, PREFIX_EXPANSION_LIMIT};
 
 pub(crate) mod run_merge;
 mod v3;
@@ -224,7 +224,7 @@ impl TextIndex {
             let Some(postings) = self.body.postings.get(term) else {
                 continue;
             };
-            let idf = bm25_idf(n, postings.len());
+            let idf = crate::text::bm25_term_idf(term, n, postings.len());
             for (di, tf, _positions) in postings {
                 if allowed.as_ref().is_some_and(|a| !a.contains(di)) {
                     continue;
@@ -566,7 +566,7 @@ mod tests {
                 let mut s = 0.0;
                 for term in ["quick", "fox"] {
                     let tf = counts.get(term).copied().unwrap_or(0);
-                    s += bm25_term_score(bm25_idf(n, df(term)), tf, len, avgdl);
+                    s += bm25_term_score(crate::text::bm25_idf(n, df(term)), tf, len, avgdl);
                 }
                 (id(*b), s)
             })
