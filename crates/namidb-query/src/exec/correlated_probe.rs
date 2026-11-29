@@ -325,6 +325,7 @@ impl ProbeMemo {
         }
         let mut ids: Vec<NodeId> = Vec::new();
         let mut answered: Vec<String> = Vec::new();
+        let mut declined: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (core_chunk, key_chunk) in cores
             .chunks(PREFETCH_VALUES_PER_LOOKUP)
             .zip(keys.chunks(PREFETCH_VALUES_PER_LOOKUP))
@@ -345,9 +346,12 @@ impl ProbeMemo {
                     answered.extend(key_chunk.iter().cloned());
                 }
                 // The per-row route answers this chunk's values.
-                None => continue,
+                None => declined.extend(key_chunk.iter().cloned()),
             }
         }
+        // A key whose values straddle an answered and a declined chunk
+        // (`1` and `1.0`) is left to the per-row route as a whole.
+        answered.retain(|key| !declined.contains(key));
         if answered.is_empty() {
             return Ok(prefetched);
         }
