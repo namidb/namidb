@@ -14064,9 +14064,17 @@ async fn exact_edge(
 ) -> Result<Vec<EdgeView>, ExecError> {
     // Every relationship of the pair: parallel relationships are distinct
     // matches. A type that never held parallel rows has at most one.
-    if mode == EdgeReadMode::Properties || snapshot.edge_type_has_parallel_rows(edge_type) {
+    if mode == EdgeReadMode::Properties {
         return snapshot
             .lookup_edge_instances_via_sst(edge_type, src, dst)
+            .await
+            .map_err(ExecError::from);
+    }
+    if snapshot.edge_type_has_parallel_rows(edge_type) {
+        // 3.6 c-edges: identity from the multiplicity metadata (the
+        // property path when it is incomplete).
+        return snapshot
+            .lookup_edge_instances_topology(edge_type, src, dst)
             .await
             .map_err(ExecError::from);
     }
@@ -14207,12 +14215,12 @@ async fn identity_edges_via_sst(
     direction: EdgeDirection,
 ) -> Result<Vec<EdgeView>, ExecError> {
     if snapshot.edge_type_has_parallel_rows(edge_type) {
-        // Partner lists collapse parallel relationships; the row path keeps
-        // one view (and ordinal) per relationship.
-        return Ok(match direction {
-            EdgeDirection::Forward => snapshot.out_edges_via_sst(edge_type, node).await?.edges,
-            EdgeDirection::Inverse => snapshot.in_edges_via_sst(edge_type, node).await?.edges,
-        });
+        // Partner lists collapse parallel relationships: 3.6 c-edges expands
+        // them from the multiplicity metadata (the row path, one view and
+        // ordinal per relationship, when it is incomplete).
+        return Ok(snapshot
+            .identity_edge_instances_via_sst(edge_type, node, direction)
+            .await?);
     }
     let partners = snapshot
         .sorted_partners_via_sst(edge_type, node, direction)
@@ -18900,7 +18908,7 @@ async fn existing_edges_between<'t>(
         };
         if snapshot.edge_type_has_parallel_rows(et) {
             // One choice per parallel relationship of the pair.
-            for edge in snapshot.lookup_edge_instances_via_sst(et, src, dst).await? {
+            for edge in snapshot.lookup_edge_instances_topology(et, src, dst).await? {
                 found.push((et.as_str(), src, dst, edge.ordinal));
             }
         } else if snapshot.contains_edge_via_sst(et, src, dst).await? {
