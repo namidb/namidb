@@ -14438,13 +14438,16 @@ mod tests {
                 lsn,
                 dropped_batches: 0,
                 tx,
-                registered: now.checked_sub(Duration::from_secs(lsn)).unwrap_or(now),
+                // The earlier LSN registered earlier: 7 s and 5 s ago.
+                registered: now
+                    .checked_sub(Duration::from_secs(10 - lsn))
+                    .unwrap_or(now),
             });
         }
         let all = group.oldest_waiter_age_after(None).unwrap();
         let after_three = group.oldest_waiter_age_after(Some(3)).unwrap();
         assert!(all > after_three, "{all:?} vs {after_three:?}");
-        assert!(after_three < Duration::from_secs(4));
+        assert!(after_three < Duration::from_secs(6), "{after_three:?}");
         assert!(group.oldest_waiter_age_after(Some(5)).is_none());
     }
 }
