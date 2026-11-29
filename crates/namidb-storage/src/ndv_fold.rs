@@ -21,7 +21,14 @@
 //! marker as an HLL, fails its magic check and, as for any undecodable
 //! sketch, reports that `(label, property)` without an NDV (its planner
 //! falls back to the default selectivity); nothing else reads the sketches.
-//! A store that never ran this build carries no marker.
+//! 3.6 cf-writes (WP-4): note the scope after a rollback to 3.5.5: one
+//! marker makes the WHOLE `(label, property)` NDV unknown there (3.5.5
+//! merges every descriptor's sketch and gives up at the first one it cannot
+//! decode), across every SST, level 1 and up included, until compactions
+//! have rewritten the level-0 descriptors that hold markers. Estimates only:
+//! results are unaffected, plans may change. Run with
+//! `NAMIDB_MANIFEST_NDV_FOLD=0` and let level 0 compact before a planned
+//! rollback to avoid it. A store that never ran this build carries no marker.
 //!
 //! `NAMIDB_MANIFEST_NDV_FOLD=0` keeps one sketch per descriptor (3.5.5).
 

@@ -480,9 +480,38 @@ struct LogInner {
     accounted: usize,
 }
 
+/// 3.6 cf-writes: footprint logs holding at least one key (the fair share
+/// of [`log_keys_total_cap`] divides by it).
+static LOGS_HOLDING_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+/// 3.6 cf-writes (WP-5): `NAMIDB_CONCURRENT_WRITES_LOG_FAIR_SHARE` (default
+/// on): over the process-wide cap, a log evicts only while it holds more
+/// than its share (the cap divided by the logs holding keys), so a small
+/// namespace no longer evicts its own few keys, and conflicts all of its
+/// forks, for the other namespaces' volume. `0` evicts from whichever log
+/// records next (3.6 pre-fix).
+fn log_fair_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_CONCURRENT_WRITES_LOG_FAIR_SHARE"))
+}
+
+/// The share of `cap` a log may keep while the process total is over it.
+fn log_share(cap: usize, holding: usize) -> usize {
+    cap / holding.max(1)
+}
+
 impl LogInner {
     /// Bring this log's share of the process-wide key count up to date.
     fn sync_total(&mut self) {
+        match (self.accounted == 0, self.keys == 0) {
+            (true, false) => {
+                LOGS_HOLDING_KEYS.fetch_add(1, Ordering::Relaxed);
+            }
+            (false, true) => {
+                LOGS_HOLDING_KEYS.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
         if self.keys >= self.accounted {
             LOG_KEYS_TOTAL.fetch_add(self.keys - self.accounted, Ordering::Relaxed);
         } else {
@@ -541,11 +570,19 @@ impl LogInner {
     /// than [`log_keys_total_cap`], evict this log's oldest chunks (their
     /// tickets conflict, exactly as at the per-log cap).
     fn enforce_total_cap(&mut self) {
-        let cap = log_keys_total_cap();
+        self.enforce_total_cap_with(log_keys_total_cap());
+    }
+
+    fn enforce_total_cap_with(&mut self, cap: usize) {
         if cap == 0 || LOG_KEYS_TOTAL.load(Ordering::Relaxed) <= cap {
             return;
         }
-        while LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap {
+        // 3.6 cf-writes (WP-5): only a log over its share gives keys back.
+        let over_share = |inner: &LogInner| {
+            !log_fair_share()
+                || inner.keys > log_share(cap, LOGS_HOLDING_KEYS.load(Ordering::Relaxed))
+        };
+        while LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap && over_share(self) {
             let Some((id, set)) = self.sealed.pop_front() else {
                 break;
             };
@@ -554,7 +591,10 @@ impl LogInner {
             LOG_EVICTIONS.fetch_add(1, Ordering::Relaxed);
             self.sync_total();
         }
-        if LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap && !self.open.is_empty() {
+        if LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap
+            && !self.open.is_empty()
+            && over_share(self)
+        {
             self.keys = 0;
             self.open.clear();
             self.open_id += 1;
@@ -607,6 +647,9 @@ impl Drop for ConcurrentLog {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         LOG_KEYS_TOTAL.fetch_sub(inner.accounted, Ordering::Relaxed);
+        if inner.accounted > 0 {
+            LOGS_HOLDING_KEYS.fetch_sub(1, Ordering::Relaxed);
+        }
         inner.accounted = 0;
     }
 }
@@ -1176,6 +1219,38 @@ mod tests {
         drop(late);
         assert_eq!(log.live_forks(), 0);
         assert_eq!(log.retained_keys(), 0);
+    }
+
+    /// 3.6 cf-writes (WP-5): over the process-wide cap, the log over its
+    /// share evicts; a small log keeps its keys and its forks validate.
+    #[test]
+    fn the_process_cap_evicts_from_the_log_over_its_share() {
+        let big = ConcurrentLog::new();
+        let small = ConcurrentLog::new();
+        let big_early = big.begin();
+        big.record(&(0..1000u64).collect::<Vec<_>>());
+        let big_late = big.begin();
+        big.record(&(1000..2000u64).collect::<Vec<_>>());
+        let small_ticket = small.begin();
+        small.record(&[7, 8, 9]);
+        let cap = 1000;
+        assert!(LOG_KEYS_TOTAL.load(Ordering::Relaxed) > cap);
+        // The small log records next: under the old rule it evicted its own
+        // three keys (and conflicted its fork); it is under its share now.
+        small.lock().enforce_total_cap_with(cap);
+        assert_eq!(small.retained_keys(), 3);
+        let mut reads = KeySet::default();
+        reads.insert(42);
+        assert_eq!(small_ticket.validate(&reads), Ok(()));
+        // The big log is over its share: it gives keys back.
+        big.lock().enforce_total_cap_with(cap);
+        assert!(big.retained_keys() < 2000, "{}", big.retained_keys());
+        assert_eq!(
+            big_early.validate(&reads),
+            Err(ConcurrentConflict::LogOverflow)
+        );
+        drop((big_early, big_late, small_ticket));
+        assert_eq!(small.retained_keys(), 0);
     }
 
     #[test]

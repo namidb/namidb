@@ -1102,7 +1102,10 @@ fn same_parallel_meta(
     if crate::background::env_flag_off(FOLLOWER_PARALLEL_META_KEYS_ONLY_ENV) {
         return prev == next;
     }
-    prev.len() == next.len() && prev.keys().eq(next.keys())
+    // 3.6 cf-writes (WP-3) added the same key-set rule behind its own knob
+    // (NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ); either knob at 0 asks
+    // for the full comparison.
+    crate::parallel_meta::same_maintained_types(prev, next)
 }
 
 // 3.6 c-replica (D)

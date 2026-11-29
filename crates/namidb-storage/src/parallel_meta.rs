@@ -247,6 +247,26 @@ pub(crate) fn note_commit<'a>(
     }
 }
 
+/// 3.6 cf-writes (WP-3): `NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ`
+/// (default on): a replica keeps its carried caches across a commit that
+/// only moved a maintained type's `last_seq` (every commit that writes a
+/// parallel relationship does); readers use only which types are
+/// maintained. `0` compares the whole map (3.6 pre-fix).
+pub(crate) fn same_maintained_types(
+    a: &BTreeMap<String, ParallelEdgeMeta>,
+    b: &BTreeMap<String, ParallelEdgeMeta>,
+) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let tolerant = *ON.get_or_init(|| {
+        !crate::background::env_flag_off("NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ")
+    });
+    if tolerant {
+        a.keys().eq(b.keys())
+    } else {
+        a == b
+    }
+}
+
 fn type_ssts<'a>(manifest: &'a Manifest, edge_type: &'a str) -> impl Iterator<Item = &'a SstDescriptor> {
     manifest.ssts.iter().filter(move |desc| {
         matches!(desc.kind, SstKind::EdgesFwd | SstKind::EdgesInv) && desc.scope == edge_type
