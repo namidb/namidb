@@ -100,7 +100,10 @@ pub fn max_row_bytes() -> usize {
 /// Cap on rewritten parallel-row bytes per batch
 /// ([`PARALLEL_EDGES_MAX_STAGED_BYTES_ENV`]).
 pub fn max_staged_bytes() -> usize {
-    env_bytes(PARALLEL_EDGES_MAX_STAGED_BYTES_ENV, DEFAULT_MAX_STAGED_BYTES)
+    env_bytes(
+        PARALLEL_EDGES_MAX_STAGED_BYTES_ENV,
+        DEFAULT_MAX_STAGED_BYTES,
+    )
 }
 
 /// Cap on relationships of one type between one pair of nodes.

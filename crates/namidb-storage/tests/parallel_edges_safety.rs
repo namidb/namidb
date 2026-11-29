@@ -41,7 +41,10 @@ async fn committed_pair(writer: &mut WriterSession) -> (NodeId, NodeId) {
             .upsert_node("A", id, &NodeWriteRecord::default())
             .unwrap();
     }
-    writer.create_edge("R", a, b, &record(0), true).await.unwrap();
+    writer
+        .create_edge("R", a, b, &record(0), true)
+        .await
+        .unwrap();
     writer.commit_batch().await.unwrap();
     (a, b)
 }
@@ -95,10 +98,19 @@ async fn default_is_the_3_5_5_replace(store: Arc<dyn ObjectStore>, fails: &mut V
     let mut w = open(store, "pe-safety-default").await;
     let (a, b) = committed_pair(&mut w).await;
     let (_, ordinal) = w.create_edge("R", a, b, &record(1), false).await.unwrap();
-    check!(fails, ordinal == 0, "DMS-2: default CREATE on an existing pair got ordinal {ordinal}");
+    check!(
+        fails,
+        ordinal == 0,
+        "DMS-2: default CREATE on an existing pair got ordinal {ordinal}"
+    );
     w.commit_batch().await.unwrap();
     check!(fails, !flagged(&w, "R"), "DMS-2: default CREATE flagged R");
-    check!(fails, min_reader(&w) == 2, "DMS-2: min_reader {} (3.5.5 refuses)", min_reader(&w));
+    check!(
+        fails,
+        min_reader(&w) == 2,
+        "DMS-2: min_reader {} (3.5.5 refuses)",
+        min_reader(&w)
+    );
     let got = weights(&w, a, b).await;
     check!(fails, got == vec![1], "DMS-2: default weights {got:?}");
 }
@@ -130,7 +142,11 @@ async fn knob_off_never_collapses(store: Arc<dyn ObjectStore>, fails: &mut Vec<S
     w.create_edge("R", a, b, &record(11), false).await.unwrap();
     w.commit_batch().await.unwrap();
     let got = weights(&w, a, b).await;
-    check!(fails, got == vec![1, 2, 11], "DMS-3: staged replace left {got:?}");
+    check!(
+        fails,
+        got == vec![1, 2, 11],
+        "DMS-3: staged replace left {got:?}"
+    );
 }
 
 /// 3. A rolled-back request leaves no parallel type behind (DMS-6).
@@ -145,8 +161,17 @@ async fn rollback_drops_parallel_types(store: Arc<dyn ObjectStore>, fails: &mut 
     w.upsert_node("Z", NodeId::new(), &NodeWriteRecord::default())
         .unwrap();
     w.commit_batch().await.unwrap();
-    check!(fails, !flagged(&w, "R"), "DMS-6: rolled-back parallel row flagged R");
-    check!(fails, min_reader(&w) == 2, "DMS-6: rollback min_reader {}", min_reader(&w));
+    check!(
+        fails,
+        !flagged(&w, "R"),
+        "DMS-6: rolled-back parallel row flagged R"
+    );
+    check!(
+        fails,
+        min_reader(&w) == 2,
+        "DMS-6: rollback min_reader {}",
+        min_reader(&w)
+    );
     // A request that survives next to a rolled-back one keeps its flag.
     let _keep = w.begin_staged_request();
     w.create_edge("R", a, b, &record(2), false).await.unwrap();
@@ -156,8 +181,16 @@ async fn rollback_drops_parallel_types(store: Arc<dyn ObjectStore>, fails: &mut 
     w.create_edge("S", a, b, &record(4), true).await.unwrap();
     w.rollback_staged_request(drop);
     w.commit_batch().await.unwrap();
-    check!(fails, flagged(&w, "R"), "DMS-6: surviving request lost its R flag");
-    check!(fails, !flagged(&w, "S"), "DMS-6: rolled-back request flagged S");
+    check!(
+        fails,
+        flagged(&w, "R"),
+        "DMS-6: surviving request lost its R flag"
+    );
+    check!(
+        fails,
+        !flagged(&w, "S"),
+        "DMS-6: rolled-back request flagged S"
+    );
     let got = weights(&w, a, b).await;
     check!(fails, got == vec![0, 2], "DMS-6: weights {got:?}");
 }
@@ -180,8 +213,17 @@ async fn discard_after_seal_drops_parallel_types(
     w.upsert_node("Z", NodeId::new(), &NodeWriteRecord::default())
         .unwrap();
     w.commit_batch().await.unwrap();
-    check!(fails, !flagged(&w, "R"), "DMS-6: discarded post-seal parallel row flagged R");
-    check!(fails, min_reader(&w) == 2, "DMS-6: seal min_reader {}", min_reader(&w));
+    check!(
+        fails,
+        !flagged(&w, "R"),
+        "DMS-6: discarded post-seal parallel row flagged R"
+    );
+    check!(
+        fails,
+        min_reader(&w) == 2,
+        "DMS-6: seal min_reader {}",
+        min_reader(&w)
+    );
 }
 
 /// 5./6. One batch rewriting one pair's row stops at the staged-bytes cap,
@@ -203,9 +245,8 @@ async fn rewrites_are_bounded(store: Arc<dyn ObjectStore>, fails: &mut Vec<Strin
         }
     }
     match refused {
-        None => fails.push(
-            "DMS-1: 400 x 1 KiB rewrites of one row staged about 80 MiB, no refusal".into(),
-        ),
+        None => fails
+            .push("DMS-1: 400 x 1 KiB rewrites of one row staged about 80 MiB, no refusal".into()),
         Some((at, err)) => {
             check!(
                 fails,
