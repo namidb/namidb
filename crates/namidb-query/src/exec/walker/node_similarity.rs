@@ -434,11 +434,62 @@ pub(super) async fn node_similarity_procedure(
             MEMORY_STOPS.fetch_add(1, AtomicOrdering::Relaxed);
         }
     })?;
+    let wants_nodes = yield_items.is_empty()
+        || yield_items
+            .iter()
+            .any(|(column, _)| column == "node1" || column == "node2");
+    let hydrated = if wants_nodes && hydrate_enabled() {
+        hydrate_pair_nodes(snapshot, &pairs).await?
+    } else {
+        HashMap::new()
+    };
+    let node = |id: NodeId| match hydrated.get(&id) {
+        Some(value) => value.clone(),
+        None => node_runtime(id),
+    };
     let raw = pairs
         .into_iter()
-        .map(|(a, b, s)| vec![node_runtime(a), node_runtime(b), RuntimeValue::Float(s)])
+        .map(|(a, b, s)| vec![node(a), node(b), RuntimeValue::Float(s)])
         .collect();
     project_proc_rows(PROC, &COLUMNS, raw, yield_items)
+}
+
+/// `NAMIDB_NODE_SIMILARITY_HYDRATE=0`: `node1` / `node2` are bare node
+/// references (no labels or properties), as in 3.6.0-rc1.
+fn hydrate_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_NODE_SIMILARITY_HYDRATE").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
+/// Nodes of the result pairs read once each, so `node1.prop` and
+/// `RETURN node1` see the stored node like any matched node.
+async fn hydrate_pair_nodes(
+    snapshot: &Snapshot<'_>,
+    pairs: &[(NodeId, NodeId, f64)],
+) -> Result<HashMap<NodeId, RuntimeValue>, ExecError> {
+    const CHUNK: usize = 1024;
+    let mut ids: Vec<NodeId> = pairs.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        namidb_storage::cancel::check()?;
+        let views = snapshot.batch_lookup_nodes("", chunk).await?;
+        for (id, view) in chunk.iter().zip(views) {
+            if let Some(view) = view {
+                out.insert(
+                    *id,
+                    RuntimeValue::Node(Box::new(crate::exec::NodeValue::from(view))),
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The projected adjacency of the all-pairs form: owners (the compared

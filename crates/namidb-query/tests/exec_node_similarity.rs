@@ -390,3 +390,82 @@ async fn bounded_by_memory_and_deadline_and_validates_options() {
         );
     }
 }
+
+/// The yielded nodes are the stored nodes: their properties and labels are
+/// readable, in the memtable and after a flush, in both forms.
+#[tokio::test]
+async fn yielded_nodes_carry_their_properties() {
+    let mut w = writer("sim-hydrate").await;
+    let a = sorted_ids(3);
+    let b = sorted_ids(4);
+    for (n, id) in a.iter().enumerate() {
+        let mut record = node();
+        record
+            .properties
+            .insert("n".to_string(), namidb_core::Value::I64(n as i64 + 1));
+        w.upsert_node("SA", *id, &record).unwrap();
+    }
+    for id in &b {
+        w.upsert_node("SB", *id, &node()).unwrap();
+    }
+    for (from, tos) in [(0, &[0, 1, 2][..]), (1, &[1, 2, 3][..]), (2, &[3][..])] {
+        for &to in tos {
+            w.upsert_edge("SR", a[from], b[to], &edge()).unwrap();
+        }
+    }
+    w.commit_batch().await.unwrap();
+    let want = vec![
+        (1, 2, "0.500".to_string()),
+        (2, 1, "0.500".to_string()),
+        (2, 3, "0.333".to_string()),
+        (3, 2, "0.333".to_string()),
+    ];
+    const ALL: &str = "CALL algo.nodeSimilarity({edge_types:['SR']}) \
+        YIELD node1, node2, similarity RETURN node1.n AS x, node2.n AS y, similarity AS s";
+    assert_eq!(pair_props(&w, ALL).await, want);
+    w.flush(namidb_core::schema::Schema::default())
+        .await
+        .unwrap();
+    assert_eq!(pair_props(&w, ALL).await, want);
+    let snap = w.snapshot();
+    let plan = lower(
+        &parse(
+            "CALL algo.nodeSimilarity({edge_types:['SR']}) YIELD node1 \
+             RETURN DISTINCT labels(node1) AS l",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let rows = execute_with_limits(&plan, &snap, &Params::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get("l"),
+        Some(&RuntimeValue::List(vec![RuntimeValue::String("SA".into())]))
+    );
+}
+
+async fn pair_props(w: &WriterSession, cypher: &str) -> Vec<(i64, i64, String)> {
+    let snap = w.snapshot();
+    let plan = lower(&parse(cypher).unwrap()).unwrap();
+    let rows = execute_with_limits(&plan, &snap, &Params::new(), None, None)
+        .await
+        .unwrap();
+    let mut out: Vec<(i64, i64, String)> = rows
+        .iter()
+        .map(|row| {
+            let int = |col: &str| match row.get(col) {
+                Some(RuntimeValue::Integer(v)) => *v,
+                other => panic!("{col}: {other:?}"),
+            };
+            let similarity = match row.get("s") {
+                Some(RuntimeValue::Float(s)) => format!("{s:.3}"),
+                other => panic!("s: {other:?}"),
+            };
+            (int("x"), int("y"), similarity)
+        })
+        .collect();
+    out.sort();
+    out
+}
