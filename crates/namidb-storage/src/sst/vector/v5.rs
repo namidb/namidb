@@ -245,9 +245,9 @@ impl VectorV5SearchOptions {
     /// `nprobe = max(ef / 4, floor)` pages (floor 128 with RaBitQ codes,
     /// 64 without), widened to 8x for selective native filters, as in
     /// 3.5.4; plus a row budget: at least `floor * 256` rows and `ef * 512`
-    /// (RaBitQ; 256 int8) rows, widening to 8x that. `NAMIDB_VECTOR_PROBE_ROWS=0`
-    /// drops the row budget (3.5.4's pages only); `NAMIDB_VECTOR_PROBE_ROWS_PER_EF`
-    /// overrides the rows per `ef`.
+    /// (RaBitQ; 256 int8) rows, widening to 8x that, only with
+    /// `NAMIDB_VECTOR_PROBE_ROWS=1` (default: 3.5.4's pages only);
+    /// `NAMIDB_VECTOR_PROBE_ROWS_PER_EF` overrides the rows per `ef`.
     pub fn engine(reader: &VectorV5Reader, ef: usize) -> Self {
         let page_count = reader.page_count().max(1);
         // `ef` remains the public accuracy knob. A natural cluster of
@@ -326,15 +326,55 @@ pub(crate) fn adaptive_step_need(k: usize) -> usize {
     k.saturating_mul(tau).div_ceil(1000).max(1)
 }
 
-/// `NAMIDB_VECTOR_PROBE_ROWS=0`: probe by pages only (3.5.4).
-fn probe_rows_enabled() -> bool {
+/// `NAMIDB_VECTOR_MEMBER_PROBE_DENSE=0`: a partial member probe stops at a
+/// re-rank pool of members with the unfiltered candidate cap (3.6.0-rc1),
+/// which missed true top-`k` members of a selective filter that the 3.5.5
+/// member scan returns.
+pub(crate) fn member_probe_dense_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = MEMBER_PROBE_DENSE_OVERRIDE.with(|cell| cell.get()) {
+        return enabled;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         !matches!(
-            std::env::var("NAMIDB_VECTOR_PROBE_ROWS").as_deref(),
+            std::env::var("NAMIDB_VECTOR_MEMBER_PROBE_DENSE").as_deref(),
             Ok("0" | "false" | "off")
         )
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: force the dense member probe on this thread.
+    pub(crate) static MEMBER_PROBE_DENSE_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `NAMIDB_VECTOR_PROBE_ROWS=1`: add the row budget to the page budget.
+/// Off by default (3.5.4/3.5.5's pages only): on a 386k-row base of small
+/// leaves the row budget probed 3-6x the rows of the page budget, which made
+/// unfiltered k=200..1000 and ef=10..2000 searches 2.2-5.3x slower than
+/// 3.5.5 on CPU, mostly for the same rows.
+fn probe_rows_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = PROBE_ROWS_OVERRIDE.with(|cell| cell.get()) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NAMIDB_VECTOR_PROBE_ROWS").as_deref(),
+            Ok("1" | "true" | "on")
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: force the probe row budget on this thread.
+    pub(crate) static PROBE_ROWS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Rows of probe width per unit of `ef`: [`DEFAULT_PROBE_ROWS_PER_EF`] with

@@ -13023,11 +13023,15 @@ async fn try_index_search(
     // are provably every admitted persisted vector, and the route.
     #[allow(clippy::type_complexity)]
     let mut prepared_round: Option<(Vec<(NodeId, f32)>, bool, bool, Route)> = None;
-    if let Some(membership) = membership.as_ref().filter(|_| {
+    if let Some(membership) = membership.as_ref().filter(|membership| {
         widen
             && !index_decides_filter
             && vector_routes::enabled(Switch::MemberProbe)
             && vector_member_routes_enabled()
+            // A broad filter fills `k` on the diluted round, which reads no
+            // id blocks: probing its members only costs more.
+            && (membership.selectivity() < vector_routes::member_probe_max_selectivity()
+                || vector_routes::member_probe_max_selectivity() >= 1.0)
     }) {
         // Probe like an unfiltered search of `k`, offering only members:
         // every hit is a member (no dilution, no post-filter), and fresh

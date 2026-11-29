@@ -133,10 +133,13 @@ type Predicate = fn(&Doc) -> bool;
 
 /// `(procedure filter, the same filter on the model, the route a flushed
 /// corpus takes with every 3.6 switch on)`.
-const FILTERS: [(&str, Predicate, Route); 6] = [
+const FILTERS: [(&str, Predicate, Route); 7] = [
     // An unindexed integer range admitting ~1/12: more members than the
     // exact set takes.
     ("{level: {lte: 0}}", |d| d.level <= 0, Route::MemberProbe),
+    // A broad range (~1/2): the diluted x8 round fills `k`, so the member
+    // probe (and its id reads) is not taken.
+    ("{level: {lte: 5}}", |d| d.level <= 5, Route::Diluted),
     // A range and an indexed equality: ~1/480, scored exactly.
     (
         "{level: {lte: 0}, parentId: 'p3'}",
@@ -378,7 +381,7 @@ async fn unsupported_groups_skip_the_doomed_probe_and_size_past_x8() {
     let mut rng = Rng(36_003);
     let (writer, model) = corpus("v2-sizing", 24_000, VectorQuantization::None, &mut rng).await;
     let snapshot = writer.snapshot();
-    let (filter, keep, _) = FILTERS[5];
+    let (filter, keep, _) = FILTERS[6];
     for k in [10, 40] {
         let query = rng.embedding();
         let mut params = Params::new();
