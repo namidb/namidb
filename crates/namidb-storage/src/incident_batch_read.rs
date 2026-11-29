@@ -198,13 +198,14 @@ impl Snapshot<'_> {
             }
         }
         let per_key = scan_edges_per_key();
-        let results: Vec<Vec<EdgeRowProjection>> = stream::iter(by_sst)
+        // 3.6 review: charge and fold each SST's rows as it finishes rather
+        // than collecting every SST's rows before the first charge.
+        let mut results = stream::iter(by_sst)
             .map(|(idx, sst_keys)| self.incident_rows_in_sst(idx, sst_keys, per_key))
-            .buffer_unordered(SST_CONCURRENCY)
-            .try_collect()
-            .await?;
+            .buffer_unordered(SST_CONCURRENCY);
         let mut meter = crate::cancel::RetainMeter::new();
-        for rows in results {
+        while let Some(rows) = results.next().await {
+            let rows: Vec<EdgeRowProjection> = rows?;
             if meter.active() {
                 meter.add(rows.len() * std::mem::size_of::<EdgeRowProjection>())?;
             }
