@@ -435,8 +435,9 @@ impl WriterSession {
         }
         // 3.6 c-edges: no write-operator scope is open on the writer while a
         // set is applied; rows a cancelled statement left behind are dropped
-        // (its request failed).
-        self.abandon_edge_rows();
+        // (its request failed). A statement in progress holds the writer
+        // mutably, so none of its rows can be here.
+        self.abandon_unfinished_edge_rows();
         if let Err(conflict) = self.validate_concurrent_write_set(set) {
             return Ok(Err(conflict));
         }

@@ -61,6 +61,22 @@ pub const EDGE_ROW_SCOPE_MAX_ROWS_ENV: &str = "NAMIDB_EDGE_ROW_SCOPE_MAX_ROWS";
 
 const DEFAULT_MAX_ROWS: usize = 65_536;
 
+/// `NAMIDB_EDGE_ROW_SETTLE_DROP_BATCH` (default on, 3.6 c-int2): `0` keeps
+/// a batch staged after its seal-time relationship-row settle failed.
+pub const SETTLE_DROP_BATCH_ENV: &str = "NAMIDB_EDGE_ROW_SETTLE_DROP_BATCH";
+
+static SETTLE_DROPPED_BATCHES: AtomicU64 = AtomicU64::new(0);
+static ABANDONED_UNFINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// `(batches dropped because a seal/commit settle failed, unfinished
+/// statements whose unstaged relationship rows were dropped)` since start.
+pub fn edge_row_settle_stats() -> (u64, u64) {
+    (
+        SETTLE_DROPPED_BATCHES.load(Ordering::Relaxed),
+        ABANDONED_UNFINISHED.load(Ordering::Relaxed),
+    )
+}
+
 /// Whether scopes and batched preloads are on ([`EDGE_ROW_BATCH_ENV`]).
 pub fn edge_row_batch_enabled() -> bool {
     !crate::background::env_flag_off(EDGE_ROW_BATCH_ENV)
@@ -285,6 +301,50 @@ impl WriterSession {
             ..Default::default()
         });
         result.map(|()| last)
+    }
+
+    /// [`Self::settle_edge_rows`] at a seal or commit (3.6 c-int2). A
+    /// settle that fails part-way has staged a prefix of the scope's rows
+    /// and lost the rest, so the batch would hold part of a statement: the
+    /// whole uncommitted batch is dropped (as every caller of a failed
+    /// commit does) and the error returned, so a retry can never make that
+    /// prefix durable. `NAMIDB_EDGE_ROW_SETTLE_DROP_BATCH=0` keeps the
+    /// partial batch staged (the earlier 3.6 behaviour).
+    pub(crate) fn settle_edge_rows_or_drop_batch(&mut self) -> Result<()> {
+        match self.settle_edge_rows() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if !crate::background::env_flag_off(SETTLE_DROP_BATCH_ENV) {
+                    SETTLE_DROPPED_BATCHES.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        error = %error,
+                        "relationship rows could not be staged at commit; the batch is dropped"
+                    );
+                    self.discard_batch();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Drop the rows a statement that never finished left in a scope,
+    /// before the next statement stages anything on the writer (a request
+    /// scope opens, or a concurrent write set is applied). A statement
+    /// running on this writer holds it mutably, so nothing it is still
+    /// writing can be here: the rows belong to a dropped (cancelled)
+    /// statement whose request is rolled back. 3.6 c-int2: the types only
+    /// those rows made parallel are recounted, so they do not stamp the
+    /// next commit's format.
+    pub(crate) fn abandon_unfinished_edge_rows(&mut self) {
+        let dirty = self.has_unstaged_edge_rows();
+        if dirty {
+            ABANDONED_UNFINISHED.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("dropping relationship rows a cancelled statement left unstaged");
+        }
+        self.abandon_edge_rows();
+        if dirty {
+            self.recount_parallel_staging(true);
+        }
     }
 
     /// Forget every cached row without staging it (rollback / discard).

@@ -105,8 +105,8 @@ pub use pipeline::{
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
 mod edge_rows;
 pub use edge_rows::{
-    edge_row_batch_enabled, edge_row_global_stats, EdgeRowPreload, EdgeRowStats,
-    EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV,
+    edge_row_batch_enabled, edge_row_global_stats, edge_row_settle_stats, EdgeRowPreload,
+    EdgeRowStats, EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV, SETTLE_DROP_BATCH_ENV,
 };
 pub use pipeline::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
@@ -1952,10 +1952,7 @@ impl WriterSession {
     pub fn begin_staged_request(&mut self) -> StageMark {
         // 3.6 c-edges: rows a cancelled statement left in a scope belong to
         // a request that failed; they are never staged.
-        if self.has_unstaged_edge_rows() {
-            tracing::warn!("dropping relationship rows a cancelled statement left unstaged");
-        }
-        self.abandon_edge_rows();
+        self.abandon_unfinished_edge_rows();
         self.unique_index.begin_request();
         StageMark {
             records: self.pending.records.len(),
@@ -2787,8 +2784,10 @@ impl WriterSession {
             ));
         }
         // 3.6 c-edges: rows a write-operator scope still holds are part of
-        // the batch.
-        self.settle_edge_rows()?;
+        // the batch. 3.6 c-int2: a settle that fails part-way would leave a
+        // prefix of those rows staged; the batch is dropped instead, so no
+        // retry can make a partial statement durable.
+        self.settle_edge_rows_or_drop_batch()?;
         if self.pending.is_empty() {
             return Ok(CommitOutcome::Empty);
         }

@@ -1087,8 +1087,8 @@ impl WriterSession {
             ));
         }
         // 3.6 c-edges: rows a write-operator scope still holds are part of
-        // the batch.
-        self.settle_edge_rows()?;
+        // the batch (c-int2: all of them, or the batch is dropped).
+        self.settle_edge_rows_or_drop_batch()?;
         if self.pending.is_empty() {
             return Ok(None);
         }

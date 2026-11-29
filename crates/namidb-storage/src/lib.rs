@@ -147,8 +147,8 @@ pub use ingest::{
 };
 // 3.6 c-edges: relationship rows read and staged once per write operator.
 pub use ingest::{
-    edge_row_batch_enabled, edge_row_global_stats, EdgeRowPreload, EdgeRowStats,
-    EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV,
+    edge_row_batch_enabled, edge_row_global_stats, edge_row_settle_stats, EdgeRowPreload,
+    EdgeRowStats, EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV, SETTLE_DROP_BATCH_ENV,
 };
 // 3.6 fmw: concurrent write statements.
 pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};
