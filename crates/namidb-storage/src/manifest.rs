@@ -122,6 +122,13 @@ pub struct Manifest {
     /// raises the format stamp so older releases refuse the namespace.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parallel_edge_types: Vec<String>,
+    /// 3.6 c-edges: the flagged types whose edge SSTs carry multiplicity
+    /// sidecars maintained by this build ([`crate::parallel_meta`]). Absent
+    /// while empty; only ever names types in `parallel_edge_types`. A build
+    /// that does not know the field drops it on rewrite, which only sends
+    /// the type back through the sidecar backfill.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parallel_edge_meta: std::collections::BTreeMap<String, crate::parallel_meta::ParallelEdgeMeta>,
     /// Declared relationship-property indexes
     /// (`CREATE INDEX FOR ()-[r:T]-() ON (r.p)`). Their postings are
     /// sidecars of the forward edge SSTs ([`crate::rel_index`]). Absent
@@ -154,6 +161,7 @@ impl Manifest {
             .binary_search_by(|t| t.as_str().cmp(edge_type))
         {
             self.parallel_edge_types.insert(at, edge_type.to_string());
+            crate::parallel_meta::note_flagged(self, edge_type);
         }
         self.require_format(crate::parallel_edges::PARALLEL_EDGES_MIN_FORMAT);
     }
@@ -196,6 +204,7 @@ impl Manifest {
             search_lsm: Vec::new(),
             storage_format: Some(StorageFormat::current()),
             parallel_edge_types: Vec::new(),
+            parallel_edge_meta: std::collections::BTreeMap::new(),
             relationship_indexes: Vec::new(),
         }
     }
@@ -219,6 +228,7 @@ impl Manifest {
             search_lsm: self.search_lsm.clone(),
             storage_format: Some(StorageFormat::successor(self.storage_format.as_ref())),
             parallel_edge_types: self.parallel_edge_types.clone(),
+            parallel_edge_meta: self.parallel_edge_meta.clone(),
             relationship_indexes: self.relationship_indexes.clone(),
         };
         crate::format::stamp_feature_formats(&mut next);
@@ -2270,6 +2280,10 @@ impl ManifestStore {
                             "adopted orphan manifest body: published the pointer of an \
                              interrupted commit"
                         );
+                        // 3.6 c-edges (FMT-7): the interrupted commit raised
+                        // the format (its first parallel relationship); the
+                        // stamp and the rows land together.
+                        crate::parallel_meta::note_orphan_adopted(&base.manifest, &orphan);
                         self.write_advisory_current(version, pointer_bytes).await?;
                     }
                     // Someone (possibly the interrupted writer itself)

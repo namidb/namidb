@@ -1241,6 +1241,7 @@ impl Metrics {
         }
         render_memory_bound_counters(&mut out);
         render_fedge_counters(&mut out);
+        render_c_edges_counters(&mut out); // 3.6 c-edges
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -2731,6 +2732,60 @@ fn render_fedge_counters(out: &mut String) {
         let _ = writeln!(
             out,
             "namidb_relationship_index_total{{event=\"{event}\"}} {value}"
+        );
+    }
+}
+
+// 3.6 c-edges
+fn render_c_edges_counters(out: &mut String) {
+    use std::fmt::Write as _;
+    let rows = namidb_storage::edge_row_global_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_relationship_row_total Relationship-row work of write operators: \
+         committed snapshots taken (snapshot), batched probes (probe_batch), pairs probed \
+         (probed_pair), rows hydrated (hydrated_row), single-pair committed reads \
+         (point_read), writes answered by the operator cache (cache_hit) or the staged \
+         batch (staged_hit), and rows staged (row_staged)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_relationship_row_total counter");
+    for (event, value) in [
+        ("snapshot", rows.snapshots),
+        ("probe_batch", rows.probe_batches),
+        ("probed_pair", rows.probed_pairs),
+        ("hydrated_row", rows.hydrated_rows),
+        ("point_read", rows.point_reads),
+        ("cache_hit", rows.cache_hits),
+        ("staged_hit", rows.staged_hits),
+        ("row_staged", rows.rows_staged),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_relationship_row_total{{event=\"{event}\"}} {value}"
+        );
+    }
+    let meta = namidb_storage::parallel_meta::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_parallel_edge_meta_total Parallel-relationship multiplicity metadata: \
+         sidecars written (sidecar_written), topology reads answered from it (answer) or \
+         sent to the edge rows (fallback), pairs resolved (pair_resolved), types returned \
+         to plain (unflagged) or adopted after the backfill (adopted), and interrupted \
+         commits adopted that raised the format (format_orphan_adopted)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_parallel_edge_meta_total counter");
+    for (event, value) in [
+        ("sidecar_written", meta.sidecars_written),
+        ("answer", meta.meta_answers),
+        ("fallback", meta.meta_fallbacks),
+        ("pair_resolved", meta.pairs_resolved),
+        ("unflagged", meta.types_unflagged),
+        ("adopted", meta.types_adopted),
+        ("format_orphan_adopted", meta.feature_orphans_adopted),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_parallel_edge_meta_total{{event=\"{event}\"}} {value}"
         );
     }
 }

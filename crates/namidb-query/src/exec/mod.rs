@@ -10,6 +10,7 @@ pub mod auto_index;
 // 3.6 fmw: concurrent write statements.
 pub mod concurrent;
 pub mod delete_batch;
+pub(crate) mod edge_row_batch; // 3.6 c-edges
 pub mod expr;
 pub mod factor;
 pub mod fusion;

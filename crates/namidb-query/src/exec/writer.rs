@@ -363,6 +363,22 @@ fn execute_write_inner_mode<'a>(
                 } else {
                     Vec::new()
                 };
+                // 3.6 c-edges: relationship rows read once per chunk, staged
+                // once per pair.
+                if crate::exec::edge_row_batch::create_scope_eligible(elements) {
+                    writer.begin_edge_row_scope();
+                    let result = Box::pin(create_rows_scoped(
+                        elements,
+                        rows,
+                        writer,
+                        params,
+                        outcome,
+                        retain_output.then_some(&mut out),
+                    ))
+                    .await;
+                    crate::exec::edge_row_batch::end_scope(writer, result)?;
+                    return Ok(out);
+                }
                 for row in rows {
                     crate::exec::limits::check_deadline()?;
                     let new_row = apply_create(elements, row, writer, params, outcome).await?;
@@ -410,13 +426,35 @@ fn execute_write_inner_mode<'a>(
                 } else {
                     Vec::new()
                 };
-                for row in rows {
-                    crate::exec::limits::check_deadline()?;
-                    let new_row = apply_sets(items, row, writer, params, outcome).await?;
-                    if retain_output {
-                        out.push(new_row);
+                // 3.6 c-edges: `SET r ...` on a type holding parallel rows
+                // reads each pair's row once per chunk.
+                let aliases: Vec<&str> = items.iter().map(SetOp::target_alias).collect();
+                writer.begin_edge_row_scope();
+                let result = Box::pin(async {
+                    let mut rows = rows.into_iter();
+                    loop {
+                        let chunk: Vec<Row> = rows
+                            .by_ref()
+                            .take(crate::exec::edge_row_batch::CHUNK_ROWS)
+                            .collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        crate::exec::edge_row_batch::preload_bound_rels(&aliases, &chunk, writer)
+                            .await?;
+                        for row in chunk {
+                            crate::exec::limits::check_deadline()?;
+                            let new_row = apply_sets(items, row, writer, params, outcome).await?;
+                            if retain_output {
+                                out.push(new_row);
+                            }
+                        }
+                        writer.settle_edge_rows().map_err(ExecError::from)?;
                     }
-                }
+                    Ok::<(), ExecError>(())
+                })
+                .await;
+                crate::exec::edge_row_batch::end_scope(writer, result)?;
                 Ok(out)
             }
 
@@ -427,13 +465,40 @@ fn execute_write_inner_mode<'a>(
                 } else {
                     Vec::new()
                 };
-                for row in rows {
-                    crate::exec::limits::check_deadline()?;
-                    let new_row = apply_removes(items, row, writer, outcome).await?;
-                    if retain_output {
-                        out.push(new_row);
+                // 3.6 c-edges: as for SET.
+                let aliases: Vec<&str> = items
+                    .iter()
+                    .map(|item| match item {
+                        RemoveOp::Property { target_alias, .. }
+                        | RemoveOp::Labels { target_alias, .. } => target_alias.as_str(),
+                    })
+                    .collect();
+                writer.begin_edge_row_scope();
+                let result = Box::pin(async {
+                    let mut rows = rows.into_iter();
+                    loop {
+                        let chunk: Vec<Row> = rows
+                            .by_ref()
+                            .take(crate::exec::edge_row_batch::CHUNK_ROWS)
+                            .collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        crate::exec::edge_row_batch::preload_bound_rels(&aliases, &chunk, writer)
+                            .await?;
+                        for row in chunk {
+                            crate::exec::limits::check_deadline()?;
+                            let new_row = apply_removes(items, row, writer, outcome).await?;
+                            if retain_output {
+                                out.push(new_row);
+                            }
+                        }
+                        writer.settle_edge_rows().map_err(ExecError::from)?;
                     }
-                }
+                    Ok::<(), ExecError>(())
+                })
+                .await;
+                crate::exec::edge_row_batch::end_scope(writer, result)?;
                 Ok(out)
             }
 
@@ -2840,6 +2905,38 @@ fn not_null_label(writer: &WriterSession, labels: &[String], key: &str) -> Optio
     })
 }
 
+/// The `CREATE` operator's row loop inside a relationship-row scope (3.6
+/// c-edges): per chunk, one preload of the pairs the chunk creates between
+/// already-bound nodes, the creates, then the chunk's changed rows staged.
+async fn create_rows_scoped(
+    elements: &[CreateElement],
+    rows: Vec<Row>,
+    writer: &mut WriterSession,
+    params: &Params,
+    outcome: &mut WriteOutcome,
+    mut out: Option<&mut Vec<Row>>,
+) -> Result<(), ExecError> {
+    let mut rows = rows.into_iter();
+    loop {
+        let chunk: Vec<Row> = rows
+            .by_ref()
+            .take(crate::exec::edge_row_batch::CHUNK_ROWS)
+            .collect();
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        crate::exec::edge_row_batch::preload_create(elements, &chunk, writer, outcome).await?;
+        for row in chunk {
+            crate::exec::limits::check_deadline()?;
+            let new_row = apply_create(elements, row, writer, params, outcome).await?;
+            if let Some(out) = out.as_deref_mut() {
+                out.push(new_row);
+            }
+        }
+        writer.settle_edge_rows().map_err(ExecError::from)?;
+    }
+}
+
 async fn apply_create(
     elements: &[CreateElement],
     mut row: Row,
@@ -2847,6 +2944,9 @@ async fn apply_create(
     params: &Params,
     outcome: &mut WriteOutcome,
 ) -> Result<Row, ExecError> {
+    // 3.6 c-edges: nodes this pattern creates for this row (fresh endpoints
+    // even past the statement-wide `created_node_ids` cap).
+    let mut row_created: Vec<NodeId> = Vec::new();
     for elem in elements {
         match elem {
             CreateElement::Node {
@@ -2935,6 +3035,7 @@ async fn apply_create(
                     .map_err(ExecError::from)?;
                 outcome.nodes_created += 1;
                 note_created_node(outcome, id);
+                row_created.push(id);
                 let node_value = NodeValue {
                     id,
                     labels: labels.iter().cloned().collect(),
@@ -2997,7 +3098,9 @@ async fn apply_create(
                 // CREATE always makes a new relationship: next to an existing
                 // one of the same type between the same nodes it gets the
                 // pair's next ordinal (NAMIDB_PARALLEL_EDGES=0: 3.5.5 replace).
-                let fresh_endpoint = outcome.created_node_ids.contains(&src)
+                let fresh_endpoint = row_created.contains(&src)
+                    || row_created.contains(&dst)
+                    || outcome.created_node_ids.contains(&src)
                     || outcome.created_node_ids.contains(&dst)
                     || outcome
                         .absent_edge_hint

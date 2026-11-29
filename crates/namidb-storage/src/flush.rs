@@ -514,6 +514,7 @@ pub(crate) async fn build_and_upload(
     let build_schema = schema.clone();
     let build_label_dict = base.manifest.label_dict.clone();
     let build_rel_indexes = base.manifest.relationship_indexes.clone();
+    let build_par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
     let (pendings, node_rows) = run_flush_build(move || {
         let pendings = build_pending_ssts(
             &build_paths,
@@ -522,6 +523,7 @@ pub(crate) async fn build_and_upload(
             &build_schema,
             &build_label_dict,
             &build_rel_indexes,
+            &build_par_backfill,
         )?;
         Ok((pendings, node_rows))
     })
@@ -772,6 +774,7 @@ fn build_pending_ssts(
     schema: &Schema,
     label_dict: &LabelDictionary,
     rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_backfill: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<PendingSst>> {
     let mut pendings = Vec::new();
 
@@ -841,13 +844,30 @@ fn build_pending_ssts(
             forward_pending.descriptor.equality_property_indices = indices;
             forward_pending.index_sidecars.extend(bodies);
         }
-        pendings.push(forward_pending);
-        pendings.push(prepare_edge_pending(
+        // 3.6 c-edges: multiplicity sidecars of parallel relationship rows.
+        let force = par_backfill.contains(&edge_type);
+        attach_parallel_meta(
             paths,
+            &mut forward_pending,
+            &forward_rows,
+            &declared_property_names,
+            EdgeDirection::Forward,
             &edge_type,
+            force,
+        )?;
+        pendings.push(forward_pending);
+        let mut inverse_pending =
+            prepare_edge_pending(paths, &edge_type, EdgeDirection::Inverse, inverse);
+        attach_parallel_meta(
+            paths,
+            &mut inverse_pending,
+            &inverse_rows,
+            &declared_property_names,
             EdgeDirection::Inverse,
-            inverse,
-        ));
+            &edge_type,
+            force,
+        )?;
+        pendings.push(inverse_pending);
     }
 
     Ok(pendings)
@@ -2666,6 +2686,36 @@ pub(crate) fn finish_external_posting(
     Ok(())
 }
 
+/// Attach the parallel-relationship multiplicity sidecar of one edge SST
+/// (3.6 c-edges, [`crate::parallel_meta`]) when it holds reserved rows (or
+/// `force`, the backfill of a type flagged by an older build).
+fn attach_parallel_meta(
+    paths: &NamespacePaths,
+    pending: &mut PendingSst,
+    rows: &[EdgeStreamRow],
+    declared: &[String],
+    direction: EdgeDirection,
+    edge_type: &str,
+    force: bool,
+) -> Result<()> {
+    let Some(mut collector) =
+        crate::parallel_meta::ParallelMetaCollector::new(declared, direction, force)
+    else {
+        return Ok(());
+    };
+    for row in rows {
+        collector.observe(row)?;
+    }
+    let descriptor = &pending.descriptor;
+    if let Some((index, path, body)) =
+        collector.finish(paths, descriptor.level.as_u32(), &descriptor.id, edge_type)
+    {
+        pending.descriptor.equality_property_indices.push(index);
+        pending.index_sidecars.push((path, SidecarPayload::from(body)));
+    }
+    Ok(())
+}
+
 fn prepare_edge_pending(
     paths: &NamespacePaths,
     edge_type: &str,
@@ -3569,13 +3619,35 @@ pub mod builder {
             &inverse_rows,
             EdgeDirection::Inverse,
         )?;
+        let mut fwd = prepare_edge_pending(paths, edge_type, EdgeDirection::Forward, fwd);
+        let mut inv = prepare_edge_pending(paths, edge_type, EdgeDirection::Inverse, inv);
+        // 3.6 c-edges: every edge SST holding a reserved row carries the
+        // multiplicity sidecar, whichever path built it.
+        super::attach_parallel_meta(
+            paths,
+            &mut fwd,
+            &forward_rows,
+            &declared_property_names,
+            EdgeDirection::Forward,
+            edge_type,
+            false,
+        )?;
+        super::attach_parallel_meta(
+            paths,
+            &mut inv,
+            &inverse_rows,
+            &declared_property_names,
+            EdgeDirection::Inverse,
+            edge_type,
+            false,
+        )?;
         Ok(vec![
             BuiltSst {
-                inner: prepare_edge_pending(paths, edge_type, EdgeDirection::Forward, fwd),
+                inner: fwd,
                 label_dict: LabelDictionary::new(),
             },
             BuiltSst {
-                inner: prepare_edge_pending(paths, edge_type, EdgeDirection::Inverse, inv),
+                inner: inv,
                 label_dict: LabelDictionary::new(),
             },
         ])
@@ -4093,6 +4165,7 @@ mod tests {
             &SchemaBuilder::new().build(),
             &dict,
             &[],
+            &Default::default(),
         )
         .unwrap();
         let per_row = (NODE_RECORD_DECODES.with(|n| n.get()) - before) / rows.len();

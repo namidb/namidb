@@ -398,6 +398,9 @@ pub(super) fn next_manifest(
     for edge_type in parallel_types {
         next.mark_parallel_edges(edge_type);
     }
+    // 3.6 c-edges: the type cannot return to plain before this segment is
+    // flushed.
+    crate::parallel_meta::note_commit(&mut next, parallel_types, seq);
     next.wal_segments.push(WalSegmentDescriptor {
         seq,
         path: segment_path.as_ref().to_string(),
@@ -1049,6 +1052,7 @@ impl WriterSession {
     /// Drop every staged row (the in-flight prefix included) after a failed
     /// in-flight commit.
     fn drop_all_staged(&mut self, failure: Option<Arc<CommitFailure>>) {
+        self.abandon_edge_rows();
         self.fw1.in_flight = None;
         self.fw1.staged_since_seal.reset();
         self.fw1.point_seeds.store(0, Ordering::Relaxed);
@@ -1082,6 +1086,9 @@ impl WriterSession {
                 "writer session poisoned by a prior terminal commit failure; drop and reopen",
             ));
         }
+        // 3.6 c-edges: rows a write-operator scope still holds are part of
+        // the batch.
+        self.settle_edge_rows()?;
         if self.pending.is_empty() {
             return Ok(None);
         }
@@ -1167,6 +1174,8 @@ impl WriterSession {
     /// [`Self::discard_batch`] while a batch is in flight: drop only the rows
     /// staged after the seal. Returns how many records were dropped.
     pub(super) fn discard_after_seal(&mut self) -> Option<usize> {
+        self.fw1.in_flight.as_ref()?;
+        self.abandon_edge_rows();
         let in_flight = self.fw1.in_flight.as_ref()?;
         let (records, payloads, node_mutations) = (
             in_flight.records,

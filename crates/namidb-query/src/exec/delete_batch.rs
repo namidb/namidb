@@ -115,7 +115,80 @@ pub(crate) async fn apply_delete_rows(
     // Keyed by the relationship's identity, ordinal included (3.6 fedge:
     // parallel relationships of one pair are distinct targets).
     let mut seen_rels: HashSet<(String, NodeId, NodeId, u32)> = HashSet::new();
+    // 3.6 c-edges: relationship targets of types holding parallel rows read
+    // each pair's row once (one snapshot per chunk of rows) and stage it
+    // once, inside a write scope closed before the node pass.
+    let rel_aliases: Vec<&str> = targets
+        .iter()
+        .filter_map(|target| match &target.kind {
+            ExpressionKind::Variable(id) => Some(id.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    writer.begin_edge_row_scope();
+    let staged = Box::pin(stage_targets(
+        targets,
+        &rel_aliases,
+        rows,
+        writer,
+        params,
+        outcome,
+        &mut nodes,
+        &mut seen_nodes,
+        &mut seen_rels,
+    ))
+    .await;
+    crate::exec::edge_row_batch::end_scope(writer, staged)?;
+    drop(seen_rels);
+    drop(seen_nodes);
+    if nodes.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Nodes, a batch at a time: resolve their incident edges in one pass
+    // per edge type and direction, then stage the tombstones.
+    let edge_types = writer.observed_edge_types();
+    for chunk in nodes.chunks(batch_nodes()) {
+        crate::exec::limits::check_deadline()?;
+        let mut keys = chunk.to_vec();
+        keys.sort_unstable();
+        resolve_incident_edges(&keys, &edge_types, detach, writer, outcome).await?;
+        for (index, id) in chunk.iter().enumerate() {
+            if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                crate::exec::limits::check_deadline()?;
+            }
+            // The label argument is vestigial: a tombstone is keyed by id.
+            writer
+                .tombstone_node(String::new(), *id)
+                .map_err(ExecError::from)?;
+            outcome.nodes_deleted += 1;
+        }
+        namidb_storage::deferred_counters::add(&NODES, chunk.len() as u64);
+    }
+    Ok(())
+}
+
+/// Phase 1 of [`apply_delete_rows`]: evaluate every target, stage the
+/// relationship targets, collect the node targets.
+#[allow(clippy::too_many_arguments)]
+async fn stage_targets(
+    targets: &[Expression],
+    rel_aliases: &[&str],
+    rows: &[Row],
+    writer: &mut WriterSession,
+    params: &Params,
+    outcome: &mut WriteOutcome,
+    nodes: &mut Vec<NodeId>,
+    seen_nodes: &mut HashSet<NodeId>,
+    seen_rels: &mut HashSet<(String, NodeId, NodeId, u32)>,
+) -> Result<(), ExecError> {
     for (index, row) in rows.iter().enumerate() {
+        if index % crate::exec::edge_row_batch::CHUNK_ROWS == 0 {
+            let end = (index + crate::exec::edge_row_batch::CHUNK_ROWS).min(rows.len());
+            writer.settle_edge_rows().map_err(ExecError::from)?;
+            crate::exec::edge_row_batch::preload_bound_rels(rel_aliases, &rows[index..end], writer)
+                .await?;
+        }
         if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
             crate::exec::limits::check_deadline()?;
         }
@@ -160,32 +233,6 @@ pub(crate) async fn apply_delete_rows(
             }
         }
     }
-    drop(seen_rels);
-    drop(seen_nodes);
-    if nodes.is_empty() {
-        return Ok(());
-    }
-
-    // 2. Nodes, a batch at a time: resolve their incident edges in one pass
-    // per edge type and direction, then stage the tombstones.
-    let edge_types = writer.observed_edge_types();
-    for chunk in nodes.chunks(batch_nodes()) {
-        crate::exec::limits::check_deadline()?;
-        let mut keys = chunk.to_vec();
-        keys.sort_unstable();
-        resolve_incident_edges(&keys, &edge_types, detach, writer, outcome).await?;
-        for (index, id) in chunk.iter().enumerate() {
-            if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
-                crate::exec::limits::check_deadline()?;
-            }
-            // The label argument is vestigial: a tombstone is keyed by id.
-            writer
-                .tombstone_node(String::new(), *id)
-                .map_err(ExecError::from)?;
-            outcome.nodes_deleted += 1;
-        }
-        namidb_storage::deferred_counters::add(&NODES, chunk.len() as u64);
-    }
     Ok(())
 }
 
@@ -204,6 +251,7 @@ async fn resolve_incident_edges(
     let mut next = 0;
     while next < passes.len() {
         let mut found: Vec<(usize, NodeId, NodeId)> = Vec::new();
+        let mut removed_counts: Vec<u64>;
         {
             // One snapshot for as many passes as fit. An edge between two
             // nodes of the batch shows up from both ends (and a self-loop
@@ -239,25 +287,38 @@ async fn resolve_incident_edges(
                 )?;
                 found.extend(pairs.into_iter().map(|(src, dst)| (t, src, dst)));
             }
+            found.sort_unstable();
+            found.dedup();
+            // 3.6 fedge + c-edges: a physical row of a type that holds
+            // parallel relationships may carry several; the tombstone removes
+            // them all, and each counts (as on the per-row route, which
+            // expands them). One batched count per such type on this same
+            // snapshot; other types are one relationship per row, unread.
+            removed_counts = vec![1; found.len()];
+            let mut start = 0;
+            while start < found.len() {
+                let t = found[start].0;
+                let end = start + found[start..].partition_point(|edge| edge.0 == t);
+                if snapshot.edge_type_has_parallel_rows(&edge_types[t]) {
+                    let pairs: Vec<(NodeId, NodeId)> = found[start..end]
+                        .iter()
+                        .map(|(_, src, dst)| (*src, *dst))
+                        .collect();
+                    let counts = snapshot
+                        .batch_edge_instance_counts(&edge_types[t], &pairs)
+                        .await
+                        .map_err(ExecError::from)?;
+                    removed_counts[start..end].copy_from_slice(&counts);
+                }
+                start = end;
+            }
         }
-        found.sort_unstable();
-        found.dedup();
-        for (index, (t, src, dst)) in found.into_iter().enumerate() {
+        for (index, ((t, src, dst), removed)) in
+            found.into_iter().zip(removed_counts).enumerate()
+        {
             if index % namidb_storage::cancel::CHECK_STRIDE == 0 {
                 crate::exec::limits::check_deadline()?;
             }
-            // 3.6 fedge: a physical row of a type that holds parallel
-            // relationships may carry several; the tombstone removes them
-            // all, and each counts (as on the per-row route, which expands
-            // them). Other types are one relationship per row, unread.
-            let removed = if writer.edge_type_has_parallel_rows(&edge_types[t]) {
-                writer
-                    .edge_relationship_count(&edge_types[t], src, dst)
-                    .await
-                    .map_err(ExecError::from)?
-            } else {
-                1
-            };
             writer
                 .tombstone_edge(edge_types[t].clone(), src, dst)
                 .map_err(ExecError::from)?;
