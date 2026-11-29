@@ -414,6 +414,14 @@ pub struct AppState {
     /// Sweep settings for `POST /v0/admin/sweep` (the periodic sweep reads
     /// the same values from [`Config`]).
     pub(crate) sweep: maintenance::SweepSettings,
+    /// 3.6 review (SRV-5): the registry incarnation a multi-tenant view
+    /// ([`Self::for_namespace`]) was built from; `None` single-tenant. The
+    /// view's foreground writer locks refuse it once it is retired (or
+    /// gone), as the multi-tenant HTTP path does, so a long Bolt statement
+    /// cannot write, commit or recover through an evicted incarnation and
+    /// fence its successor. Weak: a view must not keep an evicted state
+    /// alive.
+    pub(crate) incarnation: Option<std::sync::Weak<crate::registry::NamespaceState>>,
 }
 
 /// See [`AppState::backup`].
@@ -471,6 +479,7 @@ impl AppState {
             query_gate: None,
             history,
             sweep: maintenance::SweepSettings::default(),
+            incarnation: None,
         }
     }
 
@@ -550,7 +559,17 @@ impl AppState {
             backup: None,
             query_gate: ns.query_gate.clone(),
             sweep: shared.registry.sweep_settings(),
+            incarnation: Some(Arc::downgrade(ns)),
         }
+    }
+
+    /// Whether this view's registry incarnation was evicted (always `false`
+    /// single-tenant). Meaningful after the writer is held: eviction marks
+    /// the incarnation retired before it waits for the writer mutex.
+    pub(crate) fn incarnation_retired(&self) -> bool {
+        self.incarnation
+            .as_ref()
+            .is_some_and(|ns| ns.upgrade().is_none_or(|ns| ns.is_retired()))
     }
 
     /// Sweep settings used by `POST /v0/admin/sweep` (builder style).
@@ -696,7 +715,7 @@ impl AppState {
         let guard = lock_writer_bounded(&self.writer, self.writer_lock_timeout).await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        guard
+        guard.filter(|_| !self.incarnation_retired())
     }
 
     /// [`Self::lock_writer_bounded`] for a data write: also waits while the
@@ -720,7 +739,9 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        guard
+        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // like a busy writer, which the client retries on the successor.
+        guard.filter(|_| !self.incarnation_retired())
     }
 
     /// [`Self::lock_writer_for_write`] returning an owned guard: for an
@@ -741,7 +762,9 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        guard
+        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // like a busy writer, which the client retries on the successor.
+        guard.filter(|_| !self.incarnation_retired())
     }
 
     /// Set the per-read-query timeout (builder style). `Duration::ZERO`
@@ -909,9 +932,14 @@ pub(crate) fn resolve_http_request_timeout(config: &Config) -> Duration {
     });
     let resolved = match explicit {
         Some(explicit) => {
+            // 3.6 review (SRV-10): the per-request maxima too, or a request
+            // that raised its timeout is cut with a 408 (and its write
+            // cancelled) before its own 504.
             for (name, budget) in [
                 ("--query-timeout", config.query_timeout),
                 ("--write-timeout", config.write_timeout),
+                ("NAMIDB_QUERY_TIMEOUT_MAX", statement::query_timeout_max()),
+                ("NAMIDB_WRITE_TIMEOUT_MAX", statement::write_timeout_max()),
             ] {
                 if !explicit.is_zero() && budget > Duration::ZERO && explicit <= budget {
                     warn!(
@@ -3512,11 +3540,19 @@ impl GroupCommit {
 
     /// How long the longest-waiting registered write has waited, `None`
     /// when nothing waits.
-    pub(crate) fn oldest_waiter_age(&self) -> Option<Duration> {
+    ///
+    /// Only the waiters whose rows are staged after `in_flight_last_lsn`
+    /// (the batch whose commit I/O is in flight, if any) count: the ones a
+    /// commit started now would make durable.
+    pub(crate) fn oldest_waiter_age_after(
+        &self,
+        in_flight_last_lsn: Option<u64>,
+    ) -> Option<Duration> {
         self.waiters
             .lock()
             .expect("group commit waiters lock poisoned")
             .iter()
+            .filter(|waiter| in_flight_last_lsn.is_none_or(|lsn| waiter.lsn > lsn))
             .map(|waiter| waiter.registered.elapsed())
             .max()
     }
@@ -4055,16 +4091,19 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-#[derive(Deserialize)]
+/// One statement of a `/v0/cypher` request (built by
+/// [`multi_statement::CypherEnvelope::split`]).
 struct CypherRequest {
     query: String,
-    #[serde(default)]
-    params: serde_json::Map<String, serde_json::Value>,
+    /// Shared, not copied: every statement of a list that uses the
+    /// top-level `params` points at the same parsed tree (3.6 review: a
+    /// deep copy per statement let one small request ask for statements x
+    /// params bytes at once).
+    params: Arc<serde_json::Map<String, serde_json::Value>>,
     /// Per-request statement timeout in milliseconds (3.6): lowers the
     /// server's read/write timeout, or raises it up to
     /// `NAMIDB_QUERY_TIMEOUT_MAX` / `NAMIDB_WRITE_TIMEOUT_MAX`. Absent or `0`
     /// = the server's.
-    #[serde(default)]
     timeout_ms: Option<u64>,
 }
 
@@ -14063,7 +14102,7 @@ mod tests {
         let active_writer = state.writer.lock().await;
         let request = CypherRequest {
             query: "CREATE (:Person {name: 'must-not-commit'})".to_string(),
-            params: serde_json::Map::new(),
+            params: Arc::new(serde_json::Map::new()),
             timeout_ms: None,
         };
         let principal = Principal::anonymous_rw();
@@ -14421,5 +14460,30 @@ mod tests {
         let (status, none) = post(&app, "MATCH (a:A RETURN a", None).await;
         assert_ne!(status, StatusCode::OK);
         assert!(none.is_none(), "errors carry no version");
+    }
+
+    /// 3.6 review (SRV-7): the inline group commit judges only waiters
+    /// whose rows are not in the batch already being committed.
+    #[test]
+    fn group_waiter_age_skips_the_in_flight_batch() {
+        let group = GroupCommit::new(Duration::from_millis(1));
+        let now = std::time::Instant::now();
+        for lsn in [3u64, 5] {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            group.waiters.lock().unwrap().push(GroupWaiter {
+                lsn,
+                dropped_batches: 0,
+                tx,
+                // The earlier LSN registered earlier: 7 s and 5 s ago.
+                registered: now
+                    .checked_sub(Duration::from_secs(10 - lsn))
+                    .unwrap_or(now),
+            });
+        }
+        let all = group.oldest_waiter_age_after(None).unwrap();
+        let after_three = group.oldest_waiter_age_after(Some(3)).unwrap();
+        assert!(all > after_three, "{all:?} vs {after_three:?}");
+        assert!(after_three < Duration::from_secs(6), "{after_three:?}");
+        assert!(group.oldest_waiter_age_after(Some(5)).is_none());
     }
 }

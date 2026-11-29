@@ -101,6 +101,22 @@ pub(crate) fn packed_vectors() -> bool {
     cached_knob(&ON, "NAMIDB_HTTP_PACKED_VECTORS")
 }
 
+/// `NAMIDB_BOLT_CANCEL_GRACE_MS` (default 1000): after a Bolt client's
+/// EOF/RESET raises a running auto-commit write's cancel flag, how long its
+/// apply may take to stop at a cooperative check before its staging is
+/// dropped (an object-store read in flight is not such a check). `0` drops
+/// it at once, as 3.5.5 did.
+pub(crate) fn bolt_cancel_grace() -> Duration {
+    static VALUE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let ms = std::env::var("NAMIDB_BOLT_CANCEL_GRACE_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(1000);
+        Duration::from_millis(ms)
+    })
+}
+
 // ─── Counters (exported through metrics.rs) ──────────────────────────────
 
 static WRITES_CANCELLED_ON_DISCONNECT: AtomicU64 = AtomicU64::new(0);
@@ -194,7 +210,15 @@ where
         Ok(output) => output,
         Err(error) => match error.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(error) => panic!("write statement thread ended without a result: {error}"),
+            // 3.6 review (SRV-9): only a runtime shutting down cancels a
+            // blocking task (its handle is never aborted). Panicking here
+            // aborts the process (panic=abort) and skips the rest of
+            // shutdown; park instead, and the runtime drops this task as
+            // it shuts down. The crash-safe protocol needs nothing more.
+            Err(error) => {
+                tracing::warn!(%error, "write statement thread cancelled by runtime shutdown");
+                std::future::pending().await
+            }
         },
     }
 }
@@ -400,7 +424,11 @@ pub(crate) async fn commit_group_if_due(
     if group_commit_inline_skips_in_flight() && writer.in_flight_last_lsn().is_some() {
         return;
     }
-    match group.oldest_waiter_age() {
+    // 3.6 review (SRV-7): waiters of the batch whose commit I/O is already
+    // in flight are being committed; counting them made every statement
+    // that took the lock during that I/O wait for it and commit inline
+    // under the lock, undoing the fw1 pipeline on slow stores.
+    match group.oldest_waiter_age_after(writer.in_flight_last_lsn()) {
         Some(age) if age >= group.window => {}
         _ => return,
     }
@@ -428,7 +456,36 @@ fn group_commit_inline_skips_in_flight() -> bool {
 /// filters over the single empty row (`RETURN 1`, `RETURN $x`,
 /// `RETURN date()`, `WITH 1 AS a RETURN a + 1`). Expressions are evaluated
 /// without storage; `UNWIND` is excluded so the row count stays one.
+///
+/// 3.6 review (SRV-3): "no storage" is not "cheap". A loop over a list
+/// (`reduce`, a list comprehension or quantifier, a pattern comprehension,
+/// a subquery), `range()` / `replace()` (output far larger than the input)
+/// or a large expression can run CPU-bound for the whole query timeout, so
+/// such a plan is not trivial and queues like any read. So is a plan with
+/// more than [`TRIVIAL_MAX_STAGES`] operators or
+/// [`TRIVIAL_MAX_EXPRESSION_NODES`] expression nodes.
 pub(crate) fn plan_is_trivial(plan: &LogicalPlan) -> bool {
+    let mut stages = 0usize;
+    if !plan_is_storage_free(plan, &mut stages) || stages > TRIVIAL_MAX_STAGES {
+        return false;
+    }
+    // The plan is a handful of operators: walking its serialized form is
+    // cheap and sees every expression, whatever operator holds it.
+    match serde_json::to_value(plan) {
+        Ok(tree) => {
+            let mut nodes = 0usize;
+            expressions_bounded(&tree, &mut nodes)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Operators (above the leaf) a trivial plan may have.
+const TRIVIAL_MAX_STAGES: usize = 4;
+/// Expression nodes a trivial plan may hold in total.
+const TRIVIAL_MAX_EXPRESSION_NODES: usize = 64;
+
+fn plan_is_storage_free(plan: &LogicalPlan, stages: &mut usize) -> bool {
     match plan {
         LogicalPlan::Empty | LogicalPlan::Argument { .. } => true,
         LogicalPlan::Project { .. }
@@ -436,21 +493,93 @@ pub(crate) fn plan_is_trivial(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::TopN { .. }
         | LogicalPlan::Aggregate { .. }
-        | LogicalPlan::Union { .. } => plan.children().into_iter().all(plan_is_trivial),
+        | LogicalPlan::Union { .. } => {
+            *stages += 1;
+            plan.children()
+                .into_iter()
+                .all(|child| plan_is_storage_free(child, stages))
+        }
         _ => false,
     }
 }
 
+/// Expression kinds that loop over a list or run a subplan.
+const UNBOUNDED_EXPRESSION_KINDS: &[&str] = &[
+    "ListComprehension",
+    "PatternComprehension",
+    "Quantifier",
+    "Reduce",
+    "Subquery",
+    "ExistsSubquery",
+    "Exists",
+];
+
+/// Functions whose output can be far larger than their arguments.
+const AMPLIFYING_FUNCTIONS: &[&str] = &["range", "replace"];
+
+/// Walk a serialized plan: false at a loop, an amplifying (or qualified,
+/// so unknown here) function call, or past the expression-node limit.
+fn expressions_bounded(value: &serde_json::Value, nodes: &mut usize) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if UNBOUNDED_EXPRESSION_KINDS.contains(&key.as_str()) {
+                    return false;
+                }
+                if key == "FunctionCall" && !function_call_bounded(child) {
+                    return false;
+                }
+                if key == "kind" {
+                    *nodes += 1;
+                    if *nodes > TRIVIAL_MAX_EXPRESSION_NODES {
+                        return false;
+                    }
+                }
+                if !expressions_bounded(child, nodes) {
+                    return false;
+                }
+            }
+            true
+        }
+        serde_json::Value::Array(items) => items.iter().all(|item| expressions_bounded(item, nodes)),
+        _ => true,
+    }
+}
+
+fn function_call_bounded(call: &serde_json::Value) -> bool {
+    let Some(segments) = call
+        .get("name")
+        .and_then(|name| name.get("segments"))
+        .and_then(|segments| segments.as_array())
+    else {
+        return false;
+    };
+    let [only] = segments.as_slice() else {
+        return false;
+    };
+    let Some(name) = only.get("name").and_then(|name| name.as_str()) else {
+        return false;
+    };
+    !AMPLIFYING_FUNCTIONS
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(name))
+}
+
 /// Concurrent trivial reads admitted without a read slot
-/// (`NAMIDB_TRIVIAL_READ_SLOTS`, default 64). A trivial read that finds it
-/// full takes the ordinary read queue.
+/// (`NAMIDB_TRIVIAL_READ_SLOTS`, default `max(8, 4 x CPUs)`; 3.6 review:
+/// was 64). A trivial read that finds it full takes the ordinary read
+/// queue.
 fn trivial_gate() -> &'static tokio::sync::Semaphore {
     static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
+        let default = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_mul(4))
+            .unwrap_or(8)
+            .max(8);
         let permits = std::env::var("NAMIDB_TRIVIAL_READ_SLOTS")
             .ok()
             .and_then(|raw| raw.trim().parse::<usize>().ok())
-            .unwrap_or(64);
+            .unwrap_or(default);
         tokio::sync::Semaphore::new(permits)
     })
 }
@@ -518,4 +647,50 @@ pub(crate) fn packed_vector_param(
 #[doc(hidden)]
 pub fn spawn_group_committer(state: &crate::AppState) {
     state.spawn_group_committer();
+}
+
+#[cfg(test)]
+mod trivial_tests {
+    use super::plan_is_trivial;
+
+    fn trivial(query: &str) -> bool {
+        let parsed = namidb_query::parse(query).unwrap();
+        let plan = namidb_query::plan(&parsed, &namidb_query::StatsCatalog::empty()).unwrap();
+        plan_is_trivial(&plan)
+    }
+
+    #[test]
+    fn cheap_storage_free_reads_are_trivial() {
+        for query in [
+            "RETURN 1",
+            "RETURN 1 AS one",
+            "RETURN $x AS x",
+            "RETURN date() AS d",
+            "WITH 1 AS a RETURN a + 1 AS b",
+            "RETURN toUpper('a') AS s, size($list) AS n",
+            "RETURN CASE WHEN $x > 1 THEN 'a' ELSE 'b' END AS c",
+        ] {
+            assert!(trivial(query), "{query} should be trivial");
+        }
+    }
+
+    /// SRV-3: loops, amplifying functions and large expressions take the
+    /// read queue.
+    #[test]
+    fn costly_storage_free_reads_are_not_trivial() {
+        let big = vec!["$x"; 100].join(" + ");
+        let big = format!("RETURN {big} AS v");
+        for query in [
+            "RETURN reduce(s = 0, x IN range(1, 900000) | s + x) AS v",
+            "RETURN [x IN $list | x * 2] AS v",
+            "RETURN size(range(1, 100000000)) AS v",
+            "RETURN any(x IN $list WHERE x > 1) AS v",
+            "RETURN replace($s, 'a', $t) AS v",
+            "MATCH (n) RETURN n",
+            "UNWIND range(1, 10) AS x RETURN x",
+            big.as_str(),
+        ] {
+            assert!(!trivial(query), "{query} must not be trivial");
+        }
+    }
 }
