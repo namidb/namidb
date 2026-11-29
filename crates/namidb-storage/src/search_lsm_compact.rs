@@ -3184,14 +3184,14 @@ async fn prepare_search_compactions_with(
         }
 
         // Durable checkpoints (`crate::search_build`): only a pass that scans
-        // exactly one full-text base, whose builder state its document
-        // stream determines.
-        #[cfg(feature = "text-index")]
-        let checkpoint = match checkpoint {
-            Some(request)
-                if base_selections.len() == 1
-                    && base_selections[0].captured_state.kind == SearchLsmKind::Text =>
-            {
+        // exactly one base, whose builder state its document stream (text)
+        // or its spool (vector, 3.6 c-t2b) determines.
+        #[cfg(any(feature = "vector-index", feature = "text-index"))]
+        let checkpoint = match checkpoint
+            .filter(|_| base_selections.len() == 1)
+            .and_then(|request| checkpoint_request_for(paths, &base_selections[0], request))
+        {
+            Some(request) => {
                 open_checkpoint_session(
                     store.clone(),
                     paths,
@@ -3204,7 +3204,7 @@ async fn prepare_search_compactions_with(
             }
             _ => None,
         };
-        #[cfg(not(feature = "text-index"))]
+        #[cfg(not(any(feature = "vector-index", feature = "text-index")))]
         let checkpoint: Option<CheckpointSetup> = {
             let _ = checkpoint;
             None
@@ -4325,6 +4325,39 @@ impl SearchBuildWork {
             Self::Text(work) => work.finish(input_bytes, started),
         }
     }
+
+    /// Builder bytes a checkpoint of `session` would make durable.
+    fn pending_checkpoint_bytes(&self, session: &crate::search_build::CheckpointSession) -> u64 {
+        match self {
+            #[cfg(feature = "vector-index")]
+            Self::Vector(work) => work
+                .builder
+                .spool_len()
+                .saturating_sub(session.state.docs_len),
+            #[cfg(feature = "text-index")]
+            Self::Text(work) => {
+                let _ = session;
+                work.builder.pending_run_bytes()
+            }
+        }
+    }
+
+    fn checkpoint(
+        &mut self,
+        session: &mut crate::search_build::CheckpointSession,
+        resume_after: Option<[u8; 16]>,
+        rows_scanned: u64,
+        scan_complete: bool,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "vector-index")]
+            Self::Vector(work) => {
+                work.checkpoint(session, resume_after, rows_scanned, scan_complete)
+            }
+            #[cfg(feature = "text-index")]
+            Self::Text(work) => work.checkpoint(session, resume_after, rows_scanned, scan_complete),
+        }
+    }
 }
 
 #[cfg(feature = "vector-index")]
@@ -4406,6 +4439,102 @@ impl VectorBaseWork {
             })
             .collect::<BTreeMap<_, _>>();
         self.builder.push(node_id, vector, &filters)
+    }
+
+    /// Make everything observed so far durable (3.6 c-t2b, see
+    /// [`crate::search_build`]): upload the spool bytes appended since the
+    /// previous checkpoint as one slice and write the next checkpoint with
+    /// the collector's counters. A failed upload or write only skips this
+    /// checkpoint; a lost job race aborts the build.
+    fn checkpoint(
+        &mut self,
+        session: &mut crate::search_build::CheckpointSession,
+        resume_after: Option<[u8; 16]>,
+        rows_scanned: u64,
+        scan_complete: bool,
+    ) -> Result<()> {
+        use crate::search_build::{node_hex, record_checkpoint, VectorBuilderCounters};
+        let kind = session.kind();
+        let index = self.descriptor.name.clone();
+        let job = session.state.job_id.clone();
+        let skipped = move |what: &str, error: &Error| {
+            tracing::warn!(
+                index = %index,
+                job = %job,
+                %error,
+                "search index build checkpoint skipped: {what}"
+            );
+            record_checkpoint(kind, false, 0);
+        };
+        if let Err(error) = session.ensure_lease() {
+            skipped("basis lease", &error);
+            return Ok(());
+        }
+        let previous = session.state.docs_len;
+        let spool_len = self.builder.spool_len();
+        let mut docs = session.state.docs.clone();
+        if spool_len > previous {
+            let (file, len, xxh3) = self.builder.copy_spool_tail(previous)?;
+            match session.upload_file(file, len, xxh3, "spool") {
+                Ok(chunk) => docs.push(chunk),
+                Err(error) => {
+                    skipped("spool upload", &error);
+                    return Ok(());
+                }
+            }
+        }
+        let state = self.builder.spool_state();
+        if state.spool_len != spool_len {
+            return Err(Error::invariant(
+                "vector base spool grew while it was checkpointed",
+            ));
+        }
+        let prefix = self.digest.digest();
+        let mut next = session.state.clone();
+        next.resume_after = resume_after.map(node_hex);
+        next.rows_scanned = rows_scanned;
+        next.scan_complete = scan_complete;
+        next.live_rows = state.input_rows;
+        next.live_total_len = 0;
+        next.winner_digest_prefix = prefix;
+        next.vector = Some(VectorBuilderCounters {
+            dim: state
+                .dim
+                .map(|dim| {
+                    u32::try_from(dim)
+                        .map_err(|_| Error::invariant("vector base dimension exceeds u32"))
+                })
+                .transpose()?,
+            input_rows: state.input_rows,
+            last_node_id: state.last_id.map(node_hex),
+            filter_properties: state.filter_properties,
+            max_record_wire_bytes: state.max_record_wire_bytes as u64,
+            peak_logical_memory_bytes: state.peak_logical_memory_bytes as u64,
+        });
+        next.runs = Vec::new();
+        next.docs = docs;
+        next.docs_len = spool_len;
+        match session.commit(next) {
+            Ok(()) => {
+                self.digest = chained_winner_hasher(&self.selection, prefix);
+                tracing::info!(
+                    index = %self.descriptor.name,
+                    job = %session.state.job_id,
+                    seq = session.state.seq,
+                    rows_scanned,
+                    live_rows = state.input_rows,
+                    spool_bytes = spool_len,
+                    scan_complete,
+                    "search index build checkpoint written"
+                );
+                Ok(())
+            }
+            Err(error @ Error::Precondition(_)) => Err(error),
+            Err(error) => {
+                skipped("checkpoint write", &error);
+                Ok(())
+            }
+        }
     }
 
     fn finish(self, input_bytes: u64, started: Instant) -> Result<Option<BuiltSearchCompaction>> {
@@ -4606,7 +4735,26 @@ struct CheckpointSetup {
     session: crate::search_build::CheckpointSession,
     #[cfg(feature = "text-index")]
     resume: Option<TextResume>,
+    /// 3.6 c-t2b: the restored spool of a resumed vector base build.
+    #[cfg(feature = "vector-index")]
+    vector_resume: Option<VectorResume>,
     memory_budget_bytes: usize,
+}
+
+/// The durable part of a resumed vector base build: its collector spool,
+/// downloaded from the checkpoint's slices and digest-verified.
+#[cfg(feature = "vector-index")]
+struct VectorResume {
+    spool: tempfile::NamedTempFile,
+}
+
+/// What a verified durable job restores, by kind.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+enum DurableResume {
+    #[cfg(feature = "text-index")]
+    Text(TextResume),
+    #[cfg(feature = "vector-index")]
+    Vector(VectorResume),
 }
 
 /// The durable part of a resumed full-text base build: its document stream
@@ -4638,7 +4786,7 @@ impl CheckpointSetup {
 
 /// Whether a durable job is the build `template` describes (same index,
 /// generation, signatures, basis and selection).
-#[cfg(feature = "text-index")]
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
 fn same_build(
     template: &crate::search_build::BuildCheckpoint,
     durable: &crate::search_build::BuildCheckpoint,
@@ -4656,12 +4804,42 @@ fn same_build(
         && template.coverage_digest == durable.coverage_digest
 }
 
+/// The checkpoint request of the one base `selection` a pass scans, or
+/// `None` when that base does not checkpoint: a full-text base keeps
+/// `request` as it is; a vector base (3.6 c-t2b) checkpoints only as a
+/// routine build, and not under `NAMIDB_VECTOR_BUILD_CHECKPOINT=0`.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn checkpoint_request_for(
+    paths: &NamespacePaths,
+    selection: &SearchCompactionSelection,
+    mut request: BuildCheckpointRequest,
+) -> Option<BuildCheckpointRequest> {
+    use crate::search_build::BuildKind;
+    match selection.captured_state.kind {
+        #[cfg(feature = "text-index")]
+        SearchLsmKind::Text if request.kind != BuildKind::VectorBase => Some(request),
+        #[cfg(feature = "vector-index")]
+        SearchLsmKind::Vector
+            if matches!(request.kind, BuildKind::TextBase | BuildKind::VectorBase)
+                && request.source_signature.is_none()
+                && crate::search_build::vector_checkpoints_enabled(paths) =>
+        {
+            request.kind = BuildKind::VectorBase;
+            Some(request)
+        }
+        _ => {
+            let _ = (paths, &mut request);
+            None
+        }
+    }
+}
+
 /// Prepare the checkpoint session of the one full-text base `selection` this
 /// pass scans: continue `request.resume` when it is this exact build and its
 /// objects are intact, otherwise start a fresh job (deleting any leftover of
 /// the same key). `Err` only for a transient store failure or a job owned by
 /// a newer writer.
-#[cfg(feature = "text-index")]
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
 async fn open_checkpoint_session(
     store: Arc<dyn ObjectStore>,
     paths: &NamespacePaths,
@@ -4725,6 +4903,7 @@ async fn open_checkpoint_session(
         rows_at_last_attempt: 0,
         created_at: now,
         updated_at: now,
+        vector: None,
     };
     let handle = tokio::runtime::Handle::current();
     if let Some(durable) = request.resume.clone() {
@@ -4747,7 +4926,24 @@ async fn open_checkpoint_session(
                 ResumeOutcome::CrashLoop,
             ))
         } else {
-            match load_text_resume(&store, paths, &durable, &handle).await? {
+            let loaded = match request.kind {
+                #[cfg(feature = "vector-index")]
+                crate::search_build::BuildKind::VectorBase => {
+                    load_vector_resume(&store, paths, &durable)
+                        .await?
+                        .map(DurableResume::Vector)
+                }
+                #[cfg(feature = "text-index")]
+                crate::search_build::BuildKind::TextBase
+                | crate::search_build::BuildKind::TextReanalysis => {
+                    load_text_resume(&store, paths, &durable, &handle)
+                        .await?
+                        .map(DurableResume::Text)
+                }
+                #[allow(unreachable_patterns)]
+                _ => None,
+            };
+            match loaded {
                 Some(resume) => Ok(resume),
                 None => Err((
                     "a checkpointed object is missing or corrupt",
@@ -4790,9 +4986,22 @@ async fn open_checkpoint_session(
                     attempt = session.state.attempts,
                     "resuming search index base build from its checkpoint"
                 );
+                #[cfg(feature = "text-index")]
+                let mut text_resume = None;
+                #[cfg(feature = "vector-index")]
+                let mut vector_resume = None;
+                match resume {
+                    #[cfg(feature = "text-index")]
+                    DurableResume::Text(resume) => text_resume = Some(resume),
+                    #[cfg(feature = "vector-index")]
+                    DurableResume::Vector(resume) => vector_resume = Some(resume),
+                }
                 return Ok(Some(CheckpointSetup {
                     session,
-                    resume: Some(resume),
+                    #[cfg(feature = "text-index")]
+                    resume: text_resume,
+                    #[cfg(feature = "vector-index")]
+                    vector_resume,
                     memory_budget_bytes,
                 }));
             }
@@ -4826,7 +5035,10 @@ async fn open_checkpoint_session(
     session.progress = progress;
     Ok(Some(CheckpointSetup {
         session,
+        #[cfg(feature = "text-index")]
         resume: None,
+        #[cfg(feature = "vector-index")]
+        vector_resume: None,
         memory_budget_bytes,
     }))
 }
@@ -4906,6 +5118,72 @@ async fn load_text_resume(
     documents.flush()?;
     std::io::Seek::rewind(&mut documents)?;
     Ok(Some(TextResume { documents, runs }))
+}
+
+/// Verify a durable vector job and restore its collector spool: the basis
+/// lease is live at the basis version, the basis manifest exists, and every
+/// spool slice has its recorded length and digest. Slices stream to disk (no
+/// slice is held in memory). `None` when something is missing or wrong (the
+/// job is then discarded). 3.6 c-t2b.
+#[cfg(feature = "vector-index")]
+async fn load_vector_resume(
+    store: &Arc<dyn ObjectStore>,
+    paths: &NamespacePaths,
+    durable: &crate::search_build::BuildCheckpoint,
+) -> Result<Option<VectorResume>> {
+    use futures::StreamExt as _;
+    use std::io::Write as _;
+    let job = durable.job_id.as_str();
+    if durable.vector.is_none() || !durable.runs.is_empty() {
+        return Ok(None);
+    }
+    let lease =
+        crate::pin::RetentionPin::read_live_lease(store.as_ref(), &paths.build_pin_object(job))
+            .await?;
+    if lease.is_none_or(|lease| lease.version != durable.basis_version) {
+        return Ok(None);
+    }
+    match crate::manifest::ManifestStore::new(store.clone(), paths.clone())
+        .load_manifest_at(durable.basis_version)
+        .await
+    {
+        Ok(_) => {}
+        Err(Error::ManifestNotFound(_)) => return Ok(None),
+        Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let config = crate::sst::vector::v5::external::VectorV5ExternalBuildConfig::from_env()?;
+    let mut spool =
+        crate::sst::vector::v5::external::VectorV5ExternalCollector::resume_spool(&config)?;
+    let mut total = 0u64;
+    for chunk in &durable.docs {
+        let result = match store.get(&paths.build_chunk(job, &chunk.name)).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(Error::ObjectStore(error)),
+        };
+        let mut digest = Xxh3::new();
+        let mut len = 0u64;
+        let mut body = result.into_stream();
+        while let Some(bytes) = body.next().await {
+            let bytes = bytes.map_err(Error::ObjectStore)?;
+            digest.update(&bytes);
+            len += bytes.len() as u64;
+            if len > chunk.len {
+                return Ok(None);
+            }
+            spool.as_file_mut().write_all(&bytes)?;
+        }
+        if len != chunk.len || digest.digest() != chunk.xxh3 {
+            return Ok(None);
+        }
+        total += len;
+    }
+    if total != durable.docs_len {
+        return Ok(None);
+    }
+    spool.as_file_mut().flush()?;
+    Ok(Some(VectorResume { spool }))
 }
 
 #[cfg(feature = "text-index")]
@@ -5218,9 +5496,10 @@ impl TextBaseWork {
 }
 
 /// At a node-id boundary of the corpus merge (every version of `last_id`
-/// consumed): checkpoint the full-text base build when one is due, or always
-/// at the end of the scan (`scan_complete`).
-#[cfg(feature = "text-index")]
+/// consumed): checkpoint the base build (full-text, or vector since 3.6
+/// c-t2b) when one is due, or always at the end of the scan
+/// (`scan_complete`).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
 fn checkpoint_at_boundary(
     checkpoint: &mut Option<CheckpointSetup>,
     works: &mut [SearchBuildWork],
@@ -5228,8 +5507,7 @@ fn checkpoint_at_boundary(
     rows_scanned: u64,
     scan_complete: bool,
 ) -> Result<()> {
-    #[allow(irrefutable_let_patterns)]
-    let (Some(setup), Some(SearchBuildWork::Text(work))) = (checkpoint.as_mut(), works.first_mut()) else {
+    let (Some(setup), Some(work)) = (checkpoint.as_mut(), works.first_mut()) else {
         return Ok(());
     };
     if last_id.is_some() && setup.session.stop_requested() {
@@ -5238,21 +5516,14 @@ fn checkpoint_at_boundary(
     if scan_complete {
         return work.checkpoint(&mut setup.session, last_id, rows_scanned, true);
     }
-    if last_id.is_some() && setup.session.due(work.builder.pending_run_bytes()) {
+    if last_id.is_some()
+        && setup
+            .session
+            .due(work.pending_checkpoint_bytes(&setup.session))
+    {
         work.checkpoint(&mut setup.session, last_id, rows_scanned, false)?;
     }
     setup.session.observed_id();
-    Ok(())
-}
-
-#[cfg(all(feature = "vector-index", not(feature = "text-index")))]
-fn checkpoint_at_boundary(
-    _checkpoint: &mut Option<CheckpointSetup>,
-    _works: &mut [SearchBuildWork],
-    _last_id: Option<[u8; 16]>,
-    _rows_scanned: u64,
-    _scan_complete: bool,
-) -> Result<()> {
     Ok(())
 }
 
@@ -5304,7 +5575,57 @@ fn build_search_compactions_blocking(
                     let mut config =
                         crate::sst::vector::v5::external::VectorV5ExternalBuildConfig::from_env()?;
                     config.memory_budget_bytes = per_builder_memory;
-                    let digest = winner_hasher(&selection);
+                    // 3.6 c-t2b: a resumed job continues its restored spool.
+                    let resume = checkpoint.as_mut().and_then(|setup| {
+                        setup
+                            .vector_resume
+                            .take()
+                            .map(|resume| (resume, setup.session.state.clone()))
+                    });
+                    let (builder, digest) = match resume {
+                        Some((resume, state)) => {
+                            let counters = state.vector.as_ref().ok_or_else(|| {
+                                Error::invariant("vector build checkpoint has no collector state")
+                            })?;
+                            let expected = crate::sst::vector::v5::external::VectorV5SpoolState {
+                                dim: counters.dim.map(|dim| dim as usize),
+                                input_rows: counters.input_rows,
+                                last_id: counters
+                                    .last_node_id
+                                    .as_deref()
+                                    .map(crate::search_build::parse_node_hex)
+                                    .transpose()?,
+                                filter_properties: counters.filter_properties.clone(),
+                                max_record_wire_bytes: usize::try_from(
+                                    counters.max_record_wire_bytes,
+                                )
+                                .map_err(|_| {
+                                    Error::invariant("vector checkpoint row size exceeds usize")
+                                })?,
+                                peak_logical_memory_bytes: usize::try_from(
+                                    counters.peak_logical_memory_bytes,
+                                )
+                                .map_err(|_| {
+                                    Error::invariant("vector checkpoint peak exceeds usize")
+                                })?,
+                                spool_len: state.docs_len,
+                            };
+                            (
+                                crate::sst::vector::v5::external::VectorV5ExternalCollector::resume(
+                                    config,
+                                    resume.spool,
+                                    &expected,
+                                )?,
+                                chained_winner_hasher(&selection, state.winner_digest_prefix),
+                            )
+                        }
+                        None => (
+                            crate::sst::vector::v5::external::VectorV5ExternalCollector::new(
+                                config,
+                            )?,
+                            winner_hasher(&selection),
+                        ),
+                    };
                     works.push(SearchBuildWork::Vector(VectorBaseWork {
                         label_id: manifest
                             .label_dict
@@ -5312,9 +5633,7 @@ fn build_search_compactions_blocking(
                             .map(|label| label.0),
                         descriptor: (*descriptor).clone(),
                         filters,
-                        builder: crate::sst::vector::v5::external::VectorV5ExternalCollector::new(
-                            config,
-                        )?,
+                        builder,
                         selection,
                         digest,
                     }));
@@ -5580,6 +5899,19 @@ fn build_search_compactions_blocking(
         .collect::<Result<Vec<_>>>()?;
     for built in &mut finished {
         built.prepared.metrics.peak_resident_input_bytes = peak_resident_input_bytes;
+    }
+    // 3.6 c-t2b: a build abandoned without output (nothing to install)
+    // would otherwise resume, and be abandoned again, on every pass.
+    if finished.is_empty() {
+        if let Some(job) = checkpoint
+            .as_ref()
+            .and_then(|setup| setup.session.durable_job())
+        {
+            progress.take_durable_jobs();
+            if let Some(setup) = checkpoint.as_ref() {
+                setup.session.block_on(job.discard());
+            }
+        }
     }
     Ok(finished)
 }

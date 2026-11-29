@@ -10,6 +10,8 @@ pub mod auth;
 pub mod authz;
 mod auto_index;
 pub mod bolt;
+// 3.6 c-t2b
+mod build_sweep;
 // 3.6 fcy: CALL { } IN TRANSACTIONS and multi-statement requests.
 mod in_transactions;
 // 3.6 fddl
@@ -1664,7 +1666,10 @@ pub async fn run_with_memory_limits(
         .backup_target_uri
         .clone()
         .map(|prefix| (store.clone(), paths.clone(), prefix));
+    // 3.6 c-t2b: dead resumable-build jobs, swept in the background.
+    let build_sweep_store = ManifestStore::new(store.clone(), paths.clone());
     let writer = WriterSession::open(store, paths).await?;
+    build_sweep::spawn_open_sweep(build_sweep_store, namespace.clone(), None);
 
     let state = AppState::new(writer, None, namespace)
         .with_auth(auth)
