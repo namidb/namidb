@@ -13,8 +13,11 @@
 //!   "edges": [ { "ordinal": k, "properties": { ... } }, ... ] }
 //! ```
 //!
-//! Ordinals are never reused, so `(type, src, dst, ordinal)` is a stable,
-//! distinct relationship identity. Readers expand such a row into one
+//! Ordinals are not reused while the pair holds a relationship, so
+//! `(type, src, dst, ordinal)` is a stable, distinct relationship identity.
+//! Once every relationship of a pair is deleted the row is a tombstone and a
+//! later `CREATE` starts again at ordinal 0 (ids of deleted relationships
+//! may be reused, as in Neo4j). Readers expand such a row into one
 //! [`EdgeView`] per live relationship ([`expand_views`]); the reserved
 //! property never reaches a caller.
 //!
@@ -229,10 +232,12 @@ impl ParallelRow {
         self.len() == 0
     }
 
-    /// Whether the row needs the reserved property (anything beyond a lone
-    /// ordinal-0 relationship).
+    /// Whether the row needs the reserved property: anything beyond a lone
+    /// ordinal-0 relationship, and any row that ever handed out an ordinal
+    /// (it keeps `next`, so an id like `T-src->dst#1` is never reused while
+    /// the pair has a relationship; FMT-6).
     pub fn is_parallel(&self) -> bool {
-        !self.extra.is_empty() || self.primary.is_none()
+        !self.extra.is_empty() || self.primary.is_none() || self.next > 1
     }
 
     /// Properties of one relationship, if live.
@@ -430,6 +435,14 @@ mod tests {
         assert_eq!(back.push(props("w", 4)).unwrap(), 3);
         assert!(back.remove(1) && back.remove(2) && back.remove(3));
         assert!(back.into_properties().is_none());
+        // Ordinal 0 left alone keeps `next`.
+        let mut row = ParallelRow::single(props("w", 1));
+        row.push(props("w", 2)).unwrap();
+        assert!(row.remove(1));
+        let stored = row.into_properties().unwrap();
+        let mut back = ParallelRow::from_properties(stored).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back.push(props("w", 3)).unwrap(), 2);
     }
 
     #[test]

@@ -2850,6 +2850,43 @@ impl WriterSession {
         }
     }
 
+    /// [`Self::upsert_edge`] for embedded clients (Python `upsert_edge` and
+    /// `merge_edges`, 3.6 gate FMT-4): refuses the reserved property name
+    /// and never replaces a whole parallel row (that would delete every
+    /// other relationship of the pair). On a pair holding parallel
+    /// relationships it updates relationship 0, or adds the relationship
+    /// when relationship 0 was deleted. Built on the public instance API
+    /// only. A type without parallel rows is exactly [`Self::upsert_edge`].
+    pub async fn upsert_edge_checked(
+        &mut self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+        record: &EdgeWriteRecord,
+    ) -> Result<u64> {
+        Self::reject_reserved_edge_properties(record)?;
+        if !self.edge_type_has_parallel_rows(edge_type) {
+            return self.upsert_edge(edge_type.to_string(), src, dst, record);
+        }
+        let existing = self.edge_row_for_write(edge_type, src, dst, false).await?;
+        let Some((properties, _)) = existing else {
+            return self.upsert_edge(edge_type.to_string(), src, dst, record);
+        };
+        if !crate::parallel_edges::is_parallel_properties(&properties) {
+            return self.upsert_edge(edge_type.to_string(), src, dst, record);
+        }
+        let row = crate::parallel_edges::ParallelRow::from_properties(properties)?;
+        if row.primary.is_some() {
+            return self
+                .update_edge_instance(edge_type, src, dst, 0, record)
+                .await;
+        }
+        Ok(self
+            .create_edge(edge_type, src, dst, record, false)
+            .await?
+            .0)
+    }
+
     /// Durability boundary: seal the pending batch into a WAL segment,
     /// PUT it, CAS a new manifest version that references it, and
     /// only THEN apply the records to the live memtable.
@@ -4624,6 +4661,16 @@ impl WriterSession {
             return Err(Error::precondition(format!(
                 "index `{}` on ()-[:{edge_type}]-() ({property}) already exists",
                 existing.name
+            )));
+        }
+        // 3.6 gate (FMT-3): an operator who must keep namespaces readable by
+        // 3.5.x refuses the DDL instead of letting it raise the stamp.
+        if !crate::rel_index::ddl_enabled() {
+            return Err(Error::precondition(format!(
+                "relationship property indexes are disabled on this server \
+                 ({}=0): they raise the namespace to storage format {}",
+                crate::rel_index::REL_INDEX_DDL_ENV,
+                crate::rel_index::REL_INDEX_MIN_FORMAT
             )));
         }
         let name = name

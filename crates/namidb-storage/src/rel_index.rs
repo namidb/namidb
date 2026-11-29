@@ -45,6 +45,10 @@ type RelIndexSidecars = (Vec<EqualityIndexDescriptor>, Vec<(Path, SidecarPayload
 /// `NAMIDB_REL_INDEX=0` keeps the indexes maintained but stops lookups from
 /// using them (every relationship predicate scans, as in 3.5.5).
 pub const REL_INDEX_ENV: &str = "NAMIDB_REL_INDEX";
+/// `NAMIDB_REL_INDEX_DDL=0` refuses `CREATE INDEX FOR ()-[r:T]-() ON (r.p)`
+/// (as 3.5.5 did), so no namespace is raised to [`REL_INDEX_MIN_FORMAT`] by
+/// it. Existing relationship indexes keep working.
+pub const REL_INDEX_DDL_ENV: &str = "NAMIDB_REL_INDEX_DDL";
 /// Most candidate relationships one lookup may return before it declines.
 pub const REL_INDEX_MAX_CANDIDATES_ENV: &str = "NAMIDB_REL_INDEX_MAX_CANDIDATES";
 const DEFAULT_MAX_CANDIDATES: usize = 200_000;
@@ -73,6 +77,16 @@ pub fn stats() -> (u64, u64, u64) {
 pub fn enabled() -> bool {
     !crate::background::env_flag_off(REL_INDEX_ENV)
 }
+
+/// Whether relationship-index DDL is accepted.
+pub fn ddl_enabled() -> bool {
+    !crate::background::env_flag_off(REL_INDEX_DDL_ENV)
+}
+
+/// Widest posting key one paged sidecar page holds. A relationship whose
+/// value encodes wider is left out of the sidecar, which is then marked
+/// incomplete (FMT-1).
+const MAX_POSTING_KEY_LEN: usize = crate::sst::paged_index::MAX_EQUALITY_KEY_LEN;
 
 fn max_candidates() -> usize {
     std::env::var(REL_INDEX_MAX_CANDIDATES_ENV)
@@ -216,6 +230,9 @@ pub(crate) struct RelIndexCollector {
     properties: Vec<String>,
     declared: Vec<String>,
     sorter: crate::sst::external_pairs::ExternalPairSorter,
+    /// Per property: a value was too wide to index, so the sidecar does not
+    /// cover every relationship and lookups must decline on this SST.
+    incomplete: Vec<bool>,
 }
 
 impl RelIndexCollector {
@@ -233,8 +250,10 @@ impl RelIndexCollector {
         if properties.is_empty() {
             return Ok(None);
         }
+        let properties: Vec<String> = properties.into_iter().collect();
         Ok(Some(Self {
-            properties: properties.into_iter().collect(),
+            incomplete: vec![false; properties.len()],
+            properties,
             declared: declared.to_vec(),
             sorter: crate::sst::external_pairs::ExternalPairSorter::from_env()?,
         }))
@@ -266,6 +285,12 @@ impl RelIndexCollector {
                     .and_then(crate::cache::encode_equality_property_value)
                 {
                     let key = posting_key(&encoded, &record.key_id);
+                    if key.len() > MAX_POSTING_KEY_LEN {
+                        // Not pageable (and possibly over the scratch wire
+                        // limit): leave it out rather than fail the build.
+                        self.incomplete[ordinal] = true;
+                        continue;
+                    }
                     self.sorter.push(ordinal as u32, &key, record.partner_id)?;
                 }
             }
@@ -336,14 +361,26 @@ impl RelIndexCollector {
 
         let mut descriptors = Vec::new();
         let mut bodies = Vec::new();
-        for ((property, builder), distinct_values) in
-            self.properties.into_iter().zip(builders).zip(distinct)
+        for (((property, builder), distinct_values), incomplete) in self
+            .properties
+            .into_iter()
+            .zip(builders)
+            .zip(distinct)
+            .zip(self.incomplete)
         {
-            if builder.declined() {
-                // A key too wide to page: no sidecar, so lookups on this type
-                // decline to the scan until the next rewrite.
-                continue;
-            }
+            // Every SST gets a descriptor (the coverage marker): one without
+            // it would make compaction rewrite the whole bucket on every pass
+            // (FMT-1). A sidecar missing a relationship is published empty or
+            // partial and marked incomplete; lookups decline on it.
+            let (builder, complete, distinct_values) = if builder.declined() {
+                (
+                    crate::sst::paged_index::SortedSpooledPagedIndexBuilder::equality(),
+                    false,
+                    0,
+                )
+            } else {
+                (builder, !incomplete, distinct_values)
+            };
             let upload = builder.finish()?;
             let file_name = format!(
                 "{}-{}-{}.rixidx_{}.pidx",
@@ -359,8 +396,8 @@ impl RelIndexCollector {
                 size_bytes: upload.size_bytes(),
                 distinct_values,
                 key_encoding: crate::manifest::EqualityKeyEncoding::ScalarV1,
-                mixed_type_complete: true,
-                numeric_complete: true,
+                mixed_type_complete: complete,
+                numeric_complete: complete,
                 format: crate::manifest::PropertyIndexFormat::PagedV1,
                 paged: None,
                 paged_build_unsupported: false,
@@ -454,6 +491,10 @@ impl Snapshot<'_> {
             else {
                 return declined();
             };
+            if !sidecar.mixed_type_complete || sidecar.paged_build_unsupported {
+                // A relationship value was too wide to index (FMT-1).
+                return declined();
+            }
             let absolute = self.absolute_object_path(&sidecar.path);
             let source = match self
                 .pinned_sidecar_source(&absolute, Some(sidecar.size_bytes))
