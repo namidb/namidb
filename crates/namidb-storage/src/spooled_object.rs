@@ -428,7 +428,7 @@ async fn verify_uploaded_object(
     store: &dyn ObjectStore,
     path: &Path,
     expected_len: u64,
-) -> Result<()> {
+) -> Result<object_store::ObjectMeta> {
     let meta = store.head(path).await.map_err(Error::ObjectStore)?;
     if meta.location != *path || meta.size != expected_len {
         return Err(Error::invariant(format!(
@@ -437,7 +437,33 @@ async fn verify_uploaded_object(
             meta.location, meta.size
         )));
     }
-    Ok(())
+    Ok(meta)
+}
+
+/// 3.6 r4-uniq: keep what an upload verified for this process's next reader:
+/// the HEAD, and for a single-PUT body within the budget the body itself
+/// (see [`crate::fresh_objects`]).
+fn remember_uploaded(
+    store: &Arc<dyn ObjectStore>,
+    meta: &object_store::ObjectMeta,
+    body: Option<PutPayload>,
+) {
+    if !crate::fresh_objects::enabled() {
+        return;
+    }
+    crate::range_cache::note_create_only_head(store, meta);
+    let Some(body) = body else {
+        return;
+    };
+    // Always an exact-size copy: a part buffer can be allocated at the
+    // multipart part size, and keeping a slice of it would hold that whole
+    // allocation against a budget that counts only the object's length.
+    let mut joined = BytesMut::with_capacity(body.content_length());
+    for chunk in body.iter() {
+        joined.extend_from_slice(chunk);
+    }
+    let bytes = joined.freeze();
+    crate::fresh_objects::remember(store, meta, bytes);
 }
 
 async fn put_spooled_object_with_limits(
@@ -482,8 +508,11 @@ async fn put_spooled_object_with_limits(
             ));
         }
         debug_assert!(reader.next_part(1).await?.is_none());
+        let keep = crate::fresh_objects::wants(exact_len).then(|| body.clone());
         put_create_payload(store.as_ref(), path, body).await?;
-        return verify_uploaded_object(store.as_ref(), path, exact_len).await;
+        let meta = verify_uploaded_object(store.as_ref(), path, exact_len).await?;
+        remember_uploaded(&store, &meta, keep);
+        return Ok(());
     }
 
     let upload = store
@@ -549,7 +578,9 @@ async fn put_spooled_object_with_limits(
             .await;
         return Err(Error::ObjectStore(source));
     }
-    verify_uploaded_object(store.as_ref(), path, exact_len).await
+    let meta = verify_uploaded_object(store.as_ref(), path, exact_len).await?;
+    remember_uploaded(&store, &meta, None);
+    Ok(())
 }
 
 #[cfg(test)]

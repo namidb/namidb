@@ -30,6 +30,7 @@ pub mod flush;
 // 3.6 p2
 pub mod follower;
 pub mod format;
+pub mod fresh_objects; // 3.6 r4-uniq
 pub mod ingest;
 pub mod janitor;
 pub mod load;

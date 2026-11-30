@@ -1537,6 +1537,17 @@ impl ImmutableRangeCache {
                             &generation_token,
                             page.clone(),
                             move || async move {
+                                // 3.6 r4-uniq: an object this process just
+                                // uploaded is read back from its body.
+                                if let Some(bytes) = crate::fresh_objects::read(
+                                    &store,
+                                    &location,
+                                    &generation,
+                                    object_size,
+                                    &fetch_page,
+                                ) {
+                                    return Ok(bytes);
+                                }
                                 let _permit = match remote_limit {
                                     Some(limit) => Some(
                                         limit
@@ -2660,6 +2671,9 @@ impl PinnedObjectRangeSource {
     /// One authoritative GET of `range` on the small-read gate (the gate
     /// [`ReadGranularity::Fine`] misses take), counted as remote I/O.
     async fn small_read(&self, range: Range<u64>) -> crate::error::Result<Bytes> {
+        if let Some(bytes) = self.fresh_read(&range) {
+            return Ok(bytes);
+        }
         let _permit = self
             .small_remote_limit
             .acquire()
@@ -3085,7 +3099,22 @@ impl PinnedObjectRangeSource {
         Ok(())
     }
 
+    /// 3.6 r4-uniq: `range` from the body of an object this process just
+    /// uploaded (see [`crate::fresh_objects`]).
+    fn fresh_read(&self, range: &Range<u64>) -> Option<Bytes> {
+        crate::fresh_objects::read(
+            &self.store,
+            &self.meta.location,
+            &self.generation,
+            self.meta.size,
+            range,
+        )
+    }
+
     async fn direct_read(&self, range: Range<u64>) -> crate::error::Result<Bytes> {
+        if let Some(bytes) = self.fresh_read(&range) {
+            return Ok(bytes);
+        }
         let _permit = self
             .remote_limit
             .acquire()
@@ -3287,7 +3316,7 @@ pub(crate) fn cache_store_token(store: &Arc<dyn ObjectStore>) -> String {
     format!("sd{:016x}", xxhash_rust::xxh3::xxh3_64(identity.as_bytes()))
 }
 
-fn store_instance_token(store: &Arc<dyn ObjectStore>) -> u64 {
+pub(crate) fn store_instance_token(store: &Arc<dyn ObjectStore>) -> u64 {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock, Weak};
@@ -3409,6 +3438,34 @@ pub(crate) async fn head_create_only(
         }
     }
     Ok(meta)
+}
+
+/// 3.6 r4-uniq: record the HEAD an uploader just made of an object it
+/// created (see [`head_create_only`]), so the first reader of the new object
+/// does not repeat it. Off with `NAMIDB_FRESH_OBJECT_CACHE_BYTES=0`.
+pub(crate) fn note_create_only_head(store: &Arc<dyn ObjectStore>, meta: &ObjectMeta) {
+    let max_entries = create_only_head_cache_max_entries();
+    if max_entries == 0
+        || CREATE_ONLY_HEADS_OFF.load(Ordering::Relaxed)
+        || !crate::fresh_objects::enabled()
+    {
+        return;
+    }
+    let key: HeadKey = (store_instance_token(store), meta.location.as_ref().to_string());
+    let mut heads = create_only_heads();
+    if heads.entries.insert(key.clone(), meta.clone()).is_none() {
+        heads.order.push_back(key);
+    }
+    while heads.entries.len() > max_entries {
+        let Some(oldest) = heads.order.pop_front() else {
+            break;
+        };
+        heads.entries.remove(&oldest);
+    }
+    if heads.order.len() > max_entries.saturating_mul(2) {
+        let CreateOnlyHeads { entries, order } = &mut *heads;
+        order.retain(|key| entries.contains_key(key));
+    }
 }
 
 /// Drop the cached HEAD of one object (see [`head_create_only`]).

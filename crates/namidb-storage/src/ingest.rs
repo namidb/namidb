@@ -526,13 +526,85 @@ fn claim_wal_floor(manifest: &crate::manifest::Manifest) -> Option<u64> {
         .max()
 }
 
+/// 3.6 r4-uniq (v4-wal-list-restart): how many manifest versions below
+/// `manifest` a claim reads to find a WAL floor when `manifest` itself
+/// references no segment (`NAMIDB_CLAIM_WAL_FLOOR_HISTORY`, default 6; `0`
+/// lists the whole WAL family, the rc4 claim).
+fn claim_wal_floor_history() -> u64 {
+    static DEPTH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        std::env::var("NAMIDB_CLAIM_WAL_FLOOR_HISTORY")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(6)
+    })
+}
+
+/// 3.6 r4-uniq (v4-wal-list-restart): a WAL floor for a claim over a
+/// manifest that references no segment (everything flushed), read from the
+/// nearest older manifest versions that do.
+///
+/// After a flush the manifest lists no WAL segment, so [`claim_wal_floor`]
+/// had no floor and the claim LISTed the whole `wal/` family, which the
+/// janitor keeps for the restore-point window (one object per commit, about
+/// 8k on a namespace written for hours): about 10 s of blocked writes on an
+/// open that replays nothing. Any floor is correct for the next seq: the
+/// claim lists every segment above it and takes the next seq strictly
+/// above both the floor and the highest one listed, so it is above every
+/// visible segment either way; a floor taken from history only keeps the
+/// seq sequence what it would have been. Versions are read newest first, a
+/// few at a time; a version that is gone or unreadable is skipped, and with
+/// no floor found the claim lists the whole family as before.
+async fn history_wal_floor(
+    manifest_store: &ManifestStore,
+    manifest: &crate::manifest::Manifest,
+) -> Option<u64> {
+    use futures::StreamExt as _;
+    let depth = claim_wal_floor_history();
+    if depth == 0 || manifest.version == 0 {
+        return None;
+    }
+    let lowest = manifest.version.saturating_sub(depth);
+    let versions: Vec<u64> = (lowest..manifest.version).rev().collect();
+    for chunk in versions.chunks(3) {
+        let found: Vec<Option<u64>> = futures::stream::iter(chunk.iter().copied())
+            .map(|version| async move {
+                match manifest_store.load_manifest_at(version).await {
+                    Ok(older) => claim_wal_floor(&older),
+                    Err(_) => None,
+                }
+            })
+            .buffered(chunk.len())
+            .collect()
+            .await;
+        if let Some(floor) = found.into_iter().flatten().max() {
+            HISTORY_WAL_FLOORS.fetch_add(1, Ordering::Relaxed);
+            return Some(floor);
+        }
+    }
+    None
+}
+
+static HISTORY_WAL_FLOORS: AtomicU64 = AtomicU64::new(0);
+
+/// Claims that found their WAL floor in an older manifest version (see
+/// [`history_wal_floor`]).
+#[doc(hidden)]
+pub fn history_wal_floors() -> u64 {
+    HISTORY_WAL_FLOORS.load(Ordering::Relaxed)
+}
+
 /// The next WAL seq for a claim over `manifest`, listing only above its
 /// [`claim_wal_floor`].
 async fn claim_next_wal_seq(
     wal_store: &crate::wal::WalStore,
+    manifest_store: &ManifestStore,
     manifest: &crate::manifest::Manifest,
 ) -> Result<u64> {
-    let floor = claim_wal_floor(manifest);
+    let floor = match claim_wal_floor(manifest) {
+        Some(floor) => Some(floor),
+        None => history_wal_floor(manifest_store, manifest).await,
+    };
     let listed = wal_store.list_segments_after(floor).await?;
     let from_floor = floor.map(|seq| seq.saturating_add(1)).unwrap_or(1);
     Ok(next_wal_seq_after(&listed).max(from_floor))
@@ -965,7 +1037,13 @@ impl WriterSession {
             }
         };
         let list_started = std::time::Instant::now();
-        let next_wal_seq = match claim_next_wal_seq(&self.wal_store, &claimed.manifest).await {
+        let next_wal_seq = match claim_next_wal_seq(
+            &self.wal_store,
+            &self.manifest_store,
+            &claimed.manifest,
+        )
+        .await
+        {
             Ok(next) => next,
             Err(error) => {
                 if let ClaimState::Pending(pending) = &mut self.claim {
@@ -1158,7 +1236,9 @@ impl WriterSession {
                         .await?;
                     let claim_elapsed = claim_started.elapsed();
                     let list_started = std::time::Instant::now();
-                    let listed = claim_next_wal_seq(&wal_store, &claimed.manifest).await?;
+                    let listed =
+                        claim_next_wal_seq(&wal_store, &manifest_store, &claimed.manifest)
+                            .await?;
                     Ok::<_, Error>((
                         (claimed, fence),
                         listed,
@@ -4997,6 +5077,7 @@ pub fn clear_shared_caches() {
         cache.clear();
     }
     crate::range_cache::clear_shared_range_cache_memory();
+    crate::fresh_objects::clear(); // 3.6 r4-uniq
     #[cfg(feature = "vector-index")]
     crate::sst::vector::v6::clear_resident_codes();
     writer_local_cache_registry().clear();
