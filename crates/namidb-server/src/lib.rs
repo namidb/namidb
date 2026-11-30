@@ -20,6 +20,8 @@ mod in_transactions;
 mod drop_constraint;
 // 3.6 fmw: concurrent auto-commit write statements.
 mod concurrent_write;
+// 3.6 r3-write: the pipelined committer gathers returning writers.
+pub mod group_gather;
 // 3.6 c-write: min-version waits on a pending claim, oversized-body drains,
 // compact JSON parameters.
 mod claim_wait;
@@ -3612,6 +3614,9 @@ pub(crate) struct GroupCommit {
     pub(crate) window: Duration,
     notify: tokio::sync::Notify,
     waiters: std::sync::Mutex<Vec<GroupWaiter>>,
+    /// 3.6 r3-write (FIELD2-4): arrivals and acknowledgements the
+    /// pipelined committer gathers on ([`group_gather`]).
+    pub(crate) gather: Arc<group_gather::GatherState>,
 }
 
 /// One registered write: the last LSN it staged, the writer's
@@ -3657,7 +3662,14 @@ impl GroupCommit {
             window,
             notify: tokio::sync::Notify::new(),
             waiters: std::sync::Mutex::new(Vec::new()),
+            gather: Arc::default(),
         }
+    }
+
+    /// 3.6 r3-write: a write statement took the writer; it departs (drop)
+    /// when it registers with the group or fails.
+    pub(crate) fn arrive(&self) -> group_gather::Arrival {
+        self.gather.arrive()
     }
 
     /// Register a waiter for everything `writer` has staged so far. MUST be
@@ -3772,6 +3784,7 @@ impl GroupCommit {
         *waiters = keep;
         // 3.6 fmw: group-commit batch size.
         concurrent_write::note_group_batch(acked);
+        self.gather.note_acked(acked);
     }
 
     fn wake_all_err(&self, error: SharedCommitError) {
@@ -3876,6 +3889,28 @@ pub(crate) async fn install_in_flight_locked(
     }
 }
 
+/// The install half of [`seal_group_locked`] (3.6 r3-write): republish if
+/// another holder installed, answer settled waiters, install the batch in
+/// flight. `Err` when that install failed (its waiters were answered).
+async fn install_group_locked(
+    handles: &CommitterHandles,
+    writer: &mut WriterSession,
+) -> Result<(), SharedCommitError> {
+    let group = &handles.group;
+    if handles.snapshot.manifest_version() != writer.manifest_version() {
+        handles.snapshot.store(writer.owned_snapshot());
+    }
+    group.settle(writer);
+    install_in_flight_locked(
+        group,
+        writer,
+        &handles.snapshot,
+        &handles.writer_health,
+        &handles.namespace,
+    )
+    .await
+}
+
 /// One pipelined committer pass under the writer (3.6 fw1): install the
 /// batch in flight, then seal everything staged since as the next batch and
 /// start its durable I/O. Returns the wait for that I/O, or `None` when
@@ -3953,9 +3988,15 @@ pub(crate) async fn group_committer_loop(
         }
         // Coalesce: writes arriving inside the window join this group. The
         // sleep happens OFF the writer lock, so stagers keep making
-        // progress while the group accumulates.
+        // progress while the group accumulates. 3.6 r3-write: adaptive, it
+        // waits only while some statement is on its way to the group.
+        let adaptive = group_gather::adaptive();
         if !handles.group.window.is_zero() {
-            tokio::time::sleep(handles.group.window).await;
+            if adaptive {
+                handles.group.gather.window(handles.group.window).await;
+            } else {
+                tokio::time::sleep(handles.group.window).await;
+            }
         }
         if namidb_storage::group_commit_pipeline_enabled() {
             // 3.6 fw1: the durable I/O runs with the writer released, so
@@ -3964,6 +4005,24 @@ pub(crate) async fn group_committer_loop(
             // pass is not cancelled midway: eviction waits for it.
             loop {
                 let mut writer = handles.writer.lock().await;
+                // 3.6 r3-write (FIELD2-4): install the batch in flight
+                // first, then let the writers it acknowledged come back
+                // (bounded, off the writer) before the next seal.
+                if adaptive && writer.in_flight_last_lsn().is_some() {
+                    let gather = &handles.group.gather;
+                    let acked_before = gather.acked();
+                    if install_group_locked(&handles, &mut writer).await.is_err() {
+                        drop(writer);
+                        break;
+                    }
+                    let acked = gather.acked().saturating_sub(acked_before);
+                    let mark = gather.mark();
+                    if acked > 0 {
+                        drop(writer);
+                        gather.gather(mark, acked).await;
+                        writer = handles.writer.lock().await;
+                    }
+                }
                 let sealed = seal_group_locked(&handles, &mut writer).await;
                 if let Some(gauge) = &handles.memtable_bytes_gauge {
                     gauge.store(
@@ -3973,7 +4032,11 @@ pub(crate) async fn group_committer_loop(
                 }
                 drop(writer);
                 match sealed {
-                    Some(wait) => wait.io_done().await,
+                    Some(wait) => {
+                        let io_started = std::time::Instant::now();
+                        wait.io_done().await;
+                        handles.group.gather.note_io(io_started.elapsed());
+                    }
                     None => break,
                 }
             }
@@ -5526,6 +5589,8 @@ async fn run_write_section(
     let Some(writer) = writer else {
         return WriteSection::Busy;
     };
+    // 3.6 r3-write: on its way to the group until it registers or fails.
+    let arrival = state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it; the writer is held again below either way.
     let (prephase, plan, params) = concurrent_write::prepare(
@@ -5538,12 +5603,13 @@ async fn run_write_section(
         || state.lock_writer_owned_for_write(WriterLockKind::Http),
     )
     .await;
-    let (mut writer, prepared, budget) = match prephase {
+    let (mut writer, prepared, budget, run_deadline) = match prephase {
         concurrent_write::Prephase::Locked {
             writer,
             prepared,
             budget,
-        } => (writer, prepared, budget),
+            deadline,
+        } => (writer, prepared, budget, deadline),
         concurrent_write::Prephase::Busy => return WriteSection::Busy,
         concurrent_write::Prephase::Failed {
             error,
@@ -5558,11 +5624,14 @@ async fn run_write_section(
             };
         }
     };
-    // The statement's timeout counts from here, with the writer held.
-    let deadline = statement::deadline_after(write_timeout);
+    // The statement's timeout counts from when it first held the writer
+    // (3.6 r3-write FIELD2-9: one deadline for every attempt; `prepare`
+    // hands back what is left of it).
+    let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = state.group_commit.clone() {
         // A group whose window has passed is committed now rather than after
         // this statement (3.6 fw2: the committer queues behind statements).
+        let inline_started = std::time::Instant::now();
         statement::commit_group_if_due(
             &group,
             &mut writer,
@@ -5573,7 +5642,11 @@ async fn run_write_section(
         .await;
         // rv-commit CP-5: other requests' inline group commit is not charged
         // to this statement's write timeout.
-        let deadline = statement::deadline_after(write_timeout);
+        let deadline = concurrent_write::after_inline_commit(
+            deadline,
+            inline_started.elapsed(),
+            write_timeout,
+        );
         // RFC-034 group commit: stage inside a request scope and let the
         // namespace committer make the whole group durable with ONE
         // commit. The waiter registers while still holding the lock so
@@ -5615,6 +5688,7 @@ async fn run_write_section(
             Ok(outcome) => {
                 writer.commit_staged_request();
                 let ack = group.register(&writer);
+                drop(arrival);
                 let stall = state.after_commit_backpressure(&writer);
                 statement::commit_group_if_due(
                     &group,
@@ -7881,6 +7955,8 @@ async fn run_write_section_multi(
         drop(writer);
         return WriteSectionMulti::Retired;
     }
+    // 3.6 r3-write: on its way to the group until it registers or fails.
+    let arrival = ns_state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it (see the single-tenant section). A retaken
     // writer is revalidated like the first one.
@@ -7897,12 +7973,13 @@ async fn run_write_section_multi(
         },
     )
     .await;
-    let (mut writer, prepared, budget) = match prephase {
+    let (mut writer, prepared, budget, run_deadline) = match prephase {
         concurrent_write::Prephase::Locked {
             writer,
             prepared,
             budget,
-        } => (writer, prepared, budget),
+            deadline,
+        } => (writer, prepared, budget, deadline),
         concurrent_write::Prephase::Busy => {
             return if ns_state.is_retired() {
                 WriteSectionMulti::Retired
@@ -7923,11 +8000,13 @@ async fn run_write_section_multi(
             };
         }
     };
-    // The statement's timeout counts from here, with the writer held.
-    let deadline = statement::deadline_after(write_timeout);
+    // The statement's timeout counts from when it first held the writer
+    // (3.6 r3-write FIELD2-9: one deadline for every attempt).
+    let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = ns_state.group_commit.clone() {
         // A group whose window has passed is committed now rather than after
         // this statement (3.6 fw2: the committer queues behind statements).
+        let inline_started = std::time::Instant::now();
         statement::commit_group_if_due(
             &group,
             &mut writer,
@@ -7938,7 +8017,11 @@ async fn run_write_section_multi(
         .await;
         // rv-commit CP-5: other requests' inline group commit is not charged
         // to this statement's write timeout.
-        let deadline = statement::deadline_after(write_timeout);
+        let deadline = concurrent_write::after_inline_commit(
+            deadline,
+            inline_started.elapsed(),
+            write_timeout,
+        );
         // RFC-034 grouped write, multi-tenant flavour: stage inside a
         // request scope, register under the lock, and let this
         // namespace's committer (spawned by the registry, cancelled on
@@ -7976,6 +8059,7 @@ async fn run_write_section_multi(
             Ok(outcome) => {
                 writer.commit_staged_request();
                 let ack = group.register(&writer);
+                drop(arrival);
                 let bytes = writer.memtable_bytes();
                 if shared.memtable_flush_bytes > 0 && bytes >= shared.memtable_flush_bytes {
                     ns_state.flush_notify.notify_one();

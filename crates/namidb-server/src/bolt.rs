@@ -1147,6 +1147,13 @@ impl ServerBackend {
                     result: Err(writer_busy_error()),
                 };
             };
+            // 3.6 r3-write: on its way to the group until it registers or
+            // fails.
+            let arrival = self
+                .state
+                .group_commit
+                .as_ref()
+                .map(|group| group.arrive());
 
             // 3.6 fmw: an eligible statement first executes against a fork
             // of the writer without holding it (see `concurrent_write`); the
@@ -1178,12 +1185,13 @@ impl ServerBackend {
                     }
                 }
             };
-            let (mut writer, prepared, budget) = match prephase {
+            let (mut writer, prepared, budget, run_deadline) = match prephase {
                 crate::concurrent_write::Prephase::Locked {
                     writer,
                     prepared,
                     budget,
-                } => (writer, prepared, budget),
+                    deadline,
+                } => (writer, prepared, budget, deadline),
                 crate::concurrent_write::Prephase::Busy => {
                     return RunObservation {
                         kind: Some(QueryKind::Write),
@@ -1220,6 +1228,7 @@ impl ServerBackend {
             // A group whose window has passed is committed now rather than
             // after this statement (3.6 fw2: the committer queues behind
             // statements for the lock).
+            let inline_started = std::time::Instant::now();
             if let Some(group) = &group {
                 crate::statement::commit_group_if_due(
                     group,
@@ -1230,6 +1239,13 @@ impl ServerBackend {
                 )
                 .await;
             }
+            // 3.6 r3-write (FIELD2-9): one deadline for every attempt of the
+            // statement; the inline group commit above is not its time.
+            let run_deadline = crate::concurrent_write::after_inline_commit(
+                run_deadline,
+                inline_started.elapsed(),
+                timeouts.write,
+            );
             let mark = group.as_ref().map(|_| writer.begin_staged_request());
             let discard_request = |writer: &mut namidb_storage::WriterSession| match mark {
                 Some(mark) => writer.rollback_staged_request(mark),
@@ -1267,7 +1283,7 @@ impl ServerBackend {
                     crate::statement::run_write_off_runtime({
                         let budget = budget.clone();
                         let plan = plan.clone();
-                        let deadline = timeouts.write_deadline();
+                        let deadline = run_deadline;
                         async move {
                             let stage = namidb_query::with_query_memory(
                                 budget,
@@ -1358,6 +1374,7 @@ impl ServerBackend {
                 // non-cancellable commit tail.
                 writer.commit_staged_request();
                 let ack = group.register(&writer);
+                drop(arrival);
                 let stall = self.state.after_commit_backpressure(&writer);
                 crate::statement::commit_group_if_due(
                     &group,

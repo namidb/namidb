@@ -3783,6 +3783,35 @@ fn render_statement_lifecycle(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
+    // 3.6 r3-write (FIELD2-4): group-commit gathering.
+    let (gathers, complete, wait_us, windows_skipped) = crate::group_gather::gather_stats();
+    for (name, help, value) in [
+        (
+            "namidb_group_commit_gathers_total",
+            "Pipelined group commits that waited for the writers they had just acknowledged \
+             before sealing the next batch.",
+            gathers,
+        ),
+        (
+            "namidb_group_commit_gathers_complete_total",
+            "Gathers that saw every acknowledged writer come back within their bound.",
+            complete,
+        ),
+        (
+            "namidb_group_commit_gather_wait_microseconds_total",
+            "Time spent gathering, off the writer.",
+            wait_us,
+        ),
+        (
+            "namidb_group_commit_windows_skipped_total",
+            "Group windows not waited because no statement was on its way to the group.",
+            windows_skipped,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 // 3.6 c-text
