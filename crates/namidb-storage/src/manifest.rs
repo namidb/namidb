@@ -2129,10 +2129,13 @@ impl ManifestStore {
                                     return Err(Error::OrphanManifestBody { version: next });
                                 }
                                 repair_passes += 1;
-                                self.repair_stalled_commit(&base).await?;
+                                // 3.6 gatefix2 (stress-r2-1): an adopted
+                                // orphan is the next base as published (its
+                                // pointer and body are in hand), so the
+                                // claim does not pay a LIST of the pointer
+                                // family; anything else reloads.
+                                loaded = self.repair_stalled_commit(&base).await?;
                                 stalled_rounds = 0;
-                                // The pointer may have advanced (an adopted
-                                // orphan): reload.
                                 continue;
                             }
                             tokio::time::sleep(CLAIM_STALL_GRACE).await;
@@ -2155,7 +2158,7 @@ impl ManifestStore {
                                 });
                             }
                             repair_passes += 1;
-                            self.repair_stalled_commit(&base).await?;
+                            loaded = self.repair_stalled_commit(&base).await?;
                             stalled_rounds = 0;
                         }
                     } else {
@@ -2243,7 +2246,11 @@ impl ManifestStore {
     ///   flush/compaction PUT every SST strictly before the manifest body —
     ///   means the janitor swept the unpublished orphan's outputs long after
     ///   any in-flight commit window.
-    async fn repair_stalled_commit(&self, base: &LoadedManifest) -> Result<()> {
+    ///
+    /// Returns the adopted manifest, as loaded from its new pointer, when
+    /// this call published it (3.6 gatefix2: the caller claims on it without
+    /// resolving the pointer again); `None` when the caller must reload.
+    async fn repair_stalled_commit(&self, base: &LoadedManifest) -> Result<Option<LoadedManifest>> {
         let version = base.pointer.version.saturating_add(1);
         let body_path = self.paths.manifest_version(version);
 
@@ -2251,7 +2258,7 @@ impl ManifestStore {
         // the pointer: if it landed while we were losing CAS rounds, the
         // namespace is advancing and there is nothing to repair.
         match self.store.head(&self.paths.pointer_version(version)).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(None),
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(Error::ObjectStore(e)),
         }
@@ -2260,7 +2267,7 @@ impl ManifestStore {
             Ok(res) => res.bytes().await?,
             // The orphan vanished (a concurrent repairer deleted it); the
             // claim loop's next commit attempt finds the version free.
-            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(e) => return Err(Error::ObjectStore(e)),
         };
 
@@ -2276,7 +2283,7 @@ impl ManifestStore {
                     .put_create(&self.paths.pointer_version(version), pointer_bytes.clone())
                     .await
                 {
-                    Ok(_) => {
+                    Ok(put) => {
                         warn!(
                             version,
                             "adopted orphan manifest body: published the pointer of an \
@@ -2287,6 +2294,18 @@ impl ManifestStore {
                         // stamp and the rows land together.
                         crate::parallel_meta::note_orphan_adopted(&base.manifest, &orphan);
                         self.write_advisory_current(version, pointer_bytes).await?;
+                        if adopted_base_enabled() {
+                            // Decoded exactly as a load of this pointer
+                            // would; a body this build cannot read reloads.
+                            return Ok(decode_loaded_manifest(
+                                &body_path,
+                                &body,
+                                pointer,
+                                put.e_tag,
+                                put.version,
+                            )
+                            .ok());
+                        }
                     }
                     // Someone (possibly the interrupted writer itself)
                     // published first; the pointer advances either way.
@@ -2306,7 +2325,7 @@ impl ManifestStore {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Decide whether the orphan body at `version` is a complete commit that
@@ -2620,6 +2639,18 @@ impl ManifestStore {
 /// Decode a manifest body read for `pointer`: parse, check that this build
 /// can read its storage format and that it is the version the pointer names,
 /// and build the descriptor index.
+/// 3.6 gatefix2 (stress-r2-1): whether a claim that adopted an orphan body
+/// claims on it as published instead of resolving the pointer family again
+/// (a LIST that grows with retention). `NAMIDB_CLAIM_ADOPTED_BASE=0`
+/// reloads, as 3.6.0-rc2 did.
+fn adopted_base_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("NAMIDB_CLAIM_ADOPTED_BASE")
+            .is_ok_and(|raw| matches!(raw.trim(), "0" | "false" | "off" | "no"))
+    })
+}
+
 fn decode_loaded_manifest(
     manifest_path: &Path,
     manifest_body: &[u8],
@@ -3487,6 +3518,29 @@ mod tests {
         let (loaded, _fence, report) = ms.claim_writer_reported(None, None).await.unwrap();
         assert_eq!(loaded.manifest.version, 2);
         assert!(report.rounds <= 3, "{} claim rounds", report.rounds);
+    }
+
+    /// 3.6 gatefix2 (stress-r2-1): the repair hands the adopted manifest
+    /// back exactly as a load of the new pointer returns it, so the claim
+    /// builds on it without a LIST of the pointer family.
+    #[tokio::test]
+    async fn an_adopted_orphan_is_returned_as_the_next_claim_base() {
+        let (store, paths) = store();
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+        let orphan = base.manifest.next_version(Uuid::now_v7());
+        plant_orphan_body(&store, &paths, &orphan).await;
+        let adopted = ms
+            .repair_stalled_commit(&base)
+            .await
+            .unwrap()
+            .expect("an adopted orphan is the next base");
+        let reloaded = ms.load_current().await.unwrap();
+        assert_eq!(adopted.manifest, reloaded.manifest);
+        assert_eq!(adopted.pointer, reloaded.pointer);
+        assert_eq!(adopted.manifest.version, 1);
+        // A second repair finds the pointer published: reload.
+        assert!(ms.repair_stalled_commit(&base).await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -713,6 +713,44 @@ async fn reads_are_served_before_the_claim_with_the_wal_tail_visible() {
     assert_eq!(keys(&reopened).await.len(), 6);
 }
 
+/// 3.6 gatefix2 (C1/F3): a manifest body one version past the current
+/// pointer is an interrupted commit the claim may adopt. A deferred-claim
+/// open must not serve reads that omit it (a client reading "absent" and
+/// retrying would apply it twice), so it claims inline, adopting first.
+#[tokio::test]
+async fn a_prepared_open_over_an_orphan_body_claims_before_serving() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let ns = paths("prepared-orphan");
+    seed(&store, &ns, 1, 1).await;
+    let loaded = ManifestStore::new(store.clone(), ns.clone())
+        .load_current()
+        .await
+        .unwrap();
+    let orphan = loaded.manifest.next_version(uuid::Uuid::now_v7());
+    store
+        .put_opts(
+            &ns.manifest_version(orphan.version),
+            PutPayload::from(serde_json::to_vec(&orphan).unwrap()),
+            PutOptions::from(object_store::PutMode::Create),
+        )
+        .await
+        .unwrap();
+    let session = prepare(&store, &ns).await;
+    assert!(session.is_claimed(), "an orphan body is adopted before reads");
+    // The orphan became the current version and the claim landed on it.
+    assert_eq!(session.manifest_version(), orphan.version + 1);
+    assert!(store
+        .head(&ns.pointer_version(orphan.version))
+        .await
+        .is_ok());
+    assert_eq!(keys(&session).await.len(), 2);
+
+    // Without an orphan the open stays deferred.
+    let ns2 = paths("prepared-no-orphan");
+    seed(&store, &ns2, 1, 1).await;
+    assert!(!prepare(&store, &ns2).await.is_claimed());
+}
+
 #[tokio::test]
 async fn a_write_on_a_pending_session_claims_first() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

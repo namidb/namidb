@@ -490,9 +490,48 @@ struct OpenParts {
     claim: ClaimState,
 }
 
+/// 3.6 gatefix2: whether a deferred-claim open probes for a manifest body
+/// past the loaded pointer and claims inline when one is there
+/// (`NAMIDB_PREPARED_ORPHAN_PROBE`, default on).
+fn prepared_orphan_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("NAMIDB_PREPARED_ORPHAN_PROBE")
+            .is_ok_and(|raw| matches!(raw.trim(), "0" | "false" | "off" | "no"))
+    })
+}
+
 /// The first WAL sequence above every listed segment (orphans included).
 fn next_wal_seq_after(listed: &[crate::wal::WalSegmentRef]) -> u64 {
     listed.last().map(|r| r.seq.saturating_add(1)).unwrap_or(1)
+}
+
+/// 3.6 gatefix2 (stress-r2-1): the lowest WAL seq a claim's listing must
+/// look above: the highest segment `manifest` references (every segment at
+/// or below it is either referenced or older, and only the highest one
+/// matters). `None` (list the whole family, the 3.5 claim) when the manifest
+/// references no segment or `NAMIDB_CLAIM_WAL_LIST=full`.
+fn claim_wal_floor(manifest: &crate::manifest::Manifest) -> Option<u64> {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let full = *FULL.get_or_init(|| {
+        std::env::var("NAMIDB_CLAIM_WAL_LIST").is_ok_and(|raw| raw.trim() == "full")
+    });
+    if full {
+        return None;
+    }
+    manifest.wal_segments.iter().map(|segment| segment.seq).max()
+}
+
+/// The next WAL seq for a claim over `manifest`, listing only above its
+/// [`claim_wal_floor`].
+async fn claim_next_wal_seq(
+    wal_store: &crate::wal::WalStore,
+    manifest: &crate::manifest::Manifest,
+) -> Result<u64> {
+    let floor = claim_wal_floor(manifest);
+    let listed = wal_store.list_segments_after(floor).await?;
+    let from_floor = floor.map(|seq| seq.saturating_add(1)).unwrap_or(1);
+    Ok(next_wal_seq_after(&listed).max(from_floor))
 }
 
 /// The refusal a session without a usable claim gives a mutation.
@@ -794,8 +833,39 @@ impl WriterSession {
         // an inline claim would.
         crate::format::check_upgrade(&store, &paths, &loaded.manifest, upgrade).await?;
         let recover_started = std::time::Instant::now();
-        let recovered =
-            recover_memtable_with_snapshot(&loaded.manifest, &wal_store, Some(&store)).await?;
+        // 3.6 gatefix2 (C1/F3): a manifest body one version past the loaded
+        // pointer is an interrupted commit (or one in flight). The claim may
+        // adopt it, so reads served before the claim would show its writes
+        // absent and then present: a client that read "absent" and retried
+        // would apply them twice. Such an open claims inline (adopting first,
+        // as 3.5 does) before it serves anything. One HEAD, concurrent with
+        // the recovery. `NAMIDB_PREPARED_ORPHAN_PROBE=0` skips the probe.
+        let orphan_probe = async {
+            use object_store::ObjectStoreExt as _;
+            if !prepared_orphan_probe_enabled() {
+                return Ok(false);
+            }
+            let next_body = paths.manifest_version(loaded.pointer.version.saturating_add(1));
+            match store.head(&next_body).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(error) => Err(Error::ObjectStore(error)),
+            }
+        };
+        let (recovered, orphan) = futures::join!(
+            recover_memtable_with_snapshot(&loaded.manifest, &wal_store, Some(&store)),
+            orphan_probe
+        );
+        if orphan? {
+            tracing::warn!(
+                namespace = %paths.namespace(),
+                version = loaded.pointer.version.saturating_add(1),
+                "manifest body past the current pointer: claiming before serving reads"
+            );
+            drop(recovered);
+            return Self::open_claiming(store, paths, caches, None, upgrade, bootstrap).await;
+        }
+        let recovered = recovered?;
         report.recover = recover_started.elapsed();
         report.ready = started.elapsed();
         tracing::info!(
@@ -890,8 +960,8 @@ impl WriterSession {
             }
         };
         let list_started = std::time::Instant::now();
-        let listed = match self.wal_store.list_segments().await {
-            Ok(listed) => listed,
+        let next_wal_seq = match claim_next_wal_seq(&self.wal_store, &claimed.manifest).await {
+            Ok(next) => next,
             Err(error) => {
                 if let ClaimState::Pending(pending) = &mut self.claim {
                     pending.landed = Some((claimed, fence, claim));
@@ -900,7 +970,6 @@ impl WriterSession {
             }
         };
         report.wal_list = list_started.elapsed();
-        let next_wal_seq = next_wal_seq_after(&listed);
         let records_replayed;
         let used_snapshot;
         if claimed.manifest.version == self.current.manifest.version.saturating_add(1) {
@@ -1084,7 +1153,7 @@ impl WriterSession {
                         .await?;
                     let claim_elapsed = claim_started.elapsed();
                     let list_started = std::time::Instant::now();
-                    let listed = wal_store.list_segments().await?;
+                    let listed = claim_next_wal_seq(&wal_store, &claimed.manifest).await?;
                     Ok::<_, Error>((
                         (claimed, fence),
                         listed,
@@ -1123,7 +1192,7 @@ impl WriterSession {
                 let loaded = manifest_store.bootstrap(writer_id).await?;
                 let fence = WriterFence::with_writer_id(loaded.manifest.epoch, writer_id);
                 let list_started = std::time::Instant::now();
-                let listed = wal_store.list_segments().await?;
+                let listed = next_wal_seq_after(&wal_store.list_segments().await?);
                 report.wal_list = list_started.elapsed();
                 ((loaded, fence), listed)
             }
@@ -1156,7 +1225,7 @@ impl WriterSession {
         // in the object store, not just those the manifest references.
         // Orphan segments (PUT but never committed) must not be
         // re-used because `PutMode::Create` would still refuse them.
-        let next_wal_seq = next_wal_seq_after(&listed);
+        let next_wal_seq = listed;
         // Seed the writer-local logical node generation from durable state.
         // A reopen therefore cannot collide in the process-wide NodeView cache
         // with an older session that started its counter at zero.
