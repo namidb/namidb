@@ -519,7 +519,11 @@ fn claim_wal_floor(manifest: &crate::manifest::Manifest) -> Option<u64> {
     if full {
         return None;
     }
-    manifest.wal_segments.iter().map(|segment| segment.seq).max()
+    manifest
+        .wal_segments
+        .iter()
+        .map(|segment| segment.seq)
+        .max()
 }
 
 /// The next WAL seq for a claim over `manifest`, listing only above its

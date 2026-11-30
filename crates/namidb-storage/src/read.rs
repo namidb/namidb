@@ -2220,7 +2220,7 @@ impl<'mt> Snapshot<'mt> {
                 // Cypher equality with any of the values (see the
                 // single-value lookup).
                 if view.as_ref().is_some_and(|view| {
-                    view.properties.get(property).is_some_and(&matches_any) && keep(view)
+                    view.properties.get(property).is_some_and(matches_any) && keep(view)
                 }) {
                     confirmed.push(id);
                 }

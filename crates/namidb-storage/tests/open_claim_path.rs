@@ -736,7 +736,10 @@ async fn a_prepared_open_over_an_orphan_body_claims_before_serving() {
         .await
         .unwrap();
     let session = prepare(&store, &ns).await;
-    assert!(session.is_claimed(), "an orphan body is adopted before reads");
+    assert!(
+        session.is_claimed(),
+        "an orphan body is adopted before reads"
+    );
     // The orphan became the current version and the claim landed on it.
     assert_eq!(session.manifest_version(), orphan.version + 1);
     assert!(store
