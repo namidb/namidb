@@ -171,6 +171,21 @@ struct SnapshotByteCache<K, V> {
     capacity_bytes: usize,
     max_entries: usize,
     clock: u64,
+    /// Entries visited choosing eviction victims (3.6 gate r3 FIELD2-3).
+    #[cfg_attr(not(test), allow(dead_code))]
+    eviction_visits: u64,
+}
+
+/// 3.6 gate r3 (FIELD2-3): a full [`SnapshotByteCache`] evicts its oldest
+/// eighth in one pass instead of scanning every entry for each single
+/// victim. The process-wide posting-length memo takes one insert per
+/// (sidecar, value) of a multi-value equality lookup: a 4,096-value
+/// correlated batch over 11 sidecars made 45k inserts into a full memo of
+/// ~10k entries, each a full scan (about 4 s of CPU per statement).
+/// `NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT=0` restores the per-victim scan.
+fn snapshot_cache_batch_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT"))
 }
 
 #[derive(Debug)]
@@ -192,7 +207,35 @@ where
             capacity_bytes,
             max_entries,
             clock: 0,
+            eviction_visits: 0,
         }
+    }
+
+    /// Remove the oldest eighth of the entries (at least one) in one pass.
+    fn evict_oldest_batch(&mut self) {
+        let count = (self.entries.len() / 8).max(1);
+        self.eviction_visits = self
+            .eviction_visits
+            .saturating_add(self.entries.len() as u64);
+        let mut ages: Vec<u64> = self.entries.values().map(|entry| entry.touched).collect();
+        if ages.is_empty() {
+            return;
+        }
+        let nth = count.min(ages.len()) - 1;
+        let (_, cutoff, _) = ages.select_nth_unstable(nth);
+        let cutoff = *cutoff;
+        let mut freed = 0_usize;
+        let mut removed = 0_usize;
+        self.entries.retain(|_, entry| {
+            if removed < count && entry.touched <= cutoff {
+                removed += 1;
+                freed = freed.saturating_add(entry.weight);
+                false
+            } else {
+                true
+            }
+        });
+        self.used_bytes = self.used_bytes.saturating_sub(freed);
     }
 
     fn get(&mut self, key: &K) -> Option<V> {
@@ -210,9 +253,18 @@ where
         if let Some(previous) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(previous.weight);
         }
+        if snapshot_cache_batch_evict()
+            && (self.entries.len() >= self.max_entries
+                || self.used_bytes.saturating_add(weight) > self.capacity_bytes)
+        {
+            self.evict_oldest_batch();
+        }
         while self.entries.len() >= self.max_entries
             || self.used_bytes.saturating_add(weight) > self.capacity_bytes
         {
+            self.eviction_visits = self
+                .eviction_visits
+                .saturating_add(self.entries.len() as u64);
             let Some(victim) = self
                 .entries
                 .iter()
@@ -16206,6 +16258,30 @@ mod tests {
         cache.insert("first".to_string(), 10_u64, 256);
         assert_eq!(cache.get(&"first".to_string()), Some(10));
         assert!(cache.used_bytes() <= 700);
+    }
+
+    /// 3.6 gate r3 (FIELD2-3): a full cache does not scan every entry per
+    /// insert. 45k inserts into a 10k-entry cache visited ~450M entries with
+    /// the per-victim scan; batch eviction keeps it a small multiple of the
+    /// inserts, and the most recently used entries survive.
+    #[test]
+    fn full_snapshot_byte_cache_evicts_in_batches() {
+        let mut cache = SnapshotByteCache::new(usize::MAX / 2, 10_000);
+        for i in 0..45_000_u64 {
+            cache.insert(format!("k{i}"), i, 300);
+            if i % 1000 == 0 {
+                assert_eq!(cache.get(&format!("k{i}")), Some(i));
+            }
+        }
+        assert!(cache.len() <= 10_000);
+        assert!(
+            cache.eviction_visits < 45_000 * 16,
+            "eviction visited {} entries",
+            cache.eviction_visits
+        );
+        assert_eq!(cache.get(&"k44999".to_string()), Some(44_999));
+        assert_eq!(cache.get(&"k44000".to_string()), Some(44_000));
+        assert_eq!(cache.get(&"k0".to_string()), None);
     }
 
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
