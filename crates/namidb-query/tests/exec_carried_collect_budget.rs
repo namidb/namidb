@@ -77,7 +77,7 @@ async fn seed(name: &str) -> WriterSession {
 
 fn params() -> Params {
     let mut params = Params::new();
-    params.insert("pad".to_string(), RuntimeValue::String("p".repeat(300)));
+    params.insert("pad".to_string(), RuntimeValue::String("p".repeat(4_000)));
     params
 }
 
@@ -113,11 +113,13 @@ async fn smallest_budget(writer: &WriterSession, cypher: &str) -> usize {
     fits
 }
 
-/// The list alone: the input rows are narrow, so the list dominates every
-/// operator's working set and a double charge shows in full.
-const UNWIND_SIZE: &str = "UNWIND range(1, 40000) AS i WITH 'h1' AS h, i \
+/// The list alone: each element (4 KB) is far wider than the row it comes
+/// from (an integer), so the aggregation's peak (its input rows and the
+/// list) is about the list, and a projection that counts the carried list
+/// twice needs about twice that.
+const UNWIND_SIZE: &str = "UNWIND range(1, 3000) AS i WITH 'h1' AS h, i \
      RETURN h, size(collect(toString(i) + $pad)) AS n";
-const UNWIND_CARRIED: &str = "UNWIND range(1, 40000) AS i WITH 'h1' AS h, i \
+const UNWIND_CARRIED: &str = "UNWIND range(1, 3000) AS i WITH 'h1' AS h, i \
      WITH h, collect(toString(i) + $pad) AS bodies RETURN h, size(bodies) AS n";
 
 #[tokio::test(flavor = "current_thread")]
