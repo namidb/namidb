@@ -12223,6 +12223,21 @@ mod tests {
         }
     }
 
+    /// Keep the committer's group window open, as a statement on its way to
+    /// the group does (3.6 r3-write): the adaptive window
+    /// (`NAMIDB_GROUP_COMMIT_ADAPTIVE`, default on) is only waited out while
+    /// some statement is arriving, so a lone test write would otherwise
+    /// commit at once and the race under test (a flush, a discard, a BEGIN
+    /// landing inside the window) would never happen. Drop it to end the
+    /// window.
+    pub(crate) fn hold_group_window(state: &AppState) -> group_gather::Arrival {
+        state
+            .group_commit
+            .as_ref()
+            .expect("group commit is on")
+            .arrive()
+    }
+
     async fn count_label(app: &Router, token: Option<&str>, label: &str) -> serde_json::Value {
         let response = post_cypher(
             app,
@@ -12284,6 +12299,7 @@ mod tests {
             .with_write_timeout(Duration::from_secs(10));
         state.spawn_group_committer();
         let app = build_router(state.clone());
+        let window = hold_group_window(&state);
 
         let write = {
             let app = app.clone();
@@ -12303,6 +12319,7 @@ mod tests {
         let status = response.status();
         let json = body_json(response).await;
         assert_eq!(status, StatusCode::OK, "{json}");
+        drop(window);
         assert_eq!(count_label(&app, Some("tok"), "Fl").await, 1);
     }
 
@@ -12319,6 +12336,8 @@ mod tests {
             .with_write_timeout(Duration::from_secs(10));
         state.spawn_group_committer();
         let app = build_router(state.clone());
+        // The window stays open until the ACK is checked.
+        let window = hold_group_window(&state);
 
         let started = std::time::Instant::now();
         let write = {
@@ -12344,6 +12363,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(started.elapsed() < Duration::from_secs(2));
+        drop(window);
         assert_eq!(count_label(&app, None, "Af").await, 1);
     }
 
@@ -12363,6 +12383,7 @@ mod tests {
                 .with_write_timeout(Duration::from_secs(10));
             state.spawn_group_committer();
             let app = build_router(state.clone());
+            let window = hold_group_window(&state);
 
             let lost = {
                 let app = app.clone();
@@ -12408,6 +12429,7 @@ mod tests {
                 json["neo4j_code"], "Neo.TransientError.General.DatabaseUnavailable",
                 "reopen={reopen}"
             );
+            drop(window);
             assert_eq!(
                 count_label(&app, Some("tok"), "Dx").await,
                 1,

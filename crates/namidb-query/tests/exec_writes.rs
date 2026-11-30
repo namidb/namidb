@@ -3777,11 +3777,34 @@ async fn merge_numeric_unique_key_preserves_cross_type_cypher_equality() {
     );
 }
 
+/// The per-row route (`NAMIDB_WRITE_KEY_BATCH=0`, 3.6.0-rc3): every float
+/// key probes the RYOW tuple map, which one label scan populates.
 #[tokio::test]
 async fn unique_indexed_match_unwind_uses_numeric_transactional_probes() {
-    let mut writer = WriterSession::open(store(), paths("w-match-unique-numeric-ryow"))
-        .await
-        .unwrap();
+    numeric_unique_match_ryow(false).await;
+}
+
+/// The 3.6 gate r3 write-key batch (default): the whole UNWIND's float keys
+/// seed the writer's unique index in one batched sidecar probe, so the RYOW
+/// tuple map needs no label scan at all, and every key still probes both
+/// strict variants against the staged overlay.
+#[tokio::test]
+async fn unique_indexed_match_unwind_batches_numeric_transactional_probes() {
+    numeric_unique_match_ryow(true).await;
+}
+
+async fn numeric_unique_match_ryow(batched: bool) {
+    namidb_query::exec::write_key_batch::set_enabled_for_tests(Some(batched));
+    let mut writer = WriterSession::open(
+        store(),
+        paths(if batched {
+            "w-match-unique-numeric-ryow-batched"
+        } else {
+            "w-match-unique-numeric-ryow"
+        }),
+    )
+    .await
+    .unwrap();
     // Load before declaring the constraint so the transactional map starts
     // cold, mirroring a reopened/imported store.
     write_q(
@@ -3824,15 +3847,28 @@ async fn unique_indexed_match_unwind_uses_numeric_transactional_probes() {
     let plan = optimize(lower(&query).unwrap(), &catalog);
     let scans_before = writer.unique_index().populate_scans();
     let probes_before = writer.unique_index().probes();
+    let (_, batched_before) = namidb_query::exec::write_key_batch::stats();
     let outcome = execute_write_staged(&plan, &mut writer, &Params::new())
         .await
         .unwrap();
     assert_eq!(outcome.rows.len(), 499, "staged account 1 moved to 1001");
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
-        "numeric UNIQUE MATCH must populate the RYOW tuple map once"
-    );
+    let scans = writer.unique_index().populate_scans() - scans_before;
+    let (_, batched_after) = namidb_query::exec::write_key_batch::stats();
+    if batched {
+        assert_eq!(
+            scans, 0,
+            "the batch seeds the RYOW tuple map from the sidecar, no label scan"
+        );
+        assert!(
+            batched_after - batched_before >= 500,
+            "every distinct float key is answered by the batch"
+        );
+    } else {
+        assert_eq!(
+            scans, 1,
+            "numeric UNIQUE MATCH must populate the RYOW tuple map once"
+        );
+    }
     assert!(
         writer.unique_index().probes() >= probes_before + 1_000,
         "each float key probes its strict F64 and Cypher-equal I64 variants"
@@ -3851,6 +3887,7 @@ async fn unique_indexed_match_unwind_uses_numeric_transactional_probes() {
         "property equality with NULL must never bind a node"
     );
     writer.discard_batch();
+    namidb_query::exec::write_key_batch::set_enabled_for_tests(None);
 }
 
 #[tokio::test]

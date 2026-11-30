@@ -3972,6 +3972,8 @@ mod tests {
                 Arc::new(std::sync::Mutex::new(None)),
             ));
             let tx = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+            // The committer's window stays open until the ACK is checked.
+            let window = crate::tests::hold_group_window(&state);
 
             let write = {
                 let grouped = Arc::clone(&grouped);
@@ -3995,6 +3997,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("commit={commit}: grouped write not ACKed in 3 s"))
                 .unwrap()
                 .unwrap_or_else(|e| panic!("commit={commit}: {e:?}"));
+            drop(window);
             assert_eq!(bolt_count(&tx, "G").await, 1, "commit={commit}");
             assert_eq!(
                 bolt_count(&tx, "T").await,
