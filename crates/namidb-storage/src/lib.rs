@@ -95,6 +95,12 @@ pub mod search_tiers;
     allow(dead_code)
 )]
 pub mod search_build;
+// 3.6 gate 3 (C2)
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "text-index")),
+    allow(dead_code)
+)]
+pub mod search_build_split;
 
 pub use adjacency::{
     adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,
