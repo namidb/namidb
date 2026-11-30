@@ -313,6 +313,9 @@ pub struct UniqueConstraintIndex {
         std::sync::Arc<crate::concurrent::ForkFlags>,
         std::sync::Arc<crate::concurrent::ConcurrentLog>,
     )>,
+    /// 3.6 gatefix2 (FIELD2-2): numeric lookups this fork answered with a
+    /// label scan.
+    fork_numeric_scans: AtomicU64,
 }
 
 impl UniqueConstraintIndex {
@@ -349,6 +352,13 @@ impl UniqueConstraintIndex {
     /// Whether this is a concurrent-write fork's private index.
     pub(crate) fn is_fork(&self) -> bool {
         self.concurrent.is_some()
+    }
+
+    /// 3.6 gatefix2 (FIELD2-2): count one numeric lookup this fork answered
+    /// with a label scan; returns the count so far.
+    pub(crate) fn note_fork_numeric_scan(&self) -> usize {
+        usize::try_from(self.fork_numeric_scans.fetch_add(1, Ordering::Relaxed) + 1)
+            .unwrap_or(usize::MAX)
     }
 
     /// Probe a populated map. `None` when `(label, names)` has not been

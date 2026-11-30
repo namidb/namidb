@@ -2099,7 +2099,7 @@ async fn lookup_unique_node_for_write(
     let mut confirmed: Option<namidb_storage::NodeView> = None;
     for id in candidate_ids {
         let Some(view) = snapshot
-            .lookup_node(label, id)
+            .lookup_node_point(label, id)
             .await
             .map_err(ExecError::from)?
         else {

@@ -2997,24 +2997,43 @@ impl<'mt> Snapshot<'mt> {
         // inside a write statement scan its whole label (about 10 ms of CPU
         // per row for a 30k-node label). `NAMIDB_TX_NUMERIC_PROBE=0`
         // declines as before.
-        let transactional_ids =
-            if probe_is_numeric(value) && self.transactional_property_index.is_some() {
-                // A concurrent-write fork never populates the map (that
-                // refuses the fork); it keeps the scan it always took.
-                let in_fork = self
-                    .transactional_property_index
-                    .is_some_and(|index| index.is_fork());
-                let Some(variants) = (transactional_numeric_probe_enabled() && !in_fork)
-                    .then(|| numeric_probe_variants(value))
-                else {
-                    crate::route_telemetry::record_property(false);
-                    return Ok(IndexedPropertyLookup::Unavailable);
-                };
-                let Some(variants) = variants else {
-                    crate::route_telemetry::record_property(false);
-                    return Ok(IndexedPropertyLookup::Unavailable);
-                };
-                let mut union = Vec::new();
+        let transactional_ids = if let Some(index) = self
+            .transactional_property_index
+            .filter(|_| probe_is_numeric(value))
+        {
+            let Some(variants) = transactional_numeric_probe_enabled()
+                .then(|| numeric_probe_variants(value))
+                .flatten()
+            else {
+                crate::route_telemetry::record_property(false);
+                return Ok(IndexedPropertyLookup::Unavailable);
+            };
+            let mut union = Vec::new();
+            if index.is_fork() {
+                // A concurrent-write fork never populates its private map
+                // (that refuses the fork): it answers from the map when the
+                // map knows every variant (seeded keys) and otherwise scans,
+                // as 3.6.0-rc2 did. A statement that keeps scanning (an
+                // UNWIND loader keyed by integers) gives up the fork after
+                // `NAMIDB_TX_NUMERIC_FORK_SCANS` scans and re-runs the
+                // pessimistic way, where the map is populated once.
+                let names = vec![property.to_string()];
+                for variant in &variants {
+                    match crate::unique_index::encode_probe_key(&[variant])
+                        .and_then(|key| index.probe_all(label, &names, &key))
+                    {
+                        Some(ids) => union.extend(ids),
+                        None => {
+                            let limit = transactional_numeric_fork_scans();
+                            if limit > 0 && index.note_fork_numeric_scan() >= limit {
+                                index.refuse_population_in_fork(label)?;
+                            }
+                            crate::route_telemetry::record_property(false);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                }
+            } else {
                 for variant in &variants {
                     match self
                         .transactional_property_candidates(label, property, variant)
@@ -3027,7 +3046,8 @@ impl<'mt> Snapshot<'mt> {
                         }
                     }
                 }
-                Some(union)
+            }
+            Some(union)
             } else {
                 self.transactional_property_candidates(label, property, value)
                     .await?
@@ -4876,6 +4896,41 @@ impl<'mt> Snapshot<'mt> {
         // Insert into L1.
         self.node_cache.insert(cache_key.clone(), result.clone());
         // Insert into L2 if attached.
+        if let Some(shared) = &self.shared_node_cache {
+            shared.insert(cache_key, result.clone());
+        }
+        Ok(result)
+    }
+
+    /// 3.6 gatefix2 (FIELD2-2): [`Self::lookup_node`] for the keyed point
+    /// reads of a write statement (a unique-key match per UNWIND row). A
+    /// cold id resolves through the batched lookup, whose node locator and
+    /// decoded row-group tiers stay warm across rows, instead of the per-SST
+    /// walk, which opened and scanned the SST body for every id (about
+    /// 10 ms per row over a 60k-node SST). Unconstrained, then filtered by
+    /// `label`, exactly like the walk. `NAMIDB_POINT_LOOKUP_BATCHED=0` keeps
+    /// the walk.
+    pub async fn lookup_node_point(&self, label: &str, id: NodeId) -> Result<Option<NodeView>> {
+        if !point_lookup_batched_enabled() {
+            return self.lookup_node(label, id).await;
+        }
+        let cache_key = self.node_cache_key(label, id);
+        if let Some(cached) = self.node_cache.get(&cache_key) {
+            return Ok(cached);
+        }
+        if let Some(shared) = &self.shared_node_cache {
+            if let Some(cached) = shared.get(&cache_key) {
+                self.node_cache.insert(cache_key.clone(), cached.clone());
+                return Ok(cached);
+            }
+        }
+        let result = self
+            .batch_lookup_nodes("", std::slice::from_ref(&id))
+            .await?
+            .pop()
+            .flatten()
+            .filter(|v| label.is_empty() || v.labels.contains(label));
+        self.node_cache.insert(cache_key.clone(), result.clone());
         if let Some(shared) = &self.shared_node_cache {
             shared.insert(cache_key, result.clone());
         }
@@ -14722,6 +14777,28 @@ fn probe_is_numeric(value: &Value) -> bool {
 fn transactional_numeric_probe_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_TX_NUMERIC_PROBE"))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_POINT_LOOKUP_BATCHED=0` resolves a
+/// cold `lookup_node` with the per-SST walk (3.6.0-rc2) instead of the
+/// batched lookup's locator and decoded row-group tiers.
+fn point_lookup_batched_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_POINT_LOOKUP_BATCHED"))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): numeric lookups a concurrent-write fork answers
+/// with a label scan before it gives the fork up
+/// (`NAMIDB_TX_NUMERIC_FORK_SCANS`, default 16; `0` never gives up, as
+/// 3.6.0-rc2).
+fn transactional_numeric_fork_scans() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NAMIDB_TX_NUMERIC_FORK_SCANS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+    })
 }
 
 /// The typed keys a numeric probe value is Cypher-equal to, for an index
