@@ -42,7 +42,7 @@ pub(crate) struct ProbeMemo {
 /// Key under which two values are Cypher-equal exactly when their keys are
 /// equal; `None` for values compared pairwise instead (large or non-finite
 /// numerics, lists, maps, bytes).
-fn probe_key(value: &RuntimeValue) -> Option<String> {
+pub(crate) fn probe_key(value: &RuntimeValue) -> Option<String> {
     const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
     match value {
         RuntimeValue::String(s) => Some(format!("s{s}")),
@@ -275,6 +275,11 @@ pub(crate) struct Prefetched {
 }
 
 impl Prefetched {
+    /// Distinct equality-class keys the batch answered.
+    pub(crate) fn answered_len(&self) -> usize {
+        self.answered.len()
+    }
+
     /// The matches of `value`, or `None` when the batch did not answer it
     /// (the caller asks [`ProbeMemo::lookup`]).
     pub(crate) fn matches(&self, value: &RuntimeValue, first_only: bool) -> Option<Vec<NodeView>> {
