@@ -21,8 +21,8 @@
 //!   has a known member set restricts the FT4 postings to those members (a
 //!   per-segment ordinal mask built from the version table), so the scorer
 //!   returns the exact filtered top-k in one pass, with no widening rounds
-//!   and no hydration (`NAMIDB_TEXT_FILTER_MEMBER_MASK=0` keeps the
-//!   widening route).
+//!   and no hydration. Off by default since 3.6 gatefix2
+//!   (`NAMIDB_TEXT_FILTER_MEMBER_MASK=1` turns it on).
 //!
 //! Every counter is one relaxed atomic add on a path that already does I/O.
 
@@ -43,14 +43,24 @@ thread_local! {
     static UNSPLIT_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+fn env_on(name: &str) -> bool {
+    std::env::var(name)
+        .map(|raw| matches!(raw.trim(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+}
+
 /// Whether a member-restricted vector search primes the code tier it is
-/// about to read (`NAMIDB_VECTOR_MEMBER_PRIME`, default on).
+/// about to read (`NAMIDB_VECTOR_MEMBER_PRIME=1`). 3.6 gatefix2 (ab2-01,
+/// ab2-09): off by default. On the image gate a cold filtered search primed
+/// 49-59 MB of code blocks for a few hundred kept rows (1.1 s -> 6.5 s,
+/// 11 -> 64 MB of egress) and the primed spans crowded warm entries out of
+/// the range cache, so warm repeats re-fetched.
 pub fn member_prime_enabled() -> bool {
     if let Some(on) = PRIME_OVERRIDE.with(Cell::get) {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !env_off("NAMIDB_VECTOR_MEMBER_PRIME"))
+    *ON.get_or_init(|| env_on("NAMIDB_VECTOR_MEMBER_PRIME"))
 }
 
 /// Whether the exact re-rank coalesces its read waves
@@ -88,13 +98,17 @@ pub fn set_rerank_unsplit_for_tests(on: Option<bool>) {
 }
 
 /// Whether a filtered full-text ranking may restrict the postings to the
-/// filter's members (`NAMIDB_TEXT_FILTER_MEMBER_MASK`, default on).
+/// filter's members (`NAMIDB_TEXT_FILTER_MEMBER_MASK=1`). 3.6 gatefix2
+/// (ab2-01, ab2-04): off by default. Mapping the members through every
+/// segment's version table cost more than the widening rounds it replaces
+/// on the gate's filtered bm25 shapes (warm 3-5x slower, a cold one 0.3 ->
+/// 2.4 s with 2,400 extra fetches), with identical rows either way.
 pub fn text_member_mask_enabled() -> bool {
     if let Some(on) = MASK_OVERRIDE.with(Cell::get) {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !env_off("NAMIDB_TEXT_FILTER_MEMBER_MASK"))
+    *ON.get_or_init(|| env_on("NAMIDB_TEXT_FILTER_MEMBER_MASK"))
 }
 
 // 3.6 c-v2 (PCSB-6)

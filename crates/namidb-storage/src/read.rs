@@ -1962,6 +1962,9 @@ impl<'mt> Snapshot<'mt> {
         // One value per posting key (`1` and `1.0` share one); `null`
         // equals nothing.
         let mut keyed: Vec<(String, &Value)> = Vec::with_capacity(values.len());
+        // 3.6 gatefix2 (FIELD2-3): a set, not a linear search per value (a
+        // 4,096-value batch compared 8M keys).
+        let mut seen_keys: HashSet<String> = HashSet::with_capacity(values.len());
         for value in values {
             if matches!(value, Value::Null) {
                 continue;
@@ -1969,7 +1972,7 @@ impl<'mt> Snapshot<'mt> {
             let Some(key) = crate::cache::encode_equality_property_value(value) else {
                 return Ok(None);
             };
-            if !keyed.iter().any(|(seen, _)| *seen == key) {
+            if seen_keys.insert(key.clone()) {
                 keyed.push((key, value));
             }
         }
@@ -2159,6 +2162,44 @@ impl<'mt> Snapshot<'mt> {
         if advertised > max_candidates {
             return Ok(None);
         }
+        // 3.6 gatefix2 (FIELD2-3): with one cursor per (sidecar, value) a
+        // k-way merge that scans every cursor per candidate is quadratic
+        // (a 4,096-value correlated batch spent ~1.8 ms of CPU per outer
+        // row). Many cursors are drained into one sorted, deduplicated list
+        // (bounded by `max_candidates`, checked above) and confirmation
+        // finds a candidate's value by its posting key.
+        // `NAMIDB_EQUALITY_MULTI_FLATTEN=0` keeps the merge.
+        let truncated_suffix = cursors
+            .iter()
+            .any(EqualityNodePostingCursor::has_truncated_suffix);
+        if cursors.len() > EQUALITY_MULTI_FLATTEN_CURSORS && equality_multi_flatten_enabled() {
+            let mut ids: Vec<NodeId> = Vec::with_capacity(advertised);
+            for cursor in &mut cursors {
+                while let Some(id) = cursor.current() {
+                    ids.push(id);
+                    cursor.advance();
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            cursors = vec![EqualityNodePostingCursor::Owned { ids, position: 0 }];
+        }
+        let by_key: HashMap<&str, &Value> = keyed
+            .iter()
+            .map(|(key, value)| (key.as_str(), *value))
+            .collect();
+        let matches_any = |current: &Value| {
+            if let Some(key) = crate::cache::encode_equality_property_value(current) {
+                if let Some(value) = by_key.get(key.as_str()) {
+                    if crate::cache::cypher_scalar_equal(current, value) {
+                        return true;
+                    }
+                }
+            }
+            keyed
+                .iter()
+                .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
+        };
         let mut confirmed = Vec::with_capacity(advertised);
         const CONFIRM_BATCH: usize = 256;
         loop {
@@ -2179,21 +2220,13 @@ impl<'mt> Snapshot<'mt> {
                 // Cypher equality with any of the values (see the
                 // single-value lookup).
                 if view.as_ref().is_some_and(|view| {
-                    view.properties.get(property).is_some_and(|current| {
-                        keyed
-                            .iter()
-                            .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
-                    }) && keep(view)
+                    view.properties.get(property).is_some_and(&matches_any) && keep(view)
                 }) {
                     confirmed.push(id);
                 }
             }
         }
-        if truncated_source_without_cursor
-            || cursors
-                .iter()
-                .any(EqualityNodePostingCursor::has_truncated_suffix)
-        {
+        if truncated_source_without_cursor || truncated_suffix {
             return Ok(None);
         }
         crate::route_telemetry::record_property(true);
@@ -2956,18 +2989,74 @@ impl<'mt> Snapshot<'mt> {
         // and it is exactly the cost numeric equality paid everywhere before.
         // (Canonicalising `key_part` would also change unique-constraint
         // conflict semantics, which is a separate decision.)
-        if probe_is_numeric(value) && self.transactional_property_index.is_some() {
-            crate::route_telemetry::record_property(false);
-            return Ok(IndexedPropertyLookup::Unavailable);
-        }
+        //
+        // 3.6 gatefix2 (FIELD2-2): instead, probe the overlay once per
+        // numeric variant the value is Cypher-equal to (`I64(n)` and
+        // `F64(n)`, both zeros) and confirm the union below with Cypher
+        // equality. Declining made every keyed lookup of an integer key
+        // inside a write statement scan its whole label (about 10 ms of CPU
+        // per row for a 30k-node label). `NAMIDB_TX_NUMERIC_PROBE=0`
+        // declines as before.
+        let transactional_ids = if let Some(index) = self
+            .transactional_property_index
+            .filter(|_| probe_is_numeric(value))
+        {
+            let Some(variants) = transactional_numeric_probe_enabled()
+                .then(|| numeric_probe_variants(value))
+                .flatten()
+            else {
+                crate::route_telemetry::record_property(false);
+                return Ok(IndexedPropertyLookup::Unavailable);
+            };
+            let mut union = Vec::new();
+            if index.is_fork() {
+                // A concurrent-write fork never populates its private map
+                // (that refuses the fork): it answers from the map when the
+                // map knows every variant (seeded keys) and otherwise scans,
+                // as 3.6.0-rc2 did. A statement that keeps scanning (an
+                // UNWIND loader keyed by integers) gives up the fork after
+                // `NAMIDB_TX_NUMERIC_FORK_SCANS` scans and re-runs the
+                // pessimistic way, where the map is populated once.
+                let names = vec![property.to_string()];
+                for variant in &variants {
+                    match crate::unique_index::encode_probe_key(&[variant])
+                        .and_then(|key| index.probe_all(label, &names, &key))
+                    {
+                        Some(ids) => union.extend(ids),
+                        None => {
+                            let limit = transactional_numeric_fork_scans();
+                            if limit > 0 && index.note_fork_numeric_scan() >= limit {
+                                index.refuse_population_in_fork(label)?;
+                            }
+                            crate::route_telemetry::record_property(false);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                }
+            } else {
+                for variant in &variants {
+                    match self
+                        .transactional_property_candidates(label, property, variant)
+                        .await?
+                    {
+                        Some(ids) => union.extend(ids),
+                        None => {
+                            crate::route_telemetry::record_property(false);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                }
+            }
+            Some(union)
+        } else {
+            self.transactional_property_candidates(label, property, value)
+                .await?
+        };
 
         let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
         let mut advertised_source_entries: Option<usize> = None;
         let mut truncated_source_without_cursor = false;
-        if let Some(mut ids) = self
-            .transactional_property_candidates(label, property, value)
-            .await?
-        {
+        if let Some(mut ids) = transactional_ids {
             // The transactional holders use a HashSet for duplicate values;
             // sort once so they can participate in the same streaming merge.
             ids.sort_unstable();
@@ -4490,6 +4579,17 @@ impl<'mt> Snapshot<'mt> {
                 set.insert(edge_type.clone());
             }
         }
+        // 3.6 gatefix2 (FIELD2-1): a read-your-own-writes snapshot also
+        // observes the relationship types its staged overlay holds, so a
+        // `CREATE (a)-[:NEW]->(b) ... CALL algo.wcc()` in one statement
+        // projects the edges of a type first created by that statement.
+        if let Some(overlay) = &self.overlay {
+            for (key, _) in overlay.iter() {
+                if let MemKey::Edge { edge_type, .. } = key {
+                    set.insert(edge_type.clone());
+                }
+            }
+        }
         for sst in &self.manifest.manifest.ssts {
             if matches!(sst.kind, SstKind::EdgesFwd | SstKind::EdgesInv) {
                 set.insert(sst.scope.clone());
@@ -4796,6 +4896,41 @@ impl<'mt> Snapshot<'mt> {
         // Insert into L1.
         self.node_cache.insert(cache_key.clone(), result.clone());
         // Insert into L2 if attached.
+        if let Some(shared) = &self.shared_node_cache {
+            shared.insert(cache_key, result.clone());
+        }
+        Ok(result)
+    }
+
+    /// 3.6 gatefix2 (FIELD2-2): [`Self::lookup_node`] for the keyed point
+    /// reads of a write statement (a unique-key match per UNWIND row). A
+    /// cold id resolves through the batched lookup, whose node locator and
+    /// decoded row-group tiers stay warm across rows, instead of the per-SST
+    /// walk, which opened and scanned the SST body for every id (about
+    /// 10 ms per row over a 60k-node SST). Unconstrained, then filtered by
+    /// `label`, exactly like the walk. `NAMIDB_POINT_LOOKUP_BATCHED=0` keeps
+    /// the walk.
+    pub async fn lookup_node_point(&self, label: &str, id: NodeId) -> Result<Option<NodeView>> {
+        if !point_lookup_batched_enabled() {
+            return self.lookup_node(label, id).await;
+        }
+        let cache_key = self.node_cache_key(label, id);
+        if let Some(cached) = self.node_cache.get(&cache_key) {
+            return Ok(cached);
+        }
+        if let Some(shared) = &self.shared_node_cache {
+            if let Some(cached) = shared.get(&cache_key) {
+                self.node_cache.insert(cache_key.clone(), cached.clone());
+                return Ok(cached);
+            }
+        }
+        let result = self
+            .batch_lookup_nodes("", std::slice::from_ref(&id))
+            .await?
+            .pop()
+            .flatten()
+            .filter(|v| label.is_empty() || v.labels.contains(label));
+        self.node_cache.insert(cache_key.clone(), result.clone());
         if let Some(shared) = &self.shared_node_cache {
             shared.insert(cache_key, result.clone());
         }
@@ -14294,6 +14429,16 @@ impl EqualityNodePostingCursor {
 /// Pop the lowest NodeId across sorted posting cursors and advance every
 /// source currently pointing at it. Advancing all equal heads deduplicates
 /// stale versions across overlapping LSM levels without a `BTreeSet`.
+/// 3.6 gatefix2 (FIELD2-3): above this many posting cursors a multi-value
+/// equality lookup drains them into one sorted list instead of merging.
+const EQUALITY_MULTI_FLATTEN_CURSORS: usize = 8;
+
+/// `NAMIDB_EQUALITY_MULTI_FLATTEN=0` keeps the cursor merge of 3.6.0-rc2.
+fn equality_multi_flatten_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_EQUALITY_MULTI_FLATTEN"))
+}
+
 fn next_equality_candidate(cursors: &mut [EqualityNodePostingCursor]) -> Option<NodeId> {
     let next = cursors.iter().filter_map(|cursor| cursor.current()).min()?;
     for cursor in cursors {
@@ -14624,6 +14769,68 @@ fn numeric_range_key_bounds(
 /// be trusted.
 fn probe_is_numeric(value: &Value) -> bool {
     matches!(value, Value::I64(_) | Value::F64(_))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_TX_NUMERIC_PROBE=0` declines a numeric
+/// equality probe of a write transaction's overlay index (the caller scans
+/// the label), as 3.6.0-rc2 did.
+fn transactional_numeric_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_TX_NUMERIC_PROBE"))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_POINT_LOOKUP_BATCHED=0` resolves a
+/// cold `lookup_node` with the per-SST walk (3.6.0-rc2) instead of the
+/// batched lookup's locator and decoded row-group tiers.
+fn point_lookup_batched_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_POINT_LOOKUP_BATCHED"))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): numeric lookups a concurrent-write fork answers
+/// with a label scan before it gives the fork up
+/// (`NAMIDB_TX_NUMERIC_FORK_SCANS`, default 16; `0` never gives up, as
+/// 3.6.0-rc2).
+fn transactional_numeric_fork_scans() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NAMIDB_TX_NUMERIC_FORK_SCANS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+    })
+}
+
+/// The typed keys a numeric probe value is Cypher-equal to, for an index
+/// that keys `I64` and `F64` apart (the transactional overlay): the value,
+/// its other numeric type when that is exact, and both float zeros. `None`
+/// when the set cannot be listed (NaN, or an integral float at or above
+/// 2^53, which many integers round to).
+fn numeric_probe_variants(value: &Value) -> Option<Vec<Value>> {
+    const MAX_EXACT_INTEGER_F64: f64 = 9_007_199_254_740_992.0; // 2^53
+    let mut out = match value {
+        Value::I64(n) => {
+            let f = *n as f64;
+            if f.abs() >= MAX_EXACT_INTEGER_F64 {
+                return None;
+            }
+            vec![Value::I64(*n), Value::F64(f)]
+        }
+        Value::F64(f) if f.is_nan() => return None,
+        Value::F64(f) if f.is_finite() && f.fract() == 0.0 => {
+            if f.abs() >= MAX_EXACT_INTEGER_F64 {
+                return None;
+            }
+            vec![Value::F64(*f), Value::I64(*f as i64)]
+        }
+        Value::F64(f) => vec![Value::F64(*f)],
+        _ => return None,
+    };
+    if out.iter().any(|v| matches!(v, Value::I64(0))) {
+        out.push(Value::F64(0.0));
+        out.push(Value::F64(-0.0));
+    }
+    Some(out)
 }
 
 /// Ids resolved per inner batch pass. Large enough that the batched

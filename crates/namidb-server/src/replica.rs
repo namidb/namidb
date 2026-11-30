@@ -900,6 +900,34 @@ pub(crate) fn stamp(mut response: Response, link: Option<&Arc<ReplicaLink>>) -> 
     response
 }
 
+/// 3.6 gatefix2 (F2): [`stamp`] for a read's answer. A read admitted fresh
+/// whose run outlasted the staleness bound while the head could not be
+/// confirmed (a store outage hung it) is answered 503 `replica_stale`
+/// instead of 200 past the bound. `NAMIDB_REPLICA_STALE_AT_RESPONSE=0`
+/// keeps the 200 (3.6.0-rc2).
+pub(crate) fn stamp_read(response: Response, link: Option<&Arc<ReplicaLink>>) -> Response {
+    if let Some(link) = link {
+        if response.status().is_success()
+            && stale_at_response_enabled()
+            && link.follower.head_age() > link.settings.max_staleness
+        {
+            let refusal = Refusal::Stale {
+                lag_ms: link.lag_ms(),
+            };
+            return stamp(refusal.into_response(), Some(link));
+        }
+    }
+    stamp(response, link)
+}
+
+fn stale_at_response_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("NAMIDB_REPLICA_STALE_AT_RESPONSE")
+            .is_ok_and(|raw| matches!(raw.trim(), "0" | "false" | "off" | "no"))
+    })
+}
+
 /// Readiness of a replica namespace: 200 while the head was confirmed within
 /// the staleness bound (refreshing first when it was not), 503 otherwise.
 pub(crate) async fn health_response(

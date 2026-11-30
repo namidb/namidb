@@ -2242,12 +2242,47 @@ pub async fn run_with_memory_limits(
     let app = build_router(state);
     let bolt_drain_rx = shutdown_rx.clone();
     let served = serve_http(app, config, tls_config, shutdown_rx).await;
-    await_bolt_drain(bolt_task, &bolt_drain_rx).await;
     // 3.6 c-replica: let the primary's sweep move on at once.
-    if let Some(link) = &replica_link {
-        link.release().await;
+    // 3.6 gatefix2 (F4): an idle long-lived Bolt session holds the drain for
+    // its whole bound (25 s), and a supervisor's 30 s grace then killed the
+    // process before the lease was deleted, pinning the primary's floor for
+    // the lease TTL. Release it once the drain has run for
+    // `NAMIDB_REPLICA_RELEASE_AFTER_SECS` (default 10; `0` waits for the
+    // drain, as 3.6.0-rc2 did).
+    match &replica_link {
+        Some(link) => {
+            let drain = await_bolt_drain(bolt_task, &bolt_drain_rx);
+            tokio::pin!(drain);
+            match replica_release_after() {
+                Some(after) => {
+                    tokio::select! {
+                        () = &mut drain => link.release().await,
+                        () = tokio::time::sleep(after) => {
+                            link.release().await;
+                            drain.await;
+                        }
+                    }
+                }
+                None => {
+                    drain.await;
+                    link.release().await;
+                }
+            }
+        }
+        None => await_bolt_drain(bolt_task, &bolt_drain_rx).await,
     }
     served
+}
+
+/// How long shutdown waits for the Bolt drain before it releases a
+/// replica's lease anyway (`NAMIDB_REPLICA_RELEASE_AFTER_SECS`, default 10;
+/// `0`: after the drain).
+fn replica_release_after() -> Option<Duration> {
+    let secs = std::env::var("NAMIDB_REPLICA_RELEASE_AFTER_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(10);
+    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 /// Serve an HTTP router with TLS and graceful shutdown.
@@ -5439,7 +5474,7 @@ async fn cypher_one(state: &AppState, principal: &Principal, req: CypherRequest)
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
     // Read after the statement finished: at or above the version a write
     // committed or a read served.
-    replica::stamp(
+    replica::stamp_read(
         version_token::stamp_version(obs.response, state.snapshot.manifest_version()),
         state.replica.as_ref(),
     )
@@ -7731,7 +7766,7 @@ async fn dispatch_cypher_multi(
     shared
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
-    replica::stamp(
+    replica::stamp_read(
         version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version()),
         ns_state.replica.as_ref(),
     )
