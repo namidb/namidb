@@ -269,7 +269,8 @@ pub fn set_member_probe_first_for_tests(first: Option<bool>) {
 }
 
 /// A member probe ran after an under-filled first round (in the place of
-/// the member scan).
+/// the member scan). Only the `vector-index` search calls it.
+#[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub(crate) fn record_member_probe_deferred() {
     MEMBER_PROBES_DEFERRED.fetch_add(1, Ordering::Relaxed);
     THREAD_MEMBER_PROBES_DEFERRED.with(|cell| cell.set(cell.get().saturating_add(1)));
