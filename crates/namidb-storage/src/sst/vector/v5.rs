@@ -107,6 +107,20 @@ pub(crate) fn rerank_waves_enabled() -> bool {
     })
 }
 
+/// 3.6 gatefix2 (ab2-02): `NAMIDB_VECTOR_RERANK_BUDGET=1` caps the rows the
+/// re-rank waves read at `max(4k, k + 16384)` (3.6.0-rc2), cutting the
+/// near-ties of the `k`-th estimate left at the cap. Off by default: the cut
+/// cost recall against 3.5.5 on large-`k` and diluted filtered searches.
+pub(crate) fn rerank_budget_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NAMIDB_VECTOR_RERANK_BUDGET").as_deref(),
+            Ok("1" | "true" | "on")
+        )
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only: force the re-rank sizing on this thread.

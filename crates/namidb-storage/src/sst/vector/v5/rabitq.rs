@@ -1956,7 +1956,18 @@ impl VectorV5Reader {
             .max(k.saturating_add(RERANK_BUDGET_EXTRA))
             .max(wave);
         #[cfg(test)]
+        let budget_forced = RERANK_BUDGET.with(|cell| cell.get().is_some());
+        #[cfg(not(test))]
+        let budget_forced = false;
+        #[cfg(test)]
         let budget = RERANK_BUDGET.with(|cell| cell.get()).unwrap_or(budget);
+        // 3.6 gatefix2 (ab2-02): the row budget is opt-in. Its cut left
+        // near-ties of the `k`-th estimate unread, which lowered recall below
+        // 3.5.5's on large-`k` and diluted filtered searches (k=1000 with a
+        // boolean filter 0.904 -> 0.869, k=10000 0.937 -> 0.874). Uncut, the
+        // waves still prune by the bound, so they read the rows the 3.5.4
+        // two-wave pass reads, in waves.
+        let uncut = uncut || !(budget_forced || super::rerank_budget_enabled());
         let budget = if uncut {
             candidates.len().max(budget)
         } else {
@@ -4551,11 +4562,14 @@ mod tests {
             .unwrap();
         let over_before = crate::search_tiers::counters().member_prime_over_budget;
         let query = &members[11].1;
+        // Priming is off by default since 3.6 gatefix2: switch it on.
+        crate::search_tiers::set_member_prime_for_tests(Some(true));
         let result = reader
             .search_members(query, 10, 8, &admit)
             .await
             .unwrap()
             .unwrap();
+        crate::search_tiers::set_member_prime_for_tests(None);
         let (blocks, primes, _) = tight.counts();
         assert_eq!(primes, 0);
         assert!(blocks > 0);
