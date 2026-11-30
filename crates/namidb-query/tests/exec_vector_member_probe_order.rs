@@ -281,8 +281,15 @@ async fn filtered_search_takes_the_3_5_5_member_route_by_default() {
             measured(&snapshot, &cypher, &params, &want, Mode::Default, &context).await;
         assert_eq!(took.route(Route::MemberProbe), 0, "{context}: {took:?}");
         assert_eq!(took.rounds, 1, "{context}: {took:?}");
-        let (first_rows, took) =
-            measured(&snapshot, &cypher, &params, &want, Mode::ProbeFirst, &context).await;
+        let (first_rows, took) = measured(
+            &snapshot,
+            &cypher,
+            &params,
+            &want,
+            Mode::ProbeFirst,
+            &context,
+        )
+        .await;
         assert_eq!(took.route(Route::MemberProbe), 1, "{context}: {took:?}");
         let (legacy_rows, _) =
             measured(&snapshot, &cypher, &params, &want, Mode::Legacy, &context).await;
@@ -325,7 +332,11 @@ async fn filtered_search_takes_the_3_5_5_member_route_by_default() {
         );
         let (legacy_rows, took_legacy) =
             measured(&snapshot, &cypher, &params, &want, Mode::Legacy, &context).await;
-        assert_eq!(took_legacy.route(Route::MemberScan), 1, "{context}: {took_legacy:?}");
+        assert_eq!(
+            took_legacy.route(Route::MemberScan),
+            1,
+            "{context}: {took_legacy:?}"
+        );
         let deferred_before = routes::thread_member_probes_deferred();
         let (deferred_rows, took) =
             measured(&snapshot, &cypher, &params, &want, Mode::Deferred, &context).await;

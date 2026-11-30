@@ -12067,8 +12067,7 @@ impl<'mt> Snapshot<'mt> {
                 let sidecar_tier = |sidecars: Vec<_>| {
                     crate::warm::background_scope(async move {
                         let sidecars = if defer_sidecars {
-                            self.prefetch_node_sidecar_navigation(nav_descs)
-                                .await?
+                            self.prefetch_node_sidecar_navigation(nav_descs).await?
                         } else {
                             sidecars
                         };

@@ -166,9 +166,10 @@ fn doc(key: &str) -> NodeWriteRecord {
 /// points for days does), every body and pointer durable and the advisory at
 /// the head. Returns the head version.
 async fn aged(store: &Arc<dyn ObjectStore>, ns: &NamespacePaths, versions: u64) -> u64 {
-    let mut writer = WriterSession::open_with_caches(store.clone(), ns.clone(), SessionCaches::none())
-        .await
-        .unwrap();
+    let mut writer =
+        WriterSession::open_with_caches(store.clone(), ns.clone(), SessionCaches::none())
+            .await
+            .unwrap();
     writer
         .upsert_node("Doc", NodeId::new(), &doc("flushed"))
         .unwrap();
@@ -312,7 +313,10 @@ async fn open_over_orphan(versions: u64) -> OpenCost {
 async fn an_orphan_claim_costs_the_same_at_any_pointer_version() {
     let young = open_over_orphan(100).await;
     let old = open_over_orphan(10_000).await;
-    assert_eq!(young, old, "the claim must not grow with the pointer family");
+    assert_eq!(
+        young, old,
+        "the claim must not grow with the pointer family"
+    );
     assert_eq!(
         old.manifest_lists, 0,
         "the claim must not list the pointer family or the manifest bodies"

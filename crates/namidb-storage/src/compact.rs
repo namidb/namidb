@@ -1627,8 +1627,7 @@ fn sidecars_off_runtime() -> bool {
 static SIDECAR_FINISHES_OFF_RUNTIME: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 /// Sidecar finishes a compaction ran inline in its async prepare.
-static SIDECAR_FINISHES_INLINE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static SIDECAR_FINISHES_INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `(merged SSTs whose sidecars were finished on the maintenance pool,
 /// finished inline on the caller's async task)`.

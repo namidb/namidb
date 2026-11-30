@@ -5693,13 +5693,11 @@ mod text_open_tests {
         crate::warm::set_max_defer_for_tests(Some(Duration::from_secs(30)));
         let _held = crate::warm::TestStatement::enter();
         let before = crate::warm::stats();
-        let summary = tokio::time::timeout(
-            Duration::from_secs(10),
-            snapshot.prefetch_read_metadata(),
-        )
-        .await
-        .expect("the default warm-up runs through a held statement")
-        .unwrap();
+        let summary =
+            tokio::time::timeout(Duration::from_secs(10), snapshot.prefetch_read_metadata())
+                .await
+                .expect("the default warm-up runs through a held statement")
+                .unwrap();
         let after = crate::warm::stats();
         assert_eq!(summary.text_indexes, 1);
         assert!(summary.text_meta_bytes > 0, "{summary:?}");

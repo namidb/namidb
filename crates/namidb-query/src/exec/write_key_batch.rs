@@ -198,8 +198,7 @@ pub(crate) async fn resolve_unique<'v>(
         .prime_unique_keys(label, &names, &tuples)
         .await
         .map_err(ExecError::from)?;
-    let mut candidates: Vec<(String, &RuntimeValue, Vec<NodeId>)> =
-        Vec::with_capacity(cores.len());
+    let mut candidates: Vec<(String, &RuntimeValue, Vec<NodeId>)> = Vec::with_capacity(cores.len());
     'values: for (key, value, core) in cores {
         let tuple = vec![(property.to_string(), core)];
         let Some(variants) = super::writer::merge_unique_probe_variants(&tuple) else {

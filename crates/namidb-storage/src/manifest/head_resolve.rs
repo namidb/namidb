@@ -82,7 +82,10 @@ impl ManifestStore {
     /// loaded) without a LIST of the pointer family. Returns `known` itself
     /// when it is still the head: a pointer and the body it names are both
     /// Create-only, so the manifest at a version never changes.
-    pub(crate) async fn load_current_after(&self, known: &LoadedManifest) -> Result<LoadedManifest> {
+    pub(crate) async fn load_current_after(
+        &self,
+        known: &LoadedManifest,
+    ) -> Result<LoadedManifest> {
         if cas_loss_resolve_lists() {
             return self.load_current().await;
         }
@@ -100,6 +103,7 @@ impl ManifestStore {
 fn cas_loss_resolve_lists() -> bool {
     static LIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LIST.get_or_init(|| {
-        std::env::var("NAMIDB_CAS_LOSS_RESOLVE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("list"))
+        std::env::var("NAMIDB_CAS_LOSS_RESOLVE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("list"))
     })
 }

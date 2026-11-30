@@ -153,9 +153,10 @@ async fn fixture(name: &str) -> Fixture {
     });
     let store: Arc<dyn ObjectStore> = counting.clone();
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
-    let mut w = WriterSession::open_with_caches(store.clone(), paths.clone(), SessionCaches::none())
-        .await
-        .unwrap();
+    let mut w =
+        WriterSession::open_with_caches(store.clone(), paths.clone(), SessionCaches::none())
+            .await
+            .unwrap();
     let unique_int = |label: &str| LabelDef {
         name: label.into(),
         properties: vec![PropertyDef::new("k", DataType::Int64, true)
@@ -246,7 +247,10 @@ fn plan(writer: &WriterSession, text: &str) -> LogicalPlan {
 }
 
 fn sorted_rows(rows: &[namidb_query::exec::row::Row]) -> Vec<String> {
-    let mut out: Vec<String> = rows.iter().map(|row| format!("{:?}", row.bindings)).collect();
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|row| format!("{:?}", row.bindings))
+        .collect();
     out.sort();
     out
 }
@@ -355,7 +359,10 @@ async fn integer_keyed_relationship_load_is_one_batch() {
     let strings: Vec<RuntimeValue> = (0..300)
         .map(|i| {
             RuntimeValue::Map(BTreeMap::from([
-                ("s".to_string(), RuntimeValue::String(format!("s{}", (i * 7) % 420))),
+                (
+                    "s".to_string(),
+                    RuntimeValue::String(format!("s{}", (i * 7) % 420)),
+                ),
                 ("d".to_string(), RuntimeValue::Integer((i * 13) % 800)),
             ]))
         })
@@ -390,7 +397,9 @@ async fn staged_writes_are_seen_by_the_batched_lookup() {
         "MATCH (a:A {k: 3}) SET a.k = 9000",
         "MATCH (a:A {k: 4}) DETACH DELETE a",
     ];
-    let mut keys: Vec<RuntimeValue> = (0..200).map(|i| RuntimeValue::Integer(i * 3 % 450)).collect();
+    let mut keys: Vec<RuntimeValue> = (0..200)
+        .map(|i| RuntimeValue::Integer(i * 3 % 450))
+        .collect();
     keys.extend(
         [
             RuntimeValue::Integer(5003),
@@ -420,15 +429,24 @@ async fn staged_writes_are_seen_by_the_batched_lookup() {
     let (new_rows, new_work) = run(&f, &setup, query, &p, true).await;
     eprintln!("per-row {old_work:?}\nbatched {new_work:?}");
     assert_eq!(old_rows, new_rows);
-    for wanted in ["Integer(5003)", "Float(5004.0)", "Integer(9000)", "Float(1000.5)"] {
+    for wanted in [
+        "Integer(5003)",
+        "Float(5004.0)",
+        "Integer(9000)",
+        "Float(1000.5)",
+    ] {
         assert!(
-            new_rows.iter().any(|row| row.contains(&format!("\"asked\": {wanted}"))),
+            new_rows
+                .iter()
+                .any(|row| row.contains(&format!("\"asked\": {wanted}"))),
             "{wanted} must bind: {new_rows:?}"
         );
     }
     for gone in ["Integer(3)", "Integer(4)"] {
         assert!(
-            !new_rows.iter().any(|row| row.contains(&format!("\"asked\": {gone},"))),
+            !new_rows
+                .iter()
+                .any(|row| row.contains(&format!("\"asked\": {gone},"))),
             "{gone} must not bind"
         );
     }
@@ -521,7 +539,10 @@ async fn shared_name_integer_unique_key_runs_on_a_fork() {
         w.upsert_node(
             "I",
             NodeId::new(),
-            &node(vec![("k", CoreValue::I64(1000 + i)), ("c", CoreValue::I64(0))]),
+            &node(vec![
+                ("k", CoreValue::I64(1000 + i)),
+                ("c", CoreValue::I64(0)),
+            ]),
         )
         .unwrap();
         w.upsert_node(

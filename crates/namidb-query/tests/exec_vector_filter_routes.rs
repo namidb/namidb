@@ -334,7 +334,11 @@ async fn assert_parity(
             let took = routes::thread_counts().since(&before);
             let deferred = routes::thread_member_probes_deferred() - deferred_before;
             routes::set_member_probe_deferred_for_tests(None);
-            assert_same(&format!("{context}: {filter} k={k} (deferred probe)"), &got, &want);
+            assert_same(
+                &format!("{context}: {filter} k={k} (deferred probe)"),
+                &got,
+                &want,
+            );
             if check_routes && took.route(Route::MemberProbe) == 1 {
                 assert_eq!(deferred, 1, "{context}: {filter} k={k}: {took:?}");
                 assert_eq!(took.rounds, 2, "{context}: {filter} k={k}: {took:?}");
@@ -349,7 +353,11 @@ async fn assert_parity(
             let got = run(snapshot, &cypher, &params).await;
             let took = routes::thread_counts().since(&before);
             routes::set_member_probe_first_for_tests(None);
-            assert_same(&format!("{context}: {filter} k={k} (probe first)"), &got, &want);
+            assert_same(
+                &format!("{context}: {filter} k={k} (probe first)"),
+                &got,
+                &want,
+            );
             if check_routes {
                 assert_eq!(
                     took.route(route),

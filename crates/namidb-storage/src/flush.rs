@@ -1361,16 +1361,15 @@ fn prepare_node_pending(
     let (unique_property_indices, index_sidecars) =
         prepare_unique_property_sidecars(paths, level.as_u32(), &id, "", label_def, rows)?;
     let mut index_sidecars: Vec<(Path, SidecarPayload)> = index_sidecars;
-    let (equality_property_indices, equality_sidecars) =
-        prepare_equality_property_sidecars(
-            paths,
-            level.as_u32(),
-            &id,
-            "",
-            label_def,
-            rows,
-            &shadowed_numeric_names(schema),
-        )?;
+    let (equality_property_indices, equality_sidecars) = prepare_equality_property_sidecars(
+        paths,
+        level.as_u32(),
+        &id,
+        "",
+        label_def,
+        rows,
+        &shadowed_numeric_names(schema),
+    )?;
     index_sidecars.extend(equality_sidecars);
     // Composite (tuple) sidecars, one per declared composite index. Same
     // stream, same coverage-marker rule.
@@ -2221,7 +2220,8 @@ pub(crate) fn prepare_equality_property_sidecars(
     rows: &[NodeRow],
     shared_numeric: &std::collections::BTreeSet<String>,
 ) -> Result<EqualityPropertySidecars> {
-    let mut collector = EqualitySidecarCollector::new(label_def)?.harvest_numeric_for(shared_numeric);
+    let mut collector =
+        EqualitySidecarCollector::new(label_def)?.harvest_numeric_for(shared_numeric);
     for row in rows {
         if let MemOp::Upsert(payload) = &row.op {
             let rec = NodeWriteRecord::decode(payload)?;
@@ -2310,7 +2310,10 @@ impl EqualitySidecarCollector {
     /// 3.6 gate r3 (stress-r2-2): also harvest numeric values (and so
     /// advertise `numeric_complete`) for `names`; see
     /// [`shadowed_numeric_names`].
-    pub(crate) fn harvest_numeric_for(mut self, names: &std::collections::BTreeSet<String>) -> Self {
+    pub(crate) fn harvest_numeric_for(
+        mut self,
+        names: &std::collections::BTreeSet<String>,
+    ) -> Self {
         for property in &mut self.properties {
             if names.contains(&property.name) {
                 property.numeric = true;

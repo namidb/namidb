@@ -46,8 +46,8 @@ pub mod traversal_work;
 pub mod value;
 pub mod vector_routes;
 pub mod walker;
-pub(crate) mod write_preseed;
 pub mod write_key_batch; // 3.6 gate r3 (FIELD2-2, F5)
+pub(crate) mod write_preseed;
 pub mod writer;
 
 pub use auto_index::{with_auto_index_hints, AutoIndexHints};

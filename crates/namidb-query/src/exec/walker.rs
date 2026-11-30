@@ -13450,8 +13450,7 @@ async fn try_index_search(
     // `NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1` probes members first (3.6.0-rc3);
     // `NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1` lets the member probe take the
     // member scan's place (see `vector_routes::member_probe_deferred`).
-    let mut member_probe_deferred =
-        member_probe_eligible && vector_routes::member_probe_deferred();
+    let mut member_probe_deferred = member_probe_eligible && vector_routes::member_probe_deferred();
     // Whether the member probe took the first round's place (probe-first).
     let mut member_probe_was_first = false;
     if member_probe_eligible && vector_routes::member_probe_first() {
