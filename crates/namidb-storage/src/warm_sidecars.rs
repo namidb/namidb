@@ -67,6 +67,26 @@ pub fn sidecar_warm_mode() -> SidecarWarmMode {
     *MODE.get_or_init(|| parse_mode(std::env::var(WARM_SIDECARS_ENV).ok().as_deref()))
 }
 
+/// Env knob for [`navigation_deferred`]: `0`/`off` warms sidecar navigation
+/// in phase 1 again, at full speed (3.6 rc3).
+pub const WARM_SIDECAR_NAV_DEFER_ENV: &str = "NAMIDB_WARM_SIDECAR_NAV_DEFER";
+
+/// Whether the open-time warm-up reads sidecar navigation at the start of
+/// phase 2, each tree waiting for running statements, instead of in phase 1
+/// beside the metadata the first statements wait for (3.6 gate 3,
+/// FIELD2-8).
+pub fn navigation_deferred() -> bool {
+    static DEFERRED: OnceLock<bool> = OnceLock::new();
+    *DEFERRED.get_or_init(|| {
+        !matches!(
+            std::env::var(WARM_SIDECAR_NAV_DEFER_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// Trees whose navigation one pass warms at once.
 const NAVIGATION_FANOUT: usize = 16;
 /// Trees whose leaves one pass warms at once.
@@ -214,6 +234,10 @@ impl Snapshot<'_> {
                 let absolute = format!("{prefix}/{path}");
                 opens.push(Box::pin(async move {
                     prefetch_check()?;
+                    // Inside `background_scope` (the deferred open-time
+                    // pass), wait for running statements first; a no-op
+                    // elsewhere.
+                    let _ = crate::warm::yield_to_foreground().await;
                     let warmed = async {
                         let source = self.pinned_sidecar_source(&absolute, Some(size)).await?;
                         let plan = warm_paged_navigation(&source, shape).await?;

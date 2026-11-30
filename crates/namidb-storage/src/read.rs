@@ -11955,7 +11955,21 @@ impl<'mt> Snapshot<'mt> {
             .take(PREFETCH_NODE_SST_LIMIT)
             .map(|idx| &self.manifest.manifest.ssts[idx])
             .collect();
-        let sidecars = self.prefetch_node_sidecar_navigation(&sidecar_descs);
+        // 3.6 gate 3 (FIELD2-8): their navigation (a HEAD and two or three
+        // reads per sidecar, hundreds of requests on a deep L0) ran here at
+        // full speed, beside the search and node metadata the first
+        // statements wait for, and doubled the requests of the first search
+        // after a start. It now runs at the start of phase 2, each tree
+        // waiting for running statements first.
+        // `NAMIDB_WARM_SIDECAR_NAV_DEFER=0` keeps it here.
+        let defer_sidecars = warm_sidecars::navigation_deferred();
+        let sidecars = async {
+            if defer_sidecars {
+                Ok(Vec::new())
+            } else {
+                self.prefetch_node_sidecar_navigation(&sidecar_descs).await
+            }
+        };
         let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts, sidecars) =
             futures::try_join!(node_ssts, node_records, search, edges, sidecars)?;
         let metadata_elapsed = started.elapsed();
@@ -11978,6 +11992,12 @@ impl<'mt> Snapshot<'mt> {
                 };
                 // 3.6 c-cold: sidecar leaves before the (much larger)
                 // vector codes.
+                let sidecars = if defer_sidecars {
+                    self.prefetch_node_sidecar_navigation(&sidecar_descs)
+                        .await?
+                } else {
+                    sidecars
+                };
                 self.prefetch_node_sidecar_leaves(sidecars).await?;
                 #[cfg(feature = "vector-index")]
                 let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
