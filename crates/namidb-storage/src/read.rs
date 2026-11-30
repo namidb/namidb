@@ -11978,26 +11978,34 @@ impl<'mt> Snapshot<'mt> {
                 } else {
                     None
                 };
-                // 3.6 r3 (ab2-01): by default the 3.5.5 order, vector codes
-                // then full-text metadata, then the 3.6 c-cold sidecar
-                // leaves. Text metadata and sidecar leaves first
+                // 3.6 r3 (ab2-01): by default the sidecar leaves, then the
+                // vector codes, then full-text metadata (3.5.5's codes
+                // before text). Text metadata and sidecar leaves first
                 // (`NAMIDB_WARM_TEXT_FIRST=1`, 3.6.0-rc3) held the codes
                 // back by ~190 MB on the gate store, so every vector search
                 // of the first 15-20 s after an open read its code blocks
                 // itself (95 MB, 2,348 requests for one cold filtered
-                // search), where 3.5.5 found them warmed.
+                // search), where 3.5.5 found them warmed. The leaves stay
+                // ahead of the codes (see `cold_path::warm_sidecars_last`):
+                // the RAM cache fills during the warm-up and evicts what was
+                // warmed first. With `NAMIDB_WARM_SIDECARS_LAST=1` they run
+                // last and yield to statements (they run in
+                // `background_scope` even when the tiers above do not).
                 #[cfg(feature = "text-index")]
-                let sidecars_early = text_first;
+                let leaves_after_text = !text_first && crate::cold_path::warm_sidecars_last();
                 #[cfg(not(feature = "text-index"))]
-                let sidecars_early = false;
-                // The sidecar leaves always yield to statements (they run in
-                // `background_scope` even when the tiers above do not): no
-                // statement waits on them the way searches wait on codes and
-                // text metadata, and on the gate store their ~54 MB, fetched
-                // four spans at a time, competed with the first searches.
-                let sidecars = if sidecars_early {
-                    crate::warm::background_scope(self.prefetch_node_sidecar_leaves(sidecars))
-                        .await?;
+                let leaves_after_text = crate::cold_path::warm_sidecars_last();
+                let sidecars = if !leaves_after_text {
+                    #[cfg(feature = "text-index")]
+                    if text_first {
+                        // 3.6.0-rc3: after the text metadata, yielding.
+                        crate::warm::background_scope(self.prefetch_node_sidecar_leaves(sidecars))
+                            .await?;
+                    } else {
+                        self.prefetch_node_sidecar_leaves(sidecars).await?;
+                    }
+                    #[cfg(not(feature = "text-index"))]
+                    self.prefetch_node_sidecar_leaves(sidecars).await?;
                     None
                 } else {
                     Some(sidecars)
