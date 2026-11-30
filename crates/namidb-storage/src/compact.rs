@@ -1611,6 +1611,34 @@ fn plan_fwd_edge_bucket<'a>(
     })
 }
 
+/// 3.6 r3-write (FIELD2-5): `NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME` (default
+/// on): a merged SST's sidecars are finished on the maintenance pool, not on
+/// the async runtime. `0` finishes them inline (3.6.0-rc3, 3.5.5).
+/// Read per merged SST (cheap), so a test can switch it.
+fn sidecars_off_runtime() -> bool {
+    let off = !crate::background::env_flag_off("NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME");
+    if !off {
+        SIDECAR_FINISHES_INLINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    off
+}
+
+/// Sidecar finishes a compaction ran on the maintenance pool.
+static SIDECAR_FINISHES_OFF_RUNTIME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Sidecar finishes a compaction ran inline in its async prepare.
+static SIDECAR_FINISHES_INLINE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `(merged SSTs whose sidecars were finished on the maintenance pool,
+/// finished inline on the caller's async task)`.
+pub fn sidecar_finish_stats() -> (u64, u64) {
+    (
+        SIDECAR_FINISHES_OFF_RUNTIME.load(std::sync::atomic::Ordering::Relaxed),
+        SIDECAR_FINISHES_INLINE.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Run a pure-CPU compaction section (row merges, index construction) on the
 /// blocking pool so it does not stall the async runtime — under the off-lock
 /// prepare the surrounding task shares its runtime with live queries and
@@ -4529,16 +4557,34 @@ async fn compact_and_write_edges(
     }
     let (mut descriptor, wrote_bloom) =
         put_edge_sst_leveled(store.clone(), paths, level, edge_type, direction, finish).await?;
-    if let Some(harvest) = harvest {
-        let (indices, bodies) = harvest.finish(paths, level, &descriptor.id, edge_type)?;
+    // 3.6 r3-write (FIELD2-5): the sidecar finishes run off the runtime, as
+    // for nodes (`put_node_sst_leveled`).
+    let finish_sidecars = {
+        let paths = paths.clone();
+        let edge_type = edge_type.to_string();
+        let id = descriptor.id;
+        move || -> Result<_> {
+            let harvested = match harvest {
+                Some(harvest) => Some(harvest.finish(&paths, level, &id, &edge_type)?),
+                None => None,
+            };
+            let par = par.and_then(|par| par.finish(&paths, level, &id, &edge_type));
+            Ok((harvested, par))
+        }
+    };
+    let (harvested, par) = if sidecars_off_runtime() {
+        SIDECAR_FINISHES_OFF_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        run_cpu(finish_sidecars).await??
+    } else {
+        finish_sidecars()?
+    };
+    if let Some((indices, bodies)) = harvested {
         for (path, body) in bodies {
             crate::flush::put_sidecar_payload(store.clone(), &path, body).await?;
         }
         descriptor.equality_property_indices = indices;
     }
-    if let Some((index, path, body)) =
-        par.and_then(|par| par.finish(paths, level, &descriptor.id, edge_type))
-    {
+    if let Some((index, path, body)) = par {
         crate::flush::put_sidecar_payload(store.clone(), &path, body.into()).await?;
         descriptor.equality_property_indices.push(index);
     }
@@ -5961,57 +6007,95 @@ async fn put_node_sst_leveled(
     )
     .await?;
 
-    // Re-emit unique-property side-cars for the merged L1 SST so the
-    // reader's `lookup_node_by_property` keeps the O(log N) probe
-    // path after compaction. Without this, every compaction silently
-    // demotes affected queries back to the legacy full label scan
-    // (P4.19 only emitted sidecars on flush).
-    let (unique_property_indices, index_sidecars) =
-        sidecars.unique.finish(paths, level.as_u32(), &id, label)?;
-    let mut index_sidecars: Vec<(Path, crate::flush::SidecarPayload)> = index_sidecars;
-    // Re-emit equality-index posting-list sidecars too, harvested from the
-    // already-reconciled winner stream (tombstones dropped, highest-lsn per
-    // id), so the L1 sidecar supersedes all the L0 partials.
-    let (equality_property_indices, equality_sidecars) =
-        sidecars
-            .equality
-            .finish(paths, level.as_u32(), &id, label)?;
-    index_sidecars.extend(equality_sidecars);
-    // Composite tuple sidecars are re-emitted from the same reconciled
-    // winner stream, superseding the input SSTs' partials.
-    let (composite_equality_indices, composite_sidecars) =
-        sidecars
-            .composite
-            .finish(paths, level.as_u32(), &id, label)?;
-    index_sidecars.extend(composite_sidecars);
-    // Rebuild the label-index sidecar from the reconciled rows. id-primary
-    // buckets (scope == "") carry per-row label sets, so this re-emits the
-    // `LabelId -> [NodeId]` postings (with per-label counts) the cost model
-    // needs; without it, every compaction would silently reset per-label
-    // `node_count` to 0 and the optimizer would prune non-empty labels
-    // again. Legacy per-label buckets have empty label sets and yield
-    // `None` here, falling back to `scope`-based counting downstream.
-    let (label_index, label_sidecar) = sidecars.label_index.finish(paths, level.as_u32(), &id)?;
-    if let Some((path, body)) = label_sidecar {
-        index_sidecars.push((path, body));
-    }
-    let (mut node_locator, locator_sidecar) = crate::flush::prepare_node_locator_upload_sidecar(
-        paths,
-        level.as_u32(),
-        &id,
-        sidecars.node_locator_upload,
-    )?;
-    index_sidecars.push(locator_sidecar);
-    let (property_pages, property_sidecar) =
-        crate::flush::prepare_node_property_pages_upload_sidecar(
-            paths,
-            level.as_u32(),
-            &id,
-            &id,
-            sidecars.property_pages_upload,
-        )?;
-    node_locator.property_pages = Some(property_pages);
-    index_sidecars.push(property_sidecar);
+    // 3.6 r3-write (FIELD2-5): finishing the sidecars is CPU and spool-file
+    // work (external postings are sorted and written through temp files) that
+    // takes seconds on a large merge. Run inline in this async prepare it held
+    // a runtime worker that long, and with two workers the whole server (a
+    // single-row CREATE, `/v0/livez`) stopped answering until it was done.
+    // It runs on the maintenance pool like the merge itself
+    // (`NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME=0` keeps it inline).
+    let sidecar_paths = paths.clone();
+    let sidecar_label = label.to_string();
+    let finish_sidecars = move || -> Result<_> {
+        let paths = sidecar_paths;
+        let label = sidecar_label.as_str();
+        // Re-emit unique-property side-cars for the merged L1 SST so the
+        // reader's `lookup_node_by_property` keeps the O(log N) probe
+        // path after compaction. Without this, every compaction silently
+        // demotes affected queries back to the legacy full label scan
+        // (P4.19 only emitted sidecars on flush).
+        let (unique_property_indices, index_sidecars) =
+            sidecars.unique.finish(&paths, level.as_u32(), &id, label)?;
+        let mut index_sidecars: Vec<(Path, crate::flush::SidecarPayload)> = index_sidecars;
+        // Re-emit equality-index posting-list sidecars too, harvested from the
+        // already-reconciled winner stream (tombstones dropped, highest-lsn per
+        // id), so the L1 sidecar supersedes all the L0 partials.
+        let (equality_property_indices, equality_sidecars) =
+            sidecars
+                .equality
+                .finish(&paths, level.as_u32(), &id, label)?;
+        index_sidecars.extend(equality_sidecars);
+        // Composite tuple sidecars are re-emitted from the same reconciled
+        // winner stream, superseding the input SSTs' partials.
+        let (composite_equality_indices, composite_sidecars) =
+            sidecars
+                .composite
+                .finish(&paths, level.as_u32(), &id, label)?;
+        index_sidecars.extend(composite_sidecars);
+        // Rebuild the label-index sidecar from the reconciled rows. id-primary
+        // buckets (scope == "") carry per-row label sets, so this re-emits the
+        // `LabelId -> [NodeId]` postings (with per-label counts) the cost model
+        // needs; without it, every compaction would silently reset per-label
+        // `node_count` to 0 and the optimizer would prune non-empty labels
+        // again. Legacy per-label buckets have empty label sets and yield
+        // `None` here, falling back to `scope`-based counting downstream.
+        let (label_index, label_sidecar) =
+            sidecars.label_index.finish(&paths, level.as_u32(), &id)?;
+        if let Some((path, body)) = label_sidecar {
+            index_sidecars.push((path, body));
+        }
+        let (mut node_locator, locator_sidecar) =
+            crate::flush::prepare_node_locator_upload_sidecar(
+                &paths,
+                level.as_u32(),
+                &id,
+                sidecars.node_locator_upload,
+            )?;
+        index_sidecars.push(locator_sidecar);
+        let (property_pages, property_sidecar) =
+            crate::flush::prepare_node_property_pages_upload_sidecar(
+                &paths,
+                level.as_u32(),
+                &id,
+                &id,
+                sidecars.property_pages_upload,
+            )?;
+        node_locator.property_pages = Some(property_pages);
+        index_sidecars.push(property_sidecar);
+        Ok((
+            unique_property_indices,
+            equality_property_indices,
+            composite_equality_indices,
+            label_index,
+            node_locator,
+            index_sidecars,
+            sidecars.per_label_property_stats,
+        ))
+    };
+    let (
+        unique_property_indices,
+        equality_property_indices,
+        composite_equality_indices,
+        label_index,
+        node_locator,
+        index_sidecars,
+        per_label_property_stats,
+    ) = if sidecars_off_runtime() {
+        SIDECAR_FINISHES_OFF_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        run_cpu(finish_sidecars).await??
+    } else {
+        finish_sidecars()?
+    };
     for (path, body) in index_sidecars {
         crate::flush::put_sidecar_payload(store.clone(), &path, body).await?;
     }
@@ -6044,7 +6128,7 @@ async fn put_node_sst_leveled(
         node_locator: Some(node_locator),
         // Per-(label, property) stats recomputed off the winner stream so
         // they survive L0->L1 the same way the label index does (RFC 025).
-        per_label_property_stats: sidecars.per_label_property_stats,
+        per_label_property_stats,
     };
     Ok((descriptor, wrote_bloom))
 }

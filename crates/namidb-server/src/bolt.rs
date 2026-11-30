@@ -1149,11 +1149,7 @@ impl ServerBackend {
             };
             // 3.6 r3-write: on its way to the group until it registers or
             // fails.
-            let arrival = self
-                .state
-                .group_commit
-                .as_ref()
-                .map(|group| group.arrive());
+            let arrival = self.state.group_commit.as_ref().map(|group| group.arrive());
 
             // 3.6 fmw: an eligible statement first executes against a fork
             // of the writer without holding it (see `concurrent_write`); the

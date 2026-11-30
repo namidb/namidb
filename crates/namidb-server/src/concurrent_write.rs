@@ -170,7 +170,10 @@ pub(crate) fn optimistic_ceiling(write_timeout: std::time::Duration) -> std::tim
     if !enabled() || max_in_flight() == 0 {
         return std::time::Duration::ZERO;
     }
-    write_timeout.mul_f64(f64::from(deadline_pct()) / 100.0)
+    // 3.6 r3-write: with one deadline the forks add no time of their own,
+    // only the writer retakes do; the rc3 cushion (half the timeout) stays.
+    let pct = if one_deadline() { 50 } else { deadline_pct() };
+    write_timeout.mul_f64(f64::from(pct) / 100.0)
 }
 
 // ─── Counters ────────────────────────────────────────────────────────────
@@ -532,7 +535,7 @@ where
                 async move {
                     let run = namidb_query::with_query_memory(
                         budget,
-                        query::run_in_fork(&plan, fork, &params, deadline),
+                        query::run_in_fork_reporting(&plan, fork, &params, deadline),
                     )
                     .await;
                     (plan, params, run)
@@ -544,6 +547,7 @@ where
         let took = started.elapsed();
         plan = returned_plan;
         params = returned_params;
+        let (run, fork_progress) = run;
         let (outcome, set) = match run {
             ConcurrentRun::Ready { outcome, set } => (outcome, set),
             ConcurrentRun::Failed { error, progress } => {
@@ -578,7 +582,7 @@ where
                     return (
                         Prephase::Failed {
                             error: ExecError::Timeout,
-                            progress: WriteProgress::default(),
+                            progress: fork_progress.unwrap_or_default(),
                             budget,
                         },
                         plan,
