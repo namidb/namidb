@@ -15166,8 +15166,11 @@ pub(crate) fn project_rows_owned(
     let mut out = Vec::with_capacity(rows.len());
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut guard = crate::exec::limits::DeadlineProbe::new();
-    // Input bytes freed since the last observation: credited against the
-    // output's growth, since the inputs' charge is still on the budget.
+    // Input bytes freed and not yet credited: they offset the output's
+    // growth, since the inputs' charge is still on the budget. Credited
+    // before each check (3.6 gate 3, FIELD2-6): a few wide rows (a carried
+    // `collect()` list) never reached a stride, and the final check counted
+    // each list twice.
     let mut freed = 0usize;
     let mut values: Vec<Option<RuntimeValue>> = Vec::with_capacity(items.len());
     for row in rows {
@@ -15184,11 +15187,10 @@ pub(crate) fn project_rows_owned(
             &mut values,
         )?);
         if out.len() % METER_STRIDE == 0 {
-            meter.observe(&out)?;
-            meter.release(std::mem::take(&mut freed));
+            meter.observe_crediting(&out, &mut freed)?;
         }
     }
-    meter.observe(&out)?;
+    meter.observe_crediting(&out, &mut freed)?;
     Ok(out)
 }
 

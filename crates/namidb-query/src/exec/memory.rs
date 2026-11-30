@@ -904,6 +904,31 @@ pub(crate) struct GrowthMeter {
     checked: usize,
 }
 
+thread_local! {
+    static PROJECT_CREDIT_LEGACY: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a consuming projection credits its dropped input rows only after
+/// each check, as 3.6 rc3 did (`NAMIDB_PROJECT_CREDIT=legacy`; FIELD2-6).
+pub(crate) fn project_credit_legacy() -> bool {
+    if let Some(forced) = PROJECT_CREDIT_LEGACY.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var("NAMIDB_PROJECT_CREDIT")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("legacy"))
+    })
+}
+
+/// Force [`project_credit_legacy`] for the calling thread (`None` restores
+/// the process setting); differential tests.
+#[doc(hidden)]
+pub fn set_project_credit_legacy_for_tests(legacy: Option<bool>) {
+    PROJECT_CREDIT_LEGACY.with(|cell| cell.set(legacy));
+}
+
 /// Whether a write statement's node lookups count the nodes they add to its
 /// rows against the statement's working-memory budget
 /// (`NAMIDB_WRITE_LOOKUP_METER`, default on; `0`, `false`, `off` or `no`
@@ -1007,6 +1032,54 @@ impl GrowthMeter {
         self.checked = self.checked.min(self.bytes);
         self.buffer = buffer;
         self.add(fresh.saturating_add(buffer))
+    }
+
+    /// [`Self::observe_credited`], or with `NAMIDB_PROJECT_CREDIT=legacy`
+    /// the 3.6 rc3 order: observe, then release the credit, so the check
+    /// still counts the dropped input rows.
+    pub(crate) fn observe_crediting(
+        &mut self,
+        rows: &Vec<Row>,
+        credit: &mut usize,
+    ) -> Result<(), ExecError> {
+        if project_credit_legacy() {
+            self.observe(rows)?;
+            self.release(std::mem::take(credit));
+            return Ok(());
+        }
+        self.observe_credited(rows, credit)
+    }
+
+    /// [`Self::observe`] for a producer that consumes its input as it goes
+    /// (3.6 gate 3, FIELD2-6): `credit` holds the bytes of input rows it has
+    /// already dropped, which are still charged on the budget. They offset
+    /// the new rows before the check, so a row moved from the input to the
+    /// output (a `collect()` list carried by `WITH`) is not counted twice;
+    /// what offsets them is taken from `credit`, the rest stays for later
+    /// rows. Only row bytes are credited, never the output buffer.
+    pub(crate) fn observe_credited(
+        &mut self,
+        rows: &Vec<Row>,
+        credit: &mut usize,
+    ) -> Result<(), ExecError> {
+        if !self.active {
+            return Ok(());
+        }
+        if rows.len() < self.upto {
+            self.upto = 0;
+        }
+        let fresh: usize = rows[self.upto..]
+            .iter()
+            .map(estimate_row_bytes)
+            .fold(0usize, usize::saturating_add);
+        self.upto = rows.len();
+        let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
+        self.bytes = self.bytes.saturating_sub(self.buffer);
+        self.checked = self.checked.min(self.bytes);
+        self.buffer = buffer;
+        let offset = fresh.min(*credit);
+        *credit -= offset;
+        self.add((fresh - offset).saturating_add(buffer))
     }
 
     /// Account `bytes` of operator state.

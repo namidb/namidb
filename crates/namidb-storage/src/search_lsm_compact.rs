@@ -3041,6 +3041,17 @@ async fn prepare_search_compactions_with(
     let (base_selections, delta_selections): (Vec<_>, Vec<_>) = selections
         .into_iter()
         .partition(|selection| selection.mode == SearchCompactionMode::BasePrefix);
+    // C2 (3.6 gate 3): a checkpoint describes one builder, so on a large
+    // corpus a pass scans for one base and leaves the others planned.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    let base_selections = one_scanned_base_per_pass(
+        paths,
+        manifest,
+        base_selections,
+        checkpoint.as_ref(),
+        vector_segment_merge,
+        text_segment_merge,
+    );
     // One registration for every base of the pass, folded from segments or
     // scanned from the nodes, from before the gate until the caller installs
     // (or drops) the result. `SHOW INDEXES` reports a Building generation's
@@ -4832,6 +4843,105 @@ fn checkpoint_request_for(
             None
         }
     }
+}
+
+/// C2 (3.6 gate 3): the base selections a pass keeps when its checkpoints
+/// are on and the corpus has at least
+/// [`crate::search_build_split::split_min_rows`] Nodes rows: every base
+/// folded from its segments, and of the bases that need a corpus scan only
+/// one that checkpoints (chosen round-robin across passes, see
+/// [`crate::search_build_split::pick`]). A shared scan writes no checkpoint,
+/// so a stop during it restarted every build it carried; the bases left out
+/// stay planned and the next passes build them, each a resumable job.
+/// Otherwise `base_selections` as given.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn one_scanned_base_per_pass(
+    paths: &NamespacePaths,
+    manifest: &Manifest,
+    base_selections: Vec<SearchCompactionSelection>,
+    checkpoint: Option<&BuildCheckpointRequest>,
+    vector_segment_merge: bool,
+    text_segment_merge: bool,
+) -> Vec<SearchCompactionSelection> {
+    let _ = (vector_segment_merge, text_segment_merge);
+    let Some(request) = checkpoint else {
+        return base_selections;
+    };
+    if base_selections.len() < 2 {
+        return base_selections;
+    }
+    let Some(min_rows) = crate::search_build_split::split_min_rows(paths) else {
+        return base_selections;
+    };
+    let rows = manifest
+        .ssts
+        .iter()
+        .filter(|descriptor| descriptor.kind == SstKind::Nodes)
+        .fold(0u64, |total, descriptor| {
+            total.saturating_add(descriptor.row_count)
+        });
+    if rows < min_rows {
+        return base_selections;
+    }
+    let scans = |selection: &SearchCompactionSelection| -> bool {
+        match selection.captured_state.kind {
+            #[cfg(feature = "vector-index")]
+            SearchLsmKind::Vector => {
+                !(vector_segment_merge && vector_segment_merge_supported(manifest, selection))
+            }
+            #[cfg(feature = "text-index")]
+            SearchLsmKind::Text => {
+                !(text_segment_merge && segment_merge_supported(manifest, selection))
+            }
+            #[allow(unreachable_patterns)]
+            _ => true,
+        }
+    };
+    let scanned = (0..base_selections.len())
+        .filter(|&ordinal| scans(&base_selections[ordinal]))
+        .collect::<Vec<_>>();
+    if scanned.len() < 2 {
+        return base_selections;
+    }
+    let candidates = scanned
+        .iter()
+        .copied()
+        .filter(|&ordinal| {
+            checkpoint_request_for(paths, &base_selections[ordinal], request.clone()).is_some()
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        // None of them would checkpoint: the shared scan loses nothing.
+        return base_selections;
+    }
+    let keys = candidates
+        .iter()
+        .map(|&ordinal| {
+            let state = &base_selections[ordinal].captured_state;
+            format!("{:?}:{}", state.kind, state.index_name)
+        })
+        .collect::<Vec<_>>();
+    let keep = candidates[crate::search_build_split::pick(paths, &keys)];
+    let mut deferred = Vec::new();
+    let kept = base_selections
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ordinal, selection)| {
+            if ordinal == keep || !scanned.contains(&ordinal) {
+                Some(selection)
+            } else {
+                deferred.push(selection.captured_state.index_name.clone());
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    tracing::info!(
+        nodes_rows = rows,
+        deferred = %deferred.join(","),
+        "search index base builds pending together: this pass builds one so its \
+         build checkpoints; the next passes build the others"
+    );
+    kept
 }
 
 /// Prepare the checkpoint session of the one full-text base `selection` this
