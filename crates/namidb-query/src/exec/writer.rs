@@ -1176,12 +1176,27 @@ fn execute_write_inner_mode<'a>(
                         }
 
                         let mut batch_results = batch_results.map(IntoIterator::into_iter);
+                        // 3.6 gate r3 (FIELD2-2): the non-String keys take the
+                        // same batched route (see `write_key_batch`); a value
+                        // it does not answer keeps the per-row lookup below.
+                        let non_string = crate::exec::write_key_batch::resolve_unique(
+                            writer,
+                            &snap,
+                            label,
+                            property,
+                            value,
+                            use_transactional,
+                            evaluated_rows.iter().map(|(_, lookup_value)| lookup_value),
+                        )
+                        .await?;
                         let mut out = Vec::with_capacity(evaluated_rows.len());
                         // The looked-up nodes (whole property maps) ride on every row:
                         // count them against the statement's memory as they are added.
                         let mut meter = crate::exec::memory::GrowthMeter::for_write_lookup();
                         for (row, lookup_value) in evaluated_rows {
-                            let found = if matches!(&lookup_value, RuntimeValue::String(_)) {
+                            let found = if let Some(found) = non_string.get(&lookup_value) {
+                                found
+                            } else if matches!(&lookup_value, RuntimeValue::String(_)) {
                                 if let Some(results) = &mut batch_results {
                                     results.next().ok_or_else(|| {
                                         ExecError::Runtime(
@@ -1258,6 +1273,26 @@ fn execute_write_inner_mode<'a>(
                             None
                         };
                     let mut batched_multi = batched_multi.map(|groups| groups.into_iter());
+                    // 3.6 gate r3 (F5): the non-String values of a non-unique
+                    // indexed lookup in one batch (see `write_key_batch`).
+                    let multi_non_string = if *multi {
+                        let evaluated: Vec<RuntimeValue> = input_rows
+                            .iter()
+                            .filter_map(|row| evaluate(value, row, params).ok())
+                            .collect();
+                        Some(
+                            crate::exec::write_key_batch::resolve_multi(
+                                &snap,
+                                label,
+                                property,
+                                use_transactional,
+                                evaluated.iter(),
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
 
                     let mut out = Vec::with_capacity(input_rows.len());
                     // The looked-up nodes (whole property maps) ride on every row:
@@ -1274,15 +1309,21 @@ fn execute_write_inner_mode<'a>(
                                         )
                                     })?
                                 }
-                                _ => {
-                                    crate::exec::walker::lookup_nodes_by_property_via_scan(
-                                        &snap,
-                                        label,
-                                        property,
-                                        &lookup_val,
-                                    )
-                                    .await?
-                                }
+                                (other, _) => match multi_non_string
+                                    .as_ref()
+                                    .and_then(|batch| batch.get(other))
+                                {
+                                    Some(views) => views,
+                                    None => {
+                                        crate::exec::walker::lookup_nodes_by_property_via_scan(
+                                            &snap,
+                                            label,
+                                            property,
+                                            &lookup_val,
+                                        )
+                                        .await?
+                                    }
+                                },
                             };
                             for view in views {
                                 let mut new_row = row.clone();
@@ -5219,7 +5260,7 @@ async fn probe_merge_unique_candidates(
 /// several adjacent i64 values may round to the same f64, so the safe answer
 /// is `None` (fall back to a scan). The variant cap prevents pathological
 /// user-defined composite constraints from creating exponential work.
-fn merge_unique_probe_variants(
+pub(crate) fn merge_unique_probe_variants(
     tuple: &[(String, CoreValue)],
 ) -> Option<Vec<Vec<(String, CoreValue)>>> {
     const MAX_VARIANTS: usize = 256;
@@ -5389,7 +5430,7 @@ fn expect_node_id(row: &Row, alias: &str) -> Result<NodeId, ExecError> {
     }
 }
 
-fn runtime_to_core(v: &RuntimeValue, expr: &Expression) -> Result<CoreValue, String> {
+pub(crate) fn runtime_to_core(v: &RuntimeValue, expr: &Expression) -> Result<CoreValue, String> {
     match v {
         RuntimeValue::Null => Ok(CoreValue::Null),
         RuntimeValue::Bool(b) => Ok(CoreValue::Bool(*b)),

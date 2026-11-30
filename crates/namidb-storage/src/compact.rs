@@ -5118,7 +5118,13 @@ fn merge_node_sources(
     };
     let mut writer = IncrementalNodeSstWriter::new(label_def, options, merge_chunk_rows())?;
     let mut unique = UniqueSidecarCollector::new(sidecar_def)?;
-    let mut equality = EqualitySidecarCollector::new(sidecar_def)?;
+    let mut equality = EqualitySidecarCollector::new(sidecar_def)?.harvest_numeric_for(
+        &if bucket_scope.is_empty() {
+            crate::flush::shadowed_numeric_names(schema)
+        } else {
+            std::collections::BTreeSet::new()
+        },
+    );
     // Composite tuple sidecars are an id-primary concern (flush harvests
     // them on that path only); legacy per-label buckets carry none.
     let composite_defs: &[namidb_core::schema::IndexDef] = if bucket_scope.is_empty() {
