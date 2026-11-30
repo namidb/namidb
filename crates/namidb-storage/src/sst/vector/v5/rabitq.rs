@@ -64,8 +64,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     deserialize, metric_score, plan_raw_rows, prepare_groups, raw_frame_header,
-    raw_frame_header_range, require_len, row_matches_filters, serialize, shared_search_workspace,
-    BoundedExactHits, Footer, RabitqState, VectorMetric, VectorV5Reader, VectorV5SearchOptions,
+    raw_frame_header_range, require_len, serialize, shared_search_workspace, BoundedExactHits,
+    Footer, PageFilter, RabitqState, VectorMetric, VectorV5Reader, VectorV5SearchOptions,
     VectorV5SearchResult, MAX_EXACT_BATCH_PAGES, MAX_NAV_BATCH_PAGES, NAV_DECODE_WORKSPACE_FACTOR,
     RAW_NO, RAW_UNKNOWN, RAW_YES,
 };
@@ -1752,9 +1752,12 @@ impl VectorV5Reader {
                     let factor_base = rows * code_bytes;
                     let mut admitted = 0u32;
                     let mut improved = 0u32;
+                    let page_filter = filters
+                        .as_ref()
+                        .map(|filters| PageFilter::new(rows, filters, &supported_groups));
                     for row in 0..rows {
-                        if let Some(filters) = &filters {
-                            if !row_matches_filters(row, filters, &supported_groups) {
+                        if let Some(page_filter) = &page_filter {
+                            if !page_filter.admits(row) {
                                 continue;
                             }
                         }

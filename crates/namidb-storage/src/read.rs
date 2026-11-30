@@ -3048,10 +3048,10 @@ impl<'mt> Snapshot<'mt> {
                 }
             }
             Some(union)
-            } else {
-                self.transactional_property_candidates(label, property, value)
-                    .await?
-            };
+        } else {
+            self.transactional_property_candidates(label, property, value)
+                .await?
+        };
 
         let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
         let mut advertised_source_entries: Option<usize> = None;

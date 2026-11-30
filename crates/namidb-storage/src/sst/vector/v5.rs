@@ -1684,8 +1684,9 @@ impl VectorV5Reader {
                 )));
             }
 
+            let page_filter = PageFilter::new(nav.ids.len(), &nav.filters, &supported_groups);
             for row_index in 0..nav.ids.len() {
-                if !row_matches_filters(row_index, &nav.filters, &supported_groups) {
+                if !page_filter.admits(row_index) {
                     continue;
                 }
                 eligible_rows_seen = eligible_rows_seen
@@ -2798,8 +2799,9 @@ fn score_nav_page_bounded(
 ) -> Result<(), Error> {
     let dim = query.len();
     let query_norm = lane_norm(query);
+    let page_filter = PageFilter::new(nav.ids.len(), &nav.filters, groups);
     for row in 0..nav.ids.len() {
-        if !row_matches_filters(row, &nav.filters, groups) {
+        if !page_filter.admits(row) {
             continue;
         }
         *eligible_rows_seen = eligible_rows_seen
@@ -2837,6 +2839,63 @@ fn score_nav_page_bounded(
             .ok_or_else(|| Error::invariant("vector v5 visit order overflows u64"))?;
     }
     Ok(())
+}
+
+/// 3.6 gatefix2 (ab2-07): a page's filter groups, evaluated once for every
+/// row of the page. [`row_matches_filters`] looked every alternative of
+/// every group up per row (a 1,000-value `IN` filter did 1,000 map lookups
+/// per probed row, ~28 s for one search); the mask ORs each group's
+/// alternatives and ANDs the groups once per page, with the same answer
+/// per row. `NAMIDB_VECTOR_FILTER_PAGE_MASK=0` keeps the per-row lookups.
+pub(super) enum PageFilter<'a> {
+    Mask(Vec<u64>),
+    PerRow(
+        &'a BTreeMap<String, BTreeMap<String, Vec<u64>>>,
+        &'a [(String, Vec<String>)],
+    ),
+}
+
+impl<'a> PageFilter<'a> {
+    pub(super) fn new(
+        rows: usize,
+        filters: &'a BTreeMap<String, BTreeMap<String, Vec<u64>>>,
+        groups: &'a [(String, Vec<String>)],
+    ) -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on =
+            *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_VECTOR_FILTER_PAGE_MASK"));
+        if !on {
+            return Self::PerRow(filters, groups);
+        }
+        let words = rows.div_ceil(64);
+        let mut mask = vec![u64::MAX; words];
+        for (property, alternatives) in groups {
+            let mut any = vec![0u64; words];
+            if let Some(values) = filters.get(property) {
+                for value in alternatives {
+                    if let Some(bits) = values.get(value) {
+                        for (word, bit_word) in any.iter_mut().zip(bits) {
+                            *word |= *bit_word;
+                        }
+                    }
+                }
+            }
+            for (word, any_word) in mask.iter_mut().zip(&any) {
+                *word &= *any_word;
+            }
+        }
+        Self::Mask(mask)
+    }
+
+    #[inline]
+    pub(super) fn admits(&self, row: usize) -> bool {
+        match self {
+            Self::Mask(mask) => mask
+                .get(row / 64)
+                .is_some_and(|word| word & (1u64 << (row % 64)) != 0),
+            Self::PerRow(filters, groups) => row_matches_filters(row, filters, groups),
+        }
+    }
 }
 
 fn row_matches_filters(
@@ -3724,6 +3783,56 @@ mod kernel_tests;
 
 #[cfg(test)]
 mod tests {
+    /// 3.6 gatefix2 (ab2-07): the per-page mask answers every row exactly
+    /// like the per-row lookups, for missing properties, missing values,
+    /// short bitsets and a wide `IN` list.
+    #[test]
+    fn page_filter_mask_matches_per_row_lookups() {
+        let rows = 150usize;
+        let mut filters: BTreeMap<String, BTreeMap<String, Vec<u64>>> = BTreeMap::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for property in ["a", "b"] {
+            let values = filters.entry(property.to_string()).or_default();
+            for value in 0..40 {
+                // Some bitsets are short (fewer words than the page).
+                let words = if value % 7 == 0 { 1 } else { rows.div_ceil(64) };
+                let bits: Vec<u64> = (0..words).map(|_| next() & next()).collect();
+                values.insert(format!("v{value}"), bits);
+            }
+        }
+        let wide: Vec<String> = (0..1000).map(|value| format!("v{value}")).collect();
+        let cases: Vec<Vec<(String, Vec<String>)>> = vec![
+            vec![],
+            vec![("a".into(), vec!["v1".into()])],
+            vec![("a".into(), vec!["v1".into(), "v7".into(), "missing".into()])],
+            vec![
+                ("a".into(), wide.clone()),
+                ("b".into(), vec!["v3".into(), "v14".into()]),
+            ],
+            vec![
+                ("a".into(), vec!["v2".into()]),
+                ("nope".into(), vec!["v2".into()]),
+            ],
+            vec![("b".into(), wide)],
+        ];
+        for groups in &cases {
+            let mask = PageFilter::new(rows, &filters, groups);
+            for row in 0..rows {
+                assert_eq!(
+                    mask.admits(row),
+                    row_matches_filters(row, &filters, groups),
+                    "row {row} groups {groups:?}"
+                );
+            }
+        }
+    }
+
     use std::collections::BTreeSet;
     use std::io::Read;
     use std::sync::Mutex;
