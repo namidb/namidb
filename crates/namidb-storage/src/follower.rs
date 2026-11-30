@@ -600,6 +600,10 @@ pub struct Follower {
     /// Unix ms of the last head check that confirmed the published version
     /// (or published a newer one).
     head_confirmed_ms: AtomicU64,
+    // 3.6 gate r3 (v3-F2)
+    /// The last confirmation of the published version and of the one it
+    /// replaced, so a read can tell how old its snapshot is when it answers.
+    confirmations: std::sync::Mutex<Confirmations>,
     /// Unix seconds after which the standing lease may have lapsed; `0`
     /// without a lease.
     lease_lapses_at: AtomicI64,
@@ -626,6 +630,16 @@ fn confirm_at_lookup_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_REPLICA_CONFIRM_AT_LOOKUP"))
 }
 
+// 3.6 gate r3 (v3-F2)
+/// When the published version and the one before it were last confirmed as
+/// the head (Unix ms).
+#[derive(Debug, Clone, Copy)]
+struct Confirmations {
+    version: u64,
+    confirmed_ms: u64,
+    previous: Option<(u64, u64)>,
+}
+
 /// When a refresh's head lookup starts (Unix ms).
 fn confirmation_instant() -> u64 {
     now_ms()
@@ -643,6 +657,15 @@ impl Follower {
     /// `NotFound` when the namespace does not exist: a follower never
     /// creates one.
     pub async fn open(
+        store: Arc<dyn ObjectStore>,
+        paths: NamespacePaths,
+        options: FollowerOptions,
+    ) -> Result<Self> {
+        // 3.6 gate r3 (v3-F2): the follower's own store work.
+        crate::replica_liveness::as_probe(Self::open_inner(store, paths, options)).await
+    }
+
+    async fn open_inner(
         store: Arc<dyn ObjectStore>,
         paths: NamespacePaths,
         options: FollowerOptions,
@@ -687,6 +710,8 @@ impl Follower {
                         .is_none()
                         .then(|| Instant::now() + options.lease_ttl / 2);
                     let (version_tx, _) = watch::channel(applied.version());
+                    let applied_version = applied.version();
+                    let opened_ms = now_ms();
                     return Ok(Self {
                         manifest_store,
                         wal_store,
@@ -701,7 +726,12 @@ impl Follower {
                             shed_seen: CACHE_SHED_EPOCH.load(Ordering::Relaxed),
                         }),
                         version_tx,
-                        head_confirmed_ms: AtomicU64::new(now_ms()),
+                        head_confirmed_ms: AtomicU64::new(opened_ms),
+                        confirmations: std::sync::Mutex::new(Confirmations {
+                            version: applied_version,
+                            confirmed_ms: opened_ms,
+                            previous: None,
+                        }),
                         lease_lapses_at: AtomicI64::new(lease_lapses_at),
                         released: AtomicBool::new(false),
                         closed: AtomicBool::new(false),
@@ -761,6 +791,38 @@ impl Follower {
         };
         self.head_confirmed_ms
             .fetch_max(observed, Ordering::Relaxed);
+        // 3.6 gate r3 (v3-F2): only this follower publishes into the cell,
+        // so its version is the one just confirmed.
+        let version = self.cell.manifest_version();
+        let mut log = self.confirmations.lock().unwrap_or_else(|e| e.into_inner());
+        if version == log.version {
+            log.confirmed_ms = log.confirmed_ms.max(observed);
+        } else {
+            log.previous = Some((log.version, log.confirmed_ms));
+            log.version = version;
+            log.confirmed_ms = observed;
+        }
+    }
+
+    // 3.6 gate r3 (v3-F2)
+    /// The published version and when it was last confirmed as the head
+    /// (Unix ms), read together.
+    pub fn confirmation(&self) -> (u64, u64) {
+        let log = self.confirmations.lock().unwrap_or_else(|e| e.into_inner());
+        (log.version, log.confirmed_ms)
+    }
+
+    // 3.6 gate r3 (v3-F2)
+    /// When `version` was last confirmed as the head (Unix ms): known for
+    /// the published version and the one it replaced, `None` for older ones.
+    pub fn version_confirmed_ms(&self, version: u64) -> Option<u64> {
+        let log = self.confirmations.lock().unwrap_or_else(|e| e.into_inner());
+        if version == log.version {
+            return Some(log.confirmed_ms);
+        }
+        log.previous
+            .filter(|(previous, _)| *previous == version)
+            .map(|(_, confirmed_ms)| confirmed_ms)
     }
 
     /// How long ago the head was last confirmed (the staleness clock).
@@ -792,8 +854,12 @@ impl Follower {
     /// await that builds it, so a refresh dropped part way leaves the
     /// published version (and the follower's state) as it was.
     pub async fn refresh(&self) -> Result<RefreshOutcome> {
-        let mut state = self.state.lock().await;
-        self.refresh_locked(&mut state).await
+        // 3.6 gate r3 (v3-F2): the follower's own store work.
+        crate::replica_liveness::as_probe(async {
+            let mut state = self.state.lock().await;
+            self.refresh_locked(&mut state).await
+        })
+        .await
     }
 
     // 3.6 cf-replica (REP-3)
@@ -803,6 +869,10 @@ impl Follower {
     /// lock, answer `Unchanged` without a store request. Concurrent stale
     /// reads thus cost one head check, not one each.
     pub async fn refresh_unless_confirmed_since(&self, since_ms: u64) -> Result<RefreshOutcome> {
+        crate::replica_liveness::as_probe(self.refresh_unless_confirmed_since_inner(since_ms)).await
+    }
+
+    async fn refresh_unless_confirmed_since_inner(&self, since_ms: u64) -> Result<RefreshOutcome> {
         let mut state = self.state.lock().await;
         if self.head_confirmed_ms.load(Ordering::Relaxed) >= since_ms && !self.relock_due(&state) {
             FOLLOWER_COUNTERS
@@ -913,6 +983,10 @@ impl Follower {
     /// moving its floor up to the oldest version a read still uses.
     /// Cancel-safe.
     pub async fn maintain(&self) {
+        crate::replica_liveness::as_probe(self.maintain_inner()).await
+    }
+
+    async fn maintain_inner(&self) {
         let mut state = self.state.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -930,6 +1004,10 @@ impl Follower {
     /// (see [`Self::needs_refresh`]) or refresh reloads the newest version
     /// under a new lease.
     pub async fn release(&self) -> Result<()> {
+        crate::replica_liveness::as_probe(self.release_inner()).await
+    }
+
+    async fn release_inner(&self) -> Result<()> {
         let mut state = self.state.lock().await;
         self.released.store(true, Ordering::Release);
         self.lease_lapses_at.store(0, Ordering::Relaxed);

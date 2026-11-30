@@ -916,6 +916,7 @@ impl ServerBackend {
         params: Params,
         cancellation: &RunCancellation,
         timeouts: crate::bolt_timeout::BoltTimeouts,
+        ticket: &std::sync::OnceLock<crate::replica_answer::ReadTicket>,
     ) -> RunObservation {
         let started = std::time::Instant::now();
         if cancellation.is_cancelled() {
@@ -959,6 +960,7 @@ impl ServerBackend {
                     result: Err(refusal.into_bolt()),
                 };
             }
+            let _ = ticket.set(link.ticket());
         }
         // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch.
         if let Some(prepared) = crate::in_transactions::prepare(&parsed, &params) {
@@ -2157,7 +2159,9 @@ impl ServerBackend {
             &self.state.namespace,
             cypher,
         );
-        let obs = namidb_storage::cancel::with_cancel_flag(
+        // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+        let ticket = std::sync::OnceLock::new();
+        let mut obs = namidb_storage::cancel::with_cancel_flag(
             registered.cancel_flag(),
             // 3.6 c-int2: boxed, so the RUN future (and every caller's
             // frame that moves it) stays a pointer, not the whole statement
@@ -2167,10 +2171,14 @@ impl ServerBackend {
                 params,
                 &cancellation,
                 timeouts,
+                &ticket,
             ))),
         )
         .await;
         drop(registered);
+        if let (Some(link), Some(ticket)) = (&self.state.replica, ticket.get()) {
+            obs.result = crate::replica_answer::answer_bolt(obs.result, link, ticket);
+        }
         self.state.metrics.observe_query(
             Protocol::Bolt,
             obs.kind,

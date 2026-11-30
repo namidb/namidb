@@ -37,6 +37,9 @@ pub mod panic_log;
 pub mod recovery;
 pub mod registry;
 pub mod replica; // 3.6 c-replica
+mod replica_answer; // 3.6 gate r3 (v3-F2, F4)
+#[cfg(test)]
+mod replica_answer_tests; // 3.6 gate r3 (v3-F2, F4)
 #[cfg(test)]
 mod replica_tests; // 3.6 c-replica
 #[cfg(test)]
@@ -1705,6 +1708,8 @@ pub async fn run_with_memory_limits(
         });
 
         info!(multi_tenant = true, "starting multi-tenant server");
+        // 3.6 gate r3 (F4): leases go first, the drains after.
+        replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
         let bolt_drain_rx = shutdown_rx.clone();
         let served = serve_http(app, config, tls_config, shutdown_rx).await;
         await_bolt_drain(bolt_task, &bolt_drain_rx).await;
@@ -2240,6 +2245,8 @@ pub async fn run_with_memory_limits(
     });
 
     let app = build_router(state);
+    // 3.6 gate r3 (F4): leases go first, the drains after.
+    replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
     let bolt_drain_rx = shutdown_rx.clone();
     let served = serve_http(app, config, tls_config, shutdown_rx).await;
     // 3.6 c-replica: let the primary's sweep move on at once.
@@ -5417,6 +5424,8 @@ async fn cypher(
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
     let requests = envelope.split();
+    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    let mut ticket = None;
     // 3.6 p2: a primary is at its own head; the token is only counted.
     // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
     if let Some(link) = &state.replica {
@@ -5439,21 +5448,30 @@ async fn cypher(
         if let Err(refusal) = link.admit_http(&headers).await {
             return refusal.into_response();
         }
+        ticket = Some(link.ticket());
     } else {
         // 3.6 c-write (SRV-8): unless its writer claim is still pending.
         version_token::await_min_version(&headers, &state.snapshot).await;
     }
+    let ticket = ticket.as_ref();
     // 3.6 fcy: one `query`, or a `statements` list run in order.
     match requests {
-        Ok(multi_statement::Requests::One(req)) => cypher_one(&state, &principal, req).await,
+        Ok(multi_statement::Requests::One(req)) => {
+            cypher_one(&state, &principal, req, ticket).await
+        }
         Ok(multi_statement::Requests::Many(reqs)) => {
-            multi_statement::run(reqs, |req| cypher_one(&state, &principal, req)).await
+            multi_statement::run(reqs, |req| cypher_one(&state, &principal, req, ticket)).await
         }
         Err(response) => response,
     }
 }
 
-async fn cypher_one(state: &AppState, principal: &Principal, req: CypherRequest) -> Response {
+async fn cypher_one(
+    state: &AppState,
+    principal: &Principal,
+    req: CypherRequest,
+    ticket: Option<&replica_answer::ReadTicket>,
+) -> Response {
     // The guard drops at the end of the handler, so the in-flight gauge is
     // correct even on an early error return. The registration guard does the
     // same for the operator-visible query list, and its cancel flag scopes
@@ -5477,6 +5495,7 @@ async fn cypher_one(state: &AppState, principal: &Principal, req: CypherRequest)
     replica::stamp_read(
         version_token::stamp_version(obs.response, state.snapshot.manifest_version()),
         state.replica.as_ref(),
+        ticket,
     )
 }
 
@@ -7752,6 +7771,8 @@ async fn dispatch_cypher_multi(
         // 3.6 c-write (SRV-8): unless its writer claim is still pending.
         version_token::await_min_version(headers, &ns_state.snapshot).await;
     }
+    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    let ticket = ns_state.replica.as_ref().map(|link| link.ticket());
 
     let registered = shared
         .metrics
@@ -7769,6 +7790,7 @@ async fn dispatch_cypher_multi(
     replica::stamp_read(
         version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version()),
         ns_state.replica.as_ref(),
+        ticket.as_ref(),
     )
 }
 

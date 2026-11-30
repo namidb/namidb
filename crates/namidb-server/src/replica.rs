@@ -13,7 +13,7 @@
 //!   every mutation ([`namidb_storage::WriterSession::detached`]), no
 //!   maintenance task runs, the snapshot cell takes the follower's snapshots
 //!   only, and the object store itself refuses every write but the
-//!   follower's retention lease ([`ReplicaStore`]).
+//!   follower's retention lease ([`namidb_storage::replica_store::ReplicaStore`]).
 //! * The follow loop moves the follower to the primary's head: with
 //!   `NAMIDB_REPLICA_PRIMARY_URL` it long-polls the primary's
 //!   `GET /v0/replication/head` (a commit is seen about one round trip after
@@ -50,7 +50,6 @@ use tracing::{debug, info, warn};
 use namidb_bolt::BackendError;
 use namidb_query::parser::ast::Query as CypherQuery;
 use namidb_storage::follower::{Follower, FollowerOptions};
-use namidb_storage::replica_store::ReplicaStore;
 use namidb_storage::{NamespacePaths, SnapshotCell, WriterSession};
 
 use crate::shared::SharedAppState;
@@ -322,6 +321,14 @@ static COUNTERS: Counters = Counters {
 /// Every live link, for the metrics page (pruned as links drop).
 static LINKS: Mutex<Vec<Weak<ReplicaLink>>> = Mutex::new(Vec::new());
 
+// 3.6 gate r3 (F4)
+/// Every live link (shutdown releases their leases).
+pub(crate) fn live_links() -> Vec<Arc<ReplicaLink>> {
+    let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    links.retain(|l| l.strong_count() > 0);
+    links.iter().filter_map(Weak::upgrade).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Refusals.
 
@@ -339,6 +346,16 @@ pub(crate) enum Refusal {
 
 const NOT_PRIMARY_MESSAGE: &str =
     "this server is a read replica and does not accept writes; send writes to the primary";
+
+// 3.6 gate r3 (F6)
+/// The Bolt refusal names the remedy: a driver connected with `bolt://`
+/// straight to a replica retries `NotALeader` inside managed transactions
+/// until its retry window ends.
+const BOLT_NOT_PRIMARY_MESSAGE: &str =
+    "this server is a read replica and does not accept writes; send writes to the primary \
+     endpoint (a driver connected with bolt:// to a replica retries this error in managed \
+     transactions until its retry time runs out; use a neo4j:// routing URI or a driver \
+     connected to the primary)";
 
 impl Refusal {
     fn count(&self) {
@@ -410,7 +427,7 @@ impl Refusal {
     pub(crate) fn into_bolt(self) -> BackendError {
         self.count();
         match self {
-            Refusal::NotPrimary => BackendError::NotALeader(NOT_PRIMARY_MESSAGE.into()),
+            Refusal::NotPrimary => BackendError::NotALeader(BOLT_NOT_PRIMARY_MESSAGE.into()),
             Refusal::Behind { version, wanted } => BackendError::BookmarkTimeout(format!(
                 "this read replica is at version {version}, below the bookmarked version \
                  {wanted}; retry, or read from the primary"
@@ -487,6 +504,9 @@ pub struct ReplicaLink {
     /// Unix ms of the last read served (drives the idle poll interval).
     last_read_ms: AtomicU64,
     http: Option<reqwest::Client>,
+    // 3.6 gate r3 (v3-F2)
+    /// Whether the replica's store answers (`None`: not watched).
+    pub(crate) liveness: Option<Arc<namidb_storage::replica_liveness::StoreLiveness>>,
 }
 
 impl std::fmt::Debug for ReplicaLink {
@@ -528,6 +548,7 @@ pub(crate) async fn open_link(
     settings: Arc<ReplicaSettings>,
 ) -> namidb_storage::Result<Arc<ReplicaLink>> {
     let namespace = paths.namespace().as_str().to_string();
+    let liveness = crate::replica_answer::liveness_of(&store);
     let options = FollowerOptions {
         cache: namidb_storage::shared_sst_cache(),
         ..FollowerOptions::default()
@@ -547,6 +568,7 @@ pub(crate) async fn open_link(
         namespace,
         last_read_ms: AtomicU64::new(now_ms()),
         http,
+        liveness,
     });
     {
         let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -631,7 +653,11 @@ impl ReplicaLink {
             // version wait cannot cancel.
             let since = now_ms();
             let refresh = self.follower.refresh_unless_confirmed_since(since);
-            match tokio::time::timeout(self.settings.stale_refresh_budget(), refresh).await {
+            // 3.6 gate r3 (v3-F2): a store declared unreachable gets one
+            // short look (enough for one that has just come back), not the
+            // whole budget.
+            let budget = crate::replica_answer::stale_refresh_budget(self);
+            match tokio::time::timeout(budget, refresh).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     COUNTERS.refresh_errors.fetch_add(1, Ordering::Relaxed);
@@ -905,7 +931,17 @@ pub(crate) fn stamp(mut response: Response, link: Option<&Arc<ReplicaLink>>) -> 
 /// confirmed (a store outage hung it) is answered 503 `replica_stale`
 /// instead of 200 past the bound. `NAMIDB_REPLICA_STALE_AT_RESPONSE=0`
 /// keeps the 200 (3.6.0-rc2).
-pub(crate) fn stamp_read(response: Response, link: Option<&Arc<ReplicaLink>>) -> Response {
+pub(crate) fn stamp_read(
+    response: Response,
+    link: Option<&Arc<ReplicaLink>>,
+    ticket: Option<&crate::replica_answer::ReadTicket>,
+) -> Response {
+    // 3.6 gate r3 (v3-F2): bound by the age of the read's own snapshot.
+    if let (Some(link), Some(ticket)) = (link, ticket) {
+        if crate::replica_answer::snapshot_age_enabled() {
+            return crate::replica_answer::answer_http(response, link, ticket);
+        }
+    }
     if let Some(link) = link {
         if response.status().is_success()
             && stale_at_response_enabled()
@@ -920,7 +956,7 @@ pub(crate) fn stamp_read(response: Response, link: Option<&Arc<ReplicaLink>>) ->
     stamp(response, link)
 }
 
-fn stale_at_response_enabled() -> bool {
+pub(crate) fn stale_at_response_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !std::env::var("NAMIDB_REPLICA_STALE_AT_RESPONSE")
@@ -1169,8 +1205,10 @@ pub(crate) async fn refuse_admin_multi(
 }
 
 /// Wrap a store for a replica.
+/// 3.6 gate r3 (v3-F2): its reads are watched
+/// ([`namidb_storage::replica_liveness`]).
 pub(crate) fn replica_store(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-    ReplicaStore::wrap(store)
+    crate::replica_answer::watched_replica_store(store, crate::replica_answer::store_silence())
 }
 
 // ---------------------------------------------------------------------------
