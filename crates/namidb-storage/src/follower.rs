@@ -618,6 +618,19 @@ impl std::fmt::Debug for Follower {
     }
 }
 
+/// 3.6 gatefix2 (F1): `NAMIDB_REPLICA_CONFIRM_AT_LOOKUP=0` stamps a head
+/// confirmed when its refresh finishes (3.6.0-rc2) instead of when the head
+/// was looked up.
+fn confirm_at_lookup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_REPLICA_CONFIRM_AT_LOOKUP"))
+}
+
+/// When a refresh's head lookup starts (Unix ms).
+fn confirmation_instant() -> u64 {
+    now_ms()
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -736,6 +749,18 @@ impl Follower {
     /// The published version, for waiters (`min_version` reads).
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.version_tx.subscribe()
+    }
+
+    /// Record a head confirmation observed at `observed_ms`; never moves the
+    /// staleness clock backwards.
+    fn confirm_head(&self, observed_ms: u64) {
+        let observed = if confirm_at_lookup_enabled() {
+            observed_ms
+        } else {
+            now_ms()
+        };
+        self.head_confirmed_ms
+            .fetch_max(observed, Ordering::Relaxed);
     }
 
     /// How long ago the head was last confirmed (the staleness clock).
@@ -936,13 +961,19 @@ impl Follower {
         let identity_due =
             relock || state.last_identity_check.elapsed() >= self.options.identity_check_interval;
 
+        // 3.6 gatefix2 (F1): the head is confirmed as of when it was looked
+        // up, not when the apply that follows finishes. An apply that hung
+        // on the store (an outage) publishes a version that was the head
+        // before the outage; stamping it "confirmed now" served it under a
+        // fresh lag and past the staleness bound.
+        let observed_ms = confirmation_instant();
         let (head, mut identity_reset) =
             find_head(&self.manifest_store, &state.applied.manifest, identity_due).await?;
         let Some(mut head) = head.or_else(|| relock.then(|| state.applied.manifest.clone())) else {
             if identity_due {
                 state.last_identity_check = Instant::now();
             }
-            self.head_confirmed_ms.store(now_ms(), Ordering::Relaxed);
+            self.confirm_head(observed_ms);
             // 3.6 cf-replica (REP-7)
             if self.take_shed_request(state) {
                 self.shed_caches(state);
@@ -1113,7 +1144,7 @@ impl Follower {
         self.cell.store_from_follower(snapshot);
         state.applied = applied;
         self.version_tx.send_replace(version);
-        self.head_confirmed_ms.store(now_ms(), Ordering::Relaxed);
+        self.confirm_head(observed_ms);
         if identity_due {
             state.last_identity_check = Instant::now();
         }
@@ -1567,6 +1598,8 @@ mod tests {
         gets: AtomicUsize,
         puts: AtomicUsize,
         stall: std::sync::Mutex<Option<String>>,
+        /// Delay every GET whose path contains the part by the duration.
+        slow: std::sync::Mutex<Option<(String, Duration)>>,
     }
 
     impl CountingStore {
@@ -1578,6 +1611,7 @@ mod tests {
                 gets: AtomicUsize::new(0),
                 puts: AtomicUsize::new(0),
                 stall: std::sync::Mutex::new(None),
+                slow: std::sync::Mutex::new(None),
             })
         }
         fn reset(&self) {
@@ -1636,6 +1670,16 @@ mod tests {
                     .is_some_and(|part| location.as_ref().contains(part.as_str()));
                 if stalled {
                     std::future::pending::<()>().await;
+                }
+                let slow = self
+                    .slow
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(part, _)| location.as_ref().contains(part.as_str()))
+                    .map(|(_, delay)| *delay);
+                if let Some(delay) = slow {
+                    tokio::time::sleep(delay).await;
                 }
             }
             self.inner.get_opts(location, options).await
@@ -1981,6 +2025,38 @@ mod tests {
         assert_eq!(out.from_version, served);
         assert_eq!(follower.manifest_version(), writer.manifest_version());
         assert_eq!(follower.snapshot().memtable.len(), 1);
+    }
+
+    /// 3.6 gatefix2 (F1): a refresh whose apply is slow (a store outage)
+    /// confirms the head as of its lookup, so the published version carries
+    /// its true age, not a fresh one.
+    #[tokio::test]
+    async fn a_slow_apply_confirms_the_head_as_of_its_lookup() {
+        let counting = CountingStore::new();
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let paths = paths("follow-slow-apply");
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
+        writer
+            .upsert_node("Person", NodeId::from_uuid(Uuid::now_v7()), &person("a", 1))
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+        *counting.slow.lock().unwrap() = Some(("/wal/".into(), Duration::from_millis(400)));
+        follower.refresh().await.unwrap();
+        *counting.slow.lock().unwrap() = None;
+        assert_eq!(follower.manifest_version(), writer.manifest_version());
+        assert!(
+            follower.head_age() >= Duration::from_millis(350),
+            "head confirmed {:?} ago",
+            follower.head_age()
+        );
+        // The next refresh finds nothing newer and confirms it fresh.
+        follower.refresh().await.unwrap();
+        assert!(follower.head_age() < Duration::from_millis(350));
     }
 
     async fn pin_versions(store: &Arc<dyn ObjectStore>, paths: &NamespacePaths) -> Vec<u64> {
