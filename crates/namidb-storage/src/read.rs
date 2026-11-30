@@ -2956,18 +2956,49 @@ impl<'mt> Snapshot<'mt> {
         // and it is exactly the cost numeric equality paid everywhere before.
         // (Canonicalising `key_part` would also change unique-constraint
         // conflict semantics, which is a separate decision.)
-        if probe_is_numeric(value) && self.transactional_property_index.is_some() {
-            crate::route_telemetry::record_property(false);
-            return Ok(IndexedPropertyLookup::Unavailable);
-        }
+        //
+        // 3.6 gatefix2 (FIELD2-2): instead, probe the overlay once per
+        // numeric variant the value is Cypher-equal to (`I64(n)` and
+        // `F64(n)`, both zeros) and confirm the union below with Cypher
+        // equality. Declining made every keyed lookup of an integer key
+        // inside a write statement scan its whole label (about 10 ms of CPU
+        // per row for a 30k-node label). `NAMIDB_TX_NUMERIC_PROBE=0`
+        // declines as before.
+        let transactional_ids =
+            if probe_is_numeric(value) && self.transactional_property_index.is_some() {
+                let Some(variants) =
+                    transactional_numeric_probe_enabled().then(|| numeric_probe_variants(value))
+                else {
+                    crate::route_telemetry::record_property(false);
+                    return Ok(IndexedPropertyLookup::Unavailable);
+                };
+                let Some(variants) = variants else {
+                    crate::route_telemetry::record_property(false);
+                    return Ok(IndexedPropertyLookup::Unavailable);
+                };
+                let mut union = Vec::new();
+                for variant in &variants {
+                    match self
+                        .transactional_property_candidates(label, property, variant)
+                        .await?
+                    {
+                        Some(ids) => union.extend(ids),
+                        None => {
+                            crate::route_telemetry::record_property(false);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                }
+                Some(union)
+            } else {
+                self.transactional_property_candidates(label, property, value)
+                    .await?
+            };
 
         let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
         let mut advertised_source_entries: Option<usize> = None;
         let mut truncated_source_without_cursor = false;
-        if let Some(mut ids) = self
-            .transactional_property_candidates(label, property, value)
-            .await?
-        {
+        if let Some(mut ids) = transactional_ids {
             // The transactional holders use a HashSet for duplicate values;
             // sort once so they can participate in the same streaming merge.
             ids.sort_unstable();
@@ -4488,6 +4519,17 @@ impl<'mt> Snapshot<'mt> {
         for (key, _) in self.memtable.iter() {
             if let MemKey::Edge { edge_type, .. } = key {
                 set.insert(edge_type.clone());
+            }
+        }
+        // 3.6 gatefix2 (FIELD2-1): a read-your-own-writes snapshot also
+        // observes the relationship types its staged overlay holds, so a
+        // `CREATE (a)-[:NEW]->(b) ... CALL algo.wcc()` in one statement
+        // projects the edges of a type first created by that statement.
+        if let Some(overlay) = &self.overlay {
+            for (key, _) in overlay.iter() {
+                if let MemKey::Edge { edge_type, .. } = key {
+                    set.insert(edge_type.clone());
+                }
             }
         }
         for sst in &self.manifest.manifest.ssts {
@@ -14624,6 +14666,46 @@ fn numeric_range_key_bounds(
 /// be trusted.
 fn probe_is_numeric(value: &Value) -> bool {
     matches!(value, Value::I64(_) | Value::F64(_))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_TX_NUMERIC_PROBE=0` declines a numeric
+/// equality probe of a write transaction's overlay index (the caller scans
+/// the label), as 3.6.0-rc2 did.
+fn transactional_numeric_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_TX_NUMERIC_PROBE"))
+}
+
+/// The typed keys a numeric probe value is Cypher-equal to, for an index
+/// that keys `I64` and `F64` apart (the transactional overlay): the value,
+/// its other numeric type when that is exact, and both float zeros. `None`
+/// when the set cannot be listed (NaN, or an integral float at or above
+/// 2^53, which many integers round to).
+fn numeric_probe_variants(value: &Value) -> Option<Vec<Value>> {
+    const MAX_EXACT_INTEGER_F64: f64 = 9_007_199_254_740_992.0; // 2^53
+    let mut out = match value {
+        Value::I64(n) => {
+            let f = *n as f64;
+            if f.abs() >= MAX_EXACT_INTEGER_F64 {
+                return None;
+            }
+            vec![Value::I64(*n), Value::F64(f)]
+        }
+        Value::F64(f) if f.is_nan() => return None,
+        Value::F64(f) if f.is_finite() && f.fract() == 0.0 => {
+            if f.abs() >= MAX_EXACT_INTEGER_F64 {
+                return None;
+            }
+            vec![Value::F64(*f), Value::I64(*f as i64)]
+        }
+        Value::F64(f) => vec![Value::F64(*f)],
+        _ => return None,
+    };
+    if out.iter().any(|v| matches!(v, Value::I64(0))) {
+        out.push(Value::F64(0.0));
+        out.push(Value::F64(-0.0));
+    }
+    Some(out)
 }
 
 /// Ids resolved per inner batch pass. Large enough that the batched

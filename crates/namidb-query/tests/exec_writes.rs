@@ -6102,3 +6102,83 @@ async fn set_items_on_one_node_write_it_once() {
         );
     }
 }
+
+/// 3.6 gatefix2 (FIELD2-2): a numeric equality lookup of an indexed key
+/// inside a write statement (the transactional overlay is attached) probes
+/// the overlay's map once per Cypher-equal numeric variant instead of
+/// scanning the whole label per row, and still finds rows stored as the
+/// other numeric type.
+#[tokio::test]
+async fn numeric_indexed_lookup_in_a_write_probes_the_overlay_map() {
+    let mut writer = WriterSession::open(store(), paths("w-numeric-indexed-overlay"))
+        .await
+        .unwrap();
+    write_q(
+        &mut writer,
+        "UNWIND range(1, 300) AS i CREATE (:Item {num: i, n: i})",
+    )
+    .await;
+    // Two rows store the key as a float.
+    write_q(
+        &mut writer,
+        "UNWIND [301, 302] AS i CREATE (:Item {num: toFloat(i), n: i})",
+    )
+    .await;
+    let schema = SchemaBuilder::new()
+        .label(LabelDef {
+            name: "Item".into(),
+            properties: vec![
+                PropertyDef::new("num", DataType::Float64, true)
+                    .unwrap()
+                    .with_indexed(true),
+                PropertyDef::new("n", DataType::Int64, true).unwrap(),
+            ],
+        })
+        .unwrap()
+        .build();
+    writer.flush(schema).await.unwrap();
+
+    let query = parse(
+        "UNWIND range(1, 302) AS i \
+         MATCH (a:Item {num: i}) \
+         SET a.seen = true \
+         RETURN count(a) AS c",
+    )
+    .unwrap();
+    let snapshot = writer.snapshot();
+    let catalog = StatsCatalog::from_manifest(&snapshot.manifest().manifest);
+    drop(snapshot);
+    let plan = optimize(lower(&query).unwrap(), &catalog);
+    let scans_before = writer.unique_index().populate_scans();
+    let routes_before = namidb_storage::route_telemetry::snapshot();
+    let outcome = execute_write_staged(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    let routes_after = namidb_storage::route_telemetry::snapshot();
+    // Every lookup took the index (counters only grow, so other tests
+    // running at the same time cannot make this fail).
+    assert!(
+        routes_after.property_native >= routes_before.property_native + 302,
+        "numeric lookups in a write must probe the overlay index"
+    );
+    assert_eq!(outcome.rows.len(), 1);
+    assert_eq!(
+        outcome.rows[0].get("c"),
+        Some(&RuntimeValue::Integer(302)),
+        "every key matches, the float-stored ones included"
+    );
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
+        "the overlay map is populated once, not rebuilt per row"
+    );
+    writer.commit_batch().await.unwrap();
+    let seen = writer
+        .snapshot()
+        .scan_label("Item")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|node| node.properties.get("seen") == Some(&CoreValue::Bool(true)))
+        .count();
+    assert_eq!(seen, 302);
+}
