@@ -15187,10 +15187,10 @@ pub(crate) fn project_rows_owned(
             &mut values,
         )?);
         if out.len() % METER_STRIDE == 0 {
-            meter.observe_credited(&out, &mut freed)?;
+            meter.observe_crediting(&out, &mut freed)?;
         }
     }
-    meter.observe_credited(&out, &mut freed)?;
+    meter.observe_crediting(&out, &mut freed)?;
     Ok(out)
 }
 
