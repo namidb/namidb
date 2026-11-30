@@ -5636,6 +5636,9 @@ mod text_open_tests {
             return;
         }
         crate::warm::set_yield_enabled_for_tests(Some(true));
+        // The open-time warm-up yields only with `NAMIDB_WARM_OPEN_YIELD=1`
+        // (3.6 r3).
+        crate::warm::set_open_warm_yields_for_tests(Some(true));
         let defer = Duration::from_millis(150);
         crate::warm::set_max_defer_for_tests(Some(defer));
         let held = crate::warm::TestStatement::enter();
@@ -5662,6 +5665,47 @@ mod text_open_tests {
         .await;
         assert!(outcome.is_err(), "the warm-up waits for the statement");
         assert!(started.elapsed() < Duration::from_secs(5));
+        crate::warm::set_yield_enabled_for_tests(None);
+        crate::warm::set_open_warm_yields_for_tests(None);
+        crate::warm::set_max_defer_for_tests(None);
+    }
+
+    /// 3.6 r3 (ab2-01): by default the bulk warm-up does not wait for
+    /// running statements (3.5.5): a statement held for the whole warm-up
+    /// defers no span, and the tiers are loaded at once.
+    #[tokio::test]
+    async fn bulk_warm_up_does_not_wait_for_statements_by_default() {
+        let _serial = crate::warm::TEST_SERIAL.lock().await;
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-warm-default", 3).await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        let _ = open_mode(&snapshot, FANOUT).await;
+        if crate::range_cache::shared_range_cache_snapshot().is_none() {
+            eprintln!("no shared range cache in this environment; nothing to gate");
+            return;
+        }
+        // Statements are yielded to (the published-state warm-up's
+        // default), but the open-time warm-up does not by default.
+        crate::warm::set_yield_enabled_for_tests(Some(true));
+        crate::warm::set_open_warm_yields_for_tests(None);
+        // A deferral would wait this long per span.
+        crate::warm::set_max_defer_for_tests(Some(Duration::from_secs(30)));
+        let _held = crate::warm::TestStatement::enter();
+        let before = crate::warm::stats();
+        let summary = tokio::time::timeout(
+            Duration::from_secs(10),
+            snapshot.prefetch_read_metadata(),
+        )
+        .await
+        .expect("the default warm-up runs through a held statement")
+        .unwrap();
+        let after = crate::warm::stats();
+        assert_eq!(summary.text_indexes, 1);
+        assert!(summary.text_meta_bytes > 0, "{summary:?}");
+        assert_eq!(summary.deferred_spans, 0, "{summary:?}");
+        assert_eq!(after.spans_deferred, before.spans_deferred);
+        assert_eq!(after.spans_immediate, before.spans_immediate);
         crate::warm::set_yield_enabled_for_tests(None);
         crate::warm::set_max_defer_for_tests(None);
     }

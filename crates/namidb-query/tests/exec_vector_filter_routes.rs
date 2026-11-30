@@ -299,11 +299,57 @@ async fn assert_parity(
             let cypher = search(filter, k);
             let want = exact(model, keep, &query, k);
 
+            // 3.6 r3 default: the 3.5.5 route (first round, then the member
+            // scan); the member probe never runs.
             routes::set_switches_for_tests(Some(routes::ALL_ON));
+            let before = routes::thread_counts();
+            let deferred_before = routes::thread_member_probes_deferred();
+            let got = run(snapshot, &cypher, &params).await;
+            let took = routes::thread_counts().since(&before);
+            let deferred = routes::thread_member_probes_deferred() - deferred_before;
+            assert_same(&format!("{context}: {filter} k={k} (3.6)"), &got, &want);
+            if check_routes && route == Route::MemberProbe {
+                assert_eq!(
+                    took.route(Route::MemberProbe),
+                    0,
+                    "{context}: {filter} k={k}: {took:?}"
+                );
+                assert_eq!(deferred, 0, "{context}: {filter} k={k}: {took:?}");
+            } else if check_routes {
+                assert_eq!(
+                    took.route(route),
+                    1,
+                    "{context}: {filter} k={k}: expected route {route:?}, got {took:?}"
+                );
+                assert_eq!(deferred, 0, "{context}: {filter} k={k}: {took:?}");
+            }
+
+            // `NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1`: the member probe only
+            // after an under-filled first round, in the member scan's place.
+            routes::set_switches_for_tests(Some(routes::ALL_ON));
+            routes::set_member_probe_deferred_for_tests(Some(true));
+            let before = routes::thread_counts();
+            let deferred_before = routes::thread_member_probes_deferred();
+            let got = run(snapshot, &cypher, &params).await;
+            let took = routes::thread_counts().since(&before);
+            let deferred = routes::thread_member_probes_deferred() - deferred_before;
+            routes::set_member_probe_deferred_for_tests(None);
+            assert_same(&format!("{context}: {filter} k={k} (deferred probe)"), &got, &want);
+            if check_routes && took.route(Route::MemberProbe) == 1 {
+                assert_eq!(deferred, 1, "{context}: {filter} k={k}: {took:?}");
+                assert_eq!(took.rounds, 2, "{context}: {filter} k={k}: {took:?}");
+            } else if check_routes {
+                assert_eq!(deferred, 0, "{context}: {filter} k={k}: {took:?}");
+            }
+
+            // 3.6.0-rc3: the member probe as the first round.
+            routes::set_switches_for_tests(Some(routes::ALL_ON));
+            routes::set_member_probe_first_for_tests(Some(true));
             let before = routes::thread_counts();
             let got = run(snapshot, &cypher, &params).await;
             let took = routes::thread_counts().since(&before);
-            assert_same(&format!("{context}: {filter} k={k} (3.6)"), &got, &want);
+            routes::set_member_probe_first_for_tests(None);
+            assert_same(&format!("{context}: {filter} k={k} (probe first)"), &got, &want);
             if check_routes {
                 assert_eq!(
                     took.route(route),
@@ -377,7 +423,11 @@ async fn every_filtered_route_answers_like_the_exact_member_scan() {
 async fn unsupported_groups_skip_the_doomed_probe_and_size_past_x8() {
     // Without the member probe, a 1-in-12 equality the index cannot apply
     // fills in one blind-sized round (x32), where 3.5.5 asks the index for
-    // the groups first and then dilutes an x8 round.
+    // the groups first and then dilutes an x8 round. Since 3.6 r3 the sizing
+    // applies only where no member route stands behind the first round:
+    // with the member scan behind it (the default) the first round is
+    // 3.5.5's x8; `NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1` keeps 3.6.0-rc3's
+    // sizing, which this test pins.
     let mut rng = Rng(36_003);
     let (writer, model) = corpus("v2-sizing", 24_000, VectorQuantization::None, &mut rng).await;
     let snapshot = writer.snapshot();
@@ -389,10 +439,24 @@ async fn unsupported_groups_skip_the_doomed_probe_and_size_past_x8() {
         let cypher = search(filter, k);
         let want = exact(&model, keep, &query, k);
 
-        routes::set_switches_for_tests(Some(routes::all_but(&[Switch::MemberProbe])));
+        // 3.6 r3 default: x8 first round (the member scan behind it).
+        routes::set_switches_for_tests(Some(routes::ALL_ON));
         let before = routes::thread_counts();
         let got = run(&snapshot, &cypher, &params).await;
         let took = routes::thread_counts().since(&before);
+        assert_same(&format!("{filter} k={k} default"), &got, &want);
+        assert_eq!(took.route(Route::MemberProbe), 0, "{took:?}");
+        assert!(
+            took.index_fetch <= (k * 8) as u64,
+            "the first round stays at x8: {took:?}"
+        );
+
+        routes::set_switches_for_tests(Some(routes::all_but(&[Switch::MemberProbe])));
+        routes::set_member_probe_first_for_tests(Some(true));
+        let before = routes::thread_counts();
+        let got = run(&snapshot, &cypher, &params).await;
+        let took = routes::thread_counts().since(&before);
+        routes::set_member_probe_first_for_tests(None);
         assert_same(&format!("{filter} k={k} sized"), &got, &want);
         assert_eq!(took.route(Route::Diluted), 1, "{took:?}");
         assert_eq!(took.rounds, 1, "one sized round, no doomed native probe");
