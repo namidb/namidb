@@ -1038,9 +1038,9 @@ impl TextIndexDescriptor {
     }
 }
 
-/// JSON serde helper: `[u8; 16]` ↔ base64-standard string.
 mod head_resolve;
 
+/// JSON serde helper: `[u8; 16]` ↔ base64-standard string.
 mod serde_key16 {
     use base64::Engine as _;
     use serde::de::Error as _;
