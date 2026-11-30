@@ -112,14 +112,46 @@ pub(crate) fn conflict_retries() -> usize {
     env_usize("NAMIDB_WRITE_CONFLICT_RETRIES", 2)
 }
 
-/// `NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT`: the share (percent, 1..=100,
-/// default 50) of a statement's write timeout its optimistic attempts may
-/// spend together. When it runs out the statement runs the pessimistic way
-/// with a fresh write timeout, as in 3.5.5, so a statement 3.5.5 commits is
-/// never failed by time spent on forks. The worst case is this share on top
-/// of the write timeout (see [`optimistic_ceiling`]).
+/// `NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT`: the share (percent, 1..=100) of
+/// a statement's write timeout its optimistic attempts may spend together.
+/// Default 100 with [`one_deadline`] (the attempts share the statement's one
+/// deadline), 50 without it: there the statement then runs the pessimistic
+/// way with a fresh write timeout (3.6.0-rc3), and the worst case is this
+/// share on top of the write timeout (see [`optimistic_ceiling`]).
 pub(crate) fn deadline_pct() -> u32 {
-    (env_usize("NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT", 50).clamp(1, 100)) as u32
+    let default = if one_deadline() { 100 } else { 50 };
+    (env_usize("NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT", default).clamp(1, 100)) as u32
+}
+
+/// 3.6 r3-write (FIELD2-9): `NAMIDB_WRITE_ONE_DEADLINE` (default on): a
+/// write statement has ONE deadline, set when it first holds the writer, and
+/// every attempt shares it: the optimistic forks, a pessimistic re-run after
+/// a conflict or a fallback, and the writer run itself. Only time spent
+/// waiting for the writer (a retake after a fork) or committing other
+/// requests' group inline is added back, as 3.5.5 never charged a lock wait
+/// to the statement. A fork that runs out of the statement's time answers
+/// the timeout at once instead of re-running on the writer. `0` restores
+/// 3.6.0-rc3: the forks get [`deadline_pct`] (50 %) of the time and the
+/// pessimistic run a fresh full write timeout, so a CPU-bound write over its
+/// limit was cut at about 1.5x the limit.
+pub(crate) fn one_deadline() -> bool {
+    std::env::var("NAMIDB_WRITE_ONE_DEADLINE").map_or(true, |value| value.trim() != "0")
+}
+
+/// The deadline a statement's writer run keeps after its writer section
+/// committed other requests' group inline for `inline` (rv-commit CP-5: that
+/// time is not the statement's). Without [`one_deadline`]: a fresh write
+/// timeout, as before.
+pub(crate) fn after_inline_commit(
+    deadline: Option<Instant>,
+    inline: std::time::Duration,
+    write_timeout: std::time::Duration,
+) -> Option<Instant> {
+    if one_deadline() {
+        deadline.map(|deadline| deadline + inline)
+    } else {
+        crate::statement::deadline_after(write_timeout)
+    }
 }
 
 /// The deadline of the optimistic phase for a statement whose write
@@ -138,7 +170,10 @@ pub(crate) fn optimistic_ceiling(write_timeout: std::time::Duration) -> std::tim
     if !enabled() || max_in_flight() == 0 {
         return std::time::Duration::ZERO;
     }
-    write_timeout.mul_f64(f64::from(deadline_pct()) / 100.0)
+    // 3.6 r3-write: with one deadline the forks add no time of their own,
+    // only the writer retakes do; the rc3 cushion (half the timeout) stays.
+    let pct = if one_deadline() { 50 } else { deadline_pct() };
+    write_timeout.mul_f64(f64::from(pct) / 100.0)
 }
 
 // ─── Counters ────────────────────────────────────────────────────────────
@@ -306,11 +341,13 @@ pub(crate) fn metrics() -> ConcurrentWriteMetrics {
 async fn relock_after_fork<R, F>(
     relock: &mut R,
     deadline: Option<Instant>,
+    waited: &mut std::time::Duration,
 ) -> Option<OwnedMutexGuard<WriterSession>>
 where
     R: FnMut() -> F,
     F: Future<Output = Option<OwnedMutexGuard<WriterSession>>>,
 {
+    let started = Instant::now();
     let held = match deadline.filter(|_| relock_bounded()) {
         Some(deadline) => {
             match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), relock()).await
@@ -324,6 +361,7 @@ where
         }
         None => relock().await,
     };
+    *waited += started.elapsed();
     if held.is_some() {
         RELOCKS.fetch_add(1, Ordering::Relaxed);
     }
@@ -363,6 +401,10 @@ pub(crate) enum Prephase {
         writer: OwnedMutexGuard<WriterSession>,
         prepared: Option<Prepared>,
         budget: Option<Arc<QueryMemoryBudget>>,
+        /// 3.6 r3-write (FIELD2-9): the deadline the writer run gets. With
+        /// [`one_deadline`], the statement's own deadline plus the time it
+        /// waited to retake the writer; without, a fresh write timeout.
+        deadline: Option<Instant>,
     },
     /// The writer could not be retaken in time. Nothing was staged.
     Busy,
@@ -387,8 +429,8 @@ fn cancel_raised() -> bool {
 /// retired); `new_budget` makes a fresh statement memory budget, one per
 /// attempt so a re-run is not charged for the one before. `deadline` is the
 /// statement's write deadline: the optimistic attempts together get
-/// [`deadline_pct`] of it, and the caller gives the pessimistic run a fresh
-/// one.
+/// [`deadline_pct`] of it, and the writer run gets [`Prephase::Locked`]'s
+/// `deadline` (3.6 r3-write: the same one, see [`one_deadline`]).
 pub(crate) async fn prepare<R, F>(
     writer: OwnedMutexGuard<WriterSession>,
     plan: LogicalPlan,
@@ -402,6 +444,18 @@ where
     R: FnMut() -> F,
     F: Future<Output = Option<OwnedMutexGuard<WriterSession>>>,
 {
+    // 3.6 r3-write (FIELD2-9): the statement's one deadline, and the time
+    // it spends waiting to retake the writer (not charged to it).
+    let statement_deadline = deadline;
+    let timeout_left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    let mut waited = std::time::Duration::ZERO;
+    let writer_deadline = |waited: std::time::Duration| -> Option<Instant> {
+        if one_deadline() {
+            statement_deadline.map(|deadline| deadline + waited)
+        } else {
+            timeout_left.map(|left| Instant::now() + left)
+        }
+    };
     let max = max_in_flight();
     if !enabled() || max == 0 {
         let budget = new_budget();
@@ -410,6 +464,7 @@ where
                 writer,
                 prepared: None,
                 budget,
+                deadline: writer_deadline(waited),
             },
             plan,
             params,
@@ -423,6 +478,7 @@ where
                 writer,
                 prepared: None,
                 budget,
+                deadline: writer_deadline(waited),
             },
             plan,
             params,
@@ -479,7 +535,7 @@ where
                 async move {
                     let run = namidb_query::with_query_memory(
                         budget,
-                        query::run_in_fork(&plan, fork, &params, deadline),
+                        query::run_in_fork_reporting(&plan, fork, &params, deadline),
                     )
                     .await;
                     (plan, params, run)
@@ -491,6 +547,7 @@ where
         let took = started.elapsed();
         plan = returned_plan;
         params = returned_params;
+        let (run, fork_progress) = run;
         let (outcome, set) = match run {
             ConcurrentRun::Ready { outcome, set } => (outcome, set),
             ConcurrentRun::Failed { error, progress } => {
@@ -514,7 +571,25 @@ where
                     budget if budget.starts_with("budget") => Fallback::Budget,
                     _ => Fallback::Unsupported,
                 };
-                match relock_after_fork(&mut relock, deadline).await {
+                // 3.6 r3-write (FIELD2-9): the fork used up the statement's
+                // one deadline. A re-run on the writer would only overshoot
+                // it: answer the timeout now (nothing was staged).
+                if reason == Fallback::Timeout
+                    && one_deadline()
+                    && statement_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    note_fallback(Fallback::Timeout);
+                    return (
+                        Prephase::Failed {
+                            error: ExecError::Timeout,
+                            progress: fork_progress.unwrap_or_default(),
+                            budget,
+                        },
+                        plan,
+                        params,
+                    );
+                }
+                match relock_after_fork(&mut relock, deadline, &mut waited).await {
                     Some(held) => writer = held,
                     None => return (Prephase::Busy, plan, params),
                 }
@@ -539,7 +614,7 @@ where
                 params,
             );
         }
-        match relock_after_fork(&mut relock, deadline).await {
+        match relock_after_fork(&mut relock, deadline, &mut waited).await {
             Some(held) => writer = held,
             None => return (Prephase::Busy, plan, params),
         }
@@ -553,6 +628,7 @@ where
                         writer,
                         prepared: Some(Prepared { outcome, set }),
                         budget,
+                        deadline: writer_deadline(waited),
                     },
                     plan,
                     params,
@@ -581,6 +657,7 @@ where
             writer,
             prepared: None,
             budget,
+            deadline: writer_deadline(waited),
         },
         plan,
         params,
@@ -935,6 +1012,7 @@ mod tests {
             mut writer,
             prepared,
             budget,
+            ..
         } = prephase
         else {
             panic!(
@@ -955,10 +1033,12 @@ mod tests {
 
     /// FMW-1: a timeout raised in an optimistic attempt (here its deadline
     /// had already passed) is not the statement's answer: the writer runs it
-    /// with its own fresh deadline, as 3.5.5 did.
+    /// with its own fresh deadline, as 3.5.5 did. 3.6 r3-write (FIELD2-9):
+    /// only without [`one_deadline`]; see
+    /// `a_fork_past_the_one_deadline_answers_the_timeout` for the default.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_optimistic_timeout_runs_the_statement_on_the_writer() {
-        if !enabled() {
+        if !enabled() || one_deadline() {
             return;
         }
         let writer = open(Arc::new(InMemory::new()), "fmw-opt-timeout").await;
@@ -1149,6 +1229,128 @@ mod tests {
         finish(prephase, &plan, &params).await;
         let (items, _) = state(&*writer.lock().await).await;
         assert_eq!(items.len(), 51);
+    }
+
+    /// 3.6 r3-write (FIELD2-9): the statement has one deadline. A fork that
+    /// runs past it answers the timeout itself: no re-run on the writer with
+    /// a fresh write timeout (rc3 cut a CPU-bound write at about 1.5x its
+    /// limit that way), and nothing is staged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_past_the_one_deadline_answers_the_timeout() {
+        if !enabled() || !one_deadline() {
+            return;
+        }
+        let writer = open(Arc::new(InMemory::new()), "r3w-one-deadline").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let params = unwind_keys(400);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        let relocks = Arc::new(AtomicU64::new(0));
+        let (prephase, _plan, _params) = prepare(
+            held,
+            plan,
+            params,
+            Some(Instant::now()),
+            &snapshot,
+            || None,
+            || {
+                let writer = Arc::clone(&writer);
+                let relocks = Arc::clone(&relocks);
+                async move {
+                    relocks.fetch_add(1, Ordering::SeqCst);
+                    Some(writer.lock_owned().await)
+                }
+            },
+        )
+        .await;
+        match prephase {
+            Prephase::Failed { error, .. } => {
+                assert!(matches!(error, ExecError::Timeout), "{error}");
+            }
+            Prephase::Locked { .. } => panic!("a spent deadline re-ran on the writer"),
+            Prephase::Busy => panic!("busy"),
+        }
+        assert_eq!(
+            relocks.load(Ordering::SeqCst),
+            0,
+            "the writer is not retaken for a re-run"
+        );
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 1, "only the seed: nothing was staged");
+    }
+
+    /// 3.6 r3-write (FIELD2-9): the writer run after a fallback keeps the
+    /// statement's deadline (plus only the time spent retaking the writer),
+    /// never a fresh write timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_writer_run_keeps_the_statement_deadline() {
+        if !enabled() || !one_deadline() {
+            return;
+        }
+        let writer = open(Arc::new(InMemory::new()), "r3w-keeps-deadline").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let conflicting = plan_for(&writer, MERGE_INC);
+        // Large enough that the forks take measurable time of their own.
+        let params = unwind_keys(5000);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_secs(60);
+        let retaking = Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
+        let (prephase, plan, params) = prepare(
+            held,
+            plan,
+            params,
+            Some(deadline),
+            &snapshot,
+            || None,
+            || {
+                let writer = Arc::clone(&writer);
+                let conflicting = conflicting.clone();
+                let retaking = Arc::clone(&retaking);
+                async move {
+                    // Every retake finds a conflicting commit and is slow.
+                    let began = Instant::now();
+                    let mut held = writer.lock_owned().await;
+                    let mut params = Params::new();
+                    params.insert("k".into(), RuntimeValue::String("u7".into()));
+                    namidb_query::execute_write(&conflicting, &mut held, &params)
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    *retaking.lock().unwrap() += began.elapsed();
+                    Some(held)
+                }
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let retaking = *retaking.lock().unwrap();
+        assert!(!retaking.is_zero(), "the statement ran on forks");
+        let Prephase::Locked {
+            deadline: run_deadline,
+            prepared,
+            ..
+        } = &prephase
+        else {
+            panic!("the statement must reach the writer");
+        };
+        assert!(prepared.is_none(), "every attempt conflicted");
+        let shift = run_deadline
+            .expect("a deadline")
+            .saturating_duration_since(deadline);
+        // Shifted by the retakes only. A fresh write timeout (rc3) would
+        // also carry the time the forks themselves ran.
+        assert!(shift >= retaking, "{shift:?} < {retaking:?}");
+        assert!(
+            shift <= retaking + std::time::Duration::from_millis(25),
+            "shift {shift:?}, retakes {retaking:?}, elapsed {elapsed:?}"
+        );
+        finish(prephase, &plan, &params).await;
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 5001);
     }
 
     #[test]

@@ -325,6 +325,18 @@ pub async fn run_in_fork(
     params: &Params,
     deadline: Option<Instant>,
 ) -> ConcurrentRun {
+    run_in_fork_reporting(plan, fork, params, deadline).await.0
+}
+
+/// [`run_in_fork`], also returning how far the statement got when the fork
+/// stopped on an error it hands to the writer (3.6 r3-write: a fork that ran
+/// out of the statement's one deadline answers the timeout with it).
+pub async fn run_in_fork_reporting(
+    plan: &LogicalPlan,
+    fork: WriterSession,
+    params: &Params,
+    deadline: Option<Instant>,
+) -> (ConcurrentRun, Option<WriteProgress>) {
     // 3.6 c-write (FMW-7): route counters bumped by this attempt are
     // buffered with its write set and count only if the writer applies it.
     let deferred = std::sync::Arc::new(namidb_storage::deferred_counters::Deferred::default());
@@ -340,29 +352,33 @@ async fn run_in_fork_scoped(
     mut fork: WriterSession,
     params: &Params,
     deadline: Option<Instant>,
-) -> ConcurrentRun {
+) -> (ConcurrentRun, Option<WriteProgress>) {
     let staged = execute_write_staged_reporting(plan, &mut fork, params, deadline).await;
     let outcome = match staged {
         Ok(outcome) => outcome,
         Err((error, progress)) => {
             if let Some(reason) = fork.concurrent_unsupported() {
-                return ConcurrentRun::Fallback { reason };
+                return (ConcurrentRun::Fallback { reason }, None);
             }
             return match fork_failure_reason(&error) {
-                None => ConcurrentRun::Failed { error, progress },
-                Some(reason) => ConcurrentRun::Fallback {
-                    reason: reason.into(),
-                },
+                None => (ConcurrentRun::Failed { error, progress }, None),
+                Some(reason) => (
+                    ConcurrentRun::Fallback {
+                        reason: reason.into(),
+                    },
+                    Some(progress),
+                ),
             };
         }
     };
-    match fork.into_concurrent_write_set() {
+    let run = match fork.into_concurrent_write_set() {
         Ok(ForkOutcome::Ready(set)) => ConcurrentRun::Ready { outcome, set },
         Ok(ForkOutcome::Unsupported(reason)) => ConcurrentRun::Fallback { reason },
         Err(_) => ConcurrentRun::Fallback {
             reason: "error".into(),
         },
-    }
+    };
+    (run, None)
 }
 
 /// A statement executed against a fork, ready for the writer.
