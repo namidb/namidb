@@ -23,6 +23,7 @@
 //! |---|---|---|
 //! | `NAMIDB_WARM_YIELD` | on | `0`: no yielding, four spans in flight |
 //! | `NAMIDB_WARM_YIELD_MAX_DEFER_MS` | 2000 | (n/a) |
+//! | `NAMIDB_WARM_OPEN_YIELD` | off (3.6 r3; `1` yields at open too, 3.6.0-rc3) | off: the open-time warm-up does not yield |
 //! | `NAMIDB_PREFETCH_NODE_FANOUT` | 8 | `1`: node footers one at a time |
 //! | `NAMIDB_TEXT_SEGMENT_OPEN` | `fanout` | `serial` |
 //! | `NAMIDB_TEXT_READER_CACHE` | on | `0`: reopen every segment per statement |
@@ -38,6 +39,8 @@ use std::time::{Duration, Instant};
 
 /// Env knob for [`yield_enabled`].
 pub const WARM_YIELD_ENV: &str = "NAMIDB_WARM_YIELD";
+/// Env knob for [`open_warm_yields`].
+pub const WARM_OPEN_YIELD_ENV: &str = "NAMIDB_WARM_OPEN_YIELD";
 /// Env knob for [`max_defer`], in milliseconds.
 pub const WARM_YIELD_MAX_DEFER_ENV: &str = "NAMIDB_WARM_YIELD_MAX_DEFER_MS";
 /// Env knob for [`node_prefetch_fanout`].
@@ -94,6 +97,58 @@ pub fn yield_enabled() -> bool {
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| !env_off(env(WARM_YIELD_ENV).as_deref()))
+}
+
+/// Test override for [`open_warm_yields`]: 0 none, 1 on, 2 off.
+static OPEN_YIELD_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the OPEN-TIME warm-up's bulk tiers run inside
+/// [`background_scope`] and so yield to statements
+/// (`NAMIDB_WARM_OPEN_YIELD=1`, 3.6.0-rc3). Off by default since 3.6 r3
+/// (ab2-01): the bulk tiers (vector codes, full-text metadata) are exactly
+/// what the first search statements after an open read, so deferring them
+/// while statements run made each of those statements fetch its blocks
+/// itself, one dependent round at a time. On the 386k-row gate store the
+/// warm-up took 65-71 s instead of 17 s (60 s of it deferred), and a cold
+/// filtered vector search fetched 95 MB in 2,348 requests where 3.5.5
+/// found its codes warmed. With it off the open-time warm-up is 3.5.5's:
+/// four spans in flight, no waiting. The published-state warm-up
+/// (`crate::warm_published`) still yields per [`yield_enabled`].
+pub fn open_warm_yields() -> bool {
+    match OPEN_YIELD_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            env(WARM_OPEN_YIELD_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "on" | "yes")
+        )
+    })
+}
+
+/// Force [`open_warm_yields`] in tests (`None` restores the environment).
+pub fn set_open_warm_yields_for_tests(enabled: Option<bool>) {
+    let value = match enabled {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    OPEN_YIELD_OVERRIDE.store(value, Ordering::Relaxed);
+}
+
+/// Run the open-time warm-up's bulk tiers: inside [`background_scope`]
+/// with `NAMIDB_WARM_OPEN_YIELD=1`, else directly (3.5.5: no yielding).
+pub async fn open_bulk_scope<F: Future>(work: F) -> F::Output {
+    if open_warm_yields() {
+        background_scope(work).await
+    } else {
+        work.await
+    }
 }
 
 /// Force [`yield_enabled`] in tests (`None` restores the environment).

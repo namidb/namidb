@@ -10,7 +10,7 @@
 //! | `NAMIDB_LOOKUP_PROBE_FANOUT` | 16 | `1`: probe unique/equality sidecars and confirm candidates one at a time |
 //! | `NAMIDB_WARM_PUBLISHED` | on | `0`: what a flush or compaction publishes stays cold until a statement reads it |
 //! | `NAMIDB_WARM_PUBLISHED_POLL_MS` | 1000 | (n/a) |
-//! | `NAMIDB_WARM_TEXT_FIRST` | on | `0`: the open-time warm-up loads vector codes before full-text metadata |
+//! | `NAMIDB_WARM_TEXT_FIRST` | off (3.6 r3) | off: the open-time warm-up loads vector codes, then full-text metadata, then sidecar leaves (`1`: text metadata, sidecar leaves, then codes, 3.6.0-rc3) |
 //! | `NAMIDB_STORE_KEEPALIVE_SECS` | 20 | `0`: no keep-alive, idle object-store connections expire |
 //!
 //! See [`crate::store_keepalive`] for the keep-alive's other settings.
@@ -136,11 +136,19 @@ pub fn warm_published_poll() -> Duration {
     })
 }
 
-/// Whether the open-time warm-up loads full-text metadata before vector
-/// codes (`NAMIDB_WARM_TEXT_FIRST`).
+/// Whether the open-time warm-up loads full-text metadata (and the sidecar
+/// leaves) before vector codes (`NAMIDB_WARM_TEXT_FIRST=1`; off by default
+/// since 3.6 r3: the 3.5.5 order, codes first).
 pub fn warm_text_first() -> bool {
     static FIRST: OnceLock<bool> = OnceLock::new();
-    *FIRST.get_or_init(|| !env_off(env(WARM_TEXT_FIRST_ENV).as_deref()))
+    *FIRST.get_or_init(|| {
+        matches!(
+            env(WARM_TEXT_FIRST_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "on" | "yes")
+        )
+    })
 }
 
 /// Serialises tests that force the process-wide overrides above.

@@ -11959,15 +11959,17 @@ impl<'mt> Snapshot<'mt> {
         let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts, sidecars) =
             futures::try_join!(node_ssts, node_records, search, edges, sidecars)?;
         let metadata_elapsed = started.elapsed();
-        // Phase 2, the bulk tiers: every span waits for running statements
-        // first (bounded per span), one span at a time (see `crate::warm`).
+        // Phase 2, the bulk tiers (see `crate::warm`): by default four
+        // spans in flight with no waiting, as 3.5.5 (3.6 r3); with
+        // `NAMIDB_WARM_OPEN_YIELD=1` every span waits for running statements
+        // first (bounded per span), one span at a time.
         let warm_before = crate::warm::stats();
         let (vector_code_bytes, (text_meta_bytes, text_head_bytes)) =
-            crate::warm::background_scope(async {
-                // Full-text metadata first (`NAMIDB_WARM_TEXT_FIRST`, 3.6):
-                // every full-text statement reads it before its first
-                // posting, and it is far smaller than a vector base's codes,
-                // which used to delay it by the whole code warm-up.
+            crate::warm::open_bulk_scope(async {
+                // Full-text metadata first (`NAMIDB_WARM_TEXT_FIRST=1`,
+                // 3.6.0-rc3): every full-text statement reads it before its
+                // first posting, and it is far smaller than a vector base's
+                // codes, which delay it by the whole code warm-up.
                 #[cfg(feature = "text-index")]
                 let text_first = crate::cold_path::warm_text_first();
                 #[cfg(feature = "text-index")]
@@ -11976,9 +11978,30 @@ impl<'mt> Snapshot<'mt> {
                 } else {
                     None
                 };
-                // 3.6 c-cold: sidecar leaves before the (much larger)
-                // vector codes.
-                self.prefetch_node_sidecar_leaves(sidecars).await?;
+                // 3.6 r3 (ab2-01): by default the 3.5.5 order, vector codes
+                // then full-text metadata, then the 3.6 c-cold sidecar
+                // leaves. Text metadata and sidecar leaves first
+                // (`NAMIDB_WARM_TEXT_FIRST=1`, 3.6.0-rc3) held the codes
+                // back by ~190 MB on the gate store, so every vector search
+                // of the first 15-20 s after an open read its code blocks
+                // itself (95 MB, 2,348 requests for one cold filtered
+                // search), where 3.5.5 found them warmed.
+                #[cfg(feature = "text-index")]
+                let sidecars_early = text_first;
+                #[cfg(not(feature = "text-index"))]
+                let sidecars_early = false;
+                // The sidecar leaves always yield to statements (they run in
+                // `background_scope` even when the tiers above do not): no
+                // statement waits on them the way searches wait on codes and
+                // text metadata, and on the gate store their ~54 MB, fetched
+                // four spans at a time, competed with the first searches.
+                let sidecars = if sidecars_early {
+                    crate::warm::background_scope(self.prefetch_node_sidecar_leaves(sidecars))
+                        .await?;
+                    None
+                } else {
+                    Some(sidecars)
+                };
                 #[cfg(feature = "vector-index")]
                 let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
                 #[cfg(not(feature = "vector-index"))]
@@ -11990,6 +12013,10 @@ impl<'mt> Snapshot<'mt> {
                 };
                 #[cfg(not(feature = "text-index"))]
                 let text = (0, 0);
+                if let Some(sidecars) = sidecars {
+                    crate::warm::background_scope(self.prefetch_node_sidecar_leaves(sidecars))
+                        .await?;
+                }
                 Ok::<_, Error>((vector_code_bytes, text))
             })
             .await?;
