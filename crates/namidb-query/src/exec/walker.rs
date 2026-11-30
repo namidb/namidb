@@ -13367,16 +13367,21 @@ async fn try_index_search(
         let sized = (1.5 / membership.selectivity().max(f64::MIN_POSITIVE)).ceil();
         let floor = int8_pool;
         let applied_natively = !filter_groups.is_empty() && groups_native != Some(false);
-        // 3.6 r3 (ab2-01/03): where a member probe stands behind an
-        // under-filled round, the first round keeps 3.5.5's x8. Sizing
-        // assumes members spread like the selectivity, but members cluster
-        // near their own queries far more often (the x8 round then fills at
-        // 3.5.5's cost), and an x8 round that under-fills hands over to the
-        // member probe, which needs no sized round before it.
-        let probe_behind = member_probe_eligible && !vector_routes::member_probe_first();
+        // 3.6 r3 (ab2-01/03): where a member route (the 3.5.5 member scan,
+        // or the member probe in its place) stands behind an under-filled
+        // round, the first round keeps 3.5.5's x8. Sizing assumes members
+        // spread like the selectivity, but members cluster near their own
+        // queries far more often (the x8 round then fills at 3.5.5's
+        // cost), and an x8 round that under-fills hands over to the member
+        // route, which needs no sized round before it. With the member
+        // probe first (`NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1`) the sizing is
+        // 3.6.0-rc3's.
+        let member_route_behind = !vector_routes::member_probe_first()
+            && vector_member_routes_enabled()
+            && vector_member_scan_after_rounds() > 0;
         if sized > OVERFETCH_BASE as f64
             && !applied_natively
-            && !probe_behind
+            && !member_route_behind
             && vector_routes::enabled(Switch::BlindSizing)
         {
             // Nothing restricts the probe to eligible rows, so the x8 round
@@ -13430,19 +13435,23 @@ async fn try_index_search(
     // are provably every admitted persisted vector, and the route.
     #[allow(clippy::type_complexity)]
     let mut prepared_round: Option<(Vec<(NodeId, f32)>, bool, bool, Route)> = None;
-    // 3.6 r3 (ab2-03): by default the member probe is not the first round.
-    // The 3.5.5 first round (native groups or the diluted over-fetch, a
-    // probe of about the unfiltered width) runs first, and the member probe
-    // takes the place of the 3.5.5 member scan once that round under-fills.
+    // 3.6 r3 (ab2-03): by default the member probe does not run at all;
+    // the 3.5.5 route answers. The 3.5.5 first round (native groups or the
+    // diluted over-fetch, a probe of about the unfiltered width) runs
+    // first, and the 3.5.5 member scan follows a round that under-fills.
     // A dense member probe sees as many members as an unfiltered probe sees
-    // rows, so it reads `first_round_rows / selectivity` rows (every row for
-    // a filter of a few percent), always more than the first round; the
-    // member scan it replaces reads every row. So the probe never costs
-    // more than the 3.5.5 route it replaces, and a first round that fills
-    // `k` (members cluster near their own queries far more often than the
-    // selectivity predicts) answers at 3.5.5's cost.
-    // `NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1` probes members first (3.6.0-rc3).
-    let mut member_probe_deferred = member_probe_eligible;
+    // rows, so it reads about `first_round_rows / selectivity` rows: as a
+    // first round (3.6.0-rc3) it paid that even where the 3.5.5 first round
+    // fills `k` (members cluster near their own queries far more often than
+    // the selectivity predicts), and in the member scan's place it read as
+    // many rows as the scan (every row for a filter of a few percent) at a
+    // higher cost per row. The statistics at hand (member count,
+    // selectivity) cannot tell the rare base where it reads fewer rows.
+    // `NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1` probes members first (3.6.0-rc3);
+    // `NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1` lets the member probe take the
+    // member scan's place (see `vector_routes::member_probe_deferred`).
+    let mut member_probe_deferred =
+        member_probe_eligible && vector_routes::member_probe_deferred();
     // Whether the member probe took the first round's place (probe-first).
     let mut member_probe_was_first = false;
     if member_probe_eligible && vector_routes::member_probe_first() {

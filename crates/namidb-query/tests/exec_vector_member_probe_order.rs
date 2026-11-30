@@ -1,18 +1,21 @@
-//! 3.6 r3 (ab2-03): the member probe runs only after the 3.5.5 first round
-//! under-filled, in the place of the 3.5.5 member scan.
+//! 3.6 r3 (ab2-03): a filter with a known member set takes the 3.5.5 route
+//! by default (the x8 first round, then the member scan after an
+//! under-filled one); the member probe runs only behind its knobs.
 //!
 //! A dense member probe sees as many members as an unfiltered probe sees
 //! rows, so for a filter admitting a few percent of the label it reads every
 //! row, while the 3.5.5 first round reads about the unfiltered width and
 //! fills `k` whenever the members sit near the query. These tests count the
 //! rows the vector index scores (`vector_telemetry::counters().probed_rows`)
-//! and check that:
+//! and the routes, and check that:
 //!
 //! - when the members cluster near the query, the default scores far fewer
 //!   rows than the member probe as the first round (3.6.0-rc3) and no more
-//!   than the 3.5.5 paths;
-//! - when they do not, the default never scores more rows than the 3.5.5
-//!   paths (first round plus member scan);
+//!   than the 3.5.5 paths, in one round;
+//! - when they do not, the default answers with the 3.5.5 member scan, no
+//!   member probe, and no more rows than the 3.5.5 paths;
+//! - with `NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1` the member probe takes
+//!   the member scan's place;
 //! - every mode returns the exact top-`k` of the members.
 //!
 //! This file holds one test so the process-wide counters are its own.
@@ -33,10 +36,14 @@ use object_store::memory::InMemory;
 
 const LABEL: &str = "Doc";
 const DIM: usize = 16;
-const DOCS: usize = 24_000;
-/// Small leaves, so the 128-leaf floor of a probe is a few thousand rows
-/// of the 24k and a dense member probe of a 1-in-12 filter reads them all.
-const PAGE_ROWS: &str = "32";
+/// A 1-in-12 filter admits ~5,000 nodes, above the 4,096-node cap under
+/// which an under-filled round scores the members flat (the same in 3.5.5),
+/// so the member routes are what answers it.
+const DOCS: usize = 60_000;
+/// Leaves of 80 rows: the 128-leaf floor of a probe is ~10k rows of the 60k
+/// (the 3.5.5 first round finds the exact top `k` of clustered members),
+/// and a dense member probe of a 1-in-12 filter reads them all.
+const PAGE_ROWS: &str = "80";
 
 fn schema() -> Schema {
     SchemaBuilder::new()
@@ -160,6 +167,9 @@ enum Mode {
     Default,
     /// 3.6.0-rc3: `NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1`.
     ProbeFirst,
+    /// `NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1`: the member probe in the
+    /// member scan's place.
+    Deferred,
     /// Every 3.6 switch off: the 3.5.5 paths.
     Legacy,
 }
@@ -180,19 +190,21 @@ async fn measured(
         routes::ALL_ON
     }));
     routes::set_member_probe_first_for_tests(Some(mode == Mode::ProbeFirst));
+    routes::set_member_probe_deferred_for_tests(Some(mode == Mode::Deferred));
     let rows_before = namidb_storage::vector_telemetry::counters().probed_rows;
     let before = routes::thread_counts();
     let got = run(snapshot, cypher, params).await;
     let took = routes::thread_counts().since(&before);
     let rows = namidb_storage::vector_telemetry::counters().probed_rows - rows_before;
     routes::set_member_probe_first_for_tests(None);
+    routes::set_member_probe_deferred_for_tests(None);
     routes::set_switches_for_tests(None);
     assert_same(&format!("{context} ({mode:?})"), &got, want);
     (rows, took)
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn member_probe_runs_only_after_an_underfilled_first_round() {
+async fn filtered_search_takes_the_3_5_5_member_route_by_default() {
     // Read by every index build of this process (this binary's only test).
     std::env::set_var("NAMIDB_VECTOR_PAGE_ROWS", PAGE_ROWS);
     let mut rng = Rng(36_303);
@@ -290,9 +302,10 @@ async fn member_probe_runs_only_after_an_underfilled_first_round() {
     );
 
     // Members spread over the corpus: the first round under-fills and the
-    // member probe answers in the place of the member scan.
-    let mut spread = (0u64, 0u64, 0u64, 0u64);
-    for k in [10, 40] {
+    // 3.5.5 member scan answers (the member probe only behind its knob).
+    let mut spread = (0u64, 0u64, 0u64);
+    // k / 12 members among an x8 round's hits: under-filled at these k.
+    for k in [30, 40] {
         let centre = rng.below(8);
         let query = rng.around(centre);
         let mut params = Params::new();
@@ -303,29 +316,36 @@ async fn member_probe_runs_only_after_an_underfilled_first_round() {
         let deferred_before = routes::thread_member_probes_deferred();
         let (default_rows, took) =
             measured(&snapshot, &cypher, &params, &want, Mode::Default, &context).await;
-        spread.3 += routes::thread_member_probes_deferred() - deferred_before;
-        assert_eq!(took.route(Route::MemberScan), 0, "{context}: {took:?}");
-        let (first_rows, _) =
-            measured(&snapshot, &cypher, &params, &want, Mode::ProbeFirst, &context).await;
-        let (legacy_rows, _) =
+        assert_eq!(took.route(Route::MemberProbe), 0, "{context}: {took:?}");
+        assert_eq!(took.route(Route::MemberScan), 1, "{context}: {took:?}");
+        assert_eq!(
+            routes::thread_member_probes_deferred(),
+            deferred_before,
+            "{context}: the default never defers to the member probe"
+        );
+        let (legacy_rows, took_legacy) =
             measured(&snapshot, &cypher, &params, &want, Mode::Legacy, &context).await;
+        assert_eq!(took_legacy.route(Route::MemberScan), 1, "{context}: {took_legacy:?}");
+        let deferred_before = routes::thread_member_probes_deferred();
+        let (deferred_rows, took) =
+            measured(&snapshot, &cypher, &params, &want, Mode::Deferred, &context).await;
+        assert_eq!(
+            routes::thread_member_probes_deferred() - deferred_before,
+            1,
+            "{context}: an under-filled first round hands over to the member probe: {took:?}"
+        );
+        assert_eq!(took.route(Route::MemberScan), 0, "{context}: {took:?}");
         spread.0 += default_rows;
-        spread.1 += first_rows;
-        spread.2 += legacy_rows;
+        spread.1 += legacy_rows;
+        spread.2 += deferred_rows;
     }
-    let (default_rows, first_rows, legacy_rows, deferred) = spread;
-    assert!(
-        deferred >= 1,
-        "an under-filled first round hands over to the member probe"
-    );
+    let (default_rows, legacy_rows, deferred_rows) = spread;
     assert!(
         default_rows <= legacy_rows,
         "never more rows than 3.5.5 (first round + member scan): \
          default {default_rows}, 3.5.5 {legacy_rows}"
     );
-    assert!(
-        default_rows <= first_rows + legacy_rows,
-        "bounded by one first round more than the member probe: \
-         default {default_rows}, probe first {first_rows}"
+    eprintln!(
+        "spread: default {default_rows} rows, 3.5.5 {legacy_rows}, deferred probe {deferred_rows}"
     );
 }
