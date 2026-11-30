@@ -50,6 +50,7 @@ pub mod read;
 pub mod reader;
 pub mod recovery;
 pub mod rel_index;
+pub mod replica_liveness; // 3.6 gate r3 (v3-F2)
 pub mod replica_store; // 3.6 c-replica
 pub mod restore_point;
 pub mod route_telemetry;
