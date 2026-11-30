@@ -10,8 +10,7 @@
 //! | `NAMIDB_LOOKUP_PROBE_FANOUT` | 16 | `1`: probe unique/equality sidecars and confirm candidates one at a time |
 //! | `NAMIDB_WARM_PUBLISHED` | on | `0`: what a flush or compaction publishes stays cold until a statement reads it |
 //! | `NAMIDB_WARM_PUBLISHED_POLL_MS` | 1000 | (n/a) |
-//! | `NAMIDB_WARM_TEXT_FIRST` | off (3.6 r3) | off: the open-time warm-up loads sidecar leaves, then vector codes, then full-text metadata (`1`: text metadata, sidecar leaves, then codes, 3.6.0-rc3) |
-//! | `NAMIDB_WARM_SIDECARS_LAST` | off (3.6 r3) | `1`: sidecar leaves after the codes and text metadata, yielding to statements |
+//! | `NAMIDB_WARM_TEXT_FIRST` | off (3.6 r3) | off: the open-time warm-up loads vector codes, then full-text metadata, then sidecar leaves (`1`: text metadata, sidecar leaves, then codes, 3.6.0-rc3) |
 //! | `NAMIDB_STORE_KEEPALIVE_SECS` | 20 | `0`: no keep-alive, idle object-store connections expire |
 //!
 //! See [`crate::store_keepalive`] for the keep-alive's other settings.
@@ -32,8 +31,6 @@ pub const WARM_PUBLISHED_ENV: &str = "NAMIDB_WARM_PUBLISHED";
 pub const WARM_PUBLISHED_POLL_ENV: &str = "NAMIDB_WARM_PUBLISHED_POLL_MS";
 /// Env knob for [`warm_text_first`].
 pub const WARM_TEXT_FIRST_ENV: &str = "NAMIDB_WARM_TEXT_FIRST";
-/// Env knob for [`warm_sidecars_last`].
-pub const WARM_SIDECARS_LAST_ENV: &str = "NAMIDB_WARM_SIDECARS_LAST";
 
 /// Default sidecar probes / candidate confirmations in flight per lookup.
 pub const DEFAULT_LOOKUP_PROBE_FANOUT: usize = 16;
@@ -147,27 +144,6 @@ pub fn warm_text_first() -> bool {
     *FIRST.get_or_init(|| {
         matches!(
             env(WARM_TEXT_FIRST_ENV)
-                .map(|value| value.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("1" | "true" | "on" | "yes")
-        )
-    })
-}
-
-/// Whether the open-time warm-up loads the sidecar leaves last, after the
-/// vector codes and full-text metadata, yielding to statements
-/// (`NAMIDB_WARM_SIDECARS_LAST=1`). Off by default (3.6 r3): leaves first.
-/// The RAM range cache is full after an open of a large store (548 MB on
-/// the gate store's 6 GiB engine), so whatever is warmed first is evicted
-/// first; leaves warmed after the codes evicted code blocks the first
-/// filtered searches then fetched again (1,143 range fetches for a cold
-/// range-filtered vector search where 3.5.5, which warms no leaves, needed
-/// 674, and leaves first needed 626-630).
-pub fn warm_sidecars_last() -> bool {
-    static LAST: OnceLock<bool> = OnceLock::new();
-    *LAST.get_or_init(|| {
-        matches!(
-            env(WARM_SIDECARS_LAST_ENV)
                 .map(|value| value.trim().to_ascii_lowercase())
                 .as_deref(),
             Some("1" | "true" | "on" | "yes")
