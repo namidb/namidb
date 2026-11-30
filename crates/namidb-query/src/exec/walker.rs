@@ -13045,6 +13045,46 @@ impl VectorTopK {
     }
 }
 
+/// One member-probe round of [`try_index_search`]: probe like an
+/// unfiltered search of `search_k`, offering only the rows `admit` accepts.
+/// Every hit is a member (no dilution, no post-filter), and fresh writes are
+/// scored from the delta, so their persisted versions never take a slot.
+/// Native `groups` still prune pages. Returns the hits, whether every page
+/// was probed, and whether they are provably every admitted persisted
+/// vector; `None` when the index cannot run it (the caller's rounds answer).
+#[cfg(feature = "vector-index")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+async fn member_probe_round(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    qv: &[f32],
+    search_k: usize,
+    ef_search: Option<usize>,
+    groups: &[(String, Vec<CoreValue>)],
+    admit: &(dyn Fn(&NodeId) -> bool + Send + Sync),
+) -> Result<Option<(Vec<(NodeId, f32)>, bool, bool)>, ExecError> {
+    let ef = match ef_search {
+        Some(e) => e.max(search_k),
+        None => search_k.max(64),
+    };
+    crate::exec::vector_routes::record_index_fetch(search_k);
+    let Some(namidb_storage::VectorFilterSearch::Applied {
+        hits,
+        eligible_count,
+        ..
+    }) = snapshot
+        .try_vector_search_where(index_name, qv, search_k, ef, groups, Some(admit), false)
+        .await?
+    else {
+        return Ok(None);
+    };
+    // A finite eligible count means every page was probed.
+    let all_probed = eligible_count != usize::MAX;
+    let complete = all_probed
+        && (eligible_count == 0 || (eligible_count <= search_k && hits.len() == eligible_count));
+    Ok(Some((hits, all_probed, complete)))
+}
+
 /// RFC-030 (`vector-index`): serve a `VectorSearch` from the Vamana index when
 /// one is registered for `(label, property, metric)`. Returns `Ok(None)` when
 /// no index applies (no label, euclidean metric, or no descriptor) so the
@@ -13308,6 +13348,17 @@ async fn try_index_search(
     let index_decides_filter = !filter_groups.is_empty()
         && groups_native != Some(false)
         && !source_filter.is_some_and(|filter| filter_has_residual(filter, alias, params));
+    // Whether a member probe may answer this filter at all.
+    let member_probe_eligible = membership.as_ref().is_some_and(|membership| {
+        widen
+            && !index_decides_filter
+            && vector_routes::enabled(Switch::MemberProbe)
+            && vector_member_routes_enabled()
+            // A broad filter fills `k` on the diluted round, which reads no
+            // id blocks: probing its members only costs more.
+            && (membership.selectivity() < vector_routes::member_probe_max_selectivity()
+                || vector_routes::member_probe_max_selectivity() >= 1.0)
+    });
     let mut max_rounds = if widen { MAX_WIDEN_ROUNDS } else { 1 };
     let mut mult = if let Some(membership) = membership.as_ref().filter(|_| widen) {
         // A known selectivity sizes the first round (`k / selectivity`, half
@@ -13316,8 +13367,16 @@ async fn try_index_search(
         let sized = (1.5 / membership.selectivity().max(f64::MIN_POSITIVE)).ceil();
         let floor = int8_pool;
         let applied_natively = !filter_groups.is_empty() && groups_native != Some(false);
+        // 3.6 r3 (ab2-01/03): where a member probe stands behind an
+        // under-filled round, the first round keeps 3.5.5's x8. Sizing
+        // assumes members spread like the selectivity, but members cluster
+        // near their own queries far more often (the x8 round then fills at
+        // 3.5.5's cost), and an x8 round that under-fills hands over to the
+        // member probe, which needs no sized round before it.
+        let probe_behind = member_probe_eligible && !vector_routes::member_probe_first();
         if sized > OVERFETCH_BASE as f64
             && !applied_natively
+            && !probe_behind
             && vector_routes::enabled(Switch::BlindSizing)
         {
             // Nothing restricts the probe to eligible rows, so the x8 round
@@ -13371,49 +13430,46 @@ async fn try_index_search(
     // are provably every admitted persisted vector, and the route.
     #[allow(clippy::type_complexity)]
     let mut prepared_round: Option<(Vec<(NodeId, f32)>, bool, bool, Route)> = None;
-    if let Some(membership) = membership.as_ref().filter(|membership| {
-        widen
-            && !index_decides_filter
-            && vector_routes::enabled(Switch::MemberProbe)
-            && vector_member_routes_enabled()
-            // A broad filter fills `k` on the diluted round, which reads no
-            // id blocks: probing its members only costs more.
-            && (membership.selectivity() < vector_routes::member_probe_max_selectivity()
-                || vector_routes::member_probe_max_selectivity() >= 1.0)
-    }) {
-        // Probe like an unfiltered search of `k`, offering only members:
-        // every hit is a member (no dilution, no post-filter), and fresh
-        // writes are scored from the delta, so their persisted versions
-        // never take a slot. Native groups still prune pages.
-        let search_k = k.saturating_mul(int8_pool);
-        let ef = match ef_search {
-            Some(e) => e.max(search_k),
-            None => search_k.max(64),
-        };
-        vector_routes::record_index_fetch(search_k);
-        let groups = if groups_native == Some(true) {
-            filter_groups
-        } else {
-            &[][..]
-        };
-        let admit = |id: &NodeId| membership.contains(id) && !delta_contains(id);
-        note.rounds += 1;
-        if let Some(namidb_storage::VectorFilterSearch::Applied {
-            hits,
-            eligible_count,
-            ..
-        }) = snapshot
-            .try_vector_search_where(&index_name, &qv, search_k, ef, groups, Some(&admit), false)
+    // 3.6 r3 (ab2-03): by default the member probe is not the first round.
+    // The 3.5.5 first round (native groups or the diluted over-fetch, a
+    // probe of about the unfiltered width) runs first, and the member probe
+    // takes the place of the 3.5.5 member scan once that round under-fills.
+    // A dense member probe sees as many members as an unfiltered probe sees
+    // rows, so it reads `first_round_rows / selectivity` rows (every row for
+    // a filter of a few percent), always more than the first round; the
+    // member scan it replaces reads every row. So the probe never costs
+    // more than the 3.5.5 route it replaces, and a first round that fills
+    // `k` (members cluster near their own queries far more often than the
+    // selectivity predicts) answers at 3.5.5's cost.
+    // `NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1` probes members first (3.6.0-rc3).
+    let mut member_probe_deferred = member_probe_eligible;
+    // Whether the member probe took the first round's place (probe-first).
+    let mut member_probe_was_first = false;
+    if member_probe_eligible && vector_routes::member_probe_first() {
+        member_probe_deferred = false;
+        if let Some(membership) = membership.as_ref() {
+            let admit = |id: &NodeId| membership.contains(id) && !delta_contains(id);
+            note.rounds += 1;
+            if let Some((hits, all_probed, complete)) = member_probe_round(
+                snapshot,
+                &index_name,
+                &qv,
+                k.saturating_mul(int8_pool),
+                ef_search,
+                if groups_native == Some(true) {
+                    filter_groups
+                } else {
+                    &[][..]
+                },
+                &admit,
+            )
             .await?
-        {
-            // A finite eligible count means every page was probed.
-            let all_probed = eligible_count != usize::MAX;
-            let complete = all_probed
-                && (eligible_count == 0
-                    || (eligible_count <= search_k && hits.len() == eligible_count));
-            prepared_round = Some((hits, all_probed, complete, Route::MemberProbe));
+            {
+                prepared_round = Some((hits, all_probed, complete, Route::MemberProbe));
+                member_probe_was_first = true;
+            }
+            // `Unsupported` / unavailable: the rounds below answer as before.
         }
-        // `Unsupported` / unavailable: the rounds below answer as before.
     }
     let mut capped_eligibility_resolved = false;
     let mut capped_eligibility: Option<BTreeSet<NodeId>> = None;
@@ -13842,6 +13898,40 @@ async fn try_index_search(
         // of widening towards the exact scan of every node.
         underfilled_rounds += 1;
         let scan_after = vector_member_scan_after_rounds();
+        // 3.6 r3 (ab2-03): a deferred member probe answers where the member
+        // scan would (see `member_probe_deferred`); a probe that under-fills
+        // still gets the member scan below on its own round.
+        if member_probe_deferred
+            && !member_scanned
+            && scan_after > 0
+            && underfilled_rounds >= scan_after
+            && round_route != Route::MemberProbe
+        {
+            member_probe_deferred = false;
+            if let Some(membership) = membership.as_ref() {
+                vector_routes::record_member_probe_deferred();
+                let admit = |id: &NodeId| membership.contains(id) && !delta_contains(id);
+                note.rounds += 1;
+                if let Some((hits, all_probed, complete)) = member_probe_round(
+                    snapshot,
+                    &index_name,
+                    &qv,
+                    k.saturating_mul(int8_pool),
+                    ef_search,
+                    if groups_native == Some(true) {
+                        filter_groups
+                    } else {
+                        &[][..]
+                    },
+                    &admit,
+                )
+                .await?
+                {
+                    prepared_round = Some((hits, all_probed, complete, Route::MemberProbe));
+                    continue;
+                }
+            }
+        }
         if !member_scanned && scan_after > 0 && underfilled_rounds >= scan_after {
             if let Some(membership) = membership.as_ref() {
                 member_scanned = true;
@@ -13861,8 +13951,10 @@ async fn try_index_search(
             }
         }
         // An under-filled member probe used none of the widening rounds:
-        // the first (sized) round still runs at its own width.
-        if round_route == Route::MemberProbe {
+        // the first (sized) round still runs at its own width. A deferred
+        // probe ran after that round, so the rounds widen as before.
+        if round_route == Route::MemberProbe && member_probe_was_first {
+            member_probe_was_first = false;
             continue;
         }
         mult = mult.saturating_mul(WIDEN_GROWTH);

@@ -299,11 +299,42 @@ async fn assert_parity(
             let cypher = search(filter, k);
             let want = exact(model, keep, &query, k);
 
+            // 3.6 r3 default: the member probe only after an under-filled
+            // first round (in the place of the member scan).
             routes::set_switches_for_tests(Some(routes::ALL_ON));
+            let before = routes::thread_counts();
+            let deferred_before = routes::thread_member_probes_deferred();
+            let got = run(snapshot, &cypher, &params).await;
+            let took = routes::thread_counts().since(&before);
+            let deferred = routes::thread_member_probes_deferred() - deferred_before;
+            assert_same(&format!("{context}: {filter} k={k} (3.6)"), &got, &want);
+            if check_routes && route == Route::MemberProbe {
+                // Either the first round filled `k` (one probe, no member
+                // probe), or the member probe answered as the second.
+                if took.route(Route::MemberProbe) == 1 {
+                    assert_eq!(deferred, 1, "{context}: {filter} k={k}: {took:?}");
+                    assert_eq!(took.rounds, 2, "{context}: {filter} k={k}: {took:?}");
+                } else {
+                    assert_eq!(deferred, 0, "{context}: {filter} k={k}: {took:?}");
+                    assert_eq!(took.rounds, 1, "{context}: {filter} k={k}: {took:?}");
+                }
+            } else if check_routes {
+                assert_eq!(
+                    took.route(route),
+                    1,
+                    "{context}: {filter} k={k}: expected route {route:?}, got {took:?}"
+                );
+                assert_eq!(deferred, 0, "{context}: {filter} k={k}: {took:?}");
+            }
+
+            // 3.6.0-rc3: the member probe as the first round.
+            routes::set_switches_for_tests(Some(routes::ALL_ON));
+            routes::set_member_probe_first_for_tests(Some(true));
             let before = routes::thread_counts();
             let got = run(snapshot, &cypher, &params).await;
             let took = routes::thread_counts().since(&before);
-            assert_same(&format!("{context}: {filter} k={k} (3.6)"), &got, &want);
+            routes::set_member_probe_first_for_tests(None);
+            assert_same(&format!("{context}: {filter} k={k} (probe first)"), &got, &want);
             if check_routes {
                 assert_eq!(
                     took.route(route),

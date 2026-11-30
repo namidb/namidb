@@ -211,6 +211,52 @@ pub fn member_probe_max_selectivity() -> f64 {
     })
 }
 
+/// 3.6 r3 (ab2-03): whether an eligible member probe runs as the first
+/// round (`NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1`, 3.6.0-rc3) instead of in the
+/// place of the 3.5.5 member scan, after the 3.5.5 first round under-filled
+/// (the default).
+pub fn member_probe_first() -> bool {
+    if let Some(first) = MEMBER_PROBE_FIRST_TEST.with(Cell::get) {
+        return first;
+    }
+    static FIRST: OnceLock<bool> = OnceLock::new();
+    *FIRST.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_MEMBER_PROBE_FIRST")
+            .map(|raw| matches!(raw.trim(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+thread_local! {
+    static MEMBER_PROBE_FIRST_TEST: Cell<Option<bool>> = const { Cell::new(None) };
+    static THREAD_MEMBER_PROBES_DEFERRED: Cell<u64> = const { Cell::new(0) };
+}
+
+static MEMBER_PROBES_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Force [`member_probe_first`] on the CURRENT thread (`None` restores the
+/// environment). For differential tests on a current-thread runtime.
+pub fn set_member_probe_first_for_tests(first: Option<bool>) {
+    MEMBER_PROBE_FIRST_TEST.with(|cell| cell.set(first));
+}
+
+/// A member probe ran after an under-filled first round (in the place of
+/// the member scan).
+pub(crate) fn record_member_probe_deferred() {
+    MEMBER_PROBES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    THREAD_MEMBER_PROBES_DEFERRED.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+/// Member probes run after an under-filled first round, process-wide.
+pub fn member_probes_deferred_total() -> u64 {
+    MEMBER_PROBES_DEFERRED.load(Ordering::Relaxed)
+}
+
+/// Member probes run after an under-filled first round on this thread.
+pub fn thread_member_probes_deferred() -> u64 {
+    THREAD_MEMBER_PROBES_DEFERRED.with(Cell::get)
+}
+
 /// The route that answered one filtered vector search (or the dense leg of
 /// a filtered hybrid search).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
