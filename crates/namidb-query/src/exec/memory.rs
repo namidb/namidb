@@ -1009,6 +1009,38 @@ impl GrowthMeter {
         self.add(fresh.saturating_add(buffer))
     }
 
+    /// [`Self::observe`] for a producer that consumes its input as it goes
+    /// (3.6 gate 3, FIELD2-6): `credit` holds the bytes of input rows it has
+    /// already dropped, which are still charged on the budget. They offset
+    /// the new rows before the check, so a row moved from the input to the
+    /// output (a `collect()` list carried by `WITH`) is not counted twice;
+    /// what offsets them is taken from `credit`, the rest stays for later
+    /// rows. Only row bytes are credited, never the output buffer.
+    pub(crate) fn observe_credited(
+        &mut self,
+        rows: &Vec<Row>,
+        credit: &mut usize,
+    ) -> Result<(), ExecError> {
+        if !self.active {
+            return Ok(());
+        }
+        if rows.len() < self.upto {
+            self.upto = 0;
+        }
+        let fresh: usize = rows[self.upto..]
+            .iter()
+            .map(estimate_row_bytes)
+            .fold(0usize, usize::saturating_add);
+        self.upto = rows.len();
+        let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
+        self.bytes = self.bytes.saturating_sub(self.buffer);
+        self.checked = self.checked.min(self.bytes);
+        self.buffer = buffer;
+        let offset = fresh.min(*credit);
+        *credit -= offset;
+        self.add((fresh - offset).saturating_add(buffer))
+    }
+
     /// Account `bytes` of operator state.
     #[inline]
     pub(crate) fn add(&mut self, bytes: usize) -> Result<(), ExecError> {
