@@ -1039,6 +1039,8 @@ impl TextIndexDescriptor {
 }
 
 /// JSON serde helper: `[u8; 16]` ↔ base64-standard string.
+mod head_resolve;
+
 mod serde_key16 {
     use base64::Engine as _;
     use serde::de::Error as _;
@@ -1818,12 +1820,14 @@ impl ManifestStore {
                     // raising a plain CAS loss, reload to discover whether
                     // the namespace has actually advanced past our epoch —
                     // in that case we are fenced and the caller must drop
-                    // this writer state, not retry.
-                    let reloaded = self.load_current().await?;
-                    if reloaded.manifest.epoch > fence.epoch {
+                    // this writer state, not retry. 3.6 r3: the head is
+                    // found from the base and the advisory, not by a LIST of
+                    // the pointer family (see `head_resolve`).
+                    let head = self.resolve_head_pointer(&base.pointer).await?;
+                    if head.epoch > fence.epoch {
                         return Err(Error::Fenced {
                             mine: fence.epoch.as_u64(),
-                            current: reloaded.manifest.epoch.as_u64(),
+                            current: head.epoch.as_u64(),
                         });
                     }
                     return Err(Error::ManifestCommitCas {
@@ -1933,22 +1937,23 @@ impl ManifestStore {
                 // Another writer already published this version's pointer.
                 // Reload to surface the actual state. Same fence/CAS split as
                 // the body branch in `put_body`: an advanced epoch means we
-                // are fenced and must drop this writer, not retry.
-                let reloaded = self.load_current().await?;
-                if reloaded.manifest.epoch > fence.epoch {
+                // are fenced and must drop this writer, not retry. 3.6 r3:
+                // no LIST of the pointer family (see `head_resolve`).
+                let head = self.resolve_head_pointer(&base.pointer).await?;
+                if head.epoch > fence.epoch {
                     return Err(Error::Fenced {
                         mine: fence.epoch.as_u64(),
-                        current: reloaded.manifest.epoch.as_u64(),
+                        current: head.epoch.as_u64(),
                     });
                 }
                 warn!(
                     expected = base.pointer.version,
-                    found = reloaded.pointer.version,
+                    found = head.version,
                     "manifest pointer create lost (version already published)"
                 );
                 return Err(Error::ManifestCommitCas {
                     expected: base.pointer.version,
-                    found: reloaded.pointer.version,
+                    found: head.version,
                 });
             }
             Err(other) => return Err(other),
@@ -2060,10 +2065,15 @@ impl ManifestStore {
         let mut stalled_rounds = 0usize;
         let mut repair_passes = 0usize;
         let mut last_version: Option<u64> = None;
+        // 3.6 r3: the base of the previous round. A round that must reload
+        // resolves the head from it (and the advisory) instead of listing
+        // the pointer family, whose size grows with restore-point retention.
+        let mut previous: Option<LoadedManifest> = None;
         loop {
-            let base = match loaded.take() {
-                Some(base) => base,
-                None => self.load_current().await?,
+            let base = match (loaded.take(), previous.take()) {
+                (Some(base), _) => base,
+                (None, Some(previous)) => self.load_current_after(&previous).await?,
+                (None, None) => self.load_current().await?,
             };
             if let Some(mine) = mine {
                 if base.manifest.epoch > mine {
@@ -2097,7 +2107,7 @@ impl ManifestStore {
                 // at this epoch and version, so adopt it; a peer's claim at
                 // the same epoch stays a fence.
                 Err(Error::Fenced { current, .. }) if current == fence.epoch.as_u64() => {
-                    match self.own_claim_landed(&fence, claim_version).await? {
+                    match self.own_claim_landed(&base, &fence, claim_version).await? {
                         Some(claimed) => return Ok((claimed, fence)),
                         None => {
                             return Err(Error::Fenced {
@@ -2136,6 +2146,7 @@ impl ManifestStore {
                                 // family; anything else reloads.
                                 loaded = self.repair_stalled_commit(&base).await?;
                                 stalled_rounds = 0;
+                                previous = Some(base);
                                 continue;
                             }
                             tokio::time::sleep(CLAIM_STALL_GRACE).await;
@@ -2165,6 +2176,7 @@ impl ManifestStore {
                         last_version = Some(base.pointer.version);
                         stalled_rounds = 0;
                     }
+                    previous = Some(base);
                     continue;
                 }
                 Err(other) => return Err(other),
@@ -2176,10 +2188,12 @@ impl ManifestStore {
     /// `version` (same writer id and epoch), i.e. that claim landed.
     async fn own_claim_landed(
         &self,
+        base: &LoadedManifest,
         fence: &WriterFence,
         version: u64,
     ) -> Result<Option<LoadedManifest>> {
-        let current = self.load_current().await?;
+        // 3.6 r3: resolved from the claim's base, not by a LIST.
+        let current = self.load_current_after(base).await?;
         let ours = current.manifest.version == version
             && current.manifest.epoch == fence.epoch
             && current.manifest.writer_id == fence.writer_id;
