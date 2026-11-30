@@ -847,9 +847,10 @@ impl WriterSession {
             }
             let next_body = paths.manifest_version(loaded.pointer.version.saturating_add(1));
             match store.head(&next_body).await {
-                Ok(_) => Ok(true),
+                Ok(_) => Ok::<bool, Error>(true),
                 Err(object_store::Error::NotFound { .. }) => Ok(false),
-                Err(error) => Err(Error::ObjectStore(error)),
+                // Unknown: claim inline, which is always safe.
+                Err(_) => Ok(true),
             }
         };
         let (recovered, orphan) = futures::join!(

@@ -2966,8 +2966,13 @@ impl<'mt> Snapshot<'mt> {
         // declines as before.
         let transactional_ids =
             if probe_is_numeric(value) && self.transactional_property_index.is_some() {
-                let Some(variants) =
-                    transactional_numeric_probe_enabled().then(|| numeric_probe_variants(value))
+                // A concurrent-write fork never populates the map (that
+                // refuses the fork); it keeps the scan it always took.
+                let in_fork = self
+                    .transactional_property_index
+                    .is_some_and(|index| index.is_fork());
+                let Some(variants) = (transactional_numeric_probe_enabled() && !in_fork)
+                    .then(|| numeric_probe_variants(value))
                 else {
                     crate::route_telemetry::record_property(false);
                     return Ok(IndexedPropertyLookup::Unavailable);
