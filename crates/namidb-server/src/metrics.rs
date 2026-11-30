@@ -1414,6 +1414,7 @@ impl Metrics {
         render_procedure_writes(&mut out);
         // 3.6 c-replica
         crate::replica::render_metrics(&mut out);
+        crate::replica_answer::render_metrics(&mut out);
         // 3.6 c-write
         render_c_write(&mut out);
         out
