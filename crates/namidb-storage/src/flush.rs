@@ -955,6 +955,47 @@ pub(crate) fn union_indexed_props(schema: &Schema) -> LabelDef {
     }
 }
 
+/// 3.6 gate r3 (stress-r2-2): property names whose shared synthetic
+/// definition ([`union_indexed_props`]) is a String/Bool declaration while
+/// another label declares the same name numeric. The node SST's equality
+/// sidecar for such a name also harvests the numeric values, so it can
+/// advertise `numeric_complete` and an integer key of the numeric label is
+/// answered from the index (a unique point seed, a write lookup) instead of
+/// declining to a label scan.
+///
+/// The widened sidecar is a strict superset of the String one: every reader
+/// that walks it as String keys (the ordered prefix route, in 3.5.5 too)
+/// confirms each candidate's current value as a String, so a numeric key is
+/// only an extra candidate there, and an equality probe confirms every
+/// candidate with Cypher equality. `NAMIDB_EQUALITY_SHARED_NUMERIC=0` keeps
+/// the String-only harvest.
+pub(crate) fn shadowed_numeric_names(schema: &Schema) -> std::collections::BTreeSet<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_EQUALITY_SHARED_NUMERIC"));
+    let mut out = std::collections::BTreeSet::new();
+    if !on {
+        return out;
+    }
+    let union = union_indexed_props(schema);
+    for winner in &union.properties {
+        if numeric_data_type(&winner.data_type) || winner.type_pending {
+            continue;
+        }
+        let declared_numeric = schema.labels.values().any(|label| {
+            label.properties.iter().any(|p| {
+                p.name == winner.name
+                    && (p.indexed || p.unique)
+                    && !p.type_pending
+                    && numeric_data_type(&p.data_type)
+            })
+        });
+        if declared_numeric {
+            out.insert(winner.name.clone());
+        }
+    }
+    out
+}
+
 // ── Node SST building ──────────────────────────────────────────────────
 
 /// Rows buffered per `RecordBatch` handed to the underlying
@@ -1321,7 +1362,15 @@ fn prepare_node_pending(
         prepare_unique_property_sidecars(paths, level.as_u32(), &id, "", label_def, rows)?;
     let mut index_sidecars: Vec<(Path, SidecarPayload)> = index_sidecars;
     let (equality_property_indices, equality_sidecars) =
-        prepare_equality_property_sidecars(paths, level.as_u32(), &id, "", label_def, rows)?;
+        prepare_equality_property_sidecars(
+            paths,
+            level.as_u32(),
+            &id,
+            "",
+            label_def,
+            rows,
+            &shadowed_numeric_names(schema),
+        )?;
     index_sidecars.extend(equality_sidecars);
     // Composite (tuple) sidecars, one per declared composite index. Same
     // stream, same coverage-marker rule.
@@ -2170,8 +2219,9 @@ pub(crate) fn prepare_equality_property_sidecars(
     label: &str,
     label_def: &LabelDef,
     rows: &[NodeRow],
+    shared_numeric: &std::collections::BTreeSet<String>,
 ) -> Result<EqualityPropertySidecars> {
-    let mut collector = EqualitySidecarCollector::new(label_def)?;
+    let mut collector = EqualitySidecarCollector::new(label_def)?.harvest_numeric_for(shared_numeric);
     for row in rows {
         if let MemOp::Upsert(payload) = &row.op {
             let rec = NodeWriteRecord::decode(payload)?;
@@ -2255,6 +2305,18 @@ impl EqualitySidecarCollector {
             properties,
             sorter: crate::sst::external_pairs::ExternalPairSorter::from_env()?,
         })
+    }
+
+    /// 3.6 gate r3 (stress-r2-2): also harvest numeric values (and so
+    /// advertise `numeric_complete`) for `names`; see
+    /// [`shadowed_numeric_names`].
+    pub(crate) fn harvest_numeric_for(mut self, names: &std::collections::BTreeSet<String>) -> Self {
+        for property in &mut self.properties {
+            if names.contains(&property.name) {
+                property.numeric = true;
+            }
+        }
+        self
     }
 
     pub(crate) fn observe(&mut self, id: [u8; 16], rec: &NodeWriteRecord) -> Result<()> {
@@ -3695,7 +3757,10 @@ mod tests {
         // `code` is numeric on one label and text on another. The union must
         // resolve to the TEXT declaration, so no tagged numeric key is ever
         // filed into a sidecar that the ordered-string iterator may walk for
-        // `ORDER BY code LIMIT k` on the text label.
+        // `ORDER BY code LIMIT k` on the text label. (3.6 gate r3: numbers ARE
+        // filed now, see `shadowed_numeric_names`; that iterator hydrates and
+        // String-confirms every key that may be tagged, so they are only
+        // extra candidates there.)
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Venta".into(),
@@ -3726,9 +3791,8 @@ mod tests {
         );
         assert!(
             !super::numeric_data_type(&code.data_type),
-            "so the collector files no numeric key, and `numeric_complete` \
-             stays false — numeric equality keeps the scan route it had, \
-             which is correct if slow"
+            "the union stays text; the numbers are harvested through \
+             `shadowed_numeric_names` (NAMIDB_EQUALITY_SHARED_NUMERIC)"
         );
 
         // With no conflicting text declaration the numeric index stands.
@@ -3750,6 +3814,10 @@ mod tests {
                 .unwrap()
                 .data_type
         ));
+        // 3.6 gate r3 (stress-r2-2): the text winner still harvests the
+        // numbers of the numeric label, so its sidecar is numeric-complete.
+        assert!(super::shadowed_numeric_names(&schema).contains("code"));
+        assert!(super::shadowed_numeric_names(&numeric_only).is_empty());
     }
 
     use namidb_core::{EdgeTypeDef, LabelDef, NamespaceId, NodeId, PropertyDef, SchemaBuilder};

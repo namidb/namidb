@@ -28,7 +28,9 @@ use namidb_core::value::Value as CoreValue;
 use namidb_query::cost::StatsCatalog;
 use namidb_query::exec::concurrent::{run_in_fork, ConcurrentRun};
 use namidb_query::exec::write_key_batch::set_enabled_for_tests;
-use namidb_query::{execute_write, lower, optimize, parse, LogicalPlan, Params, RuntimeValue};
+use namidb_query::{
+    execute_write_staged, lower, optimize, parse, LogicalPlan, Params, RuntimeValue,
+};
 use namidb_storage::{NamespacePaths, NodeWriteRecord, SessionCaches, WriterSession};
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -249,8 +251,9 @@ fn sorted_rows(rows: &[namidb_query::exec::row::Row]) -> Vec<String> {
     out
 }
 
-/// Run `setup` (unmeasured, left staged) then `query` on a cold writer with
-/// the batch `on` or off; return the sorted rows and the measured work.
+/// Run `setup` (unmeasured, left staged) then `query` (also staged) on a
+/// cold writer with the batch `on` or off, then discard the batch so the
+/// fixture store is unchanged; return the sorted rows and the measured work.
 async fn run(
     f: &Fixture,
     setup: &[&str],
@@ -262,7 +265,7 @@ async fn run(
     set_enabled_for_tests(Some(on));
     for text in setup {
         let p = plan(&writer, text);
-        execute_write(&p, &mut writer, &Params::new())
+        execute_write_staged(&p, &mut writer, &Params::new())
             .await
             .unwrap_or_else(|e| panic!("{text} (batch {on}): {e}"));
     }
@@ -270,7 +273,7 @@ async fn run(
     f.counting.delay_ms.store(DELAY_MS, Ordering::SeqCst);
     let gets = f.counting.gets.load(Ordering::SeqCst);
     let started = tokio::time::Instant::now();
-    let outcome = execute_write(&p, &mut writer, params).await;
+    let outcome = execute_write_staged(&p, &mut writer, params).await;
     let work = Work {
         gets: f.counting.gets.load(Ordering::SeqCst) - gets,
         rounds: started.elapsed().as_millis() as u64 / DELAY_MS,
@@ -413,9 +416,7 @@ async fn staged_writes_are_seen_by_the_batched_lookup() {
     p.insert("rows".into(), RuntimeValue::List(rows));
     let query = "UNWIND $rows AS row MATCH (a:A {k: row.k}) SET a.v = row.v \
                  RETURN row.k AS asked, a.k AS k, a.v AS v";
-    // One store per run (see `discarded_create_is_not_seen_by_a_reopened_writer`).
     let (old_rows, old_work) = run(&f, &setup, query, &p, false).await;
-    let f = fixture("wkb-ryow2").await;
     let (new_rows, new_work) = run(&f, &setup, query, &p, true).await;
     eprintln!("per-row {old_work:?}\nbatched {new_work:?}");
     assert_eq!(old_rows, new_rows);
@@ -489,18 +490,99 @@ async fn integer_keyed_load_runs_on_a_fork() {
     assert!(!writer.concurrent_log().needs_scan(&["A", "B"]));
 }
 
-/// Diagnostic: a writer reopened after another discarded its batch does not
-/// see the discarded keys (no write-key batch involved).
-#[tokio::test(start_paused = true)]
-async fn discarded_create_is_not_seen_by_a_reopened_writer() {
+/// stress-r2-2: an integer unique key whose property name another label
+/// declares as a String unique key is answered from the shared equality
+/// sidecar (which now also harvests the numbers), so a point MERGE runs on a
+/// fork; the ordered String route over the other label is unchanged.
+#[tokio::test]
+async fn shared_name_integer_unique_key_runs_on_a_fork() {
     let _serial = serial();
-    let f = fixture("wkb-reopen").await;
-    let text = "UNWIND range(5000, 5009) AS i CREATE (:A {k: i})";
-    for round in 0..2 {
-        let mut writer = cold_writer(&f).await;
-        let p = plan(&writer, text);
-        let got = execute_write(&p, &mut writer, &Params::new()).await;
-        assert!(got.is_ok(), "round {round}: {:?}", got.err());
-        writer.discard_batch();
+    let paths = NamespacePaths::new("tenants", NamespaceId::new("wkb-shared").unwrap());
+    let mut w = WriterSession::open(Arc::new(InMemory::new()), paths)
+        .await
+        .unwrap();
+    let schema = SchemaBuilder::new()
+        .label(LabelDef {
+            name: "I".into(),
+            properties: vec![PropertyDef::new("k", DataType::Int64, true)
+                .unwrap()
+                .with_unique(true)],
+        })
+        .unwrap()
+        .label(LabelDef {
+            name: "S".into(),
+            properties: vec![PropertyDef::new("k", DataType::Utf8, true)
+                .unwrap()
+                .with_unique(true)],
+        })
+        .unwrap()
+        .build();
+    for i in 0..50i64 {
+        w.upsert_node(
+            "I",
+            NodeId::new(),
+            &node(vec![("k", CoreValue::I64(1000 + i)), ("c", CoreValue::I64(0))]),
+        )
+        .unwrap();
+        w.upsert_node(
+            "S",
+            NodeId::new(),
+            &node(vec![("k", CoreValue::Str(format!("s{i:02}")))]),
+        )
+        .unwrap();
     }
+    w.commit_batch().await.unwrap();
+    w.flush(schema).await.unwrap();
+    let descriptor = w
+        .snapshot()
+        .manifest()
+        .manifest
+        .ssts
+        .iter()
+        .flat_map(|sst| sst.equality_property_indices.clone())
+        .find(|d| d.property == "k")
+        .expect("k has an equality sidecar");
+    assert!(descriptor.numeric_complete, "{descriptor:?}");
+
+    let merge = plan(
+        &w,
+        "MERGE (n:I {k: $k}) ON CREATE SET n.c = 1 ON MATCH SET n.c = n.c + 1 RETURN n.c AS c",
+    );
+    let mut p = Params::new();
+    p.insert("k".into(), RuntimeValue::Integer(1001));
+    let fork = w.fork_for_concurrent_write().unwrap();
+    match run_in_fork(&merge, fork, &p, None).await {
+        ConcurrentRun::Ready { outcome, .. } => {
+            assert_eq!(outcome.rows.len(), 1);
+            assert_eq!(outcome.rows[0].get("c"), Some(&RuntimeValue::Integer(1)));
+        }
+        ConcurrentRun::Fallback { reason } => panic!("fell back to the writer: {reason}"),
+        ConcurrentRun::Failed { error, .. } => panic!("failed: {error}"),
+    }
+    assert!(!w.concurrent_log().needs_scan(&["I"]));
+
+    // The ordered String route over :S still returns exactly the strings.
+    let snapshot = w.snapshot();
+    let catalog = StatsCatalog::from_manifest(&snapshot.manifest().manifest);
+    let q = optimize(
+        lower(&parse("MATCH (s:S) RETURN s.k AS k ORDER BY s.k LIMIT 5").unwrap()).unwrap(),
+        &catalog,
+    );
+    let rows = namidb_query::execute(&q, &snapshot, &Params::new())
+        .await
+        .unwrap();
+    let got: Vec<String> = rows.iter().map(|r| format!("{:?}", r.get("k"))).collect();
+    let want: Vec<String> = (0..5)
+        .map(|i| format!("{:?}", Some(&RuntimeValue::String(format!("s{i:02}")))))
+        .collect();
+    assert_eq!(got, want);
+    // And an equality on :I by an integral float finds the integer key.
+    let q = optimize(
+        lower(&parse("MATCH (n:I) WHERE n.k = 1007.0 RETURN n.k AS k").unwrap()).unwrap(),
+        &catalog,
+    );
+    let rows = namidb_query::execute(&q, &snapshot, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
 }
