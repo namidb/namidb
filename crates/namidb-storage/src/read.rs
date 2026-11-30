@@ -1962,6 +1962,9 @@ impl<'mt> Snapshot<'mt> {
         // One value per posting key (`1` and `1.0` share one); `null`
         // equals nothing.
         let mut keyed: Vec<(String, &Value)> = Vec::with_capacity(values.len());
+        // 3.6 gatefix2 (FIELD2-3): a set, not a linear search per value (a
+        // 4,096-value batch compared 8M keys).
+        let mut seen_keys: HashSet<String> = HashSet::with_capacity(values.len());
         for value in values {
             if matches!(value, Value::Null) {
                 continue;
@@ -1969,7 +1972,7 @@ impl<'mt> Snapshot<'mt> {
             let Some(key) = crate::cache::encode_equality_property_value(value) else {
                 return Ok(None);
             };
-            if !keyed.iter().any(|(seen, _)| *seen == key) {
+            if seen_keys.insert(key.clone()) {
                 keyed.push((key, value));
             }
         }
@@ -2159,6 +2162,44 @@ impl<'mt> Snapshot<'mt> {
         if advertised > max_candidates {
             return Ok(None);
         }
+        // 3.6 gatefix2 (FIELD2-3): with one cursor per (sidecar, value) a
+        // k-way merge that scans every cursor per candidate is quadratic
+        // (a 4,096-value correlated batch spent ~1.8 ms of CPU per outer
+        // row). Many cursors are drained into one sorted, deduplicated list
+        // (bounded by `max_candidates`, checked above) and confirmation
+        // finds a candidate's value by its posting key.
+        // `NAMIDB_EQUALITY_MULTI_FLATTEN=0` keeps the merge.
+        let truncated_suffix = cursors
+            .iter()
+            .any(EqualityNodePostingCursor::has_truncated_suffix);
+        if cursors.len() > EQUALITY_MULTI_FLATTEN_CURSORS && equality_multi_flatten_enabled() {
+            let mut ids: Vec<NodeId> = Vec::with_capacity(advertised);
+            for cursor in &mut cursors {
+                while let Some(id) = cursor.current() {
+                    ids.push(id);
+                    cursor.advance();
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            cursors = vec![EqualityNodePostingCursor::Owned { ids, position: 0 }];
+        }
+        let by_key: HashMap<&str, &Value> = keyed
+            .iter()
+            .map(|(key, value)| (key.as_str(), *value))
+            .collect();
+        let matches_any = |current: &Value| {
+            if let Some(key) = crate::cache::encode_equality_property_value(current) {
+                if let Some(value) = by_key.get(key.as_str()) {
+                    if crate::cache::cypher_scalar_equal(current, value) {
+                        return true;
+                    }
+                }
+            }
+            keyed
+                .iter()
+                .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
+        };
         let mut confirmed = Vec::with_capacity(advertised);
         const CONFIRM_BATCH: usize = 256;
         loop {
@@ -2179,21 +2220,13 @@ impl<'mt> Snapshot<'mt> {
                 // Cypher equality with any of the values (see the
                 // single-value lookup).
                 if view.as_ref().is_some_and(|view| {
-                    view.properties.get(property).is_some_and(|current| {
-                        keyed
-                            .iter()
-                            .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
-                    }) && keep(view)
+                    view.properties.get(property).is_some_and(&matches_any) && keep(view)
                 }) {
                     confirmed.push(id);
                 }
             }
         }
-        if truncated_source_without_cursor
-            || cursors
-                .iter()
-                .any(EqualityNodePostingCursor::has_truncated_suffix)
-        {
+        if truncated_source_without_cursor || truncated_suffix {
             return Ok(None);
         }
         crate::route_telemetry::record_property(true);
@@ -14341,6 +14374,16 @@ impl EqualityNodePostingCursor {
 /// Pop the lowest NodeId across sorted posting cursors and advance every
 /// source currently pointing at it. Advancing all equal heads deduplicates
 /// stale versions across overlapping LSM levels without a `BTreeSet`.
+/// 3.6 gatefix2 (FIELD2-3): above this many posting cursors a multi-value
+/// equality lookup drains them into one sorted list instead of merging.
+const EQUALITY_MULTI_FLATTEN_CURSORS: usize = 8;
+
+/// `NAMIDB_EQUALITY_MULTI_FLATTEN=0` keeps the cursor merge of 3.6.0-rc2.
+fn equality_multi_flatten_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_EQUALITY_MULTI_FLATTEN"))
+}
+
 fn next_equality_candidate(cursors: &mut [EqualityNodePostingCursor]) -> Option<NodeId> {
     let next = cursors.iter().filter_map(|cursor| cursor.current()).min()?;
     for cursor in cursors {
