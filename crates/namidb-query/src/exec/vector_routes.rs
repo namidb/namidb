@@ -230,7 +230,7 @@ pub fn member_probe_first() -> bool {
 /// 3.6 r3 (ab2-03, second pass): whether an eligible member probe takes the
 /// member scan's place after an under-filled first round
 /// (`NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1`). Off by default: the 3.5.5
-/// member scan answers there. On the gate store (~386k rows, filters of
+/// member scan answers there. On a large test store (~386k rows, filters of
 /// 2-19 %) the dense probe after the first round read 310-390k rows, as
 /// many as the member scan, but scored and re-ranked them all, and cost
 /// 1.3-2x the member scan's time; nothing available at plan time (member

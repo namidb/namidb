@@ -108,7 +108,7 @@ static OPEN_YIELD_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// (ab2-01): the bulk tiers (vector codes, full-text metadata) are exactly
 /// what the first search statements after an open read, so deferring them
 /// while statements run made each of those statements fetch its blocks
-/// itself, one dependent round at a time. On the 386k-row gate store the
+/// itself, one dependent round at a time. On a 386k-row test store the
 /// warm-up took 65-71 s instead of 17 s (60 s of it deferred), and a cold
 /// filtered vector search fetched 95 MB in 2,348 requests where 3.5.5
 /// found its codes warmed. With it off the open-time warm-up is 3.5.5's:

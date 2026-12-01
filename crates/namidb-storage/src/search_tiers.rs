@@ -101,7 +101,7 @@ pub fn set_rerank_unsplit_for_tests(on: Option<bool>) {
 /// filter's members (`NAMIDB_TEXT_FILTER_MEMBER_MASK=1`). 3.6 gatefix2
 /// (ab2-01, ab2-04): off by default. Mapping the members through every
 /// segment's version table cost more than the widening rounds it replaces
-/// on the gate's filtered bm25 shapes (warm 3-5x slower, a cold one 0.3 ->
+/// on filtered bm25 shapes of a large test store (warm 3-5x slower, a cold one 0.3 ->
 /// 2.4 s with 2,400 extra fetches), with identical rows either way.
 pub fn text_member_mask_enabled() -> bool {
     if let Some(on) = MASK_OVERRIDE.with(Cell::get) {

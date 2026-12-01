@@ -5521,9 +5521,9 @@ mod tests {
             (256 * MIB, 8 * GIB, 38 * MIB, 60 * MIB),
             (GIB, 32 * GIB, 250 * MIB, 250 * MIB),
             (1536 * MIB, 8 * GIB, 470 * MIB, 470 * MIB),
-            // The cloud agent adds a device's overhead back to the cache max
-            // (Free ~112 MiB, Pro ~340 MiB with their devices): the RAM tier
-            // then keeps what a RAM-only plan has.
+            // A deployment that adds a device's overhead back to the cache
+            // max (about 112 MiB and 340 MiB with their devices): the RAM
+            // tier then keeps what a RAM-only plan has.
             (112 * MIB, GIB, 0, 28 * MIB),
             (340 * MIB, 8 * GIB, 0, 72 * MIB),
         ] {

@@ -16,7 +16,7 @@
 //!   answers while the head is past the bound (an admission queue timeout,
 //!   a statement timeout, a store read failed fast) is answered 503
 //!   `replica_stale` too: nothing ran that a retry on the primary repeats
-//!   wrongly, and the cloud gateway falls back to the primary on it.
+//!   wrongly, and a routing gateway can fall back to the primary on it.
 //! * The store watch is on by default with a silence of half the staleness
 //!   bound (`NAMIDB_REPLICA_STORE_SILENCE`, a duration; `0` turns it off).
 
