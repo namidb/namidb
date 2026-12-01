@@ -221,7 +221,8 @@ anything on its side. Each one names its switch, if it has one.
   are kept in a FIFO of `NAMIDB_FRESH_OBJECT_CACHE_BYTES` (default 64 MiB, at
   most 16 MiB per object), so the first write after the writer's own flush or
   compaction does not read back what it has just written. Cleared on memory
-  reclaim. `0` turns it off.
+  reclaim; an object the janitor deletes, or whose read fails, is dropped
+  from it. `0` turns it off.
 - **Group commit.** With `--group-commit-window`, a batch is made durable with
   the writer released: statements that arrive while a WAL or manifest write is
   in flight keep executing and are made durable together by the next write
