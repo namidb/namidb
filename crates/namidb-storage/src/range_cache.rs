@@ -521,6 +521,11 @@ pub struct RangeCacheConfig {
     pub key_namespace: String,
     /// Device-tier behaviour (ignored without `disk_path`).
     pub device: DeviceTierOptions,
+    /// Smallest entry written to the device
+    /// (`NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES`, default [`DISK_MIN_ENTRY_BYTES`]).
+    /// Smaller entries stay in RAM; the persistent index is reserved for a
+    /// device full of entries of this size.
+    pub device_min_entry_bytes: usize,
 }
 
 impl RangeCacheConfig {
@@ -537,6 +542,7 @@ impl RangeCacheConfig {
             write_buffer_bytes: 0,
             key_namespace: "default".into(),
             device: DeviceTierOptions::default(),
+            device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
         }
     }
 
@@ -574,6 +580,7 @@ impl RangeCacheConfig {
             // provide an identity that includes deployment/bucket.
             key_namespace: String::new(),
             device,
+            device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
         }
     }
 
@@ -666,6 +673,8 @@ impl RangeCacheConfig {
             write_buffer_bytes,
             key_namespace,
             device,
+            device_min_entry_bytes: optional_usize_env("NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES")?
+                .unwrap_or(DISK_MIN_ENTRY_BYTES),
         };
         let mut config = config;
         if degrade_to_memory_enabled() {
@@ -727,7 +736,7 @@ impl RangeCacheConfig {
     /// Smallest entry written to the device: [`DISK_MIN_ENTRY_BYTES`], or the
     /// page size when pages are smaller.
     pub fn disk_min_entry_bytes(&self) -> usize {
-        DISK_MIN_ENTRY_BYTES.min(self.page_size_bytes).max(1)
+        self.device_min_entry_bytes.min(self.page_size_bytes).max(1)
     }
 
     /// Largest entry written to the device: the max entry, but never more
@@ -868,6 +877,14 @@ impl RangeCacheConfig {
                         "max entry {} plus serialization headroom exceeds NVMe block size \
                          {block_size}",
                         self.max_entry_bytes
+                    )));
+                }
+                if self.device_min_entry_bytes < PAGE_BYTES
+                    || !self.device_min_entry_bytes.is_multiple_of(PAGE_BYTES)
+                {
+                    return Err(RangeCacheError::Configuration(format!(
+                        "NVMe minimum entry {} must be a non-zero multiple of {PAGE_BYTES}",
+                        self.device_min_entry_bytes
                     )));
                 }
                 if self.write_buffer_bytes < PAGE_BYTES {
