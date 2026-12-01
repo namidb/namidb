@@ -248,6 +248,15 @@ pub struct DeviceTierOptions {
     /// (`NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY`, default
     /// [`DEFAULT_NVME_CACHE_RECOVER_CONCURRENCY`]; 4 before 3.6.1).
     pub recover_concurrency: usize,
+    /// Reserve the device's disk space when it opens
+    /// (`NAMIDB_NVME_CACHE_PREALLOCATE`, default on). Foyer creates sparse
+    /// block files, so a filesystem that fills up fails device writes with
+    /// `ENOSPC`, and Foyer 0.22 aborts the process on the second block
+    /// write after one fails (`BlockManager::on_writing_finish` asserts a
+    /// block it already made evictable). Reserved files never fail a write
+    /// for space; a device that does not fit is lowered to the space there
+    /// is, or served from RAM.
+    pub preallocate: bool,
 }
 
 impl Default for DeviceTierOptions {
@@ -258,6 +267,7 @@ impl Default for DeviceTierOptions {
             span_disk_only: true,
             sized_buffers: true,
             recover_concurrency: DEFAULT_NVME_CACHE_RECOVER_CONCURRENCY,
+            preallocate: true,
         }
     }
 }
@@ -271,6 +281,7 @@ impl DeviceTierOptions {
             span_disk_only: false,
             sized_buffers: false,
             recover_concurrency: 4,
+            preallocate: false,
         }
     }
 
@@ -291,6 +302,9 @@ impl DeviceTierOptions {
         }
         if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_SPAN_DISK_ONLY")? {
             options.span_disk_only = value;
+        }
+        if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_PREALLOCATE")? {
+            options.preallocate = value;
         }
         if let Some(value) = optional_usize_env("NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY")? {
             options.recover_concurrency = value.clamp(1, 1024);
@@ -1397,6 +1411,14 @@ impl ImmutableRangeCache {
             std::fs::create_dir_all(path)?;
             let lock = lock_cache_directory(path)?;
             prepare_block_files(path, config.block_size_bytes, config.disk_capacity_bytes)?;
+            if config.device.preallocate {
+                config.disk_capacity_bytes = reserve_block_files(
+                    path,
+                    config.block_size_bytes,
+                    config.disk_capacity_bytes,
+                    reserve_file_space,
+                )?;
+            }
             let direct_io =
                 resolve_direct_io(path, config.device.direct_io, open_block_file_direct)?;
             let device = FsDeviceBuilder::new(path).with_capacity(config.disk_capacity_bytes);
@@ -4114,6 +4136,122 @@ fn prepare_block_files(dir: &Path, block: usize, capacity: usize) -> Result<(), 
         std::fs::rename(&staging, &marker)?;
     }
     Ok(())
+}
+
+/// Fewest block files a device is opened with; less is served from RAM.
+const MIN_DEVICE_BLOCK_FILES: usize = 8;
+
+/// Outcome of reserving one block file's space.
+#[derive(Debug, PartialEq, Eq)]
+enum Reservation {
+    Reserved,
+    /// The filesystem has no room (or the quota is used up).
+    NoSpace,
+    /// The filesystem cannot reserve space; the device keeps sparse files.
+    Unsupported,
+}
+
+/// Reserve `len` bytes of disk space for `file` without writing it.
+fn reserve_file_space(file: &File, len: u64) -> std::io::Result<Reservation> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let len = libc::off_t::try_from(len).map_err(std::io::Error::other)?;
+        loop {
+            // SAFETY: a valid open descriptor and no buffers.
+            let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
+            if rc == 0 {
+                return Ok(Reservation::Reserved);
+            }
+            let error = std::io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOSPC) | Some(libc::EDQUOT) => Ok(Reservation::NoSpace),
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => Ok(Reservation::Unsupported),
+                _ => Err(error),
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, len);
+        Ok(Reservation::Unsupported)
+    }
+}
+
+/// Reserve the disk space of every block file of a `capacity`-byte device
+/// of `block`-byte files in `dir`, returning the capacity that fits.
+///
+/// Existing block files keep their contents (only their holes are
+/// allocated). When the filesystem runs out of room, the block file that did
+/// not fit and every later one are removed and the device is lowered to the
+/// blocks that were reserved; fewer than [`MIN_DEVICE_BLOCK_FILES`] is an
+/// error, which serves the cache from RAM.
+fn reserve_block_files(
+    dir: &Path,
+    block: usize,
+    capacity: usize,
+    reserve: fn(&File, u64) -> std::io::Result<Reservation>,
+) -> Result<usize, RangeCacheError> {
+    let block = block.max(PAGE_BYTES);
+    let blocks = capacity / block;
+    let path_of = |index: usize| dir.join(format!("{FOYER_BLOCK_FILE_PREFIX}{index:08}"));
+    let started = std::time::Instant::now();
+    for index in 0..blocks {
+        let path = path_of(index);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        match reserve(&file, block as u64)? {
+            Reservation::Reserved => {}
+            Reservation::Unsupported => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    "range cache: the filesystem cannot reserve the device's space; \
+                     a full filesystem will fail device writes"
+                );
+                return Ok(capacity);
+            }
+            Reservation::NoSpace => {
+                drop(file);
+                for later in index..blocks {
+                    match std::fs::remove_file(path_of(later)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if index < MIN_DEVICE_BLOCK_FILES {
+                    return Err(RangeCacheError::Io(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        format!(
+                            "no room for the NVMe range cache in {}: {index} of {blocks} \
+                             block files of {block} bytes fit",
+                            dir.display()
+                        ),
+                    )));
+                }
+                tracing::warn!(
+                    path = %dir.display(),
+                    requested_bytes = capacity,
+                    effective_bytes = index * block,
+                    block_bytes = block,
+                    "NVMe range-cache capacity lowered to the disk space there is"
+                );
+                return Ok(index * block);
+            }
+        }
+    }
+    tracing::debug!(
+        path = %dir.display(),
+        blocks,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "range cache: device space reserved"
+    );
+    Ok(capacity)
 }
 
 fn lock_cache_directory(path: &Path) -> Result<File, RangeCacheError> {

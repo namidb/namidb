@@ -609,3 +609,130 @@ async fn a_deferred_open_that_fails_serves_from_ram() {
     assert!(fixture.read_all(&cache).await < all, "the RAM tier caches");
     holder.close().await.unwrap();
 }
+
+#[test]
+fn the_smallest_device_entry_is_configurable_and_sizes_the_index() {
+    const GIB: usize = 1024 * 1024 * 1024;
+    let mut config = RangeCacheConfig::hybrid(GIB, "/unused", 8 * GIB);
+    config.key_namespace = "test-min-entry".into();
+    assert_eq!(config.disk_min_entry_bytes(), DISK_MIN_ENTRY_BYTES);
+    let default_index = config.disk_index_estimate_bytes();
+    config.device_min_entry_bytes = 16 * 1024;
+    config.validate().unwrap();
+    assert_eq!(config.disk_min_entry_bytes(), 16 * 1024);
+    assert!(config.disk_index_estimate_bytes() > 3 * default_index);
+    config.device_min_entry_bytes = 1000;
+    assert!(config.validate().is_err(), "not a multiple of a page");
+    // Routing follows it: a 16 KiB entry reaches the device only below 64 KiB minimum.
+    config.device_min_entry_bytes = 16 * 1024;
+    assert!(16 * 1024 >= config.disk_min_entry_bytes());
+}
+
+fn block_file(dir: &Path, index: usize) -> PathBuf {
+    dir.join(format!("{FOYER_BLOCK_FILE_PREFIX}{index:08}"))
+}
+
+#[test]
+fn reserving_the_device_keeps_existing_entries_and_allocates_every_block() {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    const BLOCK: usize = 1024 * 1024;
+    let dir = disk_tempdir();
+    let stamp = b"an entry written before the restart";
+    std::fs::write(block_file(dir.path(), 1), stamp).unwrap();
+    let capacity = reserve_block_files(dir.path(), BLOCK, 10 * BLOCK, reserve_file_space).unwrap();
+    assert_eq!(capacity, 10 * BLOCK);
+    for index in 0..10 {
+        let meta = std::fs::metadata(block_file(dir.path(), index)).unwrap();
+        assert_eq!(meta.len(), BLOCK as u64);
+        // Allocated, not sparse (st_blocks counts 512-byte sectors).
+        assert!(
+            meta.blocks() * 512 >= BLOCK as u64,
+            "block {index} is sparse"
+        );
+    }
+    let mut kept = vec![0u8; stamp.len()];
+    File::open(block_file(dir.path(), 1))
+        .unwrap()
+        .read_exact_at(&mut kept, 0)
+        .unwrap();
+    assert_eq!(&kept, stamp);
+    assert!(!block_file(dir.path(), 10).exists());
+}
+
+static RESERVE_ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn reserve_with_room(_: &File, _: u64) -> std::io::Result<Reservation> {
+    let room = RESERVE_ROOM.load(std::sync::atomic::Ordering::SeqCst);
+    if room == 0 {
+        return Ok(Reservation::NoSpace);
+    }
+    RESERVE_ROOM.store(room - 1, std::sync::atomic::Ordering::SeqCst);
+    Ok(Reservation::Reserved)
+}
+
+fn reserve_unsupported(_: &File, _: u64) -> std::io::Result<Reservation> {
+    Ok(Reservation::Unsupported)
+}
+
+#[test]
+fn a_device_without_the_room_is_lowered_to_what_fits_or_served_from_ram() {
+    const BLOCK: usize = 64 * 1024;
+    let dir = disk_tempdir();
+    for index in 0..32 {
+        std::fs::write(block_file(dir.path(), index), b"x").unwrap();
+    }
+    RESERVE_ROOM.store(12, std::sync::atomic::Ordering::SeqCst);
+    let capacity = reserve_block_files(dir.path(), BLOCK, 32 * BLOCK, reserve_with_room).unwrap();
+    assert_eq!(capacity, 12 * BLOCK);
+    assert!(block_file(dir.path(), 11).exists());
+    for index in 12..32 {
+        assert!(
+            !block_file(dir.path(), index).exists(),
+            "block {index} past the room was kept"
+        );
+    }
+    RESERVE_ROOM.store(
+        MIN_DEVICE_BLOCK_FILES - 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let error = reserve_block_files(dir.path(), BLOCK, 32 * BLOCK, reserve_with_room).unwrap_err();
+    assert!(
+        matches!(error, RangeCacheError::Io(ref e) if e.kind() == std::io::ErrorKind::StorageFull)
+    );
+    let unsupported =
+        reserve_block_files(dir.path(), BLOCK, 32 * BLOCK, reserve_unsupported).unwrap();
+    assert_eq!(
+        unsupported,
+        32 * BLOCK,
+        "sparse files when the filesystem cannot reserve"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reserved_device_serves_and_survives_a_restart() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = disk_tempdir();
+    let fixture = Fixture::new().await;
+    let config = fault_config(dir.path());
+    assert!(config.device.preallocate);
+    let blocks = config.disk_capacity_bytes / config.block_size_bytes;
+    let cache = populated(dir.path(), &fixture).await;
+    let files = block_files(dir.path());
+    assert_eq!(files.len(), blocks, "every block file exists from the open");
+    for path in &files {
+        let meta = std::fs::metadata(path).unwrap();
+        assert!(
+            meta.blocks() * 512 >= meta.len(),
+            "{} is sparse",
+            path.display()
+        );
+    }
+    assert_eq!(fixture.read_all(&cache).await, 0, "served from the device");
+    let cache = reopened(dir.path(), cache).await;
+    assert_eq!(
+        fixture.read_all(&cache).await,
+        0,
+        "reserved files kept their entries"
+    );
+    cache.close().await.unwrap();
+}
