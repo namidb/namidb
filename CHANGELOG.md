@@ -32,7 +32,8 @@ crates.io release will establish and document that API explicitly.
   its property page catalog is read once (a header, footer and catalog range
   per SST, a few SSTs at a time) and remembered for the life of the process.
   The Bolt `db.propertyKeys()` answer is now the same one, instead of a full
-  scan of every label that only looked at its first rows. A key whose last
+  scan of every label that only looked at its first rows, and a failed read
+  is reported as a transient error instead of an empty list. A key whose last
   holder was deleted keeps being listed until compaction rewrites the SSTs
   that still hold it. Relationship property keys are still not listed
   (before or after a flush), as in 3.6.0. The manifest field is additive:
