@@ -4762,7 +4762,13 @@ mod tests {
         }
 
         /// `(requests by kind, rounds, the log)`, and stop counting.
-        fn stop(&self) -> (BTreeMap<&'static str, usize>, usize, Vec<(&'static str, String)>) {
+        fn stop(
+            &self,
+        ) -> (
+            BTreeMap<&'static str, usize>,
+            usize,
+            Vec<(&'static str, String)>,
+        ) {
             self.counting.store(false, Ordering::SeqCst);
             let log = self.log.lock().unwrap().clone();
             let mut kinds = BTreeMap::new();
@@ -4781,7 +4787,11 @@ mod tests {
             true
         }
 
-        async fn timed<T>(&self, counted: bool, request: impl std::future::Future<Output = T>) -> T {
+        async fn timed<T>(
+            &self,
+            counted: bool,
+            request: impl std::future::Future<Output = T>,
+        ) -> T {
             if !counted {
                 return request.await;
             }
@@ -4904,7 +4914,8 @@ mod tests {
                  RETURN c.nonce AS nonce"
             )
         };
-        let read = |probe: &str| format!("MATCH (c:Probe {{probe: '{probe}'}}) RETURN c.nonce AS nonce");
+        let read =
+            |probe: &str| format!("MATCH (c:Probe {{probe: '{probe}'}}) RETURN c.nonce AS nonce");
         // The probe property is indexed up front: an unindexed MERGE filter
         // would queue an automatic index build, whose background compaction
         // is not this write's cost.
@@ -4954,7 +4965,10 @@ mod tests {
             let outcome = backend.run(&write("b", n), Params::new()).await.unwrap();
             let bookmark = backend.auto_commit_bookmark(None).await.unwrap();
             let parsed = namidb_bolt::Bookmark::parse(&bookmark).unwrap();
-            backend.await_version(None, &[parsed.clone()]).await.unwrap();
+            backend
+                .await_version(None, &[parsed.clone()])
+                .await
+                .unwrap();
             let (kinds, rounds, log) = counting.stop();
             n += 1;
             assert_ne!(outcome.statement_type, StatementType::Read);
@@ -4965,7 +4979,10 @@ mod tests {
             );
             // The bookmark denotes the durable commit, and a read made with
             // it sees the write.
-            assert!(parsed.version > before, "{case}: bookmark {bookmark} not past v{before}");
+            assert!(
+                parsed.version > before,
+                "{case}: bookmark {bookmark} not past v{before}"
+            );
             assert!(state.snapshot.manifest_version() >= parsed.version);
             let seen = backend.run(&read("b"), Params::new()).await.unwrap();
             assert!(
@@ -4980,9 +4997,15 @@ mod tests {
                 .map(|(_, count)| count)
                 .sum();
             let budget = if owed { 4 } else { 3 };
-            assert_eq!(others, 0, "{case}: no read, LIST or delete on the write path: {log:?}");
+            assert_eq!(
+                others, 0,
+                "{case}: no read, LIST or delete on the write path: {log:?}"
+            );
             assert!(puts <= budget, "{case}: {puts} PUTs > {budget}: {log:?}");
-            assert!(rounds <= 2, "{case}: {rounds} sequential rounds > 2: {log:?}");
+            assert!(
+                rounds <= 2,
+                "{case}: {rounds} sequential rounds > 2: {log:?}"
+            );
             for (_, key) in &log {
                 assert!(
                     key.contains("/wal/") || key.contains("/manifest/"),
