@@ -25,16 +25,17 @@ Most of the release is also work removed from the read and write paths: fewer
 dependent object-store round trips, fewer rows materialised, and warm state
 that survives restarts and flushes.
 
-Every new behaviour that an existing client can observe has an environment
-switch back to 3.5.5; they are collected in the table under **Upgrade and
-rollback**. A database keeps the 3.5.5 on-disk format until it first uses
+Almost every new behaviour that an existing client can observe has an
+environment switch back to 3.5.5 (the exceptions, such as correctness fixes
+and changed error texts, are named below); the switches are collected in the
+table under **Upgrade and rollback**. A database keeps the 3.5.5 on-disk format until it first uses
 parallel relationships, a relationship-property index or a language
 full-text analyzer.
 
 ### Breaking and behaviour changes
 
 These are the changes a 3.5.5 client or operator can observe without changing
-anything on its side. Each one names its switch.
+anything on its side. Each one names its switch, if it has one.
 
 - **A second `CREATE` between the same two nodes adds a relationship.** In
   3.5.5, `CREATE (a)-[:T]->(b)` on a pair that already had a `T`
@@ -262,10 +263,13 @@ anything on its side. Each one names its switch.
     `NAMIDB_CONCURRENT_WRITES_LOG_KEYS_TOTAL`, shared fairly).
     A fork's staged rows and read set are charged to the statement's memory
     budget, and a fork does not start when the shared query pool has no
-    room. The optimistic attempts share one deadline: a statement gets one
-    write deadline when it first runs, the forks may use
-    `NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT` (default 50) of it, and it
-    retakes the writer at most once per attempt.
+    room. A write statement has one deadline, set when it first holds the
+    writer, which every attempt shares (forks, a re-run after a conflict and
+    the writer run; only the wait to retake the writer is added back), so a
+    write over its limit is cut at its limit (`NAMIDB_WRITE_ONE_DEADLINE=0`
+    gives the forks `NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT`, 50, of it and the
+    writer run a fresh timeout). A statement retakes the writer at most once
+    per attempt.
   - While a sealed commit is in flight, a writer stages at most
     `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` (256 MiB) behind it and the
     process `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES` (1 GiB, shared
@@ -772,9 +776,9 @@ anything on its side. Each one names its switch.
   serialize as in 3.5.5. Any rollback or DDL in a database makes every
   in-flight concurrent statement of that database re-run.
 - **Many relationships on one pair.** Every `CREATE`, `SET` or `DELETE` of a
-  relationship of a parallel pair rewrites the pair's row, so thousands of
-  relationships between one pair across many statements cost quadratic
-  bytes; the byte caps turn that into a typed refusal.
+  relationship of a parallel pair rewrites the pair's whole row, so the bytes
+  written for thousands of relationships on one pair grow quadratically; the
+  per-pair and byte caps turn that into a typed refusal.
 
 ## [3.5.5] - 2026-11-27
 
