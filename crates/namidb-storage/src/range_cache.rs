@@ -3473,6 +3473,8 @@ pub(crate) fn note_create_only_head(store: &Arc<dyn ObjectStore>, meta: &ObjectM
 
 /// Drop the cached HEAD of one object (see [`head_create_only`]).
 pub(crate) fn forget_create_only_head(store: &Arc<dyn ObjectStore>, location: &ObjectPath) {
+    // 3.6 r4-uniq: the body this process uploaded goes with its HEAD.
+    crate::fresh_objects::forget(store, location);
     let Some(heads) = CREATE_ONLY_HEADS.get() else {
         return;
     };
@@ -3487,6 +3489,7 @@ pub(crate) fn forget_create_only_head(store: &Arc<dyn ObjectStore>, location: &O
 /// Drop every cached HEAD whose path starts with `prefix` (a namespace
 /// prefix), in every store instance.
 pub(crate) fn forget_create_only_heads_with_prefix(prefix: &str) {
+    crate::fresh_objects::forget_prefix(prefix); // 3.6 r4-uniq
     let Some(heads) = CREATE_ONLY_HEADS.get() else {
         return;
     };

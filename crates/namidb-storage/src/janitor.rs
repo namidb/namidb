@@ -997,6 +997,9 @@ pub async fn sweep_orphans_with(
                 .delete(&meta.location)
                 .await
                 .map_err(Error::ObjectStore)?;
+            // 3.6: this process must not keep answering for an object it
+            // deleted (its cached HEAD and remembered upload body).
+            crate::range_cache::forget_create_only_head(&store, &meta.location);
             report.orphans_deleted += 1;
         }
     }

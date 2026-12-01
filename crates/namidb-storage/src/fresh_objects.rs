@@ -183,6 +183,50 @@ pub(crate) fn read(
     Some(bytes)
 }
 
+/// Drop the remembered body of one object: it was deleted, or a read of it
+/// failed (called with the HEAD cache's own invalidation).
+pub(crate) fn forget(store: &Arc<dyn ObjectStore>, location: &ObjectPath) {
+    let Some(state) = FRESH.get() else {
+        return;
+    };
+    let key: Key = (
+        crate::range_cache::store_instance_token(store),
+        location.as_ref().to_string(),
+    );
+    let mut fresh = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(old) = fresh.entries.remove(&key) {
+        fresh.bytes = fresh.bytes.saturating_sub(old.body.len());
+        let Fresh { entries, order, .. } = &mut *fresh;
+        order.retain(|key| entries.contains_key(key));
+    }
+}
+
+/// Drop every remembered body whose path starts with `prefix` (a namespace
+/// prefix), in every store instance.
+pub(crate) fn forget_prefix(prefix: &str) {
+    let Some(state) = FRESH.get() else {
+        return;
+    };
+    let mut fresh = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Fresh {
+        entries,
+        order,
+        bytes,
+    } = &mut *fresh;
+    entries.retain(|(_, path), entry| {
+        let keep = !path.starts_with(prefix);
+        if !keep {
+            *bytes = bytes.saturating_sub(entry.body.len());
+        }
+        keep
+    });
+    order.retain(|key| entries.contains_key(key));
+}
+
 /// Drop every remembered body (memory pressure, tests).
 pub fn clear() {
     if let Some(state) = FRESH.get() {
@@ -215,4 +259,55 @@ pub fn held_bytes() -> usize {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .bytes
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    fn meta(location: &str, size: usize) -> ObjectMeta {
+        ObjectMeta {
+            location: ObjectPath::from(location),
+            last_modified: chrono::Utc::now(),
+            size: size as u64,
+            e_tag: None,
+            version: None,
+        }
+    }
+
+    fn served(store: &Arc<dyn ObjectStore>, location: &str, size: usize) -> Option<Bytes> {
+        read(
+            store,
+            &ObjectPath::from(location),
+            &PinnedObjectGeneration::ImmutablePath,
+            size as u64,
+            &(0..size as u64),
+        )
+    }
+
+    /// A deleted object, or a namespace whose caches were pruned, is no
+    /// longer answered from the body this process uploaded.
+    #[test]
+    fn forget_and_forget_prefix_drop_remembered_bodies() {
+        if !enabled() {
+            return;
+        }
+        // A store instance of its own keeps other tests' entries apart.
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let body = Bytes::from_static(b"fresh sidecar body");
+        let len = body.len();
+        for path in ["ns-forget/a.sst", "ns-forget/b.sst", "ns-keep/c.sst"] {
+            remember(&store, &meta(path, len), body.clone());
+        }
+        assert_eq!(served(&store, "ns-forget/a.sst", len), Some(body.clone()));
+
+        forget(&store, &ObjectPath::from("ns-forget/a.sst"));
+        assert_eq!(served(&store, "ns-forget/a.sst", len), None);
+        assert_eq!(served(&store, "ns-forget/b.sst", len), Some(body.clone()));
+
+        forget_prefix("ns-forget/");
+        assert_eq!(served(&store, "ns-forget/b.sst", len), None);
+        assert_eq!(served(&store, "ns-keep/c.sst", len), Some(body));
+    }
 }

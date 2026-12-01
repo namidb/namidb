@@ -16960,6 +16960,11 @@ mod tests {
             .expect("current flush builds the paged mirror");
         store.delete(&paged_path).await.unwrap();
         store.delete(&base_path).await.unwrap();
+        // The sidecars vanish (and are then corrupted) behind this process's
+        // back, as another process would see them: forget the bodies the
+        // flush just uploaded, which this process otherwise serves itself
+        // (3.6 fresh objects).
+        crate::fresh_objects::clear();
 
         let empty = Memtable::new();
         let view = empty.snapshot_view();
