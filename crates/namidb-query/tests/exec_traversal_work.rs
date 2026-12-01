@@ -396,6 +396,9 @@ async fn run(f: &Fixture, query: &str, on: bool, ordered: bool) -> (Vec<String>,
 
 #[tokio::test(start_paused = true)]
 async fn two_hop_neighbourhood_is_batched_per_level() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
     let f = two_hop_fixture(false).await;
     let shapes = [
@@ -456,6 +459,9 @@ async fn two_hop_neighbourhood_is_batched_per_level() {
 
 #[tokio::test(start_paused = true)]
 async fn skip_over_relationships_hydrates_only_the_page() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
     let f = rel_page_fixture().await;
     let shapes = [
@@ -503,6 +509,9 @@ async fn skip_over_relationships_hydrates_only_the_page() {
 
 #[tokio::test(start_paused = true)]
 async fn two_hop_over_memtable_relationships_batches_the_endpoints() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
     let f = two_hop_fixture(true).await;
     for q in [
@@ -533,6 +542,9 @@ async fn two_hop_over_memtable_relationships_batches_the_endpoints() {
 
 #[tokio::test(start_paused = true)]
 async fn late_page_counts_its_route() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
     let f = rel_page_fixture().await;
     let before = traversal_work::counters();

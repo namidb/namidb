@@ -148,6 +148,9 @@ fn paths(name: &str) -> NamespacePaths {
 
 #[tokio::test]
 async fn sidecar_heads_are_not_repeated_for_every_published_snapshot() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let counting = CountingStore::new();
     let store: Arc<dyn ObjectStore> = counting.clone();
     let ns = paths("head-cache");

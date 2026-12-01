@@ -169,6 +169,8 @@ struct Cost {
 }
 
 async fn run(fanout: usize) -> (Answers, Vec<Cost>, BTreeMap<String, NodeId>) {
+    // A cold process: nothing it reads was uploaded by itself (3.6 r4-uniq).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let slow = SlowStore::new();
     let store: Arc<dyn ObjectStore> = slow.clone();
     let paths = NamespacePaths::new(

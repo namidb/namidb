@@ -328,6 +328,9 @@ const PAIRS: &str = "UNWIND $rows AS row MATCH (a:A {k: row.s}), (b:B {k: row.d}
 /// round trips whatever its row count, with the per-row route's rows.
 #[tokio::test(start_paused = true)]
 async fn integer_keyed_relationship_load_is_one_batch() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
     let f = fixture("wkb-pairs").await;
     let small = pair_rows(20, 1);
@@ -390,6 +393,9 @@ async fn integer_keyed_relationship_load_is_one_batch() {
 /// are seen exactly as the per-row route sees them.
 #[tokio::test(start_paused = true)]
 async fn staged_writes_are_seen_by_the_batched_lookup() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
     let f = fixture("wkb-ryow").await;
     let setup = [
@@ -461,6 +467,9 @@ async fn staged_writes_are_seen_by_the_batched_lookup() {
 /// included).
 #[tokio::test(start_paused = true)]
 async fn non_unique_integer_lookup_in_a_write_is_one_batch() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
     let f = fixture("wkb-multi").await;
     let rows: Vec<RuntimeValue> = (0..200)
