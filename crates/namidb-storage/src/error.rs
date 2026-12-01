@@ -104,8 +104,10 @@ pub enum Error {
     #[error(
         "{index_kind} search without a finite k requires an estimated \
          {estimated_bytes} result bytes, exceeding \
-         NAMIDB_SEARCH_MAX_RESULT_BYTES={limit_bytes}; provide k, raise the \
-         limit, or use a streaming result API"
+         NAMIDB_SEARCH_MAX_RESULT_BYTES={limit_bytes}; pass `k` or add `LIMIT` \
+         (an unbounded search may return at most {} documents), raise the \
+         limit, or use a streaming result API",
+        limit_bytes / crate::search_workspace::MATERIALISED_TEXT_RESULT_BYTES_PER_HIT
     )]
     SearchResultLimitExceeded {
         index_kind: &'static str,
@@ -177,6 +179,22 @@ pub enum Error {
          `namidb migrate` then rewrites the old SSTs"
     )]
     StorageFormatUpgradeRequired { found: u32, current: u32 },
+
+    /// 3.6 c-write (CP-6): `staged_bytes` are already staged behind the
+    /// commit in flight (by this writer, or by every writer of the process),
+    /// and staging more would pass `cap_bytes`
+    /// (`NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES`, or its process-wide
+    /// `_TOTAL_MAX_BYTES`). The refused statement is rolled back like any
+    /// failed statement; it is safe to retry once the commit in flight is
+    /// done.
+    #[error(
+        "writer backlog: {staged_bytes} bytes are already staged behind the commit in \
+         flight (cap {cap_bytes} bytes); nothing was applied, retry"
+    )]
+    StagingBacklog {
+        staged_bytes: usize,
+        cap_bytes: usize,
+    },
 
     /// A CRC or schema check on a stored artefact failed.
     #[error("corrupted artefact at {path}: {detail}")]

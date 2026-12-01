@@ -31,6 +31,93 @@ pub const DEFAULT_POST_AUTH_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// that need the production default can continue using the original constant.
 pub const POST_AUTH_MESSAGE_BYTES: usize = DEFAULT_POST_AUTH_MESSAGE_BYTES;
 
+/// A NamiDB bookmark: the manifest version a client has seen, optionally
+/// scoped to the database (namespace) it came from.
+///
+/// Wire forms: `namidb:<namespace>:v<N>` (emitted since 3.6, so a bookmark
+/// from one database never makes another wait) and `namidb:v<N>` (emitted
+/// before 3.6, still accepted, applies to whatever database the request
+/// targets). Bookmarks are opaque to clients; anything else (a malformed or
+/// foreign bookmark) is ignored, never an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bookmark {
+    pub namespace: Option<String>,
+    pub version: u64,
+}
+
+impl Bookmark {
+    /// Parse one bookmark string; `None` for anything that is not a
+    /// NamiDB bookmark.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let rest = raw.strip_prefix("namidb:")?;
+        let (namespace, version) = match rest.rsplit_once(':') {
+            Some((namespace, version)) => {
+                let valid = !namespace.is_empty()
+                    && namespace.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    });
+                if !valid {
+                    return None;
+                }
+                (Some(namespace.to_string()), version)
+            }
+            None => (None, rest),
+        };
+        let digits = version.strip_prefix('v')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(Self {
+            namespace,
+            version: digits.parse().ok()?,
+        })
+    }
+
+    /// The wire form: namespaced when `namespace` is set.
+    pub fn format(namespace: Option<&str>, version: u64) -> String {
+        match namespace {
+            Some(namespace) => format!("namidb:{namespace}:v{version}"),
+            None => format!("namidb:v{version}"),
+        }
+    }
+
+    /// Whether this bookmark constrains a request on `namespace` (an
+    /// un-namespaced bookmark constrains every database).
+    pub fn applies_to(&self, namespace: &str) -> bool {
+        self.namespace.as_deref().is_none_or(|ns| ns == namespace)
+    }
+
+    /// The highest version among `bookmarks` that applies to `namespace`.
+    pub fn min_version_for(bookmarks: &[Bookmark], namespace: &str) -> Option<u64> {
+        bookmarks
+            .iter()
+            .filter(|b| b.applies_to(namespace))
+            .map(|b| b.version)
+            .max()
+    }
+}
+
+/// The NamiDB bookmarks in a BEGIN / RUN `extra` map's `bookmarks` list, in
+/// order. A missing key, a non-list value or entries that are not NamiDB
+/// bookmarks yield nothing. At most [`MAX_BOOKMARKS`] entries are read.
+pub fn bookmarks_from_extra(extra: &BTreeMap<String, Value>) -> Vec<Bookmark> {
+    match extra.get("bookmarks") {
+        Some(Value::List(items)) => items
+            .iter()
+            .take(MAX_BOOKMARKS)
+            .filter_map(|item| match item {
+                Value::String(raw) => Bookmark::parse(raw),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Bookmarks read from one request; drivers send one per database a session
+/// touched, so this is far above any real list.
+pub const MAX_BOOKMARKS: usize = 256;
+
 /// Request messages a client can send.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {

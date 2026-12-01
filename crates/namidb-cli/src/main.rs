@@ -749,6 +749,22 @@ async fn run_statement(writer: &mut WriterSession, statement: &str) -> anyhow::R
         println!("constraint applied (manifest v{version})");
         return Ok(());
     }
+    if let Some(c) = q.as_drop_constraint() {
+        let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
+        let version = writer
+            .drop_unique_constraint(
+                namidb_storage::DropConstraintTarget {
+                    name: c.name.as_ref().map(|n| n.name.as_str()),
+                    label: c.label.as_ref().map(|l| l.name.as_str()),
+                    properties: &properties,
+                },
+                c.if_exists,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!("constraint dropped (manifest v{version})");
+        return Ok(());
+    }
     if let Some(ix) = q.as_create_index() {
         let properties: Vec<String> = ix.properties.iter().map(|p| p.name.clone()).collect();
         let name = ix.name.as_ref().map(|n| n.name.as_str());
@@ -996,6 +1012,10 @@ fn format_runtime(v: &RuntimeValue) -> String {
         }
         RuntimeValue::Date(d) => format!("date({})", d),
         RuntimeValue::DateTime(d) => format!("datetime({})", d),
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => {
+            namidb_query::exec::temporal::render_iso(v).unwrap_or_default()
+        }
+        RuntimeValue::Point(p) => p.to_cypher_string(),
         RuntimeValue::Bytes(b) => format!("bytes({} bytes)", b.len()),
         RuntimeValue::Vector(v) => format!("vec[{}]", v.len()),
         RuntimeValue::Vector8 { codes, .. } => format!("vec8[{}]", codes.len()),

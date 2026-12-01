@@ -1448,7 +1448,7 @@ pub async fn load_node_sst_metadata_async(
     let mut reader = ObjectStoreRangedReader::open(store, path.clone(), file_size, None).await?;
     AsyncFileReader::get_metadata(&mut reader, None)
         .await
-        .map_err(|e| Error::invariant(format!("parquet metadata async {path}: {e}")))
+        .map_err(|e| async_parquet_error("metadata", &path, e))
 }
 
 /// Thin `parquet::AsyncFileReader` wrapper around the common
@@ -1515,6 +1515,18 @@ impl RangedNodeScanStats {
 struct ObjectStoreRangedReader {
     source: PinnedObjectRangeSource,
     cached_metadata: Option<Arc<ParquetMetaData>>,
+}
+
+/// The error of a failed async parquet stage over ranged reads. A ranged
+/// read that stopped because its statement was interrupted (a deadline, a
+/// cancel, the memory limit; see `NAMIDB_RANGE_CACHE_INTERRUPTIBLE_READS`)
+/// reaches parquet as an external error: report that interrupt, so the
+/// statement answers with a timeout or a cancel, not an internal error.
+fn async_parquet_error(stage: &str, path: &ObjectPath, error: ParquetError) -> Error {
+    match crate::store_limit::interrupt_in_chain(&error) {
+        Some(interrupt) => crate::range_cache::interrupt_error(interrupt),
+        None => Error::invariant(format!("parquet {stage} async {path}: {error}")),
+    }
 }
 
 impl ObjectStoreRangedReader {
@@ -1656,7 +1668,10 @@ impl RangedNodeBatchStream {
         self.inner
             .next_row_group()
             .await
-            .map_err(|e| Error::invariant(format!("parquet ranged row group: {e}")))
+            .map_err(|e| match crate::store_limit::interrupt_in_chain(&e) {
+                Some(interrupt) => crate::range_cache::interrupt_error(interrupt),
+                None => Error::invariant(format!("parquet ranged row group: {e}")),
+            })
     }
 
     pub fn stats(&self) -> &Arc<RangedNodeScanStats> {
@@ -1720,7 +1735,7 @@ pub async fn scan_after_async(
         ArrowReaderOptions::new().with_page_index(true),
     )
     .await
-    .map_err(|e| Error::invariant(format!("parquet limited open async {path}: {e}")))?;
+    .map_err(|e| async_parquet_error("limited open", &path, e))?;
     let md = builder.metadata().clone();
 
     check_node_schema(builder.schema(), label)?;
@@ -1738,7 +1753,7 @@ pub async fn scan_after_async(
     }
     let inner = builder
         .build()
-        .map_err(|e| Error::invariant(format!("parquet limited build async {path}: {e}")))?;
+        .map_err(|e| async_parquet_error("limited build", &path, e))?;
     Ok((
         RangedNodeBatchStream {
             inner,
@@ -1871,18 +1886,18 @@ pub async fn scan_rows_by_ordinals_async(
         ArrowReaderOptions::new().with_page_index(true),
     )
     .await
-    .map_err(|e| Error::invariant(format!("parquet ordinal open async {path}: {e}")))?;
+    .map_err(|e| async_parquet_error("ordinal open", &path, e))?;
     check_node_schema(builder.schema(), label)?;
     let total_rows = builder.metadata().file_metadata().num_rows() as u64;
     let selection = row_selection_for_ordinals(total_rows, &ordinals)?;
     let stream = builder
         .with_row_selection(selection)
         .build()
-        .map_err(|e| Error::invariant(format!("parquet ordinal build async {path}: {e}")))?;
+        .map_err(|e| async_parquet_error("ordinal build", &path, e))?;
     stream
         .try_collect()
         .await
-        .map_err(|e| Error::invariant(format!("parquet ordinal collect async {path}: {e}")))
+        .map_err(|e| async_parquet_error("ordinal collect", &path, e))
 }
 
 /// Shared driver for the ranged-read scans: open the stream builder over
@@ -1904,7 +1919,7 @@ async fn ranged_scan_selected_row_groups(
         ArrowReaderOptions::new().with_page_index(true),
     )
     .await
-    .map_err(|e| Error::invariant(format!("parquet open async {path}: {e}")))?;
+    .map_err(|e| async_parquet_error("open", &path, e))?;
     let md = builder.metadata().clone();
 
     // Same schema sanity check the sync `open()` does. The async reader
@@ -1924,7 +1939,7 @@ async fn ranged_scan_selected_row_groups(
     };
     let stream = builder
         .build()
-        .map_err(|e| Error::invariant(format!("parquet build async {path}: {e}")))?;
+        .map_err(|e| async_parquet_error("build", &path, e))?;
 
     // One decoded batch at a time, probing the query's guards between them:
     // a wide row group decodes for a second or more, and a path walk issues
@@ -1932,11 +1947,7 @@ async fn ranged_scan_selected_row_groups(
     let mut stream = stream;
     let mut batches: Vec<RecordBatch> = Vec::new();
     while let Some(batch) = stream.next().await {
-        batches.push(
-            batch.map_err(|e| {
-                Error::invariant(format!("parquet stream collect async {path}: {e}"))
-            })?,
-        );
+        batches.push(batch.map_err(|e| async_parquet_error("stream collect", &path, e))?);
         crate::cancel::check()?;
     }
     Ok((batches, md))

@@ -22,6 +22,7 @@ use crate::handshake::{negotiate, read_offers, write_response, Version};
 use crate::mapping::{
     params_from_bolt_map_owned, runtime_to_bolt, runtime_to_bolt_owned, ElementIdMode,
 };
+use crate::message::{bookmarks_from_extra, Bookmark};
 use crate::message::{Request, Response, DEFAULT_POST_AUTH_MESSAGE_BYTES, PRE_AUTH_MESSAGE_BYTES};
 use crate::state::State;
 use crate::value::Value;
@@ -545,6 +546,16 @@ pub enum BackendError {
     Cancelled(String),
     /// Anything else.
     Other(String),
+    // 3.6 c-replica
+    /// The server is a read replica and the request writes (a write-mode
+    /// BEGIN, or a statement that writes). Nothing ran; drivers treat
+    /// `Neo.ClientError.Cluster.NotALeader` as a routing error and retry on
+    /// the writer.
+    NotALeader(String),
+    /// The server is a read replica that has not reached the version of the
+    /// bookmarks the client sent within its wait budget. Nothing ran; a
+    /// retry (here or on the writer) may succeed.
+    BookmarkTimeout(String),
 }
 
 impl BackendError {
@@ -562,6 +573,8 @@ impl BackendError {
             BackendError::Cancelled(_) => "Neo.TransientError.Transaction.Terminated",
             BackendError::ResourceLimit(_) => "Neo.ClientError.Statement.ResourceLimitExceeded",
             BackendError::Other(_) => "Neo.DatabaseError.General.UnknownError",
+            BackendError::NotALeader(_) => "Neo.ClientError.Cluster.NotALeader",
+            BackendError::BookmarkTimeout(_) => "Neo.TransientError.Transaction.BookmarkTimeout",
         }
     }
 
@@ -578,6 +591,8 @@ impl BackendError {
             | BackendError::Timeout(s)
             | BackendError::ResourceLimit(s)
             | BackendError::Cancelled(s)
+            | BackendError::NotALeader(s)
+            | BackendError::BookmarkTimeout(s)
             | BackendError::Other(s) => s,
         }
     }
@@ -724,6 +739,94 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// The bookmark for the closing `SUCCESS` of an auto-commit statement
+    /// that wrote (any statement type other than read), so a driver chaining
+    /// `session.run()` writes causally has a bookmark to pass on, as it does
+    /// after COMMIT. Called right after such a RUN succeeds, with the RUN's
+    /// `db`. Default `None`: no bookmark, the pre-3.6 behaviour.
+    async fn auto_commit_bookmark(&self, db: Option<&str>) -> Option<String> {
+        let _ = db;
+        None
+    }
+
+    /// The NamiDB bookmarks a client sent with BEGIN or an auto-commit RUN
+    /// (see [`Bookmark`]), before the work starts. A backend that serves a
+    /// copy which can lag the writer (a read replica) waits here until it
+    /// has caught up with them, or fails (`BookmarkTimeout`). Called only
+    /// when at least one NamiDB bookmark was sent. Default: nothing to wait
+    /// for (a single engine is always at its own head).
+    async fn await_version(
+        &self,
+        db: Option<&str>,
+        bookmarks: &[Bookmark],
+    ) -> std::result::Result<(), BackendError> {
+        let _ = (db, bookmarks);
+        Ok(())
+    }
+
+    // 3.6 cf-replica (REP-8)
+    /// A request this backend refuses whatever version it waits for (a
+    /// write sent to a read replica), checked before the bookmark wait so
+    /// the client learns at once to send it elsewhere. `cypher` is the
+    /// auto-commit statement, `None` for BEGIN; `read_only` is the access
+    /// mode the client sent. Default: nothing is refused early.
+    async fn refuse_before_bookmark_wait(
+        &self,
+        db: Option<&str>,
+        read_only: bool,
+        cypher: Option<&str>,
+    ) -> Option<BackendError> {
+        let _ = (db, read_only, cypher);
+        None
+    }
+
+    // 3.6 cf-replica (REP-4)
+    /// The WRITE servers ROUTE announces: `None` is this server (`self`,
+    /// the single-server default); `Some(addresses)` lists others, and an
+    /// empty list announces no writer (a read replica with no primary
+    /// address to point at).
+    fn route_writers(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Auto-commit RUN carrying the transaction configuration from the
+    /// message's `extra` map (`tx_timeout`, `tx_metadata`; see [`TxConfig`])
+    /// as well as the `db` routing field. The default ignores the
+    /// configuration and delegates to [`Backend::run_with_cancellation_on`],
+    /// so a backend that does not support per-request timeouts keeps its own.
+    async fn run_with_config(
+        &self,
+        db: Option<&str>,
+        cypher: &str,
+        params: Params,
+        cancellation: RunCancellation,
+        config: &TxConfig,
+    ) -> std::result::Result<RunOutcome, BackendError> {
+        let _ = config;
+        self.run_with_cancellation_on(db, cypher, params, cancellation)
+            .await
+    }
+
+    /// BEGIN carrying the transaction configuration (see [`TxConfig`]) along
+    /// with the `db` routing field and the access mode. Returns the time the
+    /// backend granted the whole transaction (its `tx_timeout` after the
+    /// backend's own clamping), or `None` for no per-transaction budget. When
+    /// a budget is returned the session rolls the transaction back once it
+    /// is spent, even while the client is idle, so the writer it holds is
+    /// released at that moment; the next request in the transaction then
+    /// fails with `Neo.ClientError.Transaction.TransactionTimedOut`. The
+    /// default ignores the configuration, delegates to
+    /// [`Backend::begin_tx_on_mode`] and grants no budget.
+    async fn begin_tx_with_config(
+        &self,
+        db: Option<&str>,
+        read_only: bool,
+        config: &TxConfig,
+    ) -> std::result::Result<Option<std::time::Duration>, BackendError> {
+        let _ = config;
+        self.begin_tx_on_mode(db, read_only).await.map(|()| None)
+    }
+
     /// Called when the client issues LOGOFF, returning the connection to the
     /// unauthenticated state. The default is a no-op. An embedder that binds
     /// per-connection identity to its [`Backend`] out of band — e.g. a cloud
@@ -749,6 +852,58 @@ fn db_from_extra(extra: &BTreeMap<String, Value>) -> Option<String> {
 /// Absent means write mode, the Bolt default.
 fn read_only_from_extra(extra: &BTreeMap<String, Value>) -> bool {
     matches!(extra.get("mode"), Some(Value::String(m)) if m == "r")
+}
+
+/// The transaction configuration a driver sends in the `extra` map of an
+/// auto-commit RUN or of BEGIN (`session.run(q, timeout=...)`,
+/// `session.begin_transaction(timeout=..., metadata=...)`,
+/// `@unit_of_work(timeout=...)`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TxConfig {
+    /// `tx_timeout`, in milliseconds on the wire. `None` when absent or not
+    /// a non-negative integer. `Some(ZERO)` is what drivers send for "no
+    /// timeout"; a backend treats it as "the server's own timeout" (it never
+    /// lifts the server's limits).
+    pub timeout: Option<std::time::Duration>,
+    /// `tx_metadata`, the free-form map drivers attach to a transaction
+    /// (for logs and monitoring). `None` when absent or not a map.
+    pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+impl TxConfig {
+    /// Read `tx_timeout` and `tx_metadata` from a RUN/BEGIN `extra` map,
+    /// moving the metadata out of it (the map is not read for it again).
+    pub fn take_from_extra(extra: &mut BTreeMap<String, Value>) -> Self {
+        let timeout = match extra.get("tx_timeout") {
+            Some(Value::Int(ms)) if *ms >= 0 => Some(std::time::Duration::from_millis(*ms as u64)),
+            _ => None,
+        };
+        let metadata = match extra.remove("tx_metadata") {
+            Some(Value::Map(map)) => Some(map),
+            _ => None,
+        };
+        Self { timeout, metadata }
+    }
+}
+
+/// `NAMIDB_BOLT_TX_TIMEOUT=0` makes the session ignore RUN/BEGIN
+/// `tx_timeout` / `tx_metadata` (and the backend never sees them), which is
+/// the 3.5.5 behaviour. Read per request so tests can flip it.
+fn tx_config_enabled() -> bool {
+    !matches!(
+        std::env::var("NAMIDB_BOLT_TX_TIMEOUT")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
+
+fn tx_config_from_extra(extra: &mut BTreeMap<String, Value>) -> TxConfig {
+    if tx_config_enabled() {
+        TxConfig::take_from_extra(extra)
+    } else {
+        TxConfig::default()
+    }
 }
 
 /// Bound valid Bolt pipelining while a long RUN is in flight. A normal driver
@@ -787,6 +942,9 @@ pub struct Session<S: AsyncReadExt + AsyncWriteExt + Unpin> {
     /// Write counters of the in-flight stream, emitted as `stats` in the
     /// closing `SUCCESS` after PULL/DISCARD. Empty for reads.
     pending_counters: BTreeMap<String, i64>,
+    /// Bookmark of the in-flight auto-commit write, emitted as `bookmark`
+    /// in the closing `SUCCESS` after PULL/DISCARD.
+    pending_bookmark: Option<String>,
     /// Messages pipelined by the client while a RUN is executing. Reading the
     /// transport concurrently with the backend is what lets us notice EOF and
     /// cancel a runaway statement; valid early PULL/DISCARD messages are kept
@@ -824,6 +982,16 @@ pub struct Session<S: AsyncReadExt + AsyncWriteExt + Unpin> {
     /// When the currently-open transaction first blocked on a read. Reset to
     /// `None` whenever no transaction is open. Used to enforce `max_tx_lifetime`.
     tx_started: Option<tokio::time::Instant>,
+    /// When the open transaction's granted `tx_timeout` budget (see
+    /// [`Backend::begin_tx_with_config`]) runs out. `None` with no budget,
+    /// outside a transaction, and once the transaction has been expired.
+    tx_deadline: Option<tokio::time::Instant>,
+    /// The budget behind `tx_deadline`, for the failure message.
+    tx_budget: Option<std::time::Duration>,
+    /// The open transaction ran out of its `tx_timeout` budget and was
+    /// rolled back (releasing the writer) while no request was in flight.
+    /// The next request in it answers `TransactionTimedOut`; RESET clears it.
+    tx_expired: bool,
     /// Whether this session has completed authentication (the v5 HELLO +
     /// LOGON handshake, or the v4 HELLO that carries auth). RESET only
     /// recovers a session to READY once this is set: before auth a RESET
@@ -845,6 +1013,7 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
             version: None,
             pending_statement_type: None,
             pending_counters: BTreeMap::new(),
+            pending_bookmark: None,
             pending_fields: Vec::new(),
             pending_field_is_last_occurrence: Vec::new(),
             pending_rows: std::collections::VecDeque::new(),
@@ -858,6 +1027,9 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
             handshake_timeout: None,
             max_tx_lifetime: None,
             tx_started: None,
+            tx_deadline: None,
+            tx_budget: None,
+            tx_expired: false,
             authenticated: false,
         }
     }
@@ -970,8 +1142,19 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                         continue;
                     }
                 }
+                // The client's own tx_timeout: roll back the moment it is
+                // spent and answer the next request with the timeout.
+                if self
+                    .tx_deadline
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                {
+                    self.expire_tx().await;
+                }
             } else {
                 self.tx_started = None;
+                self.tx_deadline = None;
+                self.tx_budget = None;
+                self.tx_expired = false;
             }
             let pre_auth = !self.authenticated;
             let read_result = if let Some(body) = self.prefetched_messages.pop_front() {
@@ -993,9 +1176,28 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                     partial_timeout,
                 );
                 if in_tx {
-                    match self.tx_idle_timeout {
-                        Some(t) => match tokio::time::timeout(t, read).await {
+                    // Wake at the transaction's tx_timeout deadline as well
+                    // as at the idle timeout, whichever comes first.
+                    let idle_deadline = self
+                        .tx_idle_timeout
+                        .map(|t| tokio::time::Instant::now() + t);
+                    let wake = match (idle_deadline, self.tx_deadline) {
+                        (Some(idle), Some(tx)) => Some(idle.min(tx)),
+                        (idle, tx) => idle.or(tx),
+                    };
+                    match wake {
+                        Some(wake) => match tokio::time::timeout_at(wake, read).await {
                             Ok(r) => r,
+                            Err(_elapsed)
+                                if self
+                                    .tx_deadline
+                                    .is_some_and(|tx| tokio::time::Instant::now() >= tx) =>
+                            {
+                                // Not answered now (no request is in flight);
+                                // the next one in this transaction fails.
+                                self.expire_tx().await;
+                                continue;
+                            }
                             Err(_elapsed) => {
                                 self.fail_request(
                                     "Neo.TransientError.Transaction.LockClientStopped",
@@ -1132,6 +1334,32 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         }
     }
 
+    /// The open transaction ran out of its granted `tx_timeout` budget while
+    /// no request was executing: roll it back now (discarding what it staged
+    /// and releasing the writer it holds) and remember to fail the next
+    /// request in it. Nothing is written to the client here: Bolt answers
+    /// requests, and an unsolicited FAILURE would shift every later answer.
+    async fn expire_tx(&mut self) {
+        let _ = self.backend.rollback_tx().await;
+        drop(std::mem::take(&mut self.pending_rows));
+        drop(self.pending_retained.take());
+        self.tx_deadline = None;
+        self.tx_expired = true;
+    }
+
+    fn tx_expired_message(&self) -> String {
+        match self.tx_budget {
+            Some(budget) => format!(
+                "the transaction exceeded its timeout of {} ms (tx_timeout) and was rolled \
+                 back; nothing it ran was committed",
+                budget.as_millis()
+            ),
+            None => "the transaction exceeded its timeout and was rolled back; nothing it ran \
+                     was committed"
+                .to_string(),
+        }
+    }
+
     async fn do_handshake(&mut self) -> Result<()> {
         // Bound the 20-byte version handshake read: a client that connects and
         // sends nothing must not pin this task forever (slowloris).
@@ -1186,6 +1414,7 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
             drop(std::mem::take(&mut self.pending_field_is_last_occurrence));
             self.pending_statement_type = None;
             self.pending_counters.clear();
+            self.pending_bookmark = None;
             self.state = State::Ready;
             return self.write_response(Response::success_empty()).await;
         }
@@ -1202,6 +1431,15 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         // After a FAILURE, every non-RESET non-GOODBYE message is IGNORED.
         if self.state == State::Failed {
             return self.write_response(Response::Ignored).await;
+        }
+        // The transaction ran out of its tx_timeout while idle and has
+        // already been rolled back: this request is its answer.
+        if self.tx_expired && matches!(self.state, State::TxReady | State::TxStreaming) {
+            self.tx_expired = false;
+            let message = self.tx_expired_message();
+            return self
+                .fail_request("Neo.ClientError.Transaction.TransactionTimedOut", message)
+                .await;
         }
 
         match self.state {
@@ -1273,21 +1511,63 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
             Request::Run {
                 cypher,
                 params,
-                extra,
+                mut extra,
             } => {
                 let db = db_from_extra(&extra);
-                self.execute_run(&cypher, params, element_mode, false, db)
+                let bookmarks = bookmarks_from_extra(&extra);
+                let read_only = read_only_from_extra(&extra);
+                let config = tx_config_from_extra(&mut extra);
+                drop(extra);
+                if !bookmarks.is_empty() {
+                    if let Some(e) = self
+                        .backend
+                        .refuse_before_bookmark_wait(
+                            db.as_deref(),
+                            read_only,
+                            Some(cypher.as_str()),
+                        )
+                        .await
+                    {
+                        return self.fail_request(e.code(), e.message().to_string()).await;
+                    }
+                    if let Err(e) = self.backend.await_version(db.as_deref(), &bookmarks).await {
+                        return self.fail_request(e.code(), e.message().to_string()).await;
+                    }
+                }
+                self.execute_run_with(&cypher, params, element_mode, false, db, config)
                     .await
             }
-            Request::Begin(extra) => {
+            Request::Begin(mut extra) => {
                 let db = db_from_extra(&extra);
                 let read_only = read_only_from_extra(&extra);
+                let bookmarks = bookmarks_from_extra(&extra);
+                let config = tx_config_from_extra(&mut extra);
+                drop(extra);
+                if !bookmarks.is_empty() {
+                    if let Some(e) = self
+                        .backend
+                        .refuse_before_bookmark_wait(db.as_deref(), read_only, None)
+                        .await
+                    {
+                        return self.fail_request(e.code(), e.message().to_string()).await;
+                    }
+                    if let Err(e) = self.backend.await_version(db.as_deref(), &bookmarks).await {
+                        return self.fail_request(e.code(), e.message().to_string()).await;
+                    }
+                }
                 match self
                     .backend
-                    .begin_tx_on_mode(db.as_deref(), read_only)
+                    .begin_tx_with_config(db.as_deref(), read_only, &config)
                     .await
                 {
-                    Ok(()) => {
+                    Ok(budget) => {
+                        // The budget counts from the moment the backend
+                        // opened the transaction (after any writer wait).
+                        let budget = budget.filter(|budget| !budget.is_zero());
+                        self.tx_budget = budget;
+                        self.tx_deadline =
+                            budget.map(|budget| tokio::time::Instant::now() + budget);
+                        self.tx_expired = false;
                         self.state = State::TxReady;
                         self.write_response(Response::success_empty()).await
                     }
@@ -1417,6 +1697,9 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
                         .collect();
                     meta.insert("stats".into(), Value::Map(stats));
                 }
+                if let Some(bookmark) = self.pending_bookmark.take() {
+                    meta.insert("bookmark".into(), Value::String(bookmark));
+                }
                 if self.state == State::TxStreaming {
                     self.state = State::TxReady;
                 } else {
@@ -1438,14 +1721,36 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_run(
+        &mut self,
+        cypher: &str,
+        bolt_params: BTreeMap<String, Value>,
+        element_mode: ElementIdMode,
+        inside_tx: bool,
+        db: Option<String>,
+    ) -> Result<()> {
+        self.execute_run_with(
+            cypher,
+            bolt_params,
+            element_mode,
+            inside_tx,
+            db,
+            TxConfig::default(),
+        )
+        .await
+    }
+
+    /// [`Self::execute_run`] with an auto-commit RUN's transaction
+    /// configuration (3.6 c-bolt).
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_run_with(
         &mut self,
         cypher: &str,
         bolt_params: BTreeMap<String, Value>,
         _element_mode: ElementIdMode,
         inside_tx: bool,
         db: Option<String>,
+        config: TxConfig,
     ) -> Result<()> {
         let params = params_from_bolt_map_owned(bolt_params);
         // Inside an explicit transaction the statement stages into the open
@@ -1462,11 +1767,12 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         let run = if inside_tx {
             Box::pin(backend.run_in_tx_with_cancellation(cypher, params, cancellation.clone()))
         } else {
-            Box::pin(backend.run_with_cancellation_on(
+            Box::pin(backend.run_with_config(
                 db.as_deref(),
                 cypher,
                 params,
                 cancellation.clone(),
+                &config,
             ))
         };
         tokio::pin!(run);
@@ -1610,6 +1916,10 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         };
         self.pending_statement_type = Some(statement_type);
         self.pending_counters = counters;
+        self.pending_bookmark = None;
+        if !inside_tx && statement_type != StatementType::Read {
+            self.pending_bookmark = self.backend.auto_commit_bookmark(db.as_deref()).await;
+        }
         Ok(())
     }
 
@@ -1633,23 +1943,27 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         let mut rt = BTreeMap::new();
         rt.insert("ttl".into(), Value::Int(300));
         rt.insert("db".into(), Value::String("namidb".into()));
-        let server_block = |role: &str| -> BTreeMap<String, Value> {
+        let server_block = |role: &str, addresses: Vec<String>| -> BTreeMap<String, Value> {
             let mut m = BTreeMap::new();
             m.insert("role".into(), Value::String(role.into()));
             m.insert(
                 "addresses".into(),
-                Value::List(vec![Value::String("self".into())]),
+                Value::List(addresses.into_iter().map(Value::String).collect()),
             );
             m
         };
-        rt.insert(
-            "servers".into(),
-            Value::List(vec![
-                Value::Map(server_block("WRITE")),
-                Value::Map(server_block("READ")),
-                Value::Map(server_block("ROUTE")),
-            ]),
-        );
+        let me = || vec!["self".to_string()];
+        // 3.6 cf-replica (REP-4): a read replica does not announce itself
+        // as the writer (a routing driver would retry its writes here until
+        // it gives up); it names the primary, or no writer at all.
+        let writers = self.backend.route_writers().unwrap_or_else(me);
+        let mut servers = Vec::with_capacity(3);
+        if !writers.is_empty() {
+            servers.push(Value::Map(server_block("WRITE", writers)));
+        }
+        servers.push(Value::Map(server_block("READ", me())));
+        servers.push(Value::Map(server_block("ROUTE", me())));
+        rt.insert("servers".into(), Value::List(servers));
         let mut meta = BTreeMap::new();
         meta.insert("rt".into(), Value::Map(rt));
         self.write_response(Response::Success(meta)).await
@@ -1714,6 +2028,7 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> Session<S> {
         drop(std::mem::take(&mut self.pending_field_is_last_occurrence));
         self.pending_statement_type = None;
         self.pending_counters.clear();
+        self.pending_bookmark = None;
 
         if was_in_tx {
             let _ = self.backend.rollback_tx().await;
@@ -4428,5 +4743,602 @@ mod tests {
             ),
             other => panic!("expected FAILURE, got {other:?}"),
         }
+    }
+
+    /// 3.6 p2: drivers chain causally over auto-commit writes. A write's
+    /// closing summary carries a bookmark, a read's does not, and the
+    /// bookmarks a later session sends (BEGIN and auto-commit RUN) reach the
+    /// backend parsed, with foreign entries dropped.
+    #[tokio::test]
+    async fn auto_commit_writes_emit_bookmarks_and_sent_bookmarks_reach_the_backend() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct VersionedBackend {
+            version: AtomicU64,
+            awaited: std::sync::Mutex<Vec<(Option<String>, Vec<Bookmark>)>>,
+        }
+
+        #[async_trait]
+        impl Backend for VersionedBackend {
+            async fn run(
+                &self,
+                cypher: &str,
+                _params: Params,
+            ) -> std::result::Result<RunOutcome, BackendError> {
+                let statement_type = if cypher.starts_with("CREATE") {
+                    self.version.fetch_add(1, Ordering::SeqCst);
+                    StatementType::Write
+                } else {
+                    StatementType::Read
+                };
+                Ok(RunOutcome {
+                    statement_type,
+                    ..RunOutcome::default()
+                })
+            }
+
+            async fn auto_commit_bookmark(&self, _db: Option<&str>) -> Option<String> {
+                Some(Bookmark::format(
+                    Some("ns"),
+                    self.version.load(Ordering::SeqCst),
+                ))
+            }
+
+            async fn await_version(
+                &self,
+                db: Option<&str>,
+                bookmarks: &[Bookmark],
+            ) -> std::result::Result<(), BackendError> {
+                self.awaited
+                    .lock()
+                    .unwrap()
+                    .push((db.map(str::to_string), bookmarks.to_vec()));
+                Ok(())
+            }
+        }
+
+        async fn connect(
+            backend: Arc<VersionedBackend>,
+        ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+            let (mut client, server) = duplex(64 * 1024);
+            let session = Session::new(
+                server,
+                ServerInfo {
+                    agent: "NamiDB/test".into(),
+                    connection_id: "test-bookmarks".into(),
+                },
+                AuthPolicy::Open,
+                backend,
+            );
+            let task = tokio::spawn(async move { session.run().await });
+            send_handshake(&mut client).await;
+            let _ = read_handshake_reply(&mut client).await;
+            write_msg(
+                &mut client,
+                &pack_request(&Value::Struct {
+                    tag: crate::value::struct_tag::HELLO,
+                    fields: vec![Value::Map(BTreeMap::new())],
+                }),
+            )
+            .await;
+            let _ = read_msg(&mut client).await;
+            write_msg(
+                &mut client,
+                &pack_request(&Value::Struct {
+                    tag: crate::value::struct_tag::LOGON,
+                    fields: vec![Value::Map(BTreeMap::from([(
+                        "scheme".into(),
+                        Value::String("none".into()),
+                    )]))],
+                }),
+            )
+            .await;
+            let _ = read_msg(&mut client).await;
+            (client, task)
+        }
+
+        /// RUN + PULL; the closing summary's metadata.
+        async fn run_and_pull(
+            client: &mut tokio::io::DuplexStream,
+            cypher: &str,
+            extra: BTreeMap<String, Value>,
+        ) -> BTreeMap<String, Value> {
+            write_msg(
+                client,
+                &pack_request(&Value::Struct {
+                    tag: crate::value::struct_tag::RUN,
+                    fields: vec![
+                        Value::String(cypher.into()),
+                        Value::Map(BTreeMap::new()),
+                        Value::Map(extra),
+                    ],
+                }),
+            )
+            .await;
+            assert!(matches!(
+                decode_response(&read_msg(client).await),
+                Response::Success(_)
+            ));
+            write_msg(
+                client,
+                &pack_request(&Value::Struct {
+                    tag: crate::value::struct_tag::PULL,
+                    fields: vec![Value::Map(BTreeMap::from([("n".into(), Value::Int(-1))]))],
+                }),
+            )
+            .await;
+            match decode_response(&read_msg(client).await) {
+                Response::Success(meta) => meta,
+                other => panic!("PULL answered {other:?}"),
+            }
+        }
+
+        let backend = Arc::new(VersionedBackend {
+            version: AtomicU64::new(4),
+            awaited: std::sync::Mutex::new(Vec::new()),
+        });
+
+        // Session 1: a write, then a read.
+        let (mut client, task) = connect(backend.clone()).await;
+        let summary = run_and_pull(&mut client, "CREATE (:A)", BTreeMap::new()).await;
+        let bookmark = match summary.get("bookmark") {
+            Some(Value::String(b)) => b.clone(),
+            other => panic!("auto-commit write summary without a bookmark: {other:?}"),
+        };
+        assert_eq!(bookmark, "namidb:ns:v5");
+        let summary = run_and_pull(&mut client, "MATCH (a) RETURN a", BTreeMap::new()).await;
+        assert!(
+            !summary.contains_key("bookmark"),
+            "a read emits no bookmark"
+        );
+        assert!(
+            backend.awaited.lock().unwrap().is_empty(),
+            "no bookmarks sent yet"
+        );
+        drop(client);
+        let _ = task.await.expect("session task panicked");
+
+        // Session 2 chains on session 1's bookmark (driver shape), with a
+        // foreign bookmark alongside.
+        let (mut client, task) = connect(backend.clone()).await;
+        let bookmarks = Value::List(vec![
+            Value::String(bookmark.clone()),
+            Value::String("FB:foreign".into()),
+            Value::Int(3),
+        ]);
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::BEGIN,
+                fields: vec![Value::Map(BTreeMap::from([
+                    ("bookmarks".into(), bookmarks.clone()),
+                    ("mode".into(), Value::String("r".into())),
+                    ("db".into(), Value::String("ns".into())),
+                ]))],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::ROLLBACK,
+                fields: vec![],
+            }),
+        )
+        .await;
+        let _ = read_msg(&mut client).await;
+        let _ = run_and_pull(
+            &mut client,
+            "MATCH (a) RETURN a",
+            BTreeMap::from([("bookmarks".into(), bookmarks)]),
+        )
+        .await;
+        // Only garbage: nothing to wait for, so the backend is not asked.
+        let _ = run_and_pull(
+            &mut client,
+            "MATCH (a) RETURN a",
+            BTreeMap::from([(
+                "bookmarks".into(),
+                Value::List(vec![Value::String("namidb:vX".into())]),
+            )]),
+        )
+        .await;
+        let awaited = backend.awaited.lock().unwrap().clone();
+        let expected = vec![Bookmark {
+            namespace: Some("ns".into()),
+            version: 5,
+        }];
+        assert_eq!(
+            awaited,
+            vec![(Some("ns".to_string()), expected.clone()), (None, expected)]
+        );
+        drop(client);
+        let _ = task.await.expect("session task panicked");
+    }
+
+    /// 3.6 c-bolt: RUN and BEGIN `tx_timeout` / `tx_metadata` reach the
+    /// backend; a granted transaction budget rolls an idle transaction back
+    /// at its deadline (releasing the writer) without an unsolicited answer,
+    /// and the next request in it fails with the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn tx_timeout_reaches_the_backend_and_expires_an_idle_transaction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct ConfigBackend {
+            runs: StdMutex<Vec<TxConfig>>,
+            begins: StdMutex<Vec<TxConfig>>,
+            rollbacks: AtomicUsize,
+            commits: AtomicUsize,
+        }
+        #[async_trait]
+        impl Backend for ConfigBackend {
+            async fn run(
+                &self,
+                _cypher: &str,
+                _params: Params,
+            ) -> std::result::Result<RunOutcome, BackendError> {
+                Ok(RunOutcome::default())
+            }
+            async fn run_with_config(
+                &self,
+                _db: Option<&str>,
+                _cypher: &str,
+                _params: Params,
+                _cancellation: RunCancellation,
+                config: &TxConfig,
+            ) -> std::result::Result<RunOutcome, BackendError> {
+                self.runs.lock().unwrap().push(config.clone());
+                Ok(RunOutcome::default())
+            }
+            async fn begin_tx_with_config(
+                &self,
+                _db: Option<&str>,
+                _read_only: bool,
+                config: &TxConfig,
+            ) -> std::result::Result<Option<std::time::Duration>, BackendError> {
+                self.begins.lock().unwrap().push(config.clone());
+                // Grants what was asked, capped at 2 s (a server maximum).
+                Ok(config
+                    .timeout
+                    .map(|t| t.min(std::time::Duration::from_secs(2))))
+            }
+            async fn commit_tx(&self) -> std::result::Result<(), BackendError> {
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn rollback_tx(&self) -> std::result::Result<(), BackendError> {
+                self.rollbacks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(ConfigBackend::default());
+        let (mut client, server) = duplex(64 * 1024);
+        let session = Session::new(
+            server,
+            ServerInfo {
+                agent: "NamiDB/test".into(),
+                connection_id: "test-conn".into(),
+            },
+            AuthPolicy::Open,
+            Arc::clone(&backend) as Arc<dyn Backend>,
+        );
+        let task = tokio::spawn(async move { session.run().await });
+        send_handshake(&mut client).await;
+        let _ = read_handshake_reply(&mut client).await;
+        for (tag, fields) in [
+            (crate::value::struct_tag::HELLO, BTreeMap::new()),
+            (
+                crate::value::struct_tag::LOGON,
+                BTreeMap::from([("scheme".into(), Value::String("none".into()))]),
+            ),
+        ] {
+            write_msg(
+                &mut client,
+                &pack_request(&Value::Struct {
+                    tag,
+                    fields: vec![Value::Map(fields)],
+                }),
+            )
+            .await;
+            let _ = read_msg(&mut client).await;
+        }
+        let metadata = BTreeMap::from([("app".into(), Value::String("A".into()))]);
+
+        // Auto-commit RUN with tx_timeout and tx_metadata.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::RUN,
+                fields: vec![
+                    Value::String("RETURN 1".into()),
+                    Value::Map(BTreeMap::new()),
+                    Value::Map(BTreeMap::from([
+                        ("tx_timeout".into(), Value::Int(1500)),
+                        ("tx_metadata".into(), Value::Map(metadata.clone())),
+                    ])),
+                ],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::DISCARD,
+                fields: vec![Value::Map(BTreeMap::from([("n".into(), Value::Int(-1))]))],
+            }),
+        )
+        .await;
+        let _ = read_msg(&mut client).await;
+        assert_eq!(
+            backend.runs.lock().unwrap().clone(),
+            vec![TxConfig {
+                timeout: Some(std::time::Duration::from_millis(1500)),
+                metadata: Some(metadata.clone()),
+            }]
+        );
+
+        // BEGIN asking for 60 s: the backend grants 2 s.
+        let begin = |ms: i64| {
+            pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::BEGIN,
+                fields: vec![Value::Map(BTreeMap::from([(
+                    "tx_timeout".into(),
+                    Value::Int(ms),
+                )]))],
+            })
+        };
+        write_msg(&mut client, &begin(60_000)).await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        assert_eq!(
+            backend.begins.lock().unwrap()[0].timeout,
+            Some(std::time::Duration::from_secs(60))
+        );
+
+        // Idle past the granted budget: rolled back at the deadline, with
+        // nothing sent to the client.
+        tokio::time::sleep(std::time::Duration::from_millis(1900)).await;
+        assert_eq!(backend.rollbacks.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            backend.rollbacks.load(Ordering::SeqCst),
+            1,
+            "the transaction must be rolled back the moment its budget is spent"
+        );
+
+        // The next request (COMMIT) is answered with the timeout, not
+        // committed; then RESET recovers the session.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::COMMIT,
+                fields: vec![],
+            }),
+        )
+        .await;
+        match decode_response(&read_msg(&mut client).await) {
+            Response::Failure(meta) => assert_eq!(
+                meta.get("code"),
+                Some(&Value::String(
+                    "Neo.ClientError.Transaction.TransactionTimedOut".into()
+                ))
+            ),
+            other => panic!("COMMIT after the tx_timeout answered {other:?}"),
+        }
+        assert_eq!(backend.commits.load(Ordering::SeqCst), 0);
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::RESET,
+                fields: vec![],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+
+        // A transaction inside its budget commits normally.
+        write_msg(&mut client, &begin(1000)).await;
+        let _ = read_msg(&mut client).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::COMMIT,
+                fields: vec![],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        assert_eq!(backend.commits.load(Ordering::SeqCst), 1);
+        drop(client);
+        let _ = task.await.expect("session task panicked");
+    }
+
+    // 3.6 cf-replica (REP-4, REP-8)
+    /// A backend that announces no writer (a read replica) gets a ROUTE
+    /// table without WRITE servers, and a write it refuses early is refused
+    /// before the bookmark wait (which never runs).
+    #[tokio::test]
+    async fn a_read_replica_routes_no_writes_and_refuses_them_before_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReplicaLike {
+            waits: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Backend for ReplicaLike {
+            async fn run(
+                &self,
+                _cypher: &str,
+                _params: Params,
+            ) -> std::result::Result<RunOutcome, BackendError> {
+                Ok(RunOutcome::default())
+            }
+
+            async fn await_version(
+                &self,
+                _db: Option<&str>,
+                _bookmarks: &[Bookmark],
+            ) -> std::result::Result<(), BackendError> {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn refuse_before_bookmark_wait(
+                &self,
+                _db: Option<&str>,
+                read_only: bool,
+                cypher: Option<&str>,
+            ) -> Option<BackendError> {
+                let writes = match cypher {
+                    Some(c) => c.starts_with("CREATE"),
+                    None => !read_only,
+                };
+                writes.then(|| BackendError::NotALeader("send writes to the primary".into()))
+            }
+
+            fn route_writers(&self) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+        }
+
+        let backend = Arc::new(ReplicaLike {
+            waits: AtomicUsize::new(0),
+        });
+        let (mut client, server) = duplex(64 * 1024);
+        let session = Session::new(
+            server,
+            ServerInfo {
+                agent: "NamiDB/test".into(),
+                connection_id: "test-replica".into(),
+            },
+            AuthPolicy::Open,
+            backend.clone(),
+        );
+        let task = tokio::spawn(async move { session.run().await });
+        send_handshake(&mut client).await;
+        let _ = read_handshake_reply(&mut client).await;
+        for (tag, field) in [
+            (crate::value::struct_tag::HELLO, BTreeMap::new()),
+            (
+                crate::value::struct_tag::LOGON,
+                BTreeMap::from([("scheme".into(), Value::String("none".into()))]),
+            ),
+        ] {
+            write_msg(
+                &mut client,
+                &pack_request(&Value::Struct {
+                    tag,
+                    fields: vec![Value::Map(field)],
+                }),
+            )
+            .await;
+            let _ = read_msg(&mut client).await;
+        }
+
+        // ROUTE: READ and ROUTE are this server, no WRITE entry.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::ROUTE,
+                fields: vec![
+                    Value::Map(BTreeMap::new()),
+                    Value::List(vec![]),
+                    Value::Map(BTreeMap::new()),
+                ],
+            }),
+        )
+        .await;
+        let meta = match decode_response(&read_msg(&mut client).await) {
+            Response::Success(meta) => meta,
+            other => panic!("ROUTE answered {other:?}"),
+        };
+        let Some(Value::Map(rt)) = meta.get("rt") else {
+            panic!("no routing table in {meta:?}");
+        };
+        let Some(Value::List(servers)) = rt.get("servers") else {
+            panic!("no servers in {rt:?}");
+        };
+        let roles: Vec<String> = servers
+            .iter()
+            .filter_map(|s| match s {
+                Value::Map(m) => match m.get("role") {
+                    Some(Value::String(r)) => Some(r.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(roles, vec!["READ".to_string(), "ROUTE".to_string()]);
+
+        // A write-mode BEGIN with a bookmark: refused before any wait.
+        let bookmarks = Value::List(vec![Value::String("namidb:ns:v9".into())]);
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::BEGIN,
+                fields: vec![Value::Map(BTreeMap::from([(
+                    "bookmarks".into(),
+                    bookmarks.clone(),
+                )]))],
+            }),
+        )
+        .await;
+        match decode_response(&read_msg(&mut client).await) {
+            Response::Failure(meta) => assert_eq!(
+                meta.get("code"),
+                Some(&Value::String("Neo.ClientError.Cluster.NotALeader".into()))
+            ),
+            other => panic!("write BEGIN answered {other:?}"),
+        }
+        assert_eq!(backend.waits.load(Ordering::SeqCst), 0);
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::RESET,
+                fields: vec![],
+            }),
+        )
+        .await;
+        let _ = read_msg(&mut client).await;
+
+        // A read-mode BEGIN with the same bookmark waits.
+        write_msg(
+            &mut client,
+            &pack_request(&Value::Struct {
+                tag: crate::value::struct_tag::BEGIN,
+                fields: vec![Value::Map(BTreeMap::from([
+                    ("bookmarks".into(), bookmarks),
+                    ("mode".into(), Value::String("r".into())),
+                ]))],
+            }),
+        )
+        .await;
+        assert!(matches!(
+            decode_response(&read_msg(&mut client).await),
+            Response::Success(_)
+        ));
+        assert_eq!(backend.waits.load(Ordering::SeqCst), 1);
+        drop(client);
+        let _ = task.await.expect("session task panicked");
     }
 }

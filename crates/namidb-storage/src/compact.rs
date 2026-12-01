@@ -460,6 +460,10 @@ impl CompactionBasis {
     /// activations: the long search work, for a caller that runs delta
     /// consolidations in passes of their own meanwhile.
     pub async fn prepare_search_bases(&self, schema: &Schema) -> Result<PreparedCompaction> {
+        #[cfg(any(feature = "vector-index", feature = "text-index"))]
+        if let Some(prepared) = self.resume_search_base().await? {
+            return Ok(prepared);
+        }
         self.prepare_scoped(schema, CompactionScope::SearchBases)
             .await
     }
@@ -493,8 +497,147 @@ impl CompactionBasis {
             compaction_level_ratio(),
             scope,
             &self.protected_search,
+            None,
         )
         .await
+    }
+
+    /// The durable build job of `kind` for search index `index` (full-text,
+    /// or vector since 3.6 c-t2b) that can still install into this basis
+    /// ([`crate::search_build`]), or `None`. A job under the index's key that
+    /// no longer applies is discarded.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    async fn lookup_build_job(
+        &self,
+        kind: crate::search_build::BuildKind,
+        index: &str,
+    ) -> Result<Option<crate::search_build::BuildCheckpoint>> {
+        if crate::search_build::config_for(self.manifest_store.paths()).is_none() {
+            return Ok(None);
+        }
+        let manifest = &self.base.manifest;
+        let search_kind = kind.search_kind();
+        let Some(state) = manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.kind == search_kind && state.index_name == index)
+        else {
+            return Ok(None);
+        };
+        let store = self.manifest_store.store();
+        let paths = self.manifest_store.paths();
+        let job =
+            crate::search_build::job_id(kind, index, state.generation_id, &state.catalog_signature);
+        let Some(checkpoint) =
+            crate::search_build::latest_checkpoint(store.as_ref(), paths, &job).await?
+        else {
+            return Ok(None);
+        };
+        if checkpoint.kind == kind
+            && checkpoint.basis_version <= manifest.version
+            && checkpoint.applies_to(manifest)
+        {
+            return Ok(Some(checkpoint));
+        }
+        tracing::info!(
+            index,
+            job = %job,
+            basis_version = checkpoint.basis_version,
+            "discarding a search index build checkpoint the index no longer matches"
+        );
+        crate::search_build::record_resume(kind, crate::search_build::ResumeOutcome::Discarded);
+        crate::search_build::discard_job(store.as_ref(), paths, &job).await?;
+        Ok(None)
+    }
+
+    /// Continue a durable base build this basis plans (an earlier process
+    /// stopped it; full-text, or vector since 3.6 c-t2b): prepare that one
+    /// base against the basis the job started from (its lease kept it),
+    /// which installs into the current manifest with the usual prefix
+    /// rebase. `None` when there is none.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    async fn resume_search_base(&self) -> Result<Option<PreparedCompaction>> {
+        for ((kind, index), _) in self.planned_search_bases() {
+            let build_kind = match kind {
+                #[cfg(feature = "text-index")]
+                crate::search_lsm::SearchLsmKind::Text => crate::search_build::BuildKind::TextBase,
+                #[cfg(feature = "vector-index")]
+                crate::search_lsm::SearchLsmKind::Vector
+                    if crate::search_build::vector_checkpoints_enabled(
+                        self.manifest_store.paths(),
+                    ) =>
+                {
+                    crate::search_build::BuildKind::VectorBase
+                }
+                #[allow(unreachable_patterns)]
+                _ => continue,
+            };
+            let Some(checkpoint) = self.lookup_build_job(build_kind, &index).await? else {
+                continue;
+            };
+            let job = checkpoint.job_id.clone();
+            let basis = match self
+                .manifest_store
+                .load_manifest_at(checkpoint.basis_version)
+                .await
+            {
+                Ok(basis) => basis,
+                Err(Error::ManifestNotFound(_))
+                | Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+                    crate::search_build::record_resume(
+                        build_kind,
+                        crate::search_build::ResumeOutcome::Discarded,
+                    );
+                    crate::search_build::discard_job(
+                        self.manifest_store.store().as_ref(),
+                        self.manifest_store.paths(),
+                        &job,
+                    )
+                    .await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // Only this index's base: every other generation is protected.
+            let protected = basis
+                .search_lsm
+                .iter()
+                .filter(|state| !(state.kind == kind && state.index_name == index))
+                .map(|state| ((state.kind, state.index_name.clone()), 0))
+                .collect::<HashMap<_, _>>();
+            let schema = basis.schema.clone();
+            let base = LoadedManifest::new(
+                self.base.pointer.clone(),
+                self.base.pointer_etag.clone(),
+                self.base.pointer_version.clone(),
+                basis,
+            );
+            let prepared = prepare_leveled_scoped(
+                &self.manifest_store,
+                &self.fence,
+                &base,
+                &schema,
+                compaction_base_bytes(),
+                compaction_level_ratio(),
+                CompactionScope::SearchBases,
+                &protected,
+                Some(checkpoint),
+            )
+            .await?;
+            if prepared.search_compactions.is_empty() {
+                // The old basis no longer plans this base (a policy change):
+                // the job can never finish; plan from the current basis.
+                crate::search_build::discard_job(
+                    self.manifest_store.store().as_ref(),
+                    self.manifest_store.paths(),
+                    &job,
+                )
+                .await?;
+                continue;
+            }
+            return Ok(Some(prepared));
+        }
+        Ok(None)
     }
 }
 
@@ -554,6 +697,8 @@ pub struct PreparedTextReanalysis {
     )>,
     /// Every object a catch-up uploaded, including superseded attempts.
     catch_up_uploads: Vec<String>,
+    /// The base build continued a durable checkpoint job.
+    resumed: bool,
 }
 
 #[cfg(feature = "text-index")]
@@ -641,6 +786,30 @@ impl PreparedTextReanalysis {
             })
     }
 
+    /// The durable checkpoint job of this rebuild's base build, if it wrote
+    /// one ([`crate::search_build`]). An install deletes it; a caller that
+    /// abandons the rebuild deletes it with [`Self::discard_build_job`].
+    pub fn build_job(&self) -> Option<crate::search_build::DurableJob> {
+        self.inner
+            .search_build_hold
+            .as_ref()
+            .and_then(|hold| hold.durable_jobs().into_iter().next())
+    }
+
+    /// Whether the base build resumed a job an earlier process checkpointed.
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// Delete the build job of an abandoned rebuild (best effort).
+    pub async fn discard_build_job(&self) {
+        if let Some(hold) = self.inner.search_build_hold.as_ref() {
+            for job in hold.take_durable_jobs() {
+                job.discard().await;
+            }
+        }
+    }
+
     /// Whether the catch-up covers exactly what `manifest` appended after the
     /// basis, so an install against it needs no further catch-up.
     pub fn caught_up_with(&self, manifest: &crate::manifest::Manifest) -> Result<bool> {
@@ -705,12 +874,99 @@ impl CompactionBasis {
 
     /// Build a folded base for the legacy text index `index_name` off-lock.
     /// `Ok(None)` when the index is no longer a candidate.
+    ///
+    /// The base build checkpoints durably ([`crate::search_build`]): when an
+    /// earlier process left a job for this index that still applies, the
+    /// rebuild continues it against the basis it started from (its lease kept
+    /// that basis alive) instead of starting over; [`Self::catch_up_text_reanalysis`]
+    /// then covers everything written since that basis, as usual.
     pub async fn prepare_text_reanalysis(
         &self,
         index_name: &str,
     ) -> Result<Option<PreparedTextReanalysis>> {
+        use crate::search_build::{BuildKind, ResumeOutcome};
+        let mut resume = self
+            .lookup_build_job(BuildKind::TextReanalysis, index_name)
+            .await?;
+        let mut base = self.base.clone();
+        if let Some(checkpoint) = resume.as_ref() {
+            let current_descriptor = self
+                .base
+                .manifest
+                .text_indexes
+                .iter()
+                .find(|descriptor| descriptor.name == index_name);
+            let loaded = match self
+                .manifest_store
+                .load_manifest_at(checkpoint.basis_version)
+                .await
+            {
+                Ok(loaded) => Some(loaded),
+                Err(Error::ManifestNotFound(_))
+                | Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => None,
+                Err(error) => return Err(error),
+            };
+            match loaded.filter(|loaded| {
+                loaded
+                    .text_indexes
+                    .iter()
+                    .find(|descriptor| descriptor.name == index_name)
+                    == current_descriptor
+            }) {
+                Some(loaded) => {
+                    base = LoadedManifest::new(
+                        self.base.pointer.clone(),
+                        self.base.pointer_etag.clone(),
+                        self.base.pointer_version.clone(),
+                        loaded,
+                    );
+                }
+                None => {
+                    crate::search_build::record_resume(
+                        BuildKind::TextReanalysis,
+                        ResumeOutcome::Discarded,
+                    );
+                    crate::search_build::discard_job(
+                        self.manifest_store.store().as_ref(),
+                        self.manifest_store.paths(),
+                        &checkpoint.job_id,
+                    )
+                    .await?;
+                    resume = None;
+                }
+            }
+        }
+        let published_signature = base
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| {
+                state.kind == crate::search_lsm::SearchLsmKind::Text
+                    && state.index_name == index_name
+            })
+            .map(|state| state.catalog_signature.clone());
+        let checkpoint = search_lsm_compact::BuildCheckpointRequest::for_paths(
+            self.manifest_store.paths(),
+            BuildKind::TextReanalysis,
+            self.fence.epoch.as_u64(),
+        )
+        .map(|mut request| {
+            request.source_signature = published_signature;
+            request.resume = resume;
+            request
+        });
+        self.prepare_text_reanalysis_from(&base, index_name, checkpoint)
+            .await
+    }
+
+    async fn prepare_text_reanalysis_from(
+        &self,
+        base: &LoadedManifest,
+        index_name: &str,
+        checkpoint: Option<search_lsm_compact::BuildCheckpointRequest>,
+    ) -> Result<Option<PreparedTextReanalysis>> {
         let target = crate::text::TextAnalyzer::Folded;
-        let manifest = &self.base.manifest;
+        let manifest = &base.manifest;
         let Some(basis_descriptor) = manifest
             .text_indexes
             .iter()
@@ -741,18 +997,20 @@ impl CompactionBasis {
             return Ok(None);
         };
         let derived = LoadedManifest::new(
-            self.base.pointer.clone(),
-            self.base.pointer_etag.clone(),
-            self.base.pointer_version.clone(),
+            base.pointer.clone(),
+            base.pointer_etag.clone(),
+            base.pointer_version.clone(),
             derived,
         );
-        let (search_compactions, search_build_hold) = search_lsm_compact::prepare_text_reanalysis(
-            self.manifest_store.store().clone(),
-            self.manifest_store.paths(),
-            &derived,
-            selection,
-        )
-        .await?;
+        let (search_compactions, search_build_hold) =
+            search_lsm_compact::prepare_text_reanalysis_checkpointed(
+                self.manifest_store.store().clone(),
+                self.manifest_store.paths(),
+                &derived,
+                selection,
+                checkpoint,
+            )
+            .await?;
         if search_compactions.is_empty() {
             return Ok(None);
         }
@@ -785,6 +1043,9 @@ impl CompactionBasis {
             })
             .into_iter()
             .collect();
+        let resumed = search_build_hold
+            .as_ref()
+            .is_some_and(|hold| hold.resumed());
         let inner = PreparedCompaction {
             new_descs,
             removed_ids,
@@ -815,6 +1076,7 @@ impl CompactionBasis {
             inner,
             catch_up: None,
             catch_up_uploads: Vec::new(),
+            resumed,
         }))
     }
 
@@ -1288,10 +1550,92 @@ fn any_bucket_plans(manifest: &crate::manifest::Manifest, base_bytes: u64, ratio
                 rebuild_search,
             )
             .is_some()
+        } else if *kind == SstKind::EdgesFwd {
+            plan_fwd_edge_bucket(
+                sources,
+                base_bytes,
+                ratio,
+                &manifest.relationship_indexes,
+                crate::parallel_meta::needs_backfill(manifest, sources),
+            )
+            .is_some()
+        } else if *kind == SstKind::EdgesInv {
+            // 3.6 c-edges: the multiplicity-sidecar backfill.
+            plan_fwd_edge_bucket(
+                sources,
+                base_bytes,
+                ratio,
+                &[],
+                crate::parallel_meta::needs_backfill(manifest, sources),
+            )
+            .is_some()
         } else {
             plan_bucket_merge(sources, base_bytes, ratio).is_some()
         }
     })
+}
+
+/// A forward edge bucket's merge plan, or — when a relationship index of the
+/// type is missing from one of its SSTs (an index created over existing
+/// data), or `par_backfill` (3.6 c-edges: a parallel-relationship type
+/// whose SSTs lack the multiplicity sidecar; inverse buckets too) — a
+/// rewrite of the whole bucket that builds the sidecars.
+fn plan_fwd_edge_bucket<'a>(
+    sources: &[&'a SstDescriptor],
+    base: u64,
+    ratio: u64,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_backfill: bool,
+) -> Option<BucketPlan<'a>> {
+    if let Some(plan) = plan_bucket_merge(sources, base, ratio) {
+        return Some(plan);
+    }
+    if sources.is_empty()
+        || (!par_backfill
+            && !sources
+                .iter()
+                .any(|desc| crate::rel_index::needs_backfill(rel_indexes, desc)))
+    {
+        return None;
+    }
+    let target_level = sources
+        .iter()
+        .map(|desc| desc.level.as_u32())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    Some(BucketPlan {
+        inputs: sources.to_vec(),
+        target_level,
+        is_deepest: true,
+    })
+}
+
+/// 3.6 r3-write (FIELD2-5): `NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME` (default
+/// on): a merged SST's sidecars are finished on the maintenance pool, not on
+/// the async runtime. `0` finishes them inline (3.6.0-rc3, 3.5.5).
+/// Read per merged SST (cheap), so a test can switch it.
+fn sidecars_off_runtime() -> bool {
+    let off = !crate::background::env_flag_off("NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME");
+    if !off {
+        SIDECAR_FINISHES_INLINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    off
+}
+
+/// Sidecar finishes a compaction ran on the maintenance pool.
+static SIDECAR_FINISHES_OFF_RUNTIME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Sidecar finishes a compaction ran inline in its async prepare.
+static SIDECAR_FINISHES_INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(merged SSTs whose sidecars were finished on the maintenance pool,
+/// finished inline on the caller's async task)`.
+pub fn sidecar_finish_stats() -> (u64, u64) {
+    (
+        SIDECAR_FINISHES_OFF_RUNTIME.load(std::sync::atomic::Ordering::Relaxed),
+        SIDECAR_FINISHES_INLINE.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Run a pure-CPU compaction section (row merges, index construction) on the
@@ -2354,6 +2698,7 @@ async fn prepare_leveled(
         ratio,
         CompactionScope::Full,
         &HashMap::new(),
+        None,
     )
     .await
 }
@@ -2368,6 +2713,7 @@ async fn prepare_leveled_scoped(
     ratio: u64,
     scope: CompactionScope,
     protected_search: &HashMap<(crate::search_lsm::SearchLsmKind, String), usize>,
+    resume: Option<crate::search_build::BuildCheckpoint>,
 ) -> Result<PreparedCompaction> {
     fence.assert_alive(base.manifest.epoch)?;
 
@@ -2756,8 +3102,15 @@ async fn prepare_leveled_scoped(
     }
 
     // Edges (forward).
+    let par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
     for (edge_type, sources) in fwd_buckets {
-        let Some(plan) = plan_bucket_merge(&sources, base_bytes, ratio) else {
+        let Some(plan) = plan_fwd_edge_bucket(
+            &sources,
+            base_bytes,
+            ratio,
+            &base.manifest.relationship_indexes,
+            crate::parallel_meta::needs_backfill(&base.manifest, &sources),
+        ) else {
             continue;
         };
         note_planned_merge(&plan);
@@ -2770,6 +3123,8 @@ async fn prepare_leveled_scoped(
             EdgeDirection::Forward,
             plan.target_level,
             plan.is_deepest,
+            &base.manifest.relationship_indexes,
+            par_backfill.contains(&edge_type),
         )
         .await?;
         if wrote_bloom {
@@ -2785,7 +3140,13 @@ async fn prepare_leveled_scoped(
 
     // Edges (inverse).
     for (edge_type, sources) in inv_buckets {
-        let Some(plan) = plan_bucket_merge(&sources, base_bytes, ratio) else {
+        let Some(plan) = plan_fwd_edge_bucket(
+            &sources,
+            base_bytes,
+            ratio,
+            &[],
+            crate::parallel_meta::needs_backfill(&base.manifest, &sources),
+        ) else {
             continue;
         };
         note_planned_merge(&plan);
@@ -2798,6 +3159,8 @@ async fn prepare_leveled_scoped(
             EdgeDirection::Inverse,
             plan.target_level,
             plan.is_deepest,
+            &[],
+            par_backfill.contains(&edge_type),
         )
         .await?;
         if wrote_bloom {
@@ -2854,12 +3217,24 @@ async fn prepare_leveled_scoped(
         }
         !overlaps
     });
+    // A node-corpus full-text base checkpoints durably (and continues
+    // `resume`'s job when given), see `crate::search_build`.
+    let checkpoint = search_lsm_compact::BuildCheckpointRequest::for_paths(
+        paths,
+        crate::search_build::BuildKind::TextBase,
+        fence.epoch.as_u64(),
+    )
+    .map(|mut request| {
+        request.resume = resume;
+        request
+    });
     let (search_compactions, search_build_hold) =
-        search_lsm_compact::prepare_search_compactions_held(
+        search_lsm_compact::prepare_search_compactions_checkpointed(
             store.clone(),
             paths,
             base,
             search_selections,
+            checkpoint,
         )
         .await?;
     for search in &search_compactions {
@@ -3022,7 +3397,9 @@ fn verify_node_rewrite_inputs(
                 .filter(|descriptor| descriptor.kind == SstKind::Nodes)
                 .count();
             match (matches.next(), matches.next()) {
-                (Some(current), None) if current == input => {}
+                // 3.6 c-int2: a flush's sketch fold is not a change.
+                (Some(current), None)
+                    if crate::ndv_fold::same_input_modulo_fold(current, input) => {}
                 (Some(_), None) => {
                     return Err(Error::precondition(format!(
                         "abandoning prepared compaction (basis v{base_version}): Nodes input {} \
@@ -3907,8 +4284,13 @@ pub async fn install_prepared(
     let mut installed_activation_count = 0usize;
     let mut next = current.manifest.next_version(fence.writer_id);
     let removed_set: HashSet<Uuid> = prepared.removed_ids.into_iter().collect();
+    // 3.6 c-write (stress-5): a removed level-0 sketch holder hands its
+    // union to a surviving descriptor its markers name.
+    crate::ndv_fold::rehome_before_remove(&mut next, &removed_set);
     next.ssts.retain(|d| !removed_set.contains(&d.id));
     next.ssts.extend(prepared.new_descs);
+    // 3.6 c-edges: adopt / unflag parallel relationship types.
+    crate::parallel_meta::settle_after_compaction(&mut next);
     next.search_lsm.retain(|state| {
         !prepared
             .replaced_search_lsm
@@ -4096,6 +4478,14 @@ pub async fn install_prepared(
         });
     }
     let committed = manifest_store.commit(fence, current, next).await?;
+    // The installed bases' durable checkpoint jobs are finished: delete them
+    // off the install path (the caller holds the writer lock).
+    if let Some(hold) = prepared.search_build_hold.as_ref() {
+        for job in hold.take_durable_jobs() {
+            crate::search_build::record_completed(job.kind);
+            job.discard_in_background();
+        }
+    }
 
     Ok(CompactionOutcome {
         committed,
@@ -4115,6 +4505,8 @@ async fn compact_and_write_edges(
     direction: EdgeDirection,
     level: u32,
     gc_tombstones: bool,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_force: bool,
 ) -> Result<(Option<SstDescriptor>, bool, Vec<Uuid>)> {
     let edge_def = schema.edge_type(edge_type).cloned();
     let declared_property_names: Vec<String> = edge_def
@@ -4130,23 +4522,71 @@ async fn compact_and_write_edges(
     }
     let merge_type = edge_type.to_string();
     let merge_def = edge_def.clone();
-    let finish = run_cpu(move || {
-        merge_edge_sources(
+    let mut harvest = match direction {
+        EdgeDirection::Forward => crate::rel_index::RelIndexCollector::for_type(
+            rel_indexes,
+            edge_type,
+            &declared_property_names,
+        )?,
+        EdgeDirection::Inverse => None,
+    };
+    // 3.6 c-edges: the multiplicity sidecar of the output.
+    let mut par = crate::parallel_meta::ParallelMetaCollector::new(
+        &declared_property_names,
+        direction,
+        par_force,
+    );
+    let (finish, harvest, par) = run_cpu(move || {
+        let finish = merge_edge_sources_with(
             bodies,
             &merge_type,
             merge_def.as_ref(),
             &declared_property_names,
             direction,
             gc_tombstones,
-        )
+            harvest.as_mut(),
+            par.as_mut(),
+        )?;
+        Ok::<_, Error>((finish, harvest, par))
     })
     .await??;
     let removed: Vec<Uuid> = sources.iter().map(|d| d.id).collect();
     if finish.stats.edge_count == 0 {
         return Ok((None, false, removed));
     }
-    let (descriptor, wrote_bloom) =
-        put_edge_sst_leveled(store, paths, level, edge_type, direction, finish).await?;
+    let (mut descriptor, wrote_bloom) =
+        put_edge_sst_leveled(store.clone(), paths, level, edge_type, direction, finish).await?;
+    // 3.6 r3-write (FIELD2-5): the sidecar finishes run off the runtime, as
+    // for nodes (`put_node_sst_leveled`).
+    let finish_sidecars = {
+        let paths = paths.clone();
+        let edge_type = edge_type.to_string();
+        let id = descriptor.id;
+        move || -> Result<_> {
+            let harvested = match harvest {
+                Some(harvest) => Some(harvest.finish(&paths, level, &id, &edge_type)?),
+                None => None,
+            };
+            let par = par.and_then(|par| par.finish(&paths, level, &id, &edge_type));
+            Ok((harvested, par))
+        }
+    };
+    let (harvested, par) = if sidecars_off_runtime() {
+        SIDECAR_FINISHES_OFF_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        run_cpu(finish_sidecars).await??
+    } else {
+        finish_sidecars()?
+    };
+    if let Some((indices, bodies)) = harvested {
+        for (path, body) in bodies {
+            crate::flush::put_sidecar_payload(store.clone(), &path, body).await?;
+        }
+        descriptor.equality_property_indices = indices;
+    }
+    if let Some((index, path, body)) = par {
+        crate::flush::put_sidecar_payload(store.clone(), &path, body.into()).await?;
+        descriptor.equality_property_indices.push(index);
+    }
     Ok((Some(descriptor), wrote_bloom, removed))
 }
 
@@ -4723,7 +5163,13 @@ fn merge_node_sources(
     };
     let mut writer = IncrementalNodeSstWriter::new(label_def, options, merge_chunk_rows())?;
     let mut unique = UniqueSidecarCollector::new(sidecar_def)?;
-    let mut equality = EqualitySidecarCollector::new(sidecar_def)?;
+    let mut equality = EqualitySidecarCollector::new(sidecar_def)?.harvest_numeric_for(
+        &if bucket_scope.is_empty() {
+            crate::flush::shadowed_numeric_names(schema)
+        } else {
+            std::collections::BTreeSet::new()
+        },
+    );
     // Composite tuple sidecars are an id-primary concern (flush harvests
     // them on that path only); legacy per-label buckets carry none.
     let composite_defs: &[namidb_core::schema::IndexDef] = if bucket_scope.is_empty() {
@@ -5418,6 +5864,7 @@ impl PartialOrd for EdgeHeapEntry {
 /// tombstone masks, so it is kept. Old readers see the delete through the
 /// retained source bodies. Winners feed the row-at-a-time [`EdgeSstWriter`]
 /// directly.
+#[cfg(test)]
 fn merge_edge_sources(
     bodies: Vec<Bytes>,
     edge_type: &str,
@@ -5425,6 +5872,31 @@ fn merge_edge_sources(
     declared_property_names: &[String],
     direction: EdgeDirection,
     gc_tombstones: bool,
+) -> Result<EdgeSstBuild> {
+    merge_edge_sources_with(
+        bodies,
+        edge_type,
+        edge_def,
+        declared_property_names,
+        direction,
+        gc_tombstones,
+        None,
+        None,
+    )
+}
+
+/// The k-way edge merge; `harvest` (forward SSTs of a type with a
+/// relationship index) observes every record the output keeps.
+#[allow(clippy::too_many_arguments)]
+fn merge_edge_sources_with(
+    bodies: Vec<Bytes>,
+    edge_type: &str,
+    edge_def: Option<&EdgeTypeDef>,
+    declared_property_names: &[String],
+    direction: EdgeDirection,
+    gc_tombstones: bool,
+    mut harvest: Option<&mut crate::rel_index::RelIndexCollector>,
+    mut par: Option<&mut crate::parallel_meta::ParallelMetaCollector>,
 ) -> Result<EdgeSstBuild> {
     let mut cursors: Vec<EdgeSourceCursor> = Vec::with_capacity(bodies.len());
     let mut total_keys: u64 = 0;
@@ -5474,6 +5946,12 @@ fn merge_edge_sources(
                 .pop(true)?
                 .ok_or_else(|| Error::invariant("edge merge winner yielded no record"))?;
             if !(gc_tombstones && record.tombstone) {
+                if let Some(harvest) = harvest.as_deref_mut() {
+                    harvest.observe(&record)?;
+                }
+                if let Some(par) = par.as_deref_mut() {
+                    par.observe(&record)?;
+                }
                 writer.append(record)?;
             }
         } else {
@@ -5534,57 +6012,95 @@ async fn put_node_sst_leveled(
     )
     .await?;
 
-    // Re-emit unique-property side-cars for the merged L1 SST so the
-    // reader's `lookup_node_by_property` keeps the O(log N) probe
-    // path after compaction. Without this, every compaction silently
-    // demotes affected queries back to the legacy full label scan
-    // (P4.19 only emitted sidecars on flush).
-    let (unique_property_indices, index_sidecars) =
-        sidecars.unique.finish(paths, level.as_u32(), &id, label)?;
-    let mut index_sidecars: Vec<(Path, crate::flush::SidecarPayload)> = index_sidecars;
-    // Re-emit equality-index posting-list sidecars too, harvested from the
-    // already-reconciled winner stream (tombstones dropped, highest-lsn per
-    // id), so the L1 sidecar supersedes all the L0 partials.
-    let (equality_property_indices, equality_sidecars) =
-        sidecars
-            .equality
-            .finish(paths, level.as_u32(), &id, label)?;
-    index_sidecars.extend(equality_sidecars);
-    // Composite tuple sidecars are re-emitted from the same reconciled
-    // winner stream, superseding the input SSTs' partials.
-    let (composite_equality_indices, composite_sidecars) =
-        sidecars
-            .composite
-            .finish(paths, level.as_u32(), &id, label)?;
-    index_sidecars.extend(composite_sidecars);
-    // Rebuild the label-index sidecar from the reconciled rows. id-primary
-    // buckets (scope == "") carry per-row label sets, so this re-emits the
-    // `LabelId -> [NodeId]` postings (with per-label counts) the cost model
-    // needs; without it, every compaction would silently reset per-label
-    // `node_count` to 0 and the optimizer would prune non-empty labels
-    // again. Legacy per-label buckets have empty label sets and yield
-    // `None` here, falling back to `scope`-based counting downstream.
-    let (label_index, label_sidecar) = sidecars.label_index.finish(paths, level.as_u32(), &id)?;
-    if let Some((path, body)) = label_sidecar {
-        index_sidecars.push((path, body));
-    }
-    let (mut node_locator, locator_sidecar) = crate::flush::prepare_node_locator_upload_sidecar(
-        paths,
-        level.as_u32(),
-        &id,
-        sidecars.node_locator_upload,
-    )?;
-    index_sidecars.push(locator_sidecar);
-    let (property_pages, property_sidecar) =
-        crate::flush::prepare_node_property_pages_upload_sidecar(
-            paths,
-            level.as_u32(),
-            &id,
-            &id,
-            sidecars.property_pages_upload,
-        )?;
-    node_locator.property_pages = Some(property_pages);
-    index_sidecars.push(property_sidecar);
+    // 3.6 r3-write (FIELD2-5): finishing the sidecars is CPU and spool-file
+    // work (external postings are sorted and written through temp files) that
+    // takes seconds on a large merge. Run inline in this async prepare it held
+    // a runtime worker that long, and with two workers the whole server (a
+    // single-row CREATE, `/v0/livez`) stopped answering until it was done.
+    // It runs on the maintenance pool like the merge itself
+    // (`NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME=0` keeps it inline).
+    let sidecar_paths = paths.clone();
+    let sidecar_label = label.to_string();
+    let finish_sidecars = move || -> Result<_> {
+        let paths = sidecar_paths;
+        let label = sidecar_label.as_str();
+        // Re-emit unique-property side-cars for the merged L1 SST so the
+        // reader's `lookup_node_by_property` keeps the O(log N) probe
+        // path after compaction. Without this, every compaction silently
+        // demotes affected queries back to the legacy full label scan
+        // (P4.19 only emitted sidecars on flush).
+        let (unique_property_indices, index_sidecars) =
+            sidecars.unique.finish(&paths, level.as_u32(), &id, label)?;
+        let mut index_sidecars: Vec<(Path, crate::flush::SidecarPayload)> = index_sidecars;
+        // Re-emit equality-index posting-list sidecars too, harvested from the
+        // already-reconciled winner stream (tombstones dropped, highest-lsn per
+        // id), so the L1 sidecar supersedes all the L0 partials.
+        let (equality_property_indices, equality_sidecars) =
+            sidecars
+                .equality
+                .finish(&paths, level.as_u32(), &id, label)?;
+        index_sidecars.extend(equality_sidecars);
+        // Composite tuple sidecars are re-emitted from the same reconciled
+        // winner stream, superseding the input SSTs' partials.
+        let (composite_equality_indices, composite_sidecars) =
+            sidecars
+                .composite
+                .finish(&paths, level.as_u32(), &id, label)?;
+        index_sidecars.extend(composite_sidecars);
+        // Rebuild the label-index sidecar from the reconciled rows. id-primary
+        // buckets (scope == "") carry per-row label sets, so this re-emits the
+        // `LabelId -> [NodeId]` postings (with per-label counts) the cost model
+        // needs; without it, every compaction would silently reset per-label
+        // `node_count` to 0 and the optimizer would prune non-empty labels
+        // again. Legacy per-label buckets have empty label sets and yield
+        // `None` here, falling back to `scope`-based counting downstream.
+        let (label_index, label_sidecar) =
+            sidecars.label_index.finish(&paths, level.as_u32(), &id)?;
+        if let Some((path, body)) = label_sidecar {
+            index_sidecars.push((path, body));
+        }
+        let (mut node_locator, locator_sidecar) =
+            crate::flush::prepare_node_locator_upload_sidecar(
+                &paths,
+                level.as_u32(),
+                &id,
+                sidecars.node_locator_upload,
+            )?;
+        index_sidecars.push(locator_sidecar);
+        let (property_pages, property_sidecar) =
+            crate::flush::prepare_node_property_pages_upload_sidecar(
+                &paths,
+                level.as_u32(),
+                &id,
+                &id,
+                sidecars.property_pages_upload,
+            )?;
+        node_locator.property_pages = Some(property_pages);
+        index_sidecars.push(property_sidecar);
+        Ok((
+            unique_property_indices,
+            equality_property_indices,
+            composite_equality_indices,
+            label_index,
+            node_locator,
+            index_sidecars,
+            sidecars.per_label_property_stats,
+        ))
+    };
+    let (
+        unique_property_indices,
+        equality_property_indices,
+        composite_equality_indices,
+        label_index,
+        node_locator,
+        index_sidecars,
+        per_label_property_stats,
+    ) = if sidecars_off_runtime() {
+        SIDECAR_FINISHES_OFF_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        run_cpu(finish_sidecars).await??
+    } else {
+        finish_sidecars()?
+    };
     for (path, body) in index_sidecars {
         crate::flush::put_sidecar_payload(store.clone(), &path, body).await?;
     }
@@ -5617,7 +6133,7 @@ async fn put_node_sst_leveled(
         node_locator: Some(node_locator),
         // Per-(label, property) stats recomputed off the winner stream so
         // they survive L0->L1 the same way the label index does (RFC 025).
-        per_label_property_stats: sidecars.per_label_property_stats,
+        per_label_property_stats,
     };
     Ok((descriptor, wrote_bloom))
 }

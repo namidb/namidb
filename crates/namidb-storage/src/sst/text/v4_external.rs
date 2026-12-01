@@ -34,7 +34,7 @@ use crate::error::{Error, Result};
 use crate::search_lsm::SearchSegmentFormat;
 use crate::sst::search_delta::SearchSegmentWireBinding;
 use crate::sst::text::run_merge::{
-    take_smallest, KWayMerge, MergeBudget, MergeMessages, MergeRecord, SortedRunSource,
+    take_smallest, KWayMerge, MergeBudget, MergeMessages, MergeRecord, RemoteRun, SortedRunSource,
 };
 
 const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -209,6 +209,26 @@ pub struct TextV4ExternalArtifact {
     pub len: u64,
     pub output: TextV4BuildOutput,
     pub metrics: TextV4ExternalBuildMetrics,
+}
+
+/// State of a node-corpus base builder that its document stream determines
+/// (see [`TextV4ExternalBuilder::resume_base`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TextV4BaseCounters {
+    pub(crate) live_count: u64,
+    pub(crate) min_lsn: u64,
+    pub(crate) max_lsn: u64,
+    pub(crate) total_len: u64,
+    pub(crate) last_node_id: Option<[u8; 16]>,
+}
+
+/// One run a checkpoint uploads ([`TextV4ExternalBuilder::runs_to_upload`]).
+#[derive(Debug)]
+pub(crate) struct RunUpload {
+    pub(crate) index: usize,
+    pub(crate) file: File,
+    pub(crate) len: u64,
+    pub(crate) payload_xxh3: u64,
 }
 
 /// Smallest sort-buffer growth step, in records.
@@ -559,6 +579,252 @@ impl TextV4ExternalBuilder {
 
     pub fn metrics(&self) -> TextV4ExternalBuildMetrics {
         self.metrics
+    }
+
+    /// Only an authoritative base fed by [`Self::push`] (the node-corpus
+    /// build) checkpoints: its document stream alone determines its state.
+    fn ensure_resumable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::precondition(
+                "a poisoned text v4 builder cannot checkpoint",
+            ));
+        }
+        if self.role != SearchSegmentRole::Base
+            || !matches!(self.mode, ExternalBuildMode::Derived)
+            || self.presorted
+        {
+            return Err(Error::precondition(
+                "only a node-corpus text v4 base build checkpoints",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Spill the sort buffer to a run and flush the document stream, so that
+    /// everything pushed so far is in spool files ([`Self::runs_to_upload`],
+    /// [`Self::copy_documents`]). The external sort's output is the same
+    /// whichever run boundaries it had, so the artifact does not change.
+    pub(crate) fn checkpoint_spill(&mut self) -> Result<()> {
+        self.ensure_resumable()?;
+        let spilled = self.flush_records();
+        if spilled.is_err() {
+            self.poisoned = true;
+        }
+        spilled?;
+        self.documents.flush()?;
+        Ok(())
+    }
+
+    /// Bytes of runs (and of the sort buffer) not yet held by the object
+    /// store: what a checkpoint would upload.
+    pub(crate) fn pending_run_bytes(&self) -> u64 {
+        self.runs
+            .iter()
+            .filter(|run| run.remote.is_none())
+            .map(|run| run.len)
+            .sum::<u64>()
+            .saturating_add(self.sort_buffer_bytes as u64)
+    }
+
+    /// Runs without a durable copy, each with a duplicate handle to upload
+    /// from (the upload reads it from its start).
+    pub(crate) fn runs_to_upload(&self) -> Result<Vec<RunUpload>> {
+        self.runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.remote.is_none())
+            .map(|(index, run)| {
+                let file = run
+                    .file
+                    .as_ref()
+                    .ok_or_else(|| Error::invariant("text v4 run has no source"))?
+                    .try_clone()?;
+                Ok(RunUpload {
+                    index,
+                    file,
+                    len: run.len,
+                    payload_xxh3: run.payload_xxh3,
+                })
+            })
+            .collect()
+    }
+
+    /// Record that run `index` was uploaded as `remote`. Without
+    /// `keep_local` its spool file is released and later merges read it with
+    /// ranged GETs, so the local spool holds only what is not checkpointed.
+    pub(crate) fn adopt_remote(
+        &mut self,
+        index: usize,
+        remote: RemoteRun,
+        payload_xxh3: u64,
+        keep_local: bool,
+    ) -> Result<()> {
+        let run = self
+            .runs
+            .get_mut(index)
+            .ok_or_else(|| Error::invariant("text v4 checkpoint names an unknown run"))?;
+        if run.len != remote.len || run.payload_xxh3 != payload_xxh3 {
+            return Err(Error::invariant(
+                "text v4 uploaded run disagrees with its spool file",
+            ));
+        }
+        run.remote = Some(remote);
+        if !keep_local {
+            run.file = None;
+        }
+        Ok(())
+    }
+
+    /// Every pending run's durable chunk `(remote, payload xxh3)`, or `None`
+    /// while one has no durable copy yet.
+    pub(crate) fn durable_runs(&self) -> Option<Vec<(&RemoteRun, u64)>> {
+        self.runs
+            .iter()
+            .map(|run| run.remote.as_ref().map(|remote| (remote, run.payload_xxh3)))
+            .collect()
+    }
+
+    /// Length of the document stream (`live documents x record length`).
+    pub(crate) fn documents_len(&self) -> u64 {
+        self.live_count.saturating_mul(super::DOC_RECORD_LEN)
+    }
+
+    /// Copy the document stream from byte `from` to its end into a fresh
+    /// spool file, rewound; returns it with its length and xxh3.
+    pub(crate) fn copy_documents(&mut self, from: u64) -> Result<(File, u64, u64)> {
+        let end = self.documents_len();
+        if from > end || !from.is_multiple_of(super::DOC_RECORD_LEN) {
+            return Err(Error::invariant(
+                "text v4 checkpoint document offset is outside the stream",
+            ));
+        }
+        self.documents.flush()?;
+        let mut output = self.spool.create()?;
+        let mut digest = Xxh3::new();
+        self.documents.seek(SeekFrom::Start(from))?;
+        let mut remaining = end - from;
+        let mut buffer = vec![0u8; IO_BUFFER_BYTES];
+        while remaining > 0 {
+            let take = usize::try_from(remaining.min(buffer.len() as u64))
+                .expect("bounded by the buffer length");
+            self.documents.read_exact(&mut buffer[..take])?;
+            digest.update(&buffer[..take]);
+            output.write_all(&buffer[..take])?;
+            remaining -= take as u64;
+        }
+        // Appends continue at the end of the stream.
+        self.documents.seek(SeekFrom::End(0))?;
+        output.flush()?;
+        output.rewind()?;
+        Ok((output, end - from, digest.digest()))
+    }
+
+    /// The counters a resume must reproduce from the document stream.
+    pub(crate) fn base_counters(&self) -> TextV4BaseCounters {
+        TextV4BaseCounters {
+            live_count: self.live_count,
+            min_lsn: self.min_lsn,
+            max_lsn: self.max_lsn,
+            total_len: u64::try_from(self.delta_total_len).unwrap_or(0),
+            last_node_id: self.last_node_id,
+        }
+    }
+
+    /// Rebuild a node-corpus base builder from a checkpoint: its durable runs
+    /// and its document stream (`documents_len` bytes of `documents`). The
+    /// version table, document digest and counters are replayed from the
+    /// stream (a few hundred milliseconds per million documents) and must
+    /// equal `expected`; the runs are read back remotely by the merges.
+    /// Pushing the rest of the corpus and finishing then produces the same
+    /// artifact as an uninterrupted build with the same `context` and
+    /// `config`.
+    pub(crate) fn resume_base(
+        state: &SearchLsmState,
+        context: TextV4BuildContext,
+        config: TextV4ExternalBuildConfig,
+        runs: Vec<(RemoteRun, u64)>,
+        documents: &mut dyn Read,
+        documents_len: u64,
+        expected: TextV4BaseCounters,
+    ) -> Result<Self> {
+        let mut builder = Self::with_config_base(state, context, config)?;
+        if !documents_len.is_multiple_of(super::DOC_RECORD_LEN) {
+            return Err(Error::precondition(
+                "text v4 checkpoint document stream is not whole records",
+            ));
+        }
+        let mut record = [0u8; super::DOC_RECORD_LEN as usize];
+        let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, documents);
+        let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, builder.documents.try_clone()?);
+        for _ in 0..documents_len / super::DOC_RECORD_LEN {
+            reader.read_exact(&mut record).map_err(|error| {
+                Error::precondition(format!(
+                    "text v4 checkpoint document stream is short: {error}"
+                ))
+            })?;
+            let doc = super::decode_doc_record(&record).map_err(|_| {
+                Error::precondition("text v4 checkpoint document record is malformed")
+            })?;
+            if builder
+                .last_node_id
+                .is_some_and(|previous| doc.node_id <= previous)
+            {
+                return Err(Error::precondition(
+                    "text v4 checkpoint documents are not strictly ascending",
+                ));
+            }
+            builder
+                .version_writer
+                .as_mut()
+                .ok_or_else(|| Error::invariant("text v4 version writer is absent"))?
+                .push(SearchVersionRecord::live(
+                    doc.node_id,
+                    doc.lsn,
+                    doc.payload_fingerprint,
+                    builder.live_count,
+                ))?;
+            writer.write_all(&record)?;
+            builder.document_hasher.update(&record);
+            builder.last_node_id = Some(doc.node_id);
+            builder.live_count += 1;
+            builder.effective_count += 1;
+            builder.delta_docs = builder
+                .delta_docs
+                .checked_add(1)
+                .ok_or_else(|| Error::invariant("text v4 document count overflows"))?;
+            builder.delta_total_len = builder
+                .delta_total_len
+                .checked_add(i64::from(doc.doc_len))
+                .ok_or_else(|| Error::invariant("text v4 total length overflows"))?;
+            builder.min_lsn = builder.min_lsn.min(doc.lsn);
+            builder.max_lsn = builder.max_lsn.max(doc.lsn);
+        }
+        let mut probe = [0u8; 1];
+        if reader.read(&mut probe)? != 0 {
+            return Err(Error::precondition(
+                "text v4 checkpoint document stream is longer than recorded",
+            ));
+        }
+        writer.flush()?;
+        drop(writer);
+        builder.documents.seek(SeekFrom::End(0))?;
+        if builder.base_counters() != expected {
+            return Err(Error::precondition(format!(
+                "text v4 checkpoint counters disagree with its document stream: \
+                 replayed {:?}, recorded {expected:?}",
+                builder.base_counters()
+            )));
+        }
+        builder.runs = runs
+            .into_iter()
+            .map(|(remote, payload_xxh3)| RunFile {
+                file: None,
+                len: remote.len,
+                remote: Some(remote),
+                payload_xxh3,
+            })
+            .collect();
+        Ok(builder)
     }
 
     pub fn push(&mut self, mutation: TextV4Mutation) -> Result<()> {
@@ -1604,7 +1870,7 @@ fn decode_filter_sort_key(key: &str) -> Result<(String, SearchFilterValue)> {
         ));
     }
     let mut encoded = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let high = decode_hex_nibble(pair[0])?;
         let low = decode_hex_nibble(pair[1])?;
         encoded.push(high << 4 | low);
@@ -1802,10 +2068,16 @@ fn validate_spool_directory(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One sorted run: a local spool file, a durable checkpoint chunk, or both
+/// (a checkpointed run whose local copy is kept).
 #[derive(Debug)]
 struct RunFile {
-    file: File,
+    file: Option<File>,
+    remote: Option<RemoteRun>,
     len: u64,
+    /// xxh3 of the run's payload (the bytes after the header), the identity
+    /// a checkpoint records and a remote read verifies.
+    payload_xxh3: u64,
 }
 
 struct RunWriter {
@@ -1813,6 +2085,7 @@ struct RunWriter {
     count: u64,
     payload_len: u64,
     payload_crc: crc32fast::Hasher,
+    payload_xxh3: Xxh3,
 }
 
 impl RunWriter {
@@ -1824,6 +2097,7 @@ impl RunWriter {
             count: 0,
             payload_len: 0,
             payload_crc: crc32fast::Hasher::new(),
+            payload_xxh3: Xxh3::new(),
         })
     }
 
@@ -1877,6 +2151,7 @@ impl RunWriter {
     fn write_payload(&mut self, bytes: &[u8]) -> Result<()> {
         self.writer.write_all(bytes)?;
         self.payload_crc.update(bytes);
+        self.payload_xxh3.update(bytes);
         self.payload_len = self
             .payload_len
             .checked_add(bytes.len() as u64)
@@ -1903,47 +2178,84 @@ impl RunWriter {
             return Err(Error::invariant("text v4 run file length mismatch"));
         }
         file.rewind()?;
-        Ok(RunFile { file, len })
+        Ok(RunFile {
+            file: Some(file),
+            remote: None,
+            len,
+            payload_xxh3: self.payload_xxh3.digest(),
+        })
     }
 }
 
 struct RunReader {
-    reader: BufReader<File>,
+    reader: BufReader<Box<dyn Read + Send>>,
     expected_count: u64,
     expected_payload_len: u64,
     expected_crc: u32,
     read_count: u64,
     read_payload_len: u64,
     payload_crc: crc32fast::Hasher,
+    /// A remote run also verifies the payload digest its checkpoint recorded.
+    payload_xxh3: Option<(Xxh3, u64)>,
     record_budget: usize,
     verified: bool,
 }
 
 impl RunReader {
-    fn open(mut run: RunFile, record_budget: usize, buffer_bytes: usize) -> Result<Self> {
-        run.file.rewind()?;
+    fn open(run: RunFile, record_budget: usize, buffer_bytes: usize) -> Result<Self> {
+        let RunFile {
+            file,
+            remote,
+            len,
+            payload_xxh3,
+        } = run;
+        let (mut source, digest, capacity): (Box<dyn Read + Send>, _, _) = match (file, remote) {
+            (Some(mut file), _) => {
+                file.rewind()?;
+                if file.metadata()?.len() != len {
+                    return Err(Error::invariant("text v4 run header length mismatch"));
+                }
+                (Box::new(file), None, buffer_bytes)
+            }
+            (None, Some(remote)) => {
+                if remote.len != len {
+                    return Err(Error::invariant(
+                        "text v4 remote run length disagrees with its checkpoint",
+                    ));
+                }
+                // The remote reader holds the read-ahead (two half windows);
+                // the buffer in front of it only batches small reads.
+                (
+                    Box::new(remote.reader(buffer_bytes / 2)),
+                    Some((Xxh3::new(), payload_xxh3)),
+                    IO_BUFFER_BYTES.min(buffer_bytes),
+                )
+            }
+            (None, None) => return Err(Error::invariant("text v4 run has no source")),
+        };
         let mut magic = [0u8; 8];
-        run.file.read_exact(&mut magic)?;
+        source.read_exact(&mut magic)?;
         if &magic != RUN_MAGIC {
             return Err(Error::invariant("text v4 run magic mismatch"));
         }
-        let expected_count = read_u64_io(&mut run.file)?;
-        let expected_payload_len = read_u64_io(&mut run.file)?;
-        let expected_crc = read_u32_io(&mut run.file)?;
+        let expected_count = read_u64_io(&mut source)?;
+        let expected_payload_len = read_u64_io(&mut source)?;
+        let expected_crc = read_u32_io(&mut source)?;
         let expected_len = RUN_HEADER_LEN
             .checked_add(expected_payload_len)
             .ok_or_else(|| Error::invariant("text v4 run length overflows"))?;
-        if expected_len != run.len || run.file.metadata()?.len() != expected_len {
+        if expected_len != len {
             return Err(Error::invariant("text v4 run header length mismatch"));
         }
         Ok(Self {
-            reader: BufReader::with_capacity(buffer_bytes, run.file),
+            reader: BufReader::with_capacity(capacity, source),
             expected_count,
             expected_payload_len,
             expected_crc,
             read_count: 0,
             read_payload_len: 0,
             payload_crc: crc32fast::Hasher::new(),
+            payload_xxh3: digest,
             record_budget,
             verified: false,
         })
@@ -2031,6 +2343,9 @@ impl RunReader {
         }
         self.reader.read_exact(bytes)?;
         self.payload_crc.update(bytes);
+        if let Some((digest, _)) = self.payload_xxh3.as_mut() {
+            digest.update(bytes);
+        }
         self.read_payload_len += bytes.len() as u64;
         Ok(())
     }
@@ -2049,6 +2364,13 @@ impl RunReader {
         let actual = std::mem::replace(&mut self.payload_crc, crc32fast::Hasher::new()).finalize();
         if actual != self.expected_crc {
             return Err(Error::invariant("text v4 run checksum mismatch"));
+        }
+        if let Some((digest, expected)) = self.payload_xxh3.take() {
+            if digest.digest() != expected {
+                return Err(Error::invariant(
+                    "text v4 remote run digest disagrees with its checkpoint",
+                ));
+            }
         }
         self.verified = true;
         Ok(())
@@ -3179,8 +3501,8 @@ fn validate_filter_spool_posting(
             }
             let mut count = 0u64;
             let mut last_word = 0u64;
-            for bytes in raw.chunks_exact(8) {
-                last_word = u64::from_le_bytes(bytes.try_into().expect("fixed filter bitmap word"));
+            for bytes in raw.as_chunks::<8>().0 {
+                last_word = u64::from_le_bytes(*bytes);
                 count += u64::from(last_word.count_ones());
             }
             let remainder = row_count % 64;
@@ -4010,5 +4332,427 @@ mod tests {
         );
         assert!(metrics.peak_logical_memory_bytes <= BUDGET, "{metrics:?}");
         assert!(actual == expected, "the k-way merge changed the artifact");
+    }
+}
+
+/// Checkpoint and resume of node-corpus base builds (3.6, see
+/// `crate::search_build`): a resumed build is byte-identical to an
+/// uninterrupted one.
+#[cfg(test)]
+mod checkpoint_tests {
+    use std::sync::Arc;
+
+    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+    use proptest::prelude::*;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::search_lsm::{SearchEventRange, SearchLsmKind, SearchLsmStatus};
+
+    const VOCABULARY: u64 = 300;
+
+    fn node(value: u64) -> [u8; 16] {
+        let mut id = [0; 16];
+        id[8..].copy_from_slice(&value.to_be_bytes());
+        id
+    }
+
+    fn state() -> SearchLsmState {
+        SearchLsmState {
+            index_name: "doc_body".into(),
+            kind: SearchLsmKind::Text,
+            catalog_signature: "doc-catalog".into(),
+            generation_id: Uuid::from_u128(901),
+            status: SearchLsmStatus::Active,
+            ..SearchLsmState::default()
+        }
+    }
+
+    fn context(documents: u64) -> TextV4BuildContext {
+        TextV4BuildContext {
+            analyzer: crate::text::TextAnalyzer::default(),
+            sst_id: Uuid::from_u128(902),
+            event_ranges: vec![SearchEventRange::new(0, documents + 1)],
+            complete_filter_properties: vec!["active".into()],
+        }
+    }
+
+    fn config(budget: usize, directory: &Path) -> TextV4ExternalBuildConfig {
+        TextV4ExternalBuildConfig {
+            memory_budget_bytes: budget,
+            spool_directory: Some(directory.into()),
+            max_filter_distinct_per_property: 8,
+            wire: TextV4BuildOptions {
+                postings_per_block: 8,
+                terms_per_dictionary_block: 4,
+                compression_level: 1,
+            },
+        }
+    }
+
+    fn mutation(value: u64) -> TextV4Mutation {
+        let words = 3 + value % 9;
+        let text = (0..words)
+            .map(|slot| format!("w{}", (value * 7 + slot * 13) % VOCABULARY))
+            .collect::<Vec<_>>()
+            .join(" ");
+        TextV4Mutation {
+            node_id: node(value * 3 + 1),
+            lsn: value + 10,
+            before: None,
+            after: Some(super::super::TextV4Payload {
+                text,
+                filters: BTreeMap::from([(
+                    "active".into(),
+                    SearchFilterValue::Bool(value.is_multiple_of(4)),
+                )]),
+            }),
+        }
+    }
+
+    struct Durable {
+        runtime: tokio::runtime::Runtime,
+        store: Arc<dyn ObjectStore>,
+        docs: Vec<u8>,
+        uploads: u64,
+    }
+
+    impl Durable {
+        fn new() -> Self {
+            Self {
+                runtime: tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                store: Arc::new(object_store::memory::InMemory::new()),
+                docs: Vec::new(),
+                uploads: 0,
+            }
+        }
+
+        /// What a checkpoint does to the builder: spill, upload every local
+        /// run (dropping its spool file), append the new documents.
+        fn checkpoint(&mut self, builder: &mut TextV4ExternalBuilder) -> Vec<(RemoteRun, u64)> {
+            builder.checkpoint_spill().unwrap();
+            for upload in builder.runs_to_upload().unwrap() {
+                let RunUpload {
+                    index,
+                    mut file,
+                    len,
+                    payload_xxh3,
+                } = upload;
+                file.rewind().unwrap();
+                let mut body = Vec::new();
+                file.read_to_end(&mut body).unwrap();
+                assert_eq!(body.len() as u64, len);
+                self.uploads += 1;
+                let path = object_store::path::Path::from(format!("b/{}.run", self.uploads));
+                self.runtime
+                    .block_on(self.store.put(&path, PutPayload::from(body)))
+                    .unwrap();
+                let remote = RemoteRun {
+                    store: self.store.clone(),
+                    path,
+                    len,
+                    handle: self.runtime.handle().clone(),
+                };
+                builder
+                    .adopt_remote(index, remote, payload_xxh3, false)
+                    .unwrap();
+            }
+            let (mut documents, len, digest) =
+                builder.copy_documents(self.docs.len() as u64).unwrap();
+            let mut tail = Vec::new();
+            documents.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail.len() as u64, len);
+            assert_eq!(xxhash_rust::xxh3::xxh3_64(&tail), digest);
+            self.docs.extend_from_slice(&tail);
+            builder
+                .durable_runs()
+                .expect("every run is durable after a checkpoint")
+                .into_iter()
+                .map(|(remote, digest)| (remote.clone(), digest))
+                .collect()
+        }
+    }
+
+    fn finish_bytes(builder: TextV4ExternalBuilder) -> (Vec<u8>, TextV4BuildOutput) {
+        let mut artifact = builder.finish().unwrap().unwrap();
+        let mut body = Vec::new();
+        artifact.file.read_to_end(&mut body).unwrap();
+        (body, artifact.output)
+    }
+
+    fn uninterrupted(documents: u64, budget: usize) -> (Vec<u8>, TextV4BuildOutput) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut builder = TextV4ExternalBuilder::with_config_base(
+            &state(),
+            context(documents),
+            config(budget, directory.path()),
+        )
+        .unwrap();
+        for value in 1..=documents {
+            builder.push(mutation(value)).unwrap();
+        }
+        finish_bytes(builder)
+    }
+
+    /// The same corpus, stopped and resumed after each document count in
+    /// `stops`, plus checkpoints without a stop at `checkpoints`.
+    fn resumed(
+        documents: u64,
+        budget: usize,
+        stops: &[u64],
+        checkpoints: &[u64],
+    ) -> (Vec<u8>, TextV4BuildOutput, Durable) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut durable = Durable::new();
+        let mut builder = TextV4ExternalBuilder::with_config_base(
+            &state(),
+            context(documents),
+            config(budget, directory.path()),
+        )
+        .unwrap();
+        for value in 1..=documents {
+            builder.push(mutation(value)).unwrap();
+            if checkpoints.contains(&value) {
+                durable.checkpoint(&mut builder);
+            }
+            if stops.contains(&value) {
+                let runs = durable.checkpoint(&mut builder);
+                let counters = builder.base_counters();
+                drop(builder);
+                builder = TextV4ExternalBuilder::resume_base(
+                    &state(),
+                    context(documents),
+                    config(budget, directory.path()),
+                    runs,
+                    &mut durable.docs.as_slice(),
+                    durable.docs.len() as u64,
+                    counters,
+                )
+                .unwrap();
+            }
+        }
+        let (body, output) = finish_bytes(builder);
+        (body, output, durable)
+    }
+
+    #[test]
+    fn a_resumed_build_is_byte_identical_with_many_runs_and_folds() {
+        const DOCUMENTS: u64 = 6_000;
+        let (expected, expected_output) = uninterrupted(DOCUMENTS, MIN_MEMORY_BUDGET_BYTES);
+        let (actual, output, durable) = resumed(
+            DOCUMENTS,
+            MIN_MEMORY_BUDGET_BYTES,
+            &[1_000, 2_500, 5_999],
+            &[300, 1_700, 4_000],
+        );
+        assert!(
+            durable.uploads > MERGE_FAN_IN_FOR_TESTS,
+            "the corpus must spill runs past the fan-in so remote runs fold: {}",
+            durable.uploads
+        );
+        assert_eq!(output, expected_output);
+        assert!(actual == expected, "resumed artifact differs");
+    }
+
+    const MERGE_FAN_IN_FOR_TESTS: u64 = 16;
+
+    #[test]
+    fn a_resume_at_the_end_of_the_scan_only_merges() {
+        const DOCUMENTS: u64 = 1_200;
+        let budget = 1024 * 1024;
+        let (expected, _) = uninterrupted(DOCUMENTS, budget);
+        let (actual, _, _) = resumed(DOCUMENTS, budget, &[DOCUMENTS], &[]);
+        assert!(actual == expected);
+        let (actual, _, _) = resumed(DOCUMENTS, budget, &[1], &[]);
+        assert!(actual == expected);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 12, ..ProptestConfig::default() })]
+        #[test]
+        fn any_checkpoint_position_resumes_to_the_same_artifact(
+            documents in 50u64..1_500,
+            first in 0.0f64..1.0,
+            second in 0.0f64..1.0,
+            small_budget in any::<bool>(),
+        ) {
+            let budget = if small_budget { MIN_MEMORY_BUDGET_BYTES } else { 4 * 1024 * 1024 };
+            let at = |fraction: f64| ((documents as f64 * fraction) as u64).clamp(1, documents);
+            let (expected, expected_output) = uninterrupted(documents, budget);
+            let (actual, output, _) = resumed(documents, budget, &[at(first)], &[at(second)]);
+            prop_assert_eq!(output, expected_output);
+            prop_assert!(actual == expected);
+        }
+    }
+
+    #[test]
+    fn resume_refuses_documents_that_disagree_with_the_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut durable = Durable::new();
+        let mut builder = TextV4ExternalBuilder::with_config_base(
+            &state(),
+            context(100),
+            config(1024 * 1024, directory.path()),
+        )
+        .unwrap();
+        for value in 1..=40 {
+            builder.push(mutation(value)).unwrap();
+        }
+        let runs = durable.checkpoint(&mut builder);
+        let counters = builder.base_counters();
+        let resume = |docs: &[u8], counters: TextV4BaseCounters| {
+            TextV4ExternalBuilder::resume_base(
+                &state(),
+                context(100),
+                config(1024 * 1024, directory.path()),
+                runs.clone(),
+                &mut &docs[..],
+                docs.len() as u64,
+                counters,
+            )
+        };
+        assert!(resume(&durable.docs, counters).is_ok());
+        // Recorded counters that the stream does not reproduce.
+        let mut wrong = counters;
+        wrong.total_len += 1;
+        assert!(matches!(
+            resume(&durable.docs, wrong),
+            Err(Error::Precondition(_))
+        ));
+        // A truncated stream.
+        let short = &durable.docs[..durable.docs.len() - 40];
+        assert!(resume(short, counters).is_err());
+        // A partial record.
+        let partial = &durable.docs[..durable.docs.len() - 3];
+        assert!(resume(partial, counters).is_err());
+        // Documents out of order.
+        let mut swapped = durable.docs.clone();
+        let record = super::super::DOC_RECORD_LEN as usize;
+        let (first, rest) = swapped.split_at_mut(record);
+        first.swap_with_slice(&mut rest[..record]);
+        assert!(resume(&swapped, counters).is_err());
+    }
+
+    #[test]
+    fn a_corrupt_or_missing_remote_run_fails_the_merge() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut durable = Durable::new();
+        let mut builder = TextV4ExternalBuilder::with_config_base(
+            &state(),
+            context(400),
+            config(MIN_MEMORY_BUDGET_BYTES, directory.path()),
+        )
+        .unwrap();
+        for value in 1..=400 {
+            builder.push(mutation(value)).unwrap();
+        }
+        let runs = durable.checkpoint(&mut builder);
+        let counters = builder.base_counters();
+        drop(builder);
+        let (path, len) = (runs[0].0.path.clone(), runs[0].0.len);
+        let mut body = durable
+            .runtime
+            .block_on(async { durable.store.get(&path).await.unwrap().bytes().await })
+            .unwrap()
+            .to_vec();
+        // Flip one payload byte: crc and digest both catch it at the run end.
+        let at = usize::try_from(len - 2).unwrap();
+        body[at] ^= 0x01;
+        durable
+            .runtime
+            .block_on(durable.store.put(&path, PutPayload::from(body)))
+            .unwrap();
+        let resumed = TextV4ExternalBuilder::resume_base(
+            &state(),
+            context(400),
+            config(MIN_MEMORY_BUDGET_BYTES, directory.path()),
+            runs.clone(),
+            &mut durable.docs.as_slice(),
+            durable.docs.len() as u64,
+            counters,
+        )
+        .unwrap();
+        assert!(
+            resumed.finish().is_err(),
+            "a corrupt run must fail the build"
+        );
+
+        durable
+            .runtime
+            .block_on(durable.store.delete(&path))
+            .unwrap();
+        let resumed = TextV4ExternalBuilder::resume_base(
+            &state(),
+            context(400),
+            config(MIN_MEMORY_BUDGET_BYTES, directory.path()),
+            runs,
+            &mut durable.docs.as_slice(),
+            durable.docs.len() as u64,
+            counters,
+        )
+        .unwrap();
+        let error = resumed.finish().unwrap_err();
+        assert!(
+            crate::search_build::resume_failure_is_permanent(&error),
+            "a missing chunk is permanent for the job: {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_remote_run_reads_the_same_records_as_its_local_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let spool = SpoolFactory::new(Some(directory.path().into()));
+        let mut records = (0..5_000u64)
+            .map(|value| {
+                TermRecord::occurrence(
+                    format!("t{}", value % 97),
+                    value / 97,
+                    (value % 7) as u32,
+                    8,
+                )
+            })
+            .collect::<Vec<_>>();
+        records.sort_unstable();
+        records.dedup_by(|a, b| a.same_key(b));
+        let mut writer = RunWriter::new(&spool).unwrap();
+        for record in &records {
+            writer.push(record).unwrap();
+        }
+        let mut run = writer.finish().unwrap();
+        let mut body = Vec::new();
+        run.file.as_mut().unwrap().read_to_end(&mut body).unwrap();
+        let durable = Durable::new();
+        let path = object_store::path::Path::from("b/x.run");
+        durable
+            .runtime
+            .block_on(durable.store.put(&path, PutPayload::from(body)))
+            .unwrap();
+        let remote = RunFile {
+            file: None,
+            remote: Some(RemoteRun {
+                store: durable.store.clone(),
+                path,
+                len: run.len,
+                handle: durable.runtime.handle().clone(),
+            }),
+            len: run.len,
+            payload_xxh3: run.payload_xxh3,
+        };
+        let read_all = |run: RunFile, buffer: usize| {
+            let mut reader = RunReader::open(run, 1 << 20, buffer).unwrap();
+            let mut out = Vec::new();
+            while let Some(record) = reader.next().unwrap() {
+                out.push(record);
+            }
+            assert!(reader.verified);
+            out
+        };
+        let local = read_all(run, 4096);
+        assert_eq!(local, records);
+        assert_eq!(read_all(remote, 8192), records);
     }
 }

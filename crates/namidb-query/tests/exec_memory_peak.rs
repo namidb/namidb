@@ -136,6 +136,9 @@ async fn budget_estimate_is_conservative_and_bounds_the_real_heap() {
     // 3. The same bound on the factorised executor, for the repro and for
     //    a nested UNWIND whose rows only an aggregate consumes (unmetered,
     //    these reached ~515 MiB and ~760 MiB of real heap).
+    // (The nested UNWIND runs on the 3.5.4 copying path: the 3.6 row
+    // pipeline folds it into the count without materialising its rows.)
+    namidb_query::exec::pipeline::set_row_pipeline_for_tests(Some(false));
     for cypher in [
         cypher(600_000),
         "UNWIND range(1, 1000) AS i UNWIND range(1, 900) AS j RETURN count(*) AS n".to_string(),
@@ -152,6 +155,25 @@ async fn budget_estimate_is_conservative_and_bounds_the_real_heap() {
             "factorised `{cypher}`: real heap peaked at {real_peak} bytes under a {limit}-byte budget"
         );
     }
+
+    namidb_query::exec::pipeline::set_row_pipeline_for_tests(None);
+
+    // 3. (3.6) The row pipeline answers the nested count with a small real
+    //    heap instead of stopping at the budget.
+    let budget = Arc::new(QueryMemoryBudget::new(limit));
+    let (rows, real_peak) = measured(
+        &writer,
+        "UNWIND range(1, 1000) AS i UNWIND range(1, 900) AS j RETURN count(*) AS n",
+        budget,
+        true,
+    )
+    .await;
+    assert_eq!(rows.unwrap(), 1);
+    eprintln!("fused nested count: real heap peak {real_peak} B");
+    assert!(
+        real_peak < 4 * MIB,
+        "fused nested count peaked at {real_peak} B"
+    );
 
     // 4. ... and its estimate stays conservative for a query that fits.
     let budget = Arc::new(QueryMemoryBudget::new(1024 * MIB));

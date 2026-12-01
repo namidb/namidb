@@ -13,6 +13,23 @@
 //! |--------|------------|--------------|
 //! | 1 | NamiDB 2.x | node SSTs keep every ad-hoc property, embeddings included, in the `__overflow_json` text column |
 //! | 2 | NamiDB 3.x | node SSTs carry numeric arrays and byte strings in `__binary_props`; exact node records are binary |
+//! | 3 | NamiDB 3.6 | only once used: a full-text index with a language (stemming) analyzer, parallel relationship rows ([`crate::parallel_edges`]) or relationship-property index sidecars ([`crate::rel_index`]) |
+//!
+//! Format 3 is a **feature** format: this build still stamps every manifest
+//! with format 2 ([`STORAGE_FORMAT_VERSION`]) and raises a manifest to 3 only
+//! once the namespace uses one of the format-3 features
+//! ([`stamp_feature_formats`], [`Manifest::require_format`]), so a namespace
+//! that never used them stays readable and writable by 3.5.x. Once used,
+//! `min_reader_version` / `min_writer_version` become 3 and a 3.5.x binary
+//! refuses the namespace with its `NewerStorageFormat` error instead of
+//! mis-serving it. Dropping the last language-analyzer full-text index
+//! lowers the stamp again when nothing else needs format 3
+//! ([`relax_after_language_index_drop`]), so a rollback to 3.5.x can serve
+//! the namespace after `DROP INDEX`; a raise for parallel relationships or a
+//! relationship index (whose sidecars outlive its `DROP INDEX`) stays.
+//! `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps every raise (sticky). A feature
+//! that 3.6 reads but 3.5.x does not must be named in
+//! [`required_feature_format`], or that drop could lower its stamp.
 //!
 //! A manifest without a stamp was written by NamiDB 3.3.1 or older. Its
 //! format is inferred from the data it references (see
@@ -44,8 +61,16 @@ use crate::error::{Error, Result};
 use crate::manifest::{Manifest, SstKind};
 use crate::paths::NamespacePaths;
 
-/// The storage format this build writes, and the newest it can read.
+/// The storage format this build writes for a namespace that uses no
+/// feature format (see the table above).
 pub const STORAGE_FORMAT_VERSION: u32 = 2;
+
+/// The newest storage format this build reads and writes.
+pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 3;
+
+/// Format required by a namespace with a full-text index whose analyzer
+/// stems ([`crate::text::TextAnalyzer::is_language`]).
+pub const TEXT_LANGUAGE_ANALYZER_FORMAT: u32 = 3;
 
 /// The NamiDB 2.x format: embeddings and other numeric arrays inside the
 /// node SSTs' overflow JSON.
@@ -74,10 +99,13 @@ pub struct StorageFormat {
 }
 
 impl StorageFormat {
-    /// The stamp of a fresh namespace written by this build.
+    /// The stamp of a fresh namespace written by this build. `version` is
+    /// the format the data is actually in: format 2 until a format-3
+    /// feature is used ([`crate::manifest::Manifest::require_format`]), so a
+    /// namespace that never used one is stamped exactly as 3.5.5 stamped it.
     pub fn current() -> Self {
         Self {
-            version: STORAGE_FORMAT_VERSION,
+            version: MIN_READER_FOR_WRITES,
             min_reader_version: MIN_READER_FOR_WRITES,
             min_writer_version: MIN_WRITER_FOR_WRITES,
             written_by: written_by(),
@@ -92,6 +120,7 @@ impl StorageFormat {
         if let Some(prev) = prev {
             next.min_reader_version = next.min_reader_version.max(prev.min_reader_version);
             next.min_writer_version = next.min_writer_version.max(prev.min_writer_version);
+            next.version = next.version.max(next.min_reader_version);
         }
         next
     }
@@ -111,14 +140,26 @@ fn describe_writer(format: &StorageFormat) -> String {
 
 /// Refuse a manifest this build cannot read.
 pub fn ensure_readable(manifest: &Manifest) -> Result<()> {
+    ensure_readable_by(manifest, NEWEST_STORAGE_FORMAT_VERSION)
+}
+
+/// Refuse to commit on top of a manifest this build cannot write.
+pub fn ensure_writable(manifest: &Manifest) -> Result<()> {
+    ensure_writable_by(manifest, NEWEST_STORAGE_FORMAT_VERSION)
+}
+
+/// [`ensure_readable`] for a build that supports formats up to `supported`
+/// (3.6 c-edges: lets tests state what an older release, e.g. 3.5.5 at
+/// format 2, decides on a manifest this build writes).
+pub fn ensure_readable_by(manifest: &Manifest, supported: u32) -> Result<()> {
     let Some(format) = &manifest.storage_format else {
         return Ok(());
     };
-    if format.min_reader_version > STORAGE_FORMAT_VERSION {
+    if format.min_reader_version > supported {
         return Err(Error::NewerStorageFormat {
             found: format.version,
             required: format.min_reader_version,
-            supported: STORAGE_FORMAT_VERSION,
+            supported,
             written_by: describe_writer(format),
             access: "read",
         });
@@ -126,22 +167,128 @@ pub fn ensure_readable(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to commit on top of a manifest this build cannot write.
-pub fn ensure_writable(manifest: &Manifest) -> Result<()> {
-    ensure_readable(manifest)?;
+/// [`ensure_writable`] for a build that supports formats up to `supported`.
+pub fn ensure_writable_by(manifest: &Manifest, supported: u32) -> Result<()> {
+    ensure_readable_by(manifest, supported)?;
     let Some(format) = &manifest.storage_format else {
         return Ok(());
     };
-    if format.min_writer_version > STORAGE_FORMAT_VERSION {
+    if format.min_writer_version > supported {
         return Err(Error::NewerStorageFormat {
             found: format.version,
             required: format.min_writer_version,
-            supported: STORAGE_FORMAT_VERSION,
+            supported,
             written_by: describe_writer(format),
             access: "write",
         });
     }
     Ok(())
+}
+
+/// The feature format `manifest`'s contents need, or `0` when the base
+/// format covers them.
+pub fn required_feature_format(manifest: &Manifest) -> u32 {
+    let mut required = 0;
+    if manifest
+        .text_indexes
+        .iter()
+        .any(|index| index.effective_analyzer().is_language())
+    {
+        required = required.max(TEXT_LANGUAGE_ANALYZER_FORMAT);
+    }
+    // 3.6 fedge: parallel relationship rows and relationship-property
+    // index sidecars (both lists only ever name features in use).
+    if !manifest.parallel_edge_types.is_empty() {
+        required = required.max(crate::parallel_edges::PARALLEL_EDGES_MIN_FORMAT);
+    }
+    if !manifest.relationship_indexes.is_empty() {
+        required = required.max(crate::rel_index::REL_INDEX_MIN_FORMAT);
+    }
+    required
+}
+
+/// Raise `manifest`'s stamp to the feature format its contents need, so a
+/// release that cannot serve them refuses the namespace instead of reading
+/// it wrongly. Readers and writers alike: an older writer would drop the
+/// fields it does not know when it rewrites the manifest.
+pub fn stamp_feature_formats(manifest: &mut Manifest) {
+    let required = required_feature_format(manifest);
+    if required == 0 {
+        return;
+    }
+    let stamp = manifest
+        .storage_format
+        .get_or_insert_with(StorageFormat::current);
+    stamp.version = stamp.version.max(required);
+    stamp.min_reader_version = stamp.min_reader_version.max(required);
+    stamp.min_writer_version = stamp.min_writer_version.max(required);
+}
+
+/// `NAMIDB_STORAGE_FORMAT_RELAX` (default on): `0` keeps a format-3 raise
+/// after the last feature that needed it is gone (3.6.0 before this switch).
+pub const STORAGE_FORMAT_RELAX_ENV: &str = "NAMIDB_STORAGE_FORMAT_RELAX";
+
+fn relax_enabled() -> bool {
+    !crate::background::env_flag_off(STORAGE_FORMAT_RELAX_ENV)
+}
+
+/// The commit that drops a language-analyzer full-text index
+/// ([`crate::WriterSession::drop_text_index`]): lower a format-3 stamp back
+/// to the base format when nothing left in `next` needs format 3. The
+/// index's descriptor, build states, Search-LSM generations and `.ft` SSTs
+/// leave the manifest in that same commit, so nothing a 3.5.x reader would
+/// mis-serve is left, and a rollback to 3.5.x can serve the namespace again.
+/// Kept: a stamp above format 3 (a newer writer's requirement this build
+/// cannot judge), any remaining format-3 feature
+/// ([`required_feature_format`]), and relationship-index sidecars still in
+/// SSTs after their index was dropped (they stay until compaction rewrites
+/// those SSTs; a 3.5.x compaction must not see them). Only this commit
+/// lowers a stamp: a raise for any other reason is never undone.
+pub fn relax_after_language_index_drop(next: &mut Manifest) {
+    if !relax_enabled() || required_feature_format(next) != 0 {
+        return;
+    }
+    let Some(stamp) = next.storage_format.as_ref() else {
+        return;
+    };
+    if stamp.min_reader_version != TEXT_LANGUAGE_ANALYZER_FORMAT
+        || stamp.min_writer_version != TEXT_LANGUAGE_ANALYZER_FORMAT
+        || stamp.version != TEXT_LANGUAGE_ANALYZER_FORMAT
+    {
+        return;
+    }
+    let rel_sidecars = next.ssts.iter().any(|sst| {
+        sst.equality_property_indices.iter().any(|index| {
+            crate::rel_index::is_descriptor_property(&index.property)
+                    // 3.6 c-edges: parallel-relationship multiplicity sidecars.
+                    || crate::parallel_meta::is_descriptor_property(&index.property)
+        })
+    });
+    if rel_sidecars {
+        return;
+    }
+    next.storage_format = Some(StorageFormat::current());
+}
+
+/// Refuse to write a manifest whose stamp does not cover its contents: a
+/// commit path that skipped [`stamp_feature_formats`] would publish data an
+/// older release reads wrongly.
+pub fn ensure_feature_formats_stamped(manifest: &Manifest) -> Result<()> {
+    let required = required_feature_format(manifest);
+    if required == 0 {
+        return Ok(());
+    }
+    let covered = manifest.storage_format.as_ref().is_some_and(|stamp| {
+        stamp.min_reader_version >= required && stamp.min_writer_version >= required
+    });
+    if covered {
+        Ok(())
+    } else {
+        Err(Error::invariant(format!(
+            "manifest v{} needs storage format {required} but its stamp does not require it",
+            manifest.version
+        )))
+    }
 }
 
 /// What a writer does when the namespace it opens holds older-format data
@@ -207,7 +354,7 @@ impl FormatInspection {
 
 fn infer_from_counts(any_current: bool, any_data: bool) -> u32 {
     if any_current {
-        STORAGE_FORMAT_VERSION
+        MIN_READER_FOR_WRITES
     } else if any_data {
         LEGACY_STORAGE_FORMAT_VERSION
     } else {
@@ -300,7 +447,7 @@ pub async fn infer_unstamped_format(
 ) -> Result<u32> {
     for segment in &manifest.wal_segments {
         if wal_segment_version(store, &segment.path).await? >= FIRST_CURRENT_WAL_VERSION {
-            return Ok(STORAGE_FORMAT_VERSION);
+            return Ok(MIN_READER_FOR_WRITES);
         }
     }
     let mut nodes: Vec<_> = manifest
@@ -311,7 +458,7 @@ pub async fn infer_unstamped_format(
     nodes.sort_by_key(|d| (d.level, std::cmp::Reverse(d.max_lsn)));
     for desc in &nodes {
         if !node_sst_is_legacy(store, paths, desc).await? {
-            return Ok(STORAGE_FORMAT_VERSION);
+            return Ok(MIN_READER_FOR_WRITES);
         }
     }
     Ok(infer_from_counts(
@@ -340,7 +487,8 @@ pub async fn check_upgrade(
     if effective != 0 && effective < MIN_READER_FOR_WRITES {
         return Err(Error::StorageFormatUpgradeRequired {
             found: effective,
-            current: STORAGE_FORMAT_VERSION,
+            // What a write stores: format 2 until a format-3 feature is used.
+            current: MIN_READER_FOR_WRITES,
         });
     }
     Ok(())
@@ -371,19 +519,20 @@ mod tests {
 
     #[test]
     fn successor_keeps_a_newer_writers_requirements() {
-        let prev = stamped(STORAGE_FORMAT_VERSION + 1, STORAGE_FORMAT_VERSION);
+        let prev = stamped(NEWEST_STORAGE_FORMAT_VERSION + 1, STORAGE_FORMAT_VERSION);
         let next = prev.next_version(Uuid::nil());
         let stamp = next.storage_format.unwrap();
-        assert_eq!(stamp.version, STORAGE_FORMAT_VERSION);
-        assert_eq!(stamp.min_reader_version, STORAGE_FORMAT_VERSION + 1);
+        // The data is in the format its readers need.
+        assert_eq!(stamp.version, NEWEST_STORAGE_FORMAT_VERSION + 1);
+        assert_eq!(stamp.min_reader_version, NEWEST_STORAGE_FORMAT_VERSION + 1);
         assert_eq!(stamp.min_writer_version, STORAGE_FORMAT_VERSION);
     }
 
     #[test]
     fn newer_reader_requirement_is_refused() {
         let err = ensure_readable(&stamped(
-            STORAGE_FORMAT_VERSION + 1,
-            STORAGE_FORMAT_VERSION + 1,
+            NEWEST_STORAGE_FORMAT_VERSION + 1,
+            NEWEST_STORAGE_FORMAT_VERSION + 1,
         ))
         .unwrap_err();
         let text = err.to_string();
@@ -397,7 +546,7 @@ mod tests {
 
     #[test]
     fn newer_writer_requirement_allows_reads_only() {
-        let m = stamped(STORAGE_FORMAT_VERSION, STORAGE_FORMAT_VERSION + 1);
+        let m = stamped(STORAGE_FORMAT_VERSION, NEWEST_STORAGE_FORMAT_VERSION + 1);
         ensure_readable(&m).unwrap();
         assert!(matches!(
             ensure_writable(&m),
@@ -610,7 +759,7 @@ mod tests {
             infer_unstamped_format(&store, &paths, &manifest)
                 .await
                 .unwrap(),
-            STORAGE_FORMAT_VERSION
+            MIN_READER_FOR_WRITES
         );
         WriterSession::open_with_options(
             store.clone(),
@@ -639,12 +788,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inspection.current_wal_segments, 1);
-        assert_eq!(inspection.effective_format(), STORAGE_FORMAT_VERSION);
+        assert_eq!(inspection.effective_format(), MIN_READER_FOR_WRITES);
         assert_eq!(
             infer_unstamped_format(&store, &paths, &manifest)
                 .await
                 .unwrap(),
-            STORAGE_FORMAT_VERSION
+            MIN_READER_FOR_WRITES
         );
         WriterSession::open_with_options(
             store.clone(),
@@ -664,9 +813,9 @@ mod tests {
             &store,
             &paths,
             StorageFormat {
-                version: STORAGE_FORMAT_VERSION + 1,
-                min_reader_version: STORAGE_FORMAT_VERSION + 1,
-                min_writer_version: STORAGE_FORMAT_VERSION + 1,
+                version: NEWEST_STORAGE_FORMAT_VERSION + 1,
+                min_reader_version: NEWEST_STORAGE_FORMAT_VERSION + 1,
+                min_writer_version: NEWEST_STORAGE_FORMAT_VERSION + 1,
                 written_by: "namidb 9.0.0".into(),
             },
         )
@@ -697,9 +846,9 @@ mod tests {
             &store,
             &paths,
             StorageFormat {
-                version: STORAGE_FORMAT_VERSION + 1,
+                version: NEWEST_STORAGE_FORMAT_VERSION + 1,
                 min_reader_version: STORAGE_FORMAT_VERSION,
-                min_writer_version: STORAGE_FORMAT_VERSION + 1,
+                min_writer_version: NEWEST_STORAGE_FORMAT_VERSION + 1,
                 written_by: "namidb 9.0.0".into(),
             },
         )
@@ -790,7 +939,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(inspection.legacy_node_ssts().count(), 0);
-        assert_eq!(inspection.effective_format(), STORAGE_FORMAT_VERSION);
+        assert_eq!(inspection.effective_format(), MIN_READER_FOR_WRITES);
     }
 
     /// A 2.x tombstone SST above older live rows keeps shadowing them after

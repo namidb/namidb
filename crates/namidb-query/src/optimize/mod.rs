@@ -28,6 +28,9 @@ use crate::plan::logical::{CreateElement, LogicalPlan, ProjectionItem};
 
 pub mod anchor_choice;
 pub mod anchor_inversion;
+// 3.6 fpl
+pub mod anchor_reselect;
+pub mod correlated_lookup;
 pub mod decorrelation;
 pub mod edge_count_pushdown;
 pub mod join_conversion;
@@ -37,8 +40,12 @@ pub mod multiway_join;
 pub mod normalize;
 pub mod parquet_pushdown;
 pub mod path_count;
+pub mod procedure_limit;
 pub mod projection_pushdown;
 pub mod pushdown;
+pub mod rel_index_seek;
+// 3.6 c-plan
+pub mod subquery_limit;
 mod unique_lookup;
 #[cfg(feature = "vector-index")]
 pub mod vector_search;
@@ -104,12 +111,19 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         // point lookups even under a KNN, while non-unique posting lookups are
         // consumed by the vector rewrite below and become native pre-k filters.
         let unique_lookup = unique_lookup::apply_unique_property_lookup(current.clone(), catalog);
+        // A relationship-property index anchors a hop's start node on the
+        // index when the hop's relationship predicate is indexed.
+        let unique_lookup = rel_index_seek::apply_rel_index_seek(unique_lookup, catalog);
         // Anchor inversion (25tb-readiness item 36): a single-hop Expand from
         // a bare NodeScan whose TARGET is pinned by an index-answerable
         // equality re-anchors at the target and walks the edge inverted, so
         // `(p:Person)-[w]->(c:Company {cid: 0})` plans like the
         // `(c {cid: 0})<-[w]-(p)` form the user could have written.
         let unique_lookup = anchor_inversion::apply_anchor_inversion(unique_lookup, catalog);
+        // 3.6 fpl: the shapes inversion leaves on the first node (a filtered
+        // or posting root, a branching pattern) start at their most
+        // selective node too.
+        let unique_lookup = anchor_reselect::apply_anchor_reselect(unique_lookup, catalog);
         // The reverse: an id-anchored hop whose anchor is a hub (its average
         // degree on that edge type dwarfs the hop target's label) starts
         // from a scan of the target label instead. Both passes decide with
@@ -129,6 +143,10 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         let pushed = label_scan::fold_expand_target_labels(label_scan::scope_label_conjunct(
             pushed, catalog,
         ));
+        // 3.6 fpl: an equality (or IN) on an indexed property of a fresh
+        // node against a bound one becomes a per-row lookup before join
+        // conversion would scan the whole label into a hash table.
+        let pushed = correlated_lookup::apply_correlated_lookup(pushed, catalog);
         let hashed = convert_cross_to_hash(pushed, catalog);
         let decorrelated = convert_semi_apply_to_hash_semi_join(hashed, catalog);
         // RFC-016: reorder HashJoin orientations using the now-final
@@ -141,6 +159,13 @@ fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPla
         // it inspects is in its final shape, and before projection
         // pushdown so the new operator sees the right column hint.
         let multiway = detect_multiway_join(reordered);
+        // 3.6 c-plan: a LIMIT moves below the one-row subqueries it sits on
+        // (COUNT { }, COLLECT { }, pattern comprehensions), so they run for
+        // the rows it keeps only.
+        let multiway = subquery_limit::apply_subquery_limit_pushdown(multiway);
+        // A LIMIT that keeps a prefix of a ranking procedure's output bounds
+        // the ranking (3.6). Recomputed from the shape every round.
+        let multiway = procedure_limit::apply_procedure_limit(multiway);
         // RFC-015: projection pushdown runs LAST in each round so it
         // sees the final NodeScan shape (with predicates already
         // absorbed) and can compute the minimal column set.
@@ -236,6 +261,8 @@ fn visit_expression(expr: &Expression, out: &mut BTreeSet<String>) {
                 visit_expression(w, out);
             }
         }
+        // 3.6 fcy: a COUNT/COLLECT body sees the outer scope.
+        ExpressionKind::Subquery(sq) => visit_query_aliases(&sq.query, out),
         ExpressionKind::List(xs) => {
             for x in xs {
                 visit_expression(x, out);
@@ -275,6 +302,57 @@ fn visit_expression(expr: &Expression, out: &mut BTreeSet<String>) {
             visit_expression(&pc.projection, out);
         }
         ExpressionKind::Literal(_) | ExpressionKind::Parameter(_) | ExpressionKind::Star => {}
+    }
+}
+
+/// Stands for "every alias" in an alias set: a subquery body clause this
+/// walk does not look inside (3.6 fcy).
+pub(crate) const OPAQUE_ALIAS: &str = "*";
+
+/// Every alias a subquery body names (3.6 fcy). A clause kind it does not
+/// analyse adds [`OPAQUE_ALIAS`], so callers fall back to "all of them".
+pub(crate) fn visit_query_aliases(q: &crate::parser::ast::Query, out: &mut BTreeSet<String>) {
+    use crate::parser::ast::Clause;
+    let clauses = q
+        .head
+        .clauses
+        .iter()
+        .chain(q.tail.iter().flat_map(|p| p.query.clauses.iter()));
+    for clause in clauses {
+        match clause {
+            Clause::Match(m) => {
+                out.extend(match_clause_aliases(&m.patterns, m.where_.as_ref()));
+            }
+            Clause::With(w) => {
+                for item in &w.items {
+                    visit_expression(&item.expression, out);
+                }
+                for key in &w.order_by {
+                    visit_expression(&key.expression, out);
+                }
+                for e in [&w.where_, &w.skip, &w.limit].into_iter().flatten() {
+                    visit_expression(e, out);
+                }
+            }
+            Clause::Return(r) => {
+                for item in &r.items {
+                    visit_expression(&item.expression, out);
+                }
+                for key in &r.order_by {
+                    visit_expression(&key.expression, out);
+                }
+                for e in [&r.skip, &r.limit].into_iter().flatten() {
+                    visit_expression(e, out);
+                }
+            }
+            Clause::Unwind(u) => {
+                visit_expression(&u.list, out);
+                out.insert(u.alias.name.clone());
+            }
+            _ => {
+                out.insert(OPAQUE_ALIAS.to_string());
+            }
+        }
     }
 }
 

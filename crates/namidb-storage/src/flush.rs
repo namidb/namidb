@@ -207,8 +207,10 @@ fn decode_binary_node_record(bytes: &[u8]) -> Result<NodeWriteRecord> {
     let labels = bytes
         .get(12..labels_end)
         .ok_or_else(truncated)?
-        .chunks_exact(4)
-        .map(|label| u32::from_le_bytes(label.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|label| u32::from_le_bytes(*label))
         .collect();
     Ok(NodeWriteRecord {
         properties: crate::sst::nodes::decode_binary_properties(&bytes[labels_end..])?,
@@ -450,7 +452,18 @@ impl UploadedFlush {
     /// `next`. The caller decides which WAL segments the flush retires.
     pub(crate) fn apply(self, next: &mut Manifest) {
         next.schema = self.schema;
+        // 3.6 c-write (stress-5): the new level-0 node SSTs take over the
+        // older level-0 sketches, so the per-commit body stops carrying them.
+        let new_l0_nodes: Vec<Uuid> = self
+            .new_ssts
+            .iter()
+            .filter(|d| d.kind == SstKind::Nodes && d.level == SstLevel::L0)
+            .map(|d| d.id)
+            .collect();
         next.ssts.extend(self.new_ssts);
+        if crate::ndv_fold::fold_enabled() && !new_l0_nodes.is_empty() {
+            crate::ndv_fold::fold_l0_sketches(next, &new_l0_nodes);
+        }
         self.search.apply(next);
     }
 
@@ -500,6 +513,8 @@ pub(crate) async fn build_and_upload(
     let build_paths: NamespacePaths = paths.clone();
     let build_schema = schema.clone();
     let build_label_dict = base.manifest.label_dict.clone();
+    let build_rel_indexes = base.manifest.relationship_indexes.clone();
+    let build_par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
     let (pendings, node_rows) = run_flush_build(move || {
         let pendings = build_pending_ssts(
             &build_paths,
@@ -507,6 +522,8 @@ pub(crate) async fn build_and_upload(
             edge_buckets,
             &build_schema,
             &build_label_dict,
+            &build_rel_indexes,
+            &build_par_backfill,
         )?;
         Ok((pendings, node_rows))
     })
@@ -756,6 +773,8 @@ fn build_pending_ssts(
     edge_buckets: BTreeMap<String, Vec<EdgeRow>>,
     schema: &Schema,
     label_dict: &LabelDictionary,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_backfill: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<PendingSst>> {
     let mut pendings = Vec::new();
 
@@ -808,18 +827,47 @@ fn build_pending_ssts(
             &inverse_rows,
             EdgeDirection::Inverse,
         )?;
-        pendings.push(prepare_edge_pending(
-            paths,
+        let mut forward_pending =
+            prepare_edge_pending(paths, &edge_type, EdgeDirection::Forward, forward);
+        // Relationship-property index sidecars ride on the forward SST.
+        if let Some(mut collector) = crate::rel_index::RelIndexCollector::for_type(
+            rel_indexes,
             &edge_type,
+            &declared_property_names,
+        )? {
+            for row in &forward_rows {
+                collector.observe(row)?;
+            }
+            let descriptor = &forward_pending.descriptor;
+            let (indices, bodies) =
+                collector.finish(paths, descriptor.level.as_u32(), &descriptor.id, &edge_type)?;
+            forward_pending.descriptor.equality_property_indices = indices;
+            forward_pending.index_sidecars.extend(bodies);
+        }
+        // 3.6 c-edges: multiplicity sidecars of parallel relationship rows.
+        let force = par_backfill.contains(&edge_type);
+        attach_parallel_meta(
+            paths,
+            &mut forward_pending,
+            &forward_rows,
+            &declared_property_names,
             EdgeDirection::Forward,
-            forward,
-        ));
-        pendings.push(prepare_edge_pending(
-            paths,
             &edge_type,
+            force,
+        )?;
+        pendings.push(forward_pending);
+        let mut inverse_pending =
+            prepare_edge_pending(paths, &edge_type, EdgeDirection::Inverse, inverse);
+        attach_parallel_meta(
+            paths,
+            &mut inverse_pending,
+            &inverse_rows,
+            &declared_property_names,
             EdgeDirection::Inverse,
-            inverse,
-        ));
+            &edge_type,
+            force,
+        )?;
+        pendings.push(inverse_pending);
     }
 
     Ok(pendings)
@@ -905,6 +953,47 @@ pub(crate) fn union_indexed_props(schema: &Schema) -> LabelDef {
         name: String::new(),
         properties: by_name.into_values().collect(),
     }
+}
+
+/// 3.6 gate r3 (stress-r2-2): property names whose shared synthetic
+/// definition ([`union_indexed_props`]) is a String/Bool declaration while
+/// another label declares the same name numeric. The node SST's equality
+/// sidecar for such a name also harvests the numeric values, so it can
+/// advertise `numeric_complete` and an integer key of the numeric label is
+/// answered from the index (a unique point seed, a write lookup) instead of
+/// declining to a label scan.
+///
+/// The widened sidecar is a strict superset of the String one: every reader
+/// that walks it as String keys (the ordered prefix route, in 3.5.5 too)
+/// confirms each candidate's current value as a String, so a numeric key is
+/// only an extra candidate there, and an equality probe confirms every
+/// candidate with Cypher equality. `NAMIDB_EQUALITY_SHARED_NUMERIC=0` keeps
+/// the String-only harvest.
+pub(crate) fn shadowed_numeric_names(schema: &Schema) -> std::collections::BTreeSet<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_EQUALITY_SHARED_NUMERIC"));
+    let mut out = std::collections::BTreeSet::new();
+    if !on {
+        return out;
+    }
+    let union = union_indexed_props(schema);
+    for winner in &union.properties {
+        if numeric_data_type(&winner.data_type) || winner.type_pending {
+            continue;
+        }
+        let declared_numeric = schema.labels.values().any(|label| {
+            label.properties.iter().any(|p| {
+                p.name == winner.name
+                    && (p.indexed || p.unique)
+                    && !p.type_pending
+                    && numeric_data_type(&p.data_type)
+            })
+        });
+        if declared_numeric {
+            out.insert(winner.name.clone());
+        }
+    }
+    out
 }
 
 // ── Node SST building ──────────────────────────────────────────────────
@@ -1272,8 +1361,15 @@ fn prepare_node_pending(
     let (unique_property_indices, index_sidecars) =
         prepare_unique_property_sidecars(paths, level.as_u32(), &id, "", label_def, rows)?;
     let mut index_sidecars: Vec<(Path, SidecarPayload)> = index_sidecars;
-    let (equality_property_indices, equality_sidecars) =
-        prepare_equality_property_sidecars(paths, level.as_u32(), &id, "", label_def, rows)?;
+    let (equality_property_indices, equality_sidecars) = prepare_equality_property_sidecars(
+        paths,
+        level.as_u32(),
+        &id,
+        "",
+        label_def,
+        rows,
+        &shadowed_numeric_names(schema),
+    )?;
     index_sidecars.extend(equality_sidecars);
     // Composite (tuple) sidecars, one per declared composite index. Same
     // stream, same coverage-marker rule.
@@ -1781,7 +1877,7 @@ fn legacy_property_index_max_bytes() -> Result<Option<u64>> {
     }
 }
 
-struct LegacyMapSpool {
+pub(crate) struct LegacyMapSpool {
     file: std::fs::File,
     len: u64,
     entries: u64,
@@ -2122,8 +2218,10 @@ pub(crate) fn prepare_equality_property_sidecars(
     label: &str,
     label_def: &LabelDef,
     rows: &[NodeRow],
+    shared_numeric: &std::collections::BTreeSet<String>,
 ) -> Result<EqualityPropertySidecars> {
-    let mut collector = EqualitySidecarCollector::new(label_def)?;
+    let mut collector =
+        EqualitySidecarCollector::new(label_def)?.harvest_numeric_for(shared_numeric);
     for row in rows {
         if let MemOp::Upsert(payload) = &row.op {
             let rec = NodeWriteRecord::decode(payload)?;
@@ -2207,6 +2305,21 @@ impl EqualitySidecarCollector {
             properties,
             sorter: crate::sst::external_pairs::ExternalPairSorter::from_env()?,
         })
+    }
+
+    /// 3.6 gate r3 (stress-r2-2): also harvest numeric values (and so
+    /// advertise `numeric_complete`) for `names`; see
+    /// [`shadowed_numeric_names`].
+    pub(crate) fn harvest_numeric_for(
+        mut self,
+        names: &std::collections::BTreeSet<String>,
+    ) -> Self {
+        for property in &mut self.properties {
+            if names.contains(&property.name) {
+                property.numeric = true;
+            }
+        }
+        self
     }
 
     pub(crate) fn observe(&mut self, id: [u8; 16], rec: &NodeWriteRecord) -> Result<()> {
@@ -2576,7 +2689,7 @@ pub(crate) fn prepare_composite_property_sidecars(
     collector.finish(paths, level, sst_id, label)
 }
 
-struct PendingExternalPosting {
+pub(crate) struct PendingExternalPosting {
     property: u32,
     key: Vec<u8>,
     file: std::fs::File,
@@ -2585,7 +2698,7 @@ struct PendingExternalPosting {
 }
 
 impl PendingExternalPosting {
-    fn new(property: u32, key: Vec<u8>) -> Result<Self> {
+    pub(crate) fn new(property: u32, key: Vec<u8>) -> Result<Self> {
         Ok(Self {
             property,
             key,
@@ -2595,7 +2708,7 @@ impl PendingExternalPosting {
         })
     }
 
-    fn push(&mut self, id: [u8; 16]) -> Result<()> {
+    pub(crate) fn push(&mut self, id: [u8; 16]) -> Result<()> {
         let next_len = self
             .len
             .checked_add(16)
@@ -2612,7 +2725,7 @@ impl PendingExternalPosting {
     }
 }
 
-fn finish_external_posting(
+pub(crate) fn finish_external_posting(
     mut posting: PendingExternalPosting,
     builders: &mut [crate::sst::paged_index::SortedSpooledPagedIndexBuilder],
     distinct_counts: &mut [u64],
@@ -2635,6 +2748,38 @@ fn finish_external_posting(
     distinct_counts[ordinal] = distinct_counts[ordinal]
         .checked_add(1)
         .ok_or_else(|| Error::invariant("equality distinct-value count exceeds u64"))?;
+    Ok(())
+}
+
+/// Attach the parallel-relationship multiplicity sidecar of one edge SST
+/// (3.6 c-edges, [`crate::parallel_meta`]) when it holds reserved rows (or
+/// `force`, the backfill of a type flagged by an older build).
+fn attach_parallel_meta(
+    paths: &NamespacePaths,
+    pending: &mut PendingSst,
+    rows: &[EdgeStreamRow],
+    declared: &[String],
+    direction: EdgeDirection,
+    edge_type: &str,
+    force: bool,
+) -> Result<()> {
+    let Some(mut collector) =
+        crate::parallel_meta::ParallelMetaCollector::new(declared, direction, force)
+    else {
+        return Ok(());
+    };
+    for row in rows {
+        collector.observe(row)?;
+    }
+    let descriptor = &pending.descriptor;
+    if let Some((index, path, body)) =
+        collector.finish(paths, descriptor.level.as_u32(), &descriptor.id, edge_type)
+    {
+        pending.descriptor.equality_property_indices.push(index);
+        pending
+            .index_sidecars
+            .push((path, SidecarPayload::from(body)));
+    }
     Ok(())
 }
 
@@ -2971,11 +3116,11 @@ pub(crate) async fn put_object(
 /// Render a UUID in its lowercase simple (32-hex-char) form. RFC-002 §1
 /// pins the full UUIDv7 to the SST filename so writers that flush more
 /// than once per millisecond cannot collide.
-fn uuid_path_id(u: &Uuid) -> String {
+pub(crate) fn uuid_path_id(u: &Uuid) -> String {
     u.simple().to_string()
 }
 
-fn relative_sst_path(level: u32, file_name: &str) -> String {
+pub(crate) fn relative_sst_path(level: u32, file_name: &str) -> String {
     format!("sst/level{level}/{file_name}")
 }
 
@@ -3541,13 +3686,35 @@ pub mod builder {
             &inverse_rows,
             EdgeDirection::Inverse,
         )?;
+        let mut fwd = prepare_edge_pending(paths, edge_type, EdgeDirection::Forward, fwd);
+        let mut inv = prepare_edge_pending(paths, edge_type, EdgeDirection::Inverse, inv);
+        // 3.6 c-edges: every edge SST holding a reserved row carries the
+        // multiplicity sidecar, whichever path built it.
+        super::attach_parallel_meta(
+            paths,
+            &mut fwd,
+            &forward_rows,
+            &declared_property_names,
+            EdgeDirection::Forward,
+            edge_type,
+            false,
+        )?;
+        super::attach_parallel_meta(
+            paths,
+            &mut inv,
+            &inverse_rows,
+            &declared_property_names,
+            EdgeDirection::Inverse,
+            edge_type,
+            false,
+        )?;
         Ok(vec![
             BuiltSst {
-                inner: prepare_edge_pending(paths, edge_type, EdgeDirection::Forward, fwd),
+                inner: fwd,
                 label_dict: LabelDictionary::new(),
             },
             BuiltSst {
-                inner: prepare_edge_pending(paths, edge_type, EdgeDirection::Inverse, inv),
+                inner: inv,
                 label_dict: LabelDictionary::new(),
             },
         ])
@@ -3593,7 +3760,10 @@ mod tests {
         // `code` is numeric on one label and text on another. The union must
         // resolve to the TEXT declaration, so no tagged numeric key is ever
         // filed into a sidecar that the ordered-string iterator may walk for
-        // `ORDER BY code LIMIT k` on the text label.
+        // `ORDER BY code LIMIT k` on the text label. (3.6 gate r3: numbers ARE
+        // filed now, see `shadowed_numeric_names`; that iterator hydrates and
+        // String-confirms every key that may be tagged, so they are only
+        // extra candidates there.)
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Venta".into(),
@@ -3624,9 +3794,8 @@ mod tests {
         );
         assert!(
             !super::numeric_data_type(&code.data_type),
-            "so the collector files no numeric key, and `numeric_complete` \
-             stays false — numeric equality keeps the scan route it had, \
-             which is correct if slow"
+            "the union stays text; the numbers are harvested through \
+             `shadowed_numeric_names` (NAMIDB_EQUALITY_SHARED_NUMERIC)"
         );
 
         // With no conflicting text declaration the numeric index stands.
@@ -3648,6 +3817,10 @@ mod tests {
                 .unwrap()
                 .data_type
         ));
+        // 3.6 gate r3 (stress-r2-2): the text winner still harvests the
+        // numbers of the numeric label, so its sidecar is numeric-complete.
+        assert!(super::shadowed_numeric_names(&schema).contains("code"));
+        assert!(super::shadowed_numeric_names(&numeric_only).is_empty());
     }
 
     use namidb_core::{EdgeTypeDef, LabelDef, NamespaceId, NodeId, PropertyDef, SchemaBuilder};
@@ -4064,6 +4237,8 @@ mod tests {
             BTreeMap::new(),
             &SchemaBuilder::new().build(),
             &dict,
+            &[],
+            &Default::default(),
         )
         .unwrap();
         let per_row = (NODE_RECORD_DECODES.with(|n| n.get()) - before) / rows.len();

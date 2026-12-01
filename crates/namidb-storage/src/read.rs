@@ -115,10 +115,32 @@ mod edge_scan_cursor;
 #[path = "overlap_prefix_read.rs"]
 mod overlap_prefix_read;
 pub use edge_scan_cursor::EdgeScanCursor;
+// 3.6 fd: batched identity-only incident-edge discovery for DELETE.
+#[path = "incident_batch_read.rs"]
+mod incident_batch_read;
+pub use incident_batch_read::{incident_batch_stats, IncidentBatchStats};
 pub use overlap_prefix_read::NodeScanCursor;
+// 3.6 fddl: live-count schema name listings (field item B4).
+#[path = "schema_listing.rs"]
+mod schema_listing;
+pub use schema_listing::{schema_listing_stats, ListedName, NameLiveness};
+#[path = "cold_lookup.rs"]
+mod cold_lookup;
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
 #[path = "search_lsm_read.rs"]
 mod search_lsm_read;
+#[path = "warm_published.rs"]
+pub mod warm_published;
+// 3.6 c-cold: paged sidecar navigation and leaves.
+#[path = "warm_sidecars.rs"]
+pub mod warm_sidecars;
+// 3.6 c-edges: topology reads of parallel relationships from metadata.
+#[path = "parallel_topology_read.rs"]
+mod parallel_topology_read;
+// 3.6 r
+#[path = "ordered_prefix_read.rs"]
+mod ordered_prefix_read;
+pub use ordered_prefix_read::{OrderedKeyRange, OrderedPrefixMode};
 
 const SNAPSHOT_ROW_GROUP_CACHE_MAX_BYTES_ENV: &str = "NAMIDB_SNAPSHOT_ROW_GROUP_CACHE_MAX_BYTES";
 const SNAPSHOT_EDGE_READER_CACHE_MAX_BYTES_ENV: &str =
@@ -149,6 +171,21 @@ struct SnapshotByteCache<K, V> {
     capacity_bytes: usize,
     max_entries: usize,
     clock: u64,
+    /// Entries visited choosing eviction victims (3.6 gate r3 FIELD2-3).
+    #[cfg_attr(not(test), allow(dead_code))]
+    eviction_visits: u64,
+}
+
+/// 3.6 gate r3 (FIELD2-3): a full [`SnapshotByteCache`] evicts its oldest
+/// eighth in one pass instead of scanning every entry for each single
+/// victim. The process-wide posting-length memo takes one insert per
+/// (sidecar, value) of a multi-value equality lookup: a 4,096-value
+/// correlated batch over 11 sidecars made 45k inserts into a full memo of
+/// ~10k entries, each a full scan (about 4 s of CPU per statement).
+/// `NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT=0` restores the per-victim scan.
+fn snapshot_cache_batch_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT"))
 }
 
 #[derive(Debug)]
@@ -170,7 +207,35 @@ where
             capacity_bytes,
             max_entries,
             clock: 0,
+            eviction_visits: 0,
         }
+    }
+
+    /// Remove the oldest eighth of the entries (at least one) in one pass.
+    fn evict_oldest_batch(&mut self) {
+        let count = (self.entries.len() / 8).max(1);
+        self.eviction_visits = self
+            .eviction_visits
+            .saturating_add(self.entries.len() as u64);
+        let mut ages: Vec<u64> = self.entries.values().map(|entry| entry.touched).collect();
+        if ages.is_empty() {
+            return;
+        }
+        let nth = count.min(ages.len()) - 1;
+        let (_, cutoff, _) = ages.select_nth_unstable(nth);
+        let cutoff = *cutoff;
+        let mut freed = 0_usize;
+        let mut removed = 0_usize;
+        self.entries.retain(|_, entry| {
+            if removed < count && entry.touched <= cutoff {
+                removed += 1;
+                freed = freed.saturating_add(entry.weight);
+                false
+            } else {
+                true
+            }
+        });
+        self.used_bytes = self.used_bytes.saturating_sub(freed);
     }
 
     fn get(&mut self, key: &K) -> Option<V> {
@@ -188,9 +253,18 @@ where
         if let Some(previous) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(previous.weight);
         }
+        if snapshot_cache_batch_evict()
+            && (self.entries.len() >= self.max_entries
+                || self.used_bytes.saturating_add(weight) > self.capacity_bytes)
+        {
+            self.evict_oldest_batch();
+        }
         while self.entries.len() >= self.max_entries
             || self.used_bytes.saturating_add(weight) > self.capacity_bytes
         {
+            self.eviction_visits = self
+                .eviction_visits
+                .saturating_add(self.entries.len() as u64);
             let Some(victim) = self
                 .entries
                 .iter()
@@ -249,6 +323,10 @@ fn shared_edge_reader_cache() -> &'static Mutex<SnapshotByteCache<String, Arc<Pa
     })
 }
 
+/// Rows `Snapshot::visit_label_with_projection` hands its visitor between
+/// checks of the cooperative time slice ([`crate::cancel::yield_if_slice_spent`]).
+const VISIT_YIELD_ROWS: usize = 128;
+
 /// Process-wide memo of equality posting lengths, keyed by store, sidecar path
 /// and probe key: the length a probe advertised. An immutable sidecar's
 /// posting never changes, so a capped lookup can decline from these lengths
@@ -266,13 +344,81 @@ type SidecarProbe = (Arc<EqualityPropertySidecar>, usize, bool);
 static EQUALITY_SIDECAR_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EQUALITY_POSTING_MEMO_DECLINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static EQUALITY_SIDECAR_FANOUT_REDUCED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static EQUALITY_SIDECAR_EARLY_DECLINES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static EQUALITY_MULTI_VALUE_LOOKUPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// What a process knows, without I/O, about the posting set an equality
+/// lookup would merge ([`Snapshot::equality_posting_bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostingBound {
+    /// Every posting's advertised length is known: their sum.
+    Known(usize),
+    /// Some are known, and sum to this; the others are not.
+    AtLeast(usize),
+    /// Nothing is known.
+    Unknown,
+    /// The index cannot answer the probe exactly: the lookup reports
+    /// unavailable without any I/O.
+    Unavailable,
+}
+
+/// Test override of [`equality_sidecar_early_decline_enabled`]: 0 none, 1
+/// on, 2 off.
+static EQUALITY_SIDECAR_EARLY_DECLINE_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: force the early decline of a capped lookup on or off (`None`
+/// restores `NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE`). Process-wide.
+#[doc(hidden)]
+pub fn set_equality_sidecar_early_decline_for_tests(enabled: Option<bool>) {
+    EQUALITY_SIDECAR_EARLY_DECLINE_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether a capped lookup declines as soon as the postings it has probed
+/// exceed its cap (`NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE`, default on;
+/// `0`/`off` probes every sidecar first, as 3.5.4 did).
+fn equality_sidecar_early_decline_enabled() -> bool {
+    match EQUALITY_SIDECAR_EARLY_DECLINE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE")
+                .ok()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
 
 /// Process totals of the equality sidecar probe path: sidecar probes issued,
-/// and capped lookups declined from remembered posting lengths alone.
+/// capped lookups declined from remembered posting lengths alone, and
+/// lookups that kept fewer probes in flight than configured because the
+/// process was loaded ([`crate::load::scaled_fanout`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EqualitySidecarProbeStats {
     pub probes: u64,
     pub memo_declines: u64,
+    pub fanout_reduced: u64,
+    /// Capped lookups declined while probes were still due or in flight.
+    pub early_declines: u64,
+    /// `IN` lookups that probed each sidecar once for all their values.
+    pub multi_value_lookups: u64,
 }
 
 pub fn equality_sidecar_probe_stats() -> EqualitySidecarProbeStats {
@@ -280,13 +426,48 @@ pub fn equality_sidecar_probe_stats() -> EqualitySidecarProbeStats {
     EqualitySidecarProbeStats {
         probes: EQUALITY_SIDECAR_PROBES.load(Relaxed),
         memo_declines: EQUALITY_POSTING_MEMO_DECLINES.load(Relaxed),
+        fanout_reduced: EQUALITY_SIDECAR_FANOUT_REDUCED.load(Relaxed),
+        early_declines: EQUALITY_SIDECAR_EARLY_DECLINES.load(Relaxed),
+        multi_value_lookups: EQUALITY_MULTI_VALUE_LOOKUPS.load(Relaxed),
     }
 }
 
+/// Test override of [`equality_sidecar_probe_concurrency`]; zero means none.
+static EQUALITY_SIDECAR_PROBE_CONCURRENCY_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Test hook: probe at most `concurrency` sidecars at a time per lookup
+/// before any load scaling (`None` restores
+/// `NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY`). Process-wide.
+#[doc(hidden)]
+pub fn set_equality_sidecar_probe_concurrency_for_tests(concurrency: Option<usize>) {
+    EQUALITY_SIDECAR_PROBE_CONCURRENCY_OVERRIDE.store(
+        concurrency.map_or(0, |n| n.max(1)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Most sidecar probes one lookup had in flight at once since the previous
+/// call of [`equality_sidecar_probe_peak_for_tests`].
+static EQUALITY_SIDECAR_PROBE_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Test hook: the most sidecar probes one lookup had in flight at once since
+/// the previous call, which resets it.
+#[doc(hidden)]
+pub fn equality_sidecar_probe_peak_for_tests() -> usize {
+    EQUALITY_SIDECAR_PROBE_PEAK.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Equality sidecars one lookup probes at a time
-/// (`NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY`, default 8, at least 1).
+/// (`NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY`, default 8, at least 1), before
+/// load scaling.
 fn equality_sidecar_probe_concurrency() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    match EQUALITY_SIDECAR_PROBE_CONCURRENCY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        forced => return forced,
+    }
     *N.get_or_init(|| {
         std::env::var("NAMIDB_EQUALITY_SIDECAR_PROBE_CONCURRENCY")
             .ok()
@@ -294,6 +475,19 @@ fn equality_sidecar_probe_concurrency() -> usize {
             .unwrap_or(8)
             .max(1)
     })
+}
+
+/// Sidecars a lookup of `probes` sidecars keeps in flight now: the
+/// configured concurrency, scaled down while the process is loaded so a
+/// statement does not open eight connections at once while others wait for
+/// CPU. Counts the lookups the scaling actually narrowed.
+fn equality_sidecar_probe_fanout(probes: usize) -> usize {
+    let configured = equality_sidecar_probe_concurrency();
+    let scaled = crate::load::scaled_fanout(configured).max(1);
+    if scaled < configured && probes > scaled {
+        EQUALITY_SIDECAR_FANOUT_REDUCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    scaled
 }
 
 fn snapshot_local_cache_max_bytes(name: &str) -> usize {
@@ -342,6 +536,43 @@ pub struct NodeView {
     pub properties: BTreeMap<String, Value>,
     pub lsn: u64,
     pub schema_version: u64,
+}
+
+/// Test override of `NAMIDB_EXISTENCE_PROBE_MAX_LABELS`: 0 = none (read
+/// the environment), otherwise the hard cap plus one.
+static EXISTENCE_PROBE_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn existence_probe_cap_override() -> Option<Option<usize>> {
+    match EXISTENCE_PROBE_CAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(Some(n - 1)),
+    }
+}
+
+/// Existence proofs (disjoint node SSTs) that probed past the 3.5.4 cap of
+/// 8 labels in one descriptor, which 3.5.4 answered by hydrating every id.
+static EXISTENCE_PROOFS_WIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Ids a wide-schema existence proof left to the batched point reader.
+static EXISTENCE_PROOF_POINT_IDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `(wide-schema proofs, ids settled by a point read)` since process start.
+pub fn existence_proof_counters() -> (u64, u64) {
+    (
+        EXISTENCE_PROOFS_WIDE.load(std::sync::atomic::Ordering::Relaxed),
+        EXISTENCE_PROOF_POINT_IDS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Force the 3.5.4 hard label cap of the endpoint existence proof
+/// (`Some(8)` is the 3.5.4 behaviour) or clear the override (`None`).
+/// Process-wide; for differential tests.
+pub fn set_existence_probe_max_labels_for_tests(cap: Option<usize>) {
+    EXISTENCE_PROBE_CAP_OVERRIDE.store(
+        cap.map_or(0, |cap| cap.saturating_add(1)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// Result of probing native metadata postings inside a vector `.vg`.
@@ -416,20 +647,66 @@ impl crate::sst::vector::v5::VectorV5RangeSource for SearchObjectRangeSource {
     }
 
     async fn read_small(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        if fine_coalesce_enabled() {
+            // Candidate rows of a large re-rank are thousands of scattered
+            // 16 KiB pages: fetch the missing ones in runs.
+            return self.pinned.read_fine_coalesced(ranges).await;
+        }
         self.pinned
             .read_ranges_as(ranges, crate::range_cache::ReadGranularity::Fine)
             .await
+    }
+
+    fn prime_budget_bytes(&self) -> u64 {
+        // 3.6 c-v2: the open-time code warm-up's share of the cache (half
+        // its RAM budget), and nothing when this object is read uncached.
+        if !self.pinned.caches_ranges() {
+            return 0;
+        }
+        crate::range_cache::shared_range_cache_snapshot()
+            .map_or(0, |cache| (cache.ram_budget_bytes as u64) / 2)
     }
 
     async fn prime_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         // 8 MiB spans, four at a time: a 50 MB code tier is about seven
         // requests in two round trips instead of one request per page. On
         // an NVMe tier each span (capped at its largest entry) is also kept
-        // on the device, so a restart warms the codes locally.
+        // on the device, so a restart warms the codes locally. As an
+        // open-time warm-up (see `crate::warm`) the spans go one at a time,
+        // each after any running statement.
+        if crate::warm::in_background_scope() {
+            return crate::warm::read_gated(ranges, |group| {
+                self.pinned.prime_blocks_persistent(
+                    group,
+                    crate::warm::WARM_SPAN_BYTES,
+                    64 * 1024,
+                    1,
+                )
+            })
+            .await;
+        }
         self.pinned
-            .prime_blocks_persistent(ranges, 8 * 1024 * 1024, 64 * 1024, 4)
+            .prime_blocks_persistent(
+                ranges,
+                crate::warm::WARM_SPAN_BYTES,
+                64 * 1024,
+                crate::warm::LEGACY_WARM_PARALLEL_SPANS,
+            )
             .await
     }
+}
+
+/// `NAMIDB_VECTOR_FINE_COALESCE=0`: read vector re-rank rows one fine page
+/// per request, as 3.5.4 did.
+#[cfg(feature = "vector-index")]
+fn fine_coalesce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_VECTOR_FINE_COALESCE").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
 }
 
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
@@ -451,6 +728,10 @@ impl crate::sst::search_delta::SearchVersionRangeSource for SearchObjectRangeSou
     }
 
     async fn read_blocks_warm(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        if crate::warm::in_background_scope() {
+            return crate::warm::read_gated(ranges, |group| self.pinned.read_blocks_warm(group))
+                .await;
+        }
         self.pinned.read_blocks_warm(ranges).await
     }
 }
@@ -606,47 +887,14 @@ const PRESENCE_MAX_ROW_GROUP_BYTES: u64 = 64 * 1024 * 1024;
 const PRESENCE_ROW_GROUP_ROWS: u64 = 128 * 1024;
 const PRESENCE_ROW_BYTES: usize = 48;
 
-#[cfg(feature = "vector-index")]
-/// Leaf pages every clustered-base vector query probes at least.
-const MIN_VECTOR_V5_NPROBE: usize = 64;
-
-#[cfg(feature = "vector-index")]
-/// The floor for a base that carries the RaBitQ section. Its 1-bit scan and
-/// bound-pruned re-rank cost a fraction of the int8 path per probed page, so
-/// it probes twice as many: on a hard 400k × 1024 set overlap@10 goes from
-/// 0.938 to 0.976 for less time than int8 at 64 pages (warm 17 vs 16 ms,
-/// cold 339 vs 473 ms at 30 ms store latency); on a production-shaped
-/// 386k set from 0.981 to 0.987.
-const MIN_VECTOR_V5_RABITQ_NPROBE: usize = 128;
-
+/// The engine's probe policy (see
+/// [`crate::sst::vector::v5::VectorV5SearchOptions::engine`]).
 #[cfg(feature = "vector-index")]
 fn vector_v5_search_options(
     index: &crate::sst::vector::v5::VectorV5Reader,
     ef: usize,
 ) -> crate::sst::vector::v5::VectorV5SearchOptions {
-    let page_count = index.page_count().max(1);
-    // `ef` remains the public accuracy knob. A natural cluster of embeddings
-    // spans many 512-row leaves once the corpus is large, and the true nearest
-    // neighbours are spread across them. On 377k 1024-dimension rows in 1024
-    // leaves (principal-direction splits) 16 leaves gave recall@10 0.94-0.97
-    // and 24 gave 0.995 on synthetic clusters. On real text embeddings at the
-    // same scale 24 leaves found a document's own embedding in only 25 of
-    // 29 self-queries, and 64 found all 29. Probe `ef / 4` leaves, at least
-    // 64; the pages are fetched concurrently, so this costs bandwidth, not
-    // round trips.
-    // Widening eventually reaches every page when `ef` approaches the corpus,
-    // preserving the exact-fallback/exhaustion logic.
-    let floor = if index.has_rabitq() {
-        MIN_VECTOR_V5_RABITQ_NPROBE
-    } else {
-        MIN_VECTOR_V5_NPROBE
-    };
-    let nprobe = ef.div_ceil(4).max(floor).min(page_count);
-    crate::sst::vector::v5::VectorV5SearchOptions {
-        nprobe,
-        max_nprobe: nprobe.saturating_mul(8).max(nprobe).min(page_count),
-        rerank_factor: 8,
-    }
+    crate::sst::vector::v5::VectorV5SearchOptions::engine(index, ef)
 }
 
 #[cfg(feature = "vector-index")]
@@ -749,6 +997,10 @@ pub struct EdgeView {
     pub dst: NodeId,
     pub properties: BTreeMap<String, Value>,
     pub lsn: u64,
+    /// Which relationship of the `(edge_type, src, dst)` pair this is: 0 for
+    /// the first (and, without parallel relationships, only) one. See
+    /// [`crate::parallel_edges`].
+    pub ordinal: u32,
 }
 
 /// Collection of edges incident to a single key (src for forward, dst
@@ -844,6 +1096,10 @@ pub struct Snapshot<'mt> {
     /// physical flushes. Caches both positive (`Some(view)`) and negative
     /// (`None`) outcomes.
     shared_node_cache: Option<Arc<NodeViewCache>>,
+    /// Set only by [`Self::persisted_only`]: the interned identity of the
+    /// flushed node data, in its own key domain of the shared node cache
+    /// (see `crate::node_cache::persisted_generation`).
+    persisted_node_generation: Option<u64>,
     /// Cross-snapshot lazy index over `(label, property) → value → NodeId`
     /// (RFC-pending). Attached via [`Self::with_property_index_cache`].
     /// `Snapshot::lookup_node_by_property` populates it on first miss
@@ -852,6 +1108,10 @@ pub struct Snapshot<'mt> {
     /// Cache generation captured with this immutable snapshot. Entries built
     /// by an older pinned reader cannot become visible to a newer snapshot.
     property_index_generation: Option<u64>,
+    /// Lookup-path counters of the writer cache this snapshot came from. Set
+    /// with the cache, and kept by [`Self::persisted_only`] (which drops the
+    /// cache), so lookups on a flushed-only view still count.
+    lookup_telemetry: Option<Arc<crate::property_index::PropertyLookupTelemetry>>,
     /// Snapshot-stable exact total/per-label node counts. Unlike the
     /// reconstructible property maps, this cell is retained by pinned
     /// snapshots across cache-pressure resets and replaced only for a logical
@@ -975,8 +1235,10 @@ impl<'mt> Snapshot<'mt> {
             ranged_threshold_bytes: DEFAULT_RANGED_THRESHOLD_BYTES,
             adjacency_cache: None,
             shared_node_cache: None,
+            persisted_node_generation: None,
             property_index_cache: None,
             property_index_generation: None,
+            lookup_telemetry: None,
             exact_node_counts: None,
             memtable_claimant_cell: None,
             transactional_property_index: None,
@@ -1058,8 +1320,25 @@ impl<'mt> Snapshot<'mt> {
         self.exact_node_counts = Some(counts);
         self.memtable_claimant_cell = Some(claimants);
         self.property_index_generation = Some(generation);
+        self.lookup_telemetry = Some(cache.lookup_telemetry().clone());
         self.property_index_cache = Some(cache);
         self
+    }
+
+    /// 3.6 fmw: attach the shared property-index cache pinned to a captured
+    /// generation and its cells, exactly as [`OwnedSnapshot::borrow`] does
+    /// (a concurrent-write fork's snapshots).
+    pub(crate) fn with_pinned_property_index_cache(
+        self,
+        cache: Arc<crate::property_index::PropertyIndexCache>,
+        generation: u64,
+        counts: Arc<crate::property_index::ExactNodeCountCell>,
+        claimants: Arc<crate::property_index::MemtableClaimantCell>,
+    ) -> Self {
+        let mut snap = self.with_property_index_cache_generation(cache, generation);
+        snap.exact_node_counts = Some(counts);
+        snap.memtable_claimant_cell = Some(claimants);
+        snap
     }
 
     pub(crate) fn with_property_index_cache_generation(
@@ -1070,6 +1349,7 @@ impl<'mt> Snapshot<'mt> {
         self.exact_node_counts = cache.node_count_cell_at(generation);
         self.memtable_claimant_cell = Some(cache.current_memtable_claimant_cell());
         self.property_index_generation = Some(generation);
+        self.lookup_telemetry = Some(cache.lookup_telemetry().clone());
         self.property_index_cache = Some(cache);
         self
     }
@@ -1078,7 +1358,8 @@ impl<'mt> Snapshot<'mt> {
     /// the logical property-index generation; standalone snapshots fall back
     /// to the manifest version, preserving the conservative legacy behaviour.
     fn node_cache_generation(&self) -> u64 {
-        self.property_index_generation
+        self.persisted_node_generation
+            .or(self.property_index_generation)
             .unwrap_or(self.manifest.manifest.version)
     }
 
@@ -1169,6 +1450,21 @@ impl<'mt> Snapshot<'mt> {
         ))
     }
 
+    /// Interned cache generation of this snapshot's flushed node data.
+    fn persisted_node_identity(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let manifest = &self.manifest.manifest;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}\u{0}{:?}", manifest.schema, manifest.label_dict).hash(&mut hasher);
+        let node_ssts = manifest
+            .ssts
+            .iter()
+            .filter(|descriptor| descriptor.kind == SstKind::Nodes)
+            .map(|descriptor| descriptor.id)
+            .collect::<Vec<_>>();
+        crate::node_cache::persisted_generation(&self.cache_namespace, node_ssts, hasher.finish())
+    }
+
     /// This snapshot's flushed corpus: the same manifest without the
     /// memtable or a transaction overlay.
     pub fn persisted_only(&self) -> Snapshot<'static> {
@@ -1182,7 +1478,30 @@ impl<'mt> Snapshot<'mt> {
         if let Some(cache) = &self.cache {
             persisted = persisted.with_cache(cache.clone());
         }
+        persisted.lookup_telemetry = self.lookup_telemetry.clone();
+        persisted.ranged_mode = self.ranged_mode;
+        persisted.ranged_threshold_bytes = self.ranged_threshold_bytes;
+        // The cross-snapshot node cache, keyed by what the flushed node data
+        // is (its node SSTs, schema and labels) instead of a generation: a
+        // WAL commit keeps it, a flush or compaction changes it.
+        // `NAMIDB_PERSISTED_NODE_CACHE=0` leaves it off (3.5.4).
+        if let Some(shared) = self
+            .shared_node_cache
+            .as_ref()
+            .filter(|_| crate::node_cache::persisted_node_cache_enabled())
+        {
+            persisted.shared_node_cache = Some(shared.clone());
+            persisted.persisted_node_generation = Some(self.persisted_node_identity());
+        }
         persisted
+    }
+
+    /// Run `record` against this snapshot's lookup counters, if it has any.
+    #[inline]
+    fn telemetry(&self, record: impl FnOnce(&crate::property_index::PropertyLookupTelemetry)) {
+        if let Some(telemetry) = &self.lookup_telemetry {
+            record(telemetry);
+        }
     }
 
     /// Ids of every unflushed node row (committed memtable and overlay),
@@ -1310,7 +1629,12 @@ impl<'mt> Snapshot<'mt> {
     /// staged overlay. `MemKey` is ordered by `(kind, edge_type, src, dst)`,
     /// so this is a tight range and never walks buffered node rows or other
     /// edge types.
-    fn edge_mem_entries_for_type<'a>(
+    /// Absolute object path of a manifest-relative sidecar path.
+    pub(crate) fn absolute_object_path(&self, relative: &str) -> String {
+        format!("{}/{}", self.paths.namespace_prefix().as_ref(), relative)
+    }
+
+    pub(crate) fn edge_mem_entries_for_type<'a>(
         &'a self,
         edge_type: &'a str,
     ) -> impl Iterator<Item = (&'a MemKey, &'a MemEntry)> + 'a {
@@ -1499,6 +1823,8 @@ impl<'mt> Snapshot<'mt> {
         if let Some(ids) = index.probe_all(label, &names, &key) {
             return Ok(Some(ids));
         }
+        // 3.6 fmw: a concurrent-write fork never pays a population scan.
+        index.refuse_population_in_fork(label)?;
 
         // Populate from exactly the view this snapshot exposes. An empty label
         // denotes the id-primary any-label scope; physical nodes are reconciled
@@ -1595,9 +1921,7 @@ impl<'mt> Snapshot<'mt> {
                         return Ok(None);
                     }
                     posting_read_limit = widened;
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_equality_posting_widening();
-                    }
+                    self.telemetry(|t| t.record_equality_posting_widening());
                 }
             }
         }
@@ -1665,6 +1989,334 @@ impl<'mt> Snapshot<'mt> {
                 IndexedPropertyLookup::Unavailable | IndexedPropertyLookup::Truncated => None,
             },
         )
+    }
+
+    /// [`Self::indexed_node_ids_by_property_value_capped_where`] for
+    /// `property IN values`, as one lookup: each sidecar is probed once for
+    /// all the values (one header and index walk instead of one per value),
+    /// and the cap bounds the postings of all the values together. A node is
+    /// kept when its current `property` equals one of the values (Cypher
+    /// equality) and `keep` accepts it. `None` when the index cannot answer
+    /// or the postings exceed `max_candidates`.
+    ///
+    /// Inside a write transaction (whose overlay answers per value) the
+    /// values are looked up one after the other, each capped at what the
+    /// earlier ones left.
+    pub async fn indexed_node_ids_by_property_values_capped_where(
+        &self,
+        label: &str,
+        property: &str,
+        values: &[Value],
+        max_candidates: usize,
+        keep: &IndexedNodeFilter<'_>,
+    ) -> Result<Option<Vec<NodeId>>> {
+        namidb_core::profile_scope!("Snapshot::indexed_node_ids_by_property_values");
+        // One value per posting key (`1` and `1.0` share one); `null`
+        // equals nothing.
+        let mut keyed: Vec<(String, &Value)> = Vec::with_capacity(values.len());
+        // 3.6 gatefix2 (FIELD2-3): a set, not a linear search per value (a
+        // 4,096-value batch compared 8M keys).
+        let mut seen_keys: HashSet<String> = HashSet::with_capacity(values.len());
+        for value in values {
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let Some(key) = crate::cache::encode_equality_property_value(value) else {
+                return Ok(None);
+            };
+            if seen_keys.insert(key.clone()) {
+                keyed.push((key, value));
+            }
+        }
+        if keyed.len() <= 1 || self.transactional_property_index.is_some() {
+            return self
+                .indexed_node_ids_by_property_values_in_turn(
+                    label,
+                    property,
+                    &keyed
+                        .iter()
+                        .map(|(_, value)| (*value).clone())
+                        .collect::<Vec<_>>(),
+                    max_candidates,
+                    keep,
+                )
+                .await;
+        }
+        let indexed = !label.is_empty()
+            && self
+                .manifest
+                .manifest
+                .schema
+                .label(label)
+                .and_then(|def| def.properties.iter().find(|p| p.name == property))
+                .is_some_and(|p| p.indexed || p.unique);
+        if !indexed {
+            return self
+                .indexed_node_ids_by_property_values_in_turn(
+                    label,
+                    property,
+                    &keyed
+                        .iter()
+                        .map(|(_, value)| (*value).clone())
+                        .collect::<Vec<_>>(),
+                    max_candidates,
+                    keep,
+                )
+                .await;
+        }
+        EQUALITY_MULTI_VALUE_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for _ in &keyed {
+            self.telemetry(|t| t.record_equality_lookup());
+        }
+        // Every value must be answerable by the same sidecars.
+        let mut selection: Option<Vec<(usize, &EqualityIndexDescriptor)>> = None;
+        for (_, value) in &keyed {
+            let Some(sidecars) = self.equality_lookup_sidecars(label, property, value) else {
+                crate::route_telemetry::record_property(false);
+                return Ok(None);
+            };
+            match &selection {
+                None => selection = Some(sidecars),
+                Some(first) => {
+                    let same = first.len() == sidecars.len()
+                        && first
+                            .iter()
+                            .zip(&sidecars)
+                            .all(|((a, da), (b, db))| a == b && std::ptr::eq(*da, *db));
+                    if !same {
+                        crate::route_telemetry::record_property(false);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let sidecars = selection.unwrap_or_default();
+        let memtable = self.memtable_property_claimants(label, property)?;
+        let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
+        let mut advertised = 0_usize;
+        for (key, _) in &keyed {
+            let unflushed = memtable.get(key).map_or(0, |ids| ids.len());
+            advertised = advertised.saturating_add(unflushed);
+            if unflushed > 0 {
+                cursors.push(EqualityNodePostingCursor::memtable(
+                    memtable.clone(),
+                    key.clone(),
+                ));
+            }
+        }
+        // (sidecar, its absolute path, the probe key of each value).
+        let probes: Vec<(&EqualityIndexDescriptor, String, Vec<String>)> = sidecars
+            .into_iter()
+            .map(|(_idx, sidecar)| {
+                let absolute = format!(
+                    "{}/{}",
+                    self.paths.namespace_prefix().as_ref(),
+                    sidecar.path
+                );
+                let keys = keyed
+                    .iter()
+                    .map(|(_, value)| {
+                        equality_sidecar_key(sidecar.key_encoding, value)
+                            .expect("sidecar compatibility checked by the selection")
+                    })
+                    .collect();
+                (sidecar, absolute, keys)
+            })
+            .collect();
+        let known = probes
+            .iter()
+            .flat_map(|(_, absolute, keys)| {
+                keys.iter()
+                    .filter_map(move |key| self.posting_length_memo_get(absolute, key))
+            })
+            .fold(advertised, usize::saturating_add);
+        if known > max_candidates {
+            EQUALITY_POSTING_MEMO_DECLINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(None);
+        }
+        let read_limit = Some(max_candidates);
+        let fanout = equality_sidecar_probe_fanout(probes.len());
+        let early_decline = equality_sidecar_early_decline_enabled();
+        let mut results: Vec<Option<Result<SidecarProbe>>> =
+            std::iter::repeat_with(|| None).take(probes.len()).collect();
+        {
+            use futures::StreamExt;
+            use std::sync::atomic::Ordering::Relaxed;
+            type Pending<'f> = futures::future::BoxFuture<'f, (usize, Result<SidecarProbe>)>;
+            let mut pending: Vec<Pending<'_>> = Vec::with_capacity(probes.len());
+            for (index, (sidecar, absolute, keys)) in probes.iter().enumerate() {
+                let sidecar: &EqualityIndexDescriptor = sidecar;
+                let absolute: &str = absolute;
+                let keys: &[String] = keys;
+                pending.push(Box::pin(async move {
+                    EQUALITY_SIDECAR_PROBES.fetch_add(1, Relaxed);
+                    let result = self
+                        .probe_equality_property_sidecar_limited(
+                            sidecar, absolute, keys, read_limit,
+                        )
+                        .await;
+                    (index, result)
+                }));
+            }
+            let mut arrived = futures::stream::iter(pending).buffer_unordered(fanout);
+            while let Some((index, sidecar_probe)) = arrived.next().await {
+                if let Ok((map, posting_len, truncated)) = &sidecar_probe {
+                    let (_, absolute, keys) = &probes[index];
+                    // Per-value lengths are known for the postings read
+                    // whole (a truncated one stopped at the read limit).
+                    for key in keys {
+                        let length = map.get(key).map_or(0, Vec::len);
+                        if !*truncated || length < max_candidates {
+                            self.posting_length_memo_put(absolute, key, length);
+                        }
+                    }
+                    advertised = advertised.saturating_add(*posting_len);
+                    if early_decline && advertised > max_candidates {
+                        EQUALITY_SIDECAR_EARLY_DECLINES.fetch_add(1, Relaxed);
+                        return Ok(None);
+                    }
+                }
+                results[index] = Some(sidecar_probe);
+                crate::cancel::yield_if_slice_spent().await;
+            }
+        }
+        let mut truncated_source_without_cursor = false;
+        for ((sidecar, _absolute, keys), sidecar_probe) in probes.into_iter().zip(results) {
+            let (map, _posting_len, truncated) =
+                match sidecar_probe.expect("every probe ran to completion") {
+                    Ok(result) => result,
+                    Err(error) if optional_accelerator_fallback(&error) => {
+                        tracing::warn!(
+                            path = %sidecar.path,
+                            error = %error,
+                            "equality accelerator unavailable; falling back to exact scan"
+                        );
+                        crate::route_telemetry::record_property(false);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+            for key in keys {
+                if map.get(&key).is_some_and(|ids| !ids.is_empty()) {
+                    cursors.push(EqualityNodePostingCursor::Sidecar {
+                        map: map.clone(),
+                        key,
+                        position: 0,
+                        truncated,
+                    });
+                } else {
+                    truncated_source_without_cursor |= truncated;
+                }
+            }
+        }
+        // Over-counts ids present in several versions or values, as the
+        // single-value lookup does: the safe side is to decline.
+        if advertised > max_candidates {
+            return Ok(None);
+        }
+        // 3.6 gatefix2 (FIELD2-3): with one cursor per (sidecar, value) a
+        // k-way merge that scans every cursor per candidate is quadratic
+        // (a 4,096-value correlated batch spent ~1.8 ms of CPU per outer
+        // row). Many cursors are drained into one sorted, deduplicated list
+        // (bounded by `max_candidates`, checked above) and confirmation
+        // finds a candidate's value by its posting key.
+        // `NAMIDB_EQUALITY_MULTI_FLATTEN=0` keeps the merge.
+        let truncated_suffix = cursors
+            .iter()
+            .any(EqualityNodePostingCursor::has_truncated_suffix);
+        if cursors.len() > EQUALITY_MULTI_FLATTEN_CURSORS && equality_multi_flatten_enabled() {
+            let mut ids: Vec<NodeId> = Vec::with_capacity(advertised);
+            for cursor in &mut cursors {
+                while let Some(id) = cursor.current() {
+                    ids.push(id);
+                    cursor.advance();
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            cursors = vec![EqualityNodePostingCursor::Owned { ids, position: 0 }];
+        }
+        let by_key: HashMap<&str, &Value> = keyed
+            .iter()
+            .map(|(key, value)| (key.as_str(), *value))
+            .collect();
+        let matches_any = |current: &Value| {
+            if let Some(key) = crate::cache::encode_equality_property_value(current) {
+                if let Some(value) = by_key.get(key.as_str()) {
+                    if crate::cache::cypher_scalar_equal(current, value) {
+                        return true;
+                    }
+                }
+            }
+            keyed
+                .iter()
+                .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
+        };
+        let mut confirmed = Vec::with_capacity(advertised);
+        const CONFIRM_BATCH: usize = 256;
+        loop {
+            let mut batch = Vec::with_capacity(CONFIRM_BATCH);
+            while batch.len() < CONFIRM_BATCH {
+                let Some(id) = next_equality_candidate(&mut cursors) else {
+                    break;
+                };
+                self.telemetry(|t| t.record_equality_candidate_iterated());
+                batch.push(id);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
+            let views = self.batch_lookup_nodes(label, &batch).await?;
+            for (id, view) in batch.into_iter().zip(views) {
+                // Cypher equality with any of the values (see the
+                // single-value lookup).
+                if view.as_ref().is_some_and(|view| {
+                    view.properties.get(property).is_some_and(matches_any) && keep(view)
+                }) {
+                    confirmed.push(id);
+                }
+            }
+        }
+        if truncated_source_without_cursor || truncated_suffix {
+            return Ok(None);
+        }
+        crate::route_telemetry::record_property(true);
+        Ok(Some(confirmed))
+    }
+
+    /// `property IN values` as one capped lookup per value, in turn, each
+    /// capped at what the candidates examined so far left of the cap.
+    async fn indexed_node_ids_by_property_values_in_turn(
+        &self,
+        label: &str,
+        property: &str,
+        values: &[Value],
+        max_candidates: usize,
+        keep: &IndexedNodeFilter<'_>,
+    ) -> Result<Option<Vec<NodeId>>> {
+        let examined = std::sync::atomic::AtomicUsize::new(0);
+        let counting = |view: &NodeView| {
+            examined.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            keep(view)
+        };
+        let mut ids = Vec::new();
+        for value in values {
+            let remaining =
+                max_candidates.saturating_sub(examined.load(std::sync::atomic::Ordering::Relaxed));
+            match self
+                .indexed_node_ids_by_property_value_capped_where(
+                    label, property, value, remaining, &counting,
+                )
+                .await?
+            {
+                Some(found) => ids.extend(found),
+                None => return Ok(None),
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids))
     }
 
     /// Flushed live `label` rows from the manifest alone (no I/O, no memtable
@@ -1875,9 +2527,7 @@ impl<'mt> Snapshot<'mt> {
                 crate::route_telemetry::record_property(false);
                 return Ok(None);
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_equality_index_bytes_read(page.stats.bytes_read);
-            }
+            self.telemetry(|t| t.record_equality_index_bytes_read(page.stats.bytes_read));
             if page.more_in_range {
                 // Too wide to be worth an index: the scan reads the same rows
                 // once, without also paying the posting reads.
@@ -1931,9 +2581,7 @@ impl<'mt> Snapshot<'mt> {
             if confirmed.len() >= limit {
                 break;
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_equality_confirmation_candidates(batch.len());
-            }
+            self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, batch).await?;
             for view in views.into_iter().flatten() {
                 let value = view.properties.get(property);
@@ -2045,16 +2693,27 @@ impl<'mt> Snapshot<'mt> {
                 return Ok(None);
             };
             candidates = self.memtable_tuple_claimants(label, properties, &probe_key)?;
-            for sidecar in sidecars {
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    sidecar.path
-                );
-                match self
-                    .probe_composite_property_sidecar(sidecar, &absolute, &probe_key)
-                    .await
-                {
+            // 3.6 fw1: the SSTs are probed concurrently (in-order results).
+            let probe_key_ref = &probe_key;
+            let probes: Vec<futures::future::BoxFuture<'_, _>> = sidecars
+                .into_iter()
+                .map(|sidecar| {
+                    futures::FutureExt::boxed(async move {
+                        let absolute = format!(
+                            "{}/{}",
+                            self.paths.namespace_prefix().as_ref(),
+                            sidecar.path
+                        );
+                        let probed = self
+                            .probe_composite_property_sidecar(sidecar, &absolute, probe_key_ref)
+                            .await;
+                        (sidecar, probed)
+                    })
+                })
+                .collect();
+            let mut probed = std::pin::pin!(crate::sidecar_fanout::ordered(probes));
+            while let Some((sidecar, probed)) = futures::StreamExt::next(&mut probed).await {
+                match probed {
                     Ok(ids) => candidates.extend(ids),
                     Err(error) if optional_accelerator_fallback(&error) => {
                         tracing::warn!(
@@ -2152,6 +2811,8 @@ impl<'mt> Snapshot<'mt> {
         if let Some(ids) = index.probe_all(label, &names, &key) {
             return Ok(Some(ids));
         }
+        // 3.6 fmw: a concurrent-write fork never pays a population scan.
+        index.refuse_population_in_fork(label)?;
         let views = if label.is_empty() {
             self.scan_all_nodes_with_predicates_and_projection(&[], Some(&names))
                 .await?
@@ -2194,9 +2855,7 @@ impl<'mt> Snapshot<'mt> {
                 descriptor.distinct_values, stats.index_entries
             )));
         }
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_index_bytes_read(stats.bytes_read);
-        }
+        self.telemetry(|t| t.record_equality_index_bytes_read(stats.bytes_read));
         Ok(found
             .get(probe_key)
             .map(|ids| {
@@ -2205,6 +2864,129 @@ impl<'mt> Snapshot<'mt> {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    /// The equality sidecars a lookup of `label.property = value` merges,
+    /// one per node SST that may hold `label`, in manifest order. `None` when
+    /// some such SST has no sidecar that can answer the probe exactly (none
+    /// for the property, one predating mixed-type or numeric postings, or a
+    /// key encoding that cannot spell the value): the lookup is unavailable
+    /// and the caller scans.
+    fn equality_lookup_sidecars(
+        &self,
+        label: &str,
+        property: &str,
+        value: &Value,
+    ) -> Option<Vec<(usize, &EqualityIndexDescriptor)>> {
+        let all_node_ssts: Vec<usize> = self.manifest.index.node_descriptors();
+        let have_node_ssts = !all_node_ssts.is_empty();
+        let sst_idxs: Vec<usize> = all_node_ssts
+            .into_iter()
+            .filter(|idx| {
+                label.is_empty() || node_sst_can_contain_label(&self.manifest.manifest, *idx, label)
+            })
+            .collect();
+        let sidecars: Vec<_> = sst_idxs
+            .iter()
+            .map(|idx| {
+                self.manifest.manifest.ssts[*idx]
+                    .equality_property_indices
+                    .iter()
+                    .find(|desc| desc.property == property && desc.mixed_type_complete)
+                    // A numeric probe needs a sidecar that actually
+                    // harvested numbers. On one written before numeric
+                    // equality was indexable the flag defaults to false,
+                    // so the whole lookup reports Unavailable and the
+                    // caller scans — correct, and exactly today's cost.
+                    .filter(|desc| !probe_is_numeric(value) || desc.numeric_complete)
+                    .filter(|desc| equality_sidecar_key(desc.key_encoding, value).is_some())
+                    .map(|desc| (*idx, desc))
+            })
+            .collect::<Option<_>>()?;
+        // No SSTs means the committed/staged memtable is the whole store.
+        // Otherwise every relevant SST must have contributed one sidecar.
+        if have_node_ssts && sidecars.len() != sst_idxs.len() {
+            return None;
+        }
+        Some(sidecars)
+    }
+
+    /// What this process already knows, with no I/O, about the posting set
+    /// a capped equality lookup of `label.property = value` would merge: the
+    /// unflushed claimants plus the posting length each sidecar advertised
+    /// when this process last probed it (sidecars are immutable). The sum is
+    /// the one the capped lookup compares with its cap, so
+    /// [`PostingBound::Known`] or [`PostingBound::AtLeast`] above a cap means
+    /// the lookup declines (from memory, without probing), and `Known` at or
+    /// below it means it does not decline on the cap.
+    pub fn equality_posting_bound(
+        &self,
+        label: &str,
+        property: &str,
+        value: &Value,
+    ) -> PostingBound {
+        let indexed = if label.is_empty() {
+            self.manifest.manifest.schema.labels.values().any(|def| {
+                def.properties
+                    .iter()
+                    .find(|p| p.name == property)
+                    .is_some_and(|p| p.indexed || p.unique)
+            })
+        } else {
+            self.manifest
+                .manifest
+                .schema
+                .label(label)
+                .and_then(|def| def.properties.iter().find(|p| p.name == property))
+                .is_some_and(|p| p.indexed || p.unique)
+        };
+        if !indexed {
+            return PostingBound::Unavailable;
+        }
+        if matches!(value, Value::Null) {
+            return PostingBound::Known(0);
+        }
+        let Some(memtable_key) = crate::cache::encode_equality_property_value(value) else {
+            return PostingBound::Unavailable;
+        };
+        if self.transactional_property_index.is_some() {
+            // A write transaction answers from its overlay index (numbers
+            // keyed apart, so a numeric probe declines); its size is not
+            // known without building it.
+            return if probe_is_numeric(value) {
+                PostingBound::Unavailable
+            } else {
+                PostingBound::Unknown
+            };
+        }
+        let Some(sidecars) = self.equality_lookup_sidecars(label, property, value) else {
+            return PostingBound::Unavailable;
+        };
+        let Ok(memtable) = self.memtable_property_claimants(label, property) else {
+            return PostingBound::Unknown;
+        };
+        let mut sum = memtable.get(&memtable_key).map_or(0, |ids| ids.len());
+        let mut complete = true;
+        for (_idx, sidecar) in sidecars {
+            let absolute = format!(
+                "{}/{}",
+                self.paths.namespace_prefix().as_ref(),
+                sidecar.path
+            );
+            let probe = equality_sidecar_key(sidecar.key_encoding, value)
+                .expect("sidecar compatibility checked by the selection");
+            match self.posting_length_memo_get(&absolute, &probe) {
+                Some(length) => sum = sum.saturating_add(length),
+                None => complete = false,
+            }
+        }
+        if complete {
+            PostingBound::Known(sum)
+        } else if sum > 0 {
+            PostingBound::AtLeast(sum)
+        } else {
+            PostingBound::Unknown
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2248,9 +3030,7 @@ impl<'mt> Snapshot<'mt> {
         let Some(memtable_key) = crate::cache::encode_equality_property_value(value) else {
             return Ok(IndexedPropertyLookup::Unavailable);
         };
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
-        }
+        self.telemetry(|t| t.record_equality_lookup());
 
         // The transactional overlay keys off `unique_index::key_part`, whose
         // `I64` and `F64` are DISTINCT variants — it does not canonicalise
@@ -2261,18 +3041,74 @@ impl<'mt> Snapshot<'mt> {
         // and it is exactly the cost numeric equality paid everywhere before.
         // (Canonicalising `key_part` would also change unique-constraint
         // conflict semantics, which is a separate decision.)
-        if probe_is_numeric(value) && self.transactional_property_index.is_some() {
-            crate::route_telemetry::record_property(false);
-            return Ok(IndexedPropertyLookup::Unavailable);
-        }
+        //
+        // 3.6 gatefix2 (FIELD2-2): instead, probe the overlay once per
+        // numeric variant the value is Cypher-equal to (`I64(n)` and
+        // `F64(n)`, both zeros) and confirm the union below with Cypher
+        // equality. Declining made every keyed lookup of an integer key
+        // inside a write statement scan its whole label (about 10 ms of CPU
+        // per row for a 30k-node label). `NAMIDB_TX_NUMERIC_PROBE=0`
+        // declines as before.
+        let transactional_ids = if let Some(index) = self
+            .transactional_property_index
+            .filter(|_| probe_is_numeric(value))
+        {
+            let Some(variants) = transactional_numeric_probe_enabled()
+                .then(|| numeric_probe_variants(value))
+                .flatten()
+            else {
+                crate::route_telemetry::record_property(false);
+                return Ok(IndexedPropertyLookup::Unavailable);
+            };
+            let mut union = Vec::new();
+            if index.is_fork() {
+                // A concurrent-write fork never populates its private map
+                // (that refuses the fork): it answers from the map when the
+                // map knows every variant (seeded keys) and otherwise scans,
+                // as 3.6.0-rc2 did. A statement that keeps scanning (an
+                // UNWIND loader keyed by integers) gives up the fork after
+                // `NAMIDB_TX_NUMERIC_FORK_SCANS` scans and re-runs the
+                // pessimistic way, where the map is populated once.
+                let names = vec![property.to_string()];
+                for variant in &variants {
+                    match crate::unique_index::encode_probe_key(&[variant])
+                        .and_then(|key| index.probe_all(label, &names, &key))
+                    {
+                        Some(ids) => union.extend(ids),
+                        None => {
+                            let limit = transactional_numeric_fork_scans();
+                            if limit > 0 && index.note_fork_numeric_scan() >= limit {
+                                index.refuse_population_in_fork(label)?;
+                            }
+                            crate::route_telemetry::record_property(false);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                }
+            } else {
+                for variant in &variants {
+                    match self
+                        .transactional_property_candidates(label, property, variant)
+                        .await?
+                    {
+                        Some(ids) => union.extend(ids),
+                        None => {
+                            crate::route_telemetry::record_property(false);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                }
+            }
+            Some(union)
+        } else {
+            self.transactional_property_candidates(label, property, value)
+                .await?
+        };
 
         let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
         let mut advertised_source_entries: Option<usize> = None;
         let mut truncated_source_without_cursor = false;
-        if let Some(mut ids) = self
-            .transactional_property_candidates(label, property, value)
-            .await?
-        {
+        if let Some(mut ids) = transactional_ids {
             // The transactional holders use a HashSet for duplicate values;
             // sort once so they can participate in the same streaming merge.
             ids.sort_unstable();
@@ -2281,42 +3117,10 @@ impl<'mt> Snapshot<'mt> {
                 cursors.push(EqualityNodePostingCursor::Owned { ids, position: 0 });
             }
         } else {
-            let all_node_ssts: Vec<usize> = self.manifest.index.node_descriptors();
-            let have_node_ssts = !all_node_ssts.is_empty();
-            let sst_idxs: Vec<usize> = all_node_ssts
-                .into_iter()
-                .filter(|idx| {
-                    label.is_empty()
-                        || node_sst_can_contain_label(&self.manifest.manifest, *idx, label)
-                })
-                .collect();
-            let sidecars: Option<Vec<_>> = sst_idxs
-                .iter()
-                .map(|idx| {
-                    self.manifest.manifest.ssts[*idx]
-                        .equality_property_indices
-                        .iter()
-                        .find(|desc| desc.property == property && desc.mixed_type_complete)
-                        // A numeric probe needs a sidecar that actually
-                        // harvested numbers. On one written before numeric
-                        // equality was indexable the flag defaults to false,
-                        // so the whole lookup reports Unavailable and the
-                        // caller scans — correct, and exactly today's cost.
-                        .filter(|desc| !probe_is_numeric(value) || desc.numeric_complete)
-                        .filter(|desc| equality_sidecar_key(desc.key_encoding, value).is_some())
-                        .map(|desc| (*idx, desc))
-                })
-                .collect();
-            let Some(sidecars) = sidecars else {
+            let Some(sidecars) = self.equality_lookup_sidecars(label, property, value) else {
                 crate::route_telemetry::record_property(false);
                 return Ok(IndexedPropertyLookup::Unavailable);
             };
-            // No SSTs means the committed/staged memtable is the whole store.
-            // Otherwise every relevant SST must have contributed one sidecar.
-            if have_node_ssts && sidecars.len() != sst_idxs.len() {
-                crate::route_telemetry::record_property(false);
-                return Ok(IndexedPropertyLookup::Unavailable);
-            }
 
             let memtable = self.memtable_property_claimants(label, property)?;
             advertised_source_entries =
@@ -2365,34 +3169,64 @@ impl<'mt> Snapshot<'mt> {
             // `equality_sidecar_probe_concurrency()` at a time; results are
             // taken in manifest order, as a sequential probe would.
             let read_limit = posting_read_limit.or(limit).or(candidate_cap);
-            let results: Vec<_> = {
+            //
+            // Results arrive in completion order. Each advertised length is
+            // remembered as it arrives, and a capped lookup whose lengths so
+            // far already exceed its cap declines at once: the probes still
+            // in flight are dropped and the rest never start. The decline
+            // the full sum would reach after every probe is reached on the
+            // first probes that prove it. (A lookup that also hits a probe
+            // error then declines instead of reporting the error; the caller
+            // scans either way.)
+            let fanout = equality_sidecar_probe_fanout(probes.len());
+            let early_decline = equality_sidecar_early_decline_enabled();
+            let mut results: Vec<Option<Result<SidecarProbe>>> =
+                std::iter::repeat_with(|| None).take(probes.len()).collect();
+            {
                 use futures::StreamExt;
-                let mut pending: Vec<futures::future::BoxFuture<'_, Result<SidecarProbe>>> =
-                    Vec::with_capacity(probes.len());
-                for (sidecar, absolute, probe) in &probes {
+                use std::sync::atomic::Ordering::Relaxed;
+                let in_flight = std::sync::atomic::AtomicUsize::new(0);
+                let in_flight = &in_flight;
+                type Pending<'f> = futures::future::BoxFuture<'f, (usize, Result<SidecarProbe>)>;
+                let mut pending: Vec<Pending<'_>> = Vec::with_capacity(probes.len());
+                for (index, (sidecar, absolute, probe)) in probes.iter().enumerate() {
                     let sidecar: &EqualityIndexDescriptor = sidecar;
                     let absolute: &str = absolute;
                     let probe: &String = probe;
                     pending.push(Box::pin(async move {
-                        EQUALITY_SIDECAR_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.probe_equality_property_sidecar_limited(
-                            sidecar,
-                            absolute,
-                            std::slice::from_ref(probe),
-                            read_limit,
-                        )
-                        .await
+                        EQUALITY_SIDECAR_PROBES.fetch_add(1, Relaxed);
+                        EQUALITY_SIDECAR_PROBE_PEAK
+                            .fetch_max(in_flight.fetch_add(1, Relaxed) + 1, Relaxed);
+                        let result = self
+                            .probe_equality_property_sidecar_limited(
+                                sidecar,
+                                absolute,
+                                std::slice::from_ref(probe),
+                                read_limit,
+                            )
+                            .await;
+                        in_flight.fetch_sub(1, Relaxed);
+                        (index, result)
                     }));
                 }
-                futures::stream::iter(pending)
-                    .buffered(equality_sidecar_probe_concurrency())
-                    .collect()
-                    .await
-            };
-            for ((sidecar, absolute, probe), sidecar_probe) in probes.into_iter().zip(results) {
-                if let Ok((_, posting_len, _)) = &sidecar_probe {
-                    self.posting_length_memo_put(&absolute, &probe, *posting_len);
+                let mut arrived = futures::stream::iter(pending).buffer_unordered(fanout);
+                let mut advertised = advertised_source_entries.unwrap_or(0);
+                while let Some((index, sidecar_probe)) = arrived.next().await {
+                    if let Ok((_, posting_len, _)) = &sidecar_probe {
+                        let (_, absolute, probe) = &probes[index];
+                        self.posting_length_memo_put(absolute, probe, *posting_len);
+                        advertised = advertised.saturating_add(*posting_len);
+                        if early_decline && candidate_cap.is_some_and(|cap| advertised > cap) {
+                            EQUALITY_SIDECAR_EARLY_DECLINES.fetch_add(1, Relaxed);
+                            return Ok(IndexedPropertyLookup::Unavailable);
+                        }
+                    }
+                    results[index] = Some(sidecar_probe);
+                    crate::cancel::yield_if_slice_spent().await;
                 }
+            }
+            for ((sidecar, _absolute, probe), sidecar_probe) in probes.into_iter().zip(results) {
+                let sidecar_probe = sidecar_probe.expect("every probe ran to completion");
                 let (map, posting_len, truncated) = match sidecar_probe {
                     Ok(result) => result,
                     Err(error) if optional_accelerator_fallback(&error) => {
@@ -2456,17 +3290,13 @@ impl<'mt> Snapshot<'mt> {
                 let Some(id) = next_equality_candidate(&mut cursors) else {
                     break;
                 };
-                if let Some(cache) = &self.property_index_cache {
-                    cache.record_equality_candidate_iterated();
-                }
+                self.telemetry(|t| t.record_equality_candidate_iterated());
                 batch.push(id);
             }
             if batch.is_empty() {
                 break;
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_equality_confirmation_candidates(batch.len());
-            }
+            self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, &batch).await?;
             for (id, view) in batch.into_iter().zip(views) {
                 // Cypher equality, not `==`. The canonical numeric key makes
@@ -2516,12 +3346,9 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// Read the first `limit` live nodes in ascending String-property order
-    /// from a complete equality index.
-    ///
-    /// The iterator k-way merges immutable per-SST BTree sidecars plus the
-    /// current memtable claimants and confirms each candidate against the
-    /// snapshot. It therefore positions by value and hydrates only the prefix
-    /// needed for `SKIP + LIMIT`, instead of decoding and sorting the label.
+    /// from a complete equality index: the ids of
+    /// [`Self::ordered_node_entries_by_string_property`] in the process-wide
+    /// [`OrderedPrefixMode`] (`NAMIDB_ORDERED_PREFIX`).
     ///
     /// Returns `None` when the property is not a declared String index, any
     /// relevant SST lacks a compatible sidecar, or the non-null indexed prefix
@@ -2533,239 +3360,15 @@ impl<'mt> Snapshot<'mt> {
         property: &str,
         limit: usize,
     ) -> Result<Option<Vec<NodeId>>> {
-        namidb_core::profile_scope!("Snapshot::ordered_node_ids_by_string_property");
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_ordered_prefix_call();
-        }
-        if limit == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        let indexed_string = self
-            .manifest
-            .manifest
-            .schema
-            .label(label)
-            .and_then(|def| def.properties.iter().find(|p| p.name == property))
-            .is_some_and(|p| {
-                // A pending placeholder `Utf8` is not a String declaration:
-                // the shared sidecar may file numeric keys for this name.
-                (p.indexed || p.unique)
-                    && !p.type_pending
-                    && matches!(
-                        p.data_type,
-                        namidb_core::DataType::Utf8 | namidb_core::DataType::LargeUtf8
-                    )
-            });
-        if !indexed_string {
-            return Ok(None);
-        }
-
-        let node_ssts: Vec<usize> = self
-            .manifest
-            .index
-            .node_descriptors()
-            .into_iter()
-            .filter(|idx| node_sst_can_contain_label(&self.manifest.manifest, *idx, label))
-            .collect();
-        let sidecars: Option<Vec<_>> = node_ssts
-            .iter()
-            .map(|idx| string_property_sidecar(&self.manifest.manifest.ssts[*idx], label, property))
-            .collect();
-        let Some(sidecars) = sidecars else {
-            return Ok(None);
-        };
-        let mut legacy_unique_sidecars = Vec::new();
-        let mut equality_sidecars = Vec::new();
-        for sidecar in sidecars {
-            match sidecar {
-                StringPropertySidecar::Unique(descriptor) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        descriptor.path
-                    );
-                    match self.fetch_unique_property_sidecar(&absolute).await {
-                        Ok(sidecar) => legacy_unique_sidecars.push(sidecar),
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %descriptor.path,
-                                error = %error,
-                                "legacy ordered-property accelerator unavailable; falling back to exact scan"
-                            );
-                            return Ok(None);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                StringPropertySidecar::Equality(descriptor) => {
-                    equality_sidecars.push(descriptor);
-                }
-            }
-        }
-
-        // The committed/staged memtable claimant cache uses ScalarV1 keys but
-        // is a HashMap (point-lookup optimised). Sort only that bounded delta
-        // into a BTreeMap so it can participate in each widening attempt.
-        let memtable = self.memtable_property_claimants(label, property)?;
-        let memtable_sorted = if memtable.is_empty() {
-            None
-        } else {
-            let sorted: EqualityPropertySidecar = memtable
-                .iter()
-                .map(|(key, ids)| (key.clone(), ids.iter().map(|id| *id.as_bytes()).collect()))
-                .collect();
-            Some(Arc::new(sorted))
-        };
-
-        // Equality sidecars are global to the id-primary node SST. The first K
-        // values can therefore all belong to another label (e.g. 10k Article
-        // keys before a sparse Materia label). Geometrically widen the
-        // range-readable prefix until K requested-label rows are confirmed or
-        // every sidecar is exhausted. Restarting is deliberate: the final pass
-        // dominates the geometric series and preserves a simple exact merge.
-        let mut prefix_target = limit;
-        loop {
-            let mut sources: Vec<OrderedStringPostingCursor> =
-                Vec::with_capacity(legacy_unique_sidecars.len() + equality_sidecars.len() + 1);
-            let mut truncated_source_without_cursor = false;
-            for sidecar in &legacy_unique_sidecars {
-                if let Some(cursor) = OrderedStringPostingCursor::new_unique(sidecar.clone()) {
-                    sources.push(cursor);
-                }
-            }
-            for sidecar in &equality_sidecars {
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    sidecar.path
-                );
-                let prefix = self
-                    .fetch_equality_property_sidecar_prefix(sidecar, &absolute, prefix_target)
-                    .await;
-                let (map, truncated) = match prefix {
-                    Ok(prefix) => prefix,
-                    Err(error) if optional_accelerator_fallback(&error) => {
-                        tracing::warn!(
-                            path = %sidecar.path,
-                            error = %error,
-                            "ordered-property accelerator unavailable; falling back to exact scan"
-                        );
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if let Some(cursor) =
-                    OrderedStringPostingCursor::new_equality(map, sidecar.key_encoding, truncated)
-                {
-                    sources.push(cursor);
-                } else {
-                    // A malformed/legacy map may contain only empty posting
-                    // lists. If the range read stopped there, its first real
-                    // tuple is unknown and can precede every visible source.
-                    truncated_source_without_cursor |= truncated;
-                }
-            }
-            if let Some(sorted) = &memtable_sorted {
-                if let Some(cursor) = OrderedStringPostingCursor::new_equality(
-                    sorted.clone(),
-                    crate::manifest::EqualityKeyEncoding::ScalarV1,
-                    false,
-                ) {
-                    sources.push(cursor);
-                }
-            }
-
-            let mut out = Vec::with_capacity(ordered_prefix_initial_capacity(limit));
-            let mut seen: std::collections::HashSet<(String, NodeId)> =
-                std::collections::HashSet::new();
-            let mut confirmed_cutoff: Option<(String, NodeId)> = None;
-            while out.len() < limit {
-                crate::cancel::check()?;
-                // Pull a small ordered candidate window, then confirm all ids in
-                // one row-group-aware storage pass. This keeps `SKIP 1000` at a
-                // handful of batched SST reads instead of ~1,000 sequential point
-                // lookups while still allowing stale postings to be discarded and
-                // replenished from the next window.
-                const CONFIRM_BATCH: usize = 256;
-                let batch_target = CONFIRM_BATCH.min(limit - out.len());
-                let mut pending: Vec<(String, NodeId)> = Vec::with_capacity(batch_target);
-                while pending.len() < batch_target {
-                    let next = sources
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(source, cursor)| {
-                            cursor
-                                .current()
-                                .map(|(value, id)| (source, value.to_string(), id))
-                        })
-                        .min_by(|(_, av, aid), (_, bv, bid)| av.cmp(bv).then(aid.cmp(bid)));
-                    let Some((source, value, id)) = next else {
-                        break;
-                    };
-                    sources[source].advance();
-                    if seen.insert((value.clone(), id)) {
-                        if let Some(cache) = &self.property_index_cache {
-                            cache.record_ordered_prefix_candidate_iterated();
-                        }
-                        pending.push((value, id));
-                    }
-                }
-                if pending.is_empty() {
-                    break;
-                }
-                if let Some(cache) = &self.property_index_cache {
-                    cache.record_ordered_prefix_confirmation_candidates(pending.len());
-                }
-                let ids: Vec<NodeId> = pending.iter().map(|(_, id)| *id).collect();
-                let views = self.batch_lookup_nodes(label, &ids).await?;
-                for ((value, id), view) in pending.into_iter().zip(views) {
-                    if view.as_ref().is_some_and(|view| {
-                        matches!(view.properties.get(property), Some(Value::Str(current)) if current == &value)
-                    }) {
-                        confirmed_cutoff = Some((value, id));
-                        out.push(id);
-                        if out.len() == limit {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let any_truncated =
-                truncated_source_without_cursor || sources.iter().any(|source| source.truncated);
-            if out.len() == limit {
-                let cutoff = confirmed_cutoff
-                    .as_ref()
-                    .expect("a full ordered prefix has a confirmed cutoff");
-                // A truncated source needs another range only when its first
-                // unread tuple could sort before the Kth confirmed result.
-                // This is exact per source: it avoids both the old false
-                // return (one SST hid a smaller value) and needless widening
-                // merely because an unrelated-label candidate was discarded.
-                let must_widen = truncated_source_without_cursor
-                    || sources
-                        .iter()
-                        .any(|source| source.unread_may_precede(cutoff));
-                if !must_widen {
-                    return Ok(Some(out));
-                }
-            }
-            if any_truncated {
-                let widened = prefix_target.saturating_mul(4);
-                if widened > prefix_target {
-                    prefix_target = widened;
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_ordered_prefix_widening();
-                    }
-                    continue;
-                }
-            }
-
-            // Every indexed non-null value was exhausted (or usize saturated)
-            // before K live rows were proven. The ordinary scan must account
-            // for NULL/missing values and remains the exact fallback.
-            return Ok(None);
-        }
+        Ok(self
+            .ordered_node_entries_by_string_property(
+                label,
+                property,
+                limit,
+                OrderedPrefixMode::from_env(),
+            )
+            .await?
+            .map(|entries| entries.into_iter().map(|(_, id)| id).collect()))
     }
 
     /// Posting-sidecar coverage for `(label, property)` over the node SSTs
@@ -2868,9 +3471,7 @@ impl<'mt> Snapshot<'mt> {
         value: &str,
     ) -> Result<Option<NodeView>> {
         namidb_core::profile_scope!("Snapshot::lookup_node_by_property");
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_unique_lookup();
-        }
+        self.telemetry(|t| t.record_unique_lookup());
         // Writer/RYOW path: the private transactional postings map sees both
         // committed and staged rows and is incrementally maintained across
         // overlay snapshots. Confirm against this snapshot so relabels,
@@ -2971,79 +3572,19 @@ impl<'mt> Snapshot<'mt> {
             // SST sidecar pass: bincode-decode each `(value → NodeId)` map and
             // retain every claimant. Confirmation below resolves tombstones,
             // renames, relabels, and cross-SST last-write-wins by id.
-            let mut sidecars_available = true;
-            for sidecar in sidecars {
-                match sidecar {
-                    StringPropertySidecar::Unique(sidecar_desc) => {
-                        let absolute = format!(
-                            "{}/{}",
-                            self.paths.namespace_prefix().as_ref(),
-                            sidecar_desc.path
-                        );
-                        let map = match self
-                            .probe_unique_property_sidecar(
-                                sidecar_desc,
-                                &absolute,
-                                &[value.to_string()],
-                            )
-                            .await
-                        {
-                            Ok(map) => map,
-                            Err(error) if optional_accelerator_fallback(&error) => {
-                                tracing::warn!(
-                                    path = %sidecar_desc.path,
-                                    error = %error,
-                                    "unique property accelerator unavailable; falling back to exact label scan"
-                                );
-                                sidecars_available = false;
-                                break;
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        if let Some(id_bytes) = map.get(value) {
-                            candidates.insert(NodeId::from_uuid(Uuid::from_bytes(*id_bytes)));
-                        }
-                    }
-                    StringPropertySidecar::Equality(sidecar_desc) => {
-                        let absolute = format!(
-                            "{}/{}",
-                            self.paths.namespace_prefix().as_ref(),
-                            sidecar_desc.path
-                        );
-                        let probe = equality_sidecar_key(
-                            sidecar_desc.key_encoding,
-                            &Value::Str(value.to_string()),
-                        )
-                        .expect("String sidecar compatibility checked during coverage");
-                        let map = match self
-                            .probe_equality_property_sidecar(
-                                sidecar_desc,
-                                &absolute,
-                                std::slice::from_ref(&probe),
-                            )
-                            .await
-                        {
-                            Ok(map) => map,
-                            Err(error) if optional_accelerator_fallback(&error) => {
-                                tracing::warn!(
-                                    path = %sidecar_desc.path,
-                                    error = %error,
-                                    "equality property accelerator unavailable; falling back to exact label scan"
-                                );
-                                sidecars_available = false;
-                                break;
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        if let Some(ids) = map.get(&probe) {
-                            candidates.extend(
-                                ids.iter()
-                                    .map(|id| NodeId::from_uuid(Uuid::from_bytes(*id))),
-                            );
-                        }
-                    }
+            // SST sidecar probes run concurrently and are consumed in SST
+            // order (see `cold_lookup`); `None` is the serial loop's first
+            // unavailable sidecar.
+            let sidecars_available = match self
+                .probe_string_sidecars_for_value(&sidecars, value)
+                .await?
+            {
+                Some(ids) => {
+                    candidates.extend(ids);
+                    true
                 }
-            }
+                None => false,
+            };
 
             if sidecars_available {
                 crate::route_telemetry::record_property(true);
@@ -3053,8 +3594,8 @@ impl<'mt> Snapshot<'mt> {
                 // NodeId, rather than depending on manifest/SST iteration
                 // order.
                 let mut confirmed: Option<NodeView> = None;
-                for id in candidates {
-                    let Some(view) = self.lookup_node(label, id).await? else {
+                for view in self.lookup_candidates_in_order(label, candidates).await? {
+                    let Some(view) = view else {
                         continue;
                     };
                     if !matches!(view.properties.get(property),
@@ -3134,10 +3675,8 @@ impl<'mt> Snapshot<'mt> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(cache) = &self.property_index_cache {
-            // One storage operation, regardless of batch cardinality.
-            cache.record_unique_lookup();
-        }
+        // One storage operation, regardless of batch cardinality.
+        self.telemetry(|t| t.record_unique_lookup());
 
         // `batch_lookup_nodes` is label-scoped. Preserve the existing
         // label-agnostic sentinel exactly through one all-node scan.
@@ -3222,78 +3761,25 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        for sidecar in sidecars.unwrap_or_default() {
-            match sidecar {
-                StringPropertySidecar::Unique(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let index = match self
-                        .probe_unique_property_sidecar(sidecar, &absolute, values)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "unique property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return self.batch_unique_from_scan(label, property, values, views);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        if let Some(id) = index.get(value) {
-                            ids_out.insert(NodeId::from_uuid(Uuid::from_bytes(*id)));
-                        }
-                    }
-                }
-                StringPropertySidecar::Equality(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let probes: Vec<String> = values
-                        .iter()
-                        .map(|value| {
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage")
-                        })
-                        .collect();
-                    let index = match self
-                        .probe_equality_property_sidecar(sidecar, &absolute, &probes)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "equality property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return self.batch_unique_from_scan(label, property, values, views);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        let probe =
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage");
-                        if let Some(ids) = index.get(&probe) {
-                            ids_out.extend(
-                                ids.iter()
-                                    .map(|id| NodeId::from_uuid(Uuid::from_bytes(*id))),
-                            );
-                        }
-                    }
+        // Sidecar probes run concurrently, consumed in SST order (see
+        // `cold_lookup`); the first unavailable one sends the batch to its
+        // exact scan, as the serial loop did.
+        let probed = self
+            .probe_string_sidecars_for_values(
+                &sidecars.unwrap_or_default(),
+                values,
+                "one exact batch label scan",
+            )
+            .await?;
+        let Some(per_sidecar) = probed else {
+            crate::route_telemetry::record_property(false);
+            let views = self.scan_label(label).await?;
+            return self.batch_unique_from_scan(label, property, values, views);
+        };
+        for found in per_sidecar {
+            for (value, ids) in found {
+                if let Some(ids_out) = candidates.get_mut(&value) {
+                    ids_out.extend(ids);
                 }
             }
         }
@@ -3370,9 +3856,7 @@ impl<'mt> Snapshot<'mt> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
-        }
+        self.telemetry(|t| t.record_equality_lookup());
 
         // RYOW snapshots: the writer-private postings map is authoritative
         // per value. Values it does not know yet are resolved in one batch
@@ -3485,8 +3969,10 @@ impl<'mt> Snapshot<'mt> {
             // then answers every later statement in O(1) and survives
             // commits and flushes. A batch seeds just its own keys, so a
             // large label is never scanned for a loader.
+            // 3.6 fmw: a fork seeds even a few values (its map dies with it,
+            // so a complete population would be paid by every statement).
             if label.is_empty()
-                || distinct < TRANSACTIONAL_SEED_MIN_VALUES
+                || (distinct < TRANSACTIONAL_SEED_MIN_VALUES && !index.is_fork())
                 || !self.string_property_sidecars_cover(label, property)
             {
                 for value in &unknown {
@@ -3577,83 +4063,25 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        for sidecar in sidecars.unwrap_or_default() {
-            match sidecar {
-                StringPropertySidecar::Unique(sidecar) => {
-                    // A legacy label-scoped unique map: at most one holder
-                    // per value from that generation — still a valid
-                    // candidate source (the property was unique when the
-                    // SST was written); newer duplicates live in newer
-                    // generations or the memtable.
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let index = match self
-                        .probe_unique_property_sidecar(sidecar, &absolute, values)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "unique property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return Ok(Self::group_multi_from_scan(property, values, views));
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        if let Some(id) = index.get(value) {
-                            ids_out.insert(NodeId::from_uuid(Uuid::from_bytes(*id)));
-                        }
-                    }
-                }
-                StringPropertySidecar::Equality(sidecar) => {
-                    let absolute = format!(
-                        "{}/{}",
-                        self.paths.namespace_prefix().as_ref(),
-                        sidecar.path
-                    );
-                    let probes: Vec<String> = values
-                        .iter()
-                        .map(|value| {
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage")
-                        })
-                        .collect();
-                    let index = match self
-                        .probe_equality_property_sidecar(sidecar, &absolute, &probes)
-                        .await
-                    {
-                        Ok(index) => index,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            tracing::warn!(
-                                path = %sidecar.path,
-                                error = %error,
-                                "equality property accelerator unavailable; falling back to one exact batch label scan"
-                            );
-                            crate::route_telemetry::record_property(false);
-                            let views = self.scan_label(label).await?;
-                            return Ok(Self::group_multi_from_scan(property, values, views));
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    for (value, ids_out) in &mut candidates {
-                        let probe =
-                            equality_sidecar_key(sidecar.key_encoding, &Value::Str(value.clone()))
-                                .expect("String sidecar compatibility checked during coverage");
-                        if let Some(ids) = index.get(&probe) {
-                            ids_out.extend(
-                                ids.iter()
-                                    .map(|id| NodeId::from_uuid(Uuid::from_bytes(*id))),
-                            );
-                        }
-                    }
+        // Sidecar probes run concurrently, consumed in SST order (see
+        // `cold_lookup`); the first unavailable one sends the batch to its
+        // exact scan, as the serial loop did.
+        let probed = self
+            .probe_string_sidecars_for_values(
+                &sidecars.unwrap_or_default(),
+                values,
+                "one exact batch label scan",
+            )
+            .await?;
+        let Some(per_sidecar) = probed else {
+            crate::route_telemetry::record_property(false);
+            let views = self.scan_label(label).await?;
+            return Ok(Self::group_multi_from_scan(property, values, views));
+        };
+        for found in per_sidecar {
+            for (value, ids) in found {
+                if let Some(ids_out) = candidates.get_mut(&value) {
+                    ids_out.extend(ids);
                 }
             }
         }
@@ -3794,9 +4222,7 @@ impl<'mt> Snapshot<'mt> {
         value: &str,
     ) -> Result<Vec<NodeView>> {
         namidb_core::profile_scope!("Snapshot::lookup_nodes_by_property");
-        if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
-        }
+        self.telemetry(|t| t.record_equality_lookup());
         if let Some(ids) = self
             .transactional_property_candidates(label, property, &Value::Str(value.to_string()))
             .await?
@@ -3861,53 +4287,33 @@ impl<'mt> Snapshot<'mt> {
                 candidates.insert(*id);
             }
         }
-        for idx in &sst_idxs {
-            let desc = &self.manifest.manifest.ssts[*idx];
-            let sidecar_desc = desc
-                .equality_property_indices
-                .iter()
-                .find(|d| d.property == property && d.mixed_type_complete)
-                .expect("all_have_sidecar guard");
-            let absolute = format!(
-                "{}/{}",
-                self.paths.namespace_prefix().as_ref(),
-                sidecar_desc.path
-            );
-            let probe =
-                equality_sidecar_key(sidecar_desc.key_encoding, &Value::Str(value.to_string()))
-                    .expect("String values are supported by every equality encoding");
-            let map = match self
-                .probe_equality_property_sidecar(
-                    sidecar_desc,
-                    &absolute,
-                    std::slice::from_ref(&probe),
-                )
-                .await
-            {
-                Ok(map) => map,
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    tracing::warn!(
-                        path = %sidecar_desc.path,
-                        error = %error,
-                        "equality property accelerator unavailable; falling back to exact label scan"
-                    );
-                    let all_nodes = self.scan_label(label).await?;
-                    return Ok(all_nodes
-                        .into_iter()
-                        .filter(|view| {
-                            matches!(view.properties.get(property),
-                                Some(namidb_core::Value::Str(current)) if current == value)
-                        })
-                        .collect());
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some(ids) = map.get(&probe) {
-                for id_bytes in ids {
-                    candidates.insert(namidb_core::id::NodeId::from_uuid(Uuid::from_bytes(
-                        *id_bytes,
-                    )));
-                }
+        // Sidecar probes run concurrently, consumed in SST order (see
+        // `cold_lookup`); an unavailable one sends the lookup to the exact
+        // label scan, as the serial loop did.
+        let sidecar_descs = sst_idxs
+            .iter()
+            .map(|idx| {
+                self.manifest.manifest.ssts[*idx]
+                    .equality_property_indices
+                    .iter()
+                    .find(|d| d.property == property && d.mixed_type_complete)
+                    .expect("all_have_sidecar guard")
+            })
+            .collect::<Vec<_>>();
+        match self
+            .probe_equality_sidecars_for_value(&sidecar_descs, value)
+            .await?
+        {
+            Some(ids) => candidates.extend(ids),
+            None => {
+                let all_nodes = self.scan_label(label).await?;
+                return Ok(all_nodes
+                    .into_iter()
+                    .filter(|view| {
+                        matches!(view.properties.get(property),
+                            Some(namidb_core::Value::Str(current)) if current == value)
+                    })
+                    .collect());
             }
         }
 
@@ -3971,8 +4377,8 @@ impl<'mt> Snapshot<'mt> {
         if values.is_empty() {
             return Ok(Vec::new());
         }
+        self.telemetry(|t| t.record_equality_lookup());
         if let Some(cache) = &self.property_index_cache {
-            cache.record_equality_lookup();
             let generation = self
                 .property_index_generation
                 .unwrap_or_else(|| cache.generation());
@@ -4223,6 +4629,17 @@ impl<'mt> Snapshot<'mt> {
         for (key, _) in self.memtable.iter() {
             if let MemKey::Edge { edge_type, .. } = key {
                 set.insert(edge_type.clone());
+            }
+        }
+        // 3.6 gatefix2 (FIELD2-1): a read-your-own-writes snapshot also
+        // observes the relationship types its staged overlay holds, so a
+        // `CREATE (a)-[:NEW]->(b) ... CALL algo.wcc()` in one statement
+        // projects the edges of a type first created by that statement.
+        if let Some(overlay) = &self.overlay {
+            for (key, _) in overlay.iter() {
+                if let MemKey::Edge { edge_type, .. } = key {
+                    set.insert(edge_type.clone());
+                }
             }
         }
         for sst in &self.manifest.manifest.ssts {
@@ -4537,9 +4954,66 @@ impl<'mt> Snapshot<'mt> {
         Ok(result)
     }
 
-    /// Past this many labels in one descriptor, an existence proof costs
-    /// more probes than the row read it is avoiding.
-    const EXISTENCE_PROBE_MAX_LABELS: usize = 8;
+    /// 3.6 gatefix2 (FIELD2-2): [`Self::lookup_node`] for the keyed point
+    /// reads of a write statement (a unique-key match per UNWIND row). A
+    /// cold id resolves through the batched lookup, whose node locator and
+    /// decoded row-group tiers stay warm across rows, instead of the per-SST
+    /// walk, which opened and scanned the SST body for every id (about
+    /// 10 ms per row over a 60k-node SST). Unconstrained, then filtered by
+    /// `label`, exactly like the walk. `NAMIDB_POINT_LOOKUP_BATCHED=0` keeps
+    /// the walk.
+    pub async fn lookup_node_point(&self, label: &str, id: NodeId) -> Result<Option<NodeView>> {
+        if !point_lookup_batched_enabled() {
+            return self.lookup_node(label, id).await;
+        }
+        let cache_key = self.node_cache_key(label, id);
+        if let Some(cached) = self.node_cache.get(&cache_key) {
+            return Ok(cached);
+        }
+        if let Some(shared) = &self.shared_node_cache {
+            if let Some(cached) = shared.get(&cache_key) {
+                self.node_cache.insert(cache_key.clone(), cached.clone());
+                return Ok(cached);
+            }
+        }
+        let result = self
+            .batch_lookup_nodes("", std::slice::from_ref(&id))
+            .await?
+            .pop()
+            .flatten()
+            .filter(|v| label.is_empty() || v.labels.contains(label));
+        self.node_cache.insert(cache_key.clone(), result.clone());
+        if let Some(shared) = &self.shared_node_cache {
+            shared.insert(cache_key, result.clone());
+        }
+        Ok(result)
+    }
+
+    /// Labels probed for every id of a descriptor before the wide-schema
+    /// budget below is consulted.
+    const EXISTENCE_PROBE_FIRST_LABELS: usize = 8;
+
+    /// A descriptor with more labels than this whose first
+    /// [`Self::EXISTENCE_PROBE_FIRST_LABELS`] (most populated) labels left
+    /// over a quarter of its ids unproved resolves those ids with one
+    /// batched point read instead of probing the long tail of labels.
+    const EXISTENCE_PROBE_SOFT_LABELS: usize = 64;
+
+    /// `NAMIDB_EXISTENCE_PROBE_MAX_LABELS=<n>` restores the 3.5.4 hard cap:
+    /// a descriptor holding more than `n` labels declines the whole proof
+    /// (3.5.4 used 8). Unset, the proof probes labels by population and
+    /// settles ids as it goes (see [`Self::try_batch_nodes_exist`]).
+    fn existence_probe_hard_cap() -> Option<usize> {
+        static VALUE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(cap) = existence_probe_cap_override() {
+            return cap;
+        }
+        *VALUE.get_or_init(|| {
+            std::env::var("NAMIDB_EXISTENCE_PROBE_MAX_LABELS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+        })
+    }
 
     /// Prove that each id names a LIVE node, without decoding its row.
     ///
@@ -4630,13 +5104,14 @@ impl<'mt> Snapshot<'mt> {
                 }
                 return Ok(None);
             }
-            // A wide-schema descriptor would turn one read into one probe per
-            // label; past that point hydrating is the cheaper answer.
-            if index.per_label_counts.len() > Self::EXISTENCE_PROBE_MAX_LABELS {
-                if let Some(cache) = &self.cache {
-                    cache.record_label_membership_fallback();
+            // 3.5.4 escape hatch: a hard label cap declines the whole proof.
+            if let Some(cap) = Self::existence_probe_hard_cap() {
+                if index.per_label_counts.len() > cap {
+                    if let Some(cache) = &self.cache {
+                        cache.record_label_membership_fallback();
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
             }
             let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), index.path);
             let source = match self
@@ -4652,12 +5127,38 @@ impl<'mt> Snapshot<'mt> {
                 }
                 Err(error) => return Err(error),
             };
-            let probe_ids = probes.iter().map(|(_, id)| *id).collect::<Vec<_>>();
-            let mut descriptor_matches = vec![false; probes.len()];
-            for (label_id, count) in &index.per_label_counts {
-                if *count == 0 {
-                    continue;
+            // Most populated labels first, and an id leaves the probe set at
+            // its first posting: the big labels settle most ids, so a wide
+            // schema costs probes only for the ids they leave (the same
+            // order the overlapping path below uses).
+            let mut labels: Vec<(u32, u64)> = index
+                .per_label_counts
+                .iter()
+                .copied()
+                .filter(|entry| entry.1 > 0)
+                .collect();
+            labels.sort_by_key(|(label_id, count)| (Reverse(*count), *label_id));
+            if labels.len() > Self::EXISTENCE_PROBE_FIRST_LABELS {
+                EXISTENCE_PROOFS_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let total = probes.len();
+            let mut unproved = probes;
+            let mut over_budget = false;
+            for (rank, (label_id, _)) in labels.iter().enumerate() {
+                if unproved.is_empty() {
+                    break;
                 }
+                if rank == Self::EXISTENCE_PROBE_FIRST_LABELS
+                    && labels.len() > Self::EXISTENCE_PROBE_SOFT_LABELS
+                    && unproved.len().saturating_mul(4) > total
+                {
+                    // The long tail of a very wide schema would cost one probe
+                    // per remaining label per id: settle the rest with one
+                    // batched read of the authoritative point reader.
+                    over_budget = true;
+                    break;
+                }
+                let probe_ids: Vec<[u8; 16]> = unproved.iter().map(|(_, id)| *id).collect();
                 let (matches, stats) =
                     match crate::sst::paged_index::batch_label_contains_from_source(
                         &source,
@@ -4680,21 +5181,39 @@ impl<'mt> Snapshot<'mt> {
                 if let Some(cache) = &self.cache {
                     cache.record_label_membership_probe(probe_ids.len(), stats);
                 }
-                if matches.len() != probes.len() || stats.index_entries != index.posting_count {
+                if matches.len() != probe_ids.len() || stats.index_entries != index.posting_count {
                     if let Some(cache) = &self.cache {
                         cache.record_label_membership_fallback();
                     }
                     return Ok(None);
                 }
-                for (combined, one_label) in descriptor_matches.iter_mut().zip(matches) {
-                    *combined |= one_label;
+                let mut still = Vec::with_capacity(unproved.len());
+                for ((position, id), found) in unproved.into_iter().zip(matches) {
+                    if found {
+                        output[position] = true;
+                    } else {
+                        still.push((position, id));
+                    }
                 }
-                if descriptor_matches.iter().all(|matched| *matched) {
-                    break;
-                }
+                unproved = still;
             }
-            for ((position, _), matched) in probes.into_iter().zip(descriptor_matches) {
-                output[position] = matched;
+            if over_budget && !unproved.is_empty() {
+                // Whatever the budget left: one batched authoritative read.
+                // With every label probed, an id with no posting stays
+                // `false` (absent or tombstoned), as before.
+                let point_ids: Vec<NodeId> = unproved
+                    .iter()
+                    .map(|(position, _)| ids[*position])
+                    .collect();
+                let views = Box::pin(self.batch_lookup_nodes("", &point_ids)).await?;
+                if let Some(cache) = &self.cache {
+                    cache.record_label_membership_point_reads(point_ids.len());
+                }
+                EXISTENCE_PROOF_POINT_IDS
+                    .fetch_add(point_ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                for ((position, _), view) in unproved.into_iter().zip(views) {
+                    output[position] = view.is_some();
+                }
             }
         }
         if let Some(cache) = &self.cache {
@@ -6169,11 +6688,109 @@ impl<'mt> Snapshot<'mt> {
         src: NodeId,
         dst: NodeId,
     ) -> Result<Option<EdgeView>> {
+        let row = self.lookup_edge_row_raw(edge_type, src, dst).await?;
+        match row {
+            Some(view) => crate::parallel_edges::first_of(view),
+            None => Ok(None),
+        }
+    }
+
+    /// The stored `(edge_type, src, dst)` row exactly as written, the
+    /// parallel-relationship property included (the writer's
+    /// read-modify-write input).
+    pub(crate) async fn lookup_edge_row_raw(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+    ) -> Result<Option<EdgeView>> {
         Ok(self
             .batch_edge_point_lookup_via_sst(edge_type, &[(src, dst)], true)
             .await?
             .pop()
             .flatten())
+    }
+
+    /// Batched [`Self::lookup_edge_row_raw`], aligned with `pairs` (3.6
+    /// c-edges: the writer's batched relationship-row preload).
+    pub(crate) async fn batch_lookup_edge_rows_raw(
+        &self,
+        edge_type: &str,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<Vec<Option<EdgeView>>> {
+        self.batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await
+    }
+
+    /// Every live relationship of type `edge_type` from `src` to `dst`, in
+    /// ordinal order (empty when there is none). Unlike
+    /// [`Self::lookup_edge_via_sst`] this sees parallel relationships.
+    pub async fn lookup_edge_instances_via_sst(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+    ) -> Result<Vec<EdgeView>> {
+        match self.lookup_edge_row_raw(edge_type, src, dst).await? {
+            Some(view) => crate::parallel_edges::expand_views(vec![view]),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Batched [`Self::lookup_edge_instances_via_sst`], aligned with `pairs`.
+    pub async fn batch_lookup_edge_instances_via_sst(
+        &self,
+        edge_type: &str,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<Vec<Vec<EdgeView>>> {
+        let rows = self
+            .batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(match row {
+                Some(view) => crate::parallel_edges::expand_views(vec![view])?,
+                None => Vec::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Live relationship count of each `(src, dst)` row of `edge_type`,
+    /// aligned with `pairs` (0 when the pair holds none): one batched lookup
+    /// on this snapshot (3.6 c-edges: `DETACH DELETE` counts what it
+    /// removes without a point read per row).
+    pub async fn batch_edge_instance_counts(
+        &self,
+        edge_type: &str,
+        pairs: &[(NodeId, NodeId)],
+    ) -> Result<Vec<u64>> {
+        if self.edge_type_has_parallel_rows(edge_type) {
+            if let Some(counts) = self.parallel_instance_counts(edge_type, pairs).await? {
+                return Ok(counts);
+            }
+        } else {
+            return Ok(self
+                .batch_edge_point_lookup_via_sst(edge_type, pairs, false)
+                .await?
+                .into_iter()
+                .map(|row| u64::from(row.is_some()))
+                .collect());
+        }
+        self.batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await?
+            .into_iter()
+            .map(|row| match row {
+                Some(view) => crate::parallel_edges::instance_count(&view.properties),
+                None => Ok(0),
+            })
+            .collect()
+    }
+
+    /// Whether `edge_type` may hold parallel relationship rows at this
+    /// snapshot; topology-only routes cannot see their multiplicity.
+    pub fn edge_type_has_parallel_rows(&self, edge_type: &str) -> bool {
+        self.manifest.manifest.has_parallel_edges(edge_type)
     }
 
     /// Exact relationship existence probe without decoding property streams.
@@ -6200,8 +6817,18 @@ impl<'mt> Snapshot<'mt> {
         edge_type: &str,
         pairs: &[(NodeId, NodeId)],
     ) -> Result<Vec<Option<EdgeView>>> {
-        self.batch_edge_point_lookup_via_sst(edge_type, pairs, true)
-            .await
+        let rows = self
+            .batch_edge_point_lookup_via_sst(edge_type, pairs, true)
+            .await?;
+        if !self.edge_type_has_parallel_rows(edge_type) {
+            return Ok(rows);
+        }
+        rows.into_iter()
+            .map(|row| match row {
+                Some(view) => crate::parallel_edges::first_of(view),
+                None => Ok(None),
+            })
+            .collect()
     }
 
     /// Existence-only companion to [`Self::batch_lookup_edges_via_sst`].
@@ -6294,6 +6921,35 @@ impl<'mt> Snapshot<'mt> {
             if desc_pairs.is_empty() {
                 continue;
             }
+            // 3.6 c-edges: an existence-only probe (a relationship CREATE asking
+            // whether the pair already holds one) asks the source bloom first,
+            // so a source this SST holds no edge for reads no point page.
+            let desc_pairs = if !materialize_properties
+                && desc.bloom.is_some()
+                && crate::ingest::edge_row_batch_enabled()
+            {
+                let mut admitted: BTreeMap<NodeId, bool> = BTreeMap::new();
+                let mut kept = Vec::with_capacity(desc_pairs.len());
+                for pair in desc_pairs {
+                    let admits = match admitted.get(&pair.0) {
+                        Some(admits) => *admits,
+                        None => {
+                            let admits = self.bloom_admits(desc, pair.0.as_bytes()).await?;
+                            admitted.insert(pair.0, admits);
+                            admits
+                        }
+                    };
+                    if admits {
+                        kept.push(pair);
+                    }
+                }
+                if kept.is_empty() {
+                    continue;
+                }
+                kept
+            } else {
+                desc_pairs
+            };
 
             // Current `.ep.csr` bodies have a deterministic optional point
             // sidecar. It is an accelerator, never the authority: any missing,
@@ -6486,6 +7142,7 @@ impl<'mt> Snapshot<'mt> {
                     dst,
                     properties,
                     lsn,
+                    ordinal: 0,
                 }),
             );
         }
@@ -6568,12 +7225,48 @@ impl<'mt> Snapshot<'mt> {
         &self,
         label: &str,
         projection: &[String],
+        visitor: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(NodeView) -> std::result::Result<(), E>,
+        E: From<Error>,
+    {
+        self.visit_label_with_projection_inner(label, projection, false, visitor)
+            .await
+    }
+
+    /// [`Self::visit_label_with_projection`] that charges each SST's decoded
+    /// rows to the query's memory hook from the moment they are decoded (the
+    /// read-ahead included) until the visitor has seen them (3.6). A caller
+    /// that folds the rows into a bounded summary then stays within its
+    /// budget: it stops with a memory error rather than holding several
+    /// SSTs' worth of decoded values uncharged.
+    pub async fn visit_label_with_projection_charged<F, E>(
+        &self,
+        label: &str,
+        projection: &[String],
+        visitor: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(NodeView) -> std::result::Result<(), E>,
+        E: From<Error>,
+    {
+        self.visit_label_with_projection_inner(label, projection, true, visitor)
+            .await
+    }
+
+    async fn visit_label_with_projection_inner<F, E>(
+        &self,
+        label: &str,
+        projection: &[String],
+        charged: bool,
         mut visitor: F,
     ) -> std::result::Result<(), E>
     where
         F: FnMut(NodeView) -> std::result::Result<(), E>,
         E: From<Error>,
     {
+        let charged = charged && crate::cancel::TransientCharge::active();
         let Some(descriptors) = self.disjoint_node_descriptors() else {
             for view in self
                 .scan_nodes_with_optional_label(Some(label), &[], Some(projection))
@@ -6596,7 +7289,18 @@ impl<'mt> Snapshot<'mt> {
         // waits on one store round trip per SST group instead of per SST.
         use futures::StreamExt as _;
         let mut projected = futures::stream::iter(idxs.into_iter().map(|idx| async move {
-            (idx, self.projected_sst_views(idx, label, projection).await)
+            // Charged batch by batch while decoded, so SSTs read ahead count
+            // too and a decode stops at the limit; the charge is released
+            // once the SST's rows were visited.
+            let views = match charged.then(|| crate::cancel::TransientCharge::new(0)) {
+                Some(Err(error)) => Err(error),
+                Some(Ok(charge)) => {
+                    self.projected_sst_views(idx, label, projection, Some(charge))
+                        .await
+                }
+                None => self.projected_sst_views(idx, label, projection, None).await,
+            };
+            (idx, views)
         }))
         .buffered(projection_scan_fanout());
         while let Some((idx, views)) = projected.next().await {
@@ -6604,10 +7308,18 @@ impl<'mt> Snapshot<'mt> {
             // decode happens before it sees any: probe between SSTs and row
             // groups too, or a scan overshoots by whole decodes.
             crate::cancel::check().map_err(E::from)?;
-            if let Some(views) = views.map_err(E::from)? {
-                for view in views {
+            crate::cancel::yield_if_slice_spent().await;
+            if let Some((views, charge)) = views.map_err(E::from)? {
+                // The visitor is synchronous and its rows are decoded: give
+                // the thread back now and then, so a read racing this one on
+                // the same thread sees its completed fetches.
+                for (n, view) in views.into_iter().enumerate() {
+                    if n % VISIT_YIELD_ROWS == VISIT_YIELD_ROWS - 1 {
+                        crate::cancel::yield_if_slice_spent().await;
+                    }
                     visitor(view)?;
                 }
+                drop(charge);
                 continue;
             }
             let desc = &self.manifest.manifest.ssts[idx];
@@ -6637,6 +7349,7 @@ impl<'mt> Snapshot<'mt> {
                     .map_err(E::from)?;
                 for batch in batches {
                     crate::cancel::check().map_err(E::from)?;
+                    crate::cancel::yield_if_slice_spent().await;
                     let mut rows = Vec::new();
                     consume_limited_node_batches(
                         std::iter::once(batch),
@@ -6674,6 +7387,7 @@ impl<'mt> Snapshot<'mt> {
                 while let Some(batches) = stream.next_row_group().await.map_err(E::from)? {
                     crate::cancel::check().map_err(E::from)?;
                     for batch in batches {
+                        crate::cancel::yield_if_slice_spent().await;
                         let mut rows = Vec::new();
                         consume_limited_node_batches(
                             std::iter::once(batch),
@@ -6695,12 +7409,14 @@ impl<'mt> Snapshot<'mt> {
     /// The live `label` rows of node SST `idx` with only `projection`
     /// decoded, read through its node property pages. `None` when the SST
     /// has no usable property pages and the caller must read it exactly.
+    #[allow(clippy::type_complexity)]
     async fn projected_sst_views(
         &self,
         idx: usize,
         label: &str,
         projection: &[String],
-    ) -> Result<Option<Vec<NodeView>>> {
+        mut charge: Option<crate::cancel::TransientCharge>,
+    ) -> Result<Option<(Vec<NodeView>, Option<crate::cancel::TransientCharge>)>> {
         let desc = &self.manifest.manifest.ssts[idx];
         let sst_label_def = self.label_def_for_node_sst(desc);
         let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
@@ -6735,6 +7451,7 @@ impl<'mt> Snapshot<'mt> {
                         crate::cancel::check()?;
                         for batch in batches {
                             crate::cancel::check()?;
+                            crate::cancel::yield_if_slice_spent().await;
                             let batch = batch.map_err(|error| {
                                 Error::invariant(format!("projected Parquet visitor read: {error}"))
                             })?;
@@ -6758,20 +7475,27 @@ impl<'mt> Snapshot<'mt> {
                                 .ok_or_else(|| {
                                     Error::invariant("node property ordinal exceeds u64")
                                 })?;
+                            let mut decoded = 0usize;
                             for (_, _, view) in candidates {
                                 let Some(view) = view else {
                                     continue;
                                 };
                                 if view.labels.contains(label) {
+                                    if charge.is_some() {
+                                        decoded = decoded.saturating_add(view.estimated_bytes());
+                                    }
                                     views.push(view);
                                 }
+                            }
+                            if let Some(charge) = charge.as_mut() {
+                                charge.grow(decoded)?;
                             }
                         }
                     }
                     if next_ordinal != desc.row_count {
                         return Err(Error::invariant("node property/Parquet row-count mismatch"));
                     }
-                    return Ok(Some(views));
+                    return Ok(Some((views, charge)));
                 }
                 Err(error) if optional_accelerator_fallback(&error) => {
                     tracing::warn!(
@@ -6857,6 +7581,15 @@ impl<'mt> Snapshot<'mt> {
     /// cannot contribute a version and are ignored. Invalid single-descriptor
     /// metadata (`min > max`) is rejected explicitly rather than slipping
     /// through a windows-only overlap check.
+    // 3.6 c-plan (PCSB-3)
+    /// Whether [`Self::visit_label_with_projection`] streams SST by SST here
+    /// (no node in the memtable, pairwise disjoint node SSTs). Otherwise it
+    /// materialises the whole label (and its last-write-wins merge state)
+    /// before the visitor sees one view.
+    pub fn label_projection_streams(&self) -> bool {
+        self.disjoint_node_descriptors().is_some()
+    }
+
     fn disjoint_node_descriptors(&self) -> Option<Vec<usize>> {
         if self.node_entries().next().is_some() {
             return None;
@@ -7101,6 +7834,9 @@ impl<'mt> Snapshot<'mt> {
         let Some(cache) = self.property_index_cache.clone() else {
             return Ok(None);
         };
+        if cache.count_seeds_off() {
+            return Ok(None);
+        }
         let labels: BTreeSet<String> = [label.to_string()].into_iter().collect();
         let pairs = count_seed_pairs(&self.manifest.manifest, label, property);
         let read = |cache: &crate::property_index::PropertyIndexCache| match property {
@@ -7143,7 +7879,12 @@ impl<'mt> Snapshot<'mt> {
     /// An owned copy of this published snapshot for a background seed. The
     /// memtable is a persistent map, so the copy is O(1).
     fn owned_for_count_seed(&self) -> Option<Arc<OwnedSnapshot>> {
-        if self.overlay.is_some() {
+        if self.overlay.is_some()
+            || self
+                .property_index_cache
+                .as_ref()
+                .is_some_and(|cache| cache.count_seeds_off())
+        {
             return None;
         }
         Some(Arc::new(OwnedSnapshot {
@@ -7191,6 +7932,32 @@ impl<'mt> Snapshot<'mt> {
             }
         }
         Ok(result)
+    }
+
+    // 3.6 c-plan
+    /// The exact live node count of `label` (every label with `None`) when
+    /// it is known without reading any data: the snapshot's exact count
+    /// cell, the property-index cache at this generation, or the manifest
+    /// in the compacted / disjoint case. `None` when only a read could
+    /// tell; [`Self::count_nodes`] then reconciles.
+    pub fn cached_node_count(&self, label: Option<&str>) -> Option<u64> {
+        if let Some(count) = self
+            .exact_node_counts
+            .as_ref()
+            .and_then(|counts| counts.count(label))
+        {
+            return Some(count);
+        }
+        if let Some((cache, generation)) = self
+            .property_index_cache
+            .as_ref()
+            .zip(self.property_index_generation)
+        {
+            if let Some(count) = cache.node_count_at(label, generation) {
+                return Some(count);
+            }
+        }
+        self.metadata_node_count(label)
     }
 
     /// Count live nodes exactly, using manifest metadata in the compacted /
@@ -8947,6 +9714,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: *dst,
                         properties: rec.properties,
                         lsn: entry.lsn,
+                        ordinal: 0,
                     })
                 }
             };
@@ -9004,6 +9772,7 @@ impl<'mt> Snapshot<'mt> {
                         dst,
                         properties,
                         lsn: row.lsn,
+                        ordinal: 0,
                     })
                 };
                 if let Some(view) = view.as_ref().filter(|_| retained.active()) {
@@ -9013,7 +9782,11 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        Ok(latest.into_values().filter_map(|(_, v)| v).collect())
+        let edges: Vec<EdgeView> = latest.into_values().filter_map(|(_, v)| v).collect();
+        if self.edge_type_has_parallel_rows(edge_type) {
+            return crate::parallel_edges::expand_views(edges);
+        }
+        Ok(edges)
     }
 
     /// Count the live edges of `edge_type` visible at this snapshot.
@@ -9027,6 +9800,26 @@ impl<'mt> Snapshot<'mt> {
     /// place of `NodeScan + Expand + Aggregate`.
     #[instrument(skip(self), fields(edge_type = edge_type))]
     pub async fn count_edge_type(&self, edge_type: &str) -> Result<u64> {
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: rows plus the relationships the multiplicity
+            // metadata says the parallel rows add.
+            if let Some(parallel) = self.parallel_ordinals_of_type(edge_type).await? {
+                let extra: u64 = parallel
+                    .values()
+                    .map(|ordinals| ordinals.len().saturating_sub(1) as u64)
+                    .sum();
+                return Ok(self.count_edge_rows(edge_type).await? + extra);
+            }
+            // Multiplicity lives in the row properties: count relationships,
+            // not rows.
+            crate::parallel_edges::note_topology_reroute();
+            return Ok(self.scan_edge_type(edge_type).await?.len() as u64);
+        }
+        self.count_edge_rows(edge_type).await
+    }
+
+    /// Live physical rows of `edge_type` (one per related pair).
+    async fn count_edge_rows(&self, edge_type: &str) -> Result<u64> {
         // Steady-state fast path (the 25 TB shape): one compacted forward
         // SST per type. The manifest already carries exact edge and
         // tombstone counts, and every memtable entry is newer than any
@@ -9147,6 +9940,31 @@ impl<'mt> Snapshot<'mt> {
     /// a memory error instead of growing without bound.
     #[instrument(skip(self), fields(edge_type = edge_type))]
     pub async fn live_edge_pairs(&self, edge_type: &str) -> Result<Vec<(NodeId, NodeId)>> {
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: one pair per relationship from the metadata.
+            if let Some(parallel) = self.parallel_ordinals_of_type(edge_type).await? {
+                let mut pairs = self.live_edge_rows(edge_type).await?;
+                for (pair, ordinals) in parallel {
+                    for _ in 1..ordinals.len() {
+                        pairs.push(pair);
+                    }
+                }
+                return Ok(pairs);
+            }
+            // One pair per relationship, so path counts keep multiplicity.
+            crate::parallel_edges::note_topology_reroute();
+            return Ok(self
+                .scan_edge_type(edge_type)
+                .await?
+                .into_iter()
+                .map(|edge| (edge.src, edge.dst))
+                .collect());
+        }
+        self.live_edge_rows(edge_type).await
+    }
+
+    /// Live `(src, dst)` rows of `edge_type` (one per related pair).
+    async fn live_edge_rows(&self, edge_type: &str) -> Result<Vec<(NodeId, NodeId)>> {
         const PAIR_BYTES: usize = 32;
         let mut retained = crate::cancel::RetainMeter::new();
         let fwd: Vec<usize> = self
@@ -9512,10 +10330,36 @@ impl<'mt> Snapshot<'mt> {
         key: NodeId,
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: the slim route plus the multiplicity metadata.
+            if let Some(tables) = self.parallel_tables_narrow(edge_type).await? {
+                let rows = self
+                    .edge_lookup_topology_rows(edge_type, key, direction)
+                    .await?;
+                let edges = self
+                    .expand_parallel_topology(edge_type, &tables, rows.edges)
+                    .await?;
+                return Ok(EdgeListView { edges });
+            }
+            crate::parallel_meta::note_fallback();
+            crate::parallel_edges::note_topology_reroute();
+            return self.edge_lookup_via_sst(edge_type, key, direction).await;
+        }
+        self.edge_lookup_topology_rows(edge_type, key, direction)
+            .await
+    }
+
+    /// [`Self::edge_lookup_topology`], one view per physical row.
+    async fn edge_lookup_topology_rows(
+        &self,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+    ) -> Result<EdgeListView> {
         if adjacency_enabled() {
             if let Some(cache) = self.adjacency_cache.clone() {
                 return self
-                    .edge_lookup_via_csr(cache, edge_type, key, direction)
+                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
                     .await;
             }
         }
@@ -9535,6 +10379,7 @@ impl<'mt> Snapshot<'mt> {
                     dst,
                     properties: BTreeMap::new(),
                     lsn: 0,
+                    ordinal: 0,
                 }
             })
             .collect();
@@ -9590,6 +10435,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: *d,
                         properties: rec.properties,
                         lsn: entry.lsn,
+                        ordinal: 0,
                     })
                 }
             };
@@ -9672,6 +10518,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: dst_id,
                         properties,
                         lsn,
+                        ordinal: 0,
                     })
                 };
                 update_partner_winner(&mut latest, *partner_id, lsn, view);
@@ -9684,6 +10531,11 @@ impl<'mt> Snapshot<'mt> {
             EdgeDirection::Forward => a.dst.cmp(&b.dst),
             EdgeDirection::Inverse => a.src.cmp(&b.src),
         });
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // The sort is stable and expansion keeps a row's relationships
+            // together in ordinal order.
+            edges = crate::parallel_edges::expand_views(edges)?;
+        }
         Ok(EdgeListView { edges })
     }
 
@@ -9702,6 +10554,36 @@ impl<'mt> Snapshot<'mt> {
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
         namidb_core::profile_scope!("Snapshot::edge_lookup_via_csr");
+        if self.edge_type_has_parallel_rows(edge_type) {
+            // 3.6 c-edges: the CSR plus the multiplicity metadata.
+            if let Some(tables) = self.parallel_tables_narrow(edge_type).await? {
+                let rows = self
+                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
+                    .await?;
+                let edges = self
+                    .expand_parallel_topology(edge_type, &tables, rows.edges)
+                    .await?;
+                return Ok(EdgeListView { edges });
+            }
+            crate::parallel_meta::note_fallback();
+            // The CSR carries one entry per physical row; the property path
+            // sees every relationship of a parallel row.
+            crate::parallel_edges::note_topology_reroute();
+            let _ = cache;
+            return self.edge_lookup_via_sst(edge_type, key, direction).await;
+        }
+        self.edge_lookup_via_csr_rows(cache, edge_type, key, direction)
+            .await
+    }
+
+    /// [`Self::edge_lookup_via_csr`], one view per physical row.
+    async fn edge_lookup_via_csr_rows(
+        &self,
+        cache: Arc<AdjacencyCache>,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+    ) -> Result<EdgeListView> {
         let key_bytes = *key.as_bytes();
 
         // 1. Resolve (build on miss) the CSR for this (manifest_version,
@@ -9773,6 +10655,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: *d,
                         properties: rec.properties,
                         lsn: entry.lsn,
+                        ordinal: 0,
                     })
                 }
             };
@@ -9801,6 +10684,7 @@ impl<'mt> Snapshot<'mt> {
                         dst: dst_id,
                         properties: BTreeMap::new(),
                         lsn,
+                        ordinal: 0,
                     })
                 };
                 update_partner_winner(&mut latest, partner_id, lsn, view);
@@ -10519,6 +11403,7 @@ impl<'mt> Snapshot<'mt> {
             k,
             &[],
             Some(&by_bytes),
+            true,
         )
         .await?
         {
@@ -10582,6 +11467,165 @@ impl<'mt> Snapshot<'mt> {
             .map(|(id, score)| (NodeId(Uuid::from_bytes(id)), score))
             .collect();
         Ok(Some((hits, point_count, complete)))
+    }
+
+    /// The best `k` persisted vectors among the nodes `members` admits and
+    /// `groups` keep, every hit admitted (no caller-side post-filter can
+    /// dilute it), with the persisted point count and the eligible count.
+    ///
+    /// `exhaustive` scores every admitted row (as
+    /// [`Self::try_vector_search_members`] does: the exact top-`k`).
+    /// Without it, a `NAMIVG05` base is probed like an unfiltered search
+    /// of width `ef` that offers only admitted rows, doubled until it has
+    /// seen a re-rank pool of admitted rows and its last step stopped
+    /// improving the candidates; VG6 deltas are scored
+    /// exactly; versions reconcile as on every route. `eligible_count` is
+    /// finite only when every admitted row was considered (the probe ended
+    /// on every page): then it proves there are no more, as for
+    /// [`Self::try_vector_search_filter_groups`].
+    ///
+    /// `Unsupported` when `groups` cannot all be applied natively, decided
+    /// from metadata before anything is probed. `Ok(None)` when the index
+    /// cannot answer this way: a base without RaBitQ codes, a legacy graph
+    /// body asked for groups it has postings for together with members, a
+    /// zero cosine query, an
+    /// unavailable generation; the caller keeps its other routes. With
+    /// `members = None` this is [`Self::try_vector_search_filter_groups`].
+    #[cfg(feature = "vector-index")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_vector_search_where(
+        &self,
+        index_name: &str,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        groups: &[(String, Vec<Value>)],
+        members: Option<&(dyn Fn(&NodeId) -> bool + Send + Sync)>,
+        exhaustive: bool,
+    ) -> Result<Option<VectorFilterSearch>> {
+        let Some(members) = members else {
+            return self
+                .try_vector_search_filter_groups(index_name, query, k, ef, groups)
+                .await;
+        };
+        let by_bytes = |id: &[u8; 16]| members(&NodeId(Uuid::from_bytes(*id)));
+        match search_lsm_read::vector_search_where(
+            self,
+            index_name,
+            query,
+            k,
+            ef,
+            groups,
+            Some(&by_bytes),
+            exhaustive,
+        )
+        .await?
+        {
+            search_lsm_read::ActiveSearch::Ready(
+                search_lsm_read::CoordinatedVectorFilterResult::Applied(result),
+            ) => {
+                return Ok(Some(VectorFilterSearch::Applied {
+                    hits: result.hits,
+                    point_count: result.point_count,
+                    eligible_count: result.eligible_count,
+                }));
+            }
+            search_lsm_read::ActiveSearch::Ready(
+                search_lsm_read::CoordinatedVectorFilterResult::Unsupported,
+            ) => return Ok(Some(VectorFilterSearch::Unsupported)),
+            search_lsm_read::ActiveSearch::Unavailable => return Ok(None),
+            search_lsm_read::ActiveSearch::NotActive => {}
+        }
+        let Some(selected) = self
+            .select_search_base(SearchLsmKind::Vector, index_name)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let desc = &self.manifest.manifest.ssts[selected.descriptor_index];
+        let Some(idx) = self.fetch_vector_search_index(desc).await? else {
+            return Ok(None);
+        };
+        if selected
+            .active_segment
+            .as_ref()
+            .is_some_and(|segment| !active_vector_base_matches(&idx, desc, segment))
+        {
+            return Ok(None);
+        }
+        let point_count = idx.point_count();
+        let reader = match idx {
+            VectorSearchIndex::Ranged(reader) => reader,
+            VectorSearchIndex::Legacy(graph) => {
+                if !groups.is_empty() {
+                    // Decided from the graph's metadata, before any walk:
+                    // groups it lacks postings for are unsupported; groups
+                    // it has postings for it cannot combine with an id
+                    // predicate, so the caller keeps its other routes.
+                    if !graph.supports_filter_groups(groups) {
+                        return Ok(Some(VectorFilterSearch::Unsupported));
+                    }
+                    return Ok(None);
+                }
+                let hits: Vec<(NodeId, f32)> = graph
+                    .search_filtered(query, k, ef.max(k), |id| by_bytes(id))
+                    .into_iter()
+                    .map(|(id, score)| (NodeId(Uuid::from_bytes(id)), score))
+                    .collect();
+                // A graph walk proves nothing about the members it did not
+                // reach.
+                return Ok(Some(VectorFilterSearch::Applied {
+                    hits,
+                    point_count,
+                    eligible_count: usize::MAX,
+                }));
+            }
+        };
+        if !reader.supports_filter_groups(groups) {
+            return Ok(Some(VectorFilterSearch::Unsupported));
+        }
+        let options = vector_v5_search_options(&reader, ef);
+        let searched = if exhaustive {
+            reader
+                .search_members_grouped(query, k, options.rerank_factor, groups, &by_bytes)
+                .await
+        } else {
+            reader
+                .search_members_probed(query, k, options, groups, &by_bytes)
+                .await
+        };
+        let result = match searched {
+            Ok(Some(result)) => result,
+            Ok(None) => return Ok(None),
+            Err(error) if optional_accelerator_fallback(&error) => {
+                tracing::warn!(
+                    path = %desc.path,
+                    error = %error,
+                    "vector member probe page is corrupt; falling back"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if !exhaustive {
+            crate::vector_telemetry::record_member_probe(
+                result.probed_pages >= reader.page_count(),
+            );
+        }
+        let eligible_count = if result.probed_pages >= reader.page_count() {
+            result.eligible_rows_seen
+        } else {
+            usize::MAX
+        };
+        Ok(Some(VectorFilterSearch::Applied {
+            hits: result
+                .hits
+                .into_iter()
+                .map(|(id, score)| (NodeId(Uuid::from_bytes(id)), score))
+                .collect(),
+            point_count,
+            eligible_count,
+        }))
     }
 
     /// Filter-aware vector-index probe.
@@ -10749,6 +11793,82 @@ impl<'mt> Snapshot<'mt> {
         }))
     }
 
+    /// Whether a filtered search of `index_name` would apply every one of
+    /// `groups` natively (before `k`, from the index's own filter postings),
+    /// decided from metadata only: segment footers or the base footer, which
+    /// a warm process already holds, so it reads nothing a first probe would
+    /// not. `Some(true)` for no groups; `Some(false)` when any group is not a
+    /// String/Bool equality or any segment lacks one of the properties (a
+    /// [`Self::try_vector_search_filter_groups`] of them would answer
+    /// [`VectorFilterSearch::Unsupported`], a legacy V5 base only after a
+    /// whole probe); `None` when the index is unavailable, and the caller
+    /// keeps whatever route it would take without the answer.
+    #[cfg(feature = "vector-index")]
+    pub async fn vector_filter_groups_native(
+        &self,
+        index_name: &str,
+        groups: &[(String, Vec<Value>)],
+    ) -> Result<Option<bool>> {
+        if groups.is_empty() {
+            return Ok(Some(true));
+        }
+        match search_lsm_read::vector_filter_groups_native(self, index_name, groups).await? {
+            search_lsm_read::ActiveSearch::Ready(native) => return Ok(Some(native)),
+            search_lsm_read::ActiveSearch::Unavailable => return Ok(None),
+            search_lsm_read::ActiveSearch::NotActive => {}
+        }
+        let Some(selected) = self
+            .select_search_base(SearchLsmKind::Vector, index_name)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let desc = &self.manifest.manifest.ssts[selected.descriptor_index];
+        let Some(idx) = self.fetch_vector_search_index(desc).await? else {
+            return Ok(None);
+        };
+        if selected
+            .active_segment
+            .as_ref()
+            .is_some_and(|segment| !active_vector_base_matches(&idx, desc, segment))
+        {
+            return Ok(None);
+        }
+        Ok(Some(match idx {
+            VectorSearchIndex::Ranged(reader) => reader.supports_filter_groups(groups),
+            VectorSearchIndex::Legacy(graph) => graph.supports_filter_groups(groups),
+        }))
+    }
+
+    /// Whether every score the vector index `index_name` returns is the
+    /// exact full-precision score (the one a flat scan computes), so a
+    /// caller need not re-score its hits from the stored vectors. True for
+    /// a Search-LSM generation (a `NAMIVG05` base re-ranks with its stored
+    /// f32 rows, VG6 deltas score exactly) and for a `NAMIVG05` body served
+    /// alone, whatever the descriptor's `quantization` says (no builder
+    /// quantizes the returned scores); false for a legacy graph body and
+    /// whenever the index cannot be opened (the caller keeps re-scoring).
+    #[cfg(feature = "vector-index")]
+    pub async fn vector_scores_exact(&self, index_name: &str) -> Result<bool> {
+        if matches!(
+            select_search_read_plan(&self.manifest.manifest, SearchLsmKind::Vector, index_name),
+            SearchReadPlan::ActiveSegments { .. }
+        ) {
+            return Ok(true);
+        }
+        let Some(selected) = self
+            .select_search_base(SearchLsmKind::Vector, index_name)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let desc = &self.manifest.manifest.ssts[selected.descriptor_index];
+        Ok(matches!(
+            self.fetch_vector_search_index(desc).await?,
+            Some(VectorSearchIndex::Ranged(_))
+        ))
+    }
+
     /// Warm what a namespace's first queries would otherwise fetch one round
     /// trip at a time: the Parquet footers of up to
     /// [`PREFETCH_NODE_SST_LIMIT`] node SSTs (row-group indexes for id
@@ -10763,8 +11883,13 @@ impl<'mt> Snapshot<'mt> {
         let started = std::time::Instant::now();
         // Search indexes come first in a query's critical path, then node
         // hydration: warm all three concurrently.
+        // Node SST footers and node-record index pages: independent reads
+        // per SST, `NAMIDB_PREFETCH_NODE_FANOUT` (default 8) in flight like
+        // the edge readers below; 1 is the 3.5.4 one-at-a-time loop.
+        let node_fanout = crate::warm::node_prefetch_fanout();
         let node_ssts = async {
-            let mut node_ssts = 0usize;
+            use futures::StreamExt;
+            let mut opens: Vec<futures::future::BoxFuture<'_, Result<()>>> = Vec::new();
             for idx in self
                 .manifest
                 .index
@@ -10772,16 +11897,26 @@ impl<'mt> Snapshot<'mt> {
                 .into_iter()
                 .take(PREFETCH_NODE_SST_LIMIT)
             {
-                prefetch_check()?;
                 let desc = &self.manifest.manifest.ssts[idx];
-                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
-                self.node_sst_metadata(desc, &absolute).await?;
+                opens.push(Box::pin(async move {
+                    prefetch_check()?;
+                    let absolute =
+                        format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
+                    self.node_sst_metadata(desc, &absolute).await?;
+                    Ok(())
+                }));
+            }
+            let mut opened = futures::stream::iter(opens).buffer_unordered(node_fanout);
+            let mut node_ssts = 0usize;
+            while let Some(result) = opened.next().await {
+                result?;
                 node_ssts += 1;
             }
             Ok::<_, Error>(node_ssts)
         };
         let node_records = async {
-            let mut pages = 0usize;
+            use futures::StreamExt;
+            let mut reads: Vec<futures::future::BoxFuture<'_, Result<usize>>> = Vec::new();
             for idx in self
                 .manifest
                 .index
@@ -10789,7 +11924,6 @@ impl<'mt> Snapshot<'mt> {
                 .into_iter()
                 .take(PREFETCH_NODE_SST_LIMIT)
             {
-                prefetch_check()?;
                 let desc = &self.manifest.manifest.ssts[idx];
                 if !crate::manifest::node_locator_has_exact_records(desc) {
                     continue;
@@ -10801,15 +11935,23 @@ impl<'mt> Snapshot<'mt> {
                 else {
                     continue;
                 };
-                let absolute = format!(
-                    "{}/{}",
-                    self.paths.namespace_prefix().as_ref(),
-                    locator.path
-                );
-                let source = self
-                    .pinned_sidecar_source(&absolute, Some(locator.size_bytes))
-                    .await?;
-                pages += crate::sst::paged_index::prefetch_node_record_index(&source).await?;
+                reads.push(Box::pin(async move {
+                    prefetch_check()?;
+                    let absolute = format!(
+                        "{}/{}",
+                        self.paths.namespace_prefix().as_ref(),
+                        locator.path
+                    );
+                    let source = self
+                        .pinned_sidecar_source(&absolute, Some(locator.size_bytes))
+                        .await?;
+                    crate::sst::paged_index::prefetch_node_record_index(&source).await
+                }));
+            }
+            let mut read = futures::stream::iter(reads).buffer_unordered(node_fanout);
+            let mut pages = 0usize;
+            while let Some(result) = read.next().await {
+                pages += result?;
             }
             Ok::<_, Error>(pages)
         };
@@ -10856,18 +11998,106 @@ impl<'mt> Snapshot<'mt> {
             #[cfg(feature = "text-index")]
             &mut text_segments,
         );
-        let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts) =
-            futures::try_join!(node_ssts, node_records, search, edges)?;
+        // 3.6 c-cold: the paged sidecars a point lookup walks first.
+        let sidecar_descs: Vec<&SstDescriptor> = self
+            .manifest
+            .index
+            .node_descriptors()
+            .into_iter()
+            .take(PREFETCH_NODE_SST_LIMIT)
+            .map(|idx| &self.manifest.manifest.ssts[idx])
+            .collect();
+        // 3.6 gate 3 (FIELD2-8): their navigation (a HEAD and two or three
+        // reads per sidecar, hundreds of requests on a deep L0) ran here at
+        // full speed, beside the search and node metadata the first
+        // statements wait for, and doubled the requests of the first search
+        // after a start. It now runs at the start of phase 2, each tree
+        // waiting for running statements first.
+        // `NAMIDB_WARM_SIDECAR_NAV_DEFER=0` keeps it here.
+        let defer_sidecars = warm_sidecars::navigation_deferred();
+        let sidecars = async {
+            if defer_sidecars {
+                Ok(Vec::new())
+            } else {
+                self.prefetch_node_sidecar_navigation(&sidecar_descs).await
+            }
+        };
+        let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts, sidecars) =
+            futures::try_join!(node_ssts, node_records, search, edges, sidecars)?;
         let metadata_elapsed = started.elapsed();
-        #[cfg(feature = "vector-index")]
-        let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
-        #[cfg(not(feature = "vector-index"))]
-        let vector_code_bytes = 0;
-        #[cfg(feature = "text-index")]
-        let (text_meta_bytes, text_head_bytes) =
-            self.prefetch_text_metadata(&text_segments).await?;
-        #[cfg(not(feature = "text-index"))]
-        let (text_meta_bytes, text_head_bytes) = (0, 0);
+        // Phase 2, the bulk tiers (see `crate::warm`): by default four
+        // spans in flight with no waiting, as 3.5.5 (3.6 r3); with
+        // `NAMIDB_WARM_OPEN_YIELD=1` every span waits for running statements
+        // first (bounded per span), one span at a time.
+        let warm_before = crate::warm::stats();
+        let (vector_code_bytes, (text_meta_bytes, text_head_bytes)) =
+            crate::warm::open_bulk_scope(async {
+                // Full-text metadata first (`NAMIDB_WARM_TEXT_FIRST=1`,
+                // 3.6.0-rc3): every full-text statement reads it before its
+                // first posting, and it is far smaller than a vector base's
+                // codes, which delay it by the whole code warm-up.
+                #[cfg(feature = "text-index")]
+                let text_first = crate::cold_path::warm_text_first();
+                #[cfg(feature = "text-index")]
+                let early_text = if text_first {
+                    Some(self.prefetch_text_metadata(&text_segments).await?)
+                } else {
+                    None
+                };
+                // 3.6 r3 (ab2-01): by default the 3.5.5 order, vector codes
+                // then full-text metadata, then the 3.6 c-cold sidecar
+                // leaves. Text metadata and sidecar leaves first
+                // (`NAMIDB_WARM_TEXT_FIRST=1`, 3.6.0-rc3) held the codes
+                // back by ~190 MB on a large test store, so every vector search
+                // of the first 15-20 s after an open read its code blocks
+                // itself (95 MB, 2,348 requests for one cold filtered
+                // search), where 3.5.5 found them warmed.
+                #[cfg(feature = "text-index")]
+                let sidecars_early = text_first;
+                #[cfg(not(feature = "text-index"))]
+                let sidecars_early = false;
+                // The sidecar leaves always yield to statements (they run in
+                // `background_scope` even when the tiers above do not): no
+                // statement waits on them the way searches wait on codes and
+                // text metadata, and on that store their ~54 MB, fetched
+                // four spans at a time, competed with the first searches.
+                // Their deferred navigation (FIELD2-8) runs in the same scope
+                // just before them, each tree waiting for running statements.
+                let nav_descs = &sidecar_descs;
+                let sidecar_tier = |sidecars: Vec<_>| {
+                    crate::warm::background_scope(async move {
+                        let sidecars = if defer_sidecars {
+                            self.prefetch_node_sidecar_navigation(nav_descs).await?
+                        } else {
+                            sidecars
+                        };
+                        self.prefetch_node_sidecar_leaves(sidecars).await
+                    })
+                };
+                let sidecars = if sidecars_early {
+                    sidecar_tier(sidecars).await?;
+                    None
+                } else {
+                    Some(sidecars)
+                };
+                #[cfg(feature = "vector-index")]
+                let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
+                #[cfg(not(feature = "vector-index"))]
+                let vector_code_bytes = 0;
+                #[cfg(feature = "text-index")]
+                let text = match early_text {
+                    Some(text) => text,
+                    None => self.prefetch_text_metadata(&text_segments).await?,
+                };
+                #[cfg(not(feature = "text-index"))]
+                let text = (0, 0);
+                if let Some(sidecars) = sidecars {
+                    sidecar_tier(sidecars).await?;
+                }
+                Ok::<_, Error>((vector_code_bytes, text))
+            })
+            .await?;
+        let warm_after = crate::warm::stats();
         Ok(PrefetchSummary {
             node_ssts,
             edge_ssts,
@@ -10879,6 +12109,16 @@ impl<'mt> Snapshot<'mt> {
             text_head_bytes,
             elapsed: metadata_elapsed,
             total_elapsed: started.elapsed(),
+            // Process-wide counters: a concurrent warm-up of another
+            // namespace adds to these.
+            deferred_spans: warm_after
+                .spans_deferred
+                .saturating_sub(warm_before.spans_deferred),
+            deferred: std::time::Duration::from_micros(
+                warm_after
+                    .deferred_micros
+                    .saturating_sub(warm_before.deferred_micros),
+            ),
         })
     }
 
@@ -10915,8 +12155,10 @@ impl<'mt> Snapshot<'mt> {
     /// vector codes, so a new full-text query reads only its posting blocks
     /// and records, then the heads of their posting lists (see
     /// `TextV4Reader::prefetch_posting_heads`). Bounded to a quarter of the
-    /// range cache's RAM budget across all segments; a segment whose
-    /// metadata does not fit in what is left is skipped.
+    /// range cache's RAM budget across all segments; each segment warms its
+    /// dictionary, version table and document table in that order, each
+    /// when it fits what is left (see
+    /// `TextV4Reader::prefetch_read_metadata_partial`).
     /// `NAMIDB_TEXT_METADATA_PREFETCH=0` turns it off. Returns the metadata
     /// and head bytes loaded.
     #[cfg(feature = "text-index")]
@@ -10942,17 +12184,41 @@ impl<'mt> Snapshot<'mt> {
             .iter()
             .filter(|reader| seen.insert(Arc::as_ptr(reader) as usize))
             .collect::<Vec<_>>();
+        // `NAMIDB_TEXT_PREFETCH=legacy`: the 3.5.4 all-or-nothing metadata
+        // and block-at-a-time head walk over every segment.
+        let partial = crate::warm::text_prefetch_partial();
+        let mut dictionary_resident = Vec::with_capacity(segments.len());
         for reader in &segments {
             prefetch_check()?;
-            let bytes = reader.prefetch_read_metadata(remaining).await?;
+            let bytes = if partial {
+                let report = reader.prefetch_read_metadata_partial(remaining).await?;
+                dictionary_resident.push(report.dictionary_resident);
+                report.total()
+            } else {
+                dictionary_resident.push(true);
+                reader
+                    .prefetch_read_metadata_all_or_nothing(remaining)
+                    .await?
+            };
             remaining = remaining.saturating_sub(bytes);
             loaded = loaded.saturating_add(bytes);
         }
-        // Then the heads of the posting lists, with what is left.
+        // Then the heads of the posting lists, with what is left. A segment
+        // whose dictionary did not fit is skipped: walking it would read the
+        // whole dictionary from the store only to warm a few heads, and push
+        // other entries out of the cache.
         let mut heads = 0u64;
-        for reader in &segments {
+        for (reader, resident) in segments.iter().zip(dictionary_resident) {
             prefetch_check()?;
-            let bytes = reader.prefetch_posting_heads(remaining).await?;
+            let bytes = if !partial {
+                reader.prefetch_posting_heads_legacy(remaining).await?
+            } else if resident {
+                crate::warm::note_text_head_walk(true);
+                reader.prefetch_posting_heads(remaining).await?
+            } else {
+                crate::warm::note_text_head_walk(false);
+                0
+            };
             remaining = remaining.saturating_sub(bytes);
             heads = heads.saturating_add(bytes);
         }
@@ -11701,6 +12967,51 @@ impl<'mt> Snapshot<'mt> {
         Ok(Some(cell.install_text_changed(index_name, built)))
     }
 
+    /// Exact Search-LSM BM25 top `k` among `members` only (3.6 c-v2):
+    /// `members` are the sorted, distinct ids of every node the caller's
+    /// filter admits in this snapshot (unflushed writes included). Each
+    /// FT4 segment's postings are restricted to its documents of `members`,
+    /// so the answer is the filtered top-k with the same scores as the
+    /// unfiltered ranking (corpus statistics stay unfiltered), in one pass
+    /// and without hydrating a node. `None` when the index cannot serve the
+    /// query (another analyzer, an FT3 base, a legacy index, too many
+    /// unflushed documents); the caller keeps its own route.
+    #[cfg(feature = "text-index")]
+    pub async fn text_search_members(
+        &self,
+        index_name: &str,
+        label: &str,
+        query: &crate::text::TextQuery,
+        k: usize,
+        members: &[NodeId],
+    ) -> Result<Option<Vec<(NodeId, f64)>>> {
+        let members: Vec<[u8; 16]> = members.iter().map(|id| *id.0.as_bytes()).collect();
+        if members.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Ok(None);
+        }
+        let Some(fresh) = self
+            .text_freshness(index_name, label, query.analyzer, &[])
+            .await?
+        else {
+            crate::search_tiers::record_text_member_mask(false, members.len());
+            return Ok(None);
+        };
+        let outcome =
+            search_lsm_read::text_search_members(self, index_name, query, k, &members, &fresh)
+                .await?;
+        match outcome {
+            search_lsm_read::ActiveSearch::Ready(hits) => {
+                crate::search_tiers::record_text_member_mask(true, members.len());
+                Ok(Some(hits))
+            }
+            search_lsm_read::ActiveSearch::Unavailable
+            | search_lsm_read::ActiveSearch::NotActive => {
+                crate::search_tiers::record_text_member_mask(false, members.len());
+                Ok(None)
+            }
+        }
+    }
+
     /// Exact Search-LSM BM25 with native equality prefilters.
     ///
     /// Filter groups use OR within one property and AND across properties.
@@ -11982,9 +13293,7 @@ impl<'mt> Snapshot<'mt> {
                         descriptor.distinct_values, stats.index_entries
                     )));
                 }
-                if let Some(cache) = &self.property_index_cache {
-                    cache.record_equality_index_bytes_read(stats.bytes_read);
-                }
+                self.telemetry(|t| t.record_equality_index_bytes_read(stats.bytes_read));
                 Ok(Arc::new(found))
             }
         }
@@ -12016,9 +13325,7 @@ impl<'mt> Snapshot<'mt> {
             };
             match probed {
                 Ok((found, stats)) if stats.index_entries == descriptor.distinct_values => {
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_equality_index_bytes_read(stats.bytes_read);
-                    }
+                    self.telemetry(|t| t.record_equality_index_bytes_read(stats.bytes_read));
                     return Ok((
                         Arc::new(found),
                         (stats.matched_value_bytes / 16) as usize,
@@ -12093,9 +13400,7 @@ impl<'mt> Snapshot<'mt> {
             };
             match prefix {
                 Ok((map, stats)) if stats.index_entries == descriptor.distinct_values => {
-                    if let Some(cache) = &self.property_index_cache {
-                        cache.record_ordered_prefix_index_bytes_read(stats.bytes_read);
-                    }
+                    self.telemetry(|t| t.record_ordered_prefix_index_bytes_read(stats.bytes_read));
                     return Ok((Arc::new(map), stats.values_truncated));
                 }
                 Ok((_map, stats)) => {
@@ -12128,9 +13433,7 @@ impl<'mt> Snapshot<'mt> {
                     descriptor.distinct_values, stats.index_entries
                 )));
             }
-            if let Some(cache) = &self.property_index_cache {
-                cache.record_ordered_prefix_index_bytes_read(stats.bytes_read);
-            }
+            self.telemetry(|t| t.record_ordered_prefix_index_bytes_read(stats.bytes_read));
             return Ok((Arc::new(map), stats.values_truncated));
         }
         Ok((
@@ -12623,7 +13926,7 @@ impl<'mt> Snapshot<'mt> {
     /// Open one immutable UUID sidecar through the shared generation-pinned
     /// RAM/NVMe page source. The manifest size, when available, is part of the
     /// integrity envelope rather than merely a cache-accounting hint.
-    async fn pinned_sidecar_source(
+    pub(crate) async fn pinned_sidecar_source(
         &self,
         absolute: &str,
         expected_size: Option<u64>,
@@ -12728,6 +14031,10 @@ impl<'mt> Snapshot<'mt> {
         let path = Path::from(absolute);
         let res = self.store.get(&path).await?;
         let body = res.bytes().await?;
+        crate::range_cache::record_object_store_read(
+            crate::range_cache::ObjectReadKind::Body,
+            body.len(),
+        );
         if let Some(cache) = &self.cache {
             cache.insert(absolute.to_string(), body.clone());
         }
@@ -12940,7 +14247,7 @@ fn append_limited_node_batch(
     Ok(examined)
 }
 
-fn optional_accelerator_fallback(error: &Error) -> bool {
+pub(crate) fn optional_accelerator_fallback(error: &Error) -> bool {
     matches!(
         error,
         Error::ObjectStore(
@@ -13226,6 +14533,16 @@ impl EqualityNodePostingCursor {
 /// Pop the lowest NodeId across sorted posting cursors and advance every
 /// source currently pointing at it. Advancing all equal heads deduplicates
 /// stale versions across overlapping LSM levels without a `BTreeSet`.
+/// 3.6 gatefix2 (FIELD2-3): above this many posting cursors a multi-value
+/// equality lookup drains them into one sorted list instead of merging.
+const EQUALITY_MULTI_FLATTEN_CURSORS: usize = 8;
+
+/// `NAMIDB_EQUALITY_MULTI_FLATTEN=0` keeps the cursor merge of 3.6.0-rc2.
+fn equality_multi_flatten_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_EQUALITY_MULTI_FLATTEN"))
+}
+
 fn next_equality_candidate(cursors: &mut [EqualityNodePostingCursor]) -> Option<NodeId> {
     let next = cursors.iter().filter_map(|cursor| cursor.current()).min()?;
     for cursor in cursors {
@@ -13286,6 +14603,38 @@ impl OrderedStringPostingCursor {
 
     fn new_unique(map: Arc<UniquePropertySidecar>) -> Option<Self> {
         let key = map.keys().next()?.clone();
+        Some(Self {
+            source: OrderedStringPostingSource::Unique(map),
+            key,
+            posting: 0,
+            truncated: false,
+            last_advanced: None,
+        })
+    }
+
+    /// [`Self::new_equality`] positioned at the first key `>= lower`
+    /// (keyset pagination, 3.6).
+    fn new_equality_from(
+        map: Arc<EqualityPropertySidecar>,
+        truncated: bool,
+        lower: &str,
+    ) -> Option<Self> {
+        let key = map
+            .range(lower.to_string()..)
+            .find(|(_, ids)| !ids.is_empty())
+            .map(|(key, _)| key.clone())?;
+        Some(Self {
+            source: OrderedStringPostingSource::Equality(map),
+            key,
+            posting: 0,
+            truncated,
+            last_advanced: None,
+        })
+    }
+
+    /// [`Self::new_unique`] positioned at the first key `>= lower`.
+    fn new_unique_from(map: Arc<UniquePropertySidecar>, lower: &str) -> Option<Self> {
+        let key = map.range(lower.to_string()..).next()?.0.clone();
         Some(Self {
             source: OrderedStringPostingSource::Unique(map),
             key,
@@ -13526,6 +14875,68 @@ fn probe_is_numeric(value: &Value) -> bool {
     matches!(value, Value::I64(_) | Value::F64(_))
 }
 
+/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_TX_NUMERIC_PROBE=0` declines a numeric
+/// equality probe of a write transaction's overlay index (the caller scans
+/// the label), as 3.6.0-rc2 did.
+fn transactional_numeric_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_TX_NUMERIC_PROBE"))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_POINT_LOOKUP_BATCHED=0` resolves a
+/// cold `lookup_node` with the per-SST walk (3.6.0-rc2) instead of the
+/// batched lookup's locator and decoded row-group tiers.
+fn point_lookup_batched_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_POINT_LOOKUP_BATCHED"))
+}
+
+/// 3.6 gatefix2 (FIELD2-2): numeric lookups a concurrent-write fork answers
+/// with a label scan before it gives the fork up
+/// (`NAMIDB_TX_NUMERIC_FORK_SCANS`, default 16; `0` never gives up, as
+/// 3.6.0-rc2).
+fn transactional_numeric_fork_scans() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NAMIDB_TX_NUMERIC_FORK_SCANS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+    })
+}
+
+/// The typed keys a numeric probe value is Cypher-equal to, for an index
+/// that keys `I64` and `F64` apart (the transactional overlay): the value,
+/// its other numeric type when that is exact, and both float zeros. `None`
+/// when the set cannot be listed (NaN, or an integral float at or above
+/// 2^53, which many integers round to).
+fn numeric_probe_variants(value: &Value) -> Option<Vec<Value>> {
+    const MAX_EXACT_INTEGER_F64: f64 = 9_007_199_254_740_992.0; // 2^53
+    let mut out = match value {
+        Value::I64(n) => {
+            let f = *n as f64;
+            if f.abs() >= MAX_EXACT_INTEGER_F64 {
+                return None;
+            }
+            vec![Value::I64(*n), Value::F64(f)]
+        }
+        Value::F64(f) if f.is_nan() => return None,
+        Value::F64(f) if f.is_finite() && f.fract() == 0.0 => {
+            if f.abs() >= MAX_EXACT_INTEGER_F64 {
+                return None;
+            }
+            vec![Value::F64(*f), Value::I64(*f as i64)]
+        }
+        Value::F64(f) => vec![Value::F64(*f)],
+        _ => return None,
+    };
+    if out.iter().any(|v| matches!(v, Value::I64(0))) {
+        out.push(Value::F64(0.0));
+        out.push(Value::F64(-0.0));
+    }
+    Some(out)
+}
+
 /// Ids resolved per inner batch pass. Large enough that the batched
 /// row-group and locator reads keep their vectorised advantage, small
 /// enough that peak transient memory stays bounded regardless of fan-out.
@@ -13560,9 +14971,27 @@ const TRANSACTIONAL_SEED_MIN_VALUES: usize = 16;
 /// equality posting map. A rolling-upgrade manifest can contain both at once,
 /// so completeness must be decided per SST rather than by requiring one format
 /// across the complete generation.
+#[derive(Clone, Copy)]
 enum StringPropertySidecar<'a> {
     Unique(&'a UniquePropertyIndexDescriptor),
     Equality(&'a EqualityIndexDescriptor),
+}
+
+impl Snapshot<'_> {
+    /// Whether every node SST that can hold `label` carries a String sidecar
+    /// for `property`, so [`Self::batch_lookup_nodes_by_property`] answers by
+    /// point probes instead of a label scan (3.6 fw1).
+    pub(crate) fn has_string_sidecar_coverage(&self, label: &str, property: &str) -> bool {
+        self.manifest
+            .index
+            .node_descriptors()
+            .into_iter()
+            .filter(|idx| node_sst_can_contain_label(&self.manifest.manifest, *idx, label))
+            .all(|idx| {
+                string_property_sidecar(&self.manifest.manifest.ssts[idx], label, property)
+                    .is_some()
+            })
+    }
 }
 
 fn string_property_sidecar<'a>(
@@ -14661,6 +16090,10 @@ pub struct PrefetchSummary {
     pub elapsed: std::time::Duration,
     /// Including the vector code tier, which is read after the metadata.
     pub total_elapsed: std::time::Duration,
+    /// Bulk-tier spans that waited for running statements.
+    pub deferred_spans: u64,
+    /// Time those spans waited.
+    pub deferred: std::time::Duration,
 }
 
 /// Atomic publisher cell for the currently-active [`OwnedSnapshot`].
@@ -14681,6 +16114,24 @@ pub struct SnapshotCell {
     /// Key of this cell's search index state counts in
     /// [`crate::search_progress`].
     progress_id: u64,
+    // 3.6 c-replica
+    /// The published version, for waiters (a replication head long-poll).
+    version_tx: tokio::sync::watch::Sender<u64>,
+    /// Set by [`Self::reserve_for_follower`]: only a read-only follower
+    /// publishes here, every plain [`Self::store`] is refused.
+    follower_only: std::sync::atomic::AtomicBool,
+}
+
+// 3.6 c-replica
+/// Plain [`SnapshotCell::store`] calls refused because the cell belongs to a
+/// read-only follower (each would have published a copy that does not track
+/// the followed head).
+static FOLLOWER_CELL_STORES_REFUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// See [`FOLLOWER_CELL_STORES_REFUSED`].
+pub fn follower_cell_stores_refused() -> u64 {
+    FOLLOWER_CELL_STORES_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Drop for SnapshotCell {
@@ -14693,11 +16144,44 @@ impl SnapshotCell {
     pub fn new(snap: Arc<OwnedSnapshot>) -> Self {
         let progress_id = crate::search_progress::next_cell_id();
         crate::search_progress::record_cell(progress_id, &snap.manifest().manifest);
+        let version = snap.manifest_version();
         Self {
             inner: std::sync::Mutex::new(snap),
             registry: Arc::new(SnapshotRegistry::default()),
             progress_id,
+            version_tx: tokio::sync::watch::channel(version).0,
+            follower_only: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    // 3.6 c-replica
+    /// Reserve this cell for a read-only follower: from now on only
+    /// [`Self::store_from_follower`] publishes, and a plain [`Self::store`]
+    /// (a writer path that a replica must never reach) is refused and
+    /// counted, so nothing but the follower can replace the followed view.
+    pub fn reserve_for_follower(&self) {
+        self.follower_only
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Publish for the follower that reserved this cell.
+    pub fn store_from_follower(&self, snap: Arc<OwnedSnapshot>) {
+        self.publish(snap);
+    }
+
+    /// The published version, updated by every publish. Lets a waiter (a
+    /// replication head long-poll) sleep until a newer version exists.
+    pub fn subscribe_versions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.version_tx.subscribe()
+    }
+
+    fn publish(&self, snap: Arc<OwnedSnapshot>) {
+        crate::search_progress::record_cell(self.progress_id, &snap.manifest().manifest);
+        let version = snap.manifest_version();
+        let mut inner = self.inner.lock().expect("snapshot cell poisoned");
+        *inner = snap;
+        // Under the lock: concurrent publishes announce in publish order.
+        self.version_tx.send_replace(version);
     }
 
     /// Pick up the current snapshot, registering its version as live until
@@ -14722,8 +16206,20 @@ impl SnapshotCell {
     /// Publish a new snapshot. The previous Arc is dropped once
     /// every reader holding it lets go.
     pub fn store(&self, snap: Arc<OwnedSnapshot>) {
-        crate::search_progress::record_cell(self.progress_id, &snap.manifest().manifest);
-        *self.inner.lock().expect("snapshot cell poisoned") = snap;
+        // 3.6 c-replica: a follower's cell takes the follower's snapshots
+        // only.
+        if self
+            .follower_only
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            FOLLOWER_CELL_STORES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                version = snap.manifest_version(),
+                "refused to publish a snapshot into a read-only follower's cell"
+            );
+            return;
+        }
+        self.publish(snap);
     }
 
     /// Manifest version currently published. Cheap diagnostic for
@@ -14814,6 +16310,30 @@ mod tests {
         cache.insert("first".to_string(), 10_u64, 256);
         assert_eq!(cache.get(&"first".to_string()), Some(10));
         assert!(cache.used_bytes() <= 700);
+    }
+
+    /// 3.6 gate r3 (FIELD2-3): a full cache does not scan every entry per
+    /// insert. 45k inserts into a 10k-entry cache visited ~450M entries with
+    /// the per-victim scan; batch eviction keeps it a small multiple of the
+    /// inserts, and the most recently used entries survive.
+    #[test]
+    fn full_snapshot_byte_cache_evicts_in_batches() {
+        let mut cache = SnapshotByteCache::new(usize::MAX / 2, 10_000);
+        for i in 0..45_000_u64 {
+            cache.insert(format!("k{i}"), i, 300);
+            if i % 1000 == 0 {
+                assert_eq!(cache.get(&format!("k{i}")), Some(i));
+            }
+        }
+        assert!(cache.len() <= 10_000);
+        assert!(
+            cache.eviction_visits < 45_000 * 16,
+            "eviction visited {} entries",
+            cache.eviction_visits
+        );
+        assert_eq!(cache.get(&"k44999".to_string()), Some(44_999));
+        assert_eq!(cache.get(&"k44000".to_string()), Some(44_000));
+        assert_eq!(cache.get(&"k0".to_string()), None);
     }
 
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
@@ -15440,6 +16960,11 @@ mod tests {
             .expect("current flush builds the paged mirror");
         store.delete(&paged_path).await.unwrap();
         store.delete(&base_path).await.unwrap();
+        // The sidecars vanish (and are then corrupted) behind this process's
+        // back, as another process would see them: forget the bodies the
+        // flush just uploaded, which this process otherwise serves itself
+        // (3.6 fresh objects).
+        crate::fresh_objects::clear();
 
         let empty = Memtable::new();
         let view = empty.snapshot_view();
@@ -15839,10 +17364,20 @@ mod tests {
             "SKIP/LIMIT prefix should hydrate bounded candidates, got {}",
             cache.ordered_prefix_candidates_iterated()
         );
-        assert_eq!(
-            cache.ordered_prefix_candidates_iterated(),
+        // 3.6: a candidate is hydrated, proven light (label membership and
+        // no newer version) or remembered from an earlier widening pass, so
+        // the hydrated ones are at most the iterated ones (3.5.5 hydrated
+        // every candidate it iterated).
+        assert!(
             cache.ordered_prefix_confirmation_candidates()
+                + cache.ordered_prefix_light_confirmations()
+                <= cache.ordered_prefix_candidates_iterated(),
+            "hydrated {} + light {} must not exceed iterated {}",
+            cache.ordered_prefix_confirmation_candidates(),
+            cache.ordered_prefix_light_confirmations(),
+            cache.ordered_prefix_candidates_iterated()
         );
+        assert!(cache.ordered_prefix_confirmation_candidates() > 0);
         assert!(
             cache.ordered_prefix_index_bytes_read() > 0,
             "the ordered path must use range-readable sidecar prefixes"
@@ -19519,7 +21054,7 @@ mod tests {
                     .await
                     .unwrap();
                 let mut expected: Vec<u16> = (0..6000).step_by(300).collect();
-                expected.retain(|i| *i != 600 && !(*i == 900 && !disjoint));
+                expected.retain(|i| *i != 600 && (disjoint || *i != 900));
                 expected.push(601);
                 let mut expected: Vec<NodeId> = expected.into_iter().map(spread_node_id).collect();
                 expected.sort();
@@ -22603,6 +24138,24 @@ mod tests {
             property_cache.equality_lookup_calls() - lookup_calls,
             1,
             "one logical batch must count as one equality-index lookup"
+        );
+        // The flushed-only view of the same snapshot leaves the cache (and its
+        // memtable claimants) behind but still counts on the writer's
+        // counters, so read-route assertions see lookups made through it.
+        let persisted = snap.persisted_only();
+        let persisted_calls = property_cache.equality_lookup_calls();
+        let persisted_hits = persisted
+            .batch_lookup_nodes_by_property_any_label("key", &["shared".into()])
+            .await
+            .unwrap();
+        assert!(
+            persisted_hits[0].iter().all(|node| node.id != c),
+            "the flushed-only view must not see a memtable claimant"
+        );
+        assert_eq!(
+            property_cache.equality_lookup_calls() - persisted_calls,
+            1,
+            "a flushed-only lookup counts on the writer's lookup telemetry"
         );
         assert!(
             property_cache.get_global_at("key", generation).is_none(),

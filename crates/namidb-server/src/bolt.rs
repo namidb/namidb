@@ -13,12 +13,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use namidb_bolt::{
     AuthPolicy, Authenticator, Backend, BackendError, BoltError, DecodeAdmissionGuard,
-    MessageMemoryBudget, RunCancellation, RunOutcome, ServerInfo, Session, StatementType, Value,
-    DEFAULT_MESSAGE_MEMORY_BUDGET_BYTES, MESSAGE_MEMORY_BYTES_PER_WIRE_BYTE,
+    MessageMemoryBudget, RunCancellation, RunOutcome, ServerInfo, Session, StatementType, TxConfig,
+    Value, DEFAULT_MESSAGE_MEMORY_BUDGET_BYTES, MESSAGE_MEMORY_BYTES_PER_WIRE_BYTE,
 };
 use namidb_query::{
-    execute_with_limits, execute_write_staged_with_deadline, parse as cypher_parse,
-    plan as build_plan, ExecError, LowerError, Params, ParseError, Row, WriteOutcome,
+    execute_with_limits, execute_write_staged_reporting, parse as cypher_parse, plan as build_plan,
+    ExecError, LowerError, Params, ParseError, Row, WriteOutcome,
 };
 use namidb_storage::{PinnedSnapshot, WriterSession};
 use tokio::net::TcpListener;
@@ -113,6 +113,38 @@ enum TxState {
     Read { snapshot: PinnedSnapshot },
 }
 
+/// 3.6 c-bolt: an explicit transaction's state while one of its statements
+/// runs off the connection's task ([`crate::bolt_timeout::run_tx_statement`]).
+/// It is handed back to the transaction slot with [`TxHome::reclaim`]. If it
+/// never is (the statement's future was dropped), dropping it discards what
+/// the transaction staged, so the next unrelated commit cannot seal it, and
+/// then releases the writer.
+struct TxHome(Option<TxState>);
+
+impl TxHome {
+    fn new(tx: TxState) -> Self {
+        Self(Some(tx))
+    }
+
+    fn tx(&mut self) -> &mut TxState {
+        self.0
+            .as_mut()
+            .expect("transaction state is present until reclaimed")
+    }
+
+    fn reclaim(mut self) -> TxState {
+        self.0.take().expect("transaction state is reclaimed once")
+    }
+}
+
+impl Drop for TxHome {
+    fn drop(&mut self) {
+        if let Some(TxState::Write { writer, .. }) = self.0.as_mut() {
+            let _ = writer.discard_batch();
+        }
+    }
+}
+
 /// Adapter that drives Bolt `RUN` requests against the shared
 /// [`WriterSession`]. One is created per connection.
 pub struct ServerBackend {
@@ -129,6 +161,10 @@ pub struct ServerBackend {
     /// transaction, handed to the auto-commit RUN it decoded so the decode
     /// headroom wait and the RUN's own waits share one deadline.
     pending_admission: std::sync::Mutex<Option<crate::RequestAdmission>>,
+    /// 3.6 c-bolt: the open transaction's `tx_timeout` budget and when it
+    /// runs out. `None` without one (its statements then get the server's
+    /// per-statement timeouts) and outside a transaction.
+    tx_budget: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
 impl ServerBackend {
@@ -138,6 +174,48 @@ impl ServerBackend {
             tx: Mutex::new(None),
             principal,
             pending_admission: std::sync::Mutex::new(None),
+            tx_budget: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn tx_budget(&self) -> Option<(std::time::Instant, std::time::Duration)> {
+        *self
+            .tx_budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_tx_budget(&self, budget: Option<std::time::Duration>) {
+        *self
+            .tx_budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            budget.map(|budget| (std::time::Instant::now() + budget, budget));
+    }
+
+    /// The deadline and limit of a write statement inside the open
+    /// transaction: the transaction's `tx_timeout` when it has one, else the
+    /// server's write timeout from now.
+    fn tx_write_limits(&self) -> (Option<std::time::Instant>, std::time::Duration) {
+        match self.tx_budget() {
+            Some((deadline, budget)) => (Some(deadline), budget),
+            None => (self.state.write_deadline(), self.state.write_timeout),
+        }
+    }
+
+    /// The server's own Bolt statement timeouts.
+    fn server_timeouts(&self) -> crate::bolt_timeout::BoltTimeouts {
+        crate::bolt_timeout::BoltTimeouts::server(
+            self.state.write_timeout,
+            self.state.query_timeout,
+        )
+    }
+
+    /// [`Self::tx_write_limits`] for a read inside the open transaction.
+    fn tx_query_deadline(&self) -> Option<std::time::Instant> {
+        match self.tx_budget() {
+            Some((deadline, _)) => Some(deadline),
+            None => self.state.query_deadline(),
         }
     }
 
@@ -555,13 +633,113 @@ impl ServerBackend {
         }
     }
 
+    /// Bolt shape for `DROP CONSTRAINT` (3.6 fddl; mirrors
+    /// `run_drop_fulltext_index`).
+    async fn run_drop_constraint(
+        &self,
+        clause: &namidb_query::parser::ast::DropConstraintClause,
+        started: std::time::Instant,
+    ) -> RunObservation {
+        if let Some(err) = self.write_forbidden() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(err),
+            };
+        }
+        let (name, label, properties) = crate::drop_constraint::drop_target(clause);
+        let op = crate::authz::SchemaOp::DropConstraint {
+            name: name.as_deref(),
+            label: label.as_deref(),
+            properties: &properties,
+        };
+        if let Err(denied) = self
+            .state
+            .authz
+            .check_schema(&self.principal(), &self.state.namespace, op)
+            .await
+        {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Forbidden(denied.to_string())),
+            };
+        }
+        if let Some(reason) = self.state.writer_health.persistence_degraded_reason() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(persistence_degraded_error(&reason)),
+            };
+        }
+        let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let result = crate::drop_constraint::apply_drop_constraint(
+            &mut writer,
+            &self.state.snapshot,
+            name.as_deref(),
+            label.as_deref(),
+            &properties,
+            clause.if_exists,
+        )
+        .await;
+        if let Err(e) = &result {
+            crate::recovery::recover_writer_if_needed(
+                &mut writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                e,
+            )
+            .await;
+        }
+        drop(writer);
+        let elapsed = started.elapsed();
+        match result {
+            Ok(_) => RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed,
+                result: Ok(RunOutcome {
+                    fields: vec![],
+                    rows: vec![],
+                    statement_type: StatementType::Schema,
+                    counters: BTreeMap::new(),
+                    retained: None,
+                }),
+            },
+            Err(e) => {
+                let is_user = matches!(
+                    &e,
+                    namidb_storage::Error::Precondition(_) | namidb_storage::Error::Invariant(_)
+                );
+                let err = if is_user {
+                    BackendError::Semantic(e.to_string())
+                } else {
+                    map_storage_err(e)
+                };
+                RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed,
+                    result: Err(err),
+                }
+            }
+        }
+    }
+
     /// Bolt shape for `CREATE CONSTRAINT`/`CREATE INDEX` (always-on schema DDL).
+    #[allow(clippy::too_many_arguments)]
     async fn run_create_property_ddl(
         &self,
         name: Option<&str>,
         label: &str,
         properties: &[String],
         unique: bool,
+        relationship: bool,
         if_not_exists: bool,
         started: std::time::Instant,
     ) -> RunObservation {
@@ -602,7 +780,7 @@ impl ServerBackend {
         // The type of an undeclared property is looked up before the writer
         // lock is taken, so writes keep flowing meanwhile (see
         // `create_index_off_lock` on the HTTP path).
-        let hint = if unique || properties.len() != 1 {
+        let hint = if unique || relationship || properties.len() != 1 {
             None
         } else {
             let pinned = self.state.snapshot.load();
@@ -638,6 +816,16 @@ impl ServerBackend {
             Ok(version)
         } else if let Some(Err(e)) = hinted {
             Err(e)
+        } else if relationship {
+            crate::apply_create_relationship_index(
+                &mut writer,
+                &self.state.snapshot,
+                name,
+                label,
+                &properties[0],
+                if_not_exists,
+            )
+            .await
         } else if unique {
             crate::apply_create_constraint(
                 &mut writer,
@@ -727,6 +915,8 @@ impl ServerBackend {
         cypher: &str,
         params: Params,
         cancellation: &RunCancellation,
+        timeouts: crate::bolt_timeout::BoltTimeouts,
+        ticket: &std::sync::OnceLock<crate::replica_answer::ReadTicket>,
     ) -> RunObservation {
         let started = std::time::Instant::now();
         if cancellation.is_cancelled() {
@@ -747,6 +937,37 @@ impl ServerBackend {
                 };
             }
         };
+        // 3.6 c-replica: a read replica refuses schema DDL and batched write
+        // transactions before anything runs, and admits reads against its
+        // staleness bound.
+        if let Some(link) = &self.state.replica {
+            // 3.6 cf-replica (REP-8): writes by their clauses are refused
+            // before the staleness check too.
+            if crate::replica::refuses_before_plan(&parsed)
+                || (crate::replica::refuse_writes_early()
+                    && crate::replica::writes_syntactically(&parsed))
+            {
+                return RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed: started.elapsed(),
+                    result: Err(crate::replica::Refusal::NotPrimary.into_bolt()),
+                };
+            }
+            if let Err(refusal) = link.admit(None).await {
+                return RunObservation {
+                    kind: Some(QueryKind::Read),
+                    elapsed: started.elapsed(),
+                    result: Err(refusal.into_bolt()),
+                };
+            }
+            let _ = ticket.set(link.ticket());
+        }
+        // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch.
+        if let Some(prepared) = crate::in_transactions::prepare(&parsed, &params) {
+            return self
+                .run_in_transactions(prepared, &params, cancellation, started, timeouts)
+                .await;
+        }
         // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
         #[cfg(feature = "vector-index")]
         if let Some(cvi) = parsed.as_create_vector_index() {
@@ -780,10 +1001,15 @@ impl ServerBackend {
                     &c.label.name,
                     &properties,
                     true,
+                    false,
                     c.if_not_exists,
                     started,
                 )
                 .await;
+        }
+        // 3.6 fddl: `DROP CONSTRAINT`: schema DDL, intercept pre-plan.
+        if let Some(c) = parsed.as_drop_constraint() {
+            return self.run_drop_constraint(c, started).await;
         }
         if let Some(c) = parsed.as_create_index() {
             let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
@@ -793,6 +1019,7 @@ impl ServerBackend {
                     &c.label.name,
                     &properties,
                     false,
+                    c.relationship,
                     c.if_not_exists,
                     started,
                 )
@@ -879,6 +1106,14 @@ impl ServerBackend {
         }
 
         if plan.contains_write() {
+            // 3.6 c-replica: a read replica has no writer.
+            if self.state.replica.is_some() {
+                return RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed: started.elapsed(),
+                    result: Err(crate::replica::Refusal::NotPrimary.into_bolt()),
+                };
+            }
             // A read-only token may not write — reject before the writer lock.
             if let Some(err) = self.write_forbidden() {
                 return RunObservation {
@@ -898,7 +1133,8 @@ impl ServerBackend {
             // bounded so queued writes fail fast behind a stuck writer.
             // On success we refresh the snapshot cell so subsequent reads
             // see the just-committed records (RFC-021).
-            let writer_lock = self.state.lock_writer_for_write(WriterLockKind::Bolt);
+            // Owned (3.6 fw2): the apply below runs on a thread of its own.
+            let writer_lock = self.state.lock_writer_owned_for_write(WriterLockKind::Bolt);
             tokio::pin!(writer_lock);
             let writer = tokio::select! {
                 writer = &mut writer_lock => writer,
@@ -906,12 +1142,75 @@ impl ServerBackend {
                     return disconnected_observation(started, Some(QueryKind::Write));
                 }
             };
-            let Some(mut writer) = writer else {
+            let Some(writer) = writer else {
                 return RunObservation {
                     kind: Some(QueryKind::Write),
                     elapsed: started.elapsed(),
                     result: Err(writer_busy_error()),
                 };
+            };
+            // 3.6 r3-write: on its way to the group until it registers or
+            // fails.
+            let arrival = self.state.group_commit.as_ref().map(|group| group.arrive());
+
+            // 3.6 fmw: an eligible statement first executes against a fork
+            // of the writer without holding it (see `concurrent_write`); the
+            // writer is held again below either way. A disconnect raises the
+            // statement's cancel flag and waits for it, as for the apply.
+            let (prephase, params) = {
+                let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+                let prepare = namidb_storage::cancel::with_cancel_flag(
+                    Arc::clone(&flag),
+                    crate::concurrent_write::prepare(
+                        writer,
+                        plan.clone(),
+                        params,
+                        timeouts.write_deadline(),
+                        &self.state.snapshot,
+                        || self.state.memory.query_budget(),
+                        || self.state.lock_writer_owned_for_write(WriterLockKind::Bolt),
+                    ),
+                );
+                tokio::pin!(prepare);
+                tokio::select! {
+                    (prephase, _, params) = &mut prepare => (prephase, params),
+                    _ = cancellation.cancelled() => {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        // Nothing is staged before the writer applies it:
+                        // dropping the outcome releases any writer it holds.
+                        drop(prepare.await);
+                        return disconnected_observation(started, Some(QueryKind::Write));
+                    }
+                }
+            };
+            let (mut writer, prepared, budget, run_deadline) = match prephase {
+                crate::concurrent_write::Prephase::Locked {
+                    writer,
+                    prepared,
+                    budget,
+                    deadline,
+                } => (writer, prepared, budget, deadline),
+                crate::concurrent_write::Prephase::Busy => {
+                    return RunObservation {
+                        kind: Some(QueryKind::Write),
+                        elapsed: started.elapsed(),
+                        result: Err(writer_busy_error()),
+                    };
+                }
+                crate::concurrent_write::Prephase::Failed {
+                    error, progress, ..
+                } => {
+                    return RunObservation {
+                        kind: Some(QueryKind::Write),
+                        elapsed: started.elapsed(),
+                        result: Err(map_write_exec_err(
+                            error,
+                            Some(progress),
+                            timeouts.write,
+                            started.elapsed(),
+                        )),
+                    };
+                }
             };
 
             // Applying a write only mutates the in-memory pending batch, so it
@@ -924,6 +1223,27 @@ impl ServerBackend {
             // disconnect rolls back ONLY this request's staged rows —
             // `discard_batch` would take earlier group members' rows with it.
             let group = self.state.group_commit.clone();
+            // A group whose window has passed is committed now rather than
+            // after this statement (3.6 fw2: the committer queues behind
+            // statements for the lock).
+            let inline_started = std::time::Instant::now();
+            if let Some(group) = &group {
+                crate::statement::commit_group_if_due(
+                    group,
+                    &mut writer,
+                    &self.state.snapshot,
+                    &self.state.writer_health,
+                    &self.state.namespace,
+                )
+                .await;
+            }
+            // 3.6 r3-write (FIELD2-9): one deadline for every attempt of the
+            // statement; the inline group commit above is not its time.
+            let run_deadline = crate::concurrent_write::after_inline_commit(
+                run_deadline,
+                inline_started.elapsed(),
+                timeouts.write,
+            );
             let mark = group.as_ref().map(|_| writer.begin_staged_request());
             let discard_request = |writer: &mut namidb_storage::WriterSession| match mark {
                 Some(mark) => writer.rollback_staged_request(mark),
@@ -931,24 +1251,81 @@ impl ServerBackend {
                     writer.discard_batch();
                 }
             };
-            // Working-memory budget (#203), handed to the session with the
-            // returned rows so it lasts until they are pulled.
-            let budget = self.state.memory.query_budget();
+            // Working-memory budget (#203, from the optimistic phase above),
+            // handed to the session with the returned rows so it lasts until
+            // they are pulled.
+            // 3.6 fw2: the apply runs off the runtime workers, so a long
+            // statement cannot keep other connections (and `RETURN 1`) from
+            // being polled. It owns the writer while it runs and hands it
+            // back; a disconnect raises its cancel flag so it stops at its
+            // next cooperative check. 3.6 review (SRV-4): an object-store
+            // read in flight is not such a check, so after
+            // `NAMIDB_BOLT_CANCEL_GRACE_MS` the apply drops its staging
+            // future (the 3.5.5 behaviour, which `0` restores at once) and
+            // hands the writer back for the rollback below: a stalled read
+            // no longer keeps the writer pinned.
             let staged = {
-                let apply = namidb_query::with_query_memory(
-                    budget.clone(),
-                    execute_write_staged_with_deadline(
-                        &plan,
-                        &mut writer,
-                        &params,
-                        self.state.write_deadline(),
-                    ),
+                let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+                let abandon = {
+                    let cancellation = cancellation.clone();
+                    async move {
+                        cancellation.cancelled().await;
+                        let grace = crate::statement::bolt_cancel_grace();
+                        if !grace.is_zero() {
+                            tokio::time::sleep(grace).await;
+                        }
+                    }
+                };
+                let apply = namidb_storage::cancel::with_cancel_flag(
+                    Arc::clone(&flag),
+                    crate::statement::run_write_off_runtime({
+                        let budget = budget.clone();
+                        let plan = plan.clone();
+                        let deadline = run_deadline;
+                        async move {
+                            let stage = namidb_query::with_query_memory(
+                                budget,
+                                namidb_query::exec::concurrent::stage_write_prepared(
+                                    prepared,
+                                    &plan,
+                                    &mut writer,
+                                    &params,
+                                    deadline,
+                                ),
+                            );
+                            // Staging only mutates the in-memory pending
+                            // batch, so dropping it part-way is safe: the
+                            // caller rolls back this request's rows.
+                            let result = tokio::select! {
+                                biased;
+                                result = stage => Some(result),
+                                () = abandon => None,
+                            };
+                            (writer, result)
+                        }
+                    }),
                 );
                 tokio::pin!(apply);
-                tokio::select! {
-                    result = &mut apply => Some(result),
-                    _ = cancellation.cancelled() => None,
+                let (returned, result, left) = tokio::select! {
+                    (returned, result) = &mut apply => (returned, result, false),
+                    _ = cancellation.cancelled() => {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        let (returned, result) = apply.await;
+                        (returned, result, true)
+                    }
+                };
+                writer = returned;
+                if left {
+                    None
+                } else {
+                    result
                 }
+            };
+            // How far a failed statement got, for its timeout message.
+            let (staged, progress) = match staged {
+                Some(Err((error, progress))) => (Some(Err(error)), Some(progress)),
+                Some(Ok(outcome)) => (Some(Ok(outcome)), None),
+                None => (None, None),
             };
             let outcome = match staged {
                 Some(Ok(outcome)) => outcome,
@@ -966,7 +1343,12 @@ impl ServerBackend {
                     return RunObservation {
                         kind: Some(QueryKind::Write),
                         elapsed: started.elapsed(),
-                        result: Err(map_exec_err(error)),
+                        result: Err(map_write_exec_err(
+                            error,
+                            progress,
+                            timeouts.write,
+                            started.elapsed(),
+                        )),
                     };
                 }
                 None => {
@@ -990,10 +1372,19 @@ impl ServerBackend {
                 // non-cancellable commit tail.
                 writer.commit_staged_request();
                 let ack = group.register(&writer);
+                drop(arrival);
                 let stall = self.state.after_commit_backpressure(&writer);
+                crate::statement::commit_group_if_due(
+                    &group,
+                    &mut writer,
+                    &self.state.snapshot,
+                    &self.state.writer_health,
+                    &self.state.namespace,
+                )
+                .await;
                 drop(writer);
                 group.notify_committer();
-                let acked = crate::bounded_group_ack(ack, self.state.write_deadline()).await;
+                let acked = crate::bounded_group_ack(ack, timeouts.write_deadline()).await;
                 let elapsed = started.elapsed();
                 let result = match acked {
                     crate::GroupAck::Committed => {
@@ -1032,7 +1423,7 @@ impl ServerBackend {
             // The deadline re-arms for the commit tail; commit_batch aborts
             // at its determinate boundaries only.
             match namidb_storage::cancel::with_deadline(
-                self.state.write_deadline(),
+                timeouts.write_deadline(),
                 writer.commit_batch(),
             )
             .await
@@ -1139,7 +1530,7 @@ impl ServerBackend {
             let read = crate::isolate::run_read_isolated({
                 let plan = std::sync::Arc::clone(&plan);
                 let budget = budget.clone();
-                let deadline = request.query_deadline(self.state.query_timeout);
+                let deadline = request.query_deadline(timeouts.query);
                 let row_cap = self.state.query_row_cap();
                 let admission = std::sync::Arc::clone(&admission);
                 let hints = hints.clone();
@@ -1177,6 +1568,151 @@ impl ServerBackend {
         }
     }
 
+    /// 3.6 fcy: an auto-commit `CALL { … } IN TRANSACTIONS` statement (see
+    /// [`crate::in_transactions`]): the driving query once as a read, then
+    /// the body batch by batch through the shared write section.
+    async fn run_in_transactions(
+        &self,
+        prepared: Result<crate::in_transactions::Prepared, String>,
+        params: &Params,
+        cancellation: &RunCancellation,
+        started: std::time::Instant,
+        timeouts: crate::bolt_timeout::BoltTimeouts,
+    ) -> RunObservation {
+        use crate::in_transactions as itx;
+        let fail = |kind, error| RunObservation {
+            kind,
+            elapsed: started.elapsed(),
+            result: Err(error),
+        };
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(msg) => return fail(None, BackendError::Semantic(msg)),
+        };
+        let write = Some(QueryKind::Write);
+        if let Some(err) = self.write_forbidden() {
+            return fail(write, err);
+        }
+        if let Some(reason) = self.state.writer_health.persistence_degraded_reason() {
+            return fail(write, persistence_degraded_error(&reason));
+        }
+        let owned = self.state.snapshot.load();
+        let catalog = self.state.catalog_for(&owned.manifest().manifest);
+        let outer = match itx::outer_plan(&prepared, &catalog) {
+            Ok(plan) => plan,
+            Err(e) => return fail(None, BackendError::Semantic(e.message.clone())),
+        };
+        let (rows, _outer_budget) = match outer {
+            Some(plan) => {
+                if plan.contains_write() {
+                    return fail(
+                        None,
+                        BackendError::Semantic(
+                            "the clauses before CALL { … } IN TRANSACTIONS must not write; \
+                             move the writes into the subquery"
+                                .into(),
+                        ),
+                    );
+                }
+                if let Some(err) = self.authz_denied(&plan).await {
+                    return fail(None, err);
+                }
+                let read = itx::OuterRead {
+                    owned,
+                    gate: self.state.query_gate.as_ref(),
+                    memory: &self.state.memory,
+                    query_timeout: timeouts.query,
+                };
+                let outer_read = itx::read_outer(read, plan, params);
+                tokio::pin!(outer_read);
+                let result = tokio::select! {
+                    result = &mut outer_read => result,
+                    _ = cancellation.cancelled() => {
+                        return disconnected_observation(started, write);
+                    }
+                };
+                match result {
+                    Ok(read) => read,
+                    Err(itx::OuterError::Refused(crate::AdmissionRefused::Queue(gate))) => {
+                        return fail(
+                            write,
+                            BackendError::Storage(crate::admission_exhausted_message(gate)),
+                        )
+                    }
+                    Err(itx::OuterError::Refused(crate::AdmissionRefused::Memory(pressure))) => {
+                        return fail(write, memory_pressure_error(pressure))
+                    }
+                    Err(itx::OuterError::Exec(e)) => return fail(write, map_exec_err(e)),
+                }
+            }
+            None => (itx::single_empty_row(), None),
+        };
+        let driven = match itx::drive(&prepared, rows, &catalog) {
+            Ok(driven) => driven,
+            Err(msg) => return fail(None, BackendError::Semantic(msg)),
+        };
+        if let Some(err) = self.authz_denied(driven.batch_plan()).await {
+            return fail(None, err);
+        }
+        let batch_plan = driven.batch_plan().clone();
+        let state = &self.state;
+        let result = itx::run_batches(
+            &prepared,
+            driven,
+            params,
+            |plan, params| async move {
+                // The shared write section: lock, stage, commit (grouped or
+                // inline), recover; on its own task so a disconnect cannot
+                // cut a commit in flight.
+                let section = tokio::spawn(crate::run_write_section(
+                    state.clone(),
+                    plan,
+                    params,
+                    None,
+                    timeouts.write,
+                ));
+                match section.await {
+                    Ok(crate::WriteSection::Done { result, stall, .. }) => {
+                        if let Some(delay) = stall {
+                            tokio::time::sleep(delay).await;
+                        }
+                        result.map_err(|f| map_exec_err_ref(f.as_exec()))
+                    }
+                    Ok(crate::WriteSection::Busy) => Err(writer_busy_error()),
+                    Err(join_error) => Err(BackendError::Other(format!(
+                        "write section task failed: {join_error}"
+                    ))),
+                }
+            },
+            |_| {
+                if cancellation.is_cancelled() {
+                    Err("the client disconnected")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        match result {
+            Ok(totals) => RunObservation {
+                kind: write,
+                elapsed: started.elapsed(),
+                result: Ok(write_run_outcome(&batch_plan, totals.as_outcome())),
+            },
+            Err((totals, stop)) => {
+                let progress = format!(
+                    "CALL {{ … }} IN TRANSACTIONS stopped after {} committed batch(es) ({} rows)",
+                    totals.batches, totals.rows
+                );
+                let error = match stop {
+                    itx::Stop::Failed(e) => prefix_backend_error(e, &progress),
+                    itx::Stop::Stopped(why) => BackendError::Other(format!("{progress}: {why}")),
+                };
+                fail(write, error)
+            }
+        }
+    }
+
     /// In-transaction query: stage writes into the held transaction's writer
     /// (no commit) or read with the staged batch overlaid (RFC-026), timing the
     /// work for the metrics. Mirrors the auto-commit `run_query`.
@@ -1205,6 +1741,19 @@ impl ServerBackend {
                 };
             }
         };
+        // 3.6 fcy: batches commit on their own, which an explicit
+        // transaction cannot allow (Neo4j: implicit transactions only).
+        if parsed.has_call_in_transactions() {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Unsupported(
+                    "CALL { … } IN TRANSACTIONS can only run in an auto-commit (implicit) \
+                     transaction"
+                        .into(),
+                )),
+            };
+        }
         // DDL commits immediately and cannot be rolled back, so it is
         // rejected inside an explicit transaction (auto-commit only).
         #[cfg(feature = "vector-index")]
@@ -1244,6 +1793,15 @@ impl ServerBackend {
                 elapsed: started.elapsed(),
                 result: Err(BackendError::Unsupported(
                     "DROP INDEX cannot run inside a transaction".into(),
+                )),
+            };
+        }
+        if parsed.as_drop_constraint().is_some() {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Unsupported(
+                    "DROP CONSTRAINT cannot run inside a transaction".into(),
                 )),
             };
         }
@@ -1307,15 +1865,23 @@ impl ServerBackend {
                     return disconnected_observation(started, Some(QueryKind::Write));
                 }
             };
-            let (writer, tx_staged) = match slot.as_mut() {
-                Some(TxState::Write { writer, staged }) => (writer, staged),
+            match slot.as_ref() {
+                Some(TxState::Write { .. }) => {}
                 Some(TxState::Read { .. }) => {
+                    // 3.6 cf-replica (REP-5): on a read replica the write
+                    // belongs on the primary (a routing error drivers act
+                    // on), not to a read transaction.
+                    let result = if self.state.replica.is_some() {
+                        Err(crate::replica::Refusal::NotPrimary.into_bolt())
+                    } else {
+                        Err(BackendError::AccessMode(
+                            "writing in a read access mode transaction is not allowed".into(),
+                        ))
+                    };
                     return RunObservation {
                         kind: Some(QueryKind::Write),
                         elapsed: started.elapsed(),
-                        result: Err(BackendError::AccessMode(
-                            "writing in a read access mode transaction is not allowed".into(),
-                        )),
+                        result,
                     };
                 }
                 None => {
@@ -1328,37 +1894,95 @@ impl ServerBackend {
                         result: Err(BackendError::Other("no open transaction".into())),
                     };
                 }
-            };
+            }
             // Retained with the buffered rows, as on the auto-commit path.
             let budget = self.state.memory.query_budget();
+            let (deadline, limit) = self.tx_write_limits();
+            // 3.6 c-bolt: the apply runs off the connection's task, owning the
+            // transaction while it runs, so the connection keeps reading: a
+            // RESET or EOF raises the cancel flag at once and the apply stops
+            // at its next cooperative check (after the SRV-4 grace its
+            // staging is dropped). Inline, a CPU-bound apply kept the writer
+            // until it ended or hit its deadline.
+            let home = TxHome::new(slot.take().expect("checked above"));
+            let moves = crate::bolt_timeout::tx_statement_moves();
             let staged = {
-                let apply = namidb_query::with_query_memory(
-                    budget.clone(),
-                    execute_write_staged_with_deadline(
-                        &plan,
-                        writer,
-                        &params,
-                        self.state.write_deadline(),
-                    ),
+                let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+                let abandon = {
+                    let cancellation = cancellation.clone();
+                    async move {
+                        cancellation.cancelled().await;
+                        let grace = crate::statement::bolt_cancel_grace();
+                        if moves && !grace.is_zero() {
+                            tokio::time::sleep(grace).await;
+                        }
+                    }
+                };
+                let apply = namidb_storage::cancel::with_cancel_flag(
+                    Arc::clone(&flag),
+                    crate::bolt_timeout::run_tx_statement({
+                        let budget = budget.clone();
+                        let plan = plan.clone();
+                        async move {
+                            let mut home = home;
+                            let result = {
+                                let TxState::Write { writer, .. } = home.tx() else {
+                                    unreachable!("a write transaction was taken");
+                                };
+                                let stage = namidb_query::with_query_memory(
+                                    budget,
+                                    execute_write_staged_reporting(
+                                        &plan, writer, &params, deadline,
+                                    ),
+                                );
+                                // Staging only mutates the in-memory pending
+                                // batch, so dropping it part-way is safe: the
+                                // caller discards the batch.
+                                tokio::select! {
+                                    biased;
+                                    result = stage => Some(result),
+                                    () = abandon => None,
+                                }
+                            };
+                            (home, result)
+                        }
+                    }),
                 );
                 tokio::pin!(apply);
-                tokio::select! {
-                    result = &mut apply => Some(result),
-                    _ = cancellation.cancelled() => None,
+                let (home, result, left) = tokio::select! {
+                    (home, result) = &mut apply => (home, result, false),
+                    _ = cancellation.cancelled() => {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        let (home, result) = apply.await;
+                        (home, result, true)
+                    }
+                };
+                *slot = Some(home.reclaim());
+                if left {
+                    None
+                } else {
+                    result
                 }
+            };
+            let Some(TxState::Write {
+                writer,
+                staged: tx_staged,
+            }) = slot.as_mut()
+            else {
+                unreachable!("the write transaction was handed back");
             };
             let result = match staged {
                 Some(Ok(outcome)) => {
                     *tx_staged = true;
                     Ok(retain_budget(write_run_outcome(&plan, outcome), budget))
                 }
-                Some(Err(e)) => {
+                Some(Err((e, progress))) => {
                     // A failed statement aborts the transaction. Drop whatever
                     // it (or an earlier statement) staged so a stray COMMIT
                     // cannot seal a partial write; the session moves to FAILED
                     // and the client must ROLLBACK / RESET.
                     writer.discard_batch();
-                    Err(map_exec_err(e))
+                    Err(map_tx_write_exec_err(e, progress, limit, started.elapsed()))
                 }
                 None => {
                     writer.discard_batch();
@@ -1388,18 +2012,15 @@ impl ServerBackend {
                     return disconnected_observation(started, Some(QueryKind::Read));
                 }
             };
-            let tx = match slot.as_mut() {
-                Some(tx) => tx,
-                None => {
-                    // See the write branch: a no-open-transaction error is a
-                    // protocol-state error, not an executed query.
-                    return RunObservation {
-                        kind: None,
-                        elapsed: started.elapsed(),
-                        result: Err(BackendError::Other("no open transaction".into())),
-                    };
-                }
-            };
+            if slot.is_none() {
+                // See the write branch: a no-open-transaction error is a
+                // protocol-state error, not an executed query.
+                return RunObservation {
+                    kind: None,
+                    elapsed: started.elapsed(),
+                    result: Err(BackendError::Other("no open transaction".into())),
+                };
+            }
             let admission = tokio::select! {
                 admission = crate::acquire_read_admission_until(
                     &plan,
@@ -1422,35 +2043,68 @@ impl ServerBackend {
                     };
                 }
             };
-            let snap = match tx {
-                TxState::Write { writer, .. } => writer.overlay_snapshot(),
-                TxState::Read { snapshot } => snapshot.borrow(),
-            };
             // Working-memory budget (#203). The finished rows are handed to
             // the session and streamed record by record on PULL; the budget
             // goes with them, so its shared-pool reservation keeps counting
             // the rows until the client has pulled or discarded them.
             let budget = self.state.memory.query_budget();
-            // The statement borrows the transaction, so it cannot move to a
-            // thread of its own like an auto-commit read; it hands this
-            // worker's other tasks to the rest of the runtime instead, so a
-            // long in-transaction read does not stall other connections.
-            let read = crate::isolate::run_inline_unblocking(namidb_query::with_query_memory(
-                budget.clone(),
-                execute_with_limits(
-                    &plan,
-                    &snap,
-                    &params,
-                    self.state.query_deadline(),
-                    self.state.query_row_cap(),
-                ),
-            ));
+            // 3.6 c-bolt: the statement runs off the connection's task, owning
+            // the transaction while it runs (see the write branch), so a
+            // RESET or EOF stops it at once instead of after it ends.
+            // `run_tx_statement` falls back to inline (with the worker's
+            // other tasks handed to the rest of the runtime, as before) when
+            // it does not move the statement.
+            let home = TxHome::new(slot.take().expect("checked above"));
+            let moves = crate::bolt_timeout::tx_statement_moves();
+            let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
+            let read = namidb_storage::cancel::with_cancel_flag(
+                Arc::clone(&flag),
+                crate::bolt_timeout::run_tx_statement({
+                    let budget = budget.clone();
+                    let plan = plan.clone();
+                    let deadline = self.tx_query_deadline();
+                    let row_cap = self.state.query_row_cap();
+                    let cancellation = cancellation.clone();
+                    async move {
+                        let mut home = home;
+                        let rows = {
+                            let snap = match home.tx() {
+                                TxState::Write { writer, .. } => writer.overlay_snapshot(),
+                                TxState::Read { snapshot } => snapshot.borrow(),
+                            };
+                            let read = namidb_query::with_query_memory(
+                                budget,
+                                execute_with_limits(&plan, &snap, &params, deadline, row_cap),
+                            );
+                            let read = async move {
+                                if moves {
+                                    read.await
+                                } else {
+                                    crate::isolate::run_inline_unblocking(read).await
+                                }
+                            };
+                            tokio::select! {
+                                biased;
+                                rows = read => Some(rows),
+                                () = cancellation.cancelled() => None,
+                            }
+                        };
+                        (home, rows)
+                    }
+                }),
+            );
             tokio::pin!(read);
-            let rows = tokio::select! {
-                rows = &mut read => rows,
+            let (home, rows) = tokio::select! {
+                out = &mut read => out,
                 _ = cancellation.cancelled() => {
-                    return disconnected_observation(started, Some(QueryKind::Read));
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    read.await
                 }
+            };
+            *slot = Some(home.reclaim());
+            drop(slot);
+            let Some(rows) = rows.filter(|_| !cancellation.is_cancelled()) else {
+                return disconnected_observation(started, Some(QueryKind::Read));
             };
             let elapsed = started.elapsed();
             RunObservation {
@@ -1468,6 +2122,7 @@ impl ServerBackend {
         cypher: &str,
         params: Params,
         cancellation: RunCancellation,
+        timeouts: crate::bolt_timeout::BoltTimeouts,
     ) -> std::result::Result<RunOutcome, BackendError> {
         let admission_started = std::time::Instant::now();
         // An auto-commit RUN holds nothing yet, so it may wait in line for
@@ -1517,12 +2172,26 @@ impl ServerBackend {
             &self.state.namespace,
             cypher,
         );
-        let obs = namidb_storage::cancel::with_cancel_flag(
+        // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+        let ticket = std::sync::OnceLock::new();
+        let mut obs = namidb_storage::cancel::with_cancel_flag(
             registered.cancel_flag(),
-            request.scope(self.run_query(cypher, params, &cancellation)),
+            // 3.6 c-int2: boxed, so the RUN future (and every caller's
+            // frame that moves it) stays a pointer, not the whole statement
+            // state: the merged 3.6 statement path overflowed a 2 MiB stack.
+            request.scope(Box::pin(self.run_query(
+                cypher,
+                params,
+                &cancellation,
+                timeouts,
+                &ticket,
+            ))),
         )
         .await;
         drop(registered);
+        if let (Some(link), Some(ticket)) = (&self.state.replica, ticket.get()) {
+            obs.result = crate::replica_answer::answer_bolt(obs.result, link, ticket);
+        }
         self.state.metrics.observe_query(
             Protocol::Bolt,
             obs.kind,
@@ -1575,7 +2244,8 @@ impl ServerBackend {
         );
         let obs = namidb_storage::cancel::with_cancel_flag(
             registered.cancel_flag(),
-            self.run_query_in_tx(cypher, params, &cancellation),
+            // 3.6 c-int2: boxed, as the auto-commit RUN.
+            Box::pin(self.run_query_in_tx(cypher, params, &cancellation)),
         )
         .await;
         drop(registered);
@@ -1627,8 +2297,13 @@ impl Backend for ServerBackend {
         cypher: &str,
         params: Params,
     ) -> std::result::Result<RunOutcome, BackendError> {
-        self.run_observed(cypher, params, RunCancellation::new())
-            .await
+        self.run_observed(
+            cypher,
+            params,
+            RunCancellation::new(),
+            self.server_timeouts(),
+        )
+        .await
     }
 
     async fn run_with_cancellation(
@@ -1637,7 +2312,57 @@ impl Backend for ServerBackend {
         params: Params,
         cancellation: RunCancellation,
     ) -> std::result::Result<RunOutcome, BackendError> {
-        self.run_observed(cypher, params, cancellation).await
+        self.run_observed(cypher, params, cancellation, self.server_timeouts())
+            .await
+    }
+
+    // 3.6 c-bolt: the RUN's `tx_timeout`, clamped like HTTP `timeout_ms`.
+    async fn run_with_config(
+        &self,
+        _db: Option<&str>,
+        cypher: &str,
+        params: Params,
+        cancellation: RunCancellation,
+        config: &TxConfig,
+    ) -> std::result::Result<RunOutcome, BackendError> {
+        let timeouts = crate::bolt_timeout::BoltTimeouts::resolve(
+            config,
+            self.state.write_timeout,
+            self.state.query_timeout,
+        );
+        self.run_observed(cypher, params, cancellation, timeouts)
+            .await
+    }
+
+    // 3.6 c-bolt: a BEGIN `tx_timeout` below the per-statement timeout
+    // becomes the whole transaction's budget: its statements run under its
+    // deadline, COMMIT refuses once it has passed, and the session rolls back
+    // at it. A larger one grants no budget (3.5.5 limits; PCSB-2).
+    async fn begin_tx_with_config(
+        &self,
+        db: Option<&str>,
+        read_only: bool,
+        config: &TxConfig,
+    ) -> std::result::Result<Option<std::time::Duration>, BackendError> {
+        // 3.6 cf-replica (REP-5): a write BEGIN a replica serves as a read
+        // transaction is one, budget included (the read ceiling).
+        let read_only = read_only
+            || self
+                .state
+                .replica
+                .as_ref()
+                .is_some_and(|link| link.settings.write_begin_as_read);
+        self.begin_tx_on_mode(db, read_only).await?;
+        let budget = crate::bolt_timeout::tx_budget(
+            config,
+            read_only,
+            self.state.write_timeout,
+            self.state.query_timeout,
+        );
+        // From when the transaction opened (after any writer wait), as the
+        // session counts it.
+        self.set_tx_budget(budget);
+        Ok(budget)
     }
 
     async fn logoff(&self) {
@@ -1650,6 +2375,14 @@ impl Backend for ServerBackend {
     }
 
     async fn begin_tx(&self) -> std::result::Result<(), BackendError> {
+        // 3.6 c-replica: a write-mode transaction needs the writer, which a
+        // read replica does not have (unless told to serve it as a read).
+        if let Some(link) = &self.state.replica {
+            if link.settings.write_begin_as_read {
+                return self.begin_tx_on_mode(None, true).await;
+            }
+            return Err(crate::replica::Refusal::NotPrimary.into_bolt());
+        }
         let mut slot = self.tx.lock().await;
         if slot.is_some() {
             return Err(BackendError::Other("a transaction is already open".into()));
@@ -1722,6 +2455,13 @@ impl Backend for ServerBackend {
         if let Err(pressure) = self.state.memory.admit_query().await {
             return Err(memory_pressure_error(pressure));
         }
+        // 3.6 c-replica: the transaction reads one snapshot; it must be
+        // within the staleness bound when it is taken.
+        if let Some(link) = &self.state.replica {
+            if let Err(refusal) = link.admit(None).await {
+                return Err(refusal.into_bolt());
+            }
+        }
         *slot = Some(TxState::Read {
             snapshot: self.state.snapshot.load(),
         });
@@ -1751,6 +2491,23 @@ impl Backend for ServerBackend {
         let tx = slot
             .take()
             .ok_or_else(|| BackendError::Other("no open transaction".into()))?;
+        let budget = self.tx_budget();
+        self.set_tx_budget(None);
+        // 3.6 c-bolt: a transaction past its `tx_timeout` is over; nothing
+        // of it is committed (the session normally rolls it back first).
+        if let Some((deadline, budget)) = budget {
+            if std::time::Instant::now() >= deadline {
+                if let TxState::Write { mut writer, .. } = tx {
+                    writer.discard_batch();
+                }
+                crate::bolt_timeout::note_expired_at_commit();
+                return Err(BackendError::Timeout(format!(
+                    "the transaction exceeded its timeout of {} ms (tx_timeout) and was rolled \
+                     back; nothing it ran was committed",
+                    budget.as_millis()
+                )));
+            }
+        }
         // A read transaction has nothing to commit; dropping it unpins the
         // snapshot.
         let TxState::Write { mut writer, .. } = tx else {
@@ -1792,6 +2549,7 @@ impl Backend for ServerBackend {
 
     async fn rollback_tx(&self) -> std::result::Result<(), BackendError> {
         let mut slot = self.tx.lock().await;
+        self.set_tx_budget(None);
         if let Some(TxState::Write { mut writer, .. }) = slot.take() {
             // Always discard: a statement that failed before `staged` was set
             // can still have left mutations in the pending batch. Discarding
@@ -1802,10 +2560,68 @@ impl Backend for ServerBackend {
     }
 
     async fn current_bookmark(&self) -> Option<String> {
-        Some(format!(
-            "namidb:v{}",
-            self.state.snapshot.manifest_version()
+        Some(crate::version_token::bookmark_for(
+            &self.state.namespace,
+            self.state.snapshot.manifest_version(),
         ))
+    }
+
+    // 3.6 p2: read after the auto-commit statement returned, so at or
+    // above the version that made its writes durable (both commit paths
+    // publish the snapshot before they answer).
+    async fn auto_commit_bookmark(&self, _db: Option<&str>) -> Option<String> {
+        crate::version_token::auto_commit_bookmark_for(
+            &self.state.namespace,
+            self.state.snapshot.manifest_version(),
+        )
+    }
+
+    // 3.6 p2: a primary is always at its own head, so nothing waits.
+    async fn await_version(
+        &self,
+        _db: Option<&str>,
+        bookmarks: &[namidb_bolt::Bookmark],
+    ) -> std::result::Result<(), BackendError> {
+        // 3.6 c-replica: a replica waits (bounded) for the bookmarked
+        // version.
+        if let Some(link) = &self.state.replica {
+            return link
+                .admit_bookmarks(bookmarks)
+                .await
+                .map_err(crate::replica::Refusal::into_bolt);
+        }
+        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        crate::version_token::await_bookmarks(
+            &self.state.namespace,
+            bookmarks,
+            &self.state.snapshot,
+        )
+        .await;
+        Ok(())
+    }
+
+    // 3.6 cf-replica (REP-8)
+    async fn refuse_before_bookmark_wait(
+        &self,
+        _db: Option<&str>,
+        read_only: bool,
+        cypher: Option<&str>,
+    ) -> Option<BackendError> {
+        let link = self.state.replica.as_ref()?;
+        if !crate::replica::refuse_writes_early() {
+            return None;
+        }
+        let writes = match cypher {
+            Some(cypher) => crate::replica::refuses_statement_early(cypher),
+            None => !read_only && !link.settings.write_begin_as_read,
+        };
+        writes.then(|| crate::replica::Refusal::NotPrimary.into_bolt())
+    }
+
+    // 3.6 cf-replica (REP-4)
+    fn route_writers(&self) -> Option<Vec<String>> {
+        let link = self.state.replica.as_ref()?;
+        crate::replica::route_writers(&link.settings)
     }
 }
 
@@ -1908,8 +2724,66 @@ fn map_lower_err(e: LowerError) -> BackendError {
     }
 }
 
+/// `e` with `prefix` in front of its message, same error class (3.6 fcy).
+fn prefix_backend_error(e: BackendError, prefix: &str) -> BackendError {
+    let p = |m: String| format!("{prefix}: {m}");
+    match e {
+        BackendError::Syntax(m) => BackendError::Syntax(p(m)),
+        BackendError::Semantic(m) => BackendError::Semantic(p(m)),
+        BackendError::Unsupported(m) => BackendError::Unsupported(p(m)),
+        BackendError::Eval(m) => BackendError::Eval(p(m)),
+        BackendError::Storage(m) => BackendError::Storage(p(m)),
+        BackendError::Constraint(m) => BackendError::Constraint(p(m)),
+        BackendError::Forbidden(m) => BackendError::Forbidden(p(m)),
+        BackendError::AccessMode(m) => BackendError::AccessMode(p(m)),
+        BackendError::Timeout(m) => BackendError::Timeout(p(m)),
+        BackendError::ResourceLimit(m) => BackendError::ResourceLimit(p(m)),
+        BackendError::Cancelled(m) => BackendError::Cancelled(p(m)),
+        BackendError::Other(m) => BackendError::Other(p(m)),
+        #[allow(unreachable_patterns)]
+        other => other,
+    }
+}
+
 fn map_exec_err(e: ExecError) -> BackendError {
     map_exec_err_ref(&e)
+}
+
+/// [`map_exec_err`] for an auto-commit write that stopped: a timeout says
+/// how far the statement got and that none of it was committed (3.6 fw2),
+/// with its limit and how long it ran, as the HTTP 504 does (3.6 c-bolt).
+fn map_write_exec_err(
+    e: ExecError,
+    progress: Option<namidb_query::WriteProgress>,
+    limit: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> BackendError {
+    match (&e, progress) {
+        (ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout), Some(p)) => {
+            BackendError::Timeout(crate::bolt_timeout::write_timeout_message(
+                &p, limit, elapsed, false,
+            ))
+        }
+        _ => map_exec_err(e),
+    }
+}
+
+/// [`map_write_exec_err`] for a write statement inside an explicit
+/// transaction (3.6 c-bolt): the transaction is rolled back with it.
+fn map_tx_write_exec_err(
+    e: ExecError,
+    progress: namidb_query::WriteProgress,
+    limit: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> BackendError {
+    match &e {
+        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout) => {
+            BackendError::Timeout(crate::bolt_timeout::write_timeout_message(
+                &progress, limit, elapsed, true,
+            ))
+        }
+        _ => map_exec_err(e),
+    }
 }
 
 /// [`map_exec_err`] over a borrowed error — group commit hands every waiter
@@ -2035,6 +2909,9 @@ pub struct MultiTenantBackend {
     principal: Arc<std::sync::Mutex<Option<Principal>>>,
     credentials: Arc<std::sync::Mutex<Option<String>>>,
     tx_delegate: Mutex<Option<Arc<ServerBackend>>>,
+    /// Bookmark of the last auto-commit write, taken by
+    /// `auto_commit_bookmark` (the per-statement delegate is gone by then).
+    last_write_bookmark: std::sync::Mutex<Option<String>>,
 }
 
 impl MultiTenantBackend {
@@ -2048,6 +2925,7 @@ impl MultiTenantBackend {
             principal,
             credentials,
             tx_delegate: Mutex::new(None),
+            last_write_bookmark: std::sync::Mutex::new(None),
         }
     }
 
@@ -2143,10 +3021,88 @@ impl Backend for MultiTenantBackend {
         params: Params,
         cancellation: RunCancellation,
     ) -> std::result::Result<RunOutcome, BackendError> {
-        self.delegate_for(db)
-            .await?
-            .run_with_cancellation(cypher, params, cancellation)
+        self.run_with_config(db, cypher, params, cancellation, &TxConfig::default())
             .await
+    }
+
+    // 3.6 c-bolt: the delegate resolves the RUN's `tx_timeout` against its
+    // namespace's timeouts.
+    async fn run_with_config(
+        &self,
+        db: Option<&str>,
+        cypher: &str,
+        params: Params,
+        cancellation: RunCancellation,
+        config: &TxConfig,
+    ) -> std::result::Result<RunOutcome, BackendError> {
+        let delegate = self.delegate_for(db).await?;
+        let outcome = delegate
+            .run_with_config(None, cypher, params, cancellation, config)
+            .await?;
+        let bookmark = if outcome.statement_type != StatementType::Read {
+            delegate.auto_commit_bookmark(None).await
+        } else {
+            None
+        };
+        *self
+            .last_write_bookmark
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = bookmark;
+        Ok(outcome)
+    }
+
+    async fn auto_commit_bookmark(&self, _db: Option<&str>) -> Option<String> {
+        self.last_write_bookmark
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    async fn await_version(
+        &self,
+        db: Option<&str>,
+        bookmarks: &[namidb_bolt::Bookmark],
+    ) -> std::result::Result<(), BackendError> {
+        // 3.6 c-replica: a replica waits in the namespace's delegate.
+        if self.shared.registry.replica_settings().is_some() {
+            let delegate = self.delegate_for(db).await?;
+            return delegate.await_version(None, bookmarks).await;
+        }
+        // A primary never waits; the namespace is not opened just to count.
+        let namespace = db.unwrap_or(self.shared.default_namespace.as_str());
+        // 3.6 c-write (SRV-8): bookmarks naming this namespace open it (the
+        // statement that follows would) so a pending claim is waited for.
+        if namidb_bolt::Bookmark::min_version_for(bookmarks, namespace).is_some() {
+            if let Ok(delegate) = self.delegate_for(db).await {
+                return delegate.await_version(db, bookmarks).await;
+            }
+        }
+        crate::version_token::observe_bookmarks(namespace, bookmarks, None);
+        Ok(())
+    }
+
+    // 3.6 cf-replica (REP-8): every namespace of a replica process follows
+    // the same settings; no namespace is opened to refuse.
+    async fn refuse_before_bookmark_wait(
+        &self,
+        _db: Option<&str>,
+        read_only: bool,
+        cypher: Option<&str>,
+    ) -> Option<BackendError> {
+        let settings = self.shared.registry.replica_settings()?;
+        if !crate::replica::refuse_writes_early() {
+            return None;
+        }
+        let writes = match cypher {
+            Some(cypher) => crate::replica::refuses_statement_early(cypher),
+            None => !read_only && !settings.write_begin_as_read,
+        };
+        writes.then(|| crate::replica::Refusal::NotPrimary.into_bolt())
+    }
+
+    // 3.6 cf-replica (REP-4)
+    fn route_writers(&self) -> Option<Vec<String>> {
+        crate::replica::route_writers(self.shared.registry.replica_settings()?)
     }
 
     async fn begin_tx(&self) -> std::result::Result<(), BackendError> {
@@ -2162,10 +3118,24 @@ impl Backend for MultiTenantBackend {
         db: Option<&str>,
         read_only: bool,
     ) -> std::result::Result<(), BackendError> {
+        self.begin_tx_with_config(db, read_only, &TxConfig::default())
+            .await
+            .map(|_| ())
+    }
+
+    // 3.6 c-bolt: the pinned delegate holds the transaction's budget.
+    async fn begin_tx_with_config(
+        &self,
+        db: Option<&str>,
+        read_only: bool,
+        config: &TxConfig,
+    ) -> std::result::Result<Option<std::time::Duration>, BackendError> {
         let delegate = self.delegate_for(db).await?;
-        delegate.begin_tx_on_mode(None, read_only).await?;
+        let budget = delegate
+            .begin_tx_with_config(None, read_only, config)
+            .await?;
         *self.tx_delegate.lock().await = Some(delegate);
-        Ok(())
+        Ok(budget)
     }
 
     async fn run_in_tx(
@@ -3002,6 +3972,8 @@ mod tests {
                 Arc::new(std::sync::Mutex::new(None)),
             ));
             let tx = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+            // The committer's window stays open until the ACK is checked.
+            let window = crate::tests::hold_group_window(&state);
 
             let write = {
                 let grouped = Arc::clone(&grouped);
@@ -3025,6 +3997,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("commit={commit}: grouped write not ACKed in 3 s"))
                 .unwrap()
                 .unwrap_or_else(|e| panic!("commit={commit}: {e:?}"));
+            drop(window);
             assert_eq!(bolt_count(&tx, "G").await, 1, "commit={commit}");
             assert_eq!(
                 bolt_count(&tx, "T").await,
@@ -3576,6 +4549,9 @@ mod tests {
         );
 
         cancellation.cancel();
+        // 3.6 review (SRV-4): the blocked object-store read is never
+        // released here. After the grace period the apply drops it (3.5.5
+        // behaviour) and the writer comes back for the rollback.
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
             .expect("cancelled RUN kept the writer pinned")
@@ -3631,6 +4607,127 @@ mod tests {
             backend.principal().subject,
             Principal::anonymous_rw().subject,
             "logoff must clear the per-connection principal"
+        );
+    }
+
+    /// 3.6 p2: an auto-commit write's bookmark names the namespace and a
+    /// version at or above the one that made the write durable; COMMIT's
+    /// bookmark uses the same form; sent bookmarks never block a primary.
+    #[tokio::test]
+    async fn auto_commit_write_bookmark_names_the_namespace_and_its_version() {
+        let (store, paths) = namidb_storage::parse_uri("memory://bolt-bookmarks").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let state = AppState::new(writer, None, "bookmarks".into());
+        let backend = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+        let before = state.snapshot.manifest_version();
+        let outcome = backend
+            .run("CREATE (:A {v: 1})", Params::new())
+            .await
+            .unwrap();
+        assert_ne!(outcome.statement_type, StatementType::Read);
+        let after = state.snapshot.manifest_version();
+        assert!(after > before, "the write committed a new version");
+        let bookmark = backend.auto_commit_bookmark(None).await.unwrap();
+        assert_eq!(bookmark, format!("namidb:bookmarks:v{after}"));
+        let parsed = namidb_bolt::Bookmark::parse(&bookmark).unwrap();
+        assert_eq!(parsed.version, after);
+        // A bookmark from the future (another namespace incarnation) is
+        // counted, not waited on.
+        backend
+            .await_version(
+                None,
+                &[namidb_bolt::Bookmark {
+                    namespace: None,
+                    version: after + 100,
+                }],
+            )
+            .await
+            .unwrap();
+        backend.begin_tx().await.unwrap();
+        backend
+            .run_in_tx("CREATE (:A {v: 2})", Params::new())
+            .await
+            .unwrap();
+        backend.commit_tx().await.unwrap();
+        let committed = state.snapshot.manifest_version();
+        assert!(committed > after);
+        assert_eq!(
+            backend.current_bookmark().await.unwrap(),
+            format!("namidb:bookmarks:v{committed}")
+        );
+    }
+
+    /// 3.6 review (SRV-5): a Bolt statement on a multi-tenant view keeps
+    /// the view (and its writer handle) after the registry retired that
+    /// incarnation. Its next writer acquisition (an auto-commit write, or
+    /// the next batch of `CALL { … } IN TRANSACTIONS`) must be refused,
+    /// never write, commit or recover through the evicted incarnation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn view_of_retired_incarnation_refuses_writes() {
+        let (store, _) = namidb_storage::parse_uri("memory://bolt-retired-view").unwrap();
+        let metrics = crate::Metrics::new(env!("CARGO_PKG_VERSION"), std::time::Duration::ZERO);
+        let registry = Arc::new(crate::registry::NamespaceRegistry::new(
+            store,
+            String::new(),
+            0,
+            std::time::Duration::from_secs(3600),
+            metrics.clone(),
+            crate::registry::MaintenanceConfig::default(),
+        ));
+        let shared = crate::SharedAppState::new_with_memory(
+            Arc::clone(&registry),
+            Arc::new(crate::AuthConfig::open()),
+            metrics,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            0,
+            0,
+            std::time::Duration::ZERO,
+            0,
+            0,
+            Arc::new(crate::memory::MemoryGovernor::new(0)),
+            std::time::Duration::ZERO,
+            "default".to_string(),
+        );
+        let ns = registry.get_or_open("acme").await.expect("open acme");
+        let view = crate::AppState::for_namespace(&shared, &ns);
+        let backend = ServerBackend::new(view.clone(), Arc::new(std::sync::Mutex::new(None)));
+        backend
+            .run("CREATE (:Before {k: 1})", Params::new())
+            .await
+            .expect("a live incarnation writes");
+        let before = ns.snapshot.load().manifest().manifest.version;
+
+        ns.mark_retired();
+        assert!(view
+            .lock_writer_owned_for_write(WriterLockKind::Bolt)
+            .await
+            .is_none());
+        assert!(view
+            .lock_writer_for_write(WriterLockKind::Http)
+            .await
+            .is_none());
+        let write = backend.run("CREATE (:After {k: 2})", Params::new()).await;
+        assert!(write.is_err(), "retired view wrote: {write:?}");
+        let batched = backend
+            .run(
+                "UNWIND range(1, 10) AS i CALL { WITH i CREATE (:A {i: i}) } \
+                 IN TRANSACTIONS OF 2 ROWS",
+                Params::new(),
+            )
+            .await;
+        assert!(batched.is_err(), "retired view ran a batch: {batched:?}");
+        assert_eq!(
+            ns.snapshot.load().manifest().manifest.version,
+            before,
+            "nothing may commit through a retired incarnation"
+        );
+        assert_eq!(
+            ns.writer.lock().await.pending_len(),
+            0,
+            "nothing may be staged on a retired incarnation"
         );
     }
 }

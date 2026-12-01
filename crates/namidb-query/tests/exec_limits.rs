@@ -18,6 +18,7 @@ use namidb_storage::{
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
+use namidb_query::exec::plan_limits::{self, Switch};
 use namidb_query::{execute_with_limits, lower, parse, ExecError, Params};
 
 fn store() -> Arc<dyn ObjectStore> {
@@ -135,9 +136,24 @@ async fn row_cap_on_unlabelled_scan_reads_one_past_the_cap() {
     let (writer, cache) = seed_chain("limits-rowcap-unlabelled", true).await;
     let snap = writer.snapshot();
     let plan = lower(&parse("MATCH (n) RETURN n").unwrap()).unwrap();
+
+    // 3.6 c-plan: the flushed store knows its exact node count, so the
+    // result provably exceeds the cap and the read is refused before it
+    // scans anything (NAMIDB_EARLY_ROW_CAP).
+    let refused = plan_limits::counters().early_row_cap_refused;
     let err = execute_with_limits(&plan, &snap, &Params::new(), None, Some(2))
         .await
         .expect_err("an unlabelled scan over the row cap must abort");
+    assert!(matches!(err, ExecError::RowCap(2)), "got {err:?}");
+    assert!(plan_limits::counters().early_row_cap_refused > refused);
+    assert_eq!(cache.limited_node_scan_fallbacks(), 0);
+    assert_eq!(cache.limited_node_scan_output_rows(), 0);
+
+    // With the early refusal off, the scan still stops one row past the cap.
+    plan_limits::set_for_tests(Some(&[Switch::EarlyRowCap]));
+    let err = execute_with_limits(&plan, &snap, &Params::new(), None, Some(2)).await;
+    plan_limits::set_for_tests(None);
+    let err = err.expect_err("an unlabelled scan over the row cap must abort");
     assert!(matches!(err, ExecError::RowCap(2)), "got {err:?}");
     assert_eq!(cache.limited_node_scan_fallbacks(), 0);
     assert_eq!(cache.limited_node_scan_output_rows(), 3);

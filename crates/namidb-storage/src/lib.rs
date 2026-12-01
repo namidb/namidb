@@ -12,11 +12,6 @@
 
 #![warn(rust_2018_idioms)]
 #![deny(missing_debug_implementations)]
-// MSRV 1.91 enables this lint. The fixed-size `chunks_exact` loops decode
-// on-disk little-endian words; rewriting them to `as_chunks` is left for a
-// release that is not a patch.
-// TODO(3.6): move the decode loops to `as_chunks` and drop this allow.
-#![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod adjacency;
 pub mod background;
@@ -24,18 +19,29 @@ pub mod backup;
 pub mod cache;
 pub mod cache_budget;
 pub mod cancel;
+pub mod cold_path; // 3.6 fcold
 pub mod compact;
+// 3.6 fmw
+pub mod concurrent;
+pub mod deferred_counters; // 3.6 c-write
 pub mod error;
 pub mod fence;
 pub mod flush;
+// 3.6 p2
+pub mod follower;
 pub mod format;
+pub mod fresh_objects; // 3.6 r4-uniq
 pub mod ingest;
 pub mod janitor;
+pub mod load;
 pub mod local;
 pub mod manifest;
 pub mod mem_estimate;
 pub mod memtable;
+pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
+pub mod parallel_edges;
+pub mod parallel_meta; // 3.6 c-edges
 pub mod parquet_loader;
 pub mod paths;
 pub mod pin;
@@ -44,6 +50,9 @@ pub mod range_cache;
 pub mod read;
 pub mod reader;
 pub mod recovery;
+pub mod rel_index;
+pub mod replica_liveness; // 3.6 gate r3 (v3-F2)
+pub mod replica_store; // 3.6 c-replica
 pub mod restore_point;
 pub mod route_telemetry;
 pub mod search_freshness;
@@ -51,8 +60,11 @@ pub mod search_lsm;
 pub(crate) mod search_lsm_flush;
 pub mod search_progress;
 pub mod search_workspace;
+pub mod sidecar_fanout;
 pub(crate) mod spooled_object;
 pub mod sst;
+pub mod store_keepalive; // 3.6 fcold
+pub mod store_limit;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text;
@@ -64,6 +76,33 @@ pub mod uri;
 #[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
 pub(crate) mod vector_tail;
 pub mod wal;
+// 3.6 p
+pub mod warm;
+// 3.6 t1
+pub mod search_query_telemetry;
+// 3.6 r
+pub mod row_route;
+// 3.6 v1
+#[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
+pub mod vector_telemetry;
+// 3.6 c-v2
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "text-index")),
+    allow(dead_code)
+)]
+pub mod search_tiers;
+// 3.6 t2
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "text-index")),
+    allow(dead_code)
+)]
+pub mod search_build;
+// 3.6 gate 3 (C2)
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "text-index")),
+    allow(dead_code)
+)]
+pub mod search_build_split;
 
 pub use adjacency::{
     adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,
@@ -95,11 +134,43 @@ pub use format::{
     inspect_storage_format, FormatInspection, FormatUpgrade, NodeSstLayout, StorageFormat,
     LEGACY_STORAGE_FORMAT_VERSION, STORAGE_FORMAT_VERSION,
 };
+// 3.6 fddl
+pub use ingest::DropConstraintTarget;
 pub use ingest::{
     clear_shared_caches, prune_shared_caches, AutoIndexOutcome, BackgroundFlush,
     BackgroundFlushInstall, BuiltBackgroundFlush, CommitOutcome, HintedDdlOutcome,
     PropertyTypeHint, SessionCaches, StageMark, StagedValue, WriterSession,
 };
+// 3.6 fw1: commit pipeline and unique point seeds.
+pub use ingest::{
+    group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
+    records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
+};
+// 3.6 c-write: any-type unique point seeds and the staging backlog bound.
+pub use ingest::{
+    set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
+    staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
+    unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats,
+};
+// 3.6 cf-writes: staging-cap test hook and counters.
+pub use ingest::{
+    flush_parallel_seq_tolerated, set_staging_during_commit_total_cap_for_tests,
+    staging_request_exemptions,
+};
+// 3.6 c-edges: relationship rows read and staged once per write operator.
+pub use ingest::{
+    edge_row_batch_enabled, edge_row_global_stats, edge_row_settle_stats, EdgeRowPreload,
+    EdgeRowStats, EDGE_ROW_BATCH_ENV, EDGE_ROW_SCOPE_MAX_ROWS_ENV, SETTLE_DROP_BATCH_ENV,
+};
+// 3.6 cf-edges: parallel types of a batch, per-request bytes, scope bytes.
+pub use ingest::{
+    edge_row_byte_bound_stats, parallel_staging_stats, EDGE_ROW_SCOPE_MAX_BYTES_ENV,
+    PARALLEL_MAX_BATCH_STAGED_BYTES_ENV, PARALLEL_STAGED_PER_REQUEST_ENV,
+    PARALLEL_TYPES_FROM_FOLD_ENV,
+};
+// 3.6 fmw: concurrent write statements.
+pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};
+pub use ingest::ForkOutcome;
 pub use janitor::{
     descriptor_object_paths, manifest_object_paths, sweep_orphans, sweep_orphans_with,
     JanitorReport, SweepOptions, DEFAULT_SUPERSEDED_MIN_AGE,
@@ -135,7 +206,18 @@ pub use read::{
     NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell, VersionPin,
     PREFETCH_NODE_SST_LIMIT,
 };
+// 3.6 l
+pub use read::{
+    equality_sidecar_probe_peak_for_tests, set_equality_sidecar_early_decline_for_tests,
+    set_equality_sidecar_probe_concurrency_for_tests, PostingBound,
+};
 pub use reader::ReaderSession;
+// 3.6 p2
+pub use follower::{
+    follower_counters, ApplyStats, Follower, FollowerCountersSnapshot, FollowerOptions,
+    RefreshOutcome, RefreshRoute,
+};
+pub use manifest::newer_pointer_counts;
 pub use recovery::{
     recover_memtable, recover_memtable_with_snapshot, write_memtable_snapshot,
     MemtableSnapshotEntry, MemtableSnapshotFile, RecoveredMemtable, WalEntry, WalOp,
@@ -156,3 +238,5 @@ pub use sst::{
 pub use unique_index::UniqueProbe;
 pub use uri::{check_uri_within_prefix, parse_store, parse_uri, UriError};
 pub use wal::{WalRecord, WalSegment, WalSegmentRef, WalStore};
+// 3.6 r
+pub use read::{OrderedKeyRange, OrderedPrefixMode};

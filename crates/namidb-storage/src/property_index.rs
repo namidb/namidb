@@ -800,6 +800,165 @@ impl Default for CacheInstance {
     }
 }
 
+/// Lookup-path counters of one writer session's property index.
+///
+/// Regression tests assert the read route a query took through these (an
+/// equal result from a label-scan fallback would not prove it). They live
+/// apart from [`PropertyIndexCache`] so a snapshot can count its lookups
+/// without holding the cache: attaching the cache would also install the
+/// memtable's exact node counts and claimant cells, which a flushed-only view
+/// must not see.
+#[derive(Debug, Default)]
+pub struct PropertyLookupTelemetry {
+    /// Calls routed through the unique point-lookup storage API.
+    unique_lookup_calls: AtomicU64,
+    /// Calls routed through the non-unique equality posting-list API.
+    equality_lookup_calls: AtomicU64,
+    /// Candidate node versions hydrated to confirm equality postings against
+    /// the current last-write-wins view. Kept separate from lookup calls so
+    /// LIMIT-pushdown tests can prove that a five-row query does not
+    /// materialise an entire high-cardinality posting list.
+    equality_confirmation_candidates: AtomicU64,
+    /// Distinct posting candidates consumed by the k-way equality cursor.
+    /// This distinguishes true LIMIT pushdown from merely postponing a full
+    /// posting union before hydration.
+    equality_candidates_iterated: AtomicU64,
+    /// Geometric posting-prefix expansions needed to satisfy a label-scoped
+    /// equality LIMIT from a global id-primary posting.
+    equality_posting_widenings: AtomicU64,
+    /// Range-readable equality-index bytes fetched by limited posting probes.
+    equality_index_bytes_read: AtomicU64,
+    /// Ordered String-index prefix reads used by `ORDER BY ... SKIP/LIMIT`.
+    ordered_prefix_calls: AtomicU64,
+    /// Geometric prefix expansions needed when a global id-primary sidecar's
+    /// early values mostly belong to labels other than the requested one.
+    ordered_prefix_widenings: AtomicU64,
+    /// Distinct `(value, NodeId)` tuples consumed by ordered-prefix cursors.
+    ordered_prefix_candidates_iterated: AtomicU64,
+    /// Ordered-prefix candidates hydrated for last-write-wins confirmation.
+    ordered_prefix_confirmation_candidates: AtomicU64,
+    /// Range-readable equality-index bytes fetched by ordered prefix probes.
+    ordered_prefix_index_bytes_read: AtomicU64,
+    // 3.6 r
+    /// Ordered-prefix candidates proven live from sidecar metadata alone
+    /// (label membership and newest-version presence), without hydration.
+    ordered_prefix_light_confirmations: AtomicU64,
+}
+
+impl PropertyLookupTelemetry {
+    /// Record one storage-level unique property lookup.
+    pub(crate) fn record_unique_lookup(&self) {
+        self.unique_lookup_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn unique_lookup_calls(&self) -> u64 {
+        self.unique_lookup_calls.load(Ordering::Relaxed)
+    }
+
+    /// Record one storage-level non-unique equality lookup.
+    pub(crate) fn record_equality_lookup(&self) {
+        self.equality_lookup_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn equality_lookup_calls(&self) -> u64 {
+        self.equality_lookup_calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_equality_confirmation_candidates(&self, count: usize) {
+        self.equality_confirmation_candidates
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn equality_confirmation_candidates(&self) -> u64 {
+        self.equality_confirmation_candidates
+            .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_equality_candidate_iterated(&self) {
+        self.equality_candidates_iterated
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn equality_candidates_iterated(&self) -> u64 {
+        self.equality_candidates_iterated.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_equality_posting_widening(&self) {
+        self.equality_posting_widenings
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn equality_posting_widenings(&self) -> u64 {
+        self.equality_posting_widenings.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_equality_index_bytes_read(&self, bytes: usize) {
+        self.equality_index_bytes_read
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub fn equality_index_bytes_read(&self) -> u64 {
+        self.equality_index_bytes_read.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_ordered_prefix_call(&self) {
+        self.ordered_prefix_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ordered_prefix_calls(&self) -> u64 {
+        self.ordered_prefix_calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_ordered_prefix_widening(&self) {
+        self.ordered_prefix_widenings
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ordered_prefix_widenings(&self) -> u64 {
+        self.ordered_prefix_widenings.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_ordered_prefix_candidate_iterated(&self) {
+        self.ordered_prefix_candidates_iterated
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ordered_prefix_candidates_iterated(&self) -> u64 {
+        self.ordered_prefix_candidates_iterated
+            .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_ordered_prefix_confirmation_candidates(&self, count: usize) {
+        self.ordered_prefix_confirmation_candidates
+            .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub fn ordered_prefix_confirmation_candidates(&self) -> u64 {
+        self.ordered_prefix_confirmation_candidates
+            .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_ordered_prefix_index_bytes_read(&self, bytes: usize) {
+        self.ordered_prefix_index_bytes_read
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub fn ordered_prefix_index_bytes_read(&self) -> u64 {
+        self.ordered_prefix_index_bytes_read.load(Ordering::Relaxed)
+    }
+
+    // 3.6 r
+    pub(crate) fn record_ordered_prefix_light_confirmations(&self, count: usize) {
+        self.ordered_prefix_light_confirmations
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn ordered_prefix_light_confirmations(&self) -> u64 {
+        self.ordered_prefix_light_confirmations
+            .load(Ordering::Relaxed)
+    }
+}
+
 /// Shared cache that lives at `WriterSession` scope and is cloned (as
 /// an `Arc`) into every `Snapshot` the session emits.
 #[derive(Debug, Default)]
@@ -833,24 +992,10 @@ pub struct PropertyIndexCache {
     /// it raced a node commit without this lock, both could carry generation N
     /// and the pressure pass could overwrite N+1's label deltas.
     generation_transition: std::sync::Mutex<()>,
-    /// Calls routed through the unique point-lookup storage API.
-    unique_lookup_calls: AtomicU64,
-    /// Calls routed through the non-unique equality posting-list API.
-    equality_lookup_calls: AtomicU64,
-    /// Candidate node versions hydrated to confirm equality postings against
-    /// the current last-write-wins view. Kept separate from lookup calls so
-    /// LIMIT-pushdown tests can prove that a five-row query does not
-    /// materialise an entire high-cardinality posting list.
-    equality_confirmation_candidates: AtomicU64,
-    /// Distinct posting candidates consumed by the k-way equality cursor.
-    /// This distinguishes true LIMIT pushdown from merely postponing a full
-    /// posting union before hydration.
-    equality_candidates_iterated: AtomicU64,
-    /// Geometric posting-prefix expansions needed to satisfy a label-scoped
-    /// equality LIMIT from a global id-primary posting.
-    equality_posting_widenings: AtomicU64,
-    /// Range-readable equality-index bytes fetched by limited posting probes.
-    equality_index_bytes_read: AtomicU64,
+    /// Lookup-path counters. Shared by `Arc` with every snapshot built from
+    /// this cache, including flushed-corpus-only views made by
+    /// `Snapshot::persisted_only`, which carry the counters but not the cache.
+    lookup_telemetry: Arc<PropertyLookupTelemetry>,
     /// Number of full committed-memtable scans used to populate claimant
     /// indexes. Exposed for deterministic performance regressions.
     memtable_population_scans: AtomicU64,
@@ -879,17 +1024,10 @@ pub struct PropertyIndexCache {
     next_count_seed_id: AtomicU64,
     /// Seeds that finished and installed their counts.
     count_seeds_installed: AtomicU64,
-    /// Ordered String-index prefix reads used by `ORDER BY ... SKIP/LIMIT`.
-    ordered_prefix_calls: AtomicU64,
-    /// Geometric prefix expansions needed when a global id-primary sidecar's
-    /// early values mostly belong to labels other than the requested one.
-    ordered_prefix_widenings: AtomicU64,
-    /// Distinct `(value, NodeId)` tuples consumed by ordered-prefix cursors.
-    ordered_prefix_candidates_iterated: AtomicU64,
-    /// Ordered-prefix candidates hydrated for last-write-wins confirmation.
-    ordered_prefix_confirmation_candidates: AtomicU64,
-    /// Range-readable equality-index bytes fetched by ordered prefix probes.
-    ordered_prefix_index_bytes_read: AtomicU64,
+    /// Never start a background count seed: a read-only follower's cache
+    /// lives for one manifest version, so a seed would be a full
+    /// reconciliation per version. Counts take the uncounted path instead.
+    count_seeds_off: bool,
 }
 
 impl PropertyIndexCache {
@@ -900,6 +1038,61 @@ impl PropertyIndexCache {
     /// Process-unique id of this cache (one per writer session).
     pub fn instance(&self) -> u64 {
         self.instance.0
+    }
+
+    /// The lookup counters, shared with snapshots that do not hold the cache.
+    pub fn lookup_telemetry(&self) -> &Arc<PropertyLookupTelemetry> {
+        &self.lookup_telemetry
+    }
+
+    pub fn unique_lookup_calls(&self) -> u64 {
+        self.lookup_telemetry.unique_lookup_calls()
+    }
+
+    pub fn equality_lookup_calls(&self) -> u64 {
+        self.lookup_telemetry.equality_lookup_calls()
+    }
+
+    pub fn equality_confirmation_candidates(&self) -> u64 {
+        self.lookup_telemetry.equality_confirmation_candidates()
+    }
+
+    pub fn equality_candidates_iterated(&self) -> u64 {
+        self.lookup_telemetry.equality_candidates_iterated()
+    }
+
+    pub fn equality_posting_widenings(&self) -> u64 {
+        self.lookup_telemetry.equality_posting_widenings()
+    }
+
+    pub fn equality_index_bytes_read(&self) -> u64 {
+        self.lookup_telemetry.equality_index_bytes_read()
+    }
+
+    pub fn ordered_prefix_calls(&self) -> u64 {
+        self.lookup_telemetry.ordered_prefix_calls()
+    }
+
+    pub fn ordered_prefix_widenings(&self) -> u64 {
+        self.lookup_telemetry.ordered_prefix_widenings()
+    }
+
+    pub fn ordered_prefix_candidates_iterated(&self) -> u64 {
+        self.lookup_telemetry.ordered_prefix_candidates_iterated()
+    }
+
+    pub fn ordered_prefix_confirmation_candidates(&self) -> u64 {
+        self.lookup_telemetry
+            .ordered_prefix_confirmation_candidates()
+    }
+
+    pub fn ordered_prefix_index_bytes_read(&self) -> u64 {
+        self.lookup_telemetry.ordered_prefix_index_bytes_read()
+    }
+
+    // 3.6 r
+    pub fn ordered_prefix_light_confirmations(&self) -> u64 {
+        self.lookup_telemetry.ordered_prefix_light_confirmations()
     }
 
     /// Start a writer-local cache at a namespace-safe generation floor.
@@ -914,6 +1107,20 @@ impl PropertyIndexCache {
             node_counts: RwLock::new(Some((generation, Arc::new(ExactNodeCountCell::default())))),
             ..Self::default()
         }
+    }
+
+    /// The cache of one manifest version of a read-only follower: built
+    /// lazily like a writer's, never advanced (the version is immutable),
+    /// and without background count seeds.
+    pub(crate) fn for_follower_version(generation: u64) -> Self {
+        Self {
+            count_seeds_off: true,
+            ..Self::new_at_generation(generation)
+        }
+    }
+
+    pub(crate) fn count_seeds_off(&self) -> bool {
+        self.count_seeds_off
     }
 
     /// Probe-only: returns `Some(handle)` when the (label, property)
@@ -1087,63 +1294,6 @@ impl PropertyIndexCache {
         (generation, cell, claimant_cell)
     }
 
-    /// Record one storage-level unique property lookup. Kept on the shared
-    /// writer cache so regression tests can assert the chosen read path rather
-    /// than merely observing an equal result from a label-scan fallback.
-    pub(crate) fn record_unique_lookup(&self) {
-        self.unique_lookup_calls.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Record one storage-level non-unique equality lookup.
-    pub(crate) fn record_equality_lookup(&self) {
-        self.equality_lookup_calls.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn unique_lookup_calls(&self) -> u64 {
-        self.unique_lookup_calls.load(Ordering::Relaxed)
-    }
-
-    pub fn equality_lookup_calls(&self) -> u64 {
-        self.equality_lookup_calls.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_equality_confirmation_candidates(&self, count: usize) {
-        self.equality_confirmation_candidates
-            .fetch_add(count as u64, Ordering::Relaxed);
-    }
-
-    pub fn equality_confirmation_candidates(&self) -> u64 {
-        self.equality_confirmation_candidates
-            .load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_equality_candidate_iterated(&self) {
-        self.equality_candidates_iterated
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn equality_candidates_iterated(&self) -> u64 {
-        self.equality_candidates_iterated.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_equality_posting_widening(&self) {
-        self.equality_posting_widenings
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn equality_posting_widenings(&self) -> u64 {
-        self.equality_posting_widenings.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_equality_index_bytes_read(&self, bytes: usize) {
-        self.equality_index_bytes_read
-            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
-    }
-
-    pub fn equality_index_bytes_read(&self) -> u64 {
-        self.equality_index_bytes_read.load(Ordering::Relaxed)
-    }
-
     pub fn memtable_population_scans(&self) -> u64 {
         self.memtable_population_scans.load(Ordering::Relaxed)
     }
@@ -1288,7 +1438,7 @@ impl PropertyIndexCache {
                 .count_seed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !guard.as_ref().is_some_and(|seed| seed.id == id) {
+            if guard.as_ref().is_none_or(|seed| seed.id != id) {
                 return false;
             }
             guard.take().expect("checked above")
@@ -1398,52 +1548,6 @@ impl PropertyIndexCache {
 
     pub fn node_count_reconciliation_scans(&self) -> u64 {
         self.node_count_reconciliation_scans.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_ordered_prefix_call(&self) {
-        self.ordered_prefix_calls.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn ordered_prefix_calls(&self) -> u64 {
-        self.ordered_prefix_calls.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_ordered_prefix_widening(&self) {
-        self.ordered_prefix_widenings
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn ordered_prefix_widenings(&self) -> u64 {
-        self.ordered_prefix_widenings.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_ordered_prefix_candidate_iterated(&self) {
-        self.ordered_prefix_candidates_iterated
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn ordered_prefix_candidates_iterated(&self) -> u64 {
-        self.ordered_prefix_candidates_iterated
-            .load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_ordered_prefix_confirmation_candidates(&self, count: usize) {
-        self.ordered_prefix_confirmation_candidates
-            .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
-    }
-
-    pub fn ordered_prefix_confirmation_candidates(&self) -> u64 {
-        self.ordered_prefix_confirmation_candidates
-            .load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_ordered_prefix_index_bytes_read(&self, bytes: usize) {
-        self.ordered_prefix_index_bytes_read
-            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
-    }
-
-    pub fn ordered_prefix_index_bytes_read(&self) -> u64 {
-        self.ordered_prefix_index_bytes_read.load(Ordering::Relaxed)
     }
 
     /// Advance the logical generation after a durable node commit while

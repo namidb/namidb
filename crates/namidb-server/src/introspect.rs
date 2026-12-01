@@ -110,7 +110,7 @@ fn normalize(s: &str) -> String {
 /// `{id, start, end, label, count, properties}`, with `start`/`end`
 /// referencing node `id`s — the exact shape G.V() deserialises.
 async fn meta_util_schema(snap: &Snapshot<'_>) -> RunOutcome {
-    let labels = snap.observed_labels();
+    let labels = snap.listed_label_names();
 
     // Stable id per label so relationship endpoints can reference them.
     let mut label_id: BTreeMap<String, i64> = BTreeMap::new();
@@ -131,8 +131,11 @@ async fn meta_util_schema(snap: &Snapshot<'_>) -> RunOutcome {
     }
 
     let mut rels: Vec<RuntimeValue> = Vec::new();
+    let listed_types: std::collections::BTreeSet<String> =
+        snap.listed_edge_type_names().into_iter().collect();
     match snap.observed_edge_endpoints().await {
-        Ok(endpoints) => {
+        Ok(mut endpoints) => {
+            endpoints.retain(|ep| listed_types.contains(&ep.edge_type));
             for (j, ep) in endpoints.iter().enumerate() {
                 let start = ep.src_label.as_ref().and_then(|l| label_id.get(l)).copied();
                 let end = ep.dst_label.as_ref().and_then(|l| label_id.get(l)).copied();
@@ -179,7 +182,7 @@ async fn node_type_properties(snap: &Snapshot<'_>) -> RunOutcome {
         "propertyTypes".to_string(),
     ];
     let mut rows = Vec::new();
-    for label in snap.observed_labels() {
+    for label in snap.listed_label_names() {
         let (_count, props) = sample_label(snap, &label).await;
         let node_type = format!(":`{}`", label);
         let node_labels = RuntimeValue::List(vec![RuntimeValue::String(label.clone())]);
@@ -206,7 +209,7 @@ async fn rel_type_properties(snap: &Snapshot<'_>) -> RunOutcome {
         "propertyTypes".to_string(),
     ];
     let mut rows = Vec::new();
-    for edge_type in snap.observed_edge_types() {
+    for edge_type in snap.listed_edge_type_names() {
         let rel_type = format!(":`{}`", edge_type);
         let props = sample_edge_type(snap, &edge_type).await;
         if props.is_empty() {
@@ -233,7 +236,7 @@ fn rel_prop_row(rel_type: &str, prop_name: &str, prop_type: &str) -> Row {
 /// `CALL db.labels()` — one `label` column per node label.
 fn db_labels(snap: &Snapshot<'_>) -> RunOutcome {
     let rows = snap
-        .observed_labels()
+        .listed_label_names()
         .into_iter()
         .map(|l| Row::new().with("label", RuntimeValue::String(l)))
         .collect();
@@ -243,7 +246,7 @@ fn db_labels(snap: &Snapshot<'_>) -> RunOutcome {
 /// `CALL db.relationshipTypes()` — one `relationshipType` column per type.
 fn db_relationship_types(snap: &Snapshot<'_>) -> RunOutcome {
     let rows = snap
-        .observed_edge_types()
+        .listed_edge_type_names()
         .into_iter()
         .map(|t| Row::new().with("relationshipType", RuntimeValue::String(t)))
         .collect();
@@ -253,7 +256,7 @@ fn db_relationship_types(snap: &Snapshot<'_>) -> RunOutcome {
 /// `CALL db.propertyKeys()` — distinct property keys across all labels.
 async fn db_property_keys(snap: &Snapshot<'_>) -> RunOutcome {
     let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for label in snap.observed_labels() {
+    for label in snap.listed_label_names() {
         let (_count, props) = sample_label(snap, &label).await;
         keys.extend(props.into_keys());
     }
@@ -387,7 +390,7 @@ async fn apoc_node_type_properties(snap: &Snapshot<'_>) -> RunOutcome {
         "mandatory".to_string(),
     ];
     let mut rows = Vec::new();
-    for label in snap.observed_labels() {
+    for label in snap.listed_label_names() {
         let (_count, props) = sample_label(snap, &label).await;
         let node_type = format!(":`{}`", label);
         let node_labels = vec![RuntimeValue::String(label.clone())];
@@ -429,7 +432,7 @@ async fn apoc_rel_type_properties(snap: &Snapshot<'_>) -> RunOutcome {
     ];
     let endpoints = edge_endpoints(snap).await;
     let mut rows = Vec::new();
-    for edge_type in snap.observed_edge_types() {
+    for edge_type in snap.listed_edge_type_names() {
         let rel_type = format!(":`{}`", edge_type);
         let (src, dst) = endpoints.get(&edge_type).cloned().unwrap_or((None, None));
         let src_labels = label_list(src);

@@ -478,6 +478,64 @@ async fn a_v3_base_with_deltas_merges_unflushed_documents_exactly() {
     layout_parity("fresh-v3-deltas", Layout::V3BaseWithDeltas).await;
 }
 
+/// 3.6 c-v2 (E): the filtered full-text ranking restricted to the filter's
+/// members inside the postings (the FT4 member mask) answers exactly like
+/// the flat oracle and like the widening routes (the mask switched off),
+/// ids and score bits, on every layout, clean and with every kind of
+/// unflushed write. FT4-only generations serve it; a generation with a V3
+/// base declines it and keeps the widening routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_member_mask_ranks_filtered_text_exactly_on_every_layout() {
+    use namidb_storage::search_tiers;
+    for (name, layout) in [
+        ("mask-ft4-base", Layout::Ft4Base),
+        ("mask-ft4-segments", Layout::Ft4Segments),
+        ("mask-v3-base", Layout::LoneV3Base),
+        ("mask-v3-deltas", Layout::V3BaseWithDeltas),
+    ] {
+        let (mut writer, mut model) = indexed(name, layout).await;
+        for phase in ["clean", "merged"] {
+            if phase == "merged" {
+                mutate(&mut writer, &mut model).await;
+            }
+            let oracle = model.oracle(&format!("{name}-{phase}-oracle")).await;
+            let (indexed, flat) = (writer.snapshot(), oracle.snapshot());
+            let served_before = search_tiers::thread_counts().1;
+            for query in QUERIES {
+                for k in [Some(1), Some(5), Some(20), None] {
+                    for filter in [
+                        "{vigente: true}",
+                        "{vigente: false}",
+                        "{n: 7}",
+                        "{n: 2001}",
+                        "{vigente: false, n: 9}",
+                    ] {
+                        let (cypher, params) = bm25(query, k, Some(filter));
+                        search_tiers::set_text_member_mask_for_tests(Some(true));
+                        let masked = hits(&run(&indexed, &cypher, &params).await);
+                        search_tiers::set_text_member_mask_for_tests(Some(false));
+                        let widened = hits(&run(&indexed, &cypher, &params).await);
+                        search_tiers::set_text_member_mask_for_tests(None);
+                        let exact = hits(&run(&flat, &cypher, &params).await);
+                        let context = format!("{name} {phase}: {query:?} k={k:?} {filter}");
+                        assert_eq!(masked, exact, "{context}: mask vs flat oracle");
+                        assert_eq!(masked, widened, "{context}: mask vs widening");
+                    }
+                }
+            }
+            let served = search_tiers::thread_counts().1 - served_before;
+            match layout {
+                Layout::Ft4Base | Layout::Ft4Segments => {
+                    assert!(served > 0, "{name} {phase}: FT4 must serve the mask")
+                }
+                Layout::LoneV3Base | Layout::V3BaseWithDeltas => {
+                    assert_eq!(served, 0, "{name} {phase}: a V3 base declines")
+                }
+            }
+        }
+    }
+}
+
 /// A native filter value that flips in the memtable takes effect at once on
 /// every leg: the document enters or leaves `search.bm25`, `search.vector`
 /// and `search.hybrid` results before any flush.

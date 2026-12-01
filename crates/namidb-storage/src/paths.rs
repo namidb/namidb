@@ -101,6 +101,30 @@ impl NamespacePaths {
     pub fn pin_object(&self, id: &str) -> Path {
         self.join(&["manifest", "pins", &format!("{id}.json")])
     }
+    /// Durable lease of one resumable index build (`manifest/pins/build-<job>.json`,
+    /// see [`crate::search_build`]). An ordinary [`crate::pin::PinLease`]; the
+    /// `build-` prefix only lets the janitor tie it to its `build/<job>/` objects.
+    pub fn build_pin_object(&self, job_id: &str) -> Path {
+        self.pin_object(&format!("{BUILD_PIN_PREFIX}{job_id}"))
+    }
+    /// Root of every resumable index build's objects (`build/`). Outside
+    /// `sst/`, `wal/` and `manifest/`, so no older sweep lists or deletes it.
+    pub fn build_dir(&self) -> Path {
+        self.join(&["build"])
+    }
+    /// Objects of one resumable build job (`build/<job>/`).
+    pub fn build_job_dir(&self, job_id: &str) -> Path {
+        self.join(&["build", job_id])
+    }
+    /// One checkpoint of a build job: a create-only family
+    /// (`build/<job>/ckpt-<16 hex>.json`), the highest sequence is current.
+    pub fn build_checkpoint(&self, job_id: &str, seq: u64) -> Path {
+        self.join(&["build", job_id, &format!("ckpt-{}.json", pad_hex(seq, 16))])
+    }
+    /// One immutable chunk of a build job (`build/<job>/<name>`).
+    pub fn build_chunk(&self, job_id: &str, name: &str) -> Path {
+        self.join(&["build", job_id, name])
+    }
     pub fn wal_dir(&self) -> Path {
         self.join(&["wal"])
     }
@@ -146,6 +170,9 @@ impl NamespacePaths {
         Path::from(buf)
     }
 }
+
+/// File-name prefix of a resumable build's lease under `manifest/pins/`.
+pub const BUILD_PIN_PREFIX: &str = "build-";
 
 /// Canonical filename for independently ranged schemaless node properties.
 pub(crate) fn node_property_pages_file_name(object_id: &Uuid) -> String {
@@ -200,6 +227,20 @@ mod tests {
         assert_eq!(
             p.snapshot("named").as_ref(),
             "tenants/acme/snapshots/named.json"
+        );
+        assert_eq!(
+            p.build_pin_object("j1").as_ref(),
+            "tenants/acme/manifest/pins/build-j1.json"
+        );
+        assert_eq!(p.build_dir().as_ref(), "tenants/acme/build");
+        assert_eq!(p.build_job_dir("j1").as_ref(), "tenants/acme/build/j1");
+        assert_eq!(
+            p.build_checkpoint("j1", 3).as_ref(),
+            "tenants/acme/build/j1/ckpt-0000000000000003.json"
+        );
+        assert_eq!(
+            p.build_chunk("j1", "x.run").as_ref(),
+            "tenants/acme/build/j1/x.run"
         );
     }
 

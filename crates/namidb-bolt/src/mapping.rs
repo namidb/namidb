@@ -90,6 +90,60 @@ pub fn runtime_to_bolt(v: &RuntimeValue, mode: ElementIdMode) -> Value {
         RuntimeValue::Node(n) => node_to_bolt(n, mode),
         RuntimeValue::Rel(r) => rel_to_bolt(r, mode),
         RuntimeValue::Path(items) => path_to_bolt(items, mode),
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => {
+            value36_to_bolt(v)
+        }
+    }
+}
+
+/// PackStream Point2D / Point3D struct tags.
+const POINT_2D: u8 = 0x58;
+const POINT_3D: u8 = 0x59;
+
+/// The 3.6 value kinds as their standard Bolt structures: Duration
+/// (months, days, seconds, nanoseconds), Time (nanoseconds, offset seconds),
+/// LocalTime (nanoseconds), Point2D / Point3D (srid, x, y[, z]).
+fn value36_to_bolt(v: &RuntimeValue) -> Value {
+    match v {
+        RuntimeValue::Duration(d) => Value::Struct {
+            tag: struct_tag::DURATION,
+            fields: vec![
+                Value::Int(d.months),
+                Value::Int(d.days),
+                Value::Int(d.seconds),
+                Value::Int(d.nanos as i64),
+            ],
+        },
+        RuntimeValue::Time {
+            nanos,
+            offset: Some(offset),
+        } => Value::Struct {
+            tag: struct_tag::TIME,
+            fields: vec![Value::Int(*nanos), Value::Int(*offset as i64)],
+        },
+        RuntimeValue::Time {
+            nanos,
+            offset: None,
+        } => Value::Struct {
+            tag: struct_tag::LOCAL_TIME,
+            fields: vec![Value::Int(*nanos)],
+        },
+        RuntimeValue::Point(p) => {
+            let mut fields = vec![
+                Value::Int(p.srid as i64),
+                Value::Float(p.x),
+                Value::Float(p.y),
+            ];
+            let tag = match p.z {
+                Some(z) => {
+                    fields.push(Value::Float(z));
+                    POINT_3D
+                }
+                None => POINT_2D,
+            };
+            Value::Struct { tag, fields }
+        }
+        _ => Value::Null,
     }
 }
 
@@ -141,6 +195,9 @@ pub(crate) fn runtime_to_bolt_owned(v: RuntimeValue, mode: ElementIdMode) -> Val
         RuntimeValue::Node(n) => node_to_bolt_owned(*n, mode),
         RuntimeValue::Rel(r) => rel_to_bolt_owned(*r, mode),
         RuntimeValue::Path(items) => path_to_bolt_owned(items, mode),
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => {
+            value36_to_bolt(&v)
+        }
     }
 }
 
@@ -178,7 +235,7 @@ fn node_to_bolt_owned(n: NodeValue, mode: ElementIdMode) -> Value {
 }
 
 fn rel_to_bolt(r: &RelValue, mode: ElementIdMode) -> Value {
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let (start_id, start_element_id) = uuid_to_bolt_ids(r.src.0);
     let (end_id, end_element_id) = uuid_to_bolt_ids(r.dst.0);
     let properties: BTreeMap<String, Value> = r
@@ -200,7 +257,7 @@ fn rel_to_bolt(r: &RelValue, mode: ElementIdMode) -> Value {
 }
 
 fn rel_to_bolt_owned(r: RelValue, mode: ElementIdMode) -> Value {
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let (start_id, start_element_id) = uuid_to_bolt_ids(r.src.0);
     let (end_id, end_element_id) = uuid_to_bolt_ids(r.dst.0);
     let properties = r
@@ -357,7 +414,7 @@ fn path_to_bolt_owned(items: Vec<RuntimeValue>, mode: ElementIdMode) -> Value {
 fn unbound_rel(r: &RelValue, mode: ElementIdMode) -> Value {
     // UnboundRelationship struct tag 0x72, v5 layout:
     //   { id, type, properties, element_id }
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let mut fields = vec![
         Value::Int(id),
         Value::String(r.edge_type.clone()),
@@ -378,7 +435,7 @@ fn unbound_rel(r: &RelValue, mode: ElementIdMode) -> Value {
 }
 
 fn unbound_rel_owned(r: RelValue, mode: ElementIdMode) -> Value {
-    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type);
+    let (id, element_id) = synthetic_edge_id(&r.src, &r.dst, &r.edge_type, r.ordinal);
     let mut fields = vec![
         Value::Int(id),
         Value::String(r.edge_type),
@@ -461,6 +518,54 @@ fn decode_known_struct_param(tag: u8, fields: &[Value]) -> Option<RuntimeValue> 
         // collapse to UTC like the offset form.
         struct_tag::DATETIME_ZONE_ID => {
             seconds_nanos().map(|(s, n)| RuntimeValue::DateTime(s * 1_000_000 + n / 1_000))
+        }
+        // 3.6 value kinds (off with NAMIDB_CYPHER_VALUE_FUNCTIONS=0, which
+        // restores the generic struct map).
+        _ if !namidb_query::exec::temporal::value_functions_enabled() => None,
+        struct_tag::DURATION => match fields {
+            [Value::Int(months), Value::Int(days), Value::Int(seconds), Value::Int(nanos)] => {
+                namidb_query::exec::CypherDuration::from_components(
+                    *months, *days, *seconds, *nanos,
+                )
+                .map(|d| RuntimeValue::Duration(Box::new(d)))
+            }
+            _ => None,
+        },
+        struct_tag::TIME => match fields {
+            [Value::Int(nanos), Value::Int(offset)] => Some(RuntimeValue::Time {
+                nanos: nanos.rem_euclid(namidb_query::exec::temporal::NANOS_PER_DAY),
+                offset: Some(i32::try_from(*offset).ok()?),
+            }),
+            _ => None,
+        },
+        struct_tag::LOCAL_TIME => match fields {
+            [Value::Int(nanos)] => Some(RuntimeValue::Time {
+                nanos: nanos.rem_euclid(namidb_query::exec::temporal::NANOS_PER_DAY),
+                offset: None,
+            }),
+            _ => None,
+        },
+        POINT_2D | POINT_3D => {
+            let num = |v: &Value| match v {
+                Value::Float(f) => Some(*f),
+                Value::Int(n) => Some(*n as f64),
+                _ => None,
+            };
+            let (srid, x, y, z) = match fields {
+                [Value::Int(srid), x, y] if tag == POINT_2D => (*srid, num(x)?, num(y)?, None),
+                [Value::Int(srid), x, y, z] if tag == POINT_3D => {
+                    (*srid, num(x)?, num(y)?, Some(num(z)?))
+                }
+                _ => return None,
+            };
+            Some(RuntimeValue::Point(Box::new(
+                namidb_query::exec::CypherPoint {
+                    srid: u32::try_from(srid).ok()?,
+                    x,
+                    y,
+                    z,
+                },
+            )))
         }
         _ => None,
     }
@@ -547,14 +652,25 @@ fn synthetic_edge_id(
     src: &namidb_core::id::NodeId,
     dst: &namidb_core::id::NodeId,
     edge_type: &str,
+    ordinal: u32,
 ) -> (i64, String) {
     use xxhash_rust::xxh3::xxh3_64;
-    let mut buf = Vec::with_capacity(16 + 16 + edge_type.len());
+    let mut buf = Vec::with_capacity(16 + 16 + edge_type.len() + 5);
     buf.extend_from_slice(src.as_bytes());
     buf.extend_from_slice(dst.as_bytes());
     buf.extend_from_slice(edge_type.as_bytes());
+    // A parallel relationship (ordinal > 0) gets its own id; the first of a
+    // pair keeps the 3.5.5 id and element id.
+    if ordinal != 0 {
+        buf.push(b'#');
+        buf.extend_from_slice(&ordinal.to_le_bytes());
+    }
     let h = xxh3_64(&buf) as i64;
-    let element_id = format!("{}-{}->{}", edge_type, src.0, dst.0);
+    let element_id = if ordinal == 0 {
+        format!("{}-{}->{}", edge_type, src.0, dst.0)
+    } else {
+        format!("{}-{}->{}#{}", edge_type, src.0, dst.0, ordinal)
+    };
     (h, element_id)
 }
 
@@ -657,6 +773,95 @@ mod tests {
     }
 
     #[test]
+    fn values36_use_standard_bolt_structs_and_round_trip() {
+        use namidb_query::exec::{CypherDuration, CypherPoint};
+        let date = RuntimeValue::Date(20_782);
+        assert_eq!(
+            runtime_to_bolt(&date, ElementIdMode::Include),
+            Value::Struct {
+                tag: struct_tag::DATE,
+                fields: vec![Value::Int(20_782)],
+            }
+        );
+        let cases = vec![
+            (
+                RuntimeValue::Duration(Box::new(CypherDuration {
+                    months: 14,
+                    days: 3,
+                    seconds: -5,
+                    nanos: 500_000_000,
+                })),
+                Value::Struct {
+                    tag: struct_tag::DURATION,
+                    fields: vec![
+                        Value::Int(14),
+                        Value::Int(3),
+                        Value::Int(-5),
+                        Value::Int(500_000_000),
+                    ],
+                },
+            ),
+            (
+                RuntimeValue::Time {
+                    nanos: 36_000_000_000_000,
+                    offset: Some(3_600),
+                },
+                Value::Struct {
+                    tag: struct_tag::TIME,
+                    fields: vec![Value::Int(36_000_000_000_000), Value::Int(3_600)],
+                },
+            ),
+            (
+                RuntimeValue::Time {
+                    nanos: 1,
+                    offset: None,
+                },
+                Value::Struct {
+                    tag: struct_tag::LOCAL_TIME,
+                    fields: vec![Value::Int(1)],
+                },
+            ),
+            (
+                RuntimeValue::Point(Box::new(CypherPoint {
+                    srid: 7203,
+                    x: 1.0,
+                    y: 2.0,
+                    z: None,
+                })),
+                Value::Struct {
+                    tag: POINT_2D,
+                    fields: vec![Value::Int(7203), Value::Float(1.0), Value::Float(2.0)],
+                },
+            ),
+            (
+                RuntimeValue::Point(Box::new(CypherPoint {
+                    srid: 4979,
+                    x: 12.5,
+                    y: 56.0,
+                    z: Some(10.0),
+                })),
+                Value::Struct {
+                    tag: POINT_3D,
+                    fields: vec![
+                        Value::Int(4979),
+                        Value::Float(12.5),
+                        Value::Float(56.0),
+                        Value::Float(10.0),
+                    ],
+                },
+            ),
+        ];
+        for (runtime, bolt) in cases {
+            assert_eq!(runtime_to_bolt(&runtime, ElementIdMode::Include), bolt);
+            assert_eq!(
+                runtime_to_bolt_owned(runtime.clone(), ElementIdMode::Include),
+                bolt
+            );
+            assert_eq!(bolt_to_runtime(&bolt), runtime);
+        }
+    }
+
+    #[test]
     fn params_from_bolt_map_basic() {
         let mut m = BTreeMap::new();
         m.insert("k".into(), Value::Int(7));
@@ -731,6 +936,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            ordinal: 0,
         };
 
         let cases = vec![

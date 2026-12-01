@@ -2525,10 +2525,12 @@ async fn string_unique_checks_probe_index_once_in_multi_label_deployment() {
     )
     .await;
     assert_eq!(outcome.nodes_created, 3);
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
-        "one populating scan for the whole statement, not one per row"
+    // 3.6: each single String key is seeded by a sidecar point probe, so
+    // the statement needs no populating scan at all (at most one with
+    // NAMIDB_UNIQUE_PROBE_POINT_SEED=0).
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
+        "at most one populating scan for the whole statement, not one per row"
     );
     assert!(
         writer.unique_index().probes() >= 3,
@@ -2555,7 +2557,9 @@ async fn integer_unique_checks_probe_index_conflict_and_non_conflict() {
     let scans_before = writer.unique_index().populate_scans();
     let probes_before = writer.unique_index().probes();
     write_q(&mut writer, "CREATE (:Account {account_no: 2})").await;
-    assert_eq!(writer.unique_index().populate_scans() - scans_before, 1);
+    // 3.6 c-write: an integer key is point-seeded from the sidecars, so no
+    // populating scan at all (one with NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0).
+    assert!(writer.unique_index().populate_scans() - scans_before <= 1);
     assert!(writer.unique_index().probes() > probes_before);
 
     // Conflict: a duplicate integer is rejected through the index probe.
@@ -2678,9 +2682,10 @@ async fn bulk_create_under_unique_constraint_pays_one_scan_not_one_per_row() {
     .await;
     let elapsed = started.elapsed();
     assert_eq!(outcome.nodes_created, 2000);
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
+    // 3.6 c-write: the batch is point-seeded up front (no scan), or with
+    // NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0 populated by one scan.
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
         "bulk write must not re-scan the label per row"
     );
     assert!(writer.unique_index().probes() >= 2000);
@@ -3207,9 +3212,10 @@ async fn merge_unique_unwind_500_uses_one_index_population_across_commit_and_flu
         .await
         .unwrap();
     assert_eq!(first.nodes_created, 500);
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
+    // 3.6 c-write: point-seeded up front (no scan), or one scan with
+    // NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0.
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
         "the 500-row MERGE must populate its unique index once"
     );
     assert!(
@@ -3229,9 +3235,8 @@ async fn merge_unique_unwind_500_uses_one_index_population_across_commit_and_flu
         writer.unique_index().probes() >= replay_probes + 500,
         "existing-key MERGE rows must take the probe path too"
     );
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
         "successful commit + flush must not trigger another population scan"
     );
 }
@@ -3772,11 +3777,34 @@ async fn merge_numeric_unique_key_preserves_cross_type_cypher_equality() {
     );
 }
 
+/// The per-row route (`NAMIDB_WRITE_KEY_BATCH=0`, 3.6.0-rc3): every float
+/// key probes the RYOW tuple map, which one label scan populates.
 #[tokio::test]
 async fn unique_indexed_match_unwind_uses_numeric_transactional_probes() {
-    let mut writer = WriterSession::open(store(), paths("w-match-unique-numeric-ryow"))
-        .await
-        .unwrap();
+    numeric_unique_match_ryow(false).await;
+}
+
+/// The 3.6 gate r3 write-key batch (default): the whole UNWIND's float keys
+/// seed the writer's unique index in one batched sidecar probe, so the RYOW
+/// tuple map needs no label scan at all, and every key still probes both
+/// strict variants against the staged overlay.
+#[tokio::test]
+async fn unique_indexed_match_unwind_batches_numeric_transactional_probes() {
+    numeric_unique_match_ryow(true).await;
+}
+
+async fn numeric_unique_match_ryow(batched: bool) {
+    namidb_query::exec::write_key_batch::set_enabled_for_tests(Some(batched));
+    let mut writer = WriterSession::open(
+        store(),
+        paths(if batched {
+            "w-match-unique-numeric-ryow-batched"
+        } else {
+            "w-match-unique-numeric-ryow"
+        }),
+    )
+    .await
+    .unwrap();
     // Load before declaring the constraint so the transactional map starts
     // cold, mirroring a reopened/imported store.
     write_q(
@@ -3819,15 +3847,28 @@ async fn unique_indexed_match_unwind_uses_numeric_transactional_probes() {
     let plan = optimize(lower(&query).unwrap(), &catalog);
     let scans_before = writer.unique_index().populate_scans();
     let probes_before = writer.unique_index().probes();
+    let (_, batched_before) = namidb_query::exec::write_key_batch::stats();
     let outcome = execute_write_staged(&plan, &mut writer, &Params::new())
         .await
         .unwrap();
     assert_eq!(outcome.rows.len(), 499, "staged account 1 moved to 1001");
-    assert_eq!(
-        writer.unique_index().populate_scans() - scans_before,
-        1,
-        "numeric UNIQUE MATCH must populate the RYOW tuple map once"
-    );
+    let scans = writer.unique_index().populate_scans() - scans_before;
+    let (_, batched_after) = namidb_query::exec::write_key_batch::stats();
+    if batched {
+        assert_eq!(
+            scans, 0,
+            "the batch seeds the RYOW tuple map from the sidecar, no label scan"
+        );
+        assert!(
+            batched_after - batched_before >= 500,
+            "every distinct float key is answered by the batch"
+        );
+    } else {
+        assert_eq!(
+            scans, 1,
+            "numeric UNIQUE MATCH must populate the RYOW tuple map once"
+        );
+    }
     assert!(
         writer.unique_index().probes() >= probes_before + 1_000,
         "each float key probes its strict F64 and Cypher-equal I64 variants"
@@ -3846,6 +3887,7 @@ async fn unique_indexed_match_unwind_uses_numeric_transactional_probes() {
         "property equality with NULL must never bind a node"
     );
     writer.discard_batch();
+    namidb_query::exec::write_key_batch::set_enabled_for_tests(None);
 }
 
 #[tokio::test]
@@ -5803,13 +5845,15 @@ async fn merge_relationship_matches_compound_temporal_bytes_and_vector_propertie
     );
 }
 
-/// The storage model keys relationships by `(edge_type, src, dst)`: creating
-/// the same triple twice is a last-write-wins upsert, not a second parallel
-/// edge. That is a deliberate divergence from Neo4j (where CREATE always adds
-/// an edge) and the 25 TB load plan depends on it — this pins the contract on
-/// the memtable route, across statements, and through a flush.
+/// Since 3.6 (parallel relationships) creating the same `(edge_type, src,
+/// dst)` triple again adds a second relationship next to the first, as in
+/// Neo4j; through 3.5.5 it was a last-write-wins upsert of the one edge.
+/// `NAMIDB_PARALLEL_EDGES=0` restores the upsert (pinned by the storage
+/// test `parallel_edges_safety`, which owns that process-wide knob). This
+/// pins the default (on again since 3.6 c-edges) on the memtable route,
+/// across statements, and through a flush.
 #[tokio::test]
-async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
+async fn same_triple_create_adds_a_parallel_relationship() {
     let mut writer = WriterSession::open(store(), paths("w-parallel-edges"))
         .await
         .unwrap();
@@ -5836,8 +5880,8 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
     )
     .await;
 
-    // Same triple inside one statement: the second CREATE overwrites the
-    // first edge's properties instead of adding a sibling.
+    // Same triple in a second statement: a sibling relationship, the first
+    // one keeps its properties.
     write_q(
         &mut writer,
         "MATCH (a:Person {key: 'a'}), (b:Person {key: 'b'}) \
@@ -5852,7 +5896,8 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
         )
         .unwrap();
         let rows = execute(&plan, &snap, &Params::new()).await.unwrap();
-        rows.iter()
+        let mut weights: Vec<i64> = rows
+            .iter()
             .map(|row| match row.get("r") {
                 Some(RuntimeValue::Rel(rel)) => match rel.properties.get("weight") {
                     Some(RuntimeValue::Integer(w)) => *w,
@@ -5860,17 +5905,19 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
                 },
                 other => panic!("expected a relationship binding, got {other:?}"),
             })
-            .collect()
+            .collect();
+        weights.sort_unstable();
+        weights
     }
 
     assert_eq!(
         knows_weights(&writer).await,
-        vec![2],
-        "one surviving edge with the last write's properties (memtable route)"
+        vec![1, 2],
+        "two parallel relationships, each with its own properties (memtable route)"
     );
 
-    // A third write in a separate transaction after a flush: still one edge,
-    // still last-write-wins, now reconciling SST + memtable versions.
+    // A third write in a separate transaction after a flush: a third
+    // relationship next to the persisted pair (SST + memtable versions).
     writer.flush(schema.clone()).await.unwrap();
     write_q(
         &mut writer,
@@ -5880,14 +5927,14 @@ async fn same_triple_create_is_last_write_wins_not_parallel_edges() {
     .await;
     assert_eq!(
         knows_weights(&writer).await,
-        vec![3],
-        "the post-flush rewrite supersedes the persisted edge"
+        vec![1, 2, 3],
+        "the post-flush create lands next to the persisted pair"
     );
     writer.flush(schema).await.unwrap();
     assert_eq!(
         knows_weights(&writer).await,
-        vec![3],
-        "reconciled persisted state keeps exactly one edge"
+        vec![1, 2, 3],
+        "reconciled persisted state keeps every relationship"
     );
 }
 
@@ -6091,4 +6138,84 @@ async fn set_items_on_one_node_write_it_once() {
             "score was set to null"
         );
     }
+}
+
+/// 3.6 gatefix2 (FIELD2-2): a numeric equality lookup of an indexed key
+/// inside a write statement (the transactional overlay is attached) probes
+/// the overlay's map once per Cypher-equal numeric variant instead of
+/// scanning the whole label per row, and still finds rows stored as the
+/// other numeric type.
+#[tokio::test]
+async fn numeric_indexed_lookup_in_a_write_probes_the_overlay_map() {
+    let mut writer = WriterSession::open(store(), paths("w-numeric-indexed-overlay"))
+        .await
+        .unwrap();
+    write_q(
+        &mut writer,
+        "UNWIND range(1, 300) AS i CREATE (:Item {num: i, n: i})",
+    )
+    .await;
+    // Two rows store the key as a float.
+    write_q(
+        &mut writer,
+        "UNWIND [301, 302] AS i CREATE (:Item {num: toFloat(i), n: i})",
+    )
+    .await;
+    let schema = SchemaBuilder::new()
+        .label(LabelDef {
+            name: "Item".into(),
+            properties: vec![
+                PropertyDef::new("num", DataType::Float64, true)
+                    .unwrap()
+                    .with_indexed(true),
+                PropertyDef::new("n", DataType::Int64, true).unwrap(),
+            ],
+        })
+        .unwrap()
+        .build();
+    writer.flush(schema).await.unwrap();
+
+    let query = parse(
+        "UNWIND range(1, 302) AS i \
+         MATCH (a:Item {num: i}) \
+         SET a.seen = true \
+         RETURN count(a) AS c",
+    )
+    .unwrap();
+    let snapshot = writer.snapshot();
+    let catalog = StatsCatalog::from_manifest(&snapshot.manifest().manifest);
+    drop(snapshot);
+    let plan = optimize(lower(&query).unwrap(), &catalog);
+    let scans_before = writer.unique_index().populate_scans();
+    let routes_before = namidb_storage::route_telemetry::snapshot();
+    let outcome = execute_write_staged(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    let routes_after = namidb_storage::route_telemetry::snapshot();
+    // Every lookup took the index (counters only grow, so other tests
+    // running at the same time cannot make this fail).
+    assert!(
+        routes_after.property_native >= routes_before.property_native + 302,
+        "numeric lookups in a write must probe the overlay index"
+    );
+    assert_eq!(outcome.rows.len(), 1);
+    assert_eq!(
+        outcome.rows[0].get("c"),
+        Some(&RuntimeValue::Integer(302)),
+        "every key matches, the float-stored ones included"
+    );
+    assert!(
+        writer.unique_index().populate_scans() - scans_before <= 1,
+        "the overlay map is populated once, not rebuilt per row"
+    );
+    writer.commit_batch().await.unwrap();
+    let seen = writer
+        .snapshot()
+        .scan_label("Item")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|node| node.properties.get("seen") == Some(&CoreValue::Bool(true)))
+        .count();
+    assert_eq!(seen, 302);
 }

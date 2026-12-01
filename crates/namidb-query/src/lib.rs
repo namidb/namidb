@@ -34,6 +34,7 @@ pub use profile::{profile_query_tree, ProfileError};
 pub use cost::{
     estimate, BindingMeta, Cardinality, EdgeTypeStats, LabelStats, PropStats, StatsCatalog,
 };
+// 3.6 fddl
 pub use exec::{
     cancel_filter_membership_carries, current_query_memory, eligibility_cache_hits,
     enforce_node_unique_constraints, evaluate, execute, execute_factor_path, execute_flat_path,
@@ -52,6 +53,16 @@ pub use exec::{
     QueryMemoryBudget, QueryMemoryExceeded, QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue,
     WriteOutcome,
 };
+pub use exec::{merge_lookup_stats, MergeLookupStats};
+// 3.6 l
+pub use exec::{
+    filter_membership_seek_multi_value_lookups, filter_membership_speculation_skips,
+    filter_membership_speculative_dropped_seconds,
+    set_filter_membership_seek_multi_value_for_tests, set_filter_membership_speculation_for_tests,
+    FilterMembershipSpeculation, FilterMembershipSpeculationSkips,
+};
+// 3.6 fw2: progress-reporting write entry points.
+pub use exec::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
 pub use optimize::{convert_cross_to_hash, normalize_filters, optimize, predicate_pushdown};
 pub use parser::{parse, ParseError, ParseResult, Query};
 pub use plan::{

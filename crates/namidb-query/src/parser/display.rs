@@ -62,6 +62,7 @@ impl fmt::Display for Clause {
             Clause::DropVectorIndex(c) => fmt::Display::fmt(c, f),
             Clause::DropFulltextIndex(c) => fmt::Display::fmt(c, f),
             Clause::CreateConstraint(c) => fmt::Display::fmt(c, f),
+            Clause::DropConstraint(c) => fmt::Display::fmt(c, f),
             Clause::CreateIndex(c) => fmt::Display::fmt(c, f),
             Clause::ShowSchema(c) => fmt::Display::fmt(c, f),
             Clause::Foreach(c) => fmt::Display::fmt(c, f),
@@ -181,7 +182,11 @@ impl fmt::Display for CreateFulltextIndexClause {
         }
         write!(f, "ON :{}({})", self.label, props)?;
         if let Some(analyzer) = self.analyzer {
-            write!(f, " OPTIONS {{analyzer: '{analyzer}'}}")?;
+            if analyzer.stopwords() {
+                write!(f, " OPTIONS {{analyzer: '{analyzer}', stopwords: true}}")?;
+            } else {
+                write!(f, " OPTIONS {{analyzer: '{analyzer}'}}")?;
+            }
         }
         Ok(())
     }
@@ -233,6 +238,32 @@ impl fmt::Display for CreateConstraintClause {
     }
 }
 
+impl fmt::Display for DropConstraintClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DROP CONSTRAINT")?;
+        if let Some(n) = &self.name {
+            write!(f, " {n}")?;
+        }
+        if self.if_exists {
+            f.write_str(" IF EXISTS")?;
+        }
+        if let Some(label) = &self.label {
+            let props = self
+                .properties
+                .iter()
+                .map(|p| format!("n.{p}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.properties.len() == 1 {
+                write!(f, " FOR (n:{label}) REQUIRE {props} IS UNIQUE")?;
+            } else {
+                write!(f, " FOR (n:{label}) REQUIRE ({props}) IS UNIQUE")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for CreateIndexClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CREATE INDEX ")?;
@@ -241,6 +272,16 @@ impl fmt::Display for CreateIndexClause {
         }
         if self.if_not_exists {
             f.write_str("IF NOT EXISTS ")?;
+        }
+        if self.relationship {
+            let properties: Vec<String> =
+                self.properties.iter().map(|p| format!("r.{p}")).collect();
+            return write!(
+                f,
+                "FOR ()-[r:{}]-() ON ({})",
+                self.label,
+                properties.join(", ")
+            );
         }
         let properties: Vec<String> = self.properties.iter().map(|p| format!("n.{p}")).collect();
         write!(f, "FOR (n:{}) ON ({})", self.label, properties.join(", "))
@@ -271,7 +312,14 @@ impl fmt::Display for ForeachClause {
 
 impl fmt::Display for CallSubqueryClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CALL {{ {} }}", self.query)
+        write!(f, "CALL {{ {} }}", self.query)?;
+        if let Some(itx) = &self.in_transactions {
+            f.write_str(" IN TRANSACTIONS")?;
+            if let Some(n) = &itx.batch_rows {
+                write!(f, " OF {n} ROWS")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -299,6 +347,9 @@ impl fmt::Display for CallClause {
                 if let Some(a) = &it.alias {
                     write!(f, " AS {a}")?;
                 }
+            }
+            if let Some(w) = &self.where_ {
+                write!(f, " WHERE {w}")?;
             }
         }
         Ok(())
@@ -589,6 +640,13 @@ impl fmt::Display for Expression {
             }
             ExpressionKind::Exists(p) => write!(f, "exists({})", p),
             ExpressionKind::ExistsSubquery(mc) => write!(f, "EXISTS {{ {mc} }}"),
+            ExpressionKind::Subquery(sq) => {
+                let word = match sq.kind {
+                    SubqueryKind::Count => "COUNT",
+                    SubqueryKind::Collect => "COLLECT",
+                };
+                write!(f, "{word} {{ {} }}", sq.query)
+            }
             ExpressionKind::List(items) => {
                 f.write_str("[")?;
                 write_list(f, items, ", ")?;

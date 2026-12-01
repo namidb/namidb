@@ -204,6 +204,15 @@ fn ingest_edge_batch(
     let (src_idx, src_array) = fixed16_column(batch, "src")?;
     let (dst_idx, dst_array) = fixed16_column(batch, "dst")?;
     let prop_indices = collect_property_columns(&schema, &[src_idx, dst_idx])?;
+    // 3.6 review: a blind upsert replaces a pair's whole physical row, which
+    // for a type holding parallel relationships would silently delete every
+    // relationship of the pair but one. Refuse instead.
+    if writer.edge_type_has_parallel_rows(edge_type) {
+        return Err(Error::precondition(format!(
+            "edge type `{edge_type}` holds parallel relationships; the bulk edge loader \
+             would replace them (load it through CREATE instead)"
+        )));
+    }
 
     for row in 0..batch.num_rows() {
         if src_array.is_null(row) || dst_array.is_null(row) {
@@ -214,6 +223,17 @@ fn ingest_edge_batch(
         let src = NodeId::from_uuid(Uuid::from_bytes(fixed16_at(src_array, row)));
         let dst = NodeId::from_uuid(Uuid::from_bytes(fixed16_at(dst_array, row)));
         let properties = build_row_properties(batch, &prop_indices, row)?;
+        // 3.6 gate (FMT-4): a column named like the reserved parallel-row
+        // property would write data 3.6 reads as relationship metadata.
+        if properties
+            .keys()
+            .any(|name| crate::parallel_edges::is_reserved_property(name))
+        {
+            return Err(Error::precondition(format!(
+                "relationship property name `{}` is reserved",
+                crate::parallel_edges::PARALLEL_PROPERTY
+            )));
+        }
         let record = EdgeWriteRecord {
             properties,
             schema_version: 1,

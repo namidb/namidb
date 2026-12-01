@@ -562,8 +562,8 @@ impl EdgePageChecksumDirectory {
                 .get(header_end..hashes_end)
                 .ok_or_else(|| corrupted("page checksum values truncated"))?;
             let mut checksums = Vec::with_capacity(page_count as usize);
-            for raw in hashes.chunks_exact(8) {
-                checksums.push(u64::from_le_bytes(raw.try_into().unwrap()));
+            for raw in hashes.as_chunks::<8>().0 {
+                checksums.push(u64::from_le_bytes(*raw));
             }
             sections.push(SectionPageChecksums {
                 offset,

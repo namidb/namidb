@@ -9,6 +9,11 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
+/// A read that touches storage, so it takes a read slot. (A storage-free
+/// `RETURN 1` is admitted on a gate of its own since 3.6; see the end of
+/// the test.)
+const GATED: &str = "MATCH (q:Q) RETURN count(q) AS one";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     // MUST run before anything touches the gate: one permit, 100ms window.
@@ -65,7 +70,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     // A read while the gate is full waits in line for the whole window,
     // then gets a retryable 503 naming the knob, with `Retry-After`.
     let waited = std::time::Instant::now();
-    let (status, body, retry_after) = post_full(app.clone(), "RETURN 1 AS one").await;
+    let (status, body, retry_after) = post_full(app.clone(), GATED).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(
         waited.elapsed() >= Duration::from_millis(100),
@@ -83,6 +88,31 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
         "refusals carry Retry-After"
     );
 
+    // A storage-free read does not queue behind the full gate (3.6).
+    let bypassed = namidb_server::statement::trivial_reads_bypassed();
+    let waited = std::time::Instant::now();
+    let (status, body) = post(app.clone(), "RETURN 1 AS one").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        waited.elapsed() < Duration::from_millis(100),
+        "RETURN 1 must not wait for a read slot: {:?}",
+        waited.elapsed()
+    );
+    assert!(namidb_server::statement::trivial_reads_bypassed() > bypassed);
+
+    // 3.6 review (SRV-3): storage-free is not cheap. A loop over a large
+    // list queues like any read (3.5.5) instead of taking a bypass permit.
+    let (status, body) = post(
+        app.clone(),
+        "RETURN reduce(s = 0, x IN range(1, 900000) | s + x) AS v",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a CPU-heavy storage-free read must take the read queue: {body}"
+    );
+
     // Writes are NOT gated here (they serialize on the writer lock).
     let (status, body) = post(app.clone(), "CREATE (:W {ok: true})").await;
     assert_eq!(
@@ -93,7 +123,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
 
     // A read that arrives while the gate is full is admitted as soon as the
     // slot frees up inside its window: queued, not refused.
-    let queued = tokio::spawn(post(app.clone(), "RETURN 1 AS one"));
+    let queued = tokio::spawn(post(app.clone(), GATED));
     tokio::time::sleep(Duration::from_millis(30)).await;
     drop(held);
     let (status, body) = queued.await.unwrap();
@@ -101,7 +131,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
 
     // Releasing the permit re-admits reads within the wait window.
     tokio::time::sleep(Duration::from_millis(10)).await;
-    let (status, body) = post(app.clone(), "RETURN 1 AS one").await;
+    let (status, body) = post(app.clone(), GATED).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
     // Clients that disconnect while queued leave the line: with the slot
@@ -111,7 +141,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
         .await
         .unwrap();
     let abandoned: Vec<_> = (0..20)
-        .map(|_| tokio::spawn(post(app.clone(), "RETURN 1 AS one")))
+        .map(|_| tokio::spawn(post(app.clone(), GATED)))
         .collect();
     tokio::time::sleep(Duration::from_millis(30)).await;
     for request in &abandoned {
@@ -122,7 +152,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     }
     drop(held);
     let started = std::time::Instant::now();
-    let (status, body) = post(app.clone(), "RETURN 1 AS one").await;
+    let (status, body) = post(app.clone(), GATED).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(started.elapsed() < Duration::from_millis(100));
 
@@ -195,7 +225,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
         .await
         .unwrap();
     let started = std::time::Instant::now();
-    let (status, body, retry_after) = post_full(timed.clone(), "RETURN 1 AS one").await;
+    let (status, body, retry_after) = post_full(timed.clone(), GATED).await;
     let waited = started.elapsed();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(retry_after.as_deref(), Some("2"));

@@ -231,6 +231,9 @@ async fn multi_mb_fixture() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_partner_lookup_reads_a_sliver_of_a_multi_mb_edge_sst() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let (counting, store, paths, loaded, fwd_bytes) = multi_mb_fixture().await;
 
     // Reader-node snapshot: committed manifest + empty memtable, cold caches.
@@ -296,6 +299,9 @@ async fn cold_partner_lookup_reads_a_sliver_of_a_multi_mb_edge_sst() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_edge_cursor_batch_reads_a_sliver_of_a_multi_mb_edge_sst() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let (counting, store, paths, loaded, fwd_bytes) = multi_mb_fixture().await;
     let memtable = Memtable::new();
     let view = memtable.snapshot_view();

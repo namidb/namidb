@@ -425,6 +425,11 @@ pub(crate) async fn run_sweep(
             memtable_snapshot_bytes_freed = report.memtable_snapshot_bytes_freed,
             restore_window_retained = report.restore_window_retained,
             restore_window_bytes = report.restore_window_bytes,
+            build_objects = report.build_objects,
+            build_objects_reclaimed = report.build_objects_reclaimed,
+            build_bytes_freed = report.build_bytes_freed,
+            build_basis_retained = report.build_basis_retained,
+            build_basis_retained_bytes = report.build_basis_retained_bytes,
             skipped_too_young = report.skipped_too_young,
             store_sst_bytes = report.store_sst_bytes,
             store_wal_bytes = report.store_wal_bytes,
@@ -1151,14 +1156,47 @@ async fn run_text_reanalysis(
     let prepared = match basis.prepare_text_reanalysis(&index).await {
         Ok(Some(prepared)) => prepared,
         Ok(None) => return,
+        // Stopped, not failed: the next start continues (from its durable
+        // checkpoint when it wrote one) without a backoff.
+        Err(namidb_storage::Error::Cancelled) => {
+            info!(namespace, index = %index, "full-text re-analysis stopped before its install");
+            return;
+        }
         Err(error) => {
             record_failure(&error);
             return;
         }
     };
     drop(basis);
+    if prepared.resumed() {
+        info!(
+            namespace,
+            index = %index,
+            basis_version = prepared.base_version(),
+            "full-text re-analysis resumed from its durable checkpoint"
+        );
+    }
+    // The durable checkpoint job of the base build: an install deletes it;
+    // an abandoned rebuild deletes it here (see `namidb_storage::search_build`).
+    let build_job = prepared.build_job();
     let (result, uploaded) =
         catch_up_and_install(prepared, writer, snapshot, writer_health, namespace).await;
+    if let Some(job) = build_job {
+        let discard = match &result {
+            Ok(()) => false,
+            // The generation was re-signed: the job's key no longer applies.
+            Err(TextReanalysisEnd::Restart(_)) => true,
+            // A lost race or a transient failure keeps the job: the retry
+            // resumes it (its scan is complete, so only the final merge and
+            // the catch-up run again). A broken job is dropped.
+            Err(TextReanalysisEnd::Failed(error)) => {
+                namidb_storage::search_build::resume_failure_is_permanent(error)
+            }
+        };
+        if discard {
+            job.discard().await;
+        }
+    }
     match &result {
         Ok(()) => {
             TEXT_REANALYSIS_RETRY
@@ -2110,6 +2148,145 @@ mod tests {
         );
     }
 
+    /// A re-analysis that stopped mid-build (the process went away after a
+    /// durable checkpoint) continues from that checkpoint once the namespace
+    /// is open again, installs, and leaves no build object behind.
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn text_reanalysis_resumes_its_checkpoint_after_a_reopen() {
+        use namidb_storage::manifest::TextIndexDescriptor;
+        use namidb_storage::search_build::{self, BuildCheckpointConfig, BuildKind};
+        use namidb_storage::text::TextAnalyzer;
+
+        let name = "text-reanalysis-resume";
+        let (_unused, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        writer
+            .register_text_index(
+                TextIndexDescriptor {
+                    analyzer: None,
+                    ..TextIndexDescriptor::new("doc_ft".into(), "Doc".into(), vec!["body".into()])
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        for n in 0..120 {
+            writer
+                .upsert_node(
+                    "Doc",
+                    NodeId::new(),
+                    &NodeWriteRecord {
+                        properties: BTreeMap::from([(
+                            "body".into(),
+                            Value::Str(format!("pensión jubilar {n}")),
+                        )]),
+                        schema_version: 0,
+                        labels: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        writer.flush(Schema::empty()).await.unwrap();
+        writer.compact_l0(&Schema::empty()).await.unwrap();
+        let namespace = paths.namespace().as_str().to_owned();
+        let config = |stop_after| BuildCheckpointConfig {
+            interval: Duration::from_secs(3600),
+            bytes: u64::MAX,
+            ttl: Duration::from_secs(3600),
+            max_resumes: 3,
+            remote_runs: true,
+            every_ids: Some(15),
+            stop_after,
+        };
+        let jobs = || async {
+            search_build::list_jobs(store.as_ref(), &paths)
+                .await
+                .unwrap()
+        };
+        let before = search_build::counters(BuildKind::TextReanalysis);
+
+        // First process: stops after its second checkpoint.
+        search_build::set_config_override(&namespace, Some(config(Some(2))));
+        let state = AppState::new(writer, None, name.into());
+        {
+            let writer = state.writer.lock().await;
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        let task = maybe_start_text_reanalysis(
+            &scheduler,
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            None,
+        )
+        .expect("a legacy index starts a re-analysis");
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the stopped re-analysis ends")
+            .unwrap();
+        assert_eq!(jobs().await.len(), 1, "the stop left a durable job");
+        drop(scheduler);
+        drop(state);
+
+        // Second process.
+        search_build::set_config_override(&namespace, Some(config(None)));
+        let writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let state = AppState::new(writer, None, name.into());
+        {
+            let writer = state.writer.lock().await;
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        let task = maybe_start_text_reanalysis(
+            &scheduler,
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            None,
+        )
+        .expect("the stop was not a failure: it restarts right away");
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the resumed re-analysis finishes")
+            .unwrap();
+        let analyzer = state
+            .writer
+            .lock()
+            .await
+            .current_manifest()
+            .text_indexes
+            .iter()
+            .find(|descriptor| descriptor.name == "doc_ft")
+            .and_then(|descriptor| descriptor.analyzer);
+        assert_eq!(analyzer, Some(TextAnalyzer::Folded));
+        let after = search_build::counters(BuildKind::TextReanalysis);
+        assert!(after.resumed > before.resumed, "{after:?}");
+        assert!(after.completed > before.completed, "{after:?}");
+        for _ in 0..200 {
+            if jobs().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(jobs().await.is_empty(), "the installed job is deleted");
+        let mut rendered = String::new();
+        crate::metrics::render_search_build(&mut rendered);
+        assert!(rendered.contains(
+            "namidb_search_build_resumes_total{kind=\"text_reanalysis\",outcome=\"resumed\"}"
+        ));
+        search_build::set_config_override(&namespace, None);
+    }
+
     /// Barrier-based fairness and burst-coalescing regression:
     ///
     /// * the sole worker blocks inside the first pass's SST GET;
@@ -2208,12 +2385,25 @@ mod tests {
             );
         }
         let rendered = state.metrics.render();
-        assert!(rendered
-            .contains("namidb_compactions_total{trigger=\"periodic\",status=\"applied\"} 1"));
-        assert!(rendered
-            .contains("namidb_compactions_total{trigger=\"reactive\",status=\"applied\"} 1"));
-        assert!(rendered
-            .contains("namidb_compactions_total{trigger=\"reactive\",status=\"coalesced\"} 63"));
+        let compactions: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("namidb_compactions_total{"))
+            .collect();
+        assert!(
+            rendered
+                .contains("namidb_compactions_total{trigger=\"periodic\",status=\"applied\"} 1"),
+            "{compactions:?}"
+        );
+        assert!(
+            rendered
+                .contains("namidb_compactions_total{trigger=\"reactive\",status=\"applied\"} 1"),
+            "{compactions:?}"
+        );
+        assert!(
+            rendered
+                .contains("namidb_compactions_total{trigger=\"reactive\",status=\"coalesced\"} 63"),
+            "{compactions:?}"
+        );
     }
 
     /// `wait_idle()` alone cannot protect a janitor: a reactive trigger may

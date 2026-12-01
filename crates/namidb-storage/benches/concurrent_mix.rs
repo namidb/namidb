@@ -280,7 +280,7 @@ async fn run_concurrent_mix(
             let mut count: u64 = 0;
 
             while !stop.load(Ordering::Acquire) {
-                if count > 0 && count % refresh_every == 0 {
+                if count > 0 && count.is_multiple_of(refresh_every) {
                     current = manifest_store
                         .load_current()
                         .await

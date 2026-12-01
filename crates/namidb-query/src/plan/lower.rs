@@ -21,6 +21,14 @@ use crate::parser::{
     SingleQuery, SourceSpan, UnaryOp, UnwindClause, WithClause,
 };
 
+// 3.6 fcy: COUNT { } / COLLECT { } subquery expressions and the
+// CALL { } IN TRANSACTIONS batch plan.
+mod subquery_expr;
+pub use subquery_expr::{
+    in_transactions_imports, lower_in_transactions_batch, InTransactionsImport,
+    IN_TRANSACTIONS_ROWS_PARAM,
+};
+
 /// Error returned by [`lower`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
@@ -215,7 +223,7 @@ fn lower_clause_seq(
             }
             Clause::Unwind(u) => {
                 let base = plan.take().unwrap_or(LogicalPlan::Empty);
-                plan = Some(lower_unwind(u, base, ctx)?);
+                plan = Some(subquery_expr::lower_unwind_hoisting(u, base, ctx)?);
             }
             Clause::Create(c) => {
                 let base = plan.take().unwrap_or(LogicalPlan::Empty);
@@ -227,7 +235,7 @@ fn lower_clause_seq(
             }
             Clause::Set(s) => {
                 let base = require_input(plan.take(), clause.span())?;
-                plan = Some(lower_set(s, base, ctx)?);
+                plan = Some(subquery_expr::lower_set_hoisting(s, base, ctx)?);
             }
             Clause::Remove(r) => {
                 let base = require_input(plan.take(), clause.span())?;
@@ -316,6 +324,14 @@ fn lower_clause_seq(
                     clause.span(),
                 ));
             }
+            Clause::DropConstraint(_) => {
+                return Err(LowerError::new(
+                    LowerErrorKind::UnsupportedFeature,
+                    "DROP CONSTRAINT is a schema command and must be the sole \
+                     statement; it cannot be lowered to a query plan",
+                    clause.span(),
+                ));
+            }
             Clause::CreateIndex(_) => {
                 return Err(LowerError::new(
                     LowerErrorKind::UnsupportedFeature,
@@ -333,16 +349,73 @@ fn lower_clause_seq(
                 ));
             }
             Clause::Call(c) => {
-                // CALL is a leading source clause (like MATCH). For v0 it must
-                // be the first clause — a CALL after a WITH/MATCH is rejected.
-                if plan.is_some() {
-                    return Err(LowerError::new(
-                        LowerErrorKind::InvalidPattern,
-                        "CALL must be the first clause in a query",
-                        clause.span(),
-                    ));
+                // CALL is a source clause (like MATCH). As the first clause it
+                // is a leaf; after MATCH / WITH / UNWIND (3.6) it runs once per
+                // input row, its arguments read from that row, and each row is
+                // joined with the procedure's records (`Apply`). With
+                // `NAMIDB_CALL_AFTER_CLAUSES=0` a later CALL is rejected.
+                match plan.take() {
+                    None => plan = Some(lower_call(c, ctx)?),
+                    // 3.6 c-call: after a write clause too, over the
+                    // statement's own staged writes (`NAMIDB_CALL_AFTER_WRITE=0`
+                    // refuses it again).
+                    Some(base)
+                        if (!base.contains_write()
+                            || crate::exec::plan_routes::enabled(
+                                crate::exec::plan_routes::Route::CallAfterWrite,
+                            ))
+                            && crate::exec::plan_routes::enabled(
+                                crate::exec::plan_routes::Route::CallAfterClauses,
+                            ) =>
+                    {
+                        // Without YIELD the procedure's canonical columns
+                        // would silently replace bound variables of the
+                        // same name.
+                        if c.yield_items.is_empty() {
+                            return Err(LowerError::new(
+                                LowerErrorKind::InvalidPattern,
+                                "a CALL after other clauses must name its columns with YIELD",
+                                clause.span(),
+                            ));
+                        }
+                        // 3.6 c-call: after a write, only the procedures that
+                        // read the staged rows exactly like a MATCH (search,
+                        // graph algorithms). Schema introspection lists the
+                        // committed schema and runs as its own statement.
+                        if base.contains_write()
+                            && !crate::exec::procedure_writes::describable(
+                                c.namespace.as_deref(),
+                                &c.name,
+                            )
+                        {
+                            return Err(LowerError::new(
+                                LowerErrorKind::UnsupportedFeature,
+                                "only search.* and algo.* procedures can follow a write \
+                                 clause; run this CALL as its own statement",
+                                clause.span(),
+                            ));
+                        }
+                        for arg in &c.args {
+                            check_expression_bindings(arg, ctx)?;
+                        }
+                        // `YIELD … WHERE` goes above the Apply, where the
+                        // outer row is merged in: the predicate may read it.
+                        let call = lower_call_procedure(c, ctx)?;
+                        let applied = LogicalPlan::Apply {
+                            input: Box::new(base),
+                            subplan: Box::new(call),
+                            optional: None,
+                        };
+                        plan = Some(yield_where(c, applied, ctx)?);
+                    }
+                    Some(_) => {
+                        return Err(LowerError::new(
+                            LowerErrorKind::InvalidPattern,
+                            "CALL must be the first clause in a query",
+                            clause.span(),
+                        ));
+                    }
                 }
-                plan = Some(lower_call(c, ctx)?);
             }
             Clause::CallSubquery(cs) => {
                 let base = plan.take();
@@ -485,6 +558,16 @@ fn subquery_produced(query: &SingleQuery, subplan: &LogicalPlan) -> Vec<String> 
 /// YIELD items into `(source_column, binding_name)` and introduces the
 /// binding names so a following `RETURN`/`WITH` can see them.
 fn lower_call(c: &ast::CallClause, ctx: &mut LowerCtx) -> Result<LogicalPlan, LowerError> {
+    let plan = lower_call_procedure(c, ctx)?;
+    yield_where(c, plan, ctx)
+}
+
+/// The `CallProcedure` of a CALL clause, its YIELD columns introduced,
+/// without its `YIELD … WHERE`.
+fn lower_call_procedure(
+    c: &ast::CallClause,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
     let yield_items: Vec<(String, String)> = c
         .yield_items
         .iter()
@@ -493,12 +576,32 @@ fn lower_call(c: &ast::CallClause, ctx: &mut LowerCtx) -> Result<LogicalPlan, Lo
     for (_, bind) in &yield_items {
         ctx.introduce(bind, c.span)?;
     }
-    Ok(LogicalPlan::CallProcedure {
+    let plan = LogicalPlan::CallProcedure {
         namespace: c.namespace.clone(),
         name: c.name.clone(),
         args: c.args.clone(),
         yield_items,
-    })
+        limit_hint: None,
+        node_projection: Default::default(),
+    };
+    Ok(plan)
+}
+
+/// 3.6 fcy: `YIELD … WHERE <pred>` filters the yielded rows, like a
+/// `WITH * WHERE <pred>` right after the call (over `plan`, which binds the
+/// YIELD columns and, for a later CALL, the outer row).
+fn yield_where(
+    c: &ast::CallClause,
+    plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
+    match &c.where_ {
+        Some(pred) => {
+            check_expression_bindings(pred, ctx)?;
+            attach_where(plan, pred, ctx)
+        }
+        None => Ok(plan),
+    }
 }
 
 // ─────────────────────────── lowering ctx ────────────────────────────
@@ -725,7 +828,19 @@ fn optional_per_hop(m: &MatchClause, patterns: &[PatternPart], ctx: &LowerCtx) -
         && elem.head.labels.is_empty()
         && elem.head.properties.is_none()
         && target.properties.is_none()
+        && !(match_rel_properties_enabled() && elem.chain[0].0.properties.is_some())
         && !target.label_disjunction
+}
+
+/// `NAMIDB_MATCH_REL_PROPERTIES=0` restores the 3.5.5 behaviour of ignoring
+/// an inline property map on a MATCH relationship (`-[r:T {p: 1}]->`).
+fn match_rel_properties_enabled() -> bool {
+    !std::env::var("NAMIDB_MATCH_REL_PROPERTIES").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
 }
 
 /// Split a WHERE predicate into a SemiApply chain (for top-level
@@ -755,11 +870,19 @@ fn attach_where(
             None => residuals.push(term),
         }
     }
+    // 3.6 fcy: terms holding COUNT { } / COLLECT { } run after the plain
+    // ones, so the subqueries only run for rows the cheap terms keep.
+    let (with_subqueries, residuals): (Vec<_>, Vec<_>) = residuals
+        .into_iter()
+        .partition(subquery_expr::contains_hoistable_subquery);
     if let Some(residual) = rebuild_and_chain(residuals) {
         plan = LogicalPlan::Filter {
             input: Box::new(plan),
             predicate: residual,
         };
+    }
+    if !with_subqueries.is_empty() {
+        plan = subquery_expr::filter_with_subqueries(plan, with_subqueries, ctx)?;
     }
     Ok(plan)
 }
@@ -1022,6 +1145,7 @@ fn reject_nested_pattern_comprehension(expr: &Expression) -> Result<(), LowerErr
         }
         ExpressionKind::Exists(_)
         | ExpressionKind::ExistsSubquery(_)
+        | ExpressionKind::Subquery(_)
         | ExpressionKind::Star
         | ExpressionKind::Variable(_)
         | ExpressionKind::Parameter(_)
@@ -1483,7 +1607,36 @@ fn lower_rel_node(
             )
         }
     };
-    let rel_alias = rel.binding.as_ref().map(|b| b.name.clone());
+    // An inline property map on the relationship is a filter on it, so an
+    // anonymous relationship gets an internal binding to filter on.
+    let rel_filters: Vec<(ast::Identifier, Expression)> = match &rel.properties {
+        Some(_) if !match_rel_properties_enabled() => Vec::new(),
+        None => Vec::new(),
+        Some(PatternProperties::Literal(map)) => map
+            .entries
+            .iter()
+            .map(|(key, val)| (key.clone(), val.clone()))
+            .collect(),
+        Some(PatternProperties::Parameter { span, .. }) => {
+            return Err(LowerError::new(
+                LowerErrorKind::UnsupportedFeature,
+                "$params spread in a MATCH pattern is not supported yet; list the keys explicitly in WHERE",
+                *span,
+            ));
+        }
+    };
+    if !rel_filters.is_empty() && (rel.length.is_some() || optional) {
+        return Err(LowerError::new(
+            LowerErrorKind::UnsupportedFeature,
+            "an inline property map on a variable-length or OPTIONAL relationship is not supported yet; filter it in WHERE",
+            rel.span,
+        ));
+    }
+    let rel_alias = match (&rel.binding, rel_filters.is_empty()) {
+        (Some(b), _) => Some(b.name.clone()),
+        (None, true) => None,
+        (None, false) => Some(ctx.fresh_anon(rel.span).name),
+    };
     if let Some(name) = &rel_alias {
         ctx.introduce(name, rel.span)?;
     }
@@ -1553,6 +1706,14 @@ fn lower_rel_node(
         path_binding: None,
         unique_rels,
     };
+    if let Some(name) = plan_rel_alias(&plan) {
+        for (key, val) in &rel_filters {
+            plan = LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate: build_eq(&name, &key.name, val.clone(), rel.span),
+            };
+        }
+    }
     // Property checks on the target still ride as post-expand filters for the
     // non-OPTIONAL case (label checks are handled by the Expand above).
     if !optional {
@@ -1584,6 +1745,13 @@ fn lower_rel_node(
         }
     }
     Ok((plan, target_alias))
+}
+
+fn plan_rel_alias(plan: &LogicalPlan) -> Option<String> {
+    match plan {
+        LogicalPlan::Expand { rel_alias, .. } => rel_alias.clone(),
+        _ => None,
+    }
 }
 
 fn rel_type_names(rel: &RelationshipPattern) -> Vec<String> {
@@ -1762,6 +1930,10 @@ fn lower_projection(
 ) -> Result<LogicalPlan, LowerError> {
     let items_owned = expand_star_items(items, ctx)?;
     let (items_owned, input) = hoist_pattern_comprehensions(items_owned, input, ctx)?;
+    // 3.6 fcy: COUNT { } / COLLECT { } in the items (and ORDER BY keys).
+    let (items_owned, order_owned, input) =
+        subquery_expr::hoist_in_projection(items_owned, order_by, input, ctx)?;
+    let order_by: &[ast::OrderItem] = &order_owned;
     let items: &[AstProjectionItem] = &items_owned;
 
     // Validate item expressions reference live bindings. The WHERE
@@ -2846,6 +3018,8 @@ fn check_expression_bindings(expr: &Expression, ctx: &LowerCtx) -> Result<(), Lo
             // need their own scope visit). For now we accept them blind.
             Ok(())
         }
+        // Validated when its body is lowered (3.6 fcy).
+        ExpressionKind::Subquery(_) => Ok(()),
         ExpressionKind::List(items) => {
             for it in items {
                 check_expression_bindings(it, ctx)?;

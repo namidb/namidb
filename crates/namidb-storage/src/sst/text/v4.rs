@@ -36,8 +36,7 @@ use crate::sst::search_delta::{
     SearchVersionTableReader, SearchVersionTableRef, SearchVersionTableWriter,
 };
 use crate::text::{
-    avg_len, bm25_idf, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery,
-    PREFIX_EXPANSION_LIMIT,
+    avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery, PREFIX_EXPANSION_LIMIT,
 };
 
 #[path = "v4_external.rs"]
@@ -50,6 +49,8 @@ pub use external::{
     TextV4ExternalBuildMetrics, TextV4ExternalBuilder,
 };
 pub use merge::{merge_text_v4_segments, TextV4MergeOutput};
+// 3.6 t2: checkpoint/resume of node-corpus base builds.
+pub(crate) use external::{RunUpload, TextV4BaseCounters};
 
 pub const MAGIC_V4: &[u8; 8] = b"NAMIFT04";
 const TRAILER_MAGIC: &[u8; 8] = b"NFT4END!";
@@ -173,6 +174,48 @@ pub struct TextV4SearchResult {
     /// Conservative high-water mark of decoded postings, native-filter state,
     /// and the top-k heap retained simultaneously by this reader.
     pub peak_live_bytes: usize,
+}
+
+/// How many hits an FT4 scorer may return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextResultBound {
+    /// The best `k` hits.
+    TopK(usize),
+    /// Every hit, for an unbounded search on an authoritative segment: the
+    /// scorer fails with [`Error::SearchResultLimitExceeded`] as soon as it
+    /// has retained one hit more than `cap`, instead of ranking the whole
+    /// union first. Every retained hit is a distinct live document that
+    /// passed the native filters and phrases, so the count is exact.
+    AllUpTo(usize),
+}
+
+impl TextResultBound {
+    /// The heap size the scorer keeps.
+    fn retained(self) -> usize {
+        match self {
+            TextResultBound::TopK(k) => k,
+            TextResultBound::AllUpTo(cap) => cap.saturating_add(1),
+        }
+    }
+
+    fn fail_above(self) -> Option<usize> {
+        match self {
+            TextResultBound::TopK(_) => None,
+            TextResultBound::AllUpTo(cap) => Some(cap),
+        }
+    }
+}
+
+/// The typed result-limit error of an unbounded search that retained `hits`.
+fn unbounded_result_limit(hits: usize) -> Error {
+    crate::search_query_telemetry::record_early_limit(
+        crate::search_query_telemetry::EarlyLimitRoute::IndexScorer,
+    );
+    Error::SearchResultLimitExceeded {
+        index_kind: "full-text",
+        estimated_bytes: estimated_text_result_bytes(hits),
+        limit_bytes: crate::search_workspace::search_max_result_bytes(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -321,7 +364,33 @@ struct DocRecord {
     doc_len: u32,
 }
 
-#[derive(Debug)]
+/// Members probed per version-table batch while building a
+/// [`TextV4MemberMask`].
+const MEMBER_MASK_PROBE_BATCH: usize = 65_536;
+
+/// The documents of one FT4 segment that belong to a caller's member set
+/// (see [`TextV4Reader::member_mask`]): sparse ordinals or a bitmap,
+/// whichever is smaller.
+#[derive(Debug, Clone)]
+pub struct TextV4MemberMask {
+    mask: QueryMask,
+    row_count: u64,
+    members_found: usize,
+}
+
+impl TextV4MemberMask {
+    /// Members this segment holds live.
+    pub fn members_found(&self) -> usize {
+        self.members_found
+    }
+
+    /// Bytes the mask keeps resident.
+    pub fn resident_bytes(&self) -> usize {
+        self.mask.resident_bytes()
+    }
+}
+
+#[derive(Debug, Clone)]
 enum QueryMask {
     Sparse(Vec<u64>),
     Dense(Vec<u8>),
@@ -1482,6 +1551,43 @@ impl TextV4Reader {
         &self.footer.binding.segment
     }
 
+    /// Object length this reader was opened over.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Whether this already-open reader is exactly what [`Self::open`] would
+    /// return for `state` and `segment` now: its footer's lineage binding
+    /// (generation, index, whole segment reference and version-table
+    /// statistics) validates against them. Everything else `open` checks
+    /// (content digest, statistics, layout) depends only on the footer and
+    /// the segment reference, which the binding pins to the one it was
+    /// opened for, so a cached reader that rebinds needs no re-validation.
+    pub fn rebinds_to(&self, state: &SearchLsmState, segment: &SearchSegmentRef) -> bool {
+        self.footer.footer_version == FOOTER_VERSION
+            && state.kind == SearchLsmKind::Text
+            && self.footer.binding.validate(state, segment).is_ok()
+    }
+
+    /// Bytes a process-wide reader cache charges for this reader: the
+    /// resident metadata plus its decoded-dictionary block cache at its
+    /// bound (at most [`MAX_CACHED_DICTIONARY_BLOCKS`] blocks, each charged
+    /// at twice its raw size for the decoded form).
+    pub fn cache_weight_bytes(&self) -> usize {
+        let largest_raw = self
+            .footer
+            .dictionary
+            .iter()
+            .map(|block| block.wire.raw_len as usize)
+            .max()
+            .unwrap_or(0);
+        self.resident_metadata_bytes().saturating_add(
+            largest_raw
+                .saturating_mul(2)
+                .saturating_mul(MAX_CACHED_DICTIONARY_BLOCKS),
+        )
+    }
+
     pub fn version_reader(&self) -> &SearchVersionTableReader {
         &self.version_reader
     }
@@ -1618,6 +1724,34 @@ impl TextV4Reader {
         k: usize,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_exact_bounded(query, global, TextResultBound::TopK(k), groups)
+            .await
+    }
+
+    /// [`Self::search_query_exact`] under an explicit [`TextResultBound`].
+    pub async fn search_query_exact_bounded(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+    ) -> Result<TextV4SearchResult> {
+        self.search_query_exact_masked(query, global, bound, groups, None)
+            .await
+    }
+
+    /// [`Self::search_query_exact_bounded`] restricted to the documents of
+    /// `members` (3.6 c-v2), when given.
+    async fn search_query_exact_masked(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<TextV4SearchResult> {
+        let k = bound.retained();
+        let fail_above = bound.fail_above();
         if k == 0 || query.is_empty() || self.footer.doc_table.row_count == 0 {
             return Ok(TextV4SearchResult {
                 hits: Vec::new(),
@@ -1672,6 +1806,7 @@ impl TextV4Reader {
             .await?;
         let (allowed, applied_filter_groups, filter_peak_bytes) =
             self.load_filter_mask(groups).await?;
+        let allowed = self.restrict_to_members(allowed, members)?;
         let n_docs = usize::try_from(global.document_count)
             .map_err(|_| Error::invariant("global BM25 document count does not fit usize"))?;
         let corpus_avg_len = avg_len(global.total_document_len, n_docs);
@@ -1687,7 +1822,8 @@ impl TextV4Reader {
             }
             idfs.insert(
                 term.clone(),
-                bm25_idf(
+                crate::text::bm25_term_idf(
+                    term,
                     n_docs,
                     usize::try_from(df)
                         .map_err(|_| Error::invariant("global BM25 df does not fit usize"))?,
@@ -1823,6 +1959,9 @@ impl TextV4Reader {
                     if top_k.len() > retained_k {
                         top_k.pop();
                     }
+                    if fail_above.is_some_and(|cap| top_k.len() > cap) {
+                        return Err(unbounded_result_limit(top_k.len()));
+                    }
                 };
             }
 
@@ -1935,18 +2074,49 @@ impl TextV4Reader {
         k: usize,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_base_block_max_bounded(query, global, TextResultBound::TopK(k), groups)
+            .await
+    }
+
+    /// [`Self::search_query_base_block_max_exact`] under an explicit
+    /// [`TextResultBound`]. With [`TextResultBound::AllUpTo`] nothing can be
+    /// pruned before the cap is exceeded, so the scorer runs the plain
+    /// block-at-a-time merge and fails on the first hit past the cap.
+    pub async fn search_query_base_block_max_bounded(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+    ) -> Result<TextV4SearchResult> {
+        self.search_query_base_block_max_members(query, global, bound, groups, None)
+            .await
+    }
+
+    /// [`Self::search_query_base_block_max_bounded`] restricted to the
+    /// documents of `members` (3.6 c-v2): the exact top-k among them, with
+    /// the same scores, from the same postings.
+    pub async fn search_query_base_block_max_members(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<TextV4SearchResult> {
         if !self.is_authoritative_base_for(global) {
             return self
                 .search_query_exact_with_block_max_fallback(
                     query,
                     global,
-                    k,
+                    bound,
                     groups,
+                    members,
                     "non_authoritative_base",
                 )
                 .await;
         }
-        self.search_query_segment_block_max_exact(query, global, k, groups)
+        self.search_query_segment_block_max_bounded(query, global, bound, groups, members)
             .await
     }
 
@@ -1967,6 +2137,50 @@ impl TextV4Reader {
         k: usize,
         groups: &[(String, Vec<SearchFilterValue>)],
     ) -> Result<TextV4SearchResult> {
+        self.search_query_segment_block_max_bounded(
+            query,
+            global,
+            TextResultBound::TopK(k),
+            groups,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::search_query_segment_block_max_exact`] restricted to the
+    /// documents of `members` (3.6 c-v2).
+    pub async fn search_query_segment_block_max_members(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        k: usize,
+        groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<TextV4SearchResult> {
+        self.search_query_segment_block_max_bounded(
+            query,
+            global,
+            TextResultBound::TopK(k),
+            groups,
+            members,
+        )
+        .await
+    }
+
+    /// [`Self::search_query_segment_block_max_exact`] under an explicit
+    /// [`TextResultBound`]. `AllUpTo` is only exact on a segment whose hits
+    /// are the final answer (an authoritative single base): a segment of a
+    /// larger generation still needs reconciliation.
+    async fn search_query_segment_block_max_bounded(
+        &self,
+        query: &TextQuery,
+        global: &TextV4GlobalStats,
+        bound: TextResultBound,
+        groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<TextV4SearchResult> {
+        let k = bound.retained();
+        let fail_above = bound.fail_above();
         if k == 0 || query.is_empty() || self.footer.doc_table.row_count == 0 {
             return Ok(TextV4SearchResult {
                 hits: Vec::new(),
@@ -2031,7 +2245,8 @@ impl TextV4Reader {
             }
             idfs.insert(
                 term.clone(),
-                bm25_idf(
+                crate::text::bm25_term_idf(
+                    term,
                     n_docs,
                     usize::try_from(df)
                         .map_err(|_| Error::invariant("global BM25 df does not fit usize"))?,
@@ -2091,8 +2306,9 @@ impl TextV4Reader {
                 .search_query_exact_with_block_max_fallback(
                     query,
                     global,
-                    k,
+                    bound,
                     groups,
+                    members,
                     "unsafe_block_bound",
                 )
                 .await;
@@ -2100,7 +2316,10 @@ impl TextV4Reader {
 
         // MaxScore needs no positions, and keeps one bit per term per pending
         // candidate.
+        // An unbounded scan can prune nothing before it fails, so MaxScore's
+        // bookkeeping would only cost.
         let use_maxscore = query.phrases.is_empty()
+            && fail_above.is_none()
             && cursors.len() > 1
             && cursors.len() <= MAXSCORE_MAX_TERMS
             && maxscore_enabled();
@@ -2118,6 +2337,7 @@ impl TextV4Reader {
             .await?;
         let (allowed, applied_filter_groups, filter_peak_bytes) =
             self.load_filter_mask(groups).await?;
+        let allowed = self.restrict_to_members(allowed, members)?;
         let mask_bytes = allowed.as_ref().map(QueryMask::resident_bytes).unwrap_or(0);
         let mut peak_live_bytes = filter_peak_bytes.max(mask_bytes);
         let mut postings_decoded = 0usize;
@@ -2232,6 +2452,9 @@ impl TextV4Reader {
                         top_k.push(RankedOrdinal { doc, score });
                         if top_k.len() > retained_k {
                             top_k.pop();
+                        }
+                        if fail_above.is_some_and(|cap| top_k.len() > cap) {
+                            return Err(unbounded_result_limit(top_k.len()));
                         }
                     }
                 }
@@ -2356,11 +2579,14 @@ impl TextV4Reader {
         &self,
         query: &TextQuery,
         global: &TextV4GlobalStats,
-        k: usize,
+        bound: TextResultBound,
         groups: &[(String, Vec<SearchFilterValue>)],
+        members: Option<&TextV4MemberMask>,
         reason: &'static str,
     ) -> Result<TextV4SearchResult> {
-        let mut result = self.search_query_exact(query, global, k, groups).await?;
+        let mut result = self
+            .search_query_exact_masked(query, global, bound, groups, members)
+            .await?;
         result.block_max_fallback = Some(reason);
         Ok(result)
     }
@@ -3082,6 +3308,72 @@ impl TextV4Reader {
     }
 
     async fn expand_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        if crate::warm::text_prefix_expand_batched() {
+            self.expand_prefix_batched(prefix).await
+        } else {
+            self.expand_prefix_serial(prefix).await
+        }
+    }
+
+    /// [`Self::expand_prefix_serial`] reading the candidate dictionary blocks
+    /// with one coalesced read per round instead of one read per block. The
+    /// first candidate is the first block whose last term is not below
+    /// `prefix` (binary search on the footer directory); a round takes
+    /// blocks from there until their terms cover the expansion limit or a
+    /// block cannot hold the prefix, so it reads about what the serial walk
+    /// would, in one round trip. Same terms, same order.
+    async fn expand_prefix_batched(&self, prefix: &str) -> Result<Vec<String>> {
+        crate::warm::note_text_prefix_expand(true);
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dictionary = &self.footer.dictionary;
+        let mut index =
+            dictionary.partition_point(|reference| reference.last_term.as_str() < prefix);
+        let mut expanded = Vec::new();
+        while index < dictionary.len() {
+            // Every block after the first candidate starts at or above
+            // `prefix`; it can hold the prefix only if it starts with it.
+            if !expanded.is_empty() && !dictionary[index].first_term.starts_with(prefix) {
+                break;
+            }
+            let mut round = vec![index];
+            let mut terms = dictionary[index].term_count as usize;
+            while terms < PREFIX_EXPANSION_LIMIT.saturating_add(1)
+                && round.len() < PREFIX_BATCH_MAX_BLOCKS
+            {
+                let candidate = index + round.len();
+                if candidate >= dictionary.len()
+                    || !dictionary[candidate].first_term.starts_with(prefix)
+                {
+                    break;
+                }
+                terms = terms.saturating_add(dictionary[candidate].term_count as usize);
+                round.push(candidate);
+            }
+            let blocks = self
+                .read_dictionary_blocks(&round.iter().map(|i| &dictionary[*i]).collect::<Vec<_>>())
+                .await?;
+            for entries in blocks {
+                for entry in entries.iter() {
+                    if entry.term.starts_with(prefix) {
+                        expanded.push(entry.term.clone());
+                        if expanded.len() == PREFIX_EXPANSION_LIMIT {
+                            return Ok(expanded);
+                        }
+                    } else if entry.term.as_str() > prefix {
+                        return Ok(expanded);
+                    }
+                }
+            }
+            index += round.len();
+        }
+        Ok(expanded)
+    }
+
+    /// The 3.5.4 prefix walk: one dictionary block per read.
+    async fn expand_prefix_serial(&self, prefix: &str) -> Result<Vec<String>> {
+        crate::warm::note_text_prefix_expand(false);
         if prefix.is_empty() {
             return Ok(Vec::new());
         }
@@ -3139,7 +3431,6 @@ impl TextV4Reader {
         &self,
         reference: &DictionaryBlockRef,
     ) -> Result<Arc<Vec<TermEntry>>> {
-        const MAX_CACHED_DICTIONARY_BLOCKS: usize = 16;
         let key = reference.wire.range()?.start;
         if let Some(cached) = self
             .dictionary_blocks
@@ -3167,6 +3458,68 @@ impl TextV4Reader {
         }
         cache.insert(key, entries.clone());
         Ok(entries)
+    }
+
+    /// [`Self::read_dictionary_block`] for several blocks: cached ones from
+    /// the reader's block cache, the rest with one coalesced read. Same
+    /// order as `references`.
+    async fn read_dictionary_blocks(
+        &self,
+        references: &[&DictionaryBlockRef],
+    ) -> Result<Vec<Arc<Vec<TermEntry>>>> {
+        let mut out: Vec<Option<Arc<Vec<TermEntry>>>> = {
+            let cache = self
+                .dictionary_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            references
+                .iter()
+                .map(|reference| {
+                    reference
+                        .wire
+                        .range()
+                        .map(|range| cache.get(&range.start).cloned())
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let missing = out
+            .iter()
+            .zip(references)
+            .filter(|(cached, _)| cached.is_none())
+            .map(|(_, reference)| reference.wire.range())
+            .collect::<Result<Vec<_>>>()?;
+        if !missing.is_empty() {
+            let bodies = self.source.read_blocks_coalesced(&missing).await?;
+            if bodies.len() != missing.len() {
+                return Err(Error::invariant(
+                    "text v4 source returned wrong dictionary block count",
+                ));
+            }
+            let mut bodies = bodies.into_iter();
+            for (slot, reference) in out.iter_mut().zip(references) {
+                if slot.is_some() {
+                    continue;
+                }
+                let body = bodies
+                    .next()
+                    .ok_or_else(|| Error::invariant("text v4 dictionary block missing"))?;
+                let entries = Arc::new(self.decode_dictionary_block(&body, reference)?);
+                let mut cache = self
+                    .dictionary_blocks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.len() >= MAX_CACHED_DICTIONARY_BLOCKS {
+                    cache.clear();
+                }
+                cache.insert(reference.wire.range()?.start, entries.clone());
+                *slot = Some(entries);
+            }
+        }
+        out.into_iter()
+            .map(|entries| {
+                entries.ok_or_else(|| Error::invariant("text v4 dictionary block missing"))
+            })
+            .collect()
     }
 
     async fn verify_term_postings(&self, entry: &TermEntry) -> Result<u64> {
@@ -3445,6 +3798,84 @@ impl TextV4Reader {
         Ok((combined, applied, peak_live_bytes))
     }
 
+    /// The documents of this segment among `members` (sorted ascending,
+    /// distinct NodeIds), as an ordinal mask a scorer ANDs with its filter
+    /// mask (3.6 c-v2). Resolved through the version table: a member this
+    /// segment holds live maps to its payload ordinal, which is its
+    /// document ordinal; suppressed and absent members map to nothing.
+    /// Ordinals must rise with the members (the document table is
+    /// NodeId-sorted), so a version table that disagrees with the document
+    /// table is an invariant error (the caller falls back), never a wrong
+    /// mask.
+    pub async fn member_mask(&self, members: &[[u8; 16]]) -> Result<TextV4MemberMask> {
+        let row_count = self.footer.doc_table.row_count;
+        if members.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::invariant(
+                "text v4 member mask needs sorted distinct members",
+            ));
+        }
+        let mut ordinals: Vec<u64> = Vec::new();
+        for chunk in members.chunks(MEMBER_MASK_PROBE_BATCH) {
+            crate::cancel::check()?;
+            let versions = self.version_reader.point_probe_many(chunk).await?;
+            if versions.len() != chunk.len() {
+                return Err(Error::invariant(
+                    "text v4 member probe returned the wrong record count",
+                ));
+            }
+            for (member, version) in chunk.iter().zip(versions) {
+                let Some(version) = version else {
+                    continue;
+                };
+                if version.node_id != *member {
+                    return Err(Error::invariant(
+                        "text v4 member probe returned another node's version",
+                    ));
+                }
+                let SearchVersionOperation::Live { payload_ordinal } = version.operation else {
+                    continue;
+                };
+                if payload_ordinal >= row_count
+                    || ordinals.last().is_some_and(|last| *last >= payload_ordinal)
+                {
+                    return Err(Error::invariant(
+                        "text v4 member ordinals disagree with the document table",
+                    ));
+                }
+                ordinals.push(payload_ordinal);
+            }
+        }
+        let members_found = ordinals.len();
+        Ok(TextV4MemberMask {
+            mask: QueryMask::from_sorted_sparse(ordinals, row_count)?,
+            row_count,
+            members_found,
+        })
+    }
+
+    /// `allowed` (the filter-group mask, `None` = every document) ANDed
+    /// with `members`, when given.
+    fn restrict_to_members(
+        &self,
+        allowed: Option<QueryMask>,
+        members: Option<&TextV4MemberMask>,
+    ) -> Result<Option<QueryMask>> {
+        let Some(members) = members else {
+            return Ok(allowed);
+        };
+        let row_count = self.footer.doc_table.row_count;
+        if members.row_count != row_count {
+            return Err(Error::invariant(
+                "text v4 member mask belongs to another segment",
+            ));
+        }
+        let restricted = match allowed {
+            None => members.mask.clone(),
+            Some(allowed) => allowed.intersect(members.mask.clone(), row_count)?,
+        };
+        Ok(Some(restricted))
+    }
+
     async fn read_doc_records(&self, ordinals: &[u64]) -> Result<Vec<DocRecord>> {
         let mut records = Vec::with_capacity(ordinals.len());
         for chunk in ordinals.chunks(MAX_DOC_BATCH) {
@@ -3507,13 +3938,96 @@ impl TextV4Reader {
         Ok(start..start + (last - first) * DOC_RECORD_LEN)
     }
 
-    /// Read-path metadata of this segment that every query touches: the
-    /// term dictionary (term entries with their posting-block bounds), the
-    /// document table and the version table. Returns the bytes warmed into
-    /// the shared range cache as exact blocks (coalesced into a few large
-    /// reads), or 0 when it would exceed `budget`. Dictionary blocks and
-    /// version pages are checksum-validated before they count.
+    /// Read-path metadata of this segment that every query touches, warmed
+    /// into the shared range cache: see [`Self::prefetch_read_metadata_partial`]
+    /// (the default) and [`Self::prefetch_read_metadata_all_or_nothing`]
+    /// (`NAMIDB_TEXT_PREFETCH=legacy`). Returns the bytes warmed.
     pub async fn prefetch_read_metadata(&self, budget: u64) -> Result<u64> {
+        if crate::warm::text_prefetch_partial() {
+            Ok(self.prefetch_read_metadata_partial(budget).await?.total())
+        } else {
+            self.prefetch_read_metadata_all_or_nothing(budget).await
+        }
+    }
+
+    /// The term dictionary, then the version table, then the document
+    /// table, each warmed when it fits what is left of `budget` (a large
+    /// base whose document table does not fit still gets the dictionary
+    /// every query and the posting-head walk need). Each is read as exact
+    /// blocks coalesced into a few large reads; dictionary blocks and
+    /// version pages are checksum-validated before they count.
+    pub async fn prefetch_read_metadata_partial(
+        &self,
+        budget: u64,
+    ) -> Result<TextV4MetadataPrefetch> {
+        let span_bytes = |ranges: &[Range<u64>]| {
+            ranges
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum::<u64>()
+        };
+        let dictionary = self
+            .footer
+            .dictionary
+            .iter()
+            .map(|reference| reference.wire.range())
+            .collect::<Result<Vec<_>>>()?;
+        let mut report = TextV4MetadataPrefetch::default();
+        let mut remaining = budget;
+        let dictionary_bytes = span_bytes(&dictionary);
+        if dictionary_bytes <= remaining {
+            if dictionary_bytes > 0 {
+                let bodies = self.source.read_blocks_warm(&dictionary).await?;
+                for (reference, body) in self.footer.dictionary.iter().zip(&bodies) {
+                    decode_block(body, &reference.wire, "dictionary block")?;
+                }
+            }
+            report.dictionary_bytes = dictionary_bytes;
+            report.dictionary_resident = true;
+            remaining -= dictionary_bytes;
+        } else {
+            report.skipped = true;
+        }
+        let pages = self.version_reader.page_ranges()?;
+        let version_bytes = span_bytes(&pages);
+        if version_bytes <= remaining {
+            if version_bytes > 0 {
+                crate::cancel::check()?;
+                let bodies = self.source.read_blocks_warm(&pages).await?;
+                self.version_reader.validate_pages(&bodies)?;
+            }
+            report.version_bytes = version_bytes;
+            remaining -= version_bytes;
+        } else {
+            report.skipped = true;
+        }
+        let rows = self.footer.doc_table.row_count;
+        let doc_chunks = (0..rows.div_ceil(DOC_TABLE_CHUNK_RECORDS))
+            .map(|chunk_id| self.doc_table_chunk_range(chunk_id))
+            .collect::<Result<Vec<_>>>()?;
+        let doc_table_bytes = span_bytes(&doc_chunks);
+        if doc_table_bytes <= remaining {
+            if doc_table_bytes > 0 {
+                crate::cancel::check()?;
+                self.source.read_blocks_warm(&doc_chunks).await?;
+            }
+            report.doc_table_bytes = doc_table_bytes;
+        } else {
+            report.skipped = true;
+        }
+        crate::warm::note_text_metadata(
+            report.dictionary_bytes,
+            report.version_bytes,
+            report.doc_table_bytes,
+            report.skipped,
+        );
+        Ok(report)
+    }
+
+    /// The 3.5.4 warm-up: the dictionary, the document table and the
+    /// version table together, or nothing (0) when they would exceed
+    /// `budget`.
+    pub async fn prefetch_read_metadata_all_or_nothing(&self, budget: u64) -> Result<u64> {
         let dictionary = self
             .footer
             .dictionary
@@ -3547,11 +4061,138 @@ impl TextV4Reader {
 
     /// Warm the head of each term's posting list into the range cache: its
     /// first block, and the blocks after it within [`HEAD_WINDOW_BYTES`].
-    /// Terms go in descending document frequency until `budget` is spent:
-    /// long lists are the ones a new query reads in several dependent
-    /// rounds, while a rare term's single block is read in the query's first
-    /// round anyway. Blocks are checksum-validated. Returns the bytes warmed.
+    /// Terms go in descending document frequency (ties: dictionary order)
+    /// until `budget` is spent: long lists are the ones a new query reads in
+    /// several dependent rounds, while a rare term's single block is read in
+    /// the query's first round anyway. Blocks are checksum-validated.
+    /// Returns the bytes warmed.
+    ///
+    /// The dictionary is read in chunks of at most
+    /// [`HEAD_DICTIONARY_CHUNK_BYTES`] (one coalesced read each, cache hits
+    /// once [`Self::prefetch_read_metadata_partial`] warmed it), and only the
+    /// best candidates that fit `budget` are kept while it is walked (at most
+    /// [`MAX_HEAD_CANDIDATES`]), so memory is bounded by the budget, not the
+    /// vocabulary. The selection equals [`Self::prefetch_posting_heads_legacy`]'s
+    /// whenever the candidate cap is not reached; with it, a shorter prefix
+    /// of the same order.
     pub async fn prefetch_posting_heads(&self, budget: u64) -> Result<u64> {
+        self.posting_heads_walk(budget, HEAD_DICTIONARY_CHUNK_BYTES)
+            .await
+            .map(|(warmed, _)| warmed)
+    }
+
+    /// [`Self::prefetch_posting_heads`] with dictionary chunks of
+    /// `chunk_bytes`; also returns the dictionary reads it issued.
+    async fn posting_heads_walk(&self, budget: u64, chunk_bytes: u64) -> Result<(u64, u64)> {
+        if budget == 0 || self.footer.dictionary.is_empty() {
+            return Ok((0, 0));
+        }
+        let ranges = self
+            .footer
+            .dictionary
+            .iter()
+            .map(|reference| reference.wire.range())
+            .collect::<Result<Vec<_>>>()?;
+        let mut selector = HeadSelector::new(budget, MAX_HEAD_CANDIDATES);
+        let mut dictionary_reads = 0u64;
+        for group in crate::warm::span_groups(&ranges, chunk_bytes) {
+            crate::cancel::check()?;
+            let bodies = self.source.read_blocks_warm(&ranges[group.clone()]).await?;
+            dictionary_reads += 1;
+            if bodies.len() != group.len() {
+                return Err(Error::invariant(
+                    "text v4 source returned wrong dictionary block count",
+                ));
+            }
+            for (dictionary_index, body) in group.zip(&bodies) {
+                let entries =
+                    self.decode_dictionary_block(body, &self.footer.dictionary[dictionary_index])?;
+                let dictionary_index = u32::try_from(dictionary_index)
+                    .map_err(|_| Error::invariant("text v4 dictionary index overflows"))?;
+                for (entry_index, entry) in entries.iter().enumerate() {
+                    let bytes = posting_head(&entry.blocks)?
+                        .map(|range| range.end - range.start)
+                        .unwrap_or(0);
+                    if bytes == 0 || entry.live_doc_freq == 0 {
+                        continue;
+                    }
+                    selector.offer(HeadCandidate {
+                        doc_freq: entry.live_doc_freq,
+                        bytes,
+                        dictionary: dictionary_index,
+                        entry: u32::try_from(entry_index)
+                            .map_err(|_| Error::invariant("text v4 dictionary entry overflows"))?,
+                    });
+                }
+                tokio::task::consume_budget().await;
+            }
+        }
+        let selected = selector.into_selected();
+        // The selected entries' head blocks, block by block in dictionary
+        // order: re-read only the dictionary blocks that hold a selected
+        // entry, again chunked (cache hits when the dictionary is resident).
+        let mut blocks_with_selection = selected
+            .iter()
+            .map(|(dictionary_index, _)| *dictionary_index as usize)
+            .collect::<Vec<_>>();
+        blocks_with_selection.dedup();
+        let selected_ranges = blocks_with_selection
+            .iter()
+            .map(|index| ranges[*index].clone())
+            .collect::<Vec<_>>();
+        let mut warmed = 0u64;
+        let mut batch = Vec::<(Range<u64>, u32)>::new();
+        let mut batch_bytes = 0u64;
+        let mut next = 0usize;
+        for group in crate::warm::span_groups(&selected_ranges, chunk_bytes) {
+            crate::cancel::check()?;
+            let bodies = self
+                .source
+                .read_blocks_warm(&selected_ranges[group.clone()])
+                .await?;
+            dictionary_reads += 1;
+            if bodies.len() != group.len() {
+                return Err(Error::invariant(
+                    "text v4 source returned wrong dictionary block count",
+                ));
+            }
+            for (position, body) in group.zip(&bodies) {
+                let dictionary_index = blocks_with_selection[position];
+                let entries =
+                    self.decode_dictionary_block(body, &self.footer.dictionary[dictionary_index])?;
+                while next < selected.len() && selected[next].0 as usize == dictionary_index {
+                    let entry = entries.get(selected[next].1 as usize).ok_or_else(|| {
+                        Error::invariant("text v4 selected head leaves its dictionary block")
+                    })?;
+                    next += 1;
+                    let Some(head) = posting_head(&entry.blocks)? else {
+                        continue;
+                    };
+                    for block in &entry.blocks {
+                        let range = block.wire.range()?;
+                        if range.start < head.start || range.end > head.end {
+                            break;
+                        }
+                        batch_bytes += range.end - range.start;
+                        batch.push((range, block.wire.compressed_crc32));
+                    }
+                    if batch_bytes >= HEAD_PREFETCH_BATCH_BYTES {
+                        warmed += self.read_posting_head_batch(&mut batch).await?;
+                        batch_bytes = 0;
+                    }
+                }
+                tokio::task::consume_budget().await;
+            }
+        }
+        warmed += self.read_posting_head_batch(&mut batch).await?;
+        crate::warm::note_text_head_dictionary_reads(dictionary_reads);
+        Ok((warmed, dictionary_reads))
+    }
+
+    /// The 3.5.4 posting-head warm-up: every dictionary block read on its
+    /// own (one request per block when the dictionary is not cached), and
+    /// every candidate kept until the end.
+    pub async fn prefetch_posting_heads_legacy(&self, budget: u64) -> Result<u64> {
         if budget == 0 || self.footer.dictionary.is_empty() {
             return Ok(0);
         }
@@ -3577,17 +4218,7 @@ impl TextV4Reader {
                 ));
             }
         }
-        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.2, a.3).cmp(&(b.2, b.3))));
-        let mut selected = Vec::<(u32, u32)>::new();
-        let mut total = 0u64;
-        for (_, bytes, dictionary_index, entry_index) in candidates {
-            if total + bytes > budget {
-                break;
-            }
-            total += bytes;
-            selected.push((dictionary_index, entry_index));
-        }
-        selected.sort_unstable();
+        let selected = legacy_head_selection(candidates, budget);
         let mut warmed = 0u64;
         let mut batch = Vec::<(Range<u64>, u32)>::new();
         let mut batch_bytes = 0u64;
@@ -3967,11 +4598,10 @@ fn decode_filter_query_mask(
                 .sum::<u64>();
             let remainder = row_count % 64;
             let last_word = raw
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
                 .last()
-                .map(|bytes| {
-                    u64::from_le_bytes(bytes.try_into().expect("fixed filter bitmap word"))
-                })
+                .map(|bytes| u64::from_le_bytes(*bytes))
                 .unwrap_or(0);
             if remainder != 0 && last_word & (!0u64 << remainder) != 0
                 || count != reference.cardinality
@@ -4564,6 +5194,147 @@ fn plan_first_posting_round(cursors: &[PostingCursor]) -> Result<FirstPostingRou
     plan.blocks = chosen;
     plan.bytes = usize::try_from(total).unwrap_or(usize::MAX);
     Ok(plan)
+}
+
+/// Decoded dictionary blocks one reader keeps (cleared when full).
+const MAX_CACHED_DICTIONARY_BLOCKS: usize = 16;
+/// Dictionary bytes one read of the posting-head walk covers.
+pub(crate) const HEAD_DICTIONARY_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+/// Posting-head candidates the walk keeps at most (24 bytes each).
+pub(crate) const MAX_HEAD_CANDIDATES: usize = 1 << 18;
+/// Dictionary blocks one round of prefix expansion reads at most.
+const PREFIX_BATCH_MAX_BLOCKS: usize = 64;
+
+/// What [`TextV4Reader::prefetch_read_metadata_partial`] warmed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextV4MetadataPrefetch {
+    pub dictionary_bytes: u64,
+    pub version_bytes: u64,
+    pub doc_table_bytes: u64,
+    /// The whole dictionary is in the range cache (warmed now, or empty).
+    pub dictionary_resident: bool,
+    /// Some component did not fit the budget.
+    pub skipped: bool,
+}
+
+impl TextV4MetadataPrefetch {
+    pub fn total(&self) -> u64 {
+        self.dictionary_bytes
+            .saturating_add(self.version_bytes)
+            .saturating_add(self.doc_table_bytes)
+    }
+}
+
+/// One posting-head candidate of the warm-up walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeadCandidate {
+    doc_freq: u64,
+    bytes: u64,
+    dictionary: u32,
+    entry: u32,
+}
+
+impl HeadCandidate {
+    /// Larger is worse: lower document frequency, then later in the
+    /// dictionary (the 3.5.4 sort order, reversed).
+    fn rank(&self) -> (std::cmp::Reverse<u64>, u32, u32) {
+        (
+            std::cmp::Reverse(self.doc_freq),
+            self.dictionary,
+            self.entry,
+        )
+    }
+}
+
+impl PartialOrd for HeadCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeadCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+/// Streaming form of the 3.5.4 head selection ([`legacy_head_selection`]):
+/// the longest prefix, in rank order, of the candidates whose head bytes
+/// fit the budget. A max-heap of the kept candidates (worst on top) drops
+/// the worst while the kept bytes exceed the budget (or the count exceeds
+/// the cap); the best dropped candidate becomes the cutoff, and a later
+/// candidate ranked below the cutoff is refused outright, because the
+/// sorted prefix would have stopped at the cutoff before reaching it.
+#[derive(Debug)]
+struct HeadSelector {
+    kept: BinaryHeap<HeadCandidate>,
+    kept_bytes: u64,
+    budget: u64,
+    cap: usize,
+    cutoff: Option<HeadCandidate>,
+}
+
+impl HeadSelector {
+    fn new(budget: u64, cap: usize) -> Self {
+        Self {
+            kept: BinaryHeap::new(),
+            kept_bytes: 0,
+            budget,
+            cap: cap.max(1),
+            cutoff: None,
+        }
+    }
+
+    fn offer(&mut self, candidate: HeadCandidate) {
+        if self.cutoff.is_some_and(|cutoff| candidate > cutoff) {
+            return;
+        }
+        self.kept_bytes = self.kept_bytes.saturating_add(candidate.bytes);
+        self.kept.push(candidate);
+        while self.kept_bytes > self.budget || self.kept.len() > self.cap {
+            let Some(worst) = self.kept.pop() else {
+                break;
+            };
+            self.kept_bytes -= worst.bytes;
+            self.cutoff = Some(match self.cutoff {
+                Some(cutoff) => cutoff.min(worst),
+                None => worst,
+            });
+        }
+    }
+
+    /// Kept candidates as `(dictionary block, entry)`, in dictionary order.
+    fn into_selected(self) -> Vec<(u32, u32)> {
+        let mut selected = self
+            .kept
+            .into_iter()
+            .map(|candidate| (candidate.dictionary, candidate.entry))
+            .collect::<Vec<_>>();
+        selected.sort_unstable();
+        selected
+    }
+}
+
+/// The 3.5.4 head selection over `(document frequency, head bytes,
+/// dictionary block, entry)`: sort by frequency descending then dictionary
+/// order, take the longest prefix that fits `budget`, return it in
+/// dictionary order.
+fn legacy_head_selection(
+    mut candidates: Vec<(u64, u64, u32, u32)>,
+    budget: u64,
+) -> Vec<(u32, u32)> {
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.2, a.3).cmp(&(b.2, b.3))));
+    let mut selected = Vec::<(u32, u32)>::new();
+    let mut total = 0u64;
+    for (_, bytes, dictionary_index, entry_index) in candidates {
+        if total + bytes > budget {
+            break;
+        }
+        total += bytes;
+        selected.push((dictionary_index, entry_index));
+    }
+    selected.sort_unstable();
+    selected
 }
 
 /// Bytes of a posting list's head warmed at open (at least its first block).
@@ -5942,7 +6713,22 @@ mod tests {
         assert_eq!(reader.prefetch_read_metadata(0).await.unwrap(), 0);
         let warmed = reader.prefetch_read_metadata(u64::MAX).await.unwrap();
         assert!(warmed >= 2_000 * DOC_RECORD_LEN, "{warmed}");
-        assert_eq!(reader.prefetch_read_metadata(warmed - 1).await.unwrap(), 0);
+        // All or nothing in 3.5.4; the partial warm-up keeps what fits.
+        assert_eq!(
+            reader
+                .prefetch_read_metadata_all_or_nothing(warmed - 1)
+                .await
+                .unwrap(),
+            0
+        );
+        let partial = reader
+            .prefetch_read_metadata_partial(warmed - 1)
+            .await
+            .unwrap();
+        assert!(
+            partial.total() > 0 && partial.total() < warmed,
+            "{partial:?}"
+        );
         // Posting heads: nothing without a budget, every head with an
         // unbounded one, and never more than the budget.
         assert_eq!(reader.prefetch_posting_heads(0).await.unwrap(), 0);
@@ -6244,7 +7030,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.postings_decoded, document_count as usize * 2);
         assert_eq!(result.hits.len(), 10);
-        let idf = bm25_idf(document_count as usize, document_count as usize);
+        let idf = crate::text::bm25_idf(document_count as usize, document_count as usize);
         let expected_score = bm25_term_score(idf, 1, 2, 2.0) + bm25_term_score(idf, 1, 2, 2.0);
         assert!(
             result
@@ -6319,5 +7105,413 @@ mod tests {
             matches!(dense, QueryMask::Dense(_)),
             "dense mask must win only when it is the smaller exact form"
         );
+    }
+
+    /// Open-time warm-up (partial metadata, chunked bounded head walk) and
+    /// batched prefix expansion, each against its 3.5.4 form.
+    mod warm_up {
+        use super::*;
+
+        /// Records every call a reader makes, one entry per call.
+        /// One recorded source call: its kind and the ranges it asked for.
+        type Call = (&'static str, Vec<Range<u64>>);
+
+        #[derive(Debug)]
+        struct RecordingSource {
+            body: Bytes,
+            calls: Mutex<Vec<Call>>,
+        }
+
+        impl RecordingSource {
+            fn new(body: Bytes) -> Arc<Self> {
+                Arc::new(Self {
+                    body,
+                    calls: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn slice(&self, range: &Range<u64>) -> Result<Bytes> {
+                self.body
+                    .get(range.start as usize..range.end as usize)
+                    .map(Bytes::copy_from_slice)
+                    .ok_or_else(|| Error::invariant("test range leaves text v4 body"))
+            }
+
+            fn record(&self, kind: &'static str, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+                self.calls.lock().unwrap().push((kind, ranges.to_vec()));
+                ranges.iter().map(|range| self.slice(range)).collect()
+            }
+
+            fn take(&self) -> Vec<(&'static str, Vec<Range<u64>>)> {
+                std::mem::take(&mut *self.calls.lock().unwrap())
+            }
+        }
+
+        #[async_trait]
+        impl SearchVersionRangeSource for RecordingSource {
+            async fn read_range(&self, range: Range<u64>) -> Result<Bytes> {
+                Ok(self.record("range", &[range])?.remove(0))
+            }
+
+            async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+                self.record("ranges", ranges)
+            }
+
+            async fn read_blocks_coalesced(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+                self.record("coalesced", ranges)
+            }
+
+            async fn read_blocks_warm(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+                self.record("warm", ranges)
+            }
+        }
+
+        fn mix(mut x: u64) -> u64 {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ (x >> 33)
+        }
+
+        /// A base whose vocabulary of `t<n>` terms (Zipf-like frequencies)
+        /// spans many small dictionary blocks.
+        async fn wide_vocabulary(
+            documents: u64,
+            terms_per_block: usize,
+        ) -> (Arc<RecordingSource>, TextV4Reader, TextV4Artifact) {
+            let mutations = (1..=documents)
+                .map(|doc| {
+                    let words = (0..12)
+                        .map(|position| {
+                            let draw = mix(doc * 131 + position) % 10_000;
+                            // Small numbers are frequent, large ones rare.
+                            format!("t{}", (draw * draw) / 40_000)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    TextV4Mutation {
+                        node_id: node(doc),
+                        lsn: doc,
+                        before: None,
+                        after: Some(payload(&words, doc % 2 == 0, "a")),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let artifact = build_base_v4(
+                &base_state(),
+                base_context(0x5EED),
+                mutations,
+                TextV4BuildOptions {
+                    postings_per_block: 4,
+                    terms_per_dictionary_block: terms_per_block,
+                    compression_level: 1,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let source = RecordingSource::new(artifact.body.clone());
+            let reader = TextV4Reader::open(
+                source.clone(),
+                artifact.body.len() as u64,
+                &base_state(),
+                &artifact.output.segment,
+            )
+            .await
+            .unwrap();
+            source.take();
+            (source, reader, artifact)
+        }
+
+        fn dictionary_ranges(reader: &TextV4Reader) -> Vec<Range<u64>> {
+            reader
+                .footer
+                .dictionary
+                .iter()
+                .map(|block| block.wire.range().unwrap())
+                .collect()
+        }
+
+        fn posting_ranges(
+            calls: &[(&'static str, Vec<Range<u64>>)],
+            reader: &TextV4Reader,
+        ) -> std::collections::BTreeSet<(u64, u64)> {
+            let region = reader.footer.postings_region.offset
+                ..reader.footer.postings_region.offset + reader.footer.postings_region.len;
+            calls
+                .iter()
+                .flat_map(|(_, ranges)| ranges.iter().cloned())
+                .filter(|range| range.start >= region.start && range.end <= region.end)
+                .map(|range| (range.start, range.end))
+                .collect()
+        }
+
+        fn dictionary_calls(
+            calls: &[(&'static str, Vec<Range<u64>>)],
+            reader: &TextV4Reader,
+        ) -> usize {
+            let dictionary = dictionary_ranges(reader)
+                .into_iter()
+                .map(|range| (range.start, range.end))
+                .collect::<std::collections::BTreeSet<_>>();
+            calls
+                .iter()
+                .filter(|(_, ranges)| {
+                    ranges
+                        .iter()
+                        .any(|range| dictionary.contains(&(range.start, range.end)))
+                })
+                .count()
+        }
+
+        #[test]
+        fn head_selector_matches_the_legacy_selection() {
+            for case in 0..200u64 {
+                let count = (mix(case) % 300) as usize;
+                let candidates = (0..count)
+                    .map(|index| {
+                        let seed = mix(case * 10_007 + index as u64);
+                        (
+                            1 + seed % 7,
+                            1 + (seed >> 8) % 50,
+                            (index / 5) as u32,
+                            (index % 5) as u32,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let total = candidates.iter().map(|c| c.1).sum::<u64>();
+                for budget in [
+                    0,
+                    1,
+                    17,
+                    total / 3,
+                    total / 2,
+                    total.saturating_sub(1),
+                    total,
+                    total * 2,
+                ] {
+                    let legacy = legacy_head_selection(candidates.clone(), budget);
+                    // The walk sees candidates in dictionary order.
+                    let mut selector = HeadSelector::new(budget, usize::MAX);
+                    for &(doc_freq, bytes, dictionary, entry) in &candidates {
+                        selector.offer(HeadCandidate {
+                            doc_freq,
+                            bytes,
+                            dictionary,
+                            entry,
+                        });
+                    }
+                    assert_eq!(
+                        selector.into_selected(),
+                        legacy,
+                        "case {case} budget {budget}"
+                    );
+                    // A candidate cap keeps a prefix of the same rank order.
+                    let mut ranked = candidates.clone();
+                    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.2, a.3).cmp(&(b.2, b.3))));
+                    let cap = 1 + (mix(case ^ budget) % 20) as usize;
+                    let mut capped = HeadSelector::new(budget, cap);
+                    for &(doc_freq, bytes, dictionary, entry) in &candidates {
+                        capped.offer(HeadCandidate {
+                            doc_freq,
+                            bytes,
+                            dictionary,
+                            entry,
+                        });
+                        assert!(capped.kept.len() <= cap);
+                    }
+                    let capped = capped.into_selected();
+                    let mut prefix = ranked
+                        .iter()
+                        .take(capped.len())
+                        .map(|c| (c.2, c.3))
+                        .collect::<Vec<_>>();
+                    prefix.sort_unstable();
+                    assert_eq!(capped, prefix, "case {case} budget {budget} cap {cap}");
+                    assert!(capped.len() <= legacy.len());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn chunked_head_walk_warms_the_same_heads_in_few_dictionary_reads() {
+            let (source, reader, _) = wide_vocabulary(1_500, 2).await;
+            let blocks = reader.footer.dictionary.len();
+            assert!(blocks > 200, "{blocks} dictionary blocks");
+            for budget in [0u64, 1, 4_096, 64 << 10, u64::MAX / 4] {
+                let legacy = reader.prefetch_posting_heads_legacy(budget).await.unwrap();
+                let legacy_calls = source.take();
+                let chunked = reader.prefetch_posting_heads(budget).await.unwrap();
+                let chunked_calls = source.take();
+                assert_eq!(legacy, chunked, "budget {budget}");
+                assert_eq!(
+                    posting_ranges(&legacy_calls, &reader),
+                    posting_ranges(&chunked_calls, &reader),
+                    "budget {budget}: same heads"
+                );
+                if budget == 0 {
+                    assert!(chunked_calls.is_empty());
+                    continue;
+                }
+                // The whole dictionary is well under one 8 MiB chunk: one
+                // read for the walk and one for the selected blocks.
+                let legacy_reads = dictionary_calls(&legacy_calls, &reader);
+                let chunked_reads = dictionary_calls(&chunked_calls, &reader);
+                assert!(legacy_reads >= blocks, "{legacy_reads} legacy reads");
+                assert!(chunked_reads <= 2, "{chunked_reads} chunked reads");
+            }
+        }
+
+        #[tokio::test]
+        async fn chunked_head_walk_reads_about_one_chunk_per_read() {
+            let (source, reader, _) = wide_vocabulary(600, 2).await;
+            let ranges = dictionary_ranges(&reader);
+            let bytes = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+            let full = reader.prefetch_posting_heads(u64::MAX / 4).await.unwrap();
+            source.take();
+            for parts in [1u64, 4, 16] {
+                let chunk = bytes.div_ceil(parts);
+                let (warmed, reads) = reader
+                    .posting_heads_walk(u64::MAX / 4, chunk)
+                    .await
+                    .unwrap();
+                let calls = source.take();
+                assert_eq!(warmed, full, "chunking changes nothing warmed");
+                // The walk, then the selected blocks: each about one read
+                // per chunk (a block straddling a boundary starts the next).
+                assert!(
+                    reads <= 2 * (2 * parts + 1),
+                    "{reads} reads for {parts} parts"
+                );
+                assert_eq!(reads as usize, dictionary_calls(&calls, &reader));
+                let dictionary = ranges
+                    .iter()
+                    .map(|r| (r.start, r.end))
+                    .collect::<std::collections::BTreeSet<_>>();
+                for (_, call) in calls
+                    .iter()
+                    .filter(|(_, call)| call.iter().any(|r| dictionary.contains(&(r.start, r.end))))
+                {
+                    let low = call.iter().map(|r| r.start).min().unwrap_or(0);
+                    let high = call.iter().map(|r| r.end).max().unwrap_or(0);
+                    assert!(call.len() == 1 || high - low <= chunk, "one span per read");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn partial_metadata_warms_the_dictionary_first() {
+            let (source, reader, _) = wide_vocabulary(1_200, 4).await;
+            let full = reader
+                .prefetch_read_metadata_partial(u64::MAX)
+                .await
+                .unwrap();
+            source.take();
+            assert!(
+                full.dictionary_bytes > 0 && full.version_bytes > 0 && full.doc_table_bytes > 0
+            );
+            assert!(full.dictionary_resident && !full.skipped);
+            assert_eq!(
+                full.total(),
+                reader
+                    .prefetch_read_metadata_all_or_nothing(u64::MAX)
+                    .await
+                    .unwrap()
+            );
+            source.take();
+            // A budget below the whole metadata: the 3.5.4 warm-up reads
+            // nothing; the partial one still warms the dictionary.
+            let below = full.total() - 1;
+            assert_eq!(
+                reader
+                    .prefetch_read_metadata_all_or_nothing(below)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert!(source.take().is_empty());
+            let dictionary_only = reader
+                .prefetch_read_metadata_partial(full.dictionary_bytes)
+                .await
+                .unwrap();
+            assert_eq!(dictionary_only.dictionary_bytes, full.dictionary_bytes);
+            assert!(dictionary_only.dictionary_resident && dictionary_only.skipped);
+            assert_eq!(
+                dictionary_only.version_bytes + dictionary_only.doc_table_bytes,
+                0
+            );
+            let calls = source.take();
+            assert_eq!(calls.len(), 1, "one coalesced dictionary read");
+            // Dictionary and versions, not the document table.
+            let two = reader
+                .prefetch_read_metadata_partial(full.dictionary_bytes + full.version_bytes)
+                .await
+                .unwrap();
+            assert_eq!(
+                (two.dictionary_bytes, two.version_bytes, two.doc_table_bytes),
+                (full.dictionary_bytes, full.version_bytes, 0)
+            );
+            source.take();
+            // Too small for the dictionary: what fits after it still warms,
+            // and the dictionary is reported as not resident.
+            let small = reader
+                .prefetch_read_metadata_partial(full.dictionary_bytes - 1)
+                .await
+                .unwrap();
+            assert!(!small.dictionary_resident && small.skipped);
+            assert_eq!(small.dictionary_bytes, 0);
+            assert!(small.total() < full.dictionary_bytes);
+            assert!(small.total() >= full.version_bytes.min(full.dictionary_bytes - 1));
+            source.take();
+            // Nothing at all.
+            let none = reader.prefetch_read_metadata_partial(0).await.unwrap();
+            assert_eq!(none.total(), 0);
+            assert!(source.take().is_empty());
+        }
+
+        #[tokio::test]
+        async fn batched_prefix_expansion_matches_the_serial_walk() {
+            let (source, _, artifact) = wide_vocabulary(1_500, 3).await;
+            let open = || async {
+                TextV4Reader::open(
+                    source.clone(),
+                    artifact.body.len() as u64,
+                    &base_state(),
+                    &artifact.output.segment,
+                )
+                .await
+                .unwrap()
+            };
+            let mut prefixes = vec![
+                "t".to_string(),
+                "a".to_string(),
+                "z".to_string(),
+                "t9999999".to_string(),
+                "".to_string(),
+                "s".to_string(),
+                "tz".to_string(),
+            ];
+            for n in 0..120u64 {
+                prefixes.push(format!("t{n}"));
+            }
+            let (mut serial_reads, mut batched_reads) = (0usize, 0usize);
+            for prefix in &prefixes {
+                let serial_reader = open().await;
+                source.take();
+                let serial = serial_reader.expand_prefix_serial(prefix).await.unwrap();
+                serial_reads += source.take().len();
+                let batched_reader = open().await;
+                source.take();
+                let batched = batched_reader.expand_prefix_batched(prefix).await.unwrap();
+                batched_reads += source.take().len();
+                assert_eq!(serial, batched, "prefix {prefix:?}");
+                assert!(serial.len() <= PREFIX_EXPANSION_LIMIT);
+                assert!(serial.iter().all(|term| term.starts_with(prefix.as_str())));
+            }
+            assert!(
+                batched_reads * 2 <= serial_reads,
+                "batched {batched_reads} reads vs serial {serial_reads}"
+            );
+        }
     }
 }

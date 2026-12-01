@@ -545,6 +545,7 @@ async fn segment_merged_base_equals_the_node_scan_base() {
             true,
             true,
             false,
+            None,
         )
         .await
         .unwrap()
@@ -559,6 +560,7 @@ async fn segment_merged_base_equals_the_node_scan_base() {
             false,
             true,
             false,
+            None,
         )
         .await
         .unwrap()

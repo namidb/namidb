@@ -2,6 +2,7 @@
 //!
 //! Implements three-valued logic per RFC-008 §"Semántica NULL".
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -102,39 +103,54 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             .get(name)
             .cloned()
             .ok_or_else(|| EvalError::new(format!("parameter `${}` not provided", name), span)),
-        ExpressionKind::Property(p) => {
-            let target = evaluate(&p.target, row, params)?;
-            Ok(property_access(&target, &p.key.name))
-        }
+        // Operands are read through `evaluate_ref` (3.6): `a.text`, `xs[i]`,
+        // `x IN xs`, `size(xs)`, `id(n)` borrow the bound value instead of
+        // deep-copying the node or list first.
+        ExpressionKind::Property(p) => match evaluate_ref(&p.target, row, params)? {
+            Cow::Borrowed(target) => Ok(property_access(target, &p.key.name)),
+            Cow::Owned(target) => Ok(property_take(target, &p.key.name)),
+        },
         ExpressionKind::Index { target, index } => {
-            let t = evaluate(target, row, params)?;
-            let i = evaluate(index, row, params)?;
+            let t = evaluate_ref(target, row, params)?;
+            let i = evaluate_ref(index, row, params)?;
             Ok(index_into(&t, &i))
         }
         ExpressionKind::Range { target, from, to } => {
-            let t = evaluate(target, row, params)?;
+            let t = evaluate_ref(target, row, params)?;
             let from_v = match from {
-                Some(e) => Some(evaluate(e, row, params)?),
+                Some(e) => Some(evaluate_ref(e, row, params)?),
                 None => None,
             };
             let to_v = match to {
-                Some(e) => Some(evaluate(e, row, params)?),
+                Some(e) => Some(evaluate_ref(e, row, params)?),
                 None => None,
             };
-            Ok(range_into(&t, from_v.as_ref(), to_v.as_ref()))
+            Ok(range_into(&t, from_v.as_deref(), to_v.as_deref()))
         }
         ExpressionKind::Unary { op, expr: inner } => {
-            let v = evaluate(inner, row, params)?;
+            let v = evaluate_ref(inner, row, params)?;
             Ok(eval_unary(*op, &v))
         }
         ExpressionKind::Binary { op, left, right } => {
-            let l = evaluate(left, row, params)?;
-            let r = evaluate(right, row, params)?;
+            let l = evaluate_ref(left, row, params)?;
+            let r = evaluate_ref(right, row, params)?;
             eval_binary(*op, &l, &r, span)
         }
         ExpressionKind::In { item, list } => {
-            let item_v = evaluate(item, row, params)?;
-            let list_v = evaluate(list, row, params)?;
+            let item_v = evaluate_ref(item, row, params)?;
+            // 3.6 c-plan: a long `IN $list` probes a set built once per
+            // statement (see `exec::in_sets`).
+            if let ExpressionKind::Parameter(name) = &list.kind {
+                if let Some(answer) = crate::exec::in_sets::probe(params, name, &item_v) {
+                    return Ok(answer);
+                }
+            }
+            if let ExpressionKind::List(items) = &list.kind {
+                if let Some(answer) = eval_in_literals(&item_v, items) {
+                    return Ok(answer);
+                }
+            }
+            let list_v = evaluate_ref(list, row, params)?;
             Ok(eval_in(&item_v, &list_v))
         }
         ExpressionKind::StringTest {
@@ -142,15 +158,15 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             target,
             pattern,
         } => {
-            let t = evaluate(target, row, params)?;
-            let p = evaluate(pattern, row, params)?;
+            let t = evaluate_ref(target, row, params)?;
+            let p = evaluate_ref(pattern, row, params)?;
             Ok(eval_string_test(*op, &t, &p))
         }
         ExpressionKind::IsNull {
             expr: inner,
             negated,
         } => {
-            let v = evaluate(inner, row, params)?;
+            let v = evaluate_ref(inner, row, params)?;
             let is_null = v.is_null();
             Ok(RuntimeValue::Bool(if *negated {
                 !is_null
@@ -164,11 +180,17 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             distinct: _,
         } => {
             let name_str = name.joined().to_ascii_lowercase();
-            let evaluated_args: Vec<RuntimeValue> = args
+            // Borrowed arguments: a function copies only what it returns.
+            if let [single] = args.as_slice() {
+                let arg = evaluate_ref(single, row, params)?;
+                return call_scalar_function(&name_str, &[arg.as_ref()], span);
+            }
+            let evaluated: Vec<Cow<'_, RuntimeValue>> = args
                 .iter()
-                .map(|a| evaluate(a, row, params))
+                .map(|a| evaluate_ref(a, row, params))
                 .collect::<Result<_, _>>()?;
-            call_scalar_function(&name_str, &evaluated_args, span)
+            let refs: Vec<&RuntimeValue> = evaluated.iter().map(Cow::as_ref).collect();
+            call_scalar_function(&name_str, &refs, span)
         }
         ExpressionKind::Case {
             scrutinee,
@@ -176,11 +198,11 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             otherwise,
         } => {
             let scrut_v = match scrutinee {
-                Some(s) => Some(evaluate(s, row, params)?),
+                Some(s) => Some(evaluate_ref(s, row, params)?),
                 None => None,
             };
             for b in branches {
-                let when_v = evaluate(&b.when, row, params)?;
+                let when_v = evaluate_ref(&b.when, row, params)?;
                 let matched = if let Some(s) = &scrut_v {
                     is_equal(s, &when_v)
                 } else {
@@ -225,7 +247,129 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
         ExpressionKind::Exists(_) | ExpressionKind::ExistsSubquery(_) => Err(
             EvalError::unsupported("EXISTS is not supported in this position", span),
         ),
+        // Lowering hoists COUNT/COLLECT subqueries out of the positions it
+        // supports; one that reaches evaluation sits elsewhere.
+        ExpressionKind::Subquery(_) => Err(EvalError::unsupported(
+            "COUNT { … } / COLLECT { … } is supported in WHERE, WITH, RETURN, \
+             ORDER BY, UNWIND and SET (not inside a list comprehension, \
+             quantifier or reduce body); compute it in a WITH first",
+            span,
+        )),
     }
+}
+
+/// [`evaluate`] that borrows when the value already exists: a bound variable,
+/// a parameter, a property of a bound node / relationship / map, or an
+/// element of a bound list or map. Anything computed comes back owned. The
+/// result is identical to `evaluate`'s; only the copy is skipped.
+pub fn evaluate_ref<'r>(
+    expr: &Expression,
+    row: &'r Row,
+    params: &'r Params,
+) -> Result<Cow<'r, RuntimeValue>, EvalError> {
+    match &expr.kind {
+        ExpressionKind::Variable(id) => row
+            .get(&id.name)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| EvalError::new(format!("binding `{}` not bound", id.name), id.span)),
+        ExpressionKind::Parameter(name) => params.get(name).map(Cow::Borrowed).ok_or_else(|| {
+            EvalError::new(format!("parameter `${}` not provided", name), expr.span)
+        }),
+        ExpressionKind::Property(p) => Ok(match evaluate_ref(&p.target, row, params)? {
+            Cow::Borrowed(target) => match property_ref(target, &p.key.name) {
+                Some(value) => Cow::Borrowed(value),
+                None => Cow::Owned(property_access(target, &p.key.name)),
+            },
+            Cow::Owned(target) => Cow::Owned(property_take(target, &p.key.name)),
+        }),
+        ExpressionKind::Index { target, index } => {
+            let t = evaluate_ref(target, row, params)?;
+            let i = evaluate_ref(index, row, params)?;
+            Ok(match t {
+                Cow::Borrowed(t) => match index_ref(t, &i) {
+                    Some(value) => Cow::Borrowed(value),
+                    None => Cow::Owned(index_into(t, &i)),
+                },
+                Cow::Owned(t) => Cow::Owned(index_into(&t, &i)),
+            })
+        }
+        _ => evaluate(expr, row, params).map(Cow::Owned),
+    }
+}
+
+/// The stored property `key` of `target`, when it exists as a value
+/// (`_id` and missing keys are computed by [`property_access`]).
+fn property_ref<'v>(target: &'v RuntimeValue, key: &str) -> Option<&'v RuntimeValue> {
+    match target {
+        RuntimeValue::Node(n) if key != "_id" => n.properties.get(key),
+        RuntimeValue::Rel(r) if key != "_id" => r.properties.get(key),
+        RuntimeValue::Map(m) => m.get(key),
+        _ => None,
+    }
+}
+
+/// [`property_access`] on an owned target: moves the property out.
+pub(crate) fn property_take(target: RuntimeValue, key: &str) -> RuntimeValue {
+    match target {
+        RuntimeValue::Node(mut n) if key != "_id" => {
+            n.properties.remove(key).unwrap_or(RuntimeValue::Null)
+        }
+        RuntimeValue::Rel(mut r) if key != "_id" => {
+            r.properties.remove(key).unwrap_or(RuntimeValue::Null)
+        }
+        RuntimeValue::Map(mut m) => m.remove(key).unwrap_or(RuntimeValue::Null),
+        other => property_access(&other, key),
+    }
+}
+
+/// The element [`index_into`] would return, borrowed, when it exists.
+fn index_ref<'v>(target: &'v RuntimeValue, index: &RuntimeValue) -> Option<&'v RuntimeValue> {
+    match (target, index) {
+        (RuntimeValue::List(items), RuntimeValue::Integer(i)) => {
+            let len = items.len() as i64;
+            let resolved = if *i < 0 { len + i } else { *i };
+            if resolved < 0 || resolved >= len {
+                None
+            } else {
+                items.get(resolved as usize)
+            }
+        }
+        (RuntimeValue::Map(m), RuntimeValue::String(k)) => m.get(k),
+        _ => None,
+    }
+}
+
+/// `__map_project(target, include_all, {entries})`: the properties of
+/// `target` when `include_all`, overlaid with `entries` in order. A null
+/// target projects to null (Neo4j semantics).
+fn eval_map_projection(
+    args: &[&RuntimeValue],
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
+    let [target, include_all, RuntimeValue::Map(entries)] = args else {
+        return Err(EvalError::new("malformed map projection", span));
+    };
+    let base = match target {
+        RuntimeValue::Null => return Ok(RuntimeValue::Null),
+        RuntimeValue::Node(n) => &n.properties,
+        RuntimeValue::Rel(r) => &r.properties,
+        RuntimeValue::Map(m) => m,
+        _ => {
+            return Err(EvalError::new(
+                "a map projection needs a node, relationship or map",
+                span,
+            ))
+        }
+    };
+    let mut out = if matches!(include_all, RuntimeValue::Bool(true)) {
+        base.clone()
+    } else {
+        Default::default()
+    };
+    for (key, value) in entries {
+        out.insert(key.clone(), value.clone());
+    }
+    Ok(RuntimeValue::Map(out))
 }
 
 fn literal_to_runtime(l: &Literal) -> RuntimeValue {
@@ -250,11 +394,13 @@ fn property_access(target: &RuntimeValue, key: &str) -> RuntimeValue {
         RuntimeValue::Rel(r) => match key {
             // Rel internal identifier — see Node accessor above for the
             // rationale behind the `_id` sigil.
-            "_id" => RuntimeValue::String(format!("{}:{}", r.src, r.dst)),
+            "_id" => RuntimeValue::String(r.legacy_id()),
             _ => r.properties.get(key).cloned().unwrap_or(RuntimeValue::Null),
         },
         RuntimeValue::Map(m) => m.get(key).cloned().unwrap_or(RuntimeValue::Null),
-        _ => RuntimeValue::Null,
+        other => super::temporal::property(other, key)
+            .or_else(|| super::spatial::property(other, key))
+            .unwrap_or(RuntimeValue::Null),
     }
 }
 
@@ -273,8 +419,30 @@ fn index_into(target: &RuntimeValue, index: &RuntimeValue) -> RuntimeValue {
         (RuntimeValue::Map(m), RuntimeValue::String(k)) => {
             m.get(k).cloned().unwrap_or(RuntimeValue::Null)
         }
+        // A typed vector (a packed `$f32_b64` parameter, an indexed vector
+        // property) subscripts like the float list it prints as.
+        (RuntimeValue::Vector(items), RuntimeValue::Integer(i)) if vector_subscript_enabled() => {
+            let len = items.len() as i64;
+            let resolved = if *i < 0 { len + i } else { *i };
+            if resolved < 0 || resolved >= len {
+                RuntimeValue::Null
+            } else {
+                RuntimeValue::Float(items[resolved as usize] as f64)
+            }
+        }
         _ => RuntimeValue::Null,
     }
+}
+
+/// `NAMIDB_VECTOR_SUBSCRIPT=0`: `v[i]` on a typed vector is null (3.5.5).
+fn vector_subscript_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_VECTOR_SUBSCRIPT").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
 }
 
 fn range_into(
@@ -317,7 +485,7 @@ fn eval_unary(op: UnaryOp, v: &RuntimeValue) -> RuntimeValue {
         UnaryOp::Neg => match v {
             RuntimeValue::Integer(n) => RuntimeValue::Integer(-*n),
             RuntimeValue::Float(f) => RuntimeValue::Float(-*f),
-            _ => RuntimeValue::Null,
+            other => super::temporal::negate(other).unwrap_or(RuntimeValue::Null),
         },
         UnaryOp::Not => match v.as_bool() {
             Some(b) => RuntimeValue::Bool(!b),
@@ -351,6 +519,9 @@ fn eval_binary(
         _ => {
             if a.is_null() || b.is_null() {
                 return Ok(RuntimeValue::Null);
+            }
+            if let Some(result) = super::temporal::binary(op, a, b, span) {
+                return result;
             }
             match op {
                 BinaryOp::Add => arith(a, b, span, "+", |x, y| x + y, |x, y| x + y, true),
@@ -528,6 +699,8 @@ fn scalar_to_string(v: &RuntimeValue) -> Option<String> {
         }
         RuntimeValue::DateTime(micros) => chrono::DateTime::from_timestamp_micros(*micros)
             .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
+        RuntimeValue::Duration(_) | RuntimeValue::Time { .. } => super::temporal::render_iso(v),
+        RuntimeValue::Point(p) => Some(p.to_cypher_string()),
         _ => None,
     }
 }
@@ -548,12 +721,10 @@ pub(crate) fn is_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
         (RuntimeValue::List(x), RuntimeValue::List(y)) => x == y,
         (RuntimeValue::Map(x), RuntimeValue::Map(y)) => x == y,
         (RuntimeValue::Node(x), RuntimeValue::Node(y)) => x.id == y.id,
-        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => {
-            x.edge_type == y.edge_type && x.src == y.src && x.dst == y.dst
-        }
+        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => x.same_identity(y),
         (RuntimeValue::Date(x), RuntimeValue::Date(y)) => x == y,
         (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => x == y,
-        _ => false,
+        (x, y) => super::temporal::equals(x, y).unwrap_or(false),
     }
 }
 
@@ -579,7 +750,7 @@ fn compare(a: &RuntimeValue, b: &RuntimeValue) -> Option<Ordering> {
         (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => Some(x.cmp(y)),
         (RuntimeValue::Date(x), RuntimeValue::Date(y)) => Some(x.cmp(y)),
         (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => Some(x.cmp(y)),
-        _ => None,
+        (x, y) => super::temporal::compare(x, y),
     }
 }
 
@@ -602,6 +773,58 @@ pub fn order_for_sort(a: &RuntimeValue, b: &RuntimeValue, direction_desc: bool) 
     } else {
         base
     }
+}
+
+// 3.6 c-plan
+/// `item IN [literal, ...]` without building the list: a long literal list
+/// (a procedure `filter: {k: [...]}` becomes one) was materialised, every
+/// string cloned, once per evaluated row. Compares exactly as [`is_equal`]
+/// over [`literal_to_runtime`] does; `None` (evaluate the list) for a short
+/// list, a non-literal element or an item that is not a number, string or
+/// boolean.
+fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<RuntimeValue> {
+    if items.len() < crate::exec::in_sets::MIN_SET_LEN
+        || !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::InParamSets)
+        || !matches!(
+            item,
+            RuntimeValue::Integer(_)
+                | RuntimeValue::Float(_)
+                | RuntimeValue::String(_)
+                | RuntimeValue::Bool(_)
+        )
+    {
+        return None;
+    }
+    let mut has_null = false;
+    let mut hit = false;
+    for element in items {
+        let ExpressionKind::Literal(literal) = &element.kind else {
+            return None;
+        };
+        if hit {
+            continue;
+        }
+        hit = match (item, literal) {
+            (_, Literal::Null) => {
+                has_null = true;
+                false
+            }
+            (RuntimeValue::Integer(x), Literal::Integer(y)) => x == y,
+            (RuntimeValue::Integer(x), Literal::Float(y)) => (*x as f64) == *y,
+            (RuntimeValue::Float(x), Literal::Float(y)) => x == y,
+            (RuntimeValue::Float(x), Literal::Integer(y)) => (*y as f64) == *x,
+            (RuntimeValue::Bool(x), Literal::Boolean(y)) => x == y,
+            (RuntimeValue::String(x), Literal::String(y)) => x == y,
+            _ => false,
+        };
+    }
+    Some(if hit {
+        RuntimeValue::Bool(true)
+    } else if has_null {
+        RuntimeValue::Null
+    } else {
+        RuntimeValue::Bool(false)
+    })
 }
 
 fn eval_in(item: &RuntimeValue, list: &RuntimeValue) -> RuntimeValue {
@@ -667,16 +890,59 @@ fn regex_match(
     Ok(RuntimeValue::Bool(re.is_match(subject)))
 }
 
+/// Key under which two values are Cypher-equal exactly when their keys are
+/// equal; `None` for values without one (compared pairwise instead).
+fn in_key(value: &RuntimeValue) -> Option<String> {
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    match value {
+        RuntimeValue::String(s) => Some(format!("s{s}")),
+        RuntimeValue::Bool(b) => Some(format!("b{b}")),
+        RuntimeValue::Integer(i) if (*i as f64).abs() < EXACT => Some(format!("n{i}")),
+        RuntimeValue::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < EXACT => {
+            Some(format!("n{}", *f as i64))
+        }
+        RuntimeValue::Float(f) if f.is_finite() && f.fract() != 0.0 => {
+            Some(format!("f{}", f.to_bits()))
+        }
+        RuntimeValue::Date(d) => Some(format!("D{d}")),
+        RuntimeValue::DateTime(t) => Some(format!("T{t}")),
+        _ => None,
+    }
+}
+
+/// `__in_keys`: distinct (by Cypher equality) non-null elements, in order.
+fn distinct_in_keys(items: &[RuntimeValue]) -> Vec<RuntimeValue> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unkeyed: Vec<usize> = Vec::new();
+    let mut out: Vec<RuntimeValue> = Vec::new();
+    for item in items {
+        if item.is_null() {
+            continue;
+        }
+        let fresh = match in_key(item) {
+            Some(key) => !unkeyed.iter().any(|&i| is_equal(&out[i], item)) && seen.insert(key),
+            None => !out.iter().any(|kept| is_equal(kept, item)),
+        };
+        if fresh {
+            if in_key(item).is_none() {
+                unkeyed.push(out.len());
+            }
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
 fn call_scalar_function(
     name: &str,
-    args: &[RuntimeValue],
+    args: &[&RuntimeValue],
     span: SourceSpan,
 ) -> Result<RuntimeValue, EvalError> {
     match name {
         // --- Identity / graph projection
         "id" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Node(n) => RuntimeValue::String(n.id.to_string()),
-            RuntimeValue::Rel(r) => RuntimeValue::String(format!("{}:{}", r.src, r.dst)),
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.legacy_id()),
             _ => RuntimeValue::Null,
         }),
         // `elementId()` returns the exact id string the Bolt layer emits
@@ -686,9 +952,7 @@ fn call_scalar_function(
         // mirror `uuid_to_bolt_ids` / `synthetic_edge_id` in namidb-bolt.
         "elementid" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Node(n) => RuntimeValue::String(n.id.to_string()),
-            RuntimeValue::Rel(r) => {
-                RuntimeValue::String(format!("{}-{}->{}", r.edge_type, r.src.0, r.dst.0))
-            }
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.element_id()),
             _ => RuntimeValue::Null,
         }),
         "labels" => single_arg(name, args, span).map(|v| match v {
@@ -723,6 +987,9 @@ fn call_scalar_function(
             RuntimeValue::Map(m) => RuntimeValue::Map(m.clone()),
             _ => RuntimeValue::Null,
         }),
+        // 3.6 fcy: map projection `n { .a, key: expr, .* }`, desugared by the
+        // parser to `__map_project(n, <include all>, {entries})`.
+        crate::parser::grammar::MAP_PROJECT_FN => eval_map_projection(args, span),
 
         // --- Path element functions (RFC-004). A path is the alternating
         // sequence `[Node, Rel, Node, Rel, ..., Node]`; `nodes` returns the node
@@ -732,9 +999,10 @@ fn call_scalar_function(
         "nodes" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Path(items) => RuntimeValue::List(
                 items
-                    .into_iter()
+                    .iter()
                     .step_by(2)
                     .filter(|x| matches!(x, RuntimeValue::Node(_)))
+                    .cloned()
                     .collect(),
             ),
             _ => RuntimeValue::Null,
@@ -742,10 +1010,11 @@ fn call_scalar_function(
         "relationships" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Path(items) => RuntimeValue::List(
                 items
-                    .into_iter()
+                    .iter()
                     .skip(1)
                     .step_by(2)
                     .filter(|x| matches!(x, RuntimeValue::Rel(_)))
+                    .cloned()
                     .collect(),
             ),
             _ => RuntimeValue::Null,
@@ -787,7 +1056,7 @@ fn call_scalar_function(
         "coalesce" => {
             for a in args {
                 if !a.is_null() {
-                    return Ok(a.clone());
+                    return Ok((*a).clone());
                 }
             }
             Ok(RuntimeValue::Null)
@@ -818,10 +1087,7 @@ fn call_scalar_function(
         // `reverse` flips a string (by character) or a list.
         "reverse" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::String(s) => RuntimeValue::String(s.chars().rev().collect()),
-            RuntimeValue::List(mut items) => {
-                items.reverse();
-                RuntimeValue::List(items)
-            }
+            RuntimeValue::List(items) => RuntimeValue::List(items.iter().rev().cloned().collect()),
             _ => RuntimeValue::Null,
         }),
         "left" => str_left_right(args, span, true),
@@ -831,7 +1097,7 @@ fn call_scalar_function(
         "split" => str_split(args, span),
         "tostring" => single_arg(name, args, span).and_then(|v| match v {
             RuntimeValue::Null => Ok(RuntimeValue::Null),
-            other => match scalar_to_string(&other) {
+            other => match scalar_to_string(other) {
                 Some(rendered) => Ok(RuntimeValue::String(rendered)),
                 None => Err(EvalError::new(
                     format!(
@@ -843,18 +1109,18 @@ fn call_scalar_function(
             },
         }),
         "tointeger" => single_arg(name, args, span).map(|v| match v {
-            RuntimeValue::Integer(n) => RuntimeValue::Integer(n),
-            RuntimeValue::Float(f) => RuntimeValue::Integer(f as i64),
+            RuntimeValue::Integer(n) => RuntimeValue::Integer(*n),
+            RuntimeValue::Float(f) => RuntimeValue::Integer(*f as i64),
             RuntimeValue::String(s) => match s.trim().parse::<i64>() {
                 Ok(n) => RuntimeValue::Integer(n),
                 Err(_) => RuntimeValue::Null,
             },
-            RuntimeValue::Bool(b) => RuntimeValue::Integer(if b { 1 } else { 0 }),
+            RuntimeValue::Bool(b) => RuntimeValue::Integer(if *b { 1 } else { 0 }),
             _ => RuntimeValue::Null,
         }),
         "tofloat" => single_arg(name, args, span).map(|v| match v {
-            RuntimeValue::Float(f) => RuntimeValue::Float(f),
-            RuntimeValue::Integer(n) => RuntimeValue::Float(n as f64),
+            RuntimeValue::Float(f) => RuntimeValue::Float(*f),
+            RuntimeValue::Integer(n) => RuntimeValue::Float(*n as f64),
             RuntimeValue::String(s) => match s.trim().parse::<f64>() {
                 Ok(f) => RuntimeValue::Float(f),
                 Err(_) => RuntimeValue::Null,
@@ -864,7 +1130,7 @@ fn call_scalar_function(
         // `toBoolean`: parse "true"/"false" (any case), pass a Bool through,
         // and map 0/1; anything else is Null (Cypher `toBooleanOrNull`).
         "toboolean" => single_arg(name, args, span).map(|v| match v {
-            RuntimeValue::Bool(b) => RuntimeValue::Bool(b),
+            RuntimeValue::Bool(b) => RuntimeValue::Bool(*b),
             RuntimeValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" => RuntimeValue::Bool(true),
                 "false" => RuntimeValue::Bool(false),
@@ -883,16 +1149,18 @@ fn call_scalar_function(
         }),
         // `round`/`floor`/`ceil`/`sqrt` always return a Float, matching
         // Neo4j; an integer argument is promoted first.
-        "round" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::round)),
-        "floor" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::floor)),
-        "ceil" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::ceil)),
-        "sqrt" => single_arg(name, args, span).map(|v| num_to_float(&v, f64::sqrt)),
+        "round" if args.len() <= 1 => {
+            single_arg(name, args, span).map(|v| num_to_float(v, f64::round))
+        }
+        "floor" => single_arg(name, args, span).map(|v| num_to_float(v, f64::floor)),
+        "ceil" => single_arg(name, args, span).map(|v| num_to_float(v, f64::ceil)),
+        "sqrt" => single_arg(name, args, span).map(|v| num_to_float(v, f64::sqrt)),
         // `sign` returns -1, 0 or 1 as an Integer.
         "sign" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Integer(n) => RuntimeValue::Integer(n.signum()),
-            RuntimeValue::Float(f) => RuntimeValue::Integer(if f > 0.0 {
+            RuntimeValue::Float(f) => RuntimeValue::Integer(if *f > 0.0 {
                 1
-            } else if f < 0.0 {
+            } else if *f < 0.0 {
                 -1
             } else {
                 0
@@ -910,13 +1178,13 @@ fn call_scalar_function(
             let v = single_arg(name, args, span)?;
             match v {
                 RuntimeValue::Null => Ok(RuntimeValue::Null),
-                RuntimeValue::Vector(items) => Ok(RuntimeValue::Vector(items)),
+                RuntimeValue::Vector(items) => Ok(RuntimeValue::Vector(items.clone())),
                 RuntimeValue::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
-                    for (idx, item) in items.into_iter().enumerate() {
+                    for (idx, item) in items.iter().enumerate() {
                         let coerced = match item {
-                            RuntimeValue::Float(f) => f as f32,
-                            RuntimeValue::Integer(n) => n as f32,
+                            RuntimeValue::Float(f) => *f as f32,
+                            RuntimeValue::Integer(n) => *n as f32,
                             other => {
                                 return Err(EvalError::new(
                                     format!(
@@ -1009,7 +1277,16 @@ fn call_scalar_function(
         // Every element is bound (anonymous ones get internal names), so a
         // NULL element means an OPTIONAL MATCH found nothing: the path is NULL.
         "__path" if args.iter().any(|a| matches!(a, RuntimeValue::Null)) => Ok(RuntimeValue::Null),
-        "__path" => Ok(RuntimeValue::Path(args.to_vec())),
+        "__path" => Ok(RuntimeValue::Path(
+            args.iter().map(|arg| (*arg).clone()).collect(),
+        )),
+        // 3.6 fpl: the distinct non-null elements of a list (an `IN` list a
+        // correlated index lookup unwinds); anything else holds no element.
+        "__in_keys" => match args {
+            [RuntimeValue::List(items)] => Ok(RuntimeValue::List(distinct_in_keys(items))),
+            [_] => Ok(RuntimeValue::List(Vec::new())),
+            _ => Err(EvalError::new("__in_keys expects one argument", span)),
+        },
         "__label_eq" => match args {
             // Label-membership test: `MATCH (n:A:B)` lowers to one
             // `__label_eq(n, "A")` per label, ANDed together. A node carrying
@@ -1044,11 +1321,19 @@ fn call_scalar_function(
             [] => Ok(RuntimeValue::DateTime(now_micros())),
             [RuntimeValue::Null] => Ok(RuntimeValue::Null),
             [RuntimeValue::DateTime(m)] => Ok(RuntimeValue::DateTime(*m)),
-            [RuntimeValue::String(s)] => parse_iso_datetime(s, span),
-            _ => Err(EvalError::new(
-                format!("{name}() takes no arguments or a single ISO-8601 string"),
-                span,
-            )),
+            // 3.6: extended ISO forms, maps and dates (temporal module).
+            [RuntimeValue::String(s)] => parse_iso_datetime(s, span).or_else(|error| {
+                super::temporal::datetime_extended(name, &owned_args(args), span)
+                    .unwrap_or(Err(error))
+            }),
+            _ => super::temporal::datetime_extended(name, &owned_args(args), span).unwrap_or_else(
+                || {
+                    Err(EvalError::new(
+                        format!("{name}() takes no arguments or a single ISO-8601 string"),
+                        span,
+                    ))
+                },
+            ),
         },
 
         // `date()` — Cypher calendar date, days since the epoch
@@ -1058,17 +1343,33 @@ fn call_scalar_function(
             [] => Ok(RuntimeValue::Date((now_micros() / 86_400_000_000) as i32)),
             [RuntimeValue::Null] => Ok(RuntimeValue::Null),
             [RuntimeValue::Date(d)] => Ok(RuntimeValue::Date(*d)),
-            [RuntimeValue::String(s)] => parse_iso_date(s, span),
-            _ => Err(EvalError::new(
-                "date() takes no arguments or a single YYYY-MM-DD string",
-                span,
-            )),
+            // 3.6: extended ISO forms, maps and datetimes (temporal module).
+            [RuntimeValue::String(s)] => parse_iso_date(s, span).or_else(|error| {
+                super::temporal::date_extended(&owned_args(args), span).unwrap_or(Err(error))
+            }),
+            _ => super::temporal::date_extended(&owned_args(args), span).unwrap_or_else(|| {
+                Err(EvalError::new(
+                    "date() takes no arguments or a single YYYY-MM-DD string",
+                    span,
+                ))
+            }),
         },
 
-        _ => Err(EvalError::unsupported(
-            format!("function `{}` is not supported in v0", name),
-            span,
-        )),
+        // 3.6 value functions: durations / times, points, the numeric set.
+        // The value-function modules take owned arguments; the integrated
+        // evaluator passes borrowed ones, so they are cloned only here.
+        _ => {
+            let args = owned_args(args);
+            super::temporal::call_function(name, &args, span)
+                .or_else(|| super::spatial::call_function(name, &args, span))
+                .or_else(|| super::math_fns::call_function(name, &args, span))
+                .unwrap_or_else(|| {
+                    Err(EvalError::unsupported(
+                        format!("function `{}` is not supported in v0", name),
+                        span,
+                    ))
+                })
+        }
     }
 }
 
@@ -1121,13 +1422,13 @@ fn parse_iso_date(s: &str, span: SourceSpan) -> Result<RuntimeValue, EvalError> 
     }
 }
 
-fn single_arg(
+fn single_arg<'a>(
     name: &str,
-    args: &[RuntimeValue],
+    args: &[&'a RuntimeValue],
     span: SourceSpan,
-) -> Result<RuntimeValue, EvalError> {
+) -> Result<&'a RuntimeValue, EvalError> {
     match args {
-        [single] => Ok(single.clone()),
+        [single] => Ok(single),
         _ => Err(EvalError::new(
             format!("`{}` expects exactly 1 argument", name),
             span,
@@ -1149,6 +1450,12 @@ fn want_int(v: &RuntimeValue, fname: &str, span: SourceSpan) -> Result<Option<i6
 }
 
 /// Apply a float transform, promoting an Integer first; non-numbers -> Null.
+/// Owned copies of borrowed call arguments, for the 3.6 value-function
+/// modules (temporal, spatial, math) whose entry points take `&[RuntimeValue]`.
+fn owned_args(args: &[&RuntimeValue]) -> Vec<RuntimeValue> {
+    args.iter().map(|v| (*v).clone()).collect()
+}
+
 fn num_to_float(v: &RuntimeValue, f: impl Fn(f64) -> f64) -> RuntimeValue {
     match v {
         RuntimeValue::Integer(n) => RuntimeValue::Float(f(*n as f64)),
@@ -1274,7 +1581,7 @@ type VectorPair = Option<(Vec<f32>, Vec<f32>)>;
 /// non-vector operand, or a dimension mismatch.
 fn vector_pair(
     name: &str,
-    args: &[RuntimeValue],
+    args: &[&RuntimeValue],
     span: SourceSpan,
 ) -> Result<VectorPair, EvalError> {
     let (a, b) = match args {
@@ -1310,7 +1617,7 @@ fn vector_pair(
 
 /// `left(s, n)` / `right(s, n)`: the first / last `n` characters.
 fn str_left_right(
-    args: &[RuntimeValue],
+    args: &[&RuntimeValue],
     span: SourceSpan,
     left: bool,
 ) -> Result<RuntimeValue, EvalError> {
@@ -1350,7 +1657,7 @@ fn str_left_right(
 }
 
 /// `substring(s, start[, length])`: 0-based, by character (Neo4j semantics).
-fn str_substring(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn str_substring(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
     let fname = "substring(string, start[, length])";
     let (s, start, len) = match args {
         [RuntimeValue::String(s), start] => (s, start, None),
@@ -1395,7 +1702,7 @@ fn str_substring(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue
 }
 
 /// `replace(s, search, replacement)`: replace every occurrence.
-fn str_replace(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn str_replace(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
     match args {
         [RuntimeValue::String(s), RuntimeValue::String(search), RuntimeValue::String(rep)] => {
             Ok(RuntimeValue::String(s.replace(search.as_str(), rep)))
@@ -1411,7 +1718,7 @@ fn str_replace(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, 
 }
 
 /// `split(s, delimiter)`: an empty delimiter splits into characters.
-fn str_split(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn str_split(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
     match args {
         [RuntimeValue::String(s), RuntimeValue::String(delim)] => {
             let parts: Vec<RuntimeValue> = if delim.is_empty() {
@@ -1434,7 +1741,7 @@ fn str_split(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, Ev
 }
 
 /// `range(start, end[, step])`: an inclusive integer list (Neo4j semantics).
-fn range_fn(args: &[RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+fn range_fn(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
     let (start, end, step) = match args {
         [a, b] => (a, b, None),
         [a, b, c] => (a, b, Some(c)),
@@ -1556,9 +1863,9 @@ fn eval_reduce(
     row: &Row,
     params: &Params,
 ) -> Result<RuntimeValue, EvalError> {
-    let list_v = evaluate(&r.list, row, params)?;
-    let items = match list_v {
-        RuntimeValue::List(items) => items,
+    let list_v = evaluate_ref(&r.list, row, params)?;
+    match list_v.as_ref() {
+        RuntimeValue::List(_) => {}
         RuntimeValue::Null => return Ok(RuntimeValue::Null),
         other => {
             return Err(EvalError::new(
@@ -1566,19 +1873,204 @@ fn eval_reduce(
                 r.list.span,
             ));
         }
-    };
+    }
     let mut acc = evaluate(&r.init, row, params)?;
+    let pipeline = crate::exec::pipeline::row_pipeline_enabled();
     // One scope for every element: copying the row per element copied the
     // list too when the row binds it (`WITH range(..) AS xs`), quadratic in
     // its length. Each step overwrites the accumulator and the variable.
-    let mut local = row.clone();
-    for (index, item) in items.into_iter().enumerate() {
+    // The scope holds only the bindings the body reads (3.6).
+    let mut local = loop_scope(row, &[&r.expression], pipeline);
+    // `reduce(acc = [], x IN xs | acc + [x])` builds a list: append to the
+    // accumulator in place instead of copying it on every step (quadratic).
+    let in_place = pipeline.then(|| reduce_append_operand(r)).flatten();
+    if in_place.is_some() {
+        namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::ReduceInPlace);
+    }
+    let mut step = |index: usize, item: RuntimeValue, acc: RuntimeValue| {
         probe_interrupt(index, r.list.span)?;
-        local.set(r.accumulator.name.clone(), acc);
         local.set(r.variable.name.clone(), item);
-        acc = evaluate(&r.expression, &local, params)?;
+        match in_place {
+            Some(rhs) => {
+                // `rhs` never reads the accumulator, so it is not bound.
+                let rhs_v = evaluate(rhs, &local, params)?;
+                append_in_place(acc, rhs_v, r.expression.span)
+            }
+            None => {
+                local.set(r.accumulator.name.clone(), acc);
+                evaluate(&r.expression, &local, params)
+            }
+        }
+    };
+    match list_v {
+        Cow::Owned(RuntimeValue::List(items)) => {
+            for (index, item) in items.into_iter().enumerate() {
+                acc = step(index, item, acc)?;
+            }
+        }
+        Cow::Borrowed(RuntimeValue::List(items)) => {
+            for (index, item) in items.iter().enumerate() {
+                acc = step(index, item.clone(), acc)?;
+            }
+        }
+        _ => unreachable!("checked to be a list above"),
     }
     Ok(acc)
+}
+
+/// The right operand of a `reduce` body of the form `acc + rhs` where `rhs`
+/// never reads `acc`: the body can then extend the accumulator in place.
+fn reduce_append_operand(r: &crate::parser::ast::Reduce) -> Option<&Expression> {
+    let ExpressionKind::Binary {
+        op: BinaryOp::Add,
+        left,
+        right,
+    } = &r.expression.kind
+    else {
+        return None;
+    };
+    let ExpressionKind::Variable(var) = &left.kind else {
+        return None;
+    };
+    if var.name != r.accumulator.name {
+        return None;
+    }
+    let mut names = Vec::new();
+    if !collect_free_names(right, &mut names) || names.contains(&r.accumulator.name.as_str()) {
+        return None;
+    }
+    Some(right)
+}
+
+/// `acc + rhs` with the accumulator consumed: identical to
+/// `eval_binary(Add, acc, rhs)`, but a list (or string) accumulator grows in
+/// place instead of being copied.
+fn append_in_place(
+    acc: RuntimeValue,
+    rhs: RuntimeValue,
+    span: SourceSpan,
+) -> Result<RuntimeValue, EvalError> {
+    match (acc, rhs) {
+        (RuntimeValue::Null, _) | (_, RuntimeValue::Null) => Ok(RuntimeValue::Null),
+        (RuntimeValue::List(mut xs), RuntimeValue::List(ys)) => {
+            xs.extend(ys);
+            Ok(RuntimeValue::List(xs))
+        }
+        (RuntimeValue::List(mut xs), y) => {
+            xs.push(y);
+            Ok(RuntimeValue::List(xs))
+        }
+        (RuntimeValue::String(mut x), RuntimeValue::String(y)) => {
+            x.push_str(&y);
+            Ok(RuntimeValue::String(x))
+        }
+        (acc, rhs) => eval_binary(BinaryOp::Add, &acc, &rhs, span),
+    }
+}
+
+/// The scope a list loop evaluates its body in: the row restricted to the
+/// bindings the body may read (3.6), so a row that also carries a large list
+/// or node is not copied once per call. The whole row when the body contains
+/// a form whose reads are not visible here, or with the pipeline off.
+fn loop_scope(row: &Row, body: &[&Expression], pipeline: bool) -> Row {
+    if !pipeline {
+        return row.clone();
+    }
+    let mut names = Vec::new();
+    if !body.iter().all(|expr| collect_free_names(expr, &mut names)) {
+        return row.clone();
+    }
+    let mut local = Row::new();
+    for name in names {
+        if let Some(value) = row.get(name) {
+            if !local.bindings.contains_key(name) {
+                local.set(name.to_string(), value.clone());
+            }
+        }
+    }
+    if local.bindings.len() < row.bindings.len() {
+        namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::LoopScopePruned);
+    }
+    local
+}
+
+/// Append every binding name `expr` may read to `out` (over-collecting
+/// loop-local names is harmless). `false` when `expr` holds a form whose
+/// reads live in a sub-plan (EXISTS, pattern comprehension) or `*`: the
+/// caller must then keep the whole row.
+pub(crate) fn collect_free_names<'e>(expr: &'e Expression, out: &mut Vec<&'e str>) -> bool {
+    match &expr.kind {
+        ExpressionKind::Variable(ident) => {
+            out.push(ident.name.as_str());
+            true
+        }
+        ExpressionKind::Literal(_) | ExpressionKind::Parameter(_) => true,
+        ExpressionKind::Property(pa) => collect_free_names(&pa.target, out),
+        ExpressionKind::Index { target, index } => {
+            collect_free_names(target, out) && collect_free_names(index, out)
+        }
+        ExpressionKind::Range { target, from, to } => {
+            collect_free_names(target, out)
+                && from.as_deref().is_none_or(|e| collect_free_names(e, out))
+                && to.as_deref().is_none_or(|e| collect_free_names(e, out))
+        }
+        ExpressionKind::Unary { expr, .. } | ExpressionKind::IsNull { expr, .. } => {
+            collect_free_names(expr, out)
+        }
+        ExpressionKind::Binary { left, right, .. } => {
+            collect_free_names(left, out) && collect_free_names(right, out)
+        }
+        ExpressionKind::In { item, list } => {
+            collect_free_names(item, out) && collect_free_names(list, out)
+        }
+        ExpressionKind::StringTest {
+            target, pattern, ..
+        } => collect_free_names(target, out) && collect_free_names(pattern, out),
+        ExpressionKind::FunctionCall { args, .. } => {
+            args.iter().all(|arg| collect_free_names(arg, out))
+        }
+        ExpressionKind::Case {
+            scrutinee,
+            branches,
+            otherwise,
+        } => {
+            scrutinee
+                .as_deref()
+                .is_none_or(|e| collect_free_names(e, out))
+                && branches
+                    .iter()
+                    .all(|b| collect_free_names(&b.when, out) && collect_free_names(&b.then, out))
+                && otherwise
+                    .as_deref()
+                    .is_none_or(|e| collect_free_names(e, out))
+        }
+        ExpressionKind::List(items) => items.iter().all(|e| collect_free_names(e, out)),
+        ExpressionKind::Map(map) => map.entries.iter().all(|(_, v)| collect_free_names(v, out)),
+        ExpressionKind::Reduce(r) => {
+            collect_free_names(&r.init, out)
+                && collect_free_names(&r.list, out)
+                && collect_free_names(&r.expression, out)
+        }
+        ExpressionKind::Quantifier(q) => {
+            collect_free_names(&q.list, out) && collect_free_names(&q.predicate, out)
+        }
+        ExpressionKind::ListComprehension(lc) => {
+            collect_free_names(&lc.list, out)
+                && lc
+                    .predicate
+                    .as_ref()
+                    .is_none_or(|p| collect_free_names(p, out))
+                && lc
+                    .projection
+                    .as_ref()
+                    .is_none_or(|p| collect_free_names(p, out))
+        }
+        ExpressionKind::Exists(_)
+        | ExpressionKind::ExistsSubquery(_)
+        | ExpressionKind::Subquery(_)
+        | ExpressionKind::PatternComprehension(_)
+        | ExpressionKind::Star => false,
+    }
 }
 
 fn eval_list_comprehension(
@@ -1600,11 +2092,29 @@ fn eval_list_comprehension(
             ));
         }
     };
+    let pipeline = crate::exec::pipeline::row_pipeline_enabled();
     let mut out = Vec::with_capacity(items.len());
     // One scope for every element (see `eval_reduce`).
-    let mut local = row.clone();
+    let body: Vec<&Expression> = lc.predicate.iter().chain(lc.projection.iter()).collect();
+    let mut local = loop_scope(row, &body, pipeline);
     for (index, item) in items.into_iter().enumerate() {
         probe_interrupt(index, lc.list.span)?;
+        if pipeline && lc.projection.is_none() {
+            // Move the element into the scope and take it back: no copy.
+            local.set(lc.variable.name.clone(), item);
+            if let Some(pred) = &lc.predicate {
+                let v = evaluate(pred, &local, params)?;
+                if v.as_bool() != Some(true) {
+                    continue;
+                }
+            }
+            let item = local
+                .bindings
+                .remove(&lc.variable.name)
+                .unwrap_or(RuntimeValue::Null);
+            out.push(item);
+            continue;
+        }
         local.set(lc.variable.name.clone(), item.clone());
         if let Some(pred) = &lc.predicate {
             let v = evaluate(pred, &local, params)?;
@@ -1645,7 +2155,11 @@ fn eval_quantifier(
     let mut true_count = 0usize;
     let mut any_null = false;
     // One scope for every element (see `eval_reduce`).
-    let mut local = row.clone();
+    let mut local = loop_scope(
+        row,
+        &[&q.predicate],
+        crate::exec::pipeline::row_pipeline_enabled(),
+    );
     for (index, item) in items.into_iter().enumerate() {
         probe_interrupt(index, q.list.span)?;
         local.set(q.variable.name.clone(), item);
@@ -1712,6 +2226,22 @@ mod tests {
             _ => panic!(),
         };
         evaluate(item, row, params).unwrap()
+    }
+
+    /// A typed vector subscripts like the float list it prints as.
+    #[test]
+    fn a_typed_vector_subscripts_like_its_float_list() {
+        let mut params = Params::new();
+        params.insert("v".into(), RuntimeValue::Vector(vec![0.5, -1.25, 2.0]));
+        let row = Row::new();
+        assert_eq!(eval_str("$v[0]", &row, &params), RuntimeValue::Float(0.5));
+        assert_eq!(eval_str("$v[-1]", &row, &params), RuntimeValue::Float(2.0));
+        assert_eq!(eval_str("$v[3]", &row, &params), RuntimeValue::Null);
+        let row = row_with(&[("x", RuntimeValue::Vector(vec![0.5, -1.25, 2.0]))]);
+        assert_eq!(
+            eval_str("x[1]", &row, &Params::new()),
+            RuntimeValue::Float(-1.25)
+        );
     }
 
     /// `reduce`, list comprehensions and quantifiers clone the row per

@@ -159,20 +159,77 @@ async fn a_list_read_after_its_unwind_stays_bound() {
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         assert_eq!(int(&rows[0], "v"), expected, "{query}");
     }
-    // A list that is still read keeps one copy per output row, so a large
-    // one runs into the memory budget, and quickly.
+    // A list that is still read keeps one copy per output row on the 3.5.4
+    // copying path, so a large one runs into the memory budget, and quickly.
+    let query = "WITH range(1, 20000) AS xs UNWIND xs AS x RETURN xs[0] AS f, count(x) AS c";
+    namidb_query::exec::pipeline::set_row_pipeline_for_tests(Some(false));
     let started = Instant::now();
-    let err = run(
-        &w,
-        "WITH range(1, 20000) AS xs UNWIND xs AS x RETURN xs[0] AS f, count(x) AS c",
-        64 * MIB,
-    )
-    .await
-    .expect_err("20,000 copies of a 20,000-item list exceed 64 MiB");
+    let err = run(&w, query, 64 * MIB).await;
+    namidb_query::exec::pipeline::set_row_pipeline_for_tests(None);
+    let err = err.expect_err("20,000 copies of a 20,000-item list exceed 64 MiB");
     assert!(matches!(err, ExecError::MemoryLimit(_)), "{err:?}");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the memory limit took {:?}",
         started.elapsed()
     );
+    // 3.6: the UNWIND folds straight into the streamed aggregate, which
+    // reads the list in place, so the same statement answers.
+    let rows = run(&w, query, 64 * MIB).await.unwrap();
+    assert_eq!(int(&rows[0], "f"), 1);
+    assert_eq!(int(&rows[0], "c"), 20_000);
+}
+
+/// 3.6 (batch R): the remaining list shapes of the bench plan, each linear.
+#[tokio::test]
+async fn list_shapes_stay_linear_with_the_list_still_read() {
+    let w = writer("bound-list-shapes").await;
+    let n: i64 = 20_000;
+    for (query, column, expected) in [
+        (
+            format!("WITH range(1, {n}) AS xs UNWIND xs[0..{n}] AS x RETURN count(x) AS c"),
+            "c",
+            n,
+        ),
+        (
+            format!("WITH range(1, {n}) AS xs UNWIND xs[0..{n}] AS x RETURN count(x) AS c, size(xs) AS s"),
+            "s",
+            n,
+        ),
+        (
+            format!("WITH range(1, {n}) AS xs UNWIND range(0, {n} - 1) AS i RETURN sum(xs[i]) AS s"),
+            "s",
+            n * (n + 1) / 2,
+        ),
+        (
+            "WITH range(1, 40000) AS xs RETURN size(reduce(acc = [], x IN xs | acc + x)) AS c"
+                .to_string(),
+            "c",
+            40_000,
+        ),
+        (
+            format!(
+                "WITH range(1, {n}) AS xs, range(1, {n}) AS pad \
+                 RETURN size([x IN xs WHERE x % 2 = 0 | x * 2]) + size(pad) AS c"
+            ),
+            "c",
+            n / 2 + n,
+        ),
+        (
+            format!("WITH range(1, {n}) AS xs, 7 AS k UNWIND xs AS x RETURN k, sum(x) AS s"),
+            "s",
+            n * (n + 1) / 2,
+        ),
+    ] {
+        let started = Instant::now();
+        let rows = run(&w, &query, 32 * MIB)
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        assert_eq!(int(&rows[0], column), expected, "{query}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{query}: took {:?}",
+            started.elapsed()
+        );
+    }
 }

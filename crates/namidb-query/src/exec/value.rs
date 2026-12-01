@@ -42,6 +42,18 @@ pub enum RuntimeValue {
     /// by binding a pattern part `p = (a)-[r]->(b)`. RFC-009 §"Path
     /// binding (caso simple)". Variable-length paths land.
     Path(Vec<RuntimeValue>),
+    /// Cypher DURATION (`duration()`, `duration.between`). Boxed so the
+    /// enum stays small. Stored as its ISO-8601 string.
+    Duration(Box<crate::exec::temporal::CypherDuration>),
+    /// Cypher TIME (`offset = Some(seconds)`) or LOCALTIME (`None`):
+    /// nanoseconds since midnight. Stored as its ISO-8601 string.
+    Time {
+        nanos: i64,
+        offset: Option<i32>,
+    },
+    /// Cypher POINT (`point({x, y})`, `point({latitude, longitude})`).
+    /// Stored as the map `{crs, srid, x, y[, z]}`.
+    Point(Box<crate::exec::spatial::CypherPoint>),
 }
 
 impl RuntimeValue {
@@ -77,6 +89,12 @@ impl RuntimeValue {
             RuntimeValue::Vector(_) => "VECTOR",
             RuntimeValue::Vector8 { .. } => "VECTOR",
             RuntimeValue::Path(_) => "PATH",
+            RuntimeValue::Duration(_) => "DURATION",
+            RuntimeValue::Time {
+                offset: Some(_), ..
+            } => "TIME",
+            RuntimeValue::Time { offset: None, .. } => "LOCAL TIME",
+            RuntimeValue::Point(_) => "POINT",
         }
     }
 }
@@ -98,6 +116,44 @@ pub struct RelValue {
     pub src: NodeId,
     pub dst: NodeId,
     pub properties: BTreeMap<String, RuntimeValue>,
+    /// Which relationship of the `(edge_type, src, dst)` pair this is (0 for
+    /// the first). Part of the relationship's identity: parallel
+    /// relationships of one type between the same nodes differ only here.
+    pub ordinal: u32,
+}
+
+impl RelValue {
+    /// The `elementId(r)` / Bolt `element_id` string. The first relationship
+    /// of a pair keeps the 3.5.5 form `<type>-<src>-><dst>`; a parallel one
+    /// appends `#<ordinal>`.
+    pub fn element_id(&self) -> String {
+        if self.ordinal == 0 {
+            format!("{}-{}->{}", self.edge_type, self.src.0, self.dst.0)
+        } else {
+            format!(
+                "{}-{}->{}#{}",
+                self.edge_type, self.src.0, self.dst.0, self.ordinal
+            )
+        }
+    }
+
+    /// The legacy `id(r)` string: `<src>:<dst>`, plus `:<ordinal>` for a
+    /// parallel relationship.
+    pub fn legacy_id(&self) -> String {
+        if self.ordinal == 0 {
+            format!("{}:{}", self.src, self.dst)
+        } else {
+            format!("{}:{}:{}", self.src, self.dst, self.ordinal)
+        }
+    }
+
+    /// Same relationship (type, endpoints and ordinal).
+    pub fn same_identity(&self, other: &RelValue) -> bool {
+        self.ordinal == other.ordinal
+            && self.src == other.src
+            && self.dst == other.dst
+            && self.edge_type == other.edge_type
+    }
 }
 
 impl From<NodeView> for NodeValue {
@@ -114,6 +170,47 @@ impl From<NodeView> for NodeValue {
     }
 }
 
+impl NodeValue {
+    /// A node value carrying only the properties in `keep` (all of them
+    /// with `None`). Id and labels are always whole. Only the kept values
+    /// are cloned and converted.
+    pub fn from_view_projected(view: &NodeView, keep: Option<&BTreeSet<String>>) -> Self {
+        match keep {
+            None => NodeValue::from(view.clone()),
+            Some(keep) => NodeValue {
+                id: view.id,
+                labels: view.labels.clone(),
+                properties: keep
+                    .iter()
+                    .filter_map(|key| {
+                        view.properties
+                            .get(key)
+                            .map(|value| (key.clone(), RuntimeValue::from(value.clone())))
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// [`Self::from_view_projected`] for an owned view: the kept values are
+    /// moved, the rest dropped unconverted.
+    pub fn from_owned_projected(view: NodeView, keep: Option<&BTreeSet<String>>) -> Self {
+        match keep {
+            None => NodeValue::from(view),
+            Some(keep) => NodeValue {
+                id: view.id,
+                labels: view.labels,
+                properties: view
+                    .properties
+                    .into_iter()
+                    .filter(|(key, _)| keep.contains(key))
+                    .map(|(key, value)| (key, RuntimeValue::from(value)))
+                    .collect(),
+            },
+        }
+    }
+}
+
 impl From<EdgeView> for RelValue {
     fn from(v: EdgeView) -> Self {
         RelValue {
@@ -125,6 +222,7 @@ impl From<EdgeView> for RelValue {
                 .into_iter()
                 .map(|(k, val)| (k, RuntimeValue::from(val)))
                 .collect(),
+            ordinal: v.ordinal,
         }
     }
 }

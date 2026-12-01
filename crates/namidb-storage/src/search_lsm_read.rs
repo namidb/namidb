@@ -30,6 +30,24 @@ use crate::sst::search_delta::{
 use crate::sst::vector::v5::VectorMemberFilter;
 
 const WINNER_PROBE_BATCH: usize = 512;
+/// Version-table probe chunks one vector reconciliation keeps in flight.
+#[cfg(feature = "vector-index")]
+const RECONCILE_FANOUT: usize = 4;
+
+/// [`RECONCILE_FANOUT`], or `NAMIDB_VECTOR_RECONCILE_FANOUT` (1 probes the
+/// chunks one after another, as 3.5.4 did).
+#[cfg(feature = "vector-index")]
+fn reconcile_fanout() -> usize {
+    static FANOUT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FANOUT.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_RECONCILE_FANOUT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|fanout| *fanout > 0)
+            .unwrap_or(RECONCILE_FANOUT)
+            .min(16)
+    })
+}
 /// Segment lookups inside one query are independent object-store reads. Issuing
 /// them serially turns a generation of N segments into N dependent round trips
 /// before anything can be scored, which dominates cold latency far more than
@@ -768,6 +786,56 @@ pub(super) async fn prefetch_search_metadata(
     Ok((vectors, texts, not_active))
 }
 
+/// The FT4 readers of `index_name`'s active generation whose segment is one
+/// of `segment_ids`, opened as a query opens them (kept by the reader
+/// cache): what [`super::Snapshot::prefetch_published_metadata`] warms after
+/// a flush or compaction published those segments.
+#[cfg(feature = "text-index")]
+pub(super) async fn published_text_readers(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    segment_ids: &std::collections::HashSet<Uuid>,
+) -> Result<Vec<Arc<crate::sst::text::v4::TextV4Reader>>> {
+    let ActiveSearch::Ready(generation) = open_text_generation(snapshot, index_name).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(generation
+        .segments
+        .iter()
+        .filter(|segment| segment_ids.contains(&segment.segment.sst_id))
+        .filter_map(|segment| match &segment.reader {
+            OpenedTextReader::V4(reader) => Some(reader.clone()),
+            OpenedTextReader::V3Base(_) => None,
+        })
+        .collect())
+}
+
+/// The V5 bases of `index_name`'s active vector generation whose segment is
+/// one of `segment_ids` (see [`published_text_readers`]).
+#[cfg(feature = "vector-index")]
+pub(super) async fn published_vector_bases(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    segment_ids: &std::collections::HashSet<Uuid>,
+) -> Result<Vec<Arc<crate::sst::vector::v5::VectorV5Reader>>> {
+    let ActiveSearch::Ready(generation) = open_vector_generation(snapshot, index_name).await?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(generation
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            OpenedVectorSegment::V5Base { segment, reader }
+                if segment_ids.contains(&segment.sst_id) =>
+            {
+                Some(reader.clone())
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 #[cfg(feature = "text-index")]
 async fn open_text_generation(
     snapshot: &Snapshot<'_>,
@@ -785,6 +853,56 @@ async fn open_text_generation_with(
     snapshot: &Snapshot<'_>,
     index_name: &str,
     legacy_base: bool,
+) -> Result<ActiveSearch<OpenedTextGeneration>> {
+    open_text_generation_mode(snapshot, index_name, legacy_base, TextOpenMode::from_env()).await
+}
+
+/// How [`open_text_generation_mode`] opens a generation's segments.
+#[cfg(feature = "text-index")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextOpenMode {
+    /// Open every segment concurrently (up to [`SEARCH_SEGMENT_FANOUT`])
+    /// and overlap the opens with the barrier check. Off: the barrier
+    /// first, then one segment at a time (3.5.4).
+    fanout: bool,
+    /// Reuse FT4 readers kept in the process-wide SST cache across
+    /// statements, and keep the ones this open makes.
+    reader_cache: bool,
+}
+
+#[cfg(all(test, feature = "text-index"))]
+tokio::task_local! {
+    /// Tests pin the open mode (and optionally the workspace capacity the
+    /// resident check uses) for one task instead of the environment.
+    static TEST_TEXT_OPEN: (TextOpenMode, Option<usize>);
+}
+
+#[cfg(feature = "text-index")]
+impl TextOpenMode {
+    fn from_env() -> Self {
+        #[cfg(test)]
+        if let Ok((mode, _)) = TEST_TEXT_OPEN.try_with(|value| *value) {
+            return mode;
+        }
+        Self {
+            fanout: crate::warm::text_segment_open_fanout(),
+            reader_cache: crate::warm::text_reader_cache_enabled(),
+        }
+    }
+
+    #[cfg(test)]
+    const LEGACY: Self = Self {
+        fanout: false,
+        reader_cache: false,
+    };
+}
+
+#[cfg(feature = "text-index")]
+async fn open_text_generation_mode(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    legacy_base: bool,
+    mode: TextOpenMode,
 ) -> Result<ActiveSearch<OpenedTextGeneration>> {
     let active = match active_state(snapshot, SearchLsmKind::Text, index_name) {
         ActiveSearch::NotActive if legacy_base => {
@@ -808,105 +926,45 @@ async fn open_text_generation_with(
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
         ActiveSearch::Ready(value) => value,
     };
-    if !validate_and_pin_generation_barrier(snapshot, &state, barrier_sst_id).await? {
-        return Ok(ActiveSearch::Unavailable);
-    }
-    let (document_count, total_document_len) = match text_live_stats(&state) {
-        Some(value) => value,
-        None => return Ok(ActiveSearch::Unavailable),
+    crate::warm::note_text_generation_open(mode.fanout);
+    let stats = text_live_stats(&state);
+    let segments = if mode.fanout && stats.is_some() {
+        // The barrier is one whole-object read, independent of the
+        // segments: run both at once. The barrier still decides first: when
+        // it fails the generation is unavailable whatever the segments did
+        // (their errors included), exactly as when it ran alone first.
+        let barrier = validate_and_pin_generation_barrier(snapshot, &state, barrier_sst_id);
+        let opens = open_text_segments_fanout(snapshot, &state, index_name, mode);
+        futures::pin_mut!(barrier, opens);
+        match futures::future::select(barrier, opens).await {
+            futures::future::Either::Left((barrier, opens)) => {
+                if !barrier? {
+                    return Ok(ActiveSearch::Unavailable);
+                }
+                opens.await
+            }
+            futures::future::Either::Right((opened, barrier)) => {
+                if !barrier.await? {
+                    return Ok(ActiveSearch::Unavailable);
+                }
+                opened
+            }
+        }
+    } else {
+        if !validate_and_pin_generation_barrier(snapshot, &state, barrier_sst_id).await? {
+            return Ok(ActiveSearch::Unavailable);
+        }
+        if stats.is_none() {
+            return Ok(ActiveSearch::Unavailable);
+        }
+        open_text_segments_serial(snapshot, &state, index_name, mode).await
     };
-    let mut segments = Vec::with_capacity(state.segments.len());
-    let mut resident_bytes = segments
-        .capacity()
-        .saturating_mul(std::mem::size_of::<OpenedTextSegment>());
-    for (position, segment) in state.segments.iter().enumerate() {
-        let Some(descriptor) = unique_descriptor(snapshot, segment.sst_id, &state) else {
-            return Ok(ActiveSearch::Unavailable);
-        };
-        if segment.format == SearchSegmentFormat::TextV3Base {
-            // Only as the generation's base, bound to the descriptor and
-            // statistics its wrap recorded.
-            if position != 0 || segment.role != SearchSegmentRole::Base {
-                return Ok(ActiveSearch::Unavailable);
-            }
-            let reader = match snapshot.fetch_text_search_index(descriptor).await {
-                Ok(Some(index @ super::TextSearchIndex::Ranged(_)))
-                    if super::active_text_base_matches(&index, descriptor, segment) =>
-                {
-                    match index {
-                        super::TextSearchIndex::Ranged(reader) => reader,
-                        super::TextSearchIndex::Legacy(_) => unreachable!("matched Ranged"),
-                    }
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        path = %descriptor.path,
-                        "Search-LSM V3 text base does not match its binding; falling back"
-                    );
-                    return Ok(ActiveSearch::Unavailable);
-                }
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    return Ok(ActiveSearch::Unavailable);
-                }
-                Err(error) => return Err(error),
-            };
-            let opened = OpenedTextSegment {
-                segment: segment.clone(),
-                reader: OpenedTextReader::V3Base(reader),
-            };
-            resident_bytes = match resident_bytes.checked_add(opened.resident_metadata_bytes()) {
-                Some(value) => value,
-                None => return Ok(ActiveSearch::Unavailable),
-            };
-            if !metadata_fits_workspace(resident_bytes) {
-                return Ok(ActiveSearch::Unavailable);
-            }
-            segments.push(opened);
-            continue;
-        }
-        if segment.format != SearchSegmentFormat::TextV4 {
-            return Ok(ActiveSearch::Unavailable);
-        }
-        let Some(source) = pin_descriptor(snapshot, descriptor).await? else {
-            return Ok(ActiveSearch::Unavailable);
-        };
-        let source: Arc<dyn SearchVersionRangeSource> = source;
-        let reader = match crate::sst::text::v4::TextV4Reader::open(
-            source,
-            descriptor.size_bytes,
-            &state,
-            segment,
-        )
-        .await
-        {
-            Ok(reader) => Arc::new(reader),
-            Err(error) if optional_accelerator_fallback(&error) => {
-                tracing::warn!(
-                    path = %descriptor.path,
-                    error = %error,
-                    "Search-LSM FT4 footer/lineage validation failed"
-                );
-                return Ok(ActiveSearch::Unavailable);
-            }
-            Err(error) => return Err(error),
-        };
-        resident_bytes = match resident_bytes.checked_add(reader.resident_metadata_bytes()) {
-            Some(value) => value,
-            None => return Ok(ActiveSearch::Unavailable),
-        };
-        if !metadata_fits_workspace(resident_bytes) {
-            tracing::warn!(
-                index = index_name,
-                resident_bytes,
-                "Search-LSM text metadata exceeds query workspace"
-            );
-            return Ok(ActiveSearch::Unavailable);
-        }
-        segments.push(OpenedTextSegment {
-            segment: segment.clone(),
-            reader: OpenedTextReader::V4(reader),
-        });
-    }
+    let Some((document_count, total_document_len)) = stats else {
+        return Ok(ActiveSearch::Unavailable);
+    };
+    let Some(segments) = segments? else {
+        return Ok(ActiveSearch::Unavailable);
+    };
     if segments.len() != state.segments.len() {
         return Ok(ActiveSearch::Unavailable);
     }
@@ -915,6 +973,220 @@ async fn open_text_generation_with(
         segments,
         document_count,
         total_document_len,
+    }))
+}
+
+/// Running resident-metadata total of a generation's opened segments, with
+/// the workspace check every open applies after each segment.
+#[cfg(feature = "text-index")]
+struct TextResidentBudget {
+    bytes: usize,
+}
+
+#[cfg(feature = "text-index")]
+impl TextResidentBudget {
+    fn new(segments: usize) -> Self {
+        Self {
+            bytes: segments.saturating_mul(std::mem::size_of::<OpenedTextSegment>()),
+        }
+    }
+
+    /// Add one opened segment; `false` when the generation no longer fits.
+    fn admit(&mut self, index_name: &str, opened: &OpenedTextSegment) -> bool {
+        self.bytes = match self.bytes.checked_add(opened.resident_metadata_bytes()) {
+            Some(value) => value,
+            None => return false,
+        };
+        #[cfg(test)]
+        let fits = match TEST_TEXT_OPEN.try_with(|value| value.1) {
+            Ok(Some(capacity)) => self.bytes <= capacity,
+            _ => metadata_fits_workspace(self.bytes),
+        };
+        #[cfg(not(test))]
+        let fits = metadata_fits_workspace(self.bytes);
+        if !fits {
+            if matches!(opened.reader, OpenedTextReader::V4(_)) {
+                tracing::warn!(
+                    index = index_name,
+                    resident_bytes = self.bytes,
+                    "Search-LSM text metadata exceeds query workspace"
+                );
+            }
+            return false;
+        }
+        true
+    }
+}
+
+/// Open every segment, one at a time, stopping at the first that cannot
+/// serve (`Ok(None)`). The 3.5.4 order.
+#[cfg(feature = "text-index")]
+async fn open_text_segments_serial(
+    snapshot: &Snapshot<'_>,
+    state: &SearchLsmState,
+    index_name: &str,
+    mode: TextOpenMode,
+) -> Result<Option<Vec<OpenedTextSegment>>> {
+    let mut segments = Vec::with_capacity(state.segments.len());
+    let mut budget = TextResidentBudget::new(segments.capacity());
+    for (position, segment) in state.segments.iter().enumerate() {
+        let Some(opened) = open_text_segment(snapshot, state, position, segment, mode).await?
+        else {
+            return Ok(None);
+        };
+        if !budget.admit(index_name, &opened) {
+            return Ok(None);
+        }
+        segments.push(opened);
+    }
+    Ok(Some(segments))
+}
+
+/// [`open_text_segments_serial`] with up to [`SEARCH_SEGMENT_FANOUT`]
+/// segment opens in flight. Results are consumed in segment order and the
+/// stream is dropped at the first segment that cannot serve or that leaves
+/// the workspace budget, so the outcome (including which error surfaces)
+/// is the serial one; at most [`SEARCH_SEGMENT_FANOUT`] footers beyond the
+/// budget are ever held at once.
+#[cfg(feature = "text-index")]
+async fn open_text_segments_fanout(
+    snapshot: &Snapshot<'_>,
+    state: &SearchLsmState,
+    index_name: &str,
+    mode: TextOpenMode,
+) -> Result<Option<Vec<OpenedTextSegment>>> {
+    use futures::StreamExt as _;
+    // Collected eagerly: see `probe_winners` for why no closure may sit in
+    // the stream type.
+    let opens = state
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(position, segment)| open_text_segment(snapshot, state, position, segment, mode))
+        .collect::<Vec<_>>();
+    let mut opened_stream = futures::stream::iter(opens).buffered(SEARCH_SEGMENT_FANOUT);
+    let mut segments = Vec::with_capacity(state.segments.len());
+    let mut budget = TextResidentBudget::new(segments.capacity());
+    while let Some(opened) = opened_stream.next().await {
+        let Some(opened) = opened? else {
+            return Ok(None);
+        };
+        if !budget.admit(index_name, &opened) {
+            return Ok(None);
+        }
+        segments.push(opened);
+    }
+    Ok(Some(segments))
+}
+
+/// Open the segment at `position` of `state`. `Ok(None)` is an exact
+/// fallback (missing, mismatched or corrupt optional object), never an
+/// error.
+#[cfg(feature = "text-index")]
+async fn open_text_segment(
+    snapshot: &Snapshot<'_>,
+    state: &SearchLsmState,
+    position: usize,
+    segment: &SearchSegmentRef,
+    mode: TextOpenMode,
+) -> Result<Option<OpenedTextSegment>> {
+    let Some(descriptor) = unique_descriptor(snapshot, segment.sst_id, state) else {
+        return Ok(None);
+    };
+    if segment.format == SearchSegmentFormat::TextV3Base {
+        // Only as the generation's base, bound to the descriptor and
+        // statistics its wrap recorded.
+        if position != 0 || segment.role != SearchSegmentRole::Base {
+            return Ok(None);
+        }
+        let reader = match snapshot.fetch_text_search_index(descriptor).await {
+            Ok(Some(index @ super::TextSearchIndex::Ranged(_)))
+                if super::active_text_base_matches(&index, descriptor, segment) =>
+            {
+                match index {
+                    super::TextSearchIndex::Ranged(reader) => reader,
+                    super::TextSearchIndex::Legacy(_) => unreachable!("matched Ranged"),
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %descriptor.path,
+                    "Search-LSM V3 text base does not match its binding; falling back"
+                );
+                return Ok(None);
+            }
+            Err(error) if optional_accelerator_fallback(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        return Ok(Some(OpenedTextSegment {
+            segment: segment.clone(),
+            reader: OpenedTextReader::V3Base(reader),
+        }));
+    }
+    if segment.format != SearchSegmentFormat::TextV4 {
+        return Ok(None);
+    }
+    // An FT4 segment lives at a create-only path, so an opened reader stays
+    // valid for as long as the object is referenced. Reuse it when it is
+    // bound to this very generation and segment reference: no HEAD, no
+    // footer read or decode, and its decoded dictionary blocks carry over.
+    let cache = if mode.reader_cache {
+        snapshot.cache.as_ref()
+    } else {
+        None
+    };
+    let cache_key = cache.map(|_| {
+        format!(
+            "{}/{}",
+            snapshot.paths.namespace_prefix().as_ref(),
+            descriptor.path
+        )
+    });
+    if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
+        match cache.get_text_v4_reader(key) {
+            Some(reader)
+                if reader.file_len() == descriptor.size_bytes
+                    && reader.rebinds_to(state, segment) =>
+            {
+                crate::warm::note_text_reader_lookup(crate::warm::ReaderLookup::Hit);
+                return Ok(Some(OpenedTextSegment {
+                    segment: segment.clone(),
+                    reader: OpenedTextReader::V4(reader),
+                }));
+            }
+            Some(_) => crate::warm::note_text_reader_lookup(crate::warm::ReaderLookup::RebindMiss),
+            None => crate::warm::note_text_reader_lookup(crate::warm::ReaderLookup::Miss),
+        }
+    }
+    let Some(source) = pin_descriptor(snapshot, descriptor).await? else {
+        return Ok(None);
+    };
+    let source: Arc<dyn SearchVersionRangeSource> = source;
+    let reader = match crate::sst::text::v4::TextV4Reader::open(
+        source,
+        descriptor.size_bytes,
+        state,
+        segment,
+    )
+    .await
+    {
+        Ok(reader) => Arc::new(reader),
+        Err(error) if optional_accelerator_fallback(&error) => {
+            tracing::warn!(
+                path = %descriptor.path,
+                error = %error,
+                "Search-LSM FT4 footer/lineage validation failed"
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if let (Some(cache), Some(key)) = (cache, cache_key) {
+        cache.insert_text_v4_reader(key, reader.clone());
+    }
+    Ok(Some(OpenedTextSegment {
+        segment: segment.clone(),
+        reader: OpenedTextReader::V4(reader),
     }))
 }
 
@@ -1160,6 +1432,7 @@ fn canonical_search_filter_groups(
 }
 
 #[cfg(feature = "vector-index")]
+#[allow(clippy::too_many_arguments)]
 async fn search_vector_segment(
     segment: &OpenedVectorSegment,
     query: &[f32],
@@ -1168,23 +1441,68 @@ async fn search_vector_segment(
     value_groups: &[(String, Vec<Value>)],
     canonical_groups: &[(String, Vec<SearchFilterValue>)],
     members: Option<&VectorMemberFilter<'_>>,
+    exhaustive: bool,
 ) -> Result<SegmentVectorCandidates> {
     match segment {
-        OpenedVectorSegment::V5Base { reader, .. } if members.is_some() => {
+        OpenedVectorSegment::V5Base { reader, .. } if members.is_some() && !exhaustive => {
             let members = members.expect("guarded above");
-            // Every page is scored, so the probe is exhaustive by
-            // construction. The caller checked every base has RaBitQ codes.
+            // An ordinary probe that offers only admitted rows; it widens to
+            // every page while the admitted rows it saw are fewer than a
+            // re-rank pool. The caller checked every base has RaBitQ codes.
+            let pages = reader.page_count();
             let result = reader
-                .search_members(
+                .search_members_probed(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef).rerank_factor,
+                    super::vector_v5_search_options(reader, ef),
+                    value_groups,
                     members,
                 )
                 .await?
                 .ok_or_else(|| {
                     Error::invariant("Search-LSM V5 base cannot restrict a search to members")
                 })?;
+            if result.applied_filter_groups != value_groups.len() {
+                return Err(Error::invariant(
+                    "Search-LSM V5 base did not apply every native filter",
+                ));
+            }
+            crate::vector_telemetry::record_member_probe(result.probed_pages >= pages);
+            Ok(SegmentVectorCandidates {
+                hits: result
+                    .hits
+                    .into_iter()
+                    .map(|(node_id, score)| VectorCandidate {
+                        node_id,
+                        score,
+                        version: VectorCandidateVersion::V5Base,
+                    })
+                    .collect(),
+                eligible_rows_seen: result.eligible_rows_seen,
+                probed_all_pages: result.probed_pages >= pages,
+            })
+        }
+        OpenedVectorSegment::V5Base { reader, .. } if members.is_some() => {
+            let members = members.expect("guarded above");
+            // Every page is scored, so the probe is exhaustive by
+            // construction. The caller checked every base has RaBitQ codes.
+            let result = reader
+                .search_members_grouped(
+                    query,
+                    limit,
+                    super::vector_v5_search_options(reader, ef).rerank_factor,
+                    value_groups,
+                    members,
+                )
+                .await?
+                .ok_or_else(|| {
+                    Error::invariant("Search-LSM V5 base cannot restrict a search to members")
+                })?;
+            if result.applied_filter_groups != value_groups.len() {
+                return Err(Error::invariant(
+                    "Search-LSM V5 base did not apply every native filter",
+                ));
+            }
             Ok(SegmentVectorCandidates {
                 hits: result
                     .hits
@@ -1301,22 +1619,38 @@ async fn reconcile_vector_candidates(
     generation: &OpenedVectorGeneration,
     candidates: &[VectorCandidate],
 ) -> Result<Option<Vec<VectorCandidate>>> {
+    use futures::StreamExt as _;
+
     let mut accepted = Vec::with_capacity(candidates.len());
-    for chunk in candidates.chunks(WINNER_PROBE_BATCH) {
-        crate::cancel::check()?;
-        let node_ids = chunk
-            .iter()
-            .map(|candidate| candidate.node_id)
-            .collect::<Vec<_>>();
-        let winners = probe_winners(
-            generation
-                .segments
-                .iter()
-                .rev()
-                .filter_map(OpenedVectorSegment::version_reader),
-            &node_ids,
-        )
-        .await?;
+    let readers: Vec<&SearchVersionTableReader> = generation
+        .segments
+        .iter()
+        .rev()
+        .filter_map(OpenedVectorSegment::version_reader)
+        .collect();
+    // Chunks are independent version-table probes: a few in flight turn a
+    // large `k`'s serial chain of round trips into a short one. Ordered, so
+    // the accepted candidates and any conflict verdict are those of the
+    // serial loop. Built as a Vec of futures first (see `probe_winners`).
+    let probes = candidates
+        .chunks(WINNER_PROBE_BATCH)
+        .map(|chunk| {
+            let readers = readers.clone();
+            async move {
+                crate::cancel::check()?;
+                let node_ids = chunk
+                    .iter()
+                    .map(|candidate| candidate.node_id)
+                    .collect::<Vec<_>>();
+                probe_winners(readers, &node_ids)
+                    .await
+                    .map(|winners| (chunk, winners))
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut probes = futures::stream::iter(probes).buffered(reconcile_fanout());
+    while let Some(probed) = probes.next().await {
+        let (chunk, winners) = probed?;
         if winners.conflict {
             tracing::warn!(
                 index = %generation.state.index_name,
@@ -1340,6 +1674,42 @@ async fn reconcile_vector_candidates(
     Ok(Some(accepted))
 }
 
+/// Whether every segment of `generation` applies every one of `groups`
+/// natively: each value has a native filter form and each property is a
+/// complete filter property of every segment. The same rule
+/// [`vector_search_where`] answers `Unsupported` by, decided from metadata.
+#[cfg(feature = "vector-index")]
+fn vector_generation_supports_groups(
+    generation: &OpenedVectorGeneration,
+    groups: &[(String, Vec<Value>)],
+) -> bool {
+    canonical_search_filter_groups(groups).is_some()
+        && groups.iter().all(|(property, _)| {
+            generation
+                .segments
+                .iter()
+                .all(|segment| segment.supports_filter_property(property))
+        })
+}
+
+/// [`vector_generation_supports_groups`] for the active generation of
+/// `index_name`, opening it the way a search would (segment readers are
+/// cached, so a warm process reads nothing).
+#[cfg(feature = "vector-index")]
+pub(super) async fn vector_filter_groups_native(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    groups: &[(String, Vec<Value>)],
+) -> Result<ActiveSearch<bool>> {
+    Ok(match open_vector_generation(snapshot, index_name).await? {
+        ActiveSearch::NotActive => ActiveSearch::NotActive,
+        ActiveSearch::Unavailable => ActiveSearch::Unavailable,
+        ActiveSearch::Ready(generation) => {
+            ActiveSearch::Ready(vector_generation_supports_groups(&generation, groups))
+        }
+    })
+}
+
 #[cfg(feature = "vector-index")]
 pub(super) async fn vector_search(
     snapshot: &Snapshot<'_>,
@@ -1349,16 +1719,23 @@ pub(super) async fn vector_search(
     ef: usize,
     groups: &[(String, Vec<Value>)],
 ) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
-    vector_search_where(snapshot, index_name, query, k, ef, groups, None).await
+    vector_search_where(snapshot, index_name, query, k, ef, groups, None, true).await
 }
 
 /// [`vector_search`], optionally restricted to the rows whose NodeId
-/// `members` admits. A restricted search scores every row of every segment
-/// (a V5 base from its RaBitQ codes, re-ranked exactly; a VG6 delta exactly)
-/// and reconciles versions like any other, so an `Applied` result with an
-/// exact eligible count is the exact top-`k` of the admitted rows. A
-/// generation with a base that has no RaBitQ codes is `Unavailable`.
+/// `members` admits. With `exhaustive`, a restricted search scores every
+/// row of every segment (a V5 base from its RaBitQ codes, re-ranked
+/// exactly; a VG6 delta exactly) and reconciles versions like any other,
+/// so an `Applied` result with an exact eligible count is the exact top-`k`
+/// of the admitted rows. Without it, a V5 base is probed like an
+/// unfiltered search that offers only admitted rows
+/// ([`crate::sst::vector::v5::VectorV5Reader::search_members_probed`]);
+/// VG6 deltas are still scored exactly, and the eligible count is exact
+/// only when the probe ended on every page. A generation with a base that
+/// has no RaBitQ codes is `Unavailable` for either. `exhaustive` means
+/// nothing without `members`.
 #[cfg(feature = "vector-index")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn vector_search_where(
     snapshot: &Snapshot<'_>,
     index_name: &str,
@@ -1367,6 +1744,7 @@ pub(super) async fn vector_search_where(
     ef: usize,
     groups: &[(String, Vec<Value>)],
     members: Option<&VectorMemberFilter<'_>>,
+    exhaustive: bool,
 ) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
     let generation = match open_vector_generation(snapshot, index_name).await? {
         ActiveSearch::NotActive => return Ok(ActiveSearch::NotActive),
@@ -1386,12 +1764,7 @@ pub(super) async fn vector_search_where(
             CoordinatedVectorFilterResult::Unsupported,
         ));
     };
-    if groups.iter().any(|(property, _)| {
-        generation
-            .segments
-            .iter()
-            .any(|segment| !segment.supports_filter_property(property))
-    }) {
+    if !vector_generation_supports_groups(&generation, groups) {
         return Ok(ActiveSearch::Ready(
             CoordinatedVectorFilterResult::Unsupported,
         ));
@@ -1459,6 +1832,7 @@ pub(super) async fn vector_search_where(
                         groups,
                         canonical_groups,
                         members,
+                        exhaustive,
                     )
                     .await,
                 )
@@ -2238,7 +2612,7 @@ impl FreshTextMerge {
                     .get(term)
                     .copied()
                     .unwrap_or(0);
-                crate::text::bm25_idf(n_docs, usize::try_from(df).unwrap_or(usize::MAX))
+                crate::text::bm25_term_idf(term, n_docs, usize::try_from(df).unwrap_or(usize::MAX))
             })
             .collect::<Vec<_>>();
         let mut hits = Vec::new();
@@ -2334,13 +2708,159 @@ pub(super) async fn text_search(
     groups: &[(String, Vec<Value>)],
     fresh: &TextFreshness,
 ) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    text_search_with(snapshot, index_name, query, k, groups, fresh, None).await
+}
+
+/// [`text_search`] of the top `k` among `members` only (3.6 c-v2): sorted,
+/// distinct NodeIds of every node the caller's filter admits, unflushed
+/// writes included. Each FT4 segment's postings are restricted to its
+/// documents of `members` (an ordinal mask from its version table), so the
+/// result is the exact filtered top-k under the unfiltered corpus
+/// statistics, with no widening. Unavailable on a generation that still
+/// has an FT3 base (it has no version table to map members with).
+#[cfg(feature = "text-index")]
+pub(super) async fn text_search_members(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &crate::text::TextQuery,
+    k: usize,
+    members: &[[u8; 16]],
+    fresh: &TextFreshness,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    text_search_with(
+        snapshot,
+        index_name,
+        query,
+        Some(k),
+        &[],
+        fresh,
+        Some(members),
+    )
+    .await
+}
+
+/// Per-segment member masks of one [`text_search_members`] call, aligned
+/// with the generation's segments (`None` for an empty segment).
+#[cfg(feature = "text-index")]
+struct SegmentMemberMasks {
+    masks: Vec<Option<crate::sst::text::v4::TextV4MemberMask>>,
+    /// The masks' resident bytes, charged to the query's memory hook for as
+    /// long as the search holds them (PCSB-6).
+    _charge: crate::cancel::TransientCharge,
+}
+
+#[cfg(feature = "text-index")]
+impl SegmentMemberMasks {
+    fn get(&self, segment: usize) -> Option<&crate::sst::text::v4::TextV4MemberMask> {
+        self.masks.get(segment).and_then(Option::as_ref)
+    }
+}
+
+/// Build every non-empty segment's member mask; `None` when a segment
+/// cannot map members (an FT3 base), its version table disagrees with its
+/// document table, or members x non-empty segments exceeds
+/// [`crate::search_tiers::text_member_mask_max_probes`]. The masks are
+/// charged to the query's memory hook as they are built and while they are
+/// held; a refusal stops the search with the memory error.
+#[cfg(feature = "text-index")]
+async fn segment_member_masks(
+    generation: &OpenedTextGeneration,
+    members: &[[u8; 16]],
+) -> Result<Option<SegmentMemberMasks>> {
+    let segments_with_documents = generation
+        .segments
+        .iter()
+        .filter(|segment| segment.local_document_count() > 0)
+        .count();
+    let max_probes = crate::search_tiers::text_member_mask_max_probes();
+    if max_probes > 0 && members.len().saturating_mul(segments_with_documents) > max_probes {
+        return Ok(None);
+    }
+    let mut charge = crate::cancel::TransientCharge::new(0)?;
+    let mut masks = Vec::with_capacity(generation.segments.len());
+    for segment in &generation.segments {
+        if segment.local_document_count() == 0 {
+            masks.push(None);
+            continue;
+        }
+        let Some(reader) = segment.v4() else {
+            return Ok(None);
+        };
+        match reader.member_mask(members).await {
+            Ok(mask) => {
+                charge.grow(mask.resident_bytes())?;
+                masks.push(Some(mask));
+            }
+            Err(error) if optional_accelerator_fallback(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(SegmentMemberMasks {
+        masks,
+        _charge: charge,
+    }))
+}
+
+#[cfg(feature = "text-index")]
+#[allow(clippy::too_many_arguments)]
+async fn text_search_with(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &crate::text::TextQuery,
+    k: Option<usize>,
+    groups: &[(String, Vec<Value>)],
+    fresh: &TextFreshness,
+    members: Option<&[[u8; 16]]>,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
     let generation = match open_text_generation_with(snapshot, index_name, fresh.is_dirty()).await?
     {
         ActiveSearch::NotActive => return Ok(ActiveSearch::NotActive),
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
         ActiveSearch::Ready(generation) => generation,
     };
-    let shadowed = match shadowed_text_docs(snapshot, &generation, index_name, fresh).await {
+    // A member search needs a version table in every segment that holds
+    // documents, and a bounded result.
+    if members.is_some()
+        && (k.is_none()
+            || generation
+                .segments
+                .iter()
+                .any(|segment| segment.local_document_count() > 0 && segment.v4().is_none()))
+    {
+        return Ok(ActiveSearch::Unavailable);
+    }
+    // Resolving the shadowed ids (version probes, then their persisted
+    // text) and expanding the query with its corpus statistics (dictionary
+    // reads) are independent: overlap them. Each outcome is still examined
+    // in the serial order below, so the result and the error that surfaces
+    // are the serial ones; only work the serial order would skip may run.
+    let overlap = !fresh.shadowed.is_empty()
+        && !query.is_empty()
+        && k != Some(0)
+        && crate::cold_path::text_segment_search_concurrent();
+    let (shadowed, mut early_stats) = if overlap {
+        let stats = async {
+            let expanded = globally_expanded_text_query(&generation, query).await;
+            let global = match &expanded {
+                Ok(Some(expanded)) if !expanded.is_empty() => {
+                    Some(global_text_stats(&generation, expanded).await)
+                }
+                _ => None,
+            };
+            (expanded, global)
+        };
+        let (shadowed, stats) = futures::join!(
+            shadowed_text_docs(snapshot, &generation, index_name, fresh),
+            stats
+        );
+        (shadowed, Some(stats))
+    } else {
+        (
+            shadowed_text_docs(snapshot, &generation, index_name, fresh).await,
+            None,
+        )
+    };
+    let shadowed = match shadowed {
         Ok(Some(shadowed)) => shadowed,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
         Err(error) if optional_accelerator_fallback(&error) => {
@@ -2363,7 +2883,11 @@ pub(super) async fn text_search(
     if query.is_empty() || k == Some(0) || (!merging && generation.document_count == 0) {
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
-    let expanded = match globally_expanded_text_query(&generation, query).await {
+    let (expanded, early_global) = match early_stats.take() {
+        Some((expanded, global)) => (expanded, global),
+        None => (globally_expanded_text_query(&generation, query).await, None),
+    };
+    let expanded = match expanded {
         Ok(Some(query)) => query,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
         Err(error) if optional_accelerator_fallback(&error) => {
@@ -2379,7 +2903,11 @@ pub(super) async fn text_search(
         }
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
-    let global = match global_text_stats(&generation, &expanded).await {
+    let global = match early_global {
+        Some(global) => global,
+        None => global_text_stats(&generation, &expanded).await,
+    };
+    let global = match global {
         Ok(Some(stats)) => stats,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
         Err(error) if optional_accelerator_fallback(&error) => {
@@ -2387,14 +2915,23 @@ pub(super) async fn text_search(
         }
         Err(error) => return Err(error),
     };
+    let member_masks = match members {
+        Some(members) => match segment_member_masks(&generation, members).await? {
+            Some(masks) => Some(masks),
+            None => return Ok(ActiveSearch::Unavailable),
+        },
+        None => None,
+    };
     if !merging {
-        return search_text_generation(
+        unbounded_union_within_cap(&expanded, &global, k, &canonical_groups)?;
+        return search_text_generation_with(
             &generation,
             index_name,
             &expanded,
             &global,
             k,
             &canonical_groups,
+            member_masks.as_ref(),
         )
         .await;
     }
@@ -2405,19 +2942,23 @@ pub(super) async fn text_search(
         );
         return Ok(ActiveSearch::Unavailable);
     };
+    // The merged statistics count the snapshot's live corpus exactly, the
+    // unflushed documents included.
+    unbounded_union_within_cap(&expanded, &merge.global, k, &canonical_groups)?;
     // Every shadowed document the index holds may rank inside the top-k it
     // returns; fetch past them so dropping them leaves k exact hits.
     let fetch = k.map(|k| k.saturating_add(shadowed.live.len()));
     let mut hits = if generation.document_count == 0 {
         Vec::new()
     } else {
-        match search_text_generation(
+        match search_text_generation_with(
             &generation,
             index_name,
             &expanded,
             &merge.global,
             fetch,
             &canonical_groups,
+            member_masks.as_ref(),
         )
         .await?
         {
@@ -2427,7 +2968,16 @@ pub(super) async fn text_search(
     };
     let shadowed_ids = fresh.shadowed.iter().copied().collect::<BTreeSet<_>>();
     hits.retain(|(id, _)| !shadowed_ids.contains(id.0.as_bytes()));
-    hits.extend(merge.score_current(fresh, &canonical_groups));
+    let current = merge.score_current(fresh, &canonical_groups);
+    match members {
+        // Unflushed documents of a member search: only members rank.
+        Some(members) => hits.extend(
+            current
+                .into_iter()
+                .filter(|(id, _)| members.binary_search(id.0.as_bytes()).is_ok()),
+        ),
+        None => hits.extend(current),
+    }
     hits.sort_by(|left, right| {
         right
             .1
@@ -2460,8 +3010,151 @@ pub(super) async fn text_search(
     Ok(ActiveSearch::Ready(hits))
 }
 
-/// The ranked search of the generation itself under `global` statistics.
+/// Refuse an unbounded search whose result provably exceeds the
+/// materialised-result cap, before any posting is decoded.
+///
+/// BM25 IDF is positive for every term (`ln(1 + (N - df + 0.5)/(df + 0.5))`
+/// with `df <= N`), so every posting scores above zero and the match set of a
+/// query without phrases and without native filter groups is the union of
+/// its terms' postings: at least `max(df)` documents. `global` holds the
+/// snapshot's exact live document frequencies, so `max(df) > cap` means the
+/// search would return the same 413 after ranking the whole union.
+/// Phrases and filter groups only shrink the match set and are never
+/// refused here; the scorer's [`crate::sst::text::v4::TextResultBound`]
+/// catches those as soon as the cap is crossed.
 #[cfg(feature = "text-index")]
+fn unbounded_union_within_cap(
+    expanded: &crate::text::TextQuery,
+    global: &crate::sst::text::v4::TextV4GlobalStats,
+    k: Option<usize>,
+    canonical_groups: &[(String, Vec<SearchFilterValue>)],
+) -> Result<()> {
+    if k.is_some()
+        || !expanded.phrases.is_empty()
+        || !canonical_groups.is_empty()
+        || !crate::search_query_telemetry::early_result_limit_enabled()
+    {
+        return Ok(());
+    }
+    let result_cap = crate::search_workspace::search_max_text_result_hits();
+    let max_df = expanded
+        .base_terms()
+        .into_iter()
+        .filter_map(|term| global.document_frequency.get(term).copied())
+        .max()
+        .unwrap_or(0);
+    let max_df = usize::try_from(max_df).unwrap_or(usize::MAX);
+    if max_df <= result_cap {
+        return Ok(());
+    }
+    crate::search_query_telemetry::record_early_limit(
+        crate::search_query_telemetry::EarlyLimitRoute::IndexDocumentFrequency,
+    );
+    Err(Error::SearchResultLimitExceeded {
+        index_kind: "full-text",
+        estimated_bytes: crate::search_workspace::estimated_text_result_bytes(max_df),
+        limit_bytes: crate::search_workspace::search_max_result_bytes(),
+    })
+}
+
+/// One scoring round of one segment in [`search_text_generation`]: its local
+/// top-`segment_limit` under `global` statistics, then the reconciliation of
+/// those candidates against the whole generation. Returns how many
+/// candidates the segment produced and the ones that survive, or `None` when
+/// the generation cannot serve the query (the caller takes the exact path).
+#[cfg(feature = "text-index")]
+#[allow(clippy::too_many_arguments)]
+async fn text_segment_round(
+    generation: &OpenedTextGeneration,
+    segment: &OpenedTextSegment,
+    index_name: &str,
+    expanded: &crate::text::TextQuery,
+    global: &crate::sst::text::v4::TextV4GlobalStats,
+    segment_limit: usize,
+    canonical_groups: &[(String, Vec<SearchFilterValue>)],
+    member_mask: Option<&crate::sst::text::v4::TextV4MemberMask>,
+    member_search: bool,
+) -> Result<Option<(usize, Vec<TextCandidate>)>> {
+    // A member search whose segment has no mask cannot restrict it.
+    if member_search && member_mask.is_none() {
+        return Ok(None);
+    }
+    let searched = match &segment.reader {
+        // Block-max / MaxScore over this segment's own blocks: the
+        // same local top-`segment_limit` as the exhaustive scorer,
+        // without reading the posting blocks that cannot reach it.
+        OpenedTextReader::V4(reader) => reader
+            .search_query_segment_block_max_members(
+                expanded,
+                global,
+                segment_limit,
+                canonical_groups,
+                member_mask,
+            )
+            .await
+            .map(|result| {
+                if result.applied_filter_groups != canonical_groups.len()
+                    && !(result.hits.is_empty() && result.applied_filter_groups == 0)
+                {
+                    return None;
+                }
+                Some(
+                    result
+                        .hits
+                        .into_iter()
+                        .map(|hit| TextCandidate {
+                            node_id: hit.node_id,
+                            version: TextCandidateVersion::Versioned {
+                                lsn: hit.lsn,
+                                fingerprint: hit.payload_fingerprint,
+                            },
+                            score: hit.score,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        // Filter groups never reach a V3 base: it advertises no
+        // filter property, so a filtered query was refused above.
+        OpenedTextReader::V3Base(reader) if canonical_groups.is_empty() => reader
+            .search_query_global(expanded, global, segment_limit)
+            .await
+            .map(|hits| {
+                Some(
+                    hits.into_iter()
+                        .map(|(node_id, score)| TextCandidate {
+                            node_id,
+                            version: TextCandidateVersion::V3Base,
+                            score,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        OpenedTextReader::V3Base(_) => Ok(None),
+    };
+    let candidates = match searched {
+        Ok(Some(candidates)) => candidates,
+        Ok(None) => return Ok(None),
+        Err(error) if optional_accelerator_fallback(&error) => {
+            tracing::warn!(
+                index = index_name,
+                segment = %segment.segment.sst_id,
+                error = %error,
+                "Search-LSM text segment query failed; falling back atomically"
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    match reconcile_text_candidates(generation, &candidates).await {
+        Ok(Some(accepted)) => Ok(Some((candidates.len(), accepted))),
+        Ok(None) => Ok(None),
+        Err(error) if optional_accelerator_fallback(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The ranked search of the generation itself under `global` statistics.
+#[cfg(all(test, feature = "text-index"))]
 async fn search_text_generation(
     generation: &OpenedTextGeneration,
     index_name: &str,
@@ -2470,6 +3163,32 @@ async fn search_text_generation(
     k: Option<usize>,
     canonical_groups: &[(String, Vec<SearchFilterValue>)],
 ) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    search_text_generation_with(
+        generation,
+        index_name,
+        expanded,
+        global,
+        k,
+        canonical_groups,
+        None,
+    )
+    .await
+}
+
+/// The ranked search of the generation itself under `global` statistics,
+/// each segment restricted to its member mask when `member_masks` is given
+/// (3.6 c-v2).
+#[cfg(feature = "text-index")]
+async fn search_text_generation_with(
+    generation: &OpenedTextGeneration,
+    index_name: &str,
+    expanded: &crate::text::TextQuery,
+    global: &crate::sst::text::v4::TextV4GlobalStats,
+    k: Option<usize>,
+    canonical_groups: &[(String, Vec<SearchFilterValue>)],
+    member_masks: Option<&SegmentMemberMasks>,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    let member_search = member_masks.is_some();
     let result_cap = crate::search_workspace::search_max_text_result_hits();
     let segment_limit_cap = result_cap.saturating_add(1);
     let retained = match k {
@@ -2492,8 +3211,26 @@ async fn search_text_generation(
         .authoritative_single_base(&[])
         .and_then(|base| base.v4().map(|reader| (base, reader)))
     {
+        // An unbounded search on the authoritative base: the base's hits are
+        // the answer, so the scorer may stop at the first hit past the cap.
+        let bound = if k.is_none() && crate::search_query_telemetry::early_result_limit_enabled() {
+            crate::sst::text::v4::TextResultBound::AllUpTo(result_cap)
+        } else {
+            crate::sst::text::v4::TextResultBound::TopK(retained)
+        };
+        // The single base is segment 0 of the generation.
+        let member_mask = member_masks.and_then(|masks| masks.get(0));
+        if member_search && member_mask.is_none() {
+            return Ok(ActiveSearch::Unavailable);
+        }
         let result = match base_reader
-            .search_query_base_block_max_exact(expanded, global, retained, canonical_groups)
+            .search_query_base_block_max_members(
+                expanded,
+                global,
+                bound,
+                canonical_groups,
+                member_mask,
+            )
             .await
         {
             Ok(result) => result,
@@ -2547,11 +3284,69 @@ async fn search_text_generation(
         return Ok(ActiveSearch::Ready(hits));
     }
     let mut ranked = BoundedTextResults::new(retained);
-    for segment in &generation.segments {
+    // Every segment's first scoring round (search, then reconciliation) is
+    // independent of the others and of the heap: issue them together, then
+    // consume them in segment order, so the pushes, the refills and the
+    // first outcome that ends the search are the serial loop's. Unbounded
+    // or large searches keep the serial loop (bounded candidates held).
+    let first_round_limit = retained.saturating_mul(TEXT_SEGMENT_OVERFETCH);
+    let concurrent = generation.segments.len() > 1
+        && first_round_limit <= crate::cold_path::TEXT_CONCURRENT_ROUND_MAX_CANDIDATES
+        && crate::cold_path::text_segment_search_concurrent();
+    if generation.segments.len() > 1 {
+        crate::cold_path::note_text_segment_search(concurrent);
+    }
+    let mut first_rounds = if concurrent {
+        use futures::StreamExt as _;
+        // Collected eagerly: see `probe_winners` for why no closure may sit
+        // in the stream type.
+        let rounds = generation
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| segment.local_document_count() > 0)
+            .map(|(position, segment)| {
+                let local_documents =
+                    usize::try_from(segment.local_document_count()).unwrap_or(usize::MAX);
+                let segment_limit = first_round_limit
+                    .min(local_documents.min(segment_limit_cap).max(1))
+                    .max(1);
+                text_segment_round(
+                    generation,
+                    segment,
+                    index_name,
+                    expanded,
+                    global,
+                    segment_limit,
+                    canonical_groups,
+                    member_masks.and_then(|masks| masks.get(position)),
+                    member_search,
+                )
+            })
+            .collect::<Vec<_>>();
+        // Driven to completion before the ordered walk below: a refill that
+        // walk awaits never leaves half-polled rounds holding store permits.
+        // At most one bounded first round per segment is held.
+        let rounds: Vec<_> = futures::stream::iter(rounds)
+            .buffered(SEARCH_SEGMENT_FANOUT)
+            .collect()
+            .await;
+        Some(rounds.into_iter())
+    } else {
+        None
+    };
+    for (position, segment) in generation.segments.iter().enumerate() {
         let local_documents = usize::try_from(segment.local_document_count()).unwrap_or(usize::MAX);
         if local_documents == 0 {
             continue;
         }
+        let member_mask = member_masks.and_then(|masks| masks.get(position));
+        let mut prefetched = match first_rounds.as_mut() {
+            Some(rounds) => Some(rounds.next().ok_or_else(|| {
+                Error::invariant("Search-LSM text first round missing for a segment")
+            })?),
+            None => None,
+        };
         // Asking every segment for its complete match set made a `LIMIT 10`
         // query materialise hundreds of thousands of hits per segment. Scores
         // come from reconciled global statistics, so they are comparable across
@@ -2565,81 +3360,28 @@ async fn search_text_generation(
             .min(segment_ceiling)
             .max(1);
         loop {
-            let searched = match &segment.reader {
-                // Block-max / MaxScore over this segment's own blocks: the
-                // same local top-`segment_limit` as the exhaustive scorer,
-                // without reading the posting blocks that cannot reach it.
-                OpenedTextReader::V4(reader) => reader
-                    .search_query_segment_block_max_exact(
+            let round = match prefetched.take() {
+                Some(round) => round,
+                None => {
+                    text_segment_round(
+                        generation,
+                        segment,
+                        index_name,
                         expanded,
                         global,
                         segment_limit,
                         canonical_groups,
+                        member_mask,
+                        member_search,
                     )
                     .await
-                    .map(|result| {
-                        if result.applied_filter_groups != canonical_groups.len()
-                            && !(result.hits.is_empty() && result.applied_filter_groups == 0)
-                        {
-                            return None;
-                        }
-                        Some(
-                            result
-                                .hits
-                                .into_iter()
-                                .map(|hit| TextCandidate {
-                                    node_id: hit.node_id,
-                                    version: TextCandidateVersion::Versioned {
-                                        lsn: hit.lsn,
-                                        fingerprint: hit.payload_fingerprint,
-                                    },
-                                    score: hit.score,
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    }),
-                // Filter groups never reach a V3 base: it advertises no
-                // filter property, so a filtered query was refused above.
-                OpenedTextReader::V3Base(reader) if canonical_groups.is_empty() => reader
-                    .search_query_global(expanded, global, segment_limit)
-                    .await
-                    .map(|hits| {
-                        Some(
-                            hits.into_iter()
-                                .map(|(node_id, score)| TextCandidate {
-                                    node_id,
-                                    version: TextCandidateVersion::V3Base,
-                                    score,
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    }),
-                OpenedTextReader::V3Base(_) => Ok(None),
-            };
-            let candidates = match searched {
-                Ok(Some(candidates)) => candidates,
-                Ok(None) => return Ok(ActiveSearch::Unavailable),
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    tracing::warn!(
-                        index = index_name,
-                        segment = %segment.segment.sst_id,
-                        error = %error,
-                        "Search-LSM text segment query failed; falling back atomically"
-                    );
-                    return Ok(ActiveSearch::Unavailable);
                 }
-                Err(error) => return Err(error),
+            };
+            let Some((candidates_len, accepted)) = round? else {
+                return Ok(ActiveSearch::Unavailable);
             };
             let matching_exhausted =
-                local_documents <= segment_limit || candidates.len() < segment_limit;
-            let accepted = match reconcile_text_candidates(generation, &candidates).await {
-                Ok(Some(accepted)) => accepted,
-                Ok(None) => return Ok(ActiveSearch::Unavailable),
-                Err(error) if optional_accelerator_fallback(&error) => {
-                    return Ok(ActiveSearch::Unavailable);
-                }
-                Err(error) => return Err(error),
-            };
+                local_documents <= segment_limit || candidates_len < segment_limit;
             let accepted_len = accepted.len();
             // Re-pushing a superset is safe: the heap deduplicates by node id.
             for candidate in accepted {
@@ -3631,6 +4373,138 @@ mod tests {
         );
     }
 
+    /// Native applicability is decided per segment from metadata: a group
+    /// every segment materialises is native, an unknown property or a
+    /// value without a native form (null) is not; scores of a Search-LSM
+    /// generation are exact.
+    #[cfg(feature = "vector-index")]
+    #[tokio::test]
+    async fn vector_filter_groups_native_reports_per_segment() {
+        let fixture = vector_fixture().await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        let native = |groups: Vec<(String, Vec<Value>)>| {
+            let snapshot = &snapshot;
+            async move {
+                snapshot
+                    .vector_filter_groups_native("law_vec", &groups)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(native(vec![]).await, Some(true));
+        assert_eq!(
+            native(vec![("vigente".into(), vec![Value::Bool(true)])]).await,
+            Some(true)
+        );
+        assert_eq!(
+            native(vec![("missing".into(), vec![Value::Bool(true)])]).await,
+            Some(false)
+        );
+        assert_eq!(
+            native(vec![("vigente".into(), vec![Value::Null])]).await,
+            Some(false)
+        );
+        assert_eq!(
+            snapshot
+                .vector_filter_groups_native("no_such_index", &[("vigente".into(), vec![])])
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(snapshot.vector_scores_exact("law_vec").await.unwrap());
+        assert!(!snapshot.vector_scores_exact("no_such_index").await.unwrap());
+    }
+
+    /// A member-restricted search returns only admitted rows, reconciles
+    /// versions like every route, applies native groups with the members,
+    /// and proves completeness when every admitted row was considered.
+    #[cfg(feature = "vector-index")]
+    #[tokio::test]
+    async fn member_restricted_search_reconciles_and_applies_groups() {
+        let fixture = vector_fixture().await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        // Live rows: 1 (moved to -x), 3 (flag off), 4, 5; 2 was deleted.
+        let admit = |id: &NodeId| [1u128, 2, 3, 4].contains(&id.0.as_u128());
+        for exhaustive in [false, true] {
+            let Some(super::super::VectorFilterSearch::Applied {
+                hits,
+                eligible_count,
+                ..
+            }) = snapshot
+                .try_vector_search_where(
+                    "law_vec",
+                    &[1.0, 0.0],
+                    10,
+                    64,
+                    &[],
+                    Some(&admit),
+                    exhaustive,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("member search applies");
+            };
+            assert_eq!(
+                hits.iter()
+                    .map(|(id, _)| id.0.as_u128())
+                    .collect::<Vec<_>>(),
+                [4, 3, 1],
+                "deleted 2 and stale versions never surface"
+            );
+            assert_eq!(eligible_count, 3);
+            let Some(super::super::VectorFilterSearch::Applied { hits, .. }) = snapshot
+                .try_vector_search_where(
+                    "law_vec",
+                    &[1.0, 0.0],
+                    10,
+                    64,
+                    &[("vigente".into(), vec![Value::Bool(true)])],
+                    Some(&admit),
+                    exhaustive,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("native groups apply with members");
+            };
+            assert_eq!(
+                hits.iter()
+                    .map(|(id, _)| id.0.as_u128())
+                    .collect::<Vec<_>>(),
+                [4, 1]
+            );
+            assert!(matches!(
+                snapshot
+                    .try_vector_search_where(
+                        "law_vec",
+                        &[1.0, 0.0],
+                        10,
+                        64,
+                        &[("missing".into(), vec![Value::Bool(true)])],
+                        Some(&admit),
+                        exhaustive,
+                    )
+                    .await
+                    .unwrap(),
+                Some(super::super::VectorFilterSearch::Unsupported)
+            ));
+        }
+        // Without members it is the filter-group search.
+        let Some(super::super::VectorFilterSearch::Applied { hits, .. }) = snapshot
+            .try_vector_search_where("law_vec", &[1.0, 0.0], 10, 64, &[], None, false)
+            .await
+            .unwrap()
+        else {
+            panic!("plain search applies");
+        };
+        assert_eq!(hits.len(), 4);
+    }
+
     #[cfg(feature = "vector-index")]
     #[tokio::test]
     async fn equal_lsn_payload_conflict_falls_back_atomically() {
@@ -3869,6 +4743,131 @@ mod tests {
         );
     }
 
+    /// 3.6 c-v2: a member search equals the unfiltered ranking restricted
+    /// to the members (same ids, order and scores), on a generation of three
+    /// FT4 deltas (superseded, deleted and moved documents) and on an
+    /// authoritative single base, for every member subset of six ids.
+    #[cfg(feature = "text-index")]
+    #[tokio::test]
+    async fn member_search_equals_the_ranking_restricted_to_its_members() {
+        for (name, fixture) in [
+            ("deltas", text_fixture().await),
+            ("base", authoritative_text_base_fixture().await),
+        ] {
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            for text in ["alpha", "gamma", "alp*", "omega alpha", "beta"] {
+                let query = crate::text::parse_query(text);
+                let all = snapshot
+                    .text_search("law_text", "Articulo", &query, Some(100))
+                    .await
+                    .unwrap()
+                    .expect("the fixture serves");
+                for subset in 0u32..64 {
+                    let members: Vec<NodeId> = (1u128..=6)
+                        .filter(|value| subset & (1 << (value - 1)) != 0)
+                        .map(|value| NodeId(Uuid::from_u128(value)))
+                        .collect();
+                    let expected: Vec<(NodeId, f64)> = all
+                        .iter()
+                        .filter(|(id, _)| members.contains(id))
+                        .copied()
+                        .collect();
+                    for k in [1usize, 2, 10] {
+                        let got = snapshot
+                            .text_search_members("law_text", "Articulo", &query, k, &members)
+                            .await
+                            .unwrap()
+                            .expect("the fixture serves a member search");
+                        let want = &expected[..expected.len().min(k)];
+                        assert_eq!(
+                            got.iter()
+                                .map(|(id, score)| (*id, score.to_bits()))
+                                .collect::<Vec<_>>(),
+                            want.iter()
+                                .map(|(id, score)| (*id, score.to_bits()))
+                                .collect::<Vec<_>>(),
+                            "{name} {text:?} members {subset:#08b} k {k}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// PCSB-6: a member search charges its masks to the query's memory hook
+    /// while it holds them (all released when it ends), and a generation
+    /// whose members x segments exceeds the cap declines the route.
+    #[cfg(feature = "text-index")]
+    #[tokio::test]
+    async fn member_masks_are_charged_and_capped() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Default)]
+        struct Counting {
+            held: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        impl crate::cancel::MemoryHook for Counting {
+            fn retain(&self, bytes: usize) -> bool {
+                let now = self.held.fetch_add(bytes, AtomicOrdering::SeqCst) + bytes;
+                self.peak.fetch_max(now, AtomicOrdering::SeqCst);
+                true
+            }
+            fn probe(&self) -> bool {
+                true
+            }
+            fn release(&self, bytes: usize) {
+                self.held.fetch_sub(bytes, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let fixture = text_fixture().await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        let query = crate::text::parse_query("alpha");
+        let members: Vec<NodeId> = (1u128..=6)
+            .map(|value| NodeId(Uuid::from_u128(value)))
+            .collect();
+        let hook = Arc::new(Counting::default());
+        let dyn_hook: Arc<dyn crate::cancel::MemoryHook> = hook.clone();
+        let served = crate::cancel::with_memory_hook(
+            Some(dyn_hook),
+            snapshot.text_search_members("law_text", "Articulo", &query, 10, &members),
+        )
+        .await
+        .unwrap();
+        assert!(served.is_some(), "the fixture serves a member search");
+        assert!(
+            hook.peak.load(AtomicOrdering::SeqCst) > 0,
+            "the masks were charged"
+        );
+        assert_eq!(
+            hook.held.load(AtomicOrdering::SeqCst),
+            0,
+            "and released at the end"
+        );
+
+        // Six members over at least one segment: more probes than one.
+        crate::search_tiers::set_text_member_mask_max_probes_for_tests(Some(1));
+        let declined = snapshot
+            .text_search_members("law_text", "Articulo", &query, 10, &members)
+            .await;
+        crate::search_tiers::set_text_member_mask_max_probes_for_tests(Some(0));
+        let uncapped = snapshot
+            .text_search_members("law_text", "Articulo", &query, 10, &members)
+            .await;
+        crate::search_tiers::set_text_member_mask_max_probes_for_tests(None);
+        assert_eq!(
+            declined.unwrap(),
+            None,
+            "over the cap: the caller keeps widening"
+        );
+        assert_eq!(uncapped.unwrap(), served);
+    }
+
     #[cfg(feature = "text-index")]
     #[tokio::test]
     async fn three_ft4_segments_use_global_stats_winners_prefix_and_native_filter() {
@@ -4037,5 +5036,813 @@ mod tests {
                 (NodeId(Uuid::from_u128(2)), 2.0)
             ]
         );
+    }
+}
+
+/// Full-text generation open: segment fan-out overlapped with the barrier,
+/// and the cross-statement FT4 reader cache, each against the 3.5.4 serial
+/// open.
+#[cfg(all(test, feature = "text-index"))]
+mod text_open_tests {
+    use super::*;
+
+    use std::fmt;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+
+    use crate::manifest::{LoadedManifest, Manifest, ManifestPointer, TextIndexDescriptor};
+    use crate::search_lsm::{
+        encode_search_barrier, search_barrier_descriptor, text_lsm_catalog_signature,
+        SearchEventRange, SearchLsmStatus,
+    };
+    use crate::sst::text::v4::{
+        build_delta_v4, TextV4BuildContext, TextV4BuildOptions, TextV4Mutation, TextV4Payload,
+    };
+
+    const INDEX: &str = "doc_text";
+    const FANOUT: TextOpenMode = TextOpenMode {
+        fanout: true,
+        reader_cache: false,
+    };
+    const CACHED: TextOpenMode = TextOpenMode {
+        fanout: true,
+        reader_cache: true,
+    };
+
+    /// An in-memory store whose every GET and HEAD takes `latency`, and
+    /// that records how many requests are in flight at most.
+    #[derive(Debug)]
+    struct SlowStore {
+        inner: InMemory,
+        latency: Duration,
+        gets: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    impl SlowStore {
+        fn new(latency: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                inner: InMemory::new(),
+                latency,
+                gets: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+            })
+        }
+
+        fn reset(&self) {
+            self.gets.store(0, AtomicOrdering::SeqCst);
+            self.max_in_flight.store(0, AtomicOrdering::SeqCst);
+        }
+    }
+
+    impl fmt::Display for SlowStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SlowStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.gets.fetch_add(1, AtomicOrdering::SeqCst);
+            let now = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, AtomicOrdering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            let result = self.inner.get_opts(location, options).await;
+            self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+            result
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct Fixture {
+        loaded: LoadedManifest,
+        store: Arc<dyn ObjectStore>,
+        paths: crate::paths::NamespacePaths,
+        barrier_path: String,
+        segment_paths: Vec<String>,
+    }
+
+    fn payload(text: &str, flag: bool) -> TextV4Payload {
+        TextV4Payload {
+            text: text.into(),
+            filters: BTreeMap::from([("flag".into(), SearchFilterValue::Bool(flag))]),
+        }
+    }
+
+    fn descriptor(segment: &SearchSegmentRef, path: String, size_bytes: u64) -> SstDescriptor {
+        SstDescriptor {
+            id: segment.sst_id,
+            kind: crate::manifest::SstKind::TextIndex,
+            scope: INDEX.into(),
+            level: crate::manifest::SstLevel(0),
+            path,
+            size_bytes,
+            row_count: segment.live_payload_count,
+            created_at: chrono::Utc::now(),
+            min_key: [0; 16],
+            max_key: [0xFF; 16],
+            min_lsn: segment.min_lsn,
+            max_lsn: segment.max_lsn,
+            schema_version_min: 0,
+            schema_version_max: 0,
+            property_stats: Vec::new(),
+            kind_specific: crate::manifest::KindSpecificStats::TextIndex {
+                doc_count: segment.live_payload_count,
+                term_count: 0,
+                total_len: 0,
+            },
+            bloom: None,
+            unique_property_indices: Vec::new(),
+            equality_property_indices: Vec::new(),
+            composite_equality_indices: Vec::new(),
+            label_index: None,
+            node_locator: None,
+            per_label_property_stats: Vec::new(),
+        }
+    }
+
+    /// A generation of `segments` FT4 deltas: each inserts three documents
+    /// and rewrites the first document of the segment before it, so later
+    /// segments supersede earlier rows.
+    async fn build_fixture(
+        store: Arc<dyn ObjectStore>,
+        namespace: &str,
+        segments: usize,
+    ) -> Fixture {
+        let paths = crate::paths::NamespacePaths::new(
+            "tests",
+            namidb_core::NamespaceId::new(namespace).unwrap(),
+        );
+        let index = TextIndexDescriptor::new(INDEX.into(), "Doc".into(), vec!["body".into()]);
+        let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, Uuid::from_u128(7_000));
+        manifest.text_indexes.push(index.clone());
+        let mut state = SearchLsmState {
+            index_name: index.name.clone(),
+            kind: SearchLsmKind::Text,
+            catalog_signature: text_lsm_catalog_signature(&manifest, &index),
+            generation_id: Uuid::from_u128(7_001),
+            status: SearchLsmStatus::Building,
+            ..SearchLsmState::default()
+        };
+        let id = |value: u64| *Uuid::from_u128(u128::from(value)).as_bytes();
+        let mut current: BTreeMap<u64, TextV4Payload> = BTreeMap::new();
+        let mut lsn = 0u64;
+        let mut refs = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut segment_paths = Vec::new();
+        for ordinal in 0..segments as u64 {
+            let mut mutations = Vec::new();
+            for slot in 0..3u64 {
+                let doc = ordinal * 3 + slot + 1;
+                lsn += 1;
+                let after = payload(
+                    &format!("alpha item{doc} group{} common{}", ordinal % 2, slot),
+                    doc % 2 == 0,
+                );
+                current.insert(doc, after.clone());
+                mutations.push(TextV4Mutation {
+                    node_id: id(doc),
+                    lsn,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+            if ordinal > 0 {
+                let doc = (ordinal - 1) * 3 + 1;
+                lsn += 1;
+                let after = payload(&format!("omega rewritten{ordinal} common0"), true);
+                let before = current.insert(doc, after.clone());
+                mutations.push(TextV4Mutation {
+                    node_id: id(doc),
+                    lsn,
+                    before,
+                    after: Some(after),
+                });
+            }
+            let sst_id = Uuid::from_u128(7_100 + u128::from(ordinal));
+            let artifact = build_delta_v4(
+                &state,
+                TextV4BuildContext {
+                    analyzer: crate::text::TextAnalyzer::default(),
+                    sst_id,
+                    event_ranges: vec![SearchEventRange::new(ordinal, ordinal + 1)],
+                    complete_filter_properties: vec!["flag".into()],
+                },
+                mutations,
+                TextV4BuildOptions {
+                    postings_per_block: 2,
+                    terms_per_dictionary_block: 2,
+                    compression_level: 1,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let relative = format!("sst/L0/{sst_id}.ft");
+            let absolute = format!("{}/{}", paths.namespace_prefix().as_ref(), relative);
+            store
+                .put(&Path::from(absolute), artifact.body.clone().into())
+                .await
+                .unwrap();
+            descriptors.push(descriptor(
+                &artifact.output.segment,
+                relative.clone(),
+                artifact.body.len() as u64,
+            ));
+            segment_paths.push(relative);
+            refs.push(artifact.output.segment);
+        }
+        let barrier_id = Uuid::from_u128(7_999);
+        state.status = SearchLsmStatus::Active;
+        state.next_event_seq = refs.len() as u64;
+        state.segments = refs;
+        state.compat_barrier_sst_id = Some(barrier_id);
+        let barrier = encode_search_barrier(&state).unwrap();
+        let barrier_path = format!("sst/L0/{barrier_id}.slb");
+        let absolute = format!("{}/{}", paths.namespace_prefix().as_ref(), barrier_path);
+        store
+            .put(&Path::from(absolute), barrier.clone().into())
+            .await
+            .unwrap();
+        descriptors.push(search_barrier_descriptor(
+            &state,
+            barrier_id,
+            crate::manifest::SstLevel(0),
+            barrier_path.clone(),
+            barrier.len() as u64,
+        ));
+        manifest.ssts = descriptors;
+        manifest.search_lsm.push(state);
+        let pointer = ManifestPointer {
+            version: manifest.version,
+            epoch: manifest.epoch,
+            manifest_path: "manifest/v0.json".into(),
+        };
+        Fixture {
+            loaded: LoadedManifest::new(pointer, None, None, manifest),
+            store,
+            paths,
+            barrier_path,
+            segment_paths,
+        }
+    }
+
+    fn forget_heads(fixture: &Fixture) {
+        crate::range_cache::forget_create_only_heads_with_prefix(
+            fixture.paths.namespace_prefix().as_ref(),
+        );
+    }
+
+    const QUERIES: [&str; 6] = [
+        "alpha",
+        "omega common0",
+        "item4 item7 alpha",
+        "group1",
+        "common2 group0",
+        "absent",
+    ];
+
+    /// Every query's hits on `snapshot` with `mode` pinned for the task.
+    async fn answers(
+        snapshot: &Snapshot<'_>,
+        mode: TextOpenMode,
+        capacity: Option<usize>,
+    ) -> Vec<Option<Vec<(NodeId, f64)>>> {
+        let mut out = Vec::new();
+        for text in QUERIES {
+            let query = crate::text::parse_query(text);
+            for k in [Some(1), Some(4), None] {
+                let hits = TEST_TEXT_OPEN
+                    .scope(
+                        (mode, capacity),
+                        snapshot.text_search(INDEX, "Doc", &query, k),
+                    )
+                    .await
+                    .unwrap();
+                out.push(hits);
+            }
+        }
+        out
+    }
+
+    async fn open_mode(
+        snapshot: &Snapshot<'_>,
+        mode: TextOpenMode,
+    ) -> ActiveSearch<OpenedTextGeneration> {
+        open_text_generation_mode(snapshot, INDEX, false, mode)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fanout_open_overlaps_segments_and_matches_the_serial_open() {
+        const SEGMENTS: usize = 6;
+        let latency = Duration::from_millis(40);
+        // Separate stores: nothing either open reads is cached for the
+        // other.
+        let mut elapsed = Vec::new();
+        let mut results = Vec::new();
+        for (round, mode) in [TextOpenMode::LEGACY, FANOUT].into_iter().enumerate() {
+            let store = SlowStore::new(latency);
+            let fixture =
+                build_fixture(store.clone(), &format!("p-fanout-{round}"), SEGMENTS).await;
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            store.reset();
+            let started = std::time::Instant::now();
+            let ActiveSearch::Ready(generation) = open_mode(&snapshot, mode).await else {
+                panic!("generation must open in {mode:?}");
+            };
+            elapsed.push(started.elapsed());
+            assert_eq!(generation.segments.len(), SEGMENTS);
+            let max_in_flight = store.max_in_flight.load(AtomicOrdering::SeqCst);
+            if mode.fanout {
+                assert!(max_in_flight > SEGMENTS, "{max_in_flight} in flight");
+            } else {
+                assert_eq!(max_in_flight, 1, "the 3.5.4 open is serial");
+            }
+            results.push(answers(&snapshot, mode, None).await);
+        }
+        assert_eq!(results[0], results[1], "fan-out changes no answer");
+        assert!(results[0]
+            .iter()
+            .any(|hits| hits.as_ref().is_some_and(|h| !h.is_empty())));
+        // Serial: barrier, then about three dependent reads per segment.
+        // Fan-out: the same few rounds once for the whole generation.
+        let rounds = |duration: Duration| duration.as_secs_f64() / latency.as_secs_f64();
+        let (serial, fanout) = (rounds(elapsed[0]), rounds(elapsed[1]));
+        eprintln!("text generation open rounds: serial {serial:.1}, fan-out {fanout:.1}");
+        assert!(serial >= 2.0 * SEGMENTS as f64, "serial {serial:.1} rounds");
+        assert!(fanout <= 6.0, "fan-out {fanout:.1} rounds");
+    }
+
+    #[tokio::test]
+    async fn barrier_failure_discards_opened_segments() {
+        for mode in [TextOpenMode::LEGACY, FANOUT, CACHED] {
+            // Missing barrier.
+            let fixture = build_fixture(Arc::new(InMemory::new()), "p-barrier-missing", 3).await;
+            let absolute = format!(
+                "{}/{}",
+                fixture.paths.namespace_prefix().as_ref(),
+                fixture.barrier_path
+            );
+            fixture.store.delete(&Path::from(absolute)).await.unwrap();
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths)
+                .with_cache(crate::cache::SstCache::new(1 << 24));
+            assert!(
+                matches!(open_mode(&snapshot, mode).await, ActiveSearch::Unavailable),
+                "{mode:?}"
+            );
+
+            // Corrupt barrier and a corrupt segment: still a fallback, never
+            // the segment's error.
+            let fixture = build_fixture(Arc::new(InMemory::new()), "p-barrier-corrupt", 3).await;
+            for relative in [&fixture.barrier_path, &fixture.segment_paths[1]] {
+                let absolute =
+                    format!("{}/{}", fixture.paths.namespace_prefix().as_ref(), relative);
+                let path = Path::from(absolute);
+                let len = fixture.store.head(&path).await.unwrap().size as usize;
+                fixture
+                    .store
+                    .put(&path, bytes::Bytes::from(vec![0u8; len]).into())
+                    .await
+                    .unwrap();
+            }
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            assert!(
+                matches!(open_mode(&snapshot, mode).await, ActiveSearch::Unavailable),
+                "{mode:?}"
+            );
+
+            // A missing segment behind a valid barrier.
+            let fixture = build_fixture(Arc::new(InMemory::new()), "p-segment-missing", 4).await;
+            let absolute = format!(
+                "{}/{}",
+                fixture.paths.namespace_prefix().as_ref(),
+                fixture.segment_paths[2]
+            );
+            fixture.store.delete(&Path::from(absolute)).await.unwrap();
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            assert!(
+                matches!(open_mode(&snapshot, mode).await, ActiveSearch::Unavailable),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_overflow_is_still_unavailable() {
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-workspace", 5).await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        for mode in [TextOpenMode::LEGACY, FANOUT, CACHED] {
+            let opened = TEST_TEXT_OPEN
+                .scope((mode, Some(1)), open_mode(&snapshot, mode))
+                .await;
+            assert!(matches!(opened, ActiveSearch::Unavailable), "{mode:?}");
+            // With room it opens.
+            let opened = TEST_TEXT_OPEN
+                .scope((mode, Some(usize::MAX)), open_mode(&snapshot, mode))
+                .await;
+            assert!(matches!(opened, ActiveSearch::Ready(_)), "{mode:?}");
+        }
+        // Answers under a workspace too small for the generation are the
+        // exact fallback in every mode, and the same.
+        let legacy = answers(&snapshot, TextOpenMode::LEGACY, Some(1)).await;
+        let fanout = answers(&snapshot, FANOUT, Some(1)).await;
+        assert_eq!(legacy, fanout);
+    }
+
+    #[tokio::test]
+    async fn reader_cache_hits_on_the_next_statement_and_rebinds_exactly() {
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-reader-cache", 4).await;
+        let cache = crate::cache::SstCache::new(1 << 24);
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let manifest = fixture.loaded.clone();
+        let snapshot = Snapshot::new(
+            fixture.loaded,
+            &view,
+            fixture.store.clone(),
+            fixture.paths.clone(),
+        )
+        .with_cache(cache.clone());
+        let readers = |generation: &OpenedTextGeneration| {
+            generation
+                .segments
+                .iter()
+                .map(|segment| match &segment.reader {
+                    OpenedTextReader::V4(reader) => reader.clone(),
+                    OpenedTextReader::V3Base(_) => panic!("FT4 fixture"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ActiveSearch::Ready(first) = open_mode(&snapshot, CACHED).await else {
+            panic!("first open");
+        };
+        let before = crate::warm::stats();
+        let ActiveSearch::Ready(second) = open_mode(&snapshot, CACHED).await else {
+            panic!("second open");
+        };
+        let after = crate::warm::stats();
+        for (a, b) in readers(&first).iter().zip(readers(&second)) {
+            assert!(Arc::ptr_eq(a, &b), "the second statement reuses the reader");
+        }
+        assert!(after.text_reader_hits >= before.text_reader_hits + 4);
+        // Without the cache every open makes new readers.
+        let ActiveSearch::Ready(uncached) = open_mode(&snapshot, FANOUT).await else {
+            panic!("uncached open");
+        };
+        for (a, b) in readers(&first).iter().zip(readers(&uncached)) {
+            assert!(!Arc::ptr_eq(a, &b));
+        }
+        // Same answers with and without the cache, and against 3.5.4.
+        let cached = answers(&snapshot, CACHED, None).await;
+        assert_eq!(cached, answers(&snapshot, CACHED, None).await);
+        assert_eq!(cached, answers(&snapshot, TextOpenMode::LEGACY, None).await);
+
+        // The same objects under another generation's lineage: a reader
+        // cached for the old one must not serve it. A fresh open rejects the
+        // footer binding, and the cached path must answer the same.
+        let mut rebound = manifest
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.index_name == INDEX)
+            .unwrap()
+            .clone();
+        rebound.generation_id = Uuid::from_u128(7_002);
+        let before = crate::warm::stats();
+        for (position, segment) in rebound.segments.iter().enumerate() {
+            let cached = open_text_segment(&snapshot, &rebound, position, segment, CACHED)
+                .await
+                .unwrap();
+            let legacy =
+                open_text_segment(&snapshot, &rebound, position, segment, TextOpenMode::LEGACY)
+                    .await
+                    .unwrap();
+            assert!(legacy.is_none(), "a fresh open rejects the other lineage");
+            assert!(cached.is_none(), "so does the cached path");
+        }
+        let after = crate::warm::stats();
+        assert!(
+            after.text_reader_rebind_misses >= before.text_reader_rebind_misses + 4,
+            "{before:?} {after:?}"
+        );
+        // A changed segment reference (same object, same generation) is a
+        // rebind miss too.
+        let mut changed = manifest
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.index_name == INDEX)
+            .unwrap()
+            .clone();
+        changed.segments[1].equal_lsn_conflict_count += 1;
+        let segment = changed.segments[1].clone();
+        assert!(open_text_segment(&snapshot, &changed, 1, &segment, CACHED)
+            .await
+            .unwrap()
+            .is_none());
+        // The original binding still hits afterwards.
+        let ActiveSearch::Ready(again) = open_mode(&snapshot, CACHED).await else {
+            panic!("reopen");
+        };
+        assert_eq!(again.segments.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn bulk_warm_up_waits_for_statements_and_stays_cancellable() {
+        let _serial = crate::warm::TEST_SERIAL.lock().await;
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-warm-gate", 3).await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        // The text tier is only warmed into a range cache.
+        let _ = open_mode(&snapshot, FANOUT).await;
+        if crate::range_cache::shared_range_cache_snapshot().is_none() {
+            eprintln!("no shared range cache in this environment; nothing to gate");
+            return;
+        }
+        crate::warm::set_yield_enabled_for_tests(Some(true));
+        // The open-time warm-up yields only with `NAMIDB_WARM_OPEN_YIELD=1`
+        // (3.6 r3).
+        crate::warm::set_open_warm_yields_for_tests(Some(true));
+        let defer = Duration::from_millis(150);
+        crate::warm::set_max_defer_for_tests(Some(defer));
+        let held = crate::warm::TestStatement::enter();
+        let summary = snapshot.prefetch_read_metadata().await.unwrap();
+        assert_eq!(summary.text_indexes, 1);
+        assert!(summary.text_meta_bytes > 0, "{summary:?}");
+        assert!(summary.deferred_spans >= 1, "{summary:?}");
+        assert!(summary.deferred >= defer, "{summary:?}");
+        assert!(summary.total_elapsed >= defer);
+        drop(held);
+
+        // Without a statement nothing waits.
+        let summary = snapshot.prefetch_read_metadata().await.unwrap();
+        assert!(summary.deferred < defer, "{summary:?}");
+
+        // A long wait is still dropped with the warm-up.
+        crate::warm::set_max_defer_for_tests(Some(Duration::from_secs(30)));
+        let _held = crate::warm::TestStatement::enter();
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            snapshot.prefetch_read_metadata(),
+        )
+        .await;
+        assert!(outcome.is_err(), "the warm-up waits for the statement");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        crate::warm::set_yield_enabled_for_tests(None);
+        crate::warm::set_open_warm_yields_for_tests(None);
+        crate::warm::set_max_defer_for_tests(None);
+    }
+
+    /// 3.6 r3 (ab2-01): by default the bulk warm-up does not wait for
+    /// running statements (3.5.5): a statement held for the whole warm-up
+    /// defers no span, and the tiers are loaded at once.
+    #[tokio::test]
+    async fn bulk_warm_up_does_not_wait_for_statements_by_default() {
+        let _serial = crate::warm::TEST_SERIAL.lock().await;
+        let fixture = build_fixture(Arc::new(InMemory::new()), "p-warm-default", 3).await;
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+        let _ = open_mode(&snapshot, FANOUT).await;
+        if crate::range_cache::shared_range_cache_snapshot().is_none() {
+            eprintln!("no shared range cache in this environment; nothing to gate");
+            return;
+        }
+        // Statements are yielded to (the published-state warm-up's
+        // default), but the open-time warm-up does not by default.
+        crate::warm::set_yield_enabled_for_tests(Some(true));
+        crate::warm::set_open_warm_yields_for_tests(None);
+        // A deferral would wait this long per span.
+        crate::warm::set_max_defer_for_tests(Some(Duration::from_secs(30)));
+        let _held = crate::warm::TestStatement::enter();
+        let before = crate::warm::stats();
+        let summary =
+            tokio::time::timeout(Duration::from_secs(10), snapshot.prefetch_read_metadata())
+                .await
+                .expect("the default warm-up runs through a held statement")
+                .unwrap();
+        let after = crate::warm::stats();
+        assert_eq!(summary.text_indexes, 1);
+        assert!(summary.text_meta_bytes > 0, "{summary:?}");
+        assert_eq!(summary.deferred_spans, 0, "{summary:?}");
+        assert_eq!(after.spans_deferred, before.spans_deferred);
+        assert_eq!(after.spans_immediate, before.spans_immediate);
+        crate::warm::set_yield_enabled_for_tests(None);
+        crate::warm::set_max_defer_for_tests(None);
+    }
+
+    // 3.6 fcold: the segments of a generation are scored concurrently,
+    // with the serial loop's answers.
+    #[tokio::test]
+    async fn concurrent_segment_scoring_matches_serial_and_overlaps_reads() {
+        let _serial = crate::cold_path::TEST_SERIAL.lock().await;
+        const SEGMENTS: usize = 8;
+        let latency = Duration::from_millis(30);
+        let mut costs = Vec::new();
+        let mut results = Vec::new();
+        let before = crate::cold_path::stats();
+        for (round, concurrent) in [false, true].into_iter().enumerate() {
+            crate::cold_path::set_text_segment_search_concurrent_for_tests(Some(concurrent));
+            let store = SlowStore::new(latency);
+            let fixture =
+                build_fixture(store.clone(), &format!("fcold-score-{round}"), SEGMENTS).await;
+            forget_heads(&fixture);
+            let memtable = crate::memtable::Memtable::new();
+            let view = memtable.snapshot_view();
+            let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
+            let ActiveSearch::Ready(generation) = open_mode(&snapshot, FANOUT).await else {
+                panic!("generation must open");
+            };
+            // Statistics first (shared by both modes), then only scoring is
+            // measured: a top-10 over every segment.
+            let query = crate::text::parse_query("alpha common0");
+            let expanded = globally_expanded_text_query(&generation, &query)
+                .await
+                .unwrap()
+                .unwrap();
+            let global = global_text_stats(&generation, &expanded)
+                .await
+                .unwrap()
+                .unwrap();
+            store.reset();
+            let started = std::time::Instant::now();
+            let hits =
+                search_text_generation(&generation, INDEX, &expanded, &global, Some(10), &[])
+                    .await
+                    .unwrap();
+            let elapsed = started.elapsed();
+            let ActiveSearch::Ready(hits) = hits else {
+                panic!("the generation serves the search");
+            };
+            assert!(!hits.is_empty());
+            costs.push((
+                elapsed.as_secs_f64() / latency.as_secs_f64(),
+                store.gets.load(AtomicOrdering::SeqCst),
+                store.max_in_flight.load(AtomicOrdering::SeqCst),
+            ));
+            // Every query and k through the public path, both modes.
+            let mut all = vec![Some(hits)];
+            all.extend(answers(&snapshot, FANOUT, None).await);
+            for text in QUERIES {
+                let query = crate::text::parse_query(text);
+                for k in [Some(2), Some(10), Some(1_000)] {
+                    all.push(
+                        TEST_TEXT_OPEN
+                            .scope(
+                                (FANOUT, None),
+                                snapshot.text_search(INDEX, "Doc", &query, k),
+                            )
+                            .await
+                            .unwrap(),
+                    );
+                }
+            }
+            results.push(all);
+        }
+        crate::cold_path::set_text_segment_search_concurrent_for_tests(None);
+        let after = crate::cold_path::stats();
+        assert_eq!(
+            results[0], results[1],
+            "concurrent scoring changes no answer"
+        );
+        let ((serial_rounds, serial_gets, serial_peak), (rounds, gets, peak)) =
+            (costs[0], costs[1]);
+        eprintln!(
+            "text scoring: serial {serial_rounds:.1} rounds {serial_gets} GETs peak {serial_peak}; \
+             concurrent {rounds:.1} rounds {gets} GETs peak {peak}"
+        );
+        assert!(gets <= serial_gets, "no extra requests");
+        assert!(peak > serial_peak, "segments overlap");
+        assert!(
+            rounds * 2.0 <= serial_rounds,
+            "serial {serial_rounds:.1} rounds, concurrent {rounds:.1}"
+        );
+        assert!(after.text_search_concurrent > before.text_search_concurrent);
+        assert!(after.text_search_serial > before.text_search_serial);
+    }
+
+    // 3.6 fcold: a published-state pass warms only the segments the
+    // previous snapshot did not have, and leaves their readers cached.
+    #[tokio::test]
+    async fn published_warm_opens_only_new_segments() {
+        let fixture = build_fixture(Arc::new(InMemory::new()), "fcold-published", 4).await;
+        let cache = crate::cache::SstCache::new(1 << 24);
+        let memtable = crate::memtable::Memtable::new();
+        let view = memtable.snapshot_view();
+        let newest = fixture
+            .loaded
+            .manifest
+            .search_lsm
+            .iter()
+            .find(|state| state.index_name == INDEX)
+            .unwrap()
+            .segments
+            .last()
+            .unwrap()
+            .sst_id;
+        let all = crate::read::warm_published::manifest_sst_ids(&fixture.loaded.manifest);
+        let mut known = all.clone();
+        known.remove(&newest);
+        let snapshot = Snapshot::new(
+            fixture.loaded,
+            &view,
+            fixture.store.clone(),
+            fixture.paths.clone(),
+        )
+        .with_cache(cache.clone());
+        // Nothing new: nothing read.
+        let nothing = snapshot.prefetch_published_metadata(&all).await.unwrap();
+        assert!(nothing.is_empty(), "{nothing:?}");
+        let summary = snapshot.prefetch_published_metadata(&known).await.unwrap();
+        assert_eq!(summary.text_segments, 1, "{summary:?}");
+        assert_eq!((summary.node_ssts, summary.edge_ssts), (0, 0));
+        if crate::range_cache::shared_range_cache_snapshot().is_some() {
+            assert!(summary.bulk_bytes > 0, "{summary:?}");
+        }
+        // The next statement finds every reader cached, the new one included.
+        let before = crate::warm::stats();
+        let ActiveSearch::Ready(generation) = open_mode(&snapshot, CACHED).await else {
+            panic!("open");
+        };
+        let after = crate::warm::stats();
+        assert_eq!(generation.segments.len(), 4);
+        assert!(after.text_reader_hits >= before.text_reader_hits + 4);
     }
 }

@@ -338,6 +338,22 @@ pub fn validate_cache_configuration() -> Result<(), String> {
     ] {
         parse_optional_exact_bytes(name, std::env::var_os(name), true)?;
     }
+    // An enum, not a byte rail, but a typo must not silently pick a device
+    // mode either.
+    if let Some(raw) = std::env::var_os(crate::range_cache::NVME_CACHE_DIRECT_IO_ENV) {
+        let raw = raw.into_string().map_err(|_| {
+            format!(
+                "{} is not valid UTF-8",
+                crate::range_cache::NVME_CACHE_DIRECT_IO_ENV
+            )
+        })?;
+        if !raw.trim().is_empty() && crate::range_cache::DirectIoMode::parse(&raw).is_none() {
+            return Err(format!(
+                "{} must be auto, on or off, got {raw:?}",
+                crate::range_cache::NVME_CACHE_DIRECT_IO_ENV
+            ));
+        }
+    }
     Ok(())
 }
 

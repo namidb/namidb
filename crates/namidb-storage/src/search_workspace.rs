@@ -80,6 +80,22 @@ const BM25_UNIQUE_TERM_ENTRY_ESTIMATE_BYTES: usize = 128;
 /// logical hit. Keeping this estimate central makes the range-readable,
 /// legacy, and exact-fallback paths enforce one contract.
 pub(crate) const MATERIALISED_TEXT_RESULT_BYTES_PER_HIT: usize = 320;
+/// How often a reservation waiting for workspace re-checks its query's
+/// cancel flag and memory account (its deadline wakes it exactly).
+const RESERVE_INTERRUPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `NAMIDB_SEARCH_RESERVE_INTERRUPTIBLE=0`: wait for workspace without
+/// honouring the query's deadline or cancel flag (3.5.4 behaviour).
+fn reserve_interruptible() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_SEARCH_RESERVE_INTERRUPTIBLE").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
 /// Semaphore accounting granularity. Every reservation rounds upward.
 pub(crate) const SEARCH_WORKSPACE_UNIT_BYTES: usize = 4 * 1024;
 
@@ -99,6 +115,9 @@ pub struct SearchWorkspaceMetrics {
     pub contended_reservations: u64,
     /// Requests rejected because one query's estimate exceeded total capacity.
     pub rejected_reservations: u64,
+    /// Waits that ended because the query timed out, was cancelled or ran
+    /// out of memory before the workspace freed up.
+    pub interrupted_reservations: u64,
 }
 
 /// A byte-accounted, fair Tokio semaphore shared by search implementations.
@@ -111,6 +130,7 @@ pub(crate) struct SearchWorkspacePool {
     successful_reservations: Arc<AtomicU64>,
     contended_reservations: Arc<AtomicU64>,
     rejected_reservations: Arc<AtomicU64>,
+    interrupted_reservations: Arc<AtomicU64>,
     planned_searches: usize,
 }
 
@@ -131,6 +151,7 @@ impl SearchWorkspacePool {
             successful_reservations: Arc::new(AtomicU64::new(0)),
             contended_reservations: Arc::new(AtomicU64::new(0)),
             rejected_reservations: Arc::new(AtomicU64::new(0)),
+            interrupted_reservations: Arc::new(AtomicU64::new(0)),
             planned_searches: 1,
         }
     }
@@ -194,14 +215,7 @@ impl SearchWorkspacePool {
         let permit = if units == 0 {
             None
         } else {
-            Some(
-                Arc::clone(&self.semaphore)
-                    .acquire_many_owned(units as u32)
-                    .await
-                    .map_err(|_| {
-                        Error::invariant("search workspace pool is unexpectedly closed")
-                    })?,
-            )
+            Some(self.acquire(units as u32).await?)
         };
         let previous = self
             .reserved_bytes
@@ -219,6 +233,49 @@ impl SearchWorkspacePool {
         })
     }
 
+    /// The permits of one reservation. Uncontended it is one atomic
+    /// exchange. A wait honours the query's guards: it ends with
+    /// [`Error::Timeout`] at the scoped deadline, and with the matching
+    /// error once the query is cancelled or its memory account refuses
+    /// (polled every [`RESERVE_INTERRUPT_POLL`]), instead of holding the
+    /// query, its admission slot and its other reservations until another
+    /// search finishes. A query past its deadline gives up without
+    /// waiting. `NAMIDB_SEARCH_RESERVE_INTERRUPTIBLE=0` waits unguarded as
+    /// 3.5.4 did.
+    async fn acquire(&self, units: u32) -> Result<OwnedSemaphorePermit, Error> {
+        let closed = || Error::invariant("search workspace pool is unexpectedly closed");
+        match Arc::clone(&self.semaphore).try_acquire_many_owned(units) {
+            Ok(permit) => return Ok(permit),
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(closed()),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {}
+        }
+        let acquire = Arc::clone(&self.semaphore).acquire_many_owned(units);
+        if !crate::cancel::guarded() || !reserve_interruptible() {
+            return acquire.await.map_err(|_| closed());
+        }
+        crate::cancel::check().inspect_err(|_| self.note_interrupted())?;
+        tokio::pin!(acquire);
+        loop {
+            let poll_at = tokio::time::Instant::now() + RESERVE_INTERRUPT_POLL;
+            let wake_at = match crate::cancel::current_deadline() {
+                Some(deadline) => poll_at.min(tokio::time::Instant::from_std(deadline)),
+                None => poll_at,
+            };
+            tokio::select! {
+                biased;
+                permit = &mut acquire => return permit.map_err(|_| closed()),
+                () = tokio::time::sleep_until(wake_at) => {
+                    crate::cancel::check().inspect_err(|_| self.note_interrupted())?;
+                }
+            }
+        }
+    }
+
+    fn note_interrupted(&self) {
+        self.interrupted_reservations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn metrics(&self) -> SearchWorkspaceMetrics {
         SearchWorkspaceMetrics {
             capacity_bytes: self.capacity_bytes,
@@ -227,6 +284,7 @@ impl SearchWorkspacePool {
             successful_reservations: self.successful_reservations.load(Ordering::Relaxed),
             contended_reservations: self.contended_reservations.load(Ordering::Relaxed),
             rejected_reservations: self.rejected_reservations.load(Ordering::Relaxed),
+            interrupted_reservations: self.interrupted_reservations.load(Ordering::Relaxed),
         }
     }
 
@@ -415,6 +473,70 @@ mod tests {
         drop(second);
         assert_eq!(pool.metrics().reserved_bytes, 0);
         assert_eq!(pool.metrics().contended_reservations, 1);
+    }
+
+    /// A search waiting for workspace another query holds gives up at its
+    /// deadline (and at once when the deadline already passed), and on an
+    /// operator cancel within one poll, without taking any permit.
+    #[tokio::test]
+    async fn a_blocked_reservation_ends_at_the_deadline_or_on_cancel() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let pool = Arc::new(SearchWorkspacePool::new(2 * SEARCH_WORKSPACE_UNIT_BYTES));
+        let held = pool
+            .reserve("holder", 2 * SEARCH_WORKSPACE_UNIT_BYTES)
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(120);
+        let waited = crate::cancel::with_deadline(
+            Some(deadline),
+            pool.reserve("waiter", SEARCH_WORKSPACE_UNIT_BYTES),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(matches!(waited, Err(Error::Timeout)), "{waited:?}");
+        assert!(elapsed >= Duration::from_millis(110), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+        let started = Instant::now();
+        let expired = crate::cancel::with_deadline(
+            Some(started),
+            pool.reserve("late", SEARCH_WORKSPACE_UNIT_BYTES),
+        )
+        .await;
+        assert!(matches!(expired, Err(Error::Timeout)));
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let pool = Arc::clone(&pool);
+            let flag = Arc::clone(&flag);
+            tokio::spawn(crate::cancel::with_cancel_flag(flag, async move {
+                pool.reserve("cancelled", SEARCH_WORKSPACE_UNIT_BYTES)
+                    .await
+                    .map(|_| ())
+            }))
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished());
+        let flipped = Instant::now();
+        flag.store(true, Ordering::Relaxed);
+        let cancelled = waiter.await.unwrap();
+        assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+        assert!(flipped.elapsed() < Duration::from_secs(1));
+
+        let metrics = pool.metrics();
+        assert_eq!(metrics.interrupted_reservations, 3);
+        assert_eq!(metrics.reserved_bytes, 2 * SEARCH_WORKSPACE_UNIT_BYTES);
+        drop(held);
+        // A free pool admits even a query whose deadline passed: the reads
+        // behind the reservation stop it.
+        let free =
+            crate::cancel::with_deadline(Some(Instant::now()), pool.reserve("free", 1)).await;
+        assert!(free.is_ok());
     }
 
     #[test]

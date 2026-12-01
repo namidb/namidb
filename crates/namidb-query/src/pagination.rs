@@ -101,7 +101,7 @@ impl Cursor {
 pub fn paginate_plan(plan: LogicalPlan, cursor: Option<&Cursor>, page_size: u64) -> LogicalPlan {
     let skip = cursor.map(|c| c.skip).unwrap_or(0);
     let limit = if page_size == 0 { u64::MAX } else { page_size };
-    match plan {
+    let paged = match plan {
         LogicalPlan::TopN { input, keys, .. } => LogicalPlan::TopN {
             input,
             keys,
@@ -114,7 +114,9 @@ pub fn paginate_plan(plan: LogicalPlan, cursor: Option<&Cursor>, page_size: u64)
             skip: RowCount::Const(skip),
             limit: RowCount::Const(limit),
         },
-    }
+    };
+    // The root window changed: a ranking procedure's limit hint follows it.
+    crate::optimize::procedure_limit::apply_procedure_limit(paged)
 }
 
 /// Build the cursor the caller should hand back to the executor for
@@ -240,12 +242,12 @@ pub fn paginate_plan_keyset(
         direction: OrderDirection::Asc,
     };
 
-    LogicalPlan::TopN {
+    crate::optimize::procedure_limit::apply_procedure_limit(LogicalPlan::TopN {
         input: Box::new(plan),
         keys: vec![order_key],
         skip: RowCount::Const(0),
         limit: RowCount::Const(limit),
-    }
+    })
 }
 
 /// Build a [`CursorKeyset`] from the last row the executor handed

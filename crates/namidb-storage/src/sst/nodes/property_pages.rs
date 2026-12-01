@@ -2420,7 +2420,7 @@ impl NodePropertyPageReader {
         }
         let mut pages = Vec::with_capacity(catalog.page_count as usize);
         let mut row_count = 0u64;
-        for (page_ordinal, raw) in bytes.chunks_exact(INDEX_ENTRY_LEN).enumerate() {
+        for (page_ordinal, raw) in bytes.as_chunks::<INDEX_ENTRY_LEN>().0.iter().enumerate() {
             let page = PageIndexEntry::decode(raw)?;
             validate_page_index_entry(
                 &page,
@@ -3079,10 +3079,8 @@ impl ValueDecoder<'_> {
                     .ok_or_else(|| corrupted("node property vector byte length overflows"))?;
                 let raw = self.read_exact(byte_len)?;
                 let mut values = Vec::with_capacity(count);
-                for component in raw.chunks_exact(4) {
-                    values.push(f32::from_bits(u32::from_le_bytes(
-                        component.try_into().unwrap(),
-                    )));
+                for component in raw.as_chunks::<4>().0 {
+                    values.push(f32::from_bits(u32::from_le_bytes(*component)));
                 }
                 Ok(Value::Vec(values))
             }

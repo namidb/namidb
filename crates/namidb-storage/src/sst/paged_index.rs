@@ -24,6 +24,10 @@ use object_store::{GetOptions, GetRange, ObjectStore};
 use crate::error::{Error, Result};
 use crate::range_cache::PinnedObjectRangeSource;
 
+// 3.6 c-cold: whole-tree warm-up (navigation, then leaves and short postings).
+mod warm;
+pub use warm::{warm_paged_leaves, warm_paged_navigation, PagedLeafPlan, PagedTreeShape};
+
 const MAGIC_V1: &[u8; 8] = b"NAMIPG01";
 const MAGIC_V2: &[u8; 8] = b"NAMIPG02";
 const HEADER_SIZE: usize = 64;
@@ -38,6 +42,8 @@ const PAGE_PAYLOAD_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const EXTERNAL_LEAF_OVERHEAD_V1: usize = 2 + 8 + 4;
 const EXTERNAL_LEAF_OVERHEAD_V2: usize = EXTERNAL_LEAF_OVERHEAD_V1 + 4;
 const EQUALITY_LEAF_OVERHEAD: usize = EXTERNAL_LEAF_OVERHEAD_V2;
+/// Widest key an equality builder accepts without declining the build.
+pub(crate) const MAX_EQUALITY_KEY_LEN: usize = PAGE_PAYLOAD_SIZE - EQUALITY_LEAF_OVERHEAD;
 const SEPARATOR_SPOOL_HEADER_BYTES: usize = 12;
 const LABEL_FOOTER_MAGIC: &[u8; 8] = b"NAMILF02";
 const LABEL_FOOTER_BYTES: usize = 72;
@@ -2153,14 +2159,7 @@ async fn probe_equality_bytes_limited_with_source(
                 "equality paged-index posting is not NodeId-aligned",
             ));
         }
-        let ids = value
-            .chunks_exact(16)
-            .map(|chunk| {
-                let mut id = [0; 16];
-                id.copy_from_slice(chunk);
-                id
-            })
-            .collect();
+        let ids = value.as_chunks::<16>().0.to_vec();
         out.insert(key, ids);
     }
     Ok((out, stats))
@@ -2817,11 +2816,7 @@ pub fn decode_all_equality(body: &Bytes) -> Result<BTreeMap<String, Vec<[u8; 16]
                 return Err(Error::invariant("unaligned equality posting"));
             }
             let mut ids = Vec::with_capacity(value.len() / 16);
-            for chunk in value.chunks_exact(16) {
-                let mut id = [0; 16];
-                id.copy_from_slice(chunk);
-                ids.push(id);
-            }
+            ids.extend_from_slice(value.as_chunks::<16>().0);
             out.insert(
                 String::from_utf8(entry.key)
                     .map_err(|e| Error::invariant(format!("equality key utf8: {e}")))?,
@@ -3060,11 +3055,7 @@ async fn equality_range_with_source(
             ));
         }
         let mut ids = Vec::with_capacity(value.len() / 16);
-        for chunk in value.chunks_exact(16) {
-            let mut id = [0; 16];
-            id.copy_from_slice(chunk);
-            ids.push(id);
-        }
+        ids.extend_from_slice(value.as_chunks::<16>().0);
         postings_out.insert(
             String::from_utf8(key)
                 .map_err(|e| Error::invariant(format!("equality range key utf8: {e}")))?,
@@ -3192,11 +3183,177 @@ async fn equality_prefix_with_source(
             ));
         }
         let mut ids = Vec::with_capacity(value.len() / 16);
-        for chunk in value.chunks_exact(16) {
-            let mut id = [0; 16];
-            id.copy_from_slice(chunk);
-            ids.push(id);
+        ids.extend_from_slice(value.as_chunks::<16>().0);
+        out.insert(
+            String::from_utf8(key)
+                .map_err(|e| Error::invariant(format!("equality prefix key utf8: {e}")))?,
+            ids,
+        );
+    }
+    Ok((out, stats))
+}
+
+/// Generation-pinned ordered equality prefix that starts at the first key
+/// `>= start` instead of the first key (3.6 keyset pagination): descends once
+/// to the leaf holding `start`, then reads forward until at least
+/// `min_postings` NodeIds were returned. `values_truncated` is set when any
+/// key or NodeId at or after the returned ones was left unread (keys before
+/// `start` are excluded on purpose and never count).
+pub async fn equality_prefix_from_key_source(
+    source: &PinnedObjectRangeSource,
+    start: &[u8],
+    min_postings: usize,
+) -> Result<(BTreeMap<String, Vec<[u8; 16]>>, PagedProbeStats)> {
+    equality_prefix_from_key_with_source(source, start, min_postings).await
+}
+
+/// Store-addressed [`equality_prefix_from_key_source`], for tests.
+#[cfg(test)]
+pub async fn equality_prefix_from_key(
+    store: Arc<dyn ObjectStore>,
+    path: Path,
+    start: &[u8],
+    min_postings: usize,
+) -> Result<(BTreeMap<String, Vec<[u8; 16]>>, PagedProbeStats)> {
+    let source = LegacyObjectRangeSource { store, path };
+    equality_prefix_from_key_with_source(&source, start, min_postings).await
+}
+
+async fn equality_prefix_from_key_with_source(
+    source: &dyn PagedRangeSource,
+    start: &[u8],
+    min_postings: usize,
+) -> Result<(BTreeMap<String, Vec<[u8; 16]>>, PagedProbeStats)> {
+    type SelectedPosting = (Vec<u8>, u64, usize, usize, Option<u32>);
+
+    crate::cancel::check()?;
+    let header_bytes = source.read_range(0..HEADER_SIZE as u64).await?;
+    let header = Header::decode(&header_bytes, PagedIndexKind::Equality)?;
+    header.require_authoritative_integrity()?;
+    let mut stats = PagedProbeStats {
+        index_entries: header.entry_count,
+        bytes_read: header_bytes.len(),
+        ..Default::default()
+    };
+    if min_postings == 0 {
+        stats.values_truncated = header.entry_count > 0;
+        return Ok((BTreeMap::new(), stats));
+    }
+    if header.entry_count == 0 {
+        return Ok((BTreeMap::new(), stats));
+    }
+    // Descend to the leaf that would hold `start` (an internal entry's key is
+    // the maximum key of its subtree), as `equality_range_from_source` does.
+    let mut page_id = header.root_page;
+    loop {
+        crate::cancel::check()?;
+        if page_id >= header.page_count {
+            return Err(Error::invariant(
+                "equality prefix child points outside page region",
+            ));
         }
+        let page = source.read_range(page_range(page_id)).await?;
+        stats.pages_read += 1;
+        stats.bytes_read = stats.bytes_read.saturating_add(page.len());
+        if page.len() != PAGE_SIZE {
+            return Err(Error::invariant(format!(
+                "short paged-index page {page_id}"
+            )));
+        }
+        match page[0] {
+            PAGE_LEAF => break,
+            PAGE_INTERNAL => {
+                let children = parse_internal(&page, header.format)?;
+                page_id = children
+                    .iter()
+                    .find(|(max, _)| start <= max.as_slice())
+                    .or_else(|| children.last())
+                    .map(|(_, child)| *child)
+                    .ok_or_else(|| Error::invariant("empty paged-index internal page"))?;
+            }
+            other => {
+                return Err(Error::invariant(format!(
+                    "invalid paged-index page kind {other}"
+                )));
+            }
+        }
+    }
+    let mut selected: Vec<SelectedPosting> = Vec::new();
+    let mut postings = 0usize;
+    // Whether a key at or after `start` may remain unread.
+    let mut unread_after = false;
+    'leaves: while page_id != NO_PAGE {
+        crate::cancel::check()?;
+        let page = source.read_range(page_range(page_id)).await?;
+        stats.pages_read += 1;
+        stats.bytes_read += page.len();
+        let next = read_u32(&page, 8)?;
+        let entries = parse_leaf(&page, PagedIndexKind::Equality, header.format)?;
+        stats.leaf_entries_examined += entries.len();
+        for entry in entries {
+            if entry.key.as_slice() < start {
+                continue;
+            }
+            if postings >= min_postings {
+                unread_after = true;
+                break 'leaves;
+            }
+            let LeafValue::External(offset, len, checksum) = entry.value else {
+                return Err(Error::invariant("equality prefix found inline value"));
+            };
+            if !(len as usize).is_multiple_of(16) {
+                return Err(Error::invariant("unaligned equality prefix posting"));
+            }
+            let full_ids = len as usize / 16;
+            let take_ids = full_ids.min(min_postings.saturating_sub(postings));
+            stats.matched_value_bytes = stats.matched_value_bytes.saturating_add(len as u64);
+            unread_after |= take_ids < full_ids;
+            selected.push((entry.key, offset, len as usize, take_ids * 16, checksum));
+            postings += take_ids;
+        }
+        page_id = next;
+    }
+    stats.values_truncated |= unread_after;
+    let external: Vec<(usize, Range<u64>)> = selected
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, offset, _, read_len, _))| {
+            if *read_len == 0 {
+                return None;
+            }
+            Some(
+                external_value_range(header.values_offset, *offset, *read_len)
+                    .map(|range| (index, range)),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ranges: Vec<Range<u64>> = external.iter().map(|(_, range)| range.clone()).collect();
+    let values = source.read_ranges(&ranges).await?;
+    if values.len() != ranges.len() {
+        return Err(Error::invariant(format!(
+            "paged equality prefix source returned {} values for {} ranges",
+            values.len(),
+            ranges.len()
+        )));
+    }
+    stats.bytes_read += values.iter().map(Bytes::len).sum::<usize>();
+    let mut fetched: BTreeMap<usize, Bytes> = external
+        .into_iter()
+        .zip(values)
+        .map(|((index, _), value)| (index, value))
+        .collect();
+    let mut out = BTreeMap::new();
+    for (index, (key, _, full_len, _, checksum)) in selected.into_iter().enumerate() {
+        let value = fetched.remove(&index).unwrap_or_default();
+        if value.len() == full_len
+            && checksum.is_some_and(|expected| crc32fast::hash(&value) != expected)
+        {
+            return Err(Error::invariant(
+                "equality prefix external-value checksum mismatch",
+            ));
+        }
+        let mut ids = Vec::with_capacity(value.len() / 16);
+        ids.extend_from_slice(value.as_chunks::<16>().0);
         out.insert(
             String::from_utf8(key)
                 .map_err(|e| Error::invariant(format!("equality prefix key utf8: {e}")))?,
@@ -4720,6 +4877,58 @@ mod tests {
         assert_eq!(prefix.keys().next_back().unwrap(), "k-00001009");
         assert!(stats.values_truncated);
         assert!(stats.bytes_read < body.len() / 10);
+    }
+
+    #[tokio::test]
+    async fn ordered_prefix_from_key_seeks_and_reports_the_unread_suffix() {
+        // Multi-id postings so a cut can land inside one.
+        let index: BTreeMap<String, Vec<[u8; 16]>> = (0..50_000u128)
+            .map(|n| {
+                (
+                    format!("k-{n:08}"),
+                    (0..(n % 3 + 1)).map(|m| id(n * 4 + m)).collect(),
+                )
+            })
+            .collect();
+        let body = build_equality(&index).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("ordered-from.eqidx");
+        store
+            .put(&path, PutPayload::from(body.clone()))
+            .await
+            .unwrap();
+        for (start, min) in [
+            ("k-00030000", 25usize),
+            ("k-00030000~", 7),
+            ("", 4),
+            ("a", 1),
+            ("k-00049998", 100),
+            ("z", 10),
+        ] {
+            let (got, stats) =
+                equality_prefix_from_key(Arc::clone(&store), path.clone(), start.as_bytes(), min)
+                    .await
+                    .unwrap();
+            // Reference: the full map from `start`, cut after `min` ids.
+            let mut want = BTreeMap::new();
+            let mut taken = 0usize;
+            let mut more = false;
+            for (key, ids) in index.range(start.to_string()..) {
+                if taken >= min {
+                    more = true;
+                    break;
+                }
+                let take = ids.len().min(min - taken);
+                more |= take < ids.len();
+                want.insert(key.clone(), ids[..take].to_vec());
+                taken += take;
+            }
+            assert_eq!(got, want, "start {start:?} min {min}");
+            assert_eq!(stats.values_truncated, more, "start {start:?} min {min}");
+            if start.starts_with("k-0003") {
+                assert!(stats.bytes_read < body.len() / 10, "seek, not scan");
+            }
+        }
     }
 
     #[tokio::test]

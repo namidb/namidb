@@ -130,6 +130,89 @@ pub fn shared_node_cache() -> Option<Arc<NodeViewCache>> {
         .clone()
 }
 
+/// Env knob: `0` keeps a flushed-corpus-only snapshot
+/// ([`crate::read::Snapshot::persisted_only`]) off the shared cache, the
+/// 3.5.4 behaviour. Anything else (or unset) attaches it under a
+/// [`PERSISTED_GENERATION_DOMAIN`] generation.
+pub const PERSISTED_NODE_CACHE_ENV: &str = "NAMIDB_PERSISTED_NODE_CACHE";
+
+/// Whether flushed-corpus-only snapshots share the cross-snapshot cache
+/// ([`PERSISTED_NODE_CACHE_ENV`]).
+pub fn persisted_node_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var(PERSISTED_NODE_CACHE_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Generations at or above this bit name an interned flushed-corpus
+/// identity, never a writer's logical node generation (those are seeded
+/// from the manifest version and advance by one per node commit, so they
+/// stay far below 2^63). A flushed-only snapshot and a writer snapshot can
+/// therefore never share a slot, even with equal low bits.
+pub const PERSISTED_GENERATION_DOMAIN: u64 = 1 << 63;
+
+/// Distinct flushed-corpus identities remembered at once. A forgotten one
+/// gets a fresh number when it is seen again: its old slots only miss.
+const PERSISTED_IDENTITIES: usize = 1024;
+
+/// What the flushed node data of a namespace is: its node SSTs (sorted ids,
+/// immutable objects) and a fingerprint of the schema and label dictionary
+/// that decode them. Not the manifest version: a WAL group commit bumps the
+/// version without touching any SST.
+type PersistedIdentity = (Arc<str>, Vec<uuid::Uuid>, u64);
+
+#[derive(Debug, Default)]
+struct PersistedInterner {
+    ids: HashMap<PersistedIdentity, u64>,
+    order: std::collections::VecDeque<PersistedIdentity>,
+    next: u64,
+}
+
+static PERSISTED_ATTACHED: AtomicU64 = AtomicU64::new(0);
+
+/// Flushed-corpus-only snapshots attached to the shared cache so far.
+pub fn persisted_snapshots_attached() -> u64 {
+    PERSISTED_ATTACHED.load(Ordering::Relaxed)
+}
+
+/// The cache generation of a flushed-corpus identity: interned (an exact
+/// map, so two identities never share a number), in
+/// [`PERSISTED_GENERATION_DOMAIN`].
+pub(crate) fn persisted_generation(
+    namespace: &Arc<str>,
+    mut node_ssts: Vec<uuid::Uuid>,
+    fingerprint: u64,
+) -> u64 {
+    static INTERNER: OnceLock<Mutex<PersistedInterner>> = OnceLock::new();
+    node_ssts.sort_unstable();
+    let key: PersistedIdentity = (namespace.clone(), node_ssts, fingerprint);
+    let mut interner = INTERNER
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    PERSISTED_ATTACHED.fetch_add(1, Ordering::Relaxed);
+    if let Some(id) = interner.ids.get(&key) {
+        return *id;
+    }
+    while interner.ids.len() >= PERSISTED_IDENTITIES {
+        let Some(oldest) = interner.order.pop_front() else {
+            break;
+        };
+        interner.ids.remove(&oldest);
+    }
+    interner.next += 1;
+    let id = PERSISTED_GENERATION_DOMAIN | interner.next;
+    interner.ids.insert(key.clone(), id);
+    interner.order.push_back(key);
+    id
+}
+
 /// Compound cache key. Hash by all four fields so two snapshots that share
 /// `namespace` + logical node generation see the same slot for the same
 /// `(label, node_id)`.

@@ -104,9 +104,25 @@ pub struct QueryMemoryExceeded {
     pub required_bytes: usize,
     /// The limit that was exceeded, in bytes.
     pub limit_bytes: usize,
+    // 3.6 fpl: where the query stood when it was stopped, for an actionable
+    // message. Filled in by the executor as the error leaves an operator.
+    /// The operator that was running (EXPLAIN name), when known.
+    pub operator: Option<&'static str>,
+    /// Rows that operator had produced, when known.
+    pub rows: Option<usize>,
 }
 
 impl QueryMemoryExceeded {
+    /// The same refusal, attributed to `operator` (and its row count) unless
+    /// an inner operator already claimed it (3.6 fpl).
+    pub fn at_operator(mut self, operator: &'static str, rows: Option<usize>) -> Self {
+        if self.operator.is_none() {
+            self.operator = Some(operator);
+            self.rows = rows;
+        }
+        self
+    }
+
     /// `true` when a retry can succeed once other queries finish (`Shared`,
     /// `Process`); `false` for the deterministic per-query budget.
     pub fn is_transient(&self) -> bool {
@@ -117,13 +133,45 @@ impl QueryMemoryExceeded {
 impl fmt::Display for QueryMemoryExceeded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.scope {
-            QueryMemoryScope::Query => write!(
-                f,
-                "query exceeded its working-memory budget: it needs at least {} bytes, \
-                 the per-query limit (NAMIDB_QUERY_MEMORY_MAX_BYTES) is {} bytes; \
-                 return fewer or narrower rows (LIMIT, pagination, aggregation)",
-                self.required_bytes, self.limit_bytes
-            ),
+            QueryMemoryScope::Query => {
+                write!(f, "query exceeded its working-memory budget")?;
+                // 3.6 fpl: name the operator and its rows, so the statement
+                // can be fixed where it grows.
+                if let Some(operator) = self.operator {
+                    write!(f, " in {operator}")?;
+                    if let Some(rows) = self.rows {
+                        // 3.6 c-plan: an aggregate reports the rows it read.
+                        if operator == "Aggregate" {
+                            write!(f, " (after reading {rows} input rows)")?;
+                        } else {
+                            write!(f, " (after producing {rows} rows)")?;
+                        }
+                    }
+                }
+                write!(
+                    f,
+                    ": it needs at least {} bytes ({}), the per-query limit \
+                     (NAMIDB_QUERY_MEMORY_MAX_BYTES) is {} bytes ({}); ",
+                    self.required_bytes,
+                    human_bytes(self.required_bytes),
+                    self.limit_bytes,
+                    human_bytes(self.limit_bytes)
+                )?;
+                match self.operator {
+                    Some("Aggregate") => write!(
+                        f,
+                        "collect() and DISTINCT aggregates keep every value they gather: \
+                         aggregate with count() / count(DISTINCT ...), collect fewer or \
+                         narrower values (a property instead of the whole node), page with \
+                         SKIP/LIMIT before collecting, or raise NAMIDB_QUERY_MEMORY_MAX_BYTES"
+                    ),
+                    _ => write!(
+                        f,
+                        "return fewer or narrower rows (LIMIT, pagination, aggregation) \
+                         or raise NAMIDB_QUERY_MEMORY_MAX_BYTES"
+                    ),
+                }
+            }
             QueryMemoryScope::Shared => write!(
                 f,
                 "query working memory unavailable: it needs {} bytes but concurrent \
@@ -295,6 +343,18 @@ impl QueryMemoryBudget {
         self.limit
     }
 
+    /// 3.6 c-write (SRV-6): whether the shared pool this budget draws from
+    /// can take another statement: an eighth of this budget's limit (never
+    /// more than an eighth of the pool) must be unreserved, the same rule
+    /// the server's admission applies. `true` without a pool.
+    pub fn pool_has_room(&self) -> bool {
+        let Some(pool) = &self.pool else {
+            return true;
+        };
+        let floor = (self.limit / 8).min(pool.capacity_bytes() / 8);
+        pool.reserved_bytes().saturating_add(floor) <= pool.capacity_bytes()
+    }
+
     /// Bytes currently charged.
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
@@ -326,7 +386,26 @@ impl QueryMemoryBudget {
             scope: QueryMemoryScope::Query,
             required_bytes: self.used_bytes().saturating_add(1),
             limit_bytes: self.limit,
+            operator: None,
+            rows: None,
         })
+    }
+
+    /// Storage dropped `bytes` of transient rows it had reported (a
+    /// visited SST's decoded rows, 3.6).
+    fn release_storage(&self, bytes: usize) {
+        let mut current = self.storage_bytes.load(Ordering::Acquire);
+        loop {
+            match self.storage_bytes.compare_exchange_weak(
+                current,
+                current.saturating_sub(bytes),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Storage kept `bytes` more rows for the running operator.
@@ -364,6 +443,8 @@ impl QueryMemoryBudget {
                     scope: QueryMemoryScope::Process,
                     required_bytes: resident,
                     limit_bytes: max,
+                    operator: None,
+                    rows: None,
                 });
                 false
             }
@@ -393,6 +474,8 @@ impl QueryMemoryBudget {
                 scope: QueryMemoryScope::Query,
                 required_bytes: projected,
                 limit_bytes: self.limit,
+                operator: None,
+                rows: None,
             });
         }
         if let Some(pool) = &self.pool {
@@ -411,6 +494,8 @@ impl QueryMemoryBudget {
                         scope: QueryMemoryScope::Shared,
                         required_bytes: projected,
                         limit_bytes: pool.capacity_bytes(),
+                        operator: None,
+                        rows: None,
                     });
                 }
                 self.pool_held.fetch_add(need, Ordering::AcqRel);
@@ -428,6 +513,8 @@ impl QueryMemoryBudget {
                         scope: QueryMemoryScope::Process,
                         required_bytes: resident,
                         limit_bytes: max,
+                        operator: None,
+                        rows: None,
                     });
                 }
             }
@@ -489,6 +576,25 @@ tokio::task_local! {
     static BUDGET: Arc<QueryMemoryBudget>;
 }
 
+// 3.6 c-plan (PCSB-5)
+tokio::task_local! {
+    /// Set while a future runs beside sibling futures of the same statement
+    /// in one task (the concurrent correlated-subquery window), which charge
+    /// the same budget's storage counter between its awaits.
+    static CONCURRENT_SIBLINGS: ();
+}
+
+/// Run `fut` marked as running beside sibling futures that share the
+/// statement's budget ([`release_storage_since`] then keeps what storage
+/// reported).
+pub(crate) async fn with_concurrent_siblings<F: Future>(fut: F) -> F::Output {
+    CONCURRENT_SIBLINGS.scope((), fut).await
+}
+
+fn concurrent_siblings() -> bool {
+    CONCURRENT_SIBLINGS.try_with(|_| ()).is_ok()
+}
+
 /// The budget as storage sees it: rows a storage read keeps for the query
 /// are charged as they are decoded, and every cooperative probe consults
 /// the budget (sticky refusals, time-based process probe).
@@ -501,6 +607,16 @@ impl namidb_storage::cancel::MemoryHook for StorageHook {
 
     fn probe(&self) -> bool {
         self.0.probe_now()
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.release_storage(bytes);
+    }
+
+    // 3.6 c-write: a concurrent-write fork's staged rows and read set stay
+    // charged until the statement ends.
+    fn hold(&self, bytes: usize) -> bool {
+        self.0.charge(bytes).is_ok()
     }
 }
 
@@ -541,6 +657,8 @@ pub(crate) fn scoped_memory_error() -> ExecError {
             scope: QueryMemoryScope::Process,
             required_bytes: 0,
             limit_bytes: 0,
+            operator: None,
+            rows: None,
         });
     ExecError::MemoryLimit(exceeded)
 }
@@ -557,6 +675,42 @@ pub(crate) fn release_storage_rows() {
     let _ = with_budget(|budget| budget.storage_bytes.store(0, Ordering::Release));
 }
 
+// 3.6 c-plan
+/// Bytes storage reads have reported kept for the running operator since its
+/// boundary (0 without a budget). A mark for [`release_storage_since`].
+pub(crate) fn storage_retained_bytes() -> usize {
+    with_budget(|budget| budget.storage_bytes.load(Ordering::Acquire)).unwrap_or(0)
+}
+
+/// Bytes the query may still be charged before its own budget refuses
+/// (`None` without a budget). Other queries can still exhaust the shared
+/// pool first.
+pub(crate) fn budget_headroom() -> Option<usize> {
+    with_budget(|budget| budget.limit.saturating_sub(budget.used_bytes()))
+}
+
+/// The rows storage reported since `mark` ([`storage_retained_bytes`]) were
+/// dropped by the running operator (a streamed wave's endpoint views), so
+/// they stop counting against the query. What was reported before the mark
+/// stays charged.
+///
+/// Under [`with_concurrent_siblings`] nothing is released: the shared
+/// storage counter then also holds what sibling runs of the same statement
+/// reported since the mark, for views they still hold, and releasing it
+/// would under-count them (PCSB-5). The wave's views stay charged as on the
+/// plain (unstreamed) path until the operator boundary settles them.
+pub(crate) fn release_storage_since(mark: usize) {
+    if concurrent_siblings() {
+        return;
+    }
+    let _ = with_budget(|budget| {
+        let now = budget.storage_bytes.load(Ordering::Acquire);
+        if now > mark {
+            budget.release_storage(now - mark);
+        }
+    });
+}
+
 /// Hold exactly `bytes` charged for background work with no operator
 /// boundary (a filter membership carry): what it keeps between reads. The
 /// rows storage reported since the last call are replaced by it.
@@ -570,6 +724,17 @@ pub(crate) fn hold_bytes(bytes: usize) -> Result<(), ExecError> {
     match outcome {
         Some(Err(exceeded)) => Err(ExecError::MemoryLimit(exceeded)),
         _ => Ok(()),
+    }
+}
+
+/// Attribute a memory stop to the operator it left (3.6 fpl): the innermost
+/// operator wins, other errors pass through unchanged.
+pub(crate) fn attribute(err: ExecError, operator: &'static str, rows: Option<usize>) -> ExecError {
+    match err {
+        ExecError::MemoryLimit(exceeded) => {
+            ExecError::MemoryLimit(exceeded.at_operator(operator, rows))
+        }
+        other => other,
     }
 }
 
@@ -593,6 +758,21 @@ pub(crate) fn check_transient(extra: usize) -> Result<(), ExecError> {
         Some(Err(exceeded)) => Err(ExecError::MemoryLimit(exceeded)),
         _ => Ok(()),
     }
+}
+
+// 3.6 c-plan (PCSB-3)
+/// Whether `extra` transient bytes on top of what the query holds fit its
+/// budget and the shared pool (reserving pool chunks as [`check_transient`]
+/// does). Unlike [`check_transient`] a refusal is not recorded: the caller
+/// drops optional state and goes on, so the query must not stop later at a
+/// sticky refusal it never reported. `true` without a budget.
+pub(crate) fn transient_fits(extra: usize) -> bool {
+    with_budget(|budget| {
+        budget
+            .ensure_inner(budget.used_bytes().saturating_add(extra))
+            .is_ok()
+    })
+    .unwrap_or(true)
 }
 
 /// [`check_transient`] for an operator whose working state sits beside rows
@@ -724,6 +904,31 @@ pub(crate) struct GrowthMeter {
     checked: usize,
 }
 
+thread_local! {
+    static PROJECT_CREDIT_LEGACY: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a consuming projection credits its dropped input rows only after
+/// each check, as 3.6 rc3 did (`NAMIDB_PROJECT_CREDIT=legacy`; FIELD2-6).
+pub(crate) fn project_credit_legacy() -> bool {
+    if let Some(forced) = PROJECT_CREDIT_LEGACY.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var("NAMIDB_PROJECT_CREDIT")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("legacy"))
+    })
+}
+
+/// Force [`project_credit_legacy`] for the calling thread (`None` restores
+/// the process setting); differential tests.
+#[doc(hidden)]
+pub fn set_project_credit_legacy_for_tests(legacy: Option<bool>) {
+    PROJECT_CREDIT_LEGACY.with(|cell| cell.set(legacy));
+}
+
 /// Whether a write statement's node lookups count the nodes they add to its
 /// rows against the statement's working-memory budget
 /// (`NAMIDB_WRITE_LOOKUP_METER`, default on; `0`, `false`, `off` or `no`
@@ -827,6 +1032,54 @@ impl GrowthMeter {
         self.checked = self.checked.min(self.bytes);
         self.buffer = buffer;
         self.add(fresh.saturating_add(buffer))
+    }
+
+    /// [`Self::observe_credited`], or with `NAMIDB_PROJECT_CREDIT=legacy`
+    /// the 3.6 rc3 order: observe, then release the credit, so the check
+    /// still counts the dropped input rows.
+    pub(crate) fn observe_crediting(
+        &mut self,
+        rows: &Vec<Row>,
+        credit: &mut usize,
+    ) -> Result<(), ExecError> {
+        if project_credit_legacy() {
+            self.observe(rows)?;
+            self.release(std::mem::take(credit));
+            return Ok(());
+        }
+        self.observe_credited(rows, credit)
+    }
+
+    /// [`Self::observe`] for a producer that consumes its input as it goes
+    /// (3.6 gate 3, FIELD2-6): `credit` holds the bytes of input rows it has
+    /// already dropped, which are still charged on the budget. They offset
+    /// the new rows before the check, so a row moved from the input to the
+    /// output (a `collect()` list carried by `WITH`) is not counted twice;
+    /// what offsets them is taken from `credit`, the rest stays for later
+    /// rows. Only row bytes are credited, never the output buffer.
+    pub(crate) fn observe_credited(
+        &mut self,
+        rows: &Vec<Row>,
+        credit: &mut usize,
+    ) -> Result<(), ExecError> {
+        if !self.active {
+            return Ok(());
+        }
+        if rows.len() < self.upto {
+            self.upto = 0;
+        }
+        let fresh: usize = rows[self.upto..]
+            .iter()
+            .map(estimate_row_bytes)
+            .fold(0usize, usize::saturating_add);
+        self.upto = rows.len();
+        let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
+        self.bytes = self.bytes.saturating_sub(self.buffer);
+        self.checked = self.checked.min(self.bytes);
+        self.buffer = buffer;
+        let offset = fresh.min(*credit);
+        *credit -= offset;
+        self.add((fresh - offset).saturating_add(buffer))
     }
 
     /// Account `bytes` of operator state.
@@ -1062,6 +1315,22 @@ const STRING_SIZE: usize = std::mem::size_of::<String>();
 const SLOT_SIZE: usize = std::mem::size_of::<Slot>();
 
 #[inline]
+/// `1.5 GiB`-style rendering for error messages (3.6 fpl).
+fn human_bytes(bytes: usize) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn round_up(value: usize, multiple: usize) -> usize {
     value.div_ceil(multiple).saturating_mul(multiple)
 }
@@ -1106,7 +1375,7 @@ fn map_heap(map: &std::collections::BTreeMap<String, RuntimeValue>) -> usize {
         )
 }
 
-fn node_heap(node: &NodeValue) -> usize {
+pub(crate) fn node_heap(node: &NodeValue) -> usize {
     let labels = node
         .labels
         .iter()
@@ -1141,7 +1410,10 @@ pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
         | RuntimeValue::Integer(_)
         | RuntimeValue::Float(_)
         | RuntimeValue::Date(_)
-        | RuntimeValue::DateTime(_) => 0,
+        | RuntimeValue::DateTime(_)
+        | RuntimeValue::Time { .. } => 0,
+        RuntimeValue::Duration(_) => alloc(std::mem::size_of::<crate::exec::CypherDuration>()),
+        RuntimeValue::Point(_) => alloc(std::mem::size_of::<crate::exec::CypherPoint>()),
         RuntimeValue::String(s) => string_heap(s, s.capacity()),
         RuntimeValue::Bytes(b) => alloc(b.capacity()),
         RuntimeValue::Vector(v) => alloc(v.capacity().saturating_mul(4)),
@@ -1255,6 +1527,9 @@ pub fn estimate_value_text_bytes(value: &RuntimeValue) -> usize {
         RuntimeValue::Float(_) => 24,
         RuntimeValue::Date(_) => 12,
         RuntimeValue::DateTime(_) => 36,
+        RuntimeValue::Time { .. } => 24,
+        RuntimeValue::Duration(_) => 48,
+        RuntimeValue::Point(_) => 96,
         RuntimeValue::String(s) => 2 * s.len() + 2,
         RuntimeValue::Bytes(b) => b.len().div_ceil(3) * 4 + 2,
         RuntimeValue::Vector(v) => v.len().saturating_mul(25) + 2,
@@ -1291,6 +1566,22 @@ pub fn estimate_rows_text_bytes(rows: &[Row]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PCSB-5: a streamed wave under the concurrent apply window must not
+    /// release what sibling runs reported to the shared storage counter.
+    #[tokio::test]
+    async fn a_wave_beside_siblings_keeps_their_storage_charges() {
+        let budget = Arc::new(QueryMemoryBudget::new(1 << 30));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let mark = storage_retained_bytes();
+            assert!(budget.retain_storage(1000), "a sibling's views");
+            with_concurrent_siblings(async { release_storage_since(mark) }).await;
+            assert_eq!(storage_retained_bytes(), mark + 1000);
+            release_storage_since(mark);
+            assert_eq!(storage_retained_bytes(), mark);
+        })
+        .await;
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

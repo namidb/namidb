@@ -149,6 +149,12 @@ impl Graph {
 /// with ranged requests, the route a large SST takes, so every point lookup
 /// pays the store's latency.
 async fn graph(name: &str) -> Graph {
+    // Every test here measures a cold reader of a slow store: none of the
+    // bytes it reads may be served from this process's own uploads (3.6
+    // r4-uniq fresh objects). The override is process-wide, so it is set
+    // before any test of this binary writes, not only by the ones that
+    // count reads.
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let latency_us = Arc::new(AtomicU64::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
     let store: Arc<dyn ObjectStore> = Arc::new(SlowReads {
@@ -373,6 +379,12 @@ const DIM: usize = 64;
 /// `ssts` flushes of 40 `:Doc` nodes with an embedding each, uncached, so
 /// a flat scan reads every SST from the store.
 async fn embedded_docs(name: &str, ssts: usize) -> Graph {
+    // Every test here measures a cold reader of a slow store: none of the
+    // bytes it reads may be served from this process's own uploads (3.6
+    // r4-uniq fresh objects). The override is process-wide, so it is set
+    // before any test of this binary writes, not only by the ones that
+    // count reads.
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let latency_us = Arc::new(AtomicU64::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
     let store: Arc<dyn ObjectStore> = Arc::new(SlowReads {

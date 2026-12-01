@@ -64,8 +64,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     deserialize, metric_score, plan_raw_rows, prepare_groups, raw_frame_header,
-    raw_frame_header_range, require_len, row_matches_filters, serialize, shared_search_workspace,
-    BoundedExactHits, Footer, RabitqState, VectorMetric, VectorV5Reader, VectorV5SearchOptions,
+    raw_frame_header_range, require_len, serialize, shared_search_workspace, BoundedExactHits,
+    Footer, PageFilter, RabitqState, VectorMetric, VectorV5Reader, VectorV5SearchOptions,
     VectorV5SearchResult, MAX_EXACT_BATCH_PAGES, MAX_NAV_BATCH_PAGES, NAV_DECODE_WORKSPACE_FACTOR,
     RAW_NO, RAW_UNKNOWN, RAW_YES,
 };
@@ -452,7 +452,7 @@ impl Encoder {
         if alpha.is_nan() || alpha <= 0.0 {
             return Err(Error::invariant("vector v5 rabitq code has no alignment"));
         }
-        for chunk in self.rotated.chunks_exact(8) {
+        for chunk in self.rotated.as_chunks::<8>().0 {
             let mut byte = 0u8;
             for (bit, value) in chunk.iter().enumerate() {
                 if *value > 0.0 {
@@ -1020,8 +1020,10 @@ impl QueryScorer {
         self.sum_rotated = self.rotated.iter().sum();
         for (table, coords) in self
             .lut
-            .chunks_exact_mut(256)
-            .zip(self.rotated.chunks_exact(8))
+            .as_chunks_mut::<256>()
+            .0
+            .iter_mut()
+            .zip(self.rotated.as_chunks::<8>().0)
         {
             table[0] = 0.0;
             for value in 1..256usize {
@@ -1035,16 +1037,16 @@ impl QueryScorer {
     #[inline]
     fn code_dot(&self, code: &[u8]) -> f32 {
         let mut sums = [0.0f32; 4];
-        let mut chunks = code.chunks_exact(4);
+        let (chunks, tail) = code.as_chunks::<4>();
         let mut base = 0usize;
-        for chunk in &mut chunks {
+        for chunk in chunks {
             for lane in 0..4 {
                 sums[lane] += self.lut[(base + lane) * 256 + chunk[lane] as usize];
             }
             base += 4;
         }
         let mut total = sums[0] + sums[1] + sums[2] + sums[3];
-        for (offset, byte) in chunks.remainder().iter().enumerate() {
+        for (offset, byte) in tail.iter().enumerate() {
             total += self.lut[(base + offset) * 256 + *byte as usize];
         }
         (2.0 * total - self.sum_rotated) * self.inv_sqrt_d
@@ -1106,6 +1108,19 @@ impl Ord for MinF32 {
     }
 }
 
+/// What [`Selector::offer`] did with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Offered {
+    /// Its upper bound is below the `k`-th lower bound: it cannot place.
+    Rejected,
+    /// It may place: its upper bound reaches the `k`-th lower bound.
+    Candidate,
+    /// A candidate whose lower bound beat the `k`-th lower bound of a full
+    /// set: certainly better than a row the set held, whatever the code
+    /// errors.
+    Improved,
+}
+
 /// Bound-driven candidate set: rows whose upper bound reaches the `k`-th
 /// largest lower bound seen, at most `cap` of them (highest estimates).
 struct Selector {
@@ -1131,10 +1146,19 @@ impl Selector {
         (k + 1) * size_of::<MinF32>() + cap.saturating_mul(4) * size_of::<Candidate>()
     }
 
+    /// Offer one row and say what it did to the candidate set.
     #[inline]
-    fn offer(&mut self, page: u32, row: u32, estimate: f32, bound: f32, factors: [f32; 3]) {
+    fn offer(
+        &mut self,
+        page: u32,
+        row: u32,
+        estimate: f32,
+        bound: f32,
+        factors: [f32; 3],
+    ) -> Offered {
         let lower = estimate - bound;
         let upper = estimate + bound;
+        let mut improved = false;
         if self.lower.len() < self.k {
             self.lower.push(MinF32(lower));
             if self.lower.len() == self.k {
@@ -1144,9 +1168,10 @@ impl Selector {
             self.lower.pop();
             self.lower.push(MinF32(lower));
             self.threshold = self.lower.peek().map_or(f32::NEG_INFINITY, |v| v.0);
+            improved = true;
         }
         if upper < self.threshold {
-            return;
+            return Offered::Rejected;
         }
         self.candidates.push(Candidate {
             page,
@@ -1157,6 +1182,11 @@ impl Selector {
         });
         if self.candidates.len() >= self.cap.saturating_mul(4).max(64) {
             self.prune(self.cap.saturating_mul(2));
+        }
+        if improved {
+            Offered::Improved
+        } else {
+            Offered::Candidate
         }
     }
 
@@ -1257,6 +1287,125 @@ fn estimated_quality(metric: VectorMetric, row: &[f32], query: &[f32]) -> f32 {
 /// Most candidate pages one re-rank wave reads concurrently. Row reads of
 /// raw-block pages are small; the range source bounds in-flight requests.
 const MAX_RERANK_WAVE_PAGES: usize = 256;
+
+/// Largest `k` whose first re-rank wave is still `k * rerank_factor`.
+const RERANK_SMALL_K: usize = 128;
+/// Smallest later re-rank wave (and the margin of a large `k`'s first).
+const RERANK_WAVE_STEP_MIN: usize = 1024;
+/// Exact rows one search may re-rank beyond `k`, unless `4k` is more.
+const RERANK_BUDGET_EXTRA: usize = 16_384;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: cap the exact rows of one re-rank on this thread.
+    static RERANK_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bytes a range read of `span` moves through fine (16 KiB) cache pages:
+/// the span rounded out to whole pages.
+fn fine_page_bytes(span: &Range<u64>) -> u64 {
+    let page = crate::range_cache::FINE_RANGE_PAGE_BYTES;
+    if span.is_empty() {
+        return 0;
+    }
+    (span.end.div_ceil(page) - span.start / page) * page
+}
+
+/// How one candidate page's exact rows are read.
+enum PageRead {
+    /// The whole exact page (a page not stored as raw-block frames).
+    Whole,
+    /// The candidate rows only, from the page's raw-block frames: `spans`
+    /// (local to the page; the frame header first when `header` is set)
+    /// and each candidate row's pieces in them.
+    Rows {
+        header: Option<usize>,
+        speculative: bool,
+        spans: Vec<Range<u64>>,
+        rows: Vec<Vec<(usize, usize, usize)>>,
+    },
+}
+
+/// One candidate page of a re-rank: candidates `start..end`, how they are
+/// read, and the bytes that read is planned to hold.
+struct RerankPage {
+    page: u32,
+    start: usize,
+    end: usize,
+    read: PageRead,
+    cost: usize,
+}
+
+/// The reads of one I/O wave of a re-rank.
+struct WavePlan<'a> {
+    pages: &'a [RerankPage],
+    id_ranges: Vec<Range<u64>>,
+    /// Every row-read page's spans, concatenated in page order.
+    spans: Vec<Range<u64>>,
+    /// Where each page's spans start in `spans`.
+    span_base: Vec<usize>,
+    whole_slots: Vec<usize>,
+    whole_ranges: Vec<Range<u64>>,
+}
+
+impl<'a> WavePlan<'a> {
+    fn new(
+        reader: &VectorV5Reader,
+        index: &RabitqIndex,
+        pages: &'a [RerankPage],
+    ) -> Result<Self, Error> {
+        let mut plan = WavePlan {
+            pages,
+            id_ranges: Vec::with_capacity(pages.len()),
+            spans: Vec::new(),
+            span_base: Vec::with_capacity(pages.len()),
+            whole_slots: Vec::new(),
+            whole_ranges: Vec::new(),
+        };
+        for (slot, page) in pages.iter().enumerate() {
+            plan.id_ranges
+                .push(index.directory.pages[page.page as usize].ids.range());
+            plan.span_base.push(plan.spans.len());
+            match &page.read {
+                PageRead::Whole => {
+                    plan.whole_slots.push(slot);
+                    plan.whole_ranges
+                        .push(reader.footer.pages[page.page as usize].exact.range()?);
+                }
+                PageRead::Rows { spans, .. } => plan.spans.extend(spans.iter().cloned()),
+            }
+        }
+        Ok(plan)
+    }
+}
+
+/// What [`WavePlan`]'s reads returned.
+struct RerankWaveData {
+    id_wires: Vec<Bytes>,
+    parts: Vec<Bytes>,
+    whole_wires: Vec<Bytes>,
+}
+
+/// Per-search buffers of the exact re-rank.
+struct RerankScratch {
+    row_bytes: usize,
+    center: Vec<f32>,
+    effective: Vec<f32>,
+    residual: Vec<f32>,
+    row: Vec<u8>,
+}
+
+impl RerankScratch {
+    fn new(dim: usize, row_bytes: usize) -> Self {
+        Self {
+            row_bytes,
+            center: Vec::with_capacity(dim),
+            effective: Vec::with_capacity(dim),
+            residual: Vec::with_capacity(dim),
+            row: Vec::with_capacity(row_bytes),
+        }
+    }
+}
 
 /// Batch sizes for one RaBitQ query and the workspace they reserve.
 struct RabitqPlan {
@@ -1414,14 +1563,24 @@ impl VectorV5Reader {
         options: VectorV5SearchOptions,
         groups: &[(String, Vec<Value>)],
     ) -> Result<VectorV5SearchResult, Error> {
-        self.search_rabitq_where(index, query, k, options, groups, None)
+        self.search_rabitq_where(index, query, k, options, groups, None, true)
             .await
     }
 
     /// [`Self::search_rabitq`], optionally restricted to the rows whose
-    /// NodeId `members` admits. A restricted search reads every page (its
-    /// codes and id block) and offers only admitted rows, so its result is
-    /// the exact top-`k` of the admitted rows, re-ranked like any other.
+    /// NodeId `members` admits; a restricted search reads each probed page's
+    /// id block too and offers only admitted rows.
+    ///
+    /// With `exhaustive` it reads every page, so its result is the exact
+    /// top-`k` of the admitted rows, re-ranked like any other (the member
+    /// scan). Without it, it probes like an unfiltered search (the leaves
+    /// nearest the query first, `options.nprobe` of them) and keeps widening
+    /// (doubling the pages, up to all of them) while it has seen fewer than
+    /// `k * rerank_factor` admitted rows (the candidate pool an unfiltered
+    /// search re-ranks) or the far half of its pages still improved the
+    /// candidates. `probed_pages` tells the caller whether it ended
+    /// exhaustive. `exhaustive` means nothing without `members`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn search_rabitq_where(
         &self,
         index: &RabitqIndex,
@@ -1430,10 +1589,21 @@ impl VectorV5Reader {
         options: VectorV5SearchOptions,
         groups: &[(String, Vec<Value>)],
         members: Option<&super::VectorMemberFilter<'_>>,
+        exhaustive: bool,
     ) -> Result<VectorV5SearchResult, Error> {
         let pages = self.footer.pages.len();
-        let (initial_nprobe, max_nprobe) = if members.is_some() {
+        let member_scan = members.is_some() && exhaustive;
+        let member_probe = members.is_some() && !exhaustive;
+        // A dense member probe (the default) keeps the member scan's
+        // candidate cap and widens until it has seen as many members as an
+        // unfiltered probe sees rows, so its member set is searched as
+        // densely as an unfiltered corpus would be; ending on every page it
+        // is the member scan.
+        let dense_member_probe = member_probe && super::member_probe_dense_enabled();
+        let (initial_nprobe, max_nprobe) = if member_scan {
             (pages, pages)
+        } else if member_probe {
+            (options.nprobe.max(1).min(pages), pages)
         } else {
             let initial = options.nprobe.max(1).min(pages);
             (initial, options.max_nprobe.max(initial).min(pages))
@@ -1449,7 +1619,13 @@ impl VectorV5Reader {
         // members are often one tight cluster, where estimate errors exceed
         // the score gaps, so it re-ranks every candidate whose bound still
         // reaches the k-th best rather than a multiple of `k` of them.
-        let cap = if members.is_some() {
+        // A dense member probe keeps that cap too, so ending on every page
+        // it is the member scan. The rc1 partial probe
+        // (`NAMIDB_VECTOR_MEMBER_PROBE_DENSE=0`) keeps the unfiltered cap: it
+        // widens to every page only while it has seen fewer admitted rows
+        // than `rerank_k`, so when it ends exhaustive every admitted row fits
+        // the cap anyway.
+        let cap = if member_scan || dense_member_probe {
             MEMBER_CANDIDATE_CAP
         } else {
             rerank_k.saturating_mul(CANDIDATE_CAP_FACTOR)
@@ -1476,6 +1652,20 @@ impl VectorV5Reader {
             namidb_core::profile_scope!("v5.rank_leaves");
             self.rank_leaf_pages(query)?
         };
+        let (initial_nprobe, max_nprobe) = if member_scan {
+            (initial_nprobe, max_nprobe)
+        } else {
+            let initial = self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows);
+            let widest = self.probe_extent(&leaf_order, 0, options.max_probe_rows);
+            (initial, max_nprobe.max(initial).max(widest))
+        };
+        // Members a dense member probe must see: the rows its unfiltered
+        // first probe covers.
+        let members_wanted = if dense_member_probe {
+            self.probed_rows(&leaf_order, initial_nprobe)
+        } else {
+            0
+        };
 
         let mut scorer = QueryScorer::new(self.metric, query, index.rotation.padded);
         let mut selector = Selector::new(final_k, cap);
@@ -1484,8 +1674,42 @@ impl VectorV5Reader {
         let mut eligible_rows_seen = 0usize;
         let mut fetched = 0usize;
         let mut target = initial_nprobe;
+        let mut yield_at = super::YIELD_EVERY_PAGES;
+        let mut scored_pages = 0usize;
+        // Adaptive termination (V9): an unfiltered probe past its minimum
+        // rows continues in steps of `step_rows` rows (a fixed page sequence,
+        // so results never depend on the I/O batch size) while the last
+        // `step_rows` rows admitted enough candidates.
+        let unfiltered = applied_filter_groups == 0 && members.is_none();
+        let adaptive = unfiltered && options.step_rows > 0;
+        let mut page_admits: Vec<(u32, u32)> = Vec::new();
+        let mut extended = false;
+        let mut step_started = std::time::Instant::now();
+        // Per probed page, in probe order: rows that proved better than a
+        // row the candidate set held (a member probe widens until the far
+        // half of what it probed improves the set too little to matter).
+        let mut page_improved: Vec<u32> = Vec::new();
         loop {
+            // 3.6 c-v2: a member search reads the code and id blocks of every
+            // page it probes; a wide round fetches them with a few span reads
+            // into the range cache first (cache hits cost nothing), so the
+            // batches below find them resident.
+            if members.is_some() {
+                self.prime_member_round(index, &leaf_order[fetched..target], filtered)
+                    .await?;
+            }
             for batch in leaf_order[fetched..target].chunks(plan.code_batch_pages.max(1)) {
+                // One probe per batch: a query past its deadline (or
+                // cancelled) stops before its next read, not after the
+                // whole probe.
+                crate::cancel::check()?;
+                if scored_pages >= yield_at {
+                    // An exhaustive 1-bit pass is tens of milliseconds of
+                    // CPU; let the worker run other queries' tasks.
+                    yield_at = scored_pages + super::YIELD_EVERY_PAGES;
+                    tokio::task::consume_budget().await;
+                }
+                scored_pages += batch.len();
                 let mut ranges = Vec::with_capacity(batch.len() * 2);
                 for &page in batch {
                     let entry = &index.directory.pages[page as usize];
@@ -1526,9 +1750,14 @@ impl VectorV5Reader {
                     index.center(&self.footer, page as usize, &mut center);
                     scorer.prepare_page(&index.rotation, &center);
                     let factor_base = rows * code_bytes;
+                    let mut admitted = 0u32;
+                    let mut improved = 0u32;
+                    let page_filter = filters
+                        .as_ref()
+                        .map(|filters| PageFilter::new(rows, filters, &supported_groups));
                     for row in 0..rows {
-                        if let Some(filters) = &filters {
-                            if !row_matches_filters(row, filters, &supported_groups) {
+                        if let Some(page_filter) = &page_filter {
+                            if !page_filter.admits(row) {
                                 continue;
                             }
                         }
@@ -1557,60 +1786,112 @@ impl VectorV5Reader {
                                 "vector v5 rabitq estimate is not finite",
                             ));
                         }
-                        selector.offer(page, row as u32, estimate, bound, factors);
+                        match selector.offer(page, row as u32, estimate, bound, factors) {
+                            Offered::Rejected => {}
+                            Offered::Candidate => admitted += 1,
+                            Offered::Improved => {
+                                admitted += 1;
+                                improved += 1;
+                            }
+                        }
+                    }
+                    if member_probe {
+                        page_improved.push(improved);
+                    }
+                    if adaptive {
+                        page_admits.push((rows as u32, admitted));
                     }
                 }
             }
             fetched = target;
-            if (applied_filter_groups == 0 && members.is_none())
-                || eligible_rows_seen >= k
-                || fetched >= max_nprobe
-            {
+            if adaptive && fetched < max_nprobe {
+                // Candidates the last `step_rows` probed rows admitted.
+                let (mut rows, mut admitted) = (0usize, 0usize);
+                for (page_rows, page_admitted) in page_admits.iter().rev() {
+                    if rows >= options.step_rows {
+                        break;
+                    }
+                    rows += *page_rows as usize;
+                    admitted += *page_admitted as usize;
+                }
+                let now = std::time::Instant::now();
+                let deadline_near = crate::cancel::current_deadline()
+                    .is_some_and(|deadline| now + (now - step_started) >= deadline);
+                if admitted >= super::adaptive_step_need(final_k) && !deadline_near {
+                    let covered = self.probed_rows(&leaf_order, fetched);
+                    target = self
+                        .probe_extent(
+                            &leaf_order,
+                            fetched + 1,
+                            covered.saturating_add(options.step_rows),
+                        )
+                        .min(max_nprobe);
+                    extended = true;
+                    step_started = now;
+                    continue;
+                }
+                break;
+            }
+            // Widen a native filter until it has `k` eligible rows, a
+            // partial member probe until it has a full re-rank pool.
+            let enough = if member_probe {
+                // A full re-rank pool of members, and a last step that no
+                // longer improved the candidates: members are often one
+                // remote cluster spread over several leaves, and the first
+                // of them to fill the pool need not hold the best ones.
+                // "Improved" means a row's lower bound beat the k-th lower
+                // bound held: rows that merely might place (upper bound
+                // within reach) do not keep a far step going, so a spread
+                // member set stops near the unfiltered width instead of
+                // doubling to every page.
+                // The far half of the pages probed so far is the last
+                // doubling step (or the far half of the first probe).
+                let far_improved: usize = page_improved[fetched / 2..]
+                    .iter()
+                    .map(|count| *count as usize)
+                    .sum();
+                eligible_rows_seen >= rerank_k.max(members_wanted)
+                    && far_improved < super::adaptive_step_need(final_k)
+            } else {
+                eligible_rows_seen >= k
+            };
+            if unfiltered || enough || fetched >= max_nprobe {
                 break;
             }
             target = fetched.saturating_mul(2).max(fetched + 1).min(max_nprobe);
         }
+        crate::vector_telemetry::record_probe(self.probed_rows(&leaf_order, fetched), extended);
 
-        let mut candidates = selector.finish();
-        // Re-rank the best `rerank_k` estimates first. Their exact scores
-        // give a k-th best quality far tighter than the estimates' k-th lower
-        // bound, so a remaining candidate is read only when its upper bound
-        // still reaches it (the same bound that admitted it). One extra round
-        // trip when anything remains, and usually far fewer rows read.
+        let candidates = selector.finish();
         let mut exact_hits = BoundedExactHits::new(final_k);
         let mut kth = KthQuality::new(final_k);
-        let mut rest = Vec::new();
-        if candidates.len() > rerank_k {
-            candidates.sort_unstable_by(|a, b| b.estimate.total_cmp(&a.estimate));
-            rest = candidates.split_off(rerank_k);
-            candidates.sort_unstable_by(|a, b| a.page.cmp(&b.page).then(a.row.cmp(&b.row)));
-        }
-        let mut reranked_rows = candidates.len();
-        self.rerank_rabitq(
-            index,
-            query,
-            plan.exact_batch_pages,
-            &candidates,
-            &mut exact_hits,
-            &mut kth,
-        )
-        .await?;
-        if let Some(threshold) = kth.value() {
-            rest.retain(|candidate| candidate.upper >= threshold);
-        }
-        if !rest.is_empty() {
-            rest.sort_unstable_by(|a, b| a.page.cmp(&b.page).then(a.row.cmp(&b.row)));
-            reranked_rows += rest.len();
-            self.rerank_rabitq(
+        let reranked_rows = if super::rerank_waves_enabled() {
+            self.rerank_in_waves(
                 index,
                 query,
+                final_k,
+                rerank_k,
                 plan.exact_batch_pages,
-                &rest,
+                candidates,
+                &mut exact_hits,
+                &mut kth,
+                // The dense member probe keeps the member scan's cap, so it
+                // is never cut either (its budget already covers the cap).
+                member_scan || dense_member_probe,
+            )
+            .await?
+        } else {
+            self.rerank_two_waves(
+                index,
+                query,
+                rerank_k,
+                plan.exact_batch_pages,
+                candidates,
                 &mut exact_hits,
                 &mut kth,
             )
-            .await?;
-        }
+            .await?
+        };
         let hits = exact_hits.into_sorted_hits(self.metric);
         Ok(VectorV5SearchResult {
             hits,
@@ -1621,9 +1902,184 @@ impl VectorV5Reader {
         })
     }
 
+    /// Re-rank the candidates exactly in bound-pruned waves of the best
+    /// remaining estimates, and return how many rows were re-ranked.
+    ///
+    /// The first wave is `rerank_k` rows for `k <= 128` (as 3.5.4) and
+    /// `k + max(k / 2, 1024)` (at most `rerank_k`) above: a multiple of a
+    /// large `k` re-ranked
+    /// tens of thousands of rows to settle a few thousand. Every wave's
+    /// exact scores raise the `k`-th best quality, and a candidate is read
+    /// only while its upper bound still reaches it, so the rows re-ranked
+    /// are those a single exhaustive pass would need, in a few waves of
+    /// `max(k / 2, 1024)`. At most `max(4k, k + 16384)` rows are read in
+    /// total; what that budget leaves are near-ties of the `k`-th score
+    /// within the code bound, counted as a budget cut. Correct whenever the
+    /// bound holds: a true top-`k` row has an upper bound at least its exact
+    /// score, at least every `k`-th quality seen, and is never pruned.
+    ///
+    /// `uncut` (the member scan, whose result is the exact top-`k` of its
+    /// members) never cuts: it re-ranks every candidate whose bound still
+    /// reaches the `k`-th score, as 3.5.4 did. Its candidates are already
+    /// capped at [`MEMBER_CANDIDATE_CAP`], so this bounds nothing new.
+    #[allow(clippy::too_many_arguments)]
+    async fn rerank_in_waves(
+        &self,
+        index: &RabitqIndex,
+        query: &[f32],
+        k: usize,
+        rerank_k: usize,
+        exact_batch_pages: usize,
+        mut candidates: Vec<Candidate>,
+        exact_hits: &mut BoundedExactHits,
+        kth: &mut KthQuality,
+        uncut: bool,
+    ) -> Result<usize, Error> {
+        let step = (k / 2).max(RERANK_WAVE_STEP_MIN);
+        let split = k.saturating_add(step).min(rerank_k);
+        // 3.6 c-v2: a split that would leave less than one step for the
+        // next wave saves fewer rows than a wave reads, and costs a
+        // dependent read round almost always (the rows it defers are the
+        // next-best estimates): take the whole pool at once.
+        let unsplit = k > RERANK_SMALL_K
+            && split < rerank_k
+            && rerank_k - split < step
+            && crate::search_tiers::rerank_unsplit_enabled();
+        if unsplit {
+            crate::search_tiers::record_rerank_unsplit();
+        }
+        let mut wave = if k <= RERANK_SMALL_K || unsplit {
+            rerank_k
+        } else {
+            split
+        }
+        .max(k);
+        let budget = k
+            .saturating_mul(4)
+            .max(k.saturating_add(RERANK_BUDGET_EXTRA))
+            .max(wave);
+        #[cfg(test)]
+        let budget_forced = RERANK_BUDGET.with(|cell| cell.get().is_some());
+        #[cfg(not(test))]
+        let budget_forced = false;
+        #[cfg(test)]
+        let budget = RERANK_BUDGET.with(|cell| cell.get()).unwrap_or(budget);
+        // 3.6 gatefix2 (ab2-02): the row budget is opt-in. Its cut left
+        // near-ties of the `k`-th estimate unread, which lowered recall below
+        // 3.5.5's on large-`k` and diluted filtered searches (k=1000 with a
+        // boolean filter 0.904 -> 0.869, k=10000 0.937 -> 0.874). Uncut, the
+        // waves still prune by the bound, so they read the rows the 3.5.4
+        // two-wave pass reads, in waves.
+        let uncut = uncut || !(budget_forced || super::rerank_budget_enabled());
+        let budget = if uncut {
+            candidates.len().max(budget)
+        } else {
+            budget
+        };
+        // Best estimates last, so each wave pops them off the end.
+        candidates.sort_unstable_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        let mut taken = 0usize;
+        let mut waves = 0usize;
+        let mut io_waves = 0usize;
+        while !candidates.is_empty() && taken < budget {
+            let count = wave.min(budget - taken).min(candidates.len());
+            let mut batch = candidates.split_off(candidates.len() - count);
+            batch.sort_unstable_by(|a, b| a.page.cmp(&b.page).then(a.row.cmp(&b.row)));
+            io_waves += self
+                .rerank_rabitq(
+                    index,
+                    query,
+                    exact_batch_pages,
+                    &batch,
+                    exact_hits,
+                    kth,
+                    false,
+                )
+                .await?;
+            taken += batch.len();
+            waves += 1;
+            if let Some(threshold) = kth.value() {
+                candidates.retain(|candidate| candidate.upper >= threshold);
+            }
+            wave = step;
+        }
+        let cut = !candidates.is_empty();
+        if cut {
+            tracing::debug!(
+                remaining = candidates.len(),
+                reranked = taken,
+                k,
+                "vector v5 re-rank budget reached; the rest are near-ties within the code bound"
+            );
+        }
+        tracing::trace!(waves, io_waves, reranked = taken, k, "vector v5 re-rank");
+        crate::vector_telemetry::record_rerank(io_waves, taken, cut);
+        Ok(taken)
+    }
+
+    /// 3.5.4's re-rank (`NAMIDB_VECTOR_RERANK_WAVES=0`): the best `rerank_k`
+    /// estimates, then every remaining candidate whose bound reaches the
+    /// `k`-th exact quality, in one more pass.
+    #[allow(clippy::too_many_arguments)]
+    async fn rerank_two_waves(
+        &self,
+        index: &RabitqIndex,
+        query: &[f32],
+        rerank_k: usize,
+        exact_batch_pages: usize,
+        mut candidates: Vec<Candidate>,
+        exact_hits: &mut BoundedExactHits,
+        kth: &mut KthQuality,
+    ) -> Result<usize, Error> {
+        let mut rest = Vec::new();
+        if candidates.len() > rerank_k {
+            candidates.sort_unstable_by(|a, b| b.estimate.total_cmp(&a.estimate));
+            rest = candidates.split_off(rerank_k);
+            candidates.sort_unstable_by(|a, b| a.page.cmp(&b.page).then(a.row.cmp(&b.row)));
+        }
+        let mut reranked_rows = candidates.len();
+        let mut io_waves = self
+            .rerank_rabitq(
+                index,
+                query,
+                exact_batch_pages,
+                &candidates,
+                exact_hits,
+                kth,
+                true,
+            )
+            .await?;
+        if let Some(threshold) = kth.value() {
+            rest.retain(|candidate| candidate.upper >= threshold);
+        }
+        if !rest.is_empty() {
+            rest.sort_unstable_by(|a, b| a.page.cmp(&b.page).then(a.row.cmp(&b.row)));
+            reranked_rows += rest.len();
+            io_waves += self
+                .rerank_rabitq(
+                    index,
+                    query,
+                    exact_batch_pages,
+                    &rest,
+                    exact_hits,
+                    kth,
+                    true,
+                )
+                .await?;
+        }
+        crate::vector_telemetry::record_rerank(io_waves, reranked_rows, false);
+        Ok(reranked_rows)
+    }
+
     /// Exact f32 scores of `candidates` (sorted by page and row): rows are
     /// range read from raw-block exact pages (whole pages otherwise), NodeIds
-    /// from the pages' checksummed id blocks, in one round trip per wave.
+    /// from the pages' checksummed id blocks. Pages are packed into I/O
+    /// waves by the bytes they will read (their candidate rows' spans rounded
+    /// out to fine pages, or the whole page), and the next wave's reads are
+    /// in flight while the current one is scored, so two waves share the
+    /// planned allowance. `legacy` packs and runs the waves as 3.5.4 did.
+    /// Returns the I/O waves it ran.
+    #[allow(clippy::too_many_arguments)]
     async fn rerank_rabitq(
         &self,
         index: &RabitqIndex,
@@ -1632,7 +2088,8 @@ impl VectorV5Reader {
         candidates: &[Candidate],
         exact_hits: &mut BoundedExactHits,
         kth: &mut KthQuality,
-    ) -> Result<(), Error> {
+        legacy: bool,
+    ) -> Result<usize, Error> {
         let mut groups = Vec::new();
         let mut start = 0usize;
         while start < candidates.len() {
@@ -1646,14 +2103,8 @@ impl VectorV5Reader {
         }
         let dim = self.footer.dim as usize;
         let row_bytes = dim * size_of::<f32>();
-        let mut center = Vec::with_capacity(dim);
-        let mut effective = Vec::with_capacity(dim);
-        let mut residual = Vec::with_capacity(dim);
-        let mut row = Vec::with_capacity(row_bytes);
-        // Pack pages into waves by what they will actually read: candidate
-        // rows of a raw-block page cost about their bytes (plus coalescing
-        // gaps), a page that must be read whole costs the page. One whole
-        // page more stays reserved for a page whose rows do not check out.
+        // A page that must be read whole costs the page. One whole page
+        // more stays reserved for a page whose rows do not check out.
         let page_peak = self
             .footer
             .pages
@@ -1661,153 +2112,283 @@ impl VectorV5Reader {
             .map(|page| page.exact.len as usize + page.exact.raw_len as usize)
             .max()
             .unwrap_or(0);
-        let budget = page_peak
+        let allowance = page_peak
             .saturating_mul(exact_batch_pages.max(1))
             .saturating_sub(page_peak);
-        let mut waves = Vec::new();
+        let mut pages = Vec::with_capacity(groups.len());
+        for &(page, start, end) in &groups {
+            let exact = &self.footer.pages[page as usize].exact;
+            let state = self.raw_pages[page as usize].load(AtomicOrdering::Relaxed);
+            let whole = exact.len as usize + exact.raw_len as usize;
+            let ids = index.directory.pages[page as usize].ids.len as usize;
+            if state == RAW_NO {
+                pages.push(RerankPage {
+                    page,
+                    start,
+                    end,
+                    read: PageRead::Whole,
+                    cost: whole + ids,
+                });
+                continue;
+            }
+            // A page stored at exactly the raw-block frame length of its
+            // rows is read as raw without first reading its frame header:
+            // every row is checked against its code below, and a page whose
+            // rows do not check out is re-read whole.
+            let speculative = state == RAW_UNKNOWN
+                && exact.len as u64 == super::raw_frame_len(exact.raw_len as u64);
+            let mut spans = Vec::new();
+            let header = (state == RAW_UNKNOWN && !speculative).then(|| {
+                spans.push(raw_frame_header_range(exact));
+                0
+            });
+            let rows = plan_raw_rows(
+                exact,
+                candidates[start..end].iter().map(|c| c.row),
+                row_bytes as u64,
+                &mut spans,
+            );
+            let cost = if legacy {
+                ((end - start) * (row_bytes + super::RAW_ROW_COALESCE_GAP as usize)).min(whole)
+            } else {
+                spans
+                    .iter()
+                    .map(|span| fine_page_bytes(span) as usize)
+                    .sum::<usize>()
+                    .min(whole)
+            } + ids;
+            pages.push(RerankPage {
+                page,
+                start,
+                end,
+                read: PageRead::Rows {
+                    header,
+                    speculative,
+                    spans,
+                    rows,
+                },
+                cost,
+            });
+        }
+        // Pipelined, the wave being read and the wave being scored are
+        // resident together. 3.6 c-v2: when every page fits the allowance
+        // at once there is nothing to overlap, and one wave (one read
+        // round) holds no more than two pipelined half-waves would.
+        let total_cost = pages.iter().map(|page| page.cost).sum::<usize>();
+        let single = !legacy
+            && pages.len() <= MAX_RERANK_WAVE_PAGES
+            && total_cost > allowance / 2
+            && total_cost <= allowance
+            && crate::search_tiers::rerank_coalesce_enabled();
+        if single {
+            crate::search_tiers::record_rerank_single_wave();
+        }
+        let budget = if legacy || single {
+            allowance
+        } else {
+            allowance / 2
+        };
+        let mut waves: Vec<Range<usize>> = Vec::new();
         let mut wave_start = 0usize;
         let mut wave_cost = 0usize;
-        for (position, &(page, start, end)) in groups.iter().enumerate() {
-            let page_ref = &self.footer.pages[page as usize];
-            let whole = page_ref.exact.len as usize + page_ref.exact.raw_len as usize;
-            let cost = if self.raw_pages[page as usize].load(AtomicOrdering::Relaxed) == RAW_NO {
-                whole
-            } else {
-                ((end - start) * (row_bytes + super::RAW_ROW_COALESCE_GAP as usize)).min(whole)
-            } + index.directory.pages[page as usize].ids.len as usize;
-            let pages = position - wave_start;
-            if pages > 0 && (pages >= MAX_RERANK_WAVE_PAGES || wave_cost + cost > budget) {
+        for (position, page) in pages.iter().enumerate() {
+            let count = position - wave_start;
+            if count > 0 && (count >= MAX_RERANK_WAVE_PAGES || wave_cost + page.cost > budget) {
                 waves.push(wave_start..position);
                 wave_start = position;
                 wave_cost = 0;
             }
-            wave_cost += cost;
+            wave_cost += page.cost;
         }
-        if wave_start < groups.len() {
-            waves.push(wave_start..groups.len());
+        if wave_start < pages.len() {
+            waves.push(wave_start..pages.len());
         }
-        for wave in waves.into_iter().map(|range| &groups[range]) {
-            let id_ranges: Vec<Range<u64>> = wave
-                .iter()
-                .map(|(page, _, _)| index.directory.pages[*page as usize].ids.range())
-                .collect();
-            let mut spans = Vec::new();
-            let mut plans = Vec::new();
-            let mut whole = Vec::new();
-            for (slot, &(page, start, end)) in wave.iter().enumerate() {
-                let exact = &self.footer.pages[page as usize].exact;
-                let state = self.raw_pages[page as usize].load(AtomicOrdering::Relaxed);
-                if state == RAW_NO {
-                    whole.push(slot);
-                    continue;
-                }
-                // A page stored at exactly the raw-block frame length of its
-                // rows is read as raw without first reading its frame header:
-                // every row is checked against its code below, and a page
-                // whose rows do not check out is re-read whole.
-                let speculative = state == RAW_UNKNOWN
-                    && exact.len as u64 == super::raw_frame_len(exact.raw_len as u64);
-                let header = (state == RAW_UNKNOWN && !speculative).then(|| {
-                    spans.push(raw_frame_header_range(exact));
-                    spans.len() - 1
-                });
-                let rows = plan_raw_rows(
-                    exact,
-                    candidates[start..end].iter().map(|c| c.row),
-                    row_bytes as u64,
-                    &mut spans,
-                );
-                plans.push((slot, header, speculative, rows));
+        let wave_count = waves.len();
+        let mut scratch = RerankScratch::new(dim, row_bytes);
+        if legacy {
+            for range in waves {
+                crate::cancel::check()?;
+                let wave = WavePlan::new(self, index, &pages[range])?;
+                let data = self.read_rerank_wave(&wave).await?;
+                self.score_rerank_wave(
+                    index,
+                    query,
+                    candidates,
+                    &wave,
+                    data,
+                    &mut scratch,
+                    exact_hits,
+                    kth,
+                )
+                .await?;
             }
-            let whole_ranges = whole
-                .iter()
-                .map(|slot| self.footer.pages[wave[*slot].0 as usize].exact.range())
-                .collect::<Result<Vec<_>, _>>()?;
-            let (id_wires, parts, whole_wires) = {
-                namidb_core::profile_scope!("v5.rabitq.rerank.read");
-                futures::try_join!(
-                    self.source.read_blocks(&id_ranges),
-                    async {
-                        if spans.is_empty() {
-                            Ok(Vec::new())
-                        } else {
-                            self.source.read_small(&spans).await
-                        }
-                    },
-                    async {
-                        if whole_ranges.is_empty() {
-                            Ok(Vec::new())
-                        } else {
-                            self.source.read_ranges(&whole_ranges).await
-                        }
-                    },
-                )?
-            };
-            if id_wires.len() != id_ranges.len()
-                || parts.len() != spans.len()
-                || whole_wires.len() != whole_ranges.len()
-            {
-                return Err(Error::invariant(
-                    "vector v5 range source returned wrong rabitq rerank count",
-                ));
+            return Ok(wave_count);
+        }
+        let mut plans = waves
+            .into_iter()
+            .map(|range| WavePlan::new(self, index, &pages[range]))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let Some(first) = plans.next() else {
+            return Ok(0);
+        };
+        crate::cancel::check()?;
+        let mut current = (self.read_rerank_wave(&first).await?, first);
+        loop {
+            crate::cancel::check()?;
+            let next = plans.next();
+            let (data, wave) = current;
+            // Poll the next wave's reads first, so they are on the wire
+            // while this wave is scored.
+            let (next_data, ()) = futures::try_join!(
+                async {
+                    match &next {
+                        Some(next) => self.read_rerank_wave(next).await.map(Some),
+                        None => Ok(None),
+                    }
+                },
+                self.score_rerank_wave(
+                    index,
+                    query,
+                    candidates,
+                    &wave,
+                    data,
+                    &mut scratch,
+                    exact_hits,
+                    kth,
+                ),
+            )?;
+            match (next_data, next) {
+                (Some(data), Some(next)) => current = (data, next),
+                _ => break,
             }
-            let mut ids = Vec::with_capacity(wave.len());
-            for ((page, _, _), wire) in wave.iter().zip(&id_wires) {
-                ids.push(verify_block(
-                    wire,
-                    &index.directory.pages[*page as usize].ids,
-                    "id block",
-                )?);
-            }
-            let id_of = |slot: usize, row: u32| -> Result<[u8; 16], Error> {
-                let start = row as usize * ID_BYTES;
-                ids[slot]
-                    .get(start..start + ID_BYTES)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or_else(|| Error::invariant("vector v5 rabitq id out of range"))
-            };
+        }
+        Ok(wave_count)
+    }
+
+    async fn read_rerank_wave(&self, wave: &WavePlan<'_>) -> Result<RerankWaveData, Error> {
+        let (id_wires, parts, whole_wires) = {
+            namidb_core::profile_scope!("v5.rabitq.rerank.read");
+            futures::try_join!(
+                self.source.read_blocks(&wave.id_ranges),
+                async {
+                    if wave.spans.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.source.read_small(&wave.spans).await
+                    }
+                },
+                async {
+                    if wave.whole_ranges.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.source.read_ranges(&wave.whole_ranges).await
+                    }
+                },
+            )?
+        };
+        if id_wires.len() != wave.id_ranges.len()
+            || parts.len() != wave.spans.len()
+            || whole_wires.len() != wave.whole_ranges.len()
+        {
+            return Err(Error::invariant(
+                "vector v5 range source returned wrong rabitq rerank count",
+            ));
+        }
+        Ok(RerankWaveData {
+            id_wires,
+            parts,
+            whole_wires,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn score_rerank_wave(
+        &self,
+        index: &RabitqIndex,
+        query: &[f32],
+        candidates: &[Candidate],
+        wave: &WavePlan<'_>,
+        data: RerankWaveData,
+        scratch: &mut RerankScratch,
+        exact_hits: &mut BoundedExactHits,
+        kth: &mut KthQuality,
+    ) -> Result<(), Error> {
+        let row_bytes = scratch.row_bytes;
+        let RerankWaveData {
+            id_wires,
+            parts,
+            whole_wires,
+        } = data;
+        let mut ids = Vec::with_capacity(wave.pages.len());
+        for (page, wire) in wave.pages.iter().zip(&id_wires) {
+            ids.push(verify_block(
+                wire,
+                &index.directory.pages[page.page as usize].ids,
+                "id block",
+            )?);
+        }
+        let id_of = |slot: usize, row: u32| -> Result<[u8; 16], Error> {
+            let start = row as usize * ID_BYTES;
+            ids[slot]
+                .get(start..start + ID_BYTES)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::invariant("vector v5 rabitq id out of range"))
+        };
+        let spans = &wave.spans;
+        // Pages whose rows did not check out are re-read whole.
+        let mut retry = Vec::new();
+        {
             namidb_core::profile_scope!("v5.rabitq.rerank.score");
-            // Pages whose rows did not check out are re-read whole.
-            let mut retry = Vec::new();
-            for (slot, header, speculative, pieces) in plans {
-                let (page, start, end) = wave[slot];
-                let exact = &self.footer.pages[page as usize].exact;
+            for (slot, page) in wave.pages.iter().enumerate() {
+                let PageRead::Rows {
+                    header,
+                    speculative,
+                    rows,
+                    ..
+                } = &page.read
+                else {
+                    continue;
+                };
+                let base = wave.span_base[slot];
+                let exact = &self.footer.pages[page.page as usize].exact;
                 if let Some(header) = header {
-                    let raw = parts[header].as_ref() == raw_frame_header(exact.raw_len);
-                    self.raw_pages[page as usize]
+                    let raw = parts[base + header].as_ref() == raw_frame_header(exact.raw_len);
+                    self.raw_pages[page.page as usize]
                         .store(if raw { RAW_YES } else { RAW_NO }, AtomicOrdering::Relaxed);
                     if !raw {
                         retry.push(slot);
                         continue;
                     }
                 }
-                index.center(&self.footer, page as usize, &mut center);
-                let mut scored = Vec::with_capacity(end - start);
+                index.center(&self.footer, page.page as usize, &mut scratch.center);
+                let mut scored = Vec::with_capacity(page.end - page.start);
                 let mut consistent = true;
-                for (candidate, pieces) in candidates[start..end].iter().zip(&pieces) {
-                    row.clear();
+                for (candidate, pieces) in candidates[page.start..page.end].iter().zip(rows) {
+                    scratch.row.clear();
                     for &(span, offset, len) in pieces {
+                        let span = base + span;
                         match parts.get(span).and_then(|part| {
                             (part.len() as u64 == spans[span].end - spans[span].start)
                                 .then(|| part.get(offset..offset + len))
                                 .flatten()
                         }) {
-                            Some(bytes) => row.extend_from_slice(bytes),
+                            Some(bytes) => scratch.row.extend_from_slice(bytes),
                             None => consistent = false,
                         }
                     }
-                    if !consistent || row.len() != row_bytes {
+                    if !consistent || scratch.row.len() != row_bytes {
                         consistent = false;
                         break;
                     }
-                    let vector = super::f32_row(&row);
+                    let vector = super::f32_row(&scratch.row);
                     if !exact_row_matches_code(
                         self.metric,
                         &vector,
-                        &center,
+                        &scratch.center,
                         candidate.factors,
-                        &mut effective,
-                        &mut residual,
+                        &mut scratch.effective,
+                        &mut scratch.residual,
                     ) {
                         consistent = false;
                         break;
@@ -1820,8 +2401,8 @@ impl VectorV5Reader {
                     ));
                 }
                 if consistent {
-                    if speculative {
-                        self.raw_pages[page as usize].store(RAW_YES, AtomicOrdering::Relaxed);
+                    if *speculative {
+                        self.raw_pages[page.page as usize].store(RAW_YES, AtomicOrdering::Relaxed);
                     }
                     for (id, score, exact_quality) in scored {
                         exact_hits.insert(self.metric, id, score);
@@ -1831,39 +2412,44 @@ impl VectorV5Reader {
                     retry.push(slot);
                 }
             }
-            let mut whole_pages: Vec<(usize, Bytes)> = whole.into_iter().zip(whole_wires).collect();
-            if !retry.is_empty() {
-                let ranges = retry
-                    .iter()
-                    .map(|slot| self.footer.pages[wave[*slot].0 as usize].exact.range())
-                    .collect::<Result<Vec<_>, _>>()?;
-                let wires = self.source.read_ranges(&ranges).await?;
-                if wires.len() != ranges.len() {
-                    return Err(Error::invariant(
-                        "vector v5 range source returned wrong exact block count",
-                    ));
-                }
-                whole_pages.extend(retry.into_iter().zip(wires));
+        }
+        let mut whole_pages: Vec<(usize, Bytes)> =
+            wave.whole_slots.iter().copied().zip(whole_wires).collect();
+        if !retry.is_empty() {
+            let ranges = retry
+                .iter()
+                .map(|slot| {
+                    self.footer.pages[wave.pages[*slot].page as usize]
+                        .exact
+                        .range()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let wires = self.source.read_ranges(&ranges).await?;
+            if wires.len() != ranges.len() {
+                return Err(Error::invariant(
+                    "vector v5 range source returned wrong exact block count",
+                ));
             }
-            for (slot, wire) in whole_pages {
-                let (page, start, end) = wave[slot];
-                let page_ref = &self.footer.pages[page as usize];
-                let raw = super::decode_block(&wire, &page_ref.exact, "exact page")?;
-                if raw.len() != page_ref.row_count as usize * row_bytes {
-                    return Err(Error::invariant(
-                        "vector v5 exact page length disagrees with its directory",
-                    ));
-                }
-                for candidate in &candidates[start..end] {
-                    let offset = candidate.row as usize * row_bytes;
-                    let bytes = raw
-                        .get(offset..offset + row_bytes)
-                        .ok_or_else(|| Error::invariant("vector v5 exact row out of range"))?;
-                    let vector = super::f32_row(bytes);
-                    let score = metric_score(self.metric, &vector, query).0 as f32;
-                    exact_hits.insert(self.metric, id_of(slot, candidate.row)?, score);
-                    kth.offer(estimated_quality(self.metric, &vector, query));
-                }
+            whole_pages.extend(retry.into_iter().zip(wires));
+        }
+        for (slot, wire) in whole_pages {
+            let page = &wave.pages[slot];
+            let page_ref = &self.footer.pages[page.page as usize];
+            let raw = super::decode_block(&wire, &page_ref.exact, "exact page")?;
+            if raw.len() != page_ref.row_count as usize * row_bytes {
+                return Err(Error::invariant(
+                    "vector v5 exact page length disagrees with its directory",
+                ));
+            }
+            for candidate in &candidates[page.start..page.end] {
+                let offset = candidate.row as usize * row_bytes;
+                let bytes = raw
+                    .get(offset..offset + row_bytes)
+                    .ok_or_else(|| Error::invariant("vector v5 exact row out of range"))?;
+                let vector = super::f32_row(bytes);
+                let score = metric_score(self.metric, &vector, query).0 as f32;
+                exact_hits.insert(self.metric, id_of(slot, candidate.row)?, score);
+                kth.offer(estimated_quality(self.metric, &vector, query));
             }
         }
         Ok(())
@@ -1873,6 +2459,85 @@ impl VectorV5Reader {
 /// Blocks per `prime_blocks` call while prefetching the resident tier: one
 /// call covers a few 8 MiB spans, which bounds the bytes held at once.
 const PREFETCH_BLOCKS_PER_CALL: usize = 2048;
+
+/// Priming calls running at once, process-wide (3.6 c-v2): a round that
+/// finds none free reads its blocks the ordinary way, so priming never
+/// waits and never holds more than a few spans per call.
+static MEMBER_PRIME_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+impl VectorV5Reader {
+    /// Prime the code, id (and filter) blocks of `pages`, the pages one
+    /// round of a member search is about to score, into the source's range
+    /// cache with a few large span reads (3.6 c-v2, member-scan code tier
+    /// warming). Blocks already cached cost no request. Nothing is read when
+    /// the round is short, when the source does not cache, when the blocks
+    /// exceed the share of the cache the source allows
+    /// ([`VectorV5RangeSource::prime_budget_bytes`], half the RAM budget as
+    /// for the open-time warm-up), or when two other rounds are priming:
+    /// the round then reads its blocks per batch as before. Results never
+    /// depend on it: the batches read the same blocks either way.
+    async fn prime_member_round(
+        &self,
+        index: &RabitqIndex,
+        pages: &[u32],
+        filtered: bool,
+    ) -> Result<(), Error> {
+        if pages.len() < crate::search_tiers::MEMBER_PRIME_MIN_PAGES
+            || !crate::search_tiers::member_prime_enabled()
+        {
+            return Ok(());
+        }
+        let budget = self.source.prime_budget_bytes();
+        if budget == 0 {
+            return Ok(());
+        }
+        let mut blocks: Vec<Range<u64>> = Vec::with_capacity(pages.len() * 3);
+        for &page in pages {
+            let Some(entry) = index.directory.pages.get(page as usize) else {
+                return Err(Error::invariant("vector v5 rabitq page out of range"));
+            };
+            blocks.push(entry.codes.range());
+            blocks.push(entry.ids.range());
+            if filtered && entry.filters.len > 0 {
+                blocks.push(entry.filters.range());
+            }
+        }
+        let total: u64 = blocks.iter().map(|block| block.end - block.start).sum();
+        if total > budget {
+            crate::search_tiers::record_member_prime_over_budget();
+            return Ok(());
+        }
+        let Ok(_permit) = MEMBER_PRIME_PERMITS.try_acquire() else {
+            return Ok(());
+        };
+        blocks.sort_by_key(|block| block.start);
+        blocks.dedup();
+        let mut start = 0usize;
+        while start < blocks.len() {
+            crate::cancel::check()?;
+            let mut end = start;
+            let mut bytes = 0u64;
+            while end < blocks.len()
+                && (end == start
+                    || bytes + (blocks[end].end - blocks[end].start)
+                        <= crate::search_tiers::MEMBER_PRIME_CALL_BYTES)
+            {
+                bytes += blocks[end].end - blocks[end].start;
+                end += 1;
+            }
+            let primed = self.source.prime_blocks(&blocks[start..end]).await?;
+            if primed.len() != end - start {
+                return Err(Error::invariant(
+                    "vector v5 range source returned wrong primed block count",
+                ));
+            }
+            drop(primed);
+            start = end;
+        }
+        crate::search_tiers::record_member_prime(total);
+        Ok(())
+    }
+}
 
 /// Outcome of [`VectorV5Reader::prefetch_resident_codes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1966,6 +2631,7 @@ mod kernel_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use rand::{Rng, SeedableRng};
@@ -2406,6 +3072,7 @@ mod tests {
                 nprobe: 4,
                 max_nprobe: 64,
                 rerank_factor: 8,
+                ..VectorV5SearchOptions::default()
             };
             for (index, (_, query)) in members.iter().enumerate().step_by(97) {
                 let a = old_reader
@@ -2431,6 +3098,7 @@ mod tests {
             nprobe: pages,
             max_nprobe: pages,
             rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
         };
         let (mut rabitq, mut int8, mut reranked) = (0usize, 0usize, 0usize);
         let mut queries = 0usize;
@@ -2610,6 +3278,7 @@ mod tests {
             nprobe: 2,
             max_nprobe: reader.page_count(),
             rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
         };
         for (ordinal, (_, query)) in members.iter().enumerate().step_by(101) {
             let fast = reader
@@ -2678,6 +3347,7 @@ mod tests {
             nprobe: pages,
             max_nprobe: pages,
             rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
         };
         assert!(reader
             .search_filter_groups(query, 5, all, &[])
@@ -2788,6 +3458,823 @@ mod tests {
         );
     }
 
+    /// A source that counts every range it is asked for.
+    #[derive(Debug)]
+    struct CountingSource(Bytes, std::sync::atomic::AtomicU64);
+
+    #[async_trait::async_trait]
+    impl VectorV5RangeSource for CountingSource {
+        async fn read_range(&self, range: Range<u64>) -> Result<Bytes, Error> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.0.slice(range.start as usize..range.end as usize))
+        }
+    }
+
+    impl CountingSource {
+        fn reads(&self) -> u64 {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// A search whose query is already past its deadline, or cancelled,
+    /// returns the interrupt before reading anything: on the RaBitQ path,
+    /// the int8 path, the member scan and the exact base scan.
+    #[tokio::test]
+    async fn an_expired_or_cancelled_search_reads_nothing() {
+        let members = clustered(2_000, 64, 8, 31);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let source = Arc::new(CountingSource(body.clone(), Default::default()));
+        let reader = VectorV5Reader::open(source.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        assert!(reader.has_rabitq());
+        let options = VectorV5SearchOptions {
+            nprobe: 4,
+            max_nprobe: 32,
+            rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
+        };
+        let query = members[5].1.clone();
+        let every = |_: &[u8; 16]| true;
+        let opened = source.reads();
+        async fn guarded(
+            interrupt: &str,
+            future: impl std::future::Future<Output = Result<(), Error>>,
+        ) -> Result<(), Error> {
+            match interrupt {
+                "deadline" => {
+                    crate::cancel::with_deadline(Some(std::time::Instant::now()), future).await
+                }
+                _ => {
+                    let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    crate::cancel::with_cancel_flag(flag, future).await
+                }
+            }
+        }
+        for interrupt in ["deadline", "cancel"] {
+            let expected = |result: &Result<(), Error>| match interrupt {
+                "deadline" => matches!(result, Err(Error::Timeout)),
+                _ => matches!(result, Err(Error::Cancelled)),
+            };
+            let rabitq = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_filter_groups(&query, 10, options, &[])
+                        .await
+                        .map(|_| ())
+                }),
+            )
+            .await;
+            assert!(expected(&rabitq), "{interrupt}: {rabitq:?}");
+            let int8 = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_filter_groups_int8(&query, 10, options, &[])
+                        .await
+                        .map(|_| ())
+                }),
+            )
+            .await;
+            assert!(expected(&int8), "{interrupt}: {int8:?}");
+            let members_scan = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_members(&query, 10, 8, &every)
+                        .await
+                        .map(|_| ())
+                }),
+            )
+            .await;
+            assert!(expected(&members_scan), "{interrupt}: {members_scan:?}");
+            let exact = guarded(
+                interrupt,
+                Box::pin(async {
+                    reader
+                        .search_exact_filter_groups(&query, 10, &[])
+                        .await
+                        .map(|_| ())
+                }),
+            )
+            .await;
+            assert!(expected(&exact), "{interrupt}: {exact:?}");
+        }
+        assert_eq!(source.reads(), opened, "no range was read");
+        // Unguarded the same searches read and answer.
+        let hits = reader
+            .search_filter_groups(&query, 10, options, &[])
+            .await
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 10);
+        assert!(source.reads() > opened);
+    }
+
+    /// A deadline that passes while a search is running stops it at its
+    /// next batch or re-rank wave, not after the whole probe.
+    #[tokio::test]
+    async fn a_deadline_that_passes_mid_search_stops_it() {
+        #[derive(Debug)]
+        struct SlowSource(Bytes);
+        #[async_trait::async_trait]
+        impl VectorV5RangeSource for SlowSource {
+            async fn read_range(&self, range: Range<u64>) -> Result<Bytes, Error> {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                Ok(self.0.slice(range.start as usize..range.end as usize))
+            }
+        }
+        let members = clustered(3_000, 64, 12, 37);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = VectorV5Reader::open(Arc::new(SlowSource(body.clone())), body.len() as u64)
+            .await
+            .unwrap();
+        let pages = reader.page_count();
+        let options = VectorV5SearchOptions {
+            nprobe: pages,
+            max_nprobe: pages,
+            rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
+        };
+        // One page per batch and per wave: every page read is its own step.
+        PLANNING_BUDGET.with(|cell| cell.set(Some(0)));
+        let unguarded = std::time::Instant::now();
+        reader
+            .search_filter_groups(&members[1].1, 200, options, &[])
+            .await
+            .unwrap();
+        let full = unguarded.elapsed();
+        let started = std::time::Instant::now();
+        let deadline = started + full / 4;
+        let result = crate::cancel::with_deadline(
+            Some(deadline),
+            reader.search_filter_groups(&members[1].1, 200, options, &[]),
+        )
+        .await;
+        PLANNING_BUDGET.with(|cell| cell.set(None));
+        assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+        assert!(
+            started.elapsed() < full / 2,
+            "stopped after {:?} of a {full:?} search",
+            started.elapsed()
+        );
+    }
+
+    fn row_of(id: &[u8; 16]) -> u32 {
+        u32::from_be_bytes(id[12..].try_into().unwrap())
+    }
+
+    /// Exact top-`k` (ids and scores, best first) of the admitted rows.
+    async fn exact_top(
+        reader: &VectorV5Reader,
+        query: &[f32],
+        k: usize,
+        admit: impl Fn(&[u8; 16]) -> bool,
+    ) -> Vec<([u8; 16], f32)> {
+        let all = reader
+            .search_exact_filter_groups(query, reader.point_count() as usize, &[])
+            .await
+            .unwrap()
+            .hits;
+        all.into_iter()
+            .filter(|(id, _)| admit(id))
+            .take(k)
+            .collect()
+    }
+
+    fn all_pages(reader: &VectorV5Reader, rerank_factor: usize) -> VectorV5SearchOptions {
+        VectorV5SearchOptions {
+            nprobe: reader.page_count(),
+            max_nprobe: reader.page_count(),
+            rerank_factor,
+            ..VectorV5SearchOptions::default()
+        }
+    }
+
+    /// Iterative bound-pruned waves find what 3.5.4's two waves found, at
+    /// every `k` (small `k` keeps its first wave; a large one re-ranks a
+    /// small multiple of `k`, not `8k`). Identical for `k <= 128`; above,
+    /// a later wave prunes with a tighter `k`-th score, so a row whose code
+    /// bound failed (the bound holds with high probability, not always) can
+    /// be pruned where the two-wave pass happened to read it: measured
+    /// against the exact top-`k`, recall stays within half a percent of the
+    /// two-wave pass and at least 0.99, for far fewer rows.
+    #[tokio::test]
+    async fn rerank_waves_match_the_two_wave_rerank_at_every_k() {
+        let members = clustered(12_000, 32, 24, 41);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let options = all_pages(&reader, 8);
+        for k in [1usize, 10, 129, 1000, 5000] {
+            for (_, query) in members.iter().step_by(2_999).take(3) {
+                let run = |waves: bool| {
+                    let reader = &reader;
+                    async move {
+                        super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(Some(waves)));
+                        let result = reader
+                            .search_filter_groups(query, k, options, &[])
+                            .await
+                            .unwrap();
+                        super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(None));
+                        result
+                    }
+                };
+                let old = run(false).await;
+                let new = run(true).await;
+                assert_eq!(new.hits.len(), k.min(members.len()), "k={k}");
+                assert!(new.hits.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+                if k <= RERANK_SMALL_K {
+                    assert_eq!(new.hits, old.hits, "k={k}");
+                    continue;
+                }
+                assert!(
+                    new.reranked_rows <= old.reranked_rows,
+                    "k={k}: waves re-ranked {} rows, two waves {}",
+                    new.reranked_rows,
+                    old.reranked_rows
+                );
+                let truth: HashSet<[u8; 16]> = exact_top(&reader, query, k, |_| true)
+                    .await
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let recall = |hits: &[([u8; 16], f32)]| {
+                    hits.iter().filter(|(id, _)| truth.contains(id)).count() as f64 / k as f64
+                };
+                let (old_recall, new_recall) = (recall(&old.hits), recall(&new.hits));
+                assert!(
+                    new_recall >= 0.99 && new_recall + 0.005 >= old_recall,
+                    "k={k}: recall {new_recall} with waves, {old_recall} with two waves \
+                     ({} vs {} rows)",
+                    new.reranked_rows,
+                    old.reranked_rows
+                );
+                // Every hit carries its exact score.
+                let scores: std::collections::HashMap<[u8; 16], f32> =
+                    exact_top(&reader, query, members.len(), |_| true)
+                        .await
+                        .into_iter()
+                        .collect();
+                for (id, score) in &new.hits {
+                    assert!((scores[id] - score).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    /// A budget too small for the bound set still returns `k` hits, sorted,
+    /// each with its exact score, and re-ranks no more rows than allowed.
+    #[tokio::test]
+    async fn a_cut_rerank_still_returns_k_sorted_exact_hits() {
+        let members = clustered(6_000, 32, 12, 43);
+        let body = build(
+            VectorMetric::Dot,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let options = all_pages(&reader, 8);
+        let k = 200;
+        let query = &members[17].1;
+        RERANK_BUDGET.with(|cell| cell.set(Some(k + 10)));
+        let result = reader
+            .search_filter_groups(query, k, options, &[])
+            .await
+            .unwrap();
+        RERANK_BUDGET.with(|cell| cell.set(None));
+        assert_eq!(result.hits.len(), k);
+        assert!(result.reranked_rows <= k + 10, "{}", result.reranked_rows);
+        assert!(result.hits.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+        let truth = exact_top(&reader, query, members.len(), |_| true).await;
+        for (id, score) in &result.hits {
+            let (_, exact) = truth.iter().find(|(other, _)| other == id).unwrap();
+            assert!((score - exact).abs() < 1e-5);
+        }
+    }
+
+    /// The member scan is the exact top-`k` of its members even when its
+    /// bound set exceeds the wave budget: members that are near-duplicates
+    /// of one point (estimate errors far above their score gaps) are all
+    /// re-ranked, as the two-wave pass re-ranks them, never cut.
+    #[tokio::test]
+    async fn a_member_scan_is_never_cut_by_the_wave_budget() {
+        let mut rng = ChaCha8Rng::seed_from_u64(59);
+        let dim = 32;
+        let centre = normalized(gaussian(&mut rng, dim));
+        let rows: Vec<([u8; 16], Vec<f32>)> = (0..3_000u32)
+            .map(|ordinal| {
+                let noise = gaussian(&mut rng, dim);
+                let vector = centre
+                    .iter()
+                    .zip(noise)
+                    .map(|(c, n)| c + n * 0.05)
+                    .collect();
+                (id(ordinal), normalized(vector))
+            })
+            .collect();
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let member = |id: &[u8; 16]| row_of(id).is_multiple_of(2);
+        let k = 10;
+        for (_, query) in rows.iter().step_by(701) {
+            let truth = exact_top(&reader, query, k, member).await;
+            let run = |waves: bool| {
+                let reader = &reader;
+                async move {
+                    super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(Some(waves)));
+                    RERANK_BUDGET.with(|cell| cell.set(Some(k + 4)));
+                    let result = reader
+                        .search_members(query, k, 8, &member)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    RERANK_BUDGET.with(|cell| cell.set(None));
+                    super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(None));
+                    result
+                }
+            };
+            let waves = run(true).await;
+            let two_waves = run(false).await;
+            assert!(
+                waves.reranked_rows > k + 4,
+                "the bound set is wider than the budget: {}",
+                waves.reranked_rows
+            );
+            let ids = |hits: &[([u8; 16], f32)]| hits.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            assert_eq!(ids(&waves.hits), ids(&two_waves.hits));
+            assert_eq!(waves.hits.len(), truth.len());
+            for ((_, got), (_, want)) in waves.hits.iter().zip(&truth) {
+                assert!((got - want).abs() < 1e-6, "{got} vs exact {want}");
+            }
+        }
+    }
+
+    /// The int8 path's exact pool is `k * rerank_factor` for small `k` and a
+    /// bounded margin for a large one; disabled it is 3.5.4's.
+    #[test]
+    fn the_int8_rerank_pool_is_sized_by_k() {
+        use super::super::int8_rerank_pool;
+        assert_eq!(int8_rerank_pool(10, 8, true), 80);
+        assert_eq!(int8_rerank_pool(64, 8, true), 512);
+        assert_eq!(int8_rerank_pool(100, 8, true), 548);
+        assert_eq!(int8_rerank_pool(1000, 8, true), 2000);
+        assert_eq!(int8_rerank_pool(5000, 8, true), 10_000);
+        assert_eq!(int8_rerank_pool(5000, 8, false), 40_000);
+        assert_eq!(int8_rerank_pool(7, 1, true), 7);
+    }
+
+    /// A member probe told to read every page is the exact top-`k` of the
+    /// members, at any member density.
+    #[tokio::test]
+    async fn member_probe_matches_exact_when_exhaustive() {
+        let rows = clustered(4_000, 48, 16, 47);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        for permille in [1u32, 10, 80, 500] {
+            let member =
+                move |id: &[u8; 16]| (row_of(id).wrapping_mul(2_654_435_761) % 1000) < permille;
+            for (_, query) in rows.iter().step_by(797) {
+                let truth = exact_top(&reader, query, 10, member).await;
+                let probed = reader
+                    .search_members_probed(query, 10, all_pages(&reader, 8), &[], &member)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(probed.probed_pages, reader.page_count());
+                let ids: Vec<_> = probed.hits.iter().map(|(id, _)| *id).collect();
+                let want: Vec<_> = truth.iter().map(|(id, _)| *id).collect();
+                assert_eq!(ids, want, "{permille} permille");
+                for ((_, a), (_, b)) in probed.hits.iter().zip(&truth) {
+                    assert!((a - b).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    /// A partial member probe widens past its first pages until it holds a
+    /// full re-rank pool of members, so members far from the query (one
+    /// remote cluster, the anti-correlated case) are still found, and
+    /// members spread like the corpus are found from the nearest pages.
+    /// It claims completeness only when it ended on every page.
+    #[tokio::test]
+    async fn member_probe_partial_recall_correlated_and_anticorrelated() {
+        let dim = 48;
+        let clusters = 16;
+        let rows = clustered(8_000, dim, clusters, 53);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let pages = reader.page_count();
+        let options = VectorV5SearchOptions {
+            nprobe: (pages / 16).max(1),
+            max_nprobe: pages,
+            rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
+        };
+        // Spread: one row in eight. Remote: the rows nearest one far query.
+        let spread = |id: &[u8; 16]| row_of(id) % 8 == 3;
+        let far = rows[4_001].1.clone();
+        let remote_truth = exact_top(&reader, &far, 400, |_| true).await;
+        let remote: HashSet<[u8; 16]> = remote_truth.iter().map(|(id, _)| *id).collect();
+        let in_remote = |id: &[u8; 16]| remote.contains(id);
+        let mut found = [0usize; 2];
+        let mut wanted = [0usize; 2];
+        let mut widened = false;
+        for (_, query) in rows.iter().step_by(613) {
+            for (set, (name, admit)) in [
+                (
+                    "spread",
+                    &spread as &(dyn Fn(&[u8; 16]) -> bool + Send + Sync),
+                ),
+                ("remote", &in_remote),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let truth = exact_top(&reader, query, 10, admit).await;
+                let result = reader
+                    .search_members_probed(query, 10, options, &[], admit)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(result.hits.iter().all(|(id, _)| admit(id)), "{name}");
+                assert!(result.probed_pages >= options.nprobe);
+                widened |= result.probed_pages > options.nprobe;
+                if result.probed_pages < pages {
+                    assert!(
+                        result.eligible_rows_seen >= 80,
+                        "{name}: widened too little"
+                    );
+                }
+                let ids: HashSet<[u8; 16]> = truth.iter().map(|(id, _)| *id).collect();
+                found[set] += result
+                    .hits
+                    .iter()
+                    .filter(|(id, _)| ids.contains(id))
+                    .count();
+                wanted[set] += truth.len();
+            }
+        }
+        assert!(widened, "a sparse member set widens the probe");
+        for (set, name) in ["spread", "remote"].into_iter().enumerate() {
+            let recall = found[set] as f64 / wanted[set] as f64;
+            assert!(recall >= 0.98, "{name} member probe recall {recall}");
+        }
+    }
+
+    /// A dense member probe (the default) searches a selective member set
+    /// as densely as an unfiltered probe searches the corpus: it sees at
+    /// least as many members as the unfiltered first probe covers rows (or
+    /// ends on every page), and finds at least what the rc1 stop rule found.
+    #[tokio::test]
+    async fn dense_member_probe_sees_an_unfiltered_width_of_members() {
+        let rows = clustered(8_000, 48, 16, 61);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let pages = reader.page_count();
+        let options = VectorV5SearchOptions {
+            nprobe: (pages / 16).max(1),
+            max_nprobe: pages,
+            rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
+        };
+        // One row in twenty: a selective, spread filter.
+        let member = |id: &[u8; 16]| row_of(id) % 20 == 7;
+        let (mut dense_found, mut rc1_found, mut wanted) = (0usize, 0usize, 0usize);
+        for (_, query) in rows.iter().step_by(397) {
+            let truth: HashSet<[u8; 16]> = exact_top(&reader, query, 10, member)
+                .await
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let run = |dense: bool| {
+                let reader = &reader;
+                async move {
+                    super::super::MEMBER_PROBE_DENSE_OVERRIDE.with(|cell| cell.set(Some(dense)));
+                    let result = reader
+                        .search_members_probed(query, 10, options, &[], &member)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    super::super::MEMBER_PROBE_DENSE_OVERRIDE.with(|cell| cell.set(None));
+                    result
+                }
+            };
+            let dense = run(true).await;
+            let rc1 = run(false).await;
+            let first_rows = reader.probed_rows(
+                &reader.rank_leaf_pages(query).unwrap(),
+                reader.probe_extent(&reader.rank_leaf_pages(query).unwrap(), options.nprobe, 0),
+            );
+            assert!(
+                dense.probed_pages == pages || dense.eligible_rows_seen >= first_rows,
+                "{} members seen, {first_rows} wanted",
+                dense.eligible_rows_seen
+            );
+            assert!(dense.eligible_rows_seen >= rc1.eligible_rows_seen);
+            let count =
+                |hits: &[([u8; 16], f32)]| hits.iter().filter(|(id, _)| truth.contains(id)).count();
+            dense_found += count(&dense.hits);
+            rc1_found += count(&rc1.hits);
+            wanted += truth.len();
+        }
+        assert!(dense_found >= rc1_found, "{dense_found} vs {rc1_found}");
+        assert_eq!(dense_found, wanted, "dense member probe recall");
+    }
+
+    /// Native groups and a member predicate apply together: the result is
+    /// the exact top-`k` of their intersection.
+    #[tokio::test]
+    async fn member_probe_with_native_groups_and_members() {
+        let rows = clustered(3_000, 32, 8, 59);
+        let (odd, even): (Vec<u32>, Vec<u32>) = (0..rows.len() as u32).partition(|o| o % 2 == 1);
+        let mut postings = VectorFilterPostings::new();
+        postings.insert(
+            "flag".to_string(),
+            BTreeMap::from([
+                ("b:1".to_string(), VectorFilterPosting::Sparse(odd)),
+                ("b:0".to_string(), VectorFilterPosting::Sparse(even)),
+            ]),
+        );
+        let body = build(VectorMetric::Cosine, &rows, true, postings);
+        let reader = open(&body).await;
+        let groups = vec![("flag".to_string(), vec![Value::Bool(true)])];
+        assert!(reader.supports_filter_groups(&groups));
+        assert!(!reader.supports_filter_groups(&[("other".to_string(), vec![Value::Bool(true)])]));
+        assert!(!reader.supports_filter_groups(&[("flag".to_string(), vec![Value::I64(1)])]));
+        let member = |id: &[u8; 16]| row_of(id).is_multiple_of(3);
+        for (_, query) in rows.iter().step_by(541) {
+            // Odd rows of the flag; ordinals equal row numbers here.
+            let truth = exact_top(&reader, query, 10, |id| member(id) && row_of(id) % 2 == 1).await;
+            for result in [
+                reader
+                    .search_members_probed(query, 10, all_pages(&reader, 8), &groups, &member)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                reader
+                    .search_members_grouped(query, 10, 8, &groups, &member)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            ] {
+                assert_eq!(result.applied_filter_groups, 1);
+                let ids: Vec<_> = result.hits.iter().map(|(id, _)| *id).collect();
+                let want: Vec<_> = truth.iter().map(|(id, _)| *id).collect();
+                assert_eq!(ids, want);
+            }
+        }
+    }
+
+    /// The probe covers at least `min_probe_rows` rows however small the
+    /// leaves are, and covers more rows as that grows; filtered widening
+    /// may reach `max_probe_rows`.
+    #[tokio::test]
+    async fn probe_rows_are_monotone_and_cover_small_leaves() {
+        let rows = clustered(6_000, 16, 12, 61);
+        let small_leaves = build_body_v5_with_filter_postings(
+            &descriptor(VectorMetric::Cosine, 16),
+            rows.clone(),
+            VectorFilterPostings::new(),
+            VectorV5BuildOptions {
+                target_rows_per_page: 8,
+                branch_factor: 4,
+                compression_level: 1,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+        let reader = open(&small_leaves).await;
+        assert!(reader.page_count() >= 600);
+        let query = &rows[11].1;
+        let mut last = 0usize;
+        for min_rows in [0usize, 64, 512, 2_048, 4_096, 6_000] {
+            let options = VectorV5SearchOptions {
+                nprobe: 4,
+                max_nprobe: 4,
+                rerank_factor: 8,
+                min_probe_rows: min_rows,
+                max_probe_rows: min_rows,
+                step_rows: 0,
+            };
+            let result = reader
+                .search_filter_groups(query, 10, options, &[])
+                .await
+                .unwrap();
+            assert!(result.eligible_rows_seen >= min_rows.min(rows.len()));
+            assert!(result.eligible_rows_seen >= last, "probed rows only grow");
+            last = result.eligible_rows_seen;
+            let int8 = reader
+                .search_filter_groups_int8(query, 10, options, &[])
+                .await
+                .unwrap();
+            assert_eq!(int8.eligible_rows_seen, result.eligible_rows_seen);
+        }
+        // The row budget finds what a page budget of tiny leaves misses.
+        let page_only = VectorV5SearchOptions {
+            nprobe: 8,
+            max_nprobe: 8,
+            rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
+        };
+        let by_rows = VectorV5SearchOptions {
+            min_probe_rows: 2_048,
+            max_probe_rows: 2_048,
+            ..page_only
+        };
+        let (mut pages_found, mut rows_found, mut wanted) = (0usize, 0usize, 0usize);
+        for (_, query) in rows.iter().step_by(397) {
+            let truth: HashSet<[u8; 16]> = exact_top(&reader, query, 10, |_| true)
+                .await
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let count = |hits: Vec<([u8; 16], f32)>| {
+                hits.iter().filter(|(id, _)| truth.contains(id)).count()
+            };
+            pages_found += count(
+                reader
+                    .search_filter_groups(query, 10, page_only, &[])
+                    .await
+                    .unwrap()
+                    .hits,
+            );
+            rows_found += count(
+                reader
+                    .search_filter_groups(query, 10, by_rows, &[])
+                    .await
+                    .unwrap()
+                    .hits,
+            );
+            wanted += 10;
+        }
+        assert!(
+            rows_found >= pages_found,
+            "rows {rows_found} vs pages {pages_found}"
+        );
+        assert!(rows_found as f64 / wanted as f64 >= 0.9);
+    }
+
+    /// The engine policy widens the row budget with `ef` over its whole
+    /// range (3.5.4's page budget sat on its floor up to `ef = 512`).
+    #[tokio::test]
+    async fn the_engine_ef_dial_widens_the_probe() {
+        let rows = clustered(40_000, 8, 32, 67);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        // Off by default: the page budget alone (3.5.5).
+        assert_eq!(
+            VectorV5SearchOptions::engine(&reader, 400).min_probe_rows,
+            0
+        );
+        super::super::PROBE_ROWS_OVERRIDE.with(|cell| cell.set(Some(true)));
+        let at = |ef| VectorV5SearchOptions::engine(&reader, ef);
+        assert_eq!(at(64).nprobe, at(400).nprobe.min(at(64).nprobe));
+        assert!(at(400).min_probe_rows > at(64).min_probe_rows);
+        let mut last = 0;
+        for ef in [16usize, 64, 65, 128, 400, 512, 2_000] {
+            let options = at(ef);
+            assert!(options.min_probe_rows >= last);
+            assert!(options.max_probe_rows >= options.min_probe_rows);
+            assert!(options.min_probe_rows <= rows.len());
+            last = options.min_probe_rows;
+        }
+        let narrow = reader
+            .search_filter_groups(&rows[3].1, 10, at(64), &[])
+            .await
+            .unwrap();
+        let wide = reader
+            .search_filter_groups(&rows[3].1, 10, at(400), &[])
+            .await
+            .unwrap();
+        assert!(wide.eligible_rows_seen > narrow.eligible_rows_seen);
+        super::super::PROBE_ROWS_OVERRIDE.with(|cell| cell.set(None));
+    }
+
+    /// Adaptive termination: off (`step_rows = 0`) it is the fixed probe;
+    /// on, it never probes less, never past `max_probe_rows`, keeps the
+    /// results independent of the I/O batch size, and helps a query whose
+    /// neighbours are spread over many leaves (the corpus mean direction).
+    #[tokio::test]
+    async fn adaptive_probe_extends_only_while_leaves_contribute() {
+        let rows = clustered(20_000, 32, 40, 71);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let fixed = VectorV5SearchOptions {
+            nprobe: 4,
+            max_nprobe: 4,
+            rerank_factor: 8,
+            min_probe_rows: 1_024,
+            max_probe_rows: 12_000,
+            step_rows: 0,
+        };
+        let adaptive = VectorV5SearchOptions {
+            step_rows: 1_024,
+            ..fixed
+        };
+        // The mean direction: an out-of-distribution query for clusters.
+        let mut mean = vec![0f32; 32];
+        for (_, row) in &rows {
+            for (sum, value) in mean.iter_mut().zip(row) {
+                *sum += value;
+            }
+        }
+        let mut queries = vec![mean];
+        queries.extend(rows.iter().step_by(4_999).map(|(_, row)| row.clone()));
+        let (mut fixed_found, mut adaptive_found, mut wanted) = (0usize, 0usize, 0usize);
+        for query in &queries {
+            let truth: HashSet<[u8; 16]> = exact_top(&reader, query, 20, |_| true)
+                .await
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let a = reader
+                .search_filter_groups(query, 20, fixed, &[])
+                .await
+                .unwrap();
+            let b = reader
+                .search_filter_groups(query, 20, adaptive, &[])
+                .await
+                .unwrap();
+            assert!(b.eligible_rows_seen >= a.eligible_rows_seen);
+            let widest = reader.probe_extent(
+                &reader.rank_leaf_pages(query).unwrap(),
+                0,
+                adaptive.max_probe_rows,
+            );
+            assert!(b.probed_pages <= widest.max(a.probed_pages));
+            for share in [Some(0), None] {
+                PLANNING_BUDGET.with(|cell| cell.set(share));
+                let again = reader
+                    .search_filter_groups(query, 20, adaptive, &[])
+                    .await
+                    .unwrap();
+                PLANNING_BUDGET.with(|cell| cell.set(None));
+                assert_eq!(again.hits, b.hits);
+                assert_eq!(again.probed_pages, b.probed_pages);
+            }
+            let count =
+                |hits: &[([u8; 16], f32)]| hits.iter().filter(|(id, _)| truth.contains(id)).count();
+            fixed_found += count(&a.hits);
+            adaptive_found += count(&b.hits);
+            wanted += truth.len();
+        }
+        assert!(
+            adaptive_found >= fixed_found,
+            "{adaptive_found} < {fixed_found}"
+        );
+        assert!(adaptive_found as f64 / wanted as f64 >= 0.95);
+        assert_eq!(super::super::adaptive_step_need(10), 1);
+        assert_eq!(super::super::adaptive_step_need(5_000), 50);
+    }
+
     #[tokio::test]
     async fn zero_cosine_query_and_single_row_bases_work() {
         let members = vec![(id(1), vec![0.5f32, -0.25, 1.0])];
@@ -2883,6 +4370,7 @@ mod tests {
             nprobe: (pages / 3).max(1),
             max_nprobe: pages,
             rerank_factor: 4,
+            ..VectorV5SearchOptions::default()
         };
         for (_, query) in members.iter().step_by(97) {
             let mut seen = Vec::new();
@@ -2903,5 +4391,316 @@ mod tests {
             assert_eq!(seen[0], seen[2]);
             assert_eq!(seen[0].0.len(), 10);
         }
+    }
+
+    /// A source with a block cache (3.6 c-v2 tests): `prime_blocks` is one
+    /// request per call and keeps every block; `read_blocks` serves cached
+    /// blocks free and counts one request per missing block; `read_small`
+    /// and `read_ranges` (the re-rank's row and page reads) count one read
+    /// round per call.
+    #[derive(Debug)]
+    struct BlockCacheSource {
+        body: Bytes,
+        budget: u64,
+        cache: std::sync::Mutex<std::collections::HashMap<(u64, u64), Bytes>>,
+        block_requests: std::sync::atomic::AtomicU64,
+        prime_requests: std::sync::atomic::AtomicU64,
+        small_rounds: std::sync::atomic::AtomicU64,
+    }
+
+    impl BlockCacheSource {
+        fn new(body: Bytes, budget: u64) -> Self {
+            Self {
+                body,
+                budget,
+                cache: Default::default(),
+                block_requests: Default::default(),
+                prime_requests: Default::default(),
+                small_rounds: Default::default(),
+            }
+        }
+
+        fn slice(&self, range: &Range<u64>) -> Bytes {
+            self.body.slice(range.start as usize..range.end as usize)
+        }
+
+        fn clear(&self) {
+            self.cache.lock().unwrap().clear();
+            for counter in [
+                &self.block_requests,
+                &self.prime_requests,
+                &self.small_rounds,
+            ] {
+                counter.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        fn counts(&self) -> (u64, u64, u64) {
+            use std::sync::atomic::Ordering::Relaxed;
+            (
+                self.block_requests.load(Relaxed),
+                self.prime_requests.load(Relaxed),
+                self.small_rounds.load(Relaxed),
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorV5RangeSource for BlockCacheSource {
+        async fn read_range(&self, range: Range<u64>) -> Result<Bytes, Error> {
+            Ok(self.slice(&range))
+        }
+
+        async fn read_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            let cache = self.cache.lock().unwrap();
+            Ok(ranges
+                .iter()
+                .map(|range| match cache.get(&(range.start, range.end)) {
+                    Some(block) => block.clone(),
+                    None => {
+                        self.block_requests
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.slice(range)
+                    }
+                })
+                .collect())
+        }
+
+        async fn read_small(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            self.small_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ranges.iter().map(|range| self.slice(range)).collect())
+        }
+
+        async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            self.small_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ranges.iter().map(|range| self.slice(range)).collect())
+        }
+
+        async fn prime_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, Error> {
+            self.prime_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut cache = self.cache.lock().unwrap();
+            Ok(ranges
+                .iter()
+                .map(|range| {
+                    let block = self.slice(range);
+                    cache.insert((range.start, range.end), block.clone());
+                    block
+                })
+                .collect())
+        }
+
+        fn prime_budget_bytes(&self) -> u64 {
+            self.budget
+        }
+    }
+
+    /// 3.6 c-v2 (G): a member scan over a caching source primes each wide
+    /// round's code and id blocks with span reads instead of one request
+    /// per block, with the same hits; with the switch off, a source that
+    /// does not cache, or blocks over the budget, it reads as before.
+    #[tokio::test]
+    async fn member_scan_priming_saves_block_requests_with_identical_hits() {
+        let members = clustered(12_000, 32, 24, 47);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let source = Arc::new(BlockCacheSource::new(body.clone(), u64::MAX));
+        let reader = VectorV5Reader::open(source.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        assert!(reader.has_rabitq());
+        assert!(reader.page_count() >= 2 * crate::search_tiers::MEMBER_PRIME_MIN_PAGES);
+        // Every fourth row is a member: every page holds some.
+        let admitted: HashSet<[u8; 16]> = members.iter().step_by(4).map(|(id, _)| *id).collect();
+        let admit = |id: &[u8; 16]| admitted.contains(id);
+        for (_, query) in members.iter().step_by(3_001).take(3) {
+            for k in [1usize, 10, 100] {
+                let run = |prime: bool| {
+                    let (reader, source) = (&reader, &source);
+                    async move {
+                        source.clear();
+                        crate::search_tiers::set_member_prime_for_tests(Some(prime));
+                        let before = crate::search_tiers::thread_counts().0;
+                        let result = reader
+                            .search_members(query, k, 8, &admit)
+                            .await
+                            .unwrap()
+                            .expect("rabitq section");
+                        let rounds = crate::search_tiers::thread_counts().0 - before;
+                        crate::search_tiers::set_member_prime_for_tests(None);
+                        (result, source.counts(), rounds)
+                    }
+                };
+                let (plain, (plain_blocks, plain_primes, _), plain_rounds) = run(false).await;
+                let (primed, (primed_blocks, primed_primes, _), rounds) = run(true).await;
+                assert_eq!(primed.hits, plain.hits, "k={k}");
+                assert_eq!(primed.reranked_rows, plain.reranked_rows, "k={k}");
+                assert_eq!(primed.probed_pages, plain.probed_pages, "k={k}");
+                assert_eq!((plain_primes, plain_rounds), (0, 0));
+                assert!(rounds >= 1, "k={k}: a full member scan is one wide round");
+                assert_eq!(primed_blocks, 0, "k={k}: every block was primed");
+                assert!(
+                    primed_primes * 16 <= plain_blocks,
+                    "k={k}: {primed_primes} priming requests vs {plain_blocks} block requests"
+                );
+                let truth = exact_top(&reader, query, k, admit).await;
+                assert_eq!(
+                    primed.hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    truth.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    "k={k}: the member scan stays exact"
+                );
+            }
+        }
+
+        // A budget below the round's blocks: no priming, counted.
+        let tight = Arc::new(BlockCacheSource::new(body.clone(), 1024));
+        let reader = VectorV5Reader::open(tight.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        let over_before = crate::search_tiers::counters().member_prime_over_budget;
+        let query = &members[11].1;
+        // Priming is off by default since 3.6 gatefix2: switch it on.
+        crate::search_tiers::set_member_prime_for_tests(Some(true));
+        let result = reader
+            .search_members(query, 10, 8, &admit)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::search_tiers::set_member_prime_for_tests(None);
+        let (blocks, primes, _) = tight.counts();
+        assert_eq!(primes, 0);
+        assert!(blocks > 0);
+        assert!(crate::search_tiers::counters().member_prime_over_budget > over_before);
+        assert_eq!(
+            result.hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            exact_top(&reader, query, 10, admit)
+                .await
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 3.6 c-v2 (ab-08/ab-09), counted again in c-int2. Two halves:
+    ///
+    /// * single wave: a re-rank whose pages fit the allowance (but not half
+    ///   of it) is read in one wave instead of two pipelined dependent
+    ///   ones. Swept over planning budgets (which size the allowance): the
+    ///   hits are identical, never more read rounds, and at least one
+    ///   re-rank saves a round. On by default.
+    /// * unsplit: at a mid `k` the first pool is taken whole instead of
+    ///   splitting off less than one step. The hits are identical in no
+    ///   more read rounds, but counted on this fixture it saves none (and
+    ///   can re-rank more rows), so it is off by default
+    ///   (`NAMIDB_VECTOR_RERANK_UNSPLIT=1`).
+    #[tokio::test]
+    async fn mid_k_rerank_coalesces_its_waves_with_identical_hits() {
+        let members = clustered(12_000, 32, 24, 53);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let source = Arc::new(BlockCacheSource::new(body.clone(), 0));
+        let reader = VectorV5Reader::open(source.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        let options = all_pages(&reader, 8);
+        let RabitqState::Present(index) = &reader.rabitq else {
+            panic!("the base carries a RaBitQ section");
+        };
+        let one_page =
+            rabitq_plan(&reader.footer, index, 10, 400, &[], false, false, 0).required_bytes;
+        assert!(
+            !crate::search_tiers::rerank_unsplit_enabled(),
+            "unsplit is off by default"
+        );
+        let run = |coalesce: bool, unsplit: bool, budget: Option<usize>, k: usize, query| {
+            let (reader, source) = (&reader, &source);
+            async move {
+                source.clear();
+                crate::search_tiers::set_rerank_coalesce_for_tests(Some(coalesce));
+                crate::search_tiers::set_rerank_unsplit_for_tests(Some(unsplit));
+                PLANNING_BUDGET.with(|cell| cell.set(budget));
+                let single_before = crate::search_tiers::counters().rerank_single_wave;
+                let result = reader
+                    .search_filter_groups(query, k, options, &[])
+                    .await
+                    .unwrap();
+                let single = crate::search_tiers::counters().rerank_single_wave > single_before;
+                PLANNING_BUDGET.with(|cell| cell.set(None));
+                crate::search_tiers::set_rerank_unsplit_for_tests(None);
+                crate::search_tiers::set_rerank_coalesce_for_tests(None);
+                (result, source.counts().2, single)
+            }
+        };
+
+        // Single wave, over allowances from one page to the whole pool.
+        let mut single_saved = 0usize;
+        let mut seen = Vec::new();
+        for budget in [2usize, 3, 4, 6, 8, 12]
+            .iter()
+            .map(|m| Some(one_page * m))
+            .chain([None])
+        {
+            for k in [10usize, 20, 40] {
+                for (_, query) in members.iter().step_by(2_003).take(4) {
+                    let (split, split_rounds, _) = run(false, false, budget, k, query).await;
+                    let (whole, whole_rounds, single) = run(true, false, budget, k, query).await;
+                    assert_eq!(
+                        whole.hits, split.hits,
+                        "single wave k={k} budget={budget:?}"
+                    );
+                    assert_eq!(whole.reranked_rows, split.reranked_rows, "k={k}");
+                    assert!(
+                        whole_rounds <= split_rounds,
+                        "k={k} budget={budget:?}: {whole_rounds} rounds vs {split_rounds}"
+                    );
+                    if whole_rounds < split_rounds {
+                        single_saved += 1;
+                    }
+                    if single {
+                        seen.push((k, budget, split_rounds, whole_rounds));
+                    }
+                }
+            }
+        }
+        eprintln!("single wave (k, budget, split rounds, whole rounds): {seen:?}");
+        assert!(
+            single_saved > 0,
+            "a single-wave re-rank must save a read round: {seen:?}"
+        );
+
+        // Unsplit (default off): identical hits, never more rounds.
+        let mut unsplit_seen = Vec::new();
+        for k in [20usize, 129, 160, 200] {
+            for (_, query) in members.iter().step_by(2_003).take(4) {
+                let (split, split_rounds, _) = run(true, false, None, k, query).await;
+                let (whole, whole_rounds, _) = run(true, true, None, k, query).await;
+                assert_eq!(whole.hits, split.hits, "unsplit k={k}");
+                assert!(
+                    whole_rounds <= split_rounds,
+                    "unsplit k={k}: {whole_rounds} rounds vs {split_rounds}"
+                );
+                if k <= RERANK_SMALL_K {
+                    assert_eq!(whole.reranked_rows, split.reranked_rows, "k={k}");
+                }
+                unsplit_seen.push((
+                    k,
+                    split_rounds,
+                    whole_rounds,
+                    split.reranked_rows,
+                    whole.reranked_rows,
+                ));
+            }
+        }
+        eprintln!("unsplit (k, split, whole, split rows, whole rows): {unsplit_seen:?}");
     }
 }

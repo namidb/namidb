@@ -52,6 +52,80 @@ pub trait MemoryHook: Send + Sync {
     /// process reached its ceiling). Must be cheap: rate-limit any real
     /// measurement internally.
     fn probe(&self) -> bool;
+
+    /// `bytes` an earlier [`Self::retain`] reported were dropped (a read's
+    /// transient output its consumer is done with, see [`TransientCharge`]).
+    /// The default keeps them charged, as 3.5.5 did.
+    fn release(&self, bytes: usize) {
+        let _ = bytes;
+    }
+
+    /// 3.6 c-write: charge `bytes` the query keeps until it ends (a
+    /// concurrent-write fork's staged rows and read set), unlike the
+    /// transient [`Self::retain`]. Returns `false` when the query may not
+    /// grow by that much. The default charges nothing (accepts).
+    fn hold(&self, bytes: usize) -> bool {
+        let _ = bytes;
+        true
+    }
+}
+
+/// Decoded rows a read holds for the query only until its consumer has
+/// visited them (3.6): charged to the hook in scope when created, released
+/// when dropped. A read that would push the query past its limit stops with
+/// [`Error::MemoryLimit`] instead of holding the rows uncharged.
+pub struct TransientCharge {
+    hook: Option<Arc<dyn MemoryHook>>,
+    bytes: usize,
+}
+
+impl TransientCharge {
+    /// Whether creating one would charge anything (a hook is in scope).
+    pub fn active() -> bool {
+        current_memory_hook().is_some()
+    }
+
+    /// Charge `bytes` to the hook in scope, if any.
+    pub fn new(bytes: usize) -> Result<Self> {
+        let hook = current_memory_hook();
+        if let Some(hook) = &hook {
+            if !hook.retain(bytes) {
+                hook.release(bytes);
+                return Err(Error::MemoryLimit);
+            }
+        }
+        Ok(Self { hook, bytes })
+    }
+
+    /// Charge `bytes` more (rows decoded since the last call). On refusal
+    /// the charge keeps what it held before and the read must stop.
+    pub fn grow(&mut self, bytes: usize) -> Result<()> {
+        if let Some(hook) = &self.hook {
+            if !hook.retain(bytes) {
+                hook.release(bytes);
+                return Err(Error::MemoryLimit);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for TransientCharge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransientCharge")
+            .field("active", &self.hook.is_some())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Drop for TransientCharge {
+    fn drop(&mut self) {
+        if let Some(hook) = &self.hook {
+            hook.release(self.bytes);
+        }
+    }
 }
 
 /// The guards a task runs under: an optional wall-clock deadline, an
@@ -304,4 +378,79 @@ mod tests {
         })
         .await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative time slices
+
+/// Env knob: microseconds a read may run on its thread between cooperative
+/// yields (default 2000). `0` turns the yields off (3.5.4).
+pub const COOPERATIVE_SLICE_ENV: &str = "NAMIDB_COOPERATIVE_SLICE_US";
+
+const DEFAULT_COOPERATIVE_SLICE_US: u64 = 2_000;
+/// Test override of the slice: `u64::MAX` none, otherwise microseconds.
+static SLICE_OVERRIDE_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static COOPERATIVE_YIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// When this thread last resumed after a cooperative yield (or first
+    /// asked).
+    static SLICE_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: the slice in microseconds (`Some(0)` off, `None` restores
+/// [`COOPERATIVE_SLICE_ENV`]). Process-wide.
+#[doc(hidden)]
+pub fn set_cooperative_slice_for_tests(micros: Option<u64>) {
+    SLICE_OVERRIDE_US.store(micros.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+fn cooperative_slice() -> Option<std::time::Duration> {
+    let micros = match SLICE_OVERRIDE_US.load(Ordering::Relaxed) {
+        u64::MAX => {
+            static SLICE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *SLICE.get_or_init(|| {
+                std::env::var(COOPERATIVE_SLICE_ENV)
+                    .ok()
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(DEFAULT_COOPERATIVE_SLICE_US)
+            })
+        }
+        forced => forced,
+    };
+    (micros > 0).then(|| std::time::Duration::from_micros(micros))
+}
+
+/// Cooperative yields taken so far (process total).
+pub fn cooperative_yields() -> u64 {
+    COOPERATIVE_YIELDS.load(Ordering::Relaxed)
+}
+
+/// Yield to the executor when this thread has run longer than its slice
+/// (`NAMIDB_COOPERATIVE_SLICE_US`, 2 ms) since it last yielded here.
+///
+/// Decode loops whose reads hit the range cache complete without ever
+/// returning `Pending`, so a statement that races two reads on one thread
+/// (a seek next to a speculative column read) would otherwise run one
+/// read's whole decode before the other sees its fetches complete. A yield
+/// costs a wake and a re-poll; with nothing else to run it resumes at once.
+pub async fn yield_if_slice_spent() {
+    let Some(slice) = cooperative_slice() else {
+        return;
+    };
+    let now = Instant::now();
+    let started = SLICE_STARTED.with(|cell| match cell.get() {
+        Some(started) => started,
+        None => {
+            cell.set(Some(now));
+            now
+        }
+    });
+    if now.saturating_duration_since(started) < slice {
+        return;
+    }
+    COOPERATIVE_YIELDS.fetch_add(1, Ordering::Relaxed);
+    tokio::task::yield_now().await;
+    SLICE_STARTED.with(|cell| cell.set(Some(Instant::now())));
 }

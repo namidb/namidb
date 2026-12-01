@@ -7,21 +7,51 @@
 //! §"API del executor".
 
 pub mod auto_index;
+// 3.6 fmw: concurrent write statements.
+pub mod concurrent;
+pub mod delete_batch;
+pub(crate) mod edge_row_batch; // 3.6 c-edges
 pub mod expr;
 pub mod factor;
 pub mod fusion;
+pub mod graph_routes;
+pub mod late_topn;
 pub mod leapfrog;
 pub mod limits;
+pub mod math_fns;
 pub mod memory;
 pub mod path_count;
+pub mod pipeline;
+// 3.6 c-plan
+pub(crate) mod early_refusal;
+pub(crate) mod expand_scan;
+pub mod in_sets;
+pub mod plan_limits;
+// 3.6 c-v2
+pub mod parallel_legs;
+// 3.6 fpl
+pub(crate) mod correlated_probe;
+pub mod plan_routes;
+pub(crate) mod procedure_apply;
+// 3.6 c-call: procedures inside write statements.
+pub mod procedure_writes;
+pub mod rel_index;
+pub(crate) mod rel_page;
 pub mod row;
 pub mod show;
+pub mod spatial;
+pub mod temporal;
 pub mod text_scoring;
+pub mod traversal_work;
 pub mod value;
+pub mod vector_routes;
 pub mod walker;
+pub mod write_key_batch; // 3.6 gate r3 (FIELD2-2, F5)
+pub(crate) mod write_preseed;
 pub mod writer;
 
 pub use auto_index::{with_auto_index_hints, AutoIndexHints};
+pub use delete_batch::{delete_batch_stats, DeleteBatchStats};
 pub use expr::{evaluate, EvalError, Params};
 pub use factor::{
     factorize_enabled, FactorArena, FactorIdx, FactorNode, FactorRowSet, Slot, FACTOR_ROOT,
@@ -36,6 +66,8 @@ pub use row::Row;
 pub use show::{
     show_constraints_rows, show_indexes_columns, show_indexes_rows, show_schema_columns,
 };
+pub use spatial::CypherPoint;
+pub use temporal::CypherDuration;
 pub use value::{NodeValue, RelValue, RuntimeValue};
 pub use walker::{
     cancel_filter_membership_carries, eligibility_cache_hits, execute, execute_factor_path,
@@ -48,8 +80,21 @@ pub use walker::{
     set_filter_membership_seek_enabled, set_filter_membership_seek_population_divisor,
     set_vector_member_scan_enabled, vector_member_scans, ExecError, FilterMembershipCarries,
 };
+// 3.6 l
+pub use walker::{
+    filter_membership_seek_multi_value_lookups, filter_membership_speculation_skips,
+    filter_membership_speculative_dropped_seconds,
+    set_filter_membership_seek_multi_value_for_tests, set_filter_membership_speculation_for_tests,
+    FilterMembershipSpeculation, FilterMembershipSpeculationSkips,
+};
+// 3.6 fddl
 pub use writer::{
     enforce_node_unique_constraints, execute_write, execute_write_checked_with_deadline,
     execute_write_staged, execute_write_staged_with_deadline, execute_write_with_deadline,
     WriteOutcome,
 };
+pub use writer::{merge_lookup_stats, MergeLookupStats};
+// 3.6 fw2: progress-reporting write entry points.
+pub use writer::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
+// 3.6 fmw
+pub use writer::execute_write_checked_prepared;

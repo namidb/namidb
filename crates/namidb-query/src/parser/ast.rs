@@ -98,6 +98,10 @@ pub enum Clause {
     /// constraint. Always a variant; intercepted out-of-band by the server via
     /// [`Query::as_create_constraint`] (never lowered).
     CreateConstraint(CreateConstraintClause),
+    /// `DROP CONSTRAINT name [IF EXISTS]` / `DROP CONSTRAINT ON (n:L) ASSERT
+    /// n.p IS UNIQUE` — the undo of `CREATE CONSTRAINT`. Intercepted
+    /// out-of-band via [`Query::as_drop_constraint`] (never lowered).
+    DropConstraint(DropConstraintClause),
     /// `CREATE INDEX … ON …` — schema DDL declaring a secondary (equality)
     /// index. Intercepted via [`Query::as_create_index`].
     CreateIndex(CreateIndexClause),
@@ -137,6 +141,7 @@ impl Clause {
             Clause::DropVectorIndex(c) => c.span,
             Clause::DropFulltextIndex(c) => c.span,
             Clause::CreateConstraint(c) => c.span,
+            Clause::DropConstraint(c) => c.span,
             Clause::CreateIndex(c) => c.span,
             Clause::ShowSchema(c) => c.span,
             Clause::Foreach(c) => c.span,
@@ -212,6 +217,17 @@ impl Query {
         None
     }
 
+    /// `DROP CONSTRAINT` interception hook: `Some` only when the DDL is the
+    /// sole statement.
+    pub fn as_drop_constraint(&self) -> Option<&DropConstraintClause> {
+        if self.tail.is_empty() && !self.explain && self.head.clauses.len() == 1 {
+            if let Clause::DropConstraint(c) = &self.head.clauses[0] {
+                return Some(c);
+            }
+        }
+        None
+    }
+
     /// `CREATE INDEX … ON …` interception hook: `Some` only when the DDL is the
     /// sole statement.
     pub fn as_create_index(&self) -> Option<&CreateIndexClause> {
@@ -232,6 +248,37 @@ impl Query {
             }
         }
         None
+    }
+
+    /// `… CALL { … } IN TRANSACTIONS [OF n ROWS]` interception hook (3.6):
+    /// `Some((prefix, call))` when the statement is a single query whose LAST
+    /// clause is a batched-transaction CALL subquery. `prefix` is every clause
+    /// before it (the driving query). The server runs the prefix once and the
+    /// subquery in batches, each batch its own transaction.
+    pub fn as_call_in_transactions(&self) -> Option<(&[Clause], &CallSubqueryClause)> {
+        if !self.tail.is_empty() || self.explain {
+            return None;
+        }
+        let (last, prefix) = self.head.clauses.split_last()?;
+        match last {
+            Clause::CallSubquery(cs) if cs.in_transactions.is_some() => Some((prefix, cs)),
+            _ => None,
+        }
+    }
+
+    /// Whether any clause of this statement (at any nesting) is a
+    /// `CALL { … } IN TRANSACTIONS`.
+    pub fn has_call_in_transactions(&self) -> bool {
+        fn in_clauses(clauses: &[Clause]) -> bool {
+            clauses.iter().any(|c| match c {
+                Clause::CallSubquery(cs) => {
+                    cs.in_transactions.is_some() || cs.query.has_call_in_transactions()
+                }
+                Clause::Foreach(f) => in_clauses(&f.body),
+                _ => false,
+            })
+        }
+        in_clauses(&self.head.clauses) || self.tail.iter().any(|p| in_clauses(&p.query.clauses))
     }
 }
 
@@ -405,7 +452,8 @@ pub struct CreateFulltextIndexClause {
     /// `CREATE FULLTEXT INDEX <name> IF NOT EXISTS …` — a duplicate is a no-op
     /// success instead of an "already exists" error.
     pub if_not_exists: bool,
-    /// `OPTIONS {analyzer: 'exact' | 'folded'}` (or the Neo4j spelling
+    /// `OPTIONS {analyzer: 'exact' | 'folded' | 'standard' | 'spanish' |
+    /// 'english', stopwords: <bool>}` (or the Neo4j spelling
     /// `OPTIONS {indexConfig: {`fulltext.analyzer`: …}}`). `None` means the
     /// default, accent-folding analyzer.
     #[serde(default)]
@@ -460,6 +508,22 @@ pub struct CreateConstraintClause {
     pub span: SourceSpan,
 }
 
+/// `DROP CONSTRAINT name [IF EXISTS]`, or by definition:
+/// `DROP CONSTRAINT [name] [IF EXISTS] ON (n:Label) ASSERT n.p IS UNIQUE`
+/// (also `FOR … REQUIRE …`, and a parenthesized composite list). A standalone
+/// schema command executed out-of-band by the server (see
+/// [`Query::as_drop_constraint`]). `label` is `None` (and `properties` empty)
+/// for the by-name form; with both a name and a target they must agree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DropConstraintClause {
+    pub name: Option<Identifier>,
+    pub label: Option<Identifier>,
+    pub properties: Vec<Identifier>,
+    /// A missing constraint is a no-op success instead of an error.
+    pub if_exists: bool,
+    pub span: SourceSpan,
+}
+
 /// `CREATE INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.a[, n.b, …])`
 /// (and the legacy `ON :Label(a[, b, …])` form). A standalone schema
 /// command executed out-of-band by the server (see
@@ -468,11 +532,16 @@ pub struct CreateConstraintClause {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateIndexClause {
     pub name: Option<Identifier>,
+    /// The node label, or the relationship type when `relationship`.
     pub label: Identifier,
     /// Properties in declaration order. Length >= 1.
     pub properties: Vec<Identifier>,
     pub if_not_exists: bool,
     pub span: SourceSpan,
+    /// `CREATE INDEX FOR ()-[r:T]-() ON (r.p)`: a relationship-property
+    /// index on type `label`.
+    #[serde(default)]
+    pub relationship: bool,
 }
 
 /// Which schema objects a `SHOW` statement lists.
@@ -512,6 +581,20 @@ pub struct ForeachClause {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallSubqueryClause {
     pub query: Query,
+    /// `IN TRANSACTIONS [OF n ROWS]` (3.6): run the subquery in batches of
+    /// `n` outer rows, each batch its own transaction. `None` for a plain
+    /// `CALL { … }`.
+    #[serde(default)]
+    pub in_transactions: Option<InTransactions>,
+    pub span: SourceSpan,
+}
+
+/// The `IN TRANSACTIONS [OF <n> ROW[S]]` suffix of a CALL subquery.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InTransactions {
+    /// The batch size expression (an integer literal or a parameter);
+    /// `None` uses the default (1000 rows, as in Neo4j).
+    pub batch_rows: Option<Expression>,
     pub span: SourceSpan,
 }
 
@@ -531,6 +614,9 @@ pub struct CallClause {
     pub args: Vec<Expression>,
     /// `YIELD` projection items; empty when `YIELD` was omitted.
     pub yield_items: Vec<YieldItem>,
+    /// `YIELD … WHERE <pred>` (3.6): a filter over the yielded rows.
+    #[serde(default)]
+    pub where_: Option<Expression>,
     pub span: SourceSpan,
 }
 
@@ -859,6 +945,10 @@ pub enum ExpressionKind {
     /// produces at least one row. The single [`MatchClause`] covers multiple
     /// comma-separated patterns and an inner `WHERE`.
     ExistsSubquery(Box<MatchClause>),
+    /// `COUNT { … }` / `COLLECT { … }` subquery expressions (3.6). Lowering
+    /// hoists them into a correlated `Apply` whose subplan aggregates the
+    /// subquery's rows; one never reaches the evaluator in a lowered plan.
+    Subquery(Box<SubqueryExpression>),
     List(Vec<Expression>),
     Map(MapLiteral),
     ListComprehension(Box<ListComprehension>),
@@ -871,6 +961,26 @@ pub enum ExpressionKind {
     Reduce(Box<Reduce>),
     /// `*` projection placeholder. Reserved — RFC-004 §Open question Q1.
     Star,
+}
+
+/// Which subquery expression a [`SubqueryExpression`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubqueryKind {
+    /// `COUNT { … }` — the number of rows the subquery produces.
+    Count,
+    /// `COLLECT { … RETURN x }` — the list of the single returned column,
+    /// in row order, nulls included.
+    Collect,
+}
+
+/// `COUNT { <body> }` / `COLLECT { <body> }`. `query` is the body as a
+/// query: the bare-pattern form `COUNT { (a)-->(b) WHERE … }` is held as a
+/// single `MATCH` clause. Outer variables are visible inside the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubqueryExpression {
+    pub kind: SubqueryKind,
+    pub query: Query,
+    pub span: SourceSpan,
 }
 
 /// Which list quantifier a [`Quantifier`] expresses.

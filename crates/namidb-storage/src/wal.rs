@@ -283,8 +283,14 @@ impl WalStore {
  records = segment.len(),
  ))]
     pub async fn append_segment(&self, segment: &WalSegment) -> Result<Path> {
-        let path = self.paths.wal_segment(segment.seq);
-        let body = segment.encode();
+        self.append_encoded(segment.seq, segment.encode()).await
+    }
+
+    /// [`Self::append_segment`] for a segment already encoded with
+    /// [`WalSegment::encode`] (the commit pipeline encodes once, for both the
+    /// content hash and the PUT).
+    pub async fn append_encoded(&self, seq: u64, body: Bytes) -> Result<Path> {
+        let path = self.paths.wal_segment(seq);
         trace!(bytes = body.len(), "PUT wal segment");
         let opts = PutOptions::from(PutMode::Create);
         match self
@@ -294,8 +300,7 @@ impl WalStore {
         {
             Ok(_) => Ok(path),
             Err(object_store::Error::AlreadyExists { .. }) => Err(Error::precondition(format!(
-                "WAL segment {} already exists; another writer raced ahead",
-                segment.seq
+                "WAL segment {seq} already exists; another writer raced ahead"
             ))),
             Err(other) => Err(Error::ObjectStore(other)),
         }
@@ -307,9 +312,25 @@ impl WalStore {
     /// and we pad seq numbers to a fixed width on encoding.
     #[instrument(skip(self), fields(namespace = %self.paths.namespace()))]
     pub async fn list_segments(&self) -> Result<Vec<WalSegmentRef>> {
+        self.list_segments_after(None).await
+    }
+
+    /// 3.6 gatefix2: the WAL segments whose seq is strictly above `floor`
+    /// (every segment with `None`), in seq order. A claim only needs the
+    /// highest segment, and the segments a manifest references bound it from
+    /// below, so it lists from there (an S3 `start-after` listing) instead of
+    /// the whole retained family, which grows with the restore-point
+    /// retention. Keys are fixed-width hex, so key order is seq order.
+    pub async fn list_segments_after(&self, floor: Option<u64>) -> Result<Vec<WalSegmentRef>> {
         use futures::TryStreamExt;
         let wal_dir = self.paths.wal_dir();
-        let mut stream = self.store.list(Some(&wal_dir));
+        let mut stream = match floor {
+            Some(seq) => {
+                let offset = self.paths.wal_segment(seq);
+                self.store.list_with_offset(Some(&wal_dir), &offset)
+            }
+            None => self.store.list(Some(&wal_dir)),
+        };
         let mut out = Vec::new();
         while let Some(meta) = stream.try_next().await? {
             let name = meta
@@ -333,6 +354,10 @@ impl WalStore {
                 path: meta.location,
                 size_bytes: meta.size,
             });
+        }
+        if let Some(seq) = floor {
+            // A store whose listing ignores the offset still answers right.
+            out.retain(|r| r.seq > seq);
         }
         out.sort_by_key(|r| r.seq);
         Ok(out)
