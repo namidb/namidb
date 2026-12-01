@@ -200,12 +200,7 @@ async fn flushed_namespace(
         .upsert_node("Doc", NodeId::new(), &doc("after-reopen"))
         .unwrap();
     writer.commit_batch().await.unwrap();
-    let count = writer
-        .snapshot()
-        .scan_label("Doc")
-        .await
-        .unwrap()
-        .len();
+    let count = writer.snapshot().scan_label("Doc").await.unwrap().len();
     assert_eq!(count, commits + 1, "every acknowledged row is readable");
     drop(writer);
     (store, paths, listed, before)
@@ -216,7 +211,11 @@ async fn a_flushed_namespace_reopens_without_listing_its_retained_wal() {
     let commits = 60;
     let floors_before = namidb_storage::ingest::history_wal_floors();
     let (store, paths, listed, before) = flushed_namespace("r4-wal-floor", commits, false).await;
-    assert_eq!(before.len(), commits, "the flushed segments are all retained");
+    assert_eq!(
+        before.len(),
+        commits,
+        "the flushed segments are all retained"
+    );
     // rc4 listed all 60 retained segments here.
     assert!(
         listed <= 1,

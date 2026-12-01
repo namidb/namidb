@@ -183,7 +183,9 @@ async fn run(name: &str, budget: Option<usize>, rounds: usize, per_batch: usize)
     let mut ids: BTreeMap<String, NodeId> = BTreeMap::new();
     let mut out = Run::default();
     for round in 0..rounds {
-        let keys: Vec<String> = (0..per_batch).map(|i| format!("k{round:02}-{i:05}")).collect();
+        let keys: Vec<String> = (0..per_batch)
+            .map(|i| format!("k{round:02}-{i:05}"))
+            .collect();
         let codes: Vec<Vec<Value>> = (0..per_batch)
             .map(|i| vec![Value::I64((round * per_batch + i) as i64)])
             .collect();
@@ -239,10 +241,16 @@ async fn run(name: &str, budget: Option<usize>, rounds: usize, per_batch: usize)
             writer
                 .upsert_node("Acct", acct, &record("code", code[0].clone()))
                 .unwrap();
-            ids.insert(format!("code:{}", match &code[0] {
-                Value::I64(v) => *v,
-                _ => unreachable!(),
-            }), acct);
+            ids.insert(
+                format!(
+                    "code:{}",
+                    match &code[0] {
+                        Value::I64(v) => *v,
+                        _ => unreachable!(),
+                    }
+                ),
+                acct,
+            );
         }
         writer.commit_batch().await.unwrap();
         writer.flush(schema()).await.unwrap();
@@ -306,13 +314,21 @@ async fn a_unique_batch_after_the_writers_own_flush_reads_no_sst_bytes() {
         .iter()
         .filter(|a| a.starts_with("conflict:"))
         .count();
-    assert_eq!(conflicts, 2 * (rounds - 1), "one String and one integer duplicate per round");
+    assert_eq!(
+        conflicts,
+        2 * (rounds - 1),
+        "one String and one integer duplicate per round"
+    );
     assert!(new.answers.iter().filter(|a| *a == "free").count() == 2 * rounds * per_batch);
     assert!(new.answers.contains(&"fork:conflict:k00-00003".to_string()));
     assert!(new.answers.contains(&"fork:conflict:k01-00004".to_string()));
     assert!(new.answers.contains(&"fork:free".to_string()));
-    assert!(new.answers.contains(&"restart:conflict:k00-00001".to_string()));
-    assert!(new.answers.contains(&"restart:conflict:k02-00009".to_string()));
+    assert!(new
+        .answers
+        .contains(&"restart:conflict:k00-00001".to_string()));
+    assert!(new
+        .answers
+        .contains(&"restart:conflict:k02-00009".to_string()));
     assert!(new.answers.contains(&"restart:conflict:code:3".to_string()));
     assert!(new.answers.contains(&"restart:free".to_string()));
 

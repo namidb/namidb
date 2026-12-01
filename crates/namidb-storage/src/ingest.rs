@@ -1237,8 +1237,7 @@ impl WriterSession {
                     let claim_elapsed = claim_started.elapsed();
                     let list_started = std::time::Instant::now();
                     let listed =
-                        claim_next_wal_seq(&wal_store, &manifest_store, &claimed.manifest)
-                            .await?;
+                        claim_next_wal_seq(&wal_store, &manifest_store, &claimed.manifest).await?;
                     Ok::<_, Error>((
                         (claimed, fence),
                         listed,

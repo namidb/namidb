@@ -1685,7 +1685,7 @@ impl VectorV5Reader {
             }
 
             let page_filter = PageFilter::new(nav.ids.len(), &nav.filters, &supported_groups);
-            for row_index in 0..nav.ids.len() {
+            for (row_index, id) in nav.ids.iter().enumerate() {
                 if !page_filter.admits(row_index) {
                     continue;
                 }
@@ -1709,7 +1709,7 @@ impl VectorV5Reader {
                         .map(|component| f32::from_le_bytes(*component)),
                 );
                 let score = metric_score(self.metric, &vector, query).0 as f32;
-                exact_hits.insert(self.metric, nav.ids[row_index], score);
+                exact_hits.insert(self.metric, *id, score);
             }
         }
 

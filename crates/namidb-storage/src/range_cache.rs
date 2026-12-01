@@ -3451,7 +3451,10 @@ pub(crate) fn note_create_only_head(store: &Arc<dyn ObjectStore>, meta: &ObjectM
     {
         return;
     }
-    let key: HeadKey = (store_instance_token(store), meta.location.as_ref().to_string());
+    let key: HeadKey = (
+        store_instance_token(store),
+        meta.location.as_ref().to_string(),
+    );
     let mut heads = create_only_heads();
     if heads.entries.insert(key.clone(), meta.clone()).is_none() {
         heads.order.push_back(key);
