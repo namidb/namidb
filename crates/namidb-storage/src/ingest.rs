@@ -5002,6 +5002,8 @@ pub fn clear_shared_caches() {
     writer_local_cache_registry().clear();
     // 3.6 cf-replica (REP-7): followers drop theirs at their next refresh.
     crate::follower::request_cache_shed();
+    // 3.6 gate r4 (v4-guard-mem): parsed parallel-relationship sidecars.
+    crate::parallel_meta::clear_cache_for_reclaim();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value
