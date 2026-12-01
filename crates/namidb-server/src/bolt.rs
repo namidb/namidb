@@ -4966,7 +4966,7 @@ mod tests {
             let bookmark = backend.auto_commit_bookmark(None).await.unwrap();
             let parsed = namidb_bolt::Bookmark::parse(&bookmark).unwrap();
             backend
-                .await_version(None, &[parsed.clone()])
+                .await_version(None, std::slice::from_ref(&parsed))
                 .await
                 .unwrap();
             let (kinds, rounds, log) = counting.stop();
