@@ -266,6 +266,9 @@ async fn detach_delete_reads(name: &str, n: u64) -> (u64, namidb_query::WriteOut
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detach_delete_reads_stay_constant_per_batch() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _guard = serial();
 
     set_route(true);

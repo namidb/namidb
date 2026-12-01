@@ -328,6 +328,9 @@ async fn a_slow_path_walk_stops_when_cancelled() {
 /// code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deadline_inside_a_storage_read_is_a_timeout() {
+    // Counts the reads of a cold reader: none of the bytes it reads may be
+    // served from this process's own uploads (3.6 r4-uniq fresh objects).
+    namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let g = graph("storage-deadline").await;
     let snap = g.writer.snapshot();
     // With the unique constraint in the catalog the MATCH is one batch

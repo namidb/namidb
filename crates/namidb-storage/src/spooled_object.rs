@@ -428,7 +428,7 @@ async fn verify_uploaded_object(
     store: &dyn ObjectStore,
     path: &Path,
     expected_len: u64,
-) -> Result<()> {
+) -> Result<object_store::ObjectMeta> {
     let meta = store.head(path).await.map_err(Error::ObjectStore)?;
     if meta.location != *path || meta.size != expected_len {
         return Err(Error::invariant(format!(
@@ -437,7 +437,44 @@ async fn verify_uploaded_object(
             meta.location, meta.size
         )));
     }
-    Ok(())
+    Ok(meta)
+}
+
+/// 3.6 r4-uniq: keep what an upload verified for this process's next reader:
+/// the HEAD, and for a body within the budget the body itself (see
+/// [`crate::fresh_objects`]).
+fn remember_uploaded(
+    store: &Arc<dyn ObjectStore>,
+    meta: &object_store::ObjectMeta,
+    body: Option<BytesMut>,
+) {
+    if !crate::fresh_objects::enabled() {
+        return;
+    }
+    crate::range_cache::note_create_only_head(store, meta);
+    if let Some(body) = body {
+        crate::fresh_objects::remember(store, meta, body.freeze());
+    }
+}
+
+/// 3.6 r4-uniq: an exact-size buffer for the body of an upload of
+/// `exact_len` bytes that [`crate::fresh_objects`] would keep, else `None`.
+/// Exact size on purpose: a part buffer can be allocated at the multipart
+/// part size, and keeping a slice of it would hold that whole allocation
+/// against a budget that counts only the object's length.
+fn fresh_body_buffer(exact_len: u64) -> Option<BytesMut> {
+    crate::fresh_objects::wants(exact_len)
+        .then(|| usize::try_from(exact_len).ok())
+        .flatten()
+        .map(BytesMut::with_capacity)
+}
+
+fn keep_part(kept: &mut Option<BytesMut>, part: &PutPayload) {
+    if let Some(kept) = kept.as_mut() {
+        for chunk in part.iter() {
+            kept.extend_from_slice(chunk);
+        }
+    }
 }
 
 async fn put_spooled_object_with_limits(
@@ -482,8 +519,12 @@ async fn put_spooled_object_with_limits(
             ));
         }
         debug_assert!(reader.next_part(1).await?.is_none());
+        let mut kept = fresh_body_buffer(exact_len);
+        keep_part(&mut kept, &body);
         put_create_payload(store.as_ref(), path, body).await?;
-        return verify_uploaded_object(store.as_ref(), path, exact_len).await;
+        let meta = verify_uploaded_object(store.as_ref(), path, exact_len).await?;
+        remember_uploaded(&store, &meta, kept);
+        return Ok(());
     }
 
     let upload = store
@@ -493,10 +534,12 @@ async fn put_spooled_object_with_limits(
     let mut upload = MultipartUploadGuard::new(upload, path);
     let mut pending = FuturesUnordered::new();
     let mut upload_error: Option<Error> = None;
+    let mut kept = fresh_body_buffer(exact_len);
 
     loop {
         match reader.next_part(part_size).await {
             Ok(Some(part)) => {
+                keep_part(&mut kept, &part);
                 let part_len = part.content_length();
                 let is_final = reader.produced == exact_len;
                 if (!is_final && part_len != part_size) || part_len > part_size {
@@ -549,7 +592,9 @@ async fn put_spooled_object_with_limits(
             .await;
         return Err(Error::ObjectStore(source));
     }
-    verify_uploaded_object(store.as_ref(), path, exact_len).await
+    let meta = verify_uploaded_object(store.as_ref(), path, exact_len).await?;
+    remember_uploaded(&store, &meta, kept);
+    Ok(())
 }
 
 #[cfg(test)]
