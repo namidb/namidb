@@ -32,10 +32,13 @@ mod json_params;
 mod multi_statement;
 #[doc(hidden)]
 pub use isolate::running_isolated_reads;
+#[doc(hidden)]
+pub use read_body::set_read_body_on_query_thread_for_tests;
 mod maintenance;
 pub mod memory;
 pub mod metrics;
 pub mod panic_log;
+mod read_body; // 3.6 gate r4 (T03.B)
 pub mod recovery;
 pub mod registry;
 pub mod replica; // 3.6 c-replica
@@ -6249,38 +6252,39 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             let row_cap = state.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
+            let body_on_thread = read_body::on_query_thread();
             async move {
                 let _admission = admission;
-                let snap = owned.borrow();
-                namidb_query::with_auto_index_hints(
-                    hints,
-                    namidb_query::with_query_memory(
-                        budget,
-                        execute_with_limits(&plan, &snap, &params, deadline, row_cap),
-                    ),
-                )
-                .await
+                let rows = {
+                    let snap = owned.borrow();
+                    namidb_query::with_auto_index_hints(
+                        hints,
+                        namidb_query::with_query_memory(
+                            budget.clone(),
+                            execute_with_limits(&plan, &snap, &params, deadline, row_cap),
+                        ),
+                    )
+                    .await
+                }
+                .and_then(|rows| charge_json_response(budget.as_deref(), rows));
+                let elapsed = started.elapsed();
+                // 3.6 gate r4 (T03.B): the body is built here, on the
+                // query's thread (`read_body`).
+                let output =
+                    rows.and_then(|rows| read_body::ReadOutput::build(&plan, rows, body_on_thread));
+                (elapsed, output)
             }
         })
-        .await
-        .and_then(|rows| charge_json_response(budget.as_deref(), rows));
+        .await;
         auto_index::offer(&state.auto_index_target(), hints.take());
-        let elapsed = started.elapsed();
+        let (elapsed, result) = result;
         match result {
-            Ok(rows) => {
-                let (columns, rows) = rows_to_json(&plan, &rows);
-                ObservedQuery {
-                    kind: Some(QueryKind::Read),
-                    ok: true,
-                    elapsed,
-                    response: Json(CypherResponse {
-                        columns,
-                        rows,
-                        write_outcome: None,
-                    })
-                    .into_response(),
-                }
-            }
+            Ok(output) => ObservedQuery {
+                kind: Some(QueryKind::Read),
+                ok: true,
+                elapsed,
+                response: output.into_response(&plan),
+            },
             Err(e) => ObservedQuery {
                 kind: Some(QueryKind::Read),
                 ok: false,
@@ -8631,21 +8635,30 @@ async fn run_cypher_multi(
             let row_cap = shared.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
+            let body_on_thread = read_body::on_query_thread();
             async move {
                 let _admission = admission;
-                let snap = owned.borrow();
-                namidb_query::with_auto_index_hints(
-                    hints,
-                    namidb_query::with_query_memory(
-                        budget,
-                        execute_with_limits(&plan, &snap, &params, deadline, row_cap),
-                    ),
-                )
-                .await
+                let rows = {
+                    let snap = owned.borrow();
+                    namidb_query::with_auto_index_hints(
+                        hints,
+                        namidb_query::with_query_memory(
+                            budget.clone(),
+                            execute_with_limits(&plan, &snap, &params, deadline, row_cap),
+                        ),
+                    )
+                    .await
+                }
+                .and_then(|rows| charge_json_response(budget.as_deref(), rows));
+                let elapsed = started.elapsed();
+                // 3.6 gate r4 (T03.B): the body is built here, on the
+                // query's thread (`read_body`).
+                let output =
+                    rows.and_then(|rows| read_body::ReadOutput::build(&plan, rows, body_on_thread));
+                (elapsed, output)
             }
         })
-        .await
-        .and_then(|rows| charge_json_response(budget.as_deref(), rows));
+        .await;
         auto_index::offer(
             &auto_index::Target {
                 namespace: ns_state.namespace.clone(),
@@ -8657,22 +8670,14 @@ async fn run_cypher_multi(
             },
             hints.take(),
         );
-        let elapsed = started.elapsed();
+        let (elapsed, result) = result;
         match result {
-            Ok(rows) => {
-                let (columns, rows) = rows_to_json(&plan, &rows);
-                ObservedQuery {
-                    kind: Some(QueryKind::Read),
-                    ok: true,
-                    elapsed,
-                    response: Json(CypherResponse {
-                        columns,
-                        rows,
-                        write_outcome: None,
-                    })
-                    .into_response(),
-                }
-            }
+            Ok(output) => ObservedQuery {
+                kind: Some(QueryKind::Read),
+                ok: true,
+                elapsed,
+                response: output.into_response(&plan),
+            },
             Err(e) => ObservedQuery {
                 kind: Some(QueryKind::Read),
                 ok: false,

@@ -605,6 +605,35 @@ pub(crate) fn cached_table(absolute: &str) -> Option<Arc<ParTable>> {
     cache().lock().unwrap().tables.get(absolute).cloned()
 }
 
+/// 3.6 gate r4 (v4-guard-mem): drop every parsed sidecar, from the memory
+/// governor's reclaim ([`crate::clear_shared_caches`]). The tables are
+/// reconstructible (re-read from their immutable objects on the next use),
+/// and this cache sits outside the cache budget, so without this a process
+/// under pressure kept up to its 64 MiB. `NAMIDB_PARALLEL_EDGE_META_RECLAIM=0`
+/// keeps them across a reclaim (3.6.0-rc4). Returns the bytes released.
+pub(crate) fn clear_cache_for_reclaim() -> usize {
+    if crate::background::env_flag_off("NAMIDB_PARALLEL_EDGE_META_RECLAIM") {
+        return 0;
+    }
+    let mut cache = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let freed = cache.bytes;
+    cache.tables.clear();
+    cache.order.clear();
+    cache.bytes = 0;
+    freed
+}
+
+/// Bytes the parsed-sidecar cache holds now.
+#[doc(hidden)]
+pub fn cached_bytes() -> usize {
+    cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bytes
+}
+
 pub(crate) fn remember_table(absolute: &str, table: Arc<ParTable>) {
     let budget = cache_budget();
     let size = table.approx_bytes();
@@ -713,6 +742,21 @@ mod tests {
         let (_, _, body) = collector.finish(&paths, 0, &Uuid::nil(), "R").unwrap();
         let table = ParTable::decode("t", &body).unwrap();
         assert!(table.find(&[4; 16], &[9; 16], 3).is_some());
+    }
+
+    /// 3.6 gate r4: a governor reclaim empties the parsed-sidecar cache.
+    #[test]
+    fn reclaim_empties_the_table_cache() {
+        let table = Arc::new(ParTable {
+            reserved_rows: 0,
+            entries: Vec::new(),
+        });
+        remember_table("r4-reclaim/one", table.clone());
+        assert!(cached_table("r4-reclaim/one").is_some());
+        assert!(cached_bytes() >= table.approx_bytes());
+        clear_cache_for_reclaim();
+        assert!(cached_table("r4-reclaim/one").is_none());
+        assert_eq!(cached_bytes(), 0);
     }
 
     #[test]
