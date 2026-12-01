@@ -604,6 +604,10 @@ async fn a_deferred_open_that_fails_serves_from_ram() {
         .await
         .unwrap();
     assert!(!cache.direct_io());
+    // What it reports is what it runs: no device.
+    assert!(!cache.is_hybrid());
+    assert_eq!(cache.disk_capacity_bytes(), 0);
+    assert_eq!(cache.disk_index_estimate_bytes(), 0);
     let all = (OBJECTS * OBJECT_BYTES) as u64 / PAGE;
     assert_eq!(fixture.read_all(&cache).await, all);
     assert!(fixture.read_all(&cache).await < all, "the RAM tier caches");

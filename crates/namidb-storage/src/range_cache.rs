@@ -1467,8 +1467,17 @@ impl ImmutableRangeCache {
         })
     }
 
+    /// The configuration in effect: for a deferred open, the opened cache's
+    /// once it is ready (its device may have been lowered to the disk space
+    /// there was, or have fallen back to RAM), the requested one before.
     pub fn config(&self) -> &RangeCacheConfig {
-        &self.config
+        match &self.cache {
+            RangeCacheBackend::Deferred(deferred) => deferred
+                .ready
+                .get()
+                .map_or(self.config.as_ref(), ImmutableRangeCache::config),
+            _ => &self.config,
+        }
     }
 
     /// Whether the device was opened with direct I/O (false without one,
@@ -1576,15 +1585,15 @@ impl ImmutableRangeCache {
         // Foyer 0.22.3's `HybridCache::is_hybrid()` misidentifies its noop
         // storage engine as enabled because its `TypeId` check observes the
         // erased Arc. Our validated configuration is the authoritative mode.
-        self.config.is_hybrid()
+        self.config().is_hybrid()
     }
 
     pub fn ram_budget_bytes(&self) -> usize {
-        self.config.ram_budget_bytes
+        self.config().ram_budget_bytes
     }
 
     pub fn memory_capacity_bytes(&self) -> usize {
-        self.config.memory_capacity_bytes()
+        self.config().memory_capacity_bytes()
     }
 
     pub fn memory_usage_bytes(&self) -> usize {
@@ -1592,15 +1601,15 @@ impl ImmutableRangeCache {
     }
 
     pub fn write_buffer_reservation_bytes(&self) -> usize {
-        self.config.write_buffer_reservation_bytes()
+        self.config().write_buffer_reservation_bytes()
     }
 
     pub fn disk_index_estimate_bytes(&self) -> usize {
-        self.config.disk_index_estimate_bytes()
+        self.config().disk_index_estimate_bytes()
     }
 
     pub fn disk_capacity_bytes(&self) -> usize {
-        self.config.disk_capacity_bytes
+        self.config().disk_capacity_bytes
     }
 
     pub fn disk_read_bytes(&self) -> usize {
@@ -1986,7 +1995,7 @@ impl ImmutableRangeCache {
     /// [`DeviceTierOptions::span_disk_only`], else a plain insert (3.5.4).
     fn persist_span(&self, path: &str, token: &str, span: Range<u64>, wire: Bytes) {
         // Refused by admission: only a later miss.
-        let _ = if self.config.device.span_disk_only {
+        let _ = if self.config().device.span_disk_only {
             self.insert_disk_only(path, token, span, wire)
         } else {
             self.insert(path, token, span, wire)
@@ -2005,7 +2014,7 @@ impl ImmutableRangeCache {
         let key = ImmutableRangeKey::new(path, token, span)?;
         let found = self.get_key(&key).await?;
         if let Some(bytes) = &found {
-            if self.config.device.span_disk_only
+            if self.config().device.span_disk_only
                 && self.is_hybrid()
                 && !self.memory_only(bytes.len())
             {
@@ -2068,7 +2077,8 @@ impl ImmutableRangeCache {
         let end = key.range.end;
         let counters = self.counters.clone();
         let memory_only = self.memory_only(expected);
-        let memory_first = self.is_hybrid() && !memory_only && self.config.device.memory_first_hits;
+        let memory_first =
+            self.is_hybrid() && !memory_only && self.config().device.memory_first_hits;
         let (value, source) = self
             .cache
             .get_or_fetch(
@@ -2149,7 +2159,7 @@ impl ImmutableRangeCache {
         let Ok(len) = usize::try_from(key.len()) else {
             return false;
         };
-        if len == 0 || len > self.config.max_entry_bytes {
+        if len == 0 || len > self.config().max_entry_bytes {
             return false;
         }
         if self.is_hybrid() && !self.memory_only(len) {
@@ -2167,8 +2177,8 @@ impl ImmutableRangeCache {
     /// memory too. Routing remains a function of the length alone.
     fn memory_only(&self, len: usize) -> bool {
         self.is_hybrid()
-            && (len < self.config.disk_min_entry_bytes()
-                || len > self.config.disk_max_entry_bytes())
+            && (len < self.config().disk_min_entry_bytes()
+                || len > self.config().disk_max_entry_bytes())
     }
 
     fn validate_value(
