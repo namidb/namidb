@@ -38,8 +38,17 @@ def manifest_dir(uri: str) -> Path:
 
 
 def current_manifest(uri: str) -> dict:
+    """The current manifest, resolved as the engine resolves it: from the
+    advisory `current.json`, forward through the version pointers. The
+    advisory may lag the newest pointer by a version (a writer claim leaves
+    its PUT owed to the next commit or flush tick, 3.6)."""
     d = manifest_dir(uri)
     pointer = json.loads((d / "current.json").read_text())
+    while True:
+        newer = d / "pointer" / f"p{pointer['version'] + 1:016d}.json"
+        if not newer.exists():
+            break
+        pointer = json.loads(newer.read_text())
     root = d.parent.parent
     return json.loads((root / pointer["manifest_path"]).read_text())
 
