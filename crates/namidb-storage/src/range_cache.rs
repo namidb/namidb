@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use foyer::{
-    BlockEngineConfig, Cache, CacheBuilder, CacheProperties, DeviceBuilder, FsDeviceBuilder, Hint,
-    HybridCache, HybridCacheBuilder, HybridCachePolicy, RecoverMode, Source,
+    BlockEngineConfig, Cache, CacheBuilder, DeviceBuilder, FsDeviceBuilder, HybridCache,
+    HybridCacheBuilder, HybridCachePolicy, RecoverMode, Source,
 };
 use fs2::FileExt as _;
 use futures::{stream, FutureExt, StreamExt, TryStreamExt};
@@ -1009,79 +1009,6 @@ pub struct DeviceTierStats {
     pub direct_io: bool,
 }
 
-/// Env knob for [`evict_first_scope`]: `0`/`off` inserts warm-up bytes
-/// read inside the scope like any other entry (3.6.0-rc4).
-pub const WARM_EVICT_FIRST_ENV: &str = "NAMIDB_WARM_EVICT_FIRST";
-
-tokio::task_local! {
-    static EVICT_FIRST: ();
-}
-
-/// Test override for [`evict_first_enabled`]: 0 none, 1 on, 2 off.
-static EVICT_FIRST_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Whether [`evict_first_scope`] marks its entries (`NAMIDB_WARM_EVICT_FIRST`,
-/// on by default since 3.6 r4).
-pub fn evict_first_enabled() -> bool {
-    match EVICT_FIRST_OVERRIDE.load(Ordering::Relaxed) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var(WARM_EVICT_FIRST_ENV)
-                .map(|value| value.trim().to_ascii_lowercase())
-                .as_deref(),
-            Ok("0" | "false" | "off" | "no")
-        )
-    })
-}
-
-#[doc(hidden)]
-pub fn set_evict_first_for_tests(enabled: Option<bool>) {
-    EVICT_FIRST_OVERRIDE.store(
-        match enabled {
-            None => 0,
-            Some(true) => 1,
-            Some(false) => 2,
-        },
-        Ordering::Relaxed,
-    );
-}
-
-/// Run `work` so that every range it brings into the RAM tier of a
-/// memory-only cache is evicted before anything else (Foyer's low-priority
-/// LRU list), until a read outside such a scope uses it, which keeps it like
-/// any other entry from then on.
-///
-/// 3.6 r4: the open-time warm-up's sidecar leaves (3.6 c-cold, up to an
-/// eighth of the RAM budget, ~62 MB on the gate store) were warmed last, so
-/// once statements filled the cache the LRU evicted the oldest entries
-/// first: the vector code blocks warmed at the start of the same warm-up,
-/// which 3.5.5 still held. The first range-filtered vector search after an
-/// open then fetched 470 more blocks than 3.5.5 (1.9 s against 1.0 s).
-/// Inside this scope a speculative leaf takes the room of nothing a
-/// statement read or 3.5.5 warmed. The hybrid (NVMe) tier is unchanged.
-/// Only the task that awaits the returned future is in the scope.
-pub async fn evict_first_scope<F: Future>(work: F) -> F::Output {
-    if evict_first_enabled() {
-        EVICT_FIRST.scope((), work).await
-    } else {
-        work.await
-    }
-}
-
-/// Whether the current task runs inside [`evict_first_scope`].
-pub fn in_evict_first_scope() -> bool {
-    EVICT_FIRST.try_with(|_| ()).is_ok()
-}
-
-fn evict_first_properties() -> CacheProperties {
-    CacheProperties::default().with_hint(Hint::Low)
-}
-
 /// Backing store for the range cache.
 ///
 /// A memory-only cache is deliberately *not* a `HybridCache` with no device.
@@ -1108,18 +1035,6 @@ enum RangeCacheBackend {
 }
 
 impl RangeCacheBackend {
-    /// A read outside [`evict_first_scope`] of an entry brought in by one
-    /// (or of a fetch it joined): re-insert it as an ordinary entry, so what
-    /// statements use is kept like everything else they read.
-    fn promote_on_use(cache: &Cache<String, Bytes>, entry: foyer::CacheEntry<String, Bytes>) {
-        if entry.properties().hint() == Hint::Low && !in_evict_first_scope() {
-            let key = entry.key().clone();
-            let value = entry.value().clone();
-            drop(entry);
-            cache.insert(key, value);
-        }
-    }
-
     fn usage(&self) -> usize {
         match self {
             Self::Memory(cache) => cache.usage(),
@@ -1151,13 +1066,6 @@ impl RangeCacheBackend {
     /// `memory_only` keeps a hybrid cache's entry off its device.
     fn insert(&self, key: String, value: Bytes, memory_only: bool) {
         match self {
-            Self::Memory(cache) if in_evict_first_scope() => {
-                // A key already resident keeps its place (a speculative
-                // re-read must not demote what a statement uses).
-                if !cache.contains(&key) {
-                    cache.insert_with_properties(key, value, evict_first_properties());
-                }
-            }
             Self::Memory(cache) => {
                 cache.insert(key, value);
             }
@@ -1208,11 +1116,9 @@ impl RangeCacheBackend {
         memory_only: bool,
     ) -> Result<Option<(Bytes, Source)>, RangeCacheError> {
         match self {
-            Self::Memory(cache) => Ok(cache.get(key).map(|entry| {
-                let found = (entry.value().clone(), entry.source());
-                Self::promote_on_use(cache, entry);
-                found
-            })),
+            Self::Memory(cache) => Ok(cache
+                .get(key)
+                .map(|entry| (entry.value().clone(), entry.source()))),
             Self::Hybrid(cache) if memory_only => Ok(cache
                 .memory()
                 .get(key)
@@ -1238,24 +1144,9 @@ impl RangeCacheBackend {
         FU: Future<Output = Result<Bytes, anyhow::Error>> + Send + 'static,
     {
         match self {
-            Self::Memory(cache) if in_evict_first_scope() => {
-                let entry = cache
-                    .get_or_fetch(key, move || {
-                        let fetched = fetch();
-                        async move {
-                            fetched
-                                .await
-                                .map(|value| (value, evict_first_properties()))
-                        }
-                    })
-                    .await?;
-                Ok((entry.value().clone(), entry.source()))
-            }
             Self::Memory(cache) => {
                 let entry = cache.get_or_fetch(key, fetch).await?;
-                let found = (entry.value().clone(), entry.source());
-                Self::promote_on_use(cache, entry);
-                Ok(found)
+                Ok((entry.value().clone(), entry.source()))
             }
             Self::Hybrid(cache) if memory_only => {
                 let entry = cache.memory().get_or_fetch(key, fetch).await?;
@@ -1745,17 +1636,6 @@ impl ImmutableRangeCache {
             )));
         }
         Ok(output.freeze())
-    }
-
-    /// Whether a range is resident in the RAM tier, without touching its
-    /// recency or priority (tests only).
-    #[cfg(test)]
-    fn resident(&self, object_path: &str, generation: &str, range: Range<u64>) -> bool {
-        let key = ImmutableRangeKey::new(object_path, generation, range).unwrap();
-        match &self.cache {
-            RangeCacheBackend::Memory(cache) => cache.contains(&self.storage_key(&key)),
-            RangeCacheBackend::Hybrid(cache) => cache.memory().contains(&self.storage_key(&key)),
-        }
     }
 
     /// Read one generation-pinned range.
@@ -4100,124 +3980,6 @@ mod tests {
             other.storage_key(&a),
             "store namespace must isolate identical paths and generations"
         );
-    }
-
-    /// 3.6 r4 (first-touch search after an open): what the warm-up's
-    /// speculative tier (sidecar leaves) brings in is evicted before the
-    /// entries warmed ahead of it (vector codes) and before what statements
-    /// read, until a statement uses it. Counts the authoritative re-reads a
-    /// statement pays for the "codes" once the cache has filled: none with
-    /// the scope, several with `NAMIDB_WARM_EVICT_FIRST=0` (3.6.0-rc4, where
-    /// the LRU dropped the oldest entries, the codes, first).
-    #[tokio::test]
-    async fn evict_first_scope_entries_go_before_warmed_codes_and_statement_reads() {
-        async fn scenario(evict_first: bool) -> (usize, usize, bool) {
-            set_evict_first_for_tests(Some(evict_first));
-            let cache = ImmutableRangeCache::open(memory_config(64 * 1024))
-                .await
-                .unwrap();
-            let block = |object: &str, index: u64| {
-                (object.to_string(), index * 4096..(index + 1) * 4096)
-            };
-            let value = |byte: u8| Bytes::from(vec![byte; 4096]);
-            // The open-time warm-up: codes first, then the speculative tier.
-            for index in 0..5 {
-                let (path, range) = block("codes", index);
-                assert!(cache.insert(&path, "v1", range, value(1)).unwrap());
-            }
-            evict_first_scope(async {
-                for index in 0..5 {
-                    let (path, range) = block("leaves", index);
-                    assert!(cache.insert(&path, "v1", range, value(2)).unwrap());
-                }
-                // A warm-up read-through lands in the same tier.
-                let (path, range) = block("leaves", 5);
-                cache
-                    .get_or_fetch(&path, "v1", range, || async {
-                        Ok::<_, std::io::Error>(Bytes::from(vec![2; 4096]))
-                    })
-                    .await
-                    .unwrap();
-            })
-            .await;
-            // A statement uses one leaf: from then on it is kept like the rest.
-            let (path, range) = block("leaves", 0);
-            assert!(cache.get(&path, "v1", range).await.unwrap().is_some());
-            // Statements read new ranges until four entries have been
-            // evicted (fewer than the five unused leaves).
-            let all: Vec<(String, Range<u64>)> = (0..5)
-                .map(|index| block("codes", index))
-                .chain((0..6).map(|index| block("leaves", index)))
-                .collect();
-            let mut statement_blocks = 0u64;
-            let evicted = |statement_blocks: u64| {
-                all.iter()
-                    .cloned()
-                    .chain((0..statement_blocks).map(|index| block("statement", index)))
-                    .filter(|(path, range)| !cache.resident(path, "v1", range.clone()))
-                    .count()
-            };
-            while evicted(statement_blocks) < 4 {
-                assert!(statement_blocks < 64, "the cache never filled");
-                let (path, range) = block("statement", statement_blocks);
-                assert!(cache.insert(&path, "v1", range, value(3)).unwrap());
-                statement_blocks += 1;
-            }
-            let statements_kept = (0..statement_blocks).all(|index| {
-                let (path, range) = block("statement", index);
-                cache.resident(&path, "v1", range)
-            });
-            let unused_leaves_left = (1..6)
-                .filter(|&index| {
-                    let (path, range) = block("leaves", index);
-                    cache.resident(&path, "v1", range)
-                })
-                .count();
-            let used_leaf_kept = {
-                let (path, range) = block("leaves", 0);
-                cache.resident(&path, "v1", range)
-            } && statements_kept;
-            // The first range-filtered search after the open reads every code
-            // block: count what it fetches again.
-            let fetches = Arc::new(AtomicUsize::new(0));
-            for index in 0..5 {
-                let (path, range) = block("codes", index);
-                let fetches = fetches.clone();
-                cache
-                    .get_or_fetch(&path, "v1", range, move || async move {
-                        fetches.fetch_add(1, AtomicOrdering::Relaxed);
-                        Ok::<_, std::io::Error>(Bytes::from(vec![1; 4096]))
-                    })
-                    .await
-                    .unwrap();
-            }
-            set_evict_first_for_tests(None);
-            (
-                fetches.load(AtomicOrdering::Relaxed),
-                unused_leaves_left,
-                used_leaf_kept,
-            )
-        }
-
-        let (refetched, unused_leaves_left, used_leaf_kept) = scenario(true).await;
-        assert_eq!(
-            refetched, 0,
-            "a speculative entry took the room of a warmed code block"
-        );
-        assert_eq!(
-            unused_leaves_left, 1,
-            "the four evictions were not all unused speculative entries"
-        );
-        assert!(
-            used_leaf_kept,
-            "a leaf a statement used, or a statement's own read, was evicted"
-        );
-
-        // 3.6.0-rc4 behaviour behind the knob: the oldest entries, the codes,
-        // go first, and the first search fetches them again.
-        let (refetched, unused_leaves_left, _) = scenario(false).await;
-        assert!(refetched > 0, "rc4 order unexpectedly kept every code block");
-        assert_eq!(unused_leaves_left, 5);
     }
 
     #[tokio::test]

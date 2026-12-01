@@ -22,9 +22,8 @@
 //!    many of those trees as fit [`leaf_budget_bytes`], smallest first.
 //!
 //! Everything lands in the shared range cache, whose RAM budget bounds it and
-//! which evicts it only to make room, and tier 2 first of all (see
-//! [`crate::range_cache::evict_first_scope`]); the node records (the data)
-//! are never read here. `NAMIDB_WARM_SIDECARS=0` restores 3.6 before this change,
+//! which evicts it only to make room; the node records (the data) are never
+//! read here. `NAMIDB_WARM_SIDECARS=0` restores 3.6 before this change,
 //! `navigation` keeps tier 1 only.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -322,27 +321,19 @@ impl Snapshot<'_> {
                     }
                 }
             });
-        // 3.6 r4: leaves and postings are speculative (no statement has
-        // asked for them), so they are the first entries the RAM tier
-        // evicts, before the vector codes and text metadata warmed ahead of
-        // them, until a statement uses them (`NAMIDB_WARM_EVICT_FIRST=0`:
-        // ordinary entries, 3.6.0-rc4).
-        crate::range_cache::evict_first_scope(async move {
-            let mut warming = futures::stream::iter(warms).buffer_unordered(LEAF_FANOUT);
-            let mut bytes = 0u64;
-            while let Some(result) = warming.next().await {
-                let warmed = result?;
-                if warmed.leaf_pages > 0 {
-                    LEAF_TREES.fetch_add(1, Ordering::Relaxed);
-                }
-                LEAF_PAGES.fetch_add(warmed.leaf_pages as u64, Ordering::Relaxed);
-                POSTINGS.fetch_add(warmed.postings as u64, Ordering::Relaxed);
-                LEAF_BYTES.fetch_add(warmed.bytes, Ordering::Relaxed);
-                bytes = bytes.saturating_add(warmed.bytes);
+        let mut warming = futures::stream::iter(warms).buffer_unordered(LEAF_FANOUT);
+        let mut bytes = 0u64;
+        while let Some(result) = warming.next().await {
+            let warmed = result?;
+            if warmed.leaf_pages > 0 {
+                LEAF_TREES.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(bytes)
-        })
-        .await
+            LEAF_PAGES.fetch_add(warmed.leaf_pages as u64, Ordering::Relaxed);
+            POSTINGS.fetch_add(warmed.postings as u64, Ordering::Relaxed);
+            LEAF_BYTES.fetch_add(warmed.bytes, Ordering::Relaxed);
+            bytes = bytes.saturating_add(warmed.bytes);
+        }
+        Ok(bytes)
     }
 }
 
