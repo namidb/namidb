@@ -15,6 +15,767 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-01
+
+3.6.0 is a feature release. Write statements run concurrently, relationships
+can be parallel, the Cypher surface gains subquery expressions, map
+projection, `CALL ... IN TRANSACTIONS`, statement lists and the temporal,
+duration, point and math functions, and a server can run as a read replica.
+Most of the release is also work removed from the read and write paths: fewer
+dependent object-store round trips, fewer rows materialised, and warm state
+that survives restarts and flushes.
+
+Every new behaviour that an existing client can observe has an environment
+switch back to 3.5.5; they are collected in the table under **Upgrade and
+rollback**. A database keeps the 3.5.5 on-disk format until it first uses
+parallel relationships, a relationship-property index or a language
+full-text analyzer.
+
+### Breaking and behaviour changes
+
+These are the changes a 3.5.5 client or operator can observe without changing
+anything on its side. Each one names its switch.
+
+- **A second `CREATE` between the same two nodes adds a relationship.** In
+  3.5.5, `CREATE (a)-[:T]->(b)` on a pair that already had a `T`
+  relationship replaced it (an upsert of its properties). It now adds a
+  second, parallel relationship, as in Neo4j. A loader that re-runs the same
+  `CREATE` now duplicates relationships, up to
+  `NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR` (default 4096) per type and pair, and
+  then gets a `relationship limit reached` error.
+  - Each relationship of a pair has its own identity. The first keeps the
+    `id(r)` / `elementId(r)` it had before; later ones carry a `#<n>`
+    ordinal suffix. Over HTTP such a relationship also has an `element_id`
+    field; the first of a pair renders exactly as before.
+  - `MERGE (a)-[:T {p: $v}]->(b)` on a pair whose relationship has other
+    property values creates a parallel relationship (3.5.5 overwrote it).
+    `MERGE (a)-[:T]->(b)` on a pair with N relationships returns N rows and
+    runs `ON MATCH` N times.
+  - `count`, expansion, variable-length paths (a relationship is used at most
+    once per path; both relationships of a pair can each be used once),
+    `DELETE r`, `SET r.p` and `DETACH DELETE` see every relationship.
+  - The relationship property name `__namidb_parallel` is reserved.
+  - The commit that creates a database's first parallel relationship raises
+    its storage format to 3 (see **Upgrade and rollback**).
+  - `NAMIDB_PARALLEL_EDGES=0` restores the 3.5.5 replace on new writes.
+    Relationships that are already parallel are kept and read; a `CREATE`
+    with the switch off on such a pair replaces only its first relationship.
+- **An inline property map on a `MATCH` relationship filters.**
+  `MATCH (a)-[r:T {p: 1}]->(b)` ignored the map in 3.5.5 (also under `SET`
+  and `DELETE`, and a `count(r)` returned the whole type). It now filters,
+  so results can shrink. The same map on a variable-length or `OPTIONAL`
+  relationship is rejected with a message pointing to `WHERE`.
+  `NAMIDB_MATCH_REL_PROPERTIES=0` restores the 3.5.5 behaviour.
+- **HTTP renders temporal values as ISO-8601.** A `DATE` value is now
+  `"2026-11-25"` instead of a day count (`"20782"`); MCP also renders
+  `DATETIME` as an ISO-8601 string. New `TIME`, `LOCALTIME` and `DURATION`
+  values render as ISO strings and points as `{crs, srid, x, y[, z]}` maps.
+  Over Bolt, the standard Duration, Time, LocalTime and Point structures are
+  now decoded as parameters (3.5.5 read them as plain maps) and returned as
+  such. Temporal accessors such as `d.year` return values where 3.5.5 returned
+  null, and temporal arithmetic that was a type error now evaluates.
+  `NAMIDB_JSON_TEMPORAL_LEGACY=1` restores the 3.5.5 JSON rendering;
+  `NAMIDB_CYPHER_VALUE_FUNCTIONS=0` turns the new functions, accessors,
+  operators and Bolt structures off.
+- **`/v0/cypher` accepts statement lists.** A body with `statements: [...]`
+  runs several statements and answers `{"results": [...]}`, one entry per
+  statement. The first failing statement stops the list; the answer carries
+  its status and error, `failed_statement` (its 0-based index) and the
+  `results` before it. A body with both `query` and `statements` is now a
+  400 (3.5.5 ignored `statements`). `statement` and `parameters` are accepted
+  as aliases of `query` and `params`, and `params: null` is accepted. The
+  single-statement form is unchanged. `NAMIDB_HTTP_MULTI_STATEMENTS=0` turns
+  lists off (the aliases stay).
+- **An HTTP write whose client goes away is cancelled.** A write statement
+  whose HTTP client disconnects, or that reaches the server's request
+  ceiling, is now stopped at its next check and rolled back; nothing of it
+  is committed. In 3.5.5 it ran on and committed unseen, so fire-and-forget
+  clients and clients that half-close their socket lose such writes now.
+  `NAMIDB_WRITE_CANCEL_ON_DISCONNECT=0` restores the 3.5.5 behaviour. Over
+  Bolt, an auto-commit `RUN` interrupted by `RESET` or a disconnect is
+  stopped the same way: its apply gets up to `NAMIDB_BOLT_CANCEL_GRACE_MS`
+  (default 1000) to stop at a check before its staging is dropped, and the
+  `RESET` answers after that (`0` drops it at once, as 3.5.5 did).
+- **Per-request timeouts are honoured.** The `timeout_ms` field of a
+  `/v0/cypher` body, ignored by 3.5.5, now lowers the statement's timeout
+  (or raises it up to `NAMIDB_WRITE_TIMEOUT_MAX` / `NAMIDB_QUERY_TIMEOUT_MAX`
+  when the operator sets them). A value that is not a non-negative integer
+  makes the request fail with 422. Bolt `tx_timeout` on `RUN` and `BEGIN` is
+  honoured the same way (`NAMIDB_BOLT_TX_TIMEOUT=0` ignores it).
+- **Timeout, cancel and memory errors carry more.** A write that times out or
+  is cancelled answers with `committed: false`, `timeout_ms`, `elapsed_ms`
+  and a `progress` object (nodes and relationships created and deleted,
+  properties and labels set); the Bolt `TransactionTimedOut` message carries
+  the same counts. A statement stopped by its memory budget names the
+  operator, the rows it had produced, the sizes and the
+  `NAMIDB_QUERY_MEMORY_MAX_BYTES` knob. Status codes are unchanged; the
+  message texts changed.
+- **Version tokens.** Every successful `/v0/cypher` answer carries
+  `X-NamiDB-Version: <N>`, the database version it reflects
+  (`NAMIDB_HTTP_VERSION_HEADER=0` drops it). A Bolt auto-commit statement
+  that writes now returns a `bookmark` in its closing summary
+  (`NAMIDB_BOLT_AUTOCOMMIT_BOOKMARK=0`), and bookmarks name their database,
+  `namidb:<database>:v<N>`; the 3.5.5 form `namidb:v<N>` is still accepted
+  (`NAMIDB_BOLT_BOOKMARK_FORMAT=legacy` emits it).
+- **Concurrent write statements.** Eligible auto-commit writes run without
+  holding the database writer and are validated at commit (see **Write
+  path**). Results stay serializable, but acknowledged writes are ordered by
+  commit, not by arrival, a statement can be re-run after a conflict, and
+  its worst-case latency grows by the optimistic attempts.
+  `NAMIDB_CONCURRENT_WRITES=0` restores the 3.5.5 single writer.
+- **Schema listings hide empty names.** `db.labels()`,
+  `db.relationshipTypes()`, `db.schema.visualization()` and the GUI schema
+  procedures no longer list a label or relationship type whose last element
+  was deleted, unless a constraint or index still names it (flagged
+  `empty: true` in the visualization). `NAMIDB_SCHEMA_LIST_LIVE_ONLY=0`
+  restores the 3.5.5 listing.
+- **Delete counters are exact and `DELETE a, r` works in any order.** A node
+  or relationship reached by several rows, a self-loop, or a relationship
+  that is both named and detached is counted once (3.5.5 over-counted).
+  `MATCH (a)-[r]->(b) DELETE a, r` now succeeds; 3.5.5 accepted only
+  `DELETE r, a`. Deleting a connected node without `DETACH` is still refused.
+  `NAMIDB_DELETE_BATCH=0` restores the 3.5.5 per-row deletes.
+- **Row order without `ORDER BY` can change.** Patterns now start at their
+  most selective node, correlated lookups replace hash joins, and
+  relationship-index seeks yield candidates in node-id order. Rows are the
+  same; only their order without `ORDER BY` differs. Switches:
+  `NAMIDB_ANCHOR_SELECTIVITY=0`, `NAMIDB_CORRELATED_LOOKUP=0`,
+  `NAMIDB_REL_INDEX=0`.
+- **`EXISTS` anchored on a label-agnostic property lookup is no longer always
+  false.** 3.5.5 treated the lookup as a label. There is no switch: this is a
+  correctness fix.
+- **Subscripts on typed vectors.** `v[i]` on a vector value returns its
+  element; 3.5.5 returned null. `NAMIDB_VECTOR_SUBSCRIPT=0` restores null.
+- **Statements that used to fail can answer.** Many shapes that stopped with
+  a 413 (memory or row cap) or a 504 in 3.5.5 now return results, and some
+  that are provably over the row cap or the search result cap are refused at
+  once instead of after reading up to the cap.
+- **Vector results.** A filtered `search.vector` (and the dense leg of a
+  filtered `search.hybrid`) whose filter admits at most
+  `NAMIDB_VECTOR_FILTER_EXACT_CAP` nodes (default 1024) scores exactly those
+  nodes, and a filter that admits nothing returns no rows without probing:
+  such answers are exact where 3.5.5 could return fewer than `k` or an
+  approximate set. Scores of an index declared int8 over a base that already
+  returns exact scores are no longer re-scored from the nodes and can differ
+  in their last bits. `NAMIDB_VECTOR_FILTER_LEGACY=1` turns every 3.6
+  filtered-vector route off.
+- **Background object-store traffic.** A running engine now also reads what
+  each flush or compaction publishes (`NAMIDB_WARM_PUBLISHED=0`), sends a few
+  `HEAD` requests of `.namidb-keepalive` every 20 s while statements have run
+  in the last 15 minutes (`NAMIDB_STORE_KEEPALIVE_SECS=0`), and resumable
+  index builds write progress under `build/<job>/` with a retention lease in
+  `manifest/pins/` (`NAMIDB_SEARCH_BUILD_CHECKPOINT_SECS=0`).
+- **Oversized HTTP bodies get a readable 413.** A `/v0/cypher` body over the
+  limit is read and discarded (up to `NAMIDB_HTTP_OVERSIZE_DRAIN_BYTES`,
+  default 64 MiB, and `NAMIDB_HTTP_OVERSIZE_DRAIN_MS`, default 10000) before
+  the 413 is sent, so the client gets the error instead of a reset. `0`
+  restores the immediate close.
+- **`/v0/version`** also reports `newest_storage_format`.
+
+### Highlights
+
+- **Multiple writers per database.** Auto-commit writes (`UNWIND ... CREATE`
+  batches, `CREATE`, keyed `MERGE`, `MATCH` by id or unique key followed by
+  `SET` / `REMOVE` / `DELETE`, `FOREACH`, writing `CALL {}`) run concurrently
+  on private forks of the writer and are validated and committed through group
+  commit.
+- **Parallel relationships and relationship-property indexes.**
+- **New Cypher:** `COUNT { }` and `COLLECT { }` subquery expressions, map
+  projection, `YIELD ... WHERE`, `CALL (a, b) { }`, `CALL { } IN
+  TRANSACTIONS [OF n ROWS]`, `CALL` after `MATCH` / `WITH` / `UNWIND` and
+  after writes, `DROP CONSTRAINT`, temporal, duration, point and math
+  functions, and statement lists over HTTP.
+- **Search:** Spanish and English full-text analyzers, `algo.nodeSimilarity`,
+  filtered vector and full-text routes that read only what the filter admits,
+  `LIMIT` pushed into `search.bm25`, and resumable full-text and vector index
+  builds.
+- **Read replicas** (`namidb-server --role replica`) with bounded staleness
+  and read-your-writes through version tokens.
+- **Cold start and warm state:** a namespace serves reads before its writer
+  claim, the open resolves its manifest without a listing, and the warm-up
+  covers what the first statements read and follows every flush and
+  compaction.
+- **Fewer round trips everywhere:** concurrent sidecar probes, batched
+  traversals and deletes, coalesced vector reads, per-class object-store
+  request caps with a reserved lane for statements.
+
+### Write path
+
+- **Fixed cost of a small write.** The property lookups a `MATCH` / `MERGE` on
+  a key performs probe the node SSTs' unique and equality sidecars
+  concurrently (`NAMIDB_SIDECAR_PROBE_FANOUT`, default 8, and
+  `NAMIDB_LOOKUP_PROBE_FANOUT`, default 16; `1` probes one SST after
+  another). A unique check the writer's unique index cannot answer yet reads
+  the key's postings from the sidecars instead of scanning the label, for
+  every key type: String, integer, float, boolean, date and composite keys
+  (`NAMIDB_UNIQUE_PROBE_POINT_SEED=0` scans the label;
+  `NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0` keeps the seed to String keys).
+  `UNWIND ... CREATE` / `MERGE` seed all of a batch's keys in one probe pass
+  (`NAMIDB_WRITE_KEY_BATCH=0` seeds row by row). Strict key semantics are
+  kept: `1` and `1.0` are distinct keys. The cache deltas a commit carries
+  read the previous versions of the written nodes once, concurrently with the
+  commit's writes.
+- **The writer's own uploads are served from memory.** The body and metadata
+  of each object this process just uploaded (an SST sidecar, a node locator)
+  are kept in a FIFO of `NAMIDB_FRESH_OBJECT_CACHE_BYTES` (default 64 MiB, at
+  most 16 MiB per object), so the first write after the writer's own flush or
+  compaction does not read back what it has just written. Cleared on memory
+  reclaim. `0` turns it off.
+- **Group commit.** With `--group-commit-window`, a batch is made durable with
+  the writer released: statements that arrive while a WAL or manifest write is
+  in flight keep executing and are made durable together by the next write
+  (`NAMIDB_GROUP_COMMIT_PIPELINE=0` commits under the writer lock). Each
+  statement is still acknowledged only after its own rows are durable, in
+  order; if a commit fails, every statement staged after it fails too and can
+  be retried. The statement holding the writer commits a waiting group once
+  the window has passed (`NAMIDB_GROUP_COMMIT_INLINE=0`). After installing a
+  batch, the committer waits, without the writer, for the statements it just
+  acknowledged to stage their next writes, for at most
+  `NAMIDB_GROUP_COMMIT_GATHER_PCT` (50) percent of the last commit's I/O and
+  `NAMIDB_GROUP_COMMIT_GATHER_MAX_MS` (50); a lone writer never waits
+  (`NAMIDB_GROUP_COMMIT_ADAPTIVE=0` seals at once).
+- **Concurrent write statements.** An eligible auto-commit statement (HTTP,
+  Bolt `RUN` outside an explicit transaction, each batch of `CALL { } IN
+  TRANSACTIONS`) runs on a private fork of the writer, then retakes it
+  briefly to check that nothing it read was written in the meantime and to
+  stage its writes. A conflicting statement is re-run
+  (`NAMIDB_WRITE_CONFLICT_RETRIES`, default 2) and finally runs the 3.5.5
+  way. Write skew is impossible.
+  - Runs concurrently: `UNWIND ... CREATE`, `CREATE` of nodes and
+    relationships, `MERGE` by a key or `_id` (also a relationship `MERGE`
+    with a bound endpoint), `MATCH` by `id()` or unique key followed by
+    `SET`, `REMOVE`, `DELETE`, `DETACH DELETE` or `CREATE`, `FOREACH`,
+    writing `CALL {}` subqueries, projections, filters, aggregates,
+    `DISTINCT`, `ORDER BY ... LIMIT` and `UNION` over those, and a search or
+    algorithm `CALL` after a write (it reads every node of its label).
+  - Keeps the writer for its whole run, as before: DDL, explicit Bolt
+    transactions, label scans, relationship traversals, joins, `OPTIONAL
+    MATCH` and other read subqueries, pattern predicates, key-less or
+    multi-hop `MERGE`.
+  - Bounds: `NAMIDB_CONCURRENT_WRITES_MAX` (forks per database, default 64;
+    `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=1` sizes it at 32 per CPU within
+    32 to 256), `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` (per process, default
+    128), read sets and footprint logs of at most 1M keys per statement and
+    database (`NAMIDB_CONCURRENT_WRITES_READ_KEYS`,
+    `NAMIDB_CONCURRENT_WRITES_LOG_KEYS`) and 4M per process
+    (`NAMIDB_CONCURRENT_WRITES_READ_KEYS_TOTAL`,
+    `NAMIDB_CONCURRENT_WRITES_LOG_KEYS_TOTAL`, shared fairly).
+    A fork's staged rows and read set are charged to the statement's memory
+    budget, and a fork does not start when the shared query pool has no
+    room. The optimistic attempts share one deadline: a statement gets one
+    write deadline when it first runs, the forks may use
+    `NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT` (default 50) of it, and it
+    retakes the writer at most once per attempt.
+  - While a sealed commit is in flight, a writer stages at most
+    `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` (256 MiB) behind it and the
+    process `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES` (1 GiB, shared
+    fairly between writers). A statement that starts behind a larger backlog
+    answers a retryable 503 `write_backlog`; a statement that starts with
+    nothing staged ahead of it is never refused. `0` = unbounded.
+- **Writes off the runtime.** A write statement executes on a thread of its
+  own instead of an async worker (HTTP and Bolt auto-commit, and statements
+  of explicit Bolt transactions), so long writes no longer delay `RETURN 1`
+  or health checks, and a Bolt `RESET` or disconnect stops a statement of an
+  explicit transaction at its next check and frees the writer
+  (`NAMIDB_WRITE_OFF_RUNTIME=0`, `NAMIDB_BOLT_TX_OFF_RUNTIME=0`). Reads that
+  touch no storage use a small gate of their own
+  (`NAMIDB_TRIVIAL_READ_SLOTS`, default 64; `NAMIDB_TRIVIAL_READ_BYPASS=0`).
+- **Batched deletes.** `DELETE` and `DETACH DELETE` find the relationships of
+  up to 1,024 nodes with one identity-only pass per relationship type and
+  direction (`NAMIDB_DELETE_BATCH_NODES`, at most 16384;
+  `NAMIDB_DELETE_SCAN_EDGES_PER_KEY`, default 512, decides when a small
+  relationship file is scanned once), and a bare `DELETE n` reads no
+  properties. Deleting many nodes no longer slows down with their number.
+  `NAMIDB_DELETE_BATCH=0` restores the per-row deletes.
+- **Timeouts.** `timeout_ms` (HTTP) and `tx_timeout` (Bolt) set a statement's
+  limit; a Bolt `BEGIN` timeout below the server's statement timeout is a
+  budget for the whole transaction, which is rolled back and releases the
+  writer when it expires, even if the client is idle (the next request gets
+  `TransactionTimedOut`). The derived HTTP request ceiling grows with
+  `NAMIDB_WRITE_TIMEOUT_MAX` / `NAMIDB_QUERY_TIMEOUT_MAX`.
+- **Requests.** HTTP parameters accept packed float vectors,
+  `{"$f32_b64": "<base64 of little-endian f32>"}` (about 3.7 times smaller
+  than a JSON array; `NAMIDB_HTTP_PACKED_VECTORS=0`), number arrays are
+  parsed straight into flat vectors (`NAMIDB_HTTP_COMPACT_PARAMS=0`), and
+  writes no longer copy their parameters before running.
+- **Smaller manifests.** When a flush adds a level-0 node SST, the older
+  level-0 NDV sketches are folded into its own, so a commit no longer
+  rewrites one sketch per level-0 file (`NAMIDB_MANIFEST_NDV_FOLD=0`; see
+  **Upgrade and rollback**). A compaction whose inputs only changed by that
+  fold still installs (`NAMIDB_COMPACT_INPUT_NDV_FOLD_TOLERANT=0`).
+- **Fixed:** a statement whose rows cannot all be staged drops its whole
+  batch, so a retry never makes part of it durable; a failed statement no
+  longer leaves its bytes counted against the staging caps; a commit's error
+  is kept when its batch is dropped; background flushes are no longer
+  superseded by commits that only record parallel-relationship WAL segments.
+
+### Reads and planner
+
+- **Patterns start at their most selective node.** A unique key, an id or a
+  posting lookup anywhere in a pattern, or in a later pattern of a
+  comma-separated `MATCH`, becomes the plan's leaf and the pattern expands
+  back from it (`NAMIDB_ANCHOR_SELECTIVITY=0`).
+- **Correlated lookups.** `MATCH (y:B) WHERE y.uid = x.prop` (also
+  `y.uid IN x.list` and inline maps) looks `y` up through its unique or
+  equality index per bound row, batched, instead of hashing all of `B`
+  (`NAMIDB_CORRELATED_LOOKUP=0`); numeric and temporal keys read the key
+  column once for all rows (`NAMIDB_CORRELATED_BATCH=0`).
+- **Traversals.** Variable-length patterns expand a window of seeds one level
+  at a time with one batched adjacency read per level
+  (`NAMIDB_VARLEN_LEVEL=0`); intermediate hops prove their endpoints from the
+  label sidecars instead of reading them (`NAMIDB_EXPAND_MULTIHOP_STUB=0`);
+  `LIMIT` ends an expansion early (`NAMIDB_EXPAND_CAP_EXIT=0`); wide windows
+  split into sub-windows (`NAMIDB_EXPAND_SUBWINDOWS=0`); targets carry only
+  the properties the statement reads (`NAMIDB_EXPAND_PROJECTION=0`);
+  multi-hop frontiers are read together and undirected hops read both
+  directions at once, with up to `NAMIDB_TRAVERSAL_READ_CONCURRENCY` (64)
+  adjacency reads in flight (`NAMIDB_TRAVERSAL_BATCH=0`); `SKIP` over
+  relationships hydrates only the page (`NAMIDB_REL_PAGE_LATE=0`,
+  `NAMIDB_REL_PAGE_KEY_SCAN_RATIO`); a large hop reads the needed columns
+  of its target label once (`NAMIDB_EXPAND_SCAN_TARGETS=0`,
+  `NAMIDB_EXPAND_SCAN_TARGETS_MAX_BYTES`, default 512 MiB).
+  `NAMIDB_GRAPH_EXEC_LEGACY=1` turns all of these off at once.
+- **`EXISTS`.** A whole-label existence check keeps one build row per node
+  (`NAMIDB_SEMI_JOIN_SEMI_MODE=0`), and an anchored one stays a correlated
+  probe that stops at the first match (`NAMIDB_DECORRELATE_COST_GATE=0`,
+  `NAMIDB_SEMI_APPLY_CAPPED=0`).
+- **Pagination.** `ORDER BY n.key SKIP s LIMIT l` over an indexed string key
+  proves candidates from index metadata and loads only the page
+  (`NAMIDB_ORDERED_PREFIX=legacy`); `WHERE n.key > $last ORDER BY n.key
+  LIMIT l` enters the index at the bound (`NAMIDB_KEYSET_SEEK=legacy`); an
+  `ORDER BY` over any expression keeps only the best `s + l` keys and loads
+  the page (`NAMIDB_LATE_TOPN=legacy`).
+- **Row pipeline.** Projections, `UNWIND`, `FOREACH`, list comprehensions,
+  quantifiers and `reduce` move values instead of copying them, and
+  aggregates over an `UNWIND`, a label scan or a single hop fold each row as
+  it is produced (`NAMIDB_ROW_PIPELINE=legacy`,
+  `NAMIDB_AGGREGATE_EXPAND_STREAM=0`, `NAMIDB_UNWIND_KEEP_LOOKUPS=0`). A
+  fused label-scan aggregate charges the rows it decodes to the statement's
+  budget, so it grows with one node file, not with the label. `collect()`
+  is charged for what it really holds (`NAMIDB_AGGREGATE_ACCOUNTING=0`).
+- **HTTP read bodies are streamed.** A read's JSON body is written row by row
+  on the query's own thread instead of building a tree of the whole result
+  first; a large result needs about half the peak memory and less CPU. The
+  bytes are identical. A cancel while the body is written ends the request as
+  a cancelled query. `NAMIDB_HTTP_READ_BODY=legacy` restores the 3.5.5 path.
+- **Bound the work before doing it.** A `LIMIT` moves below one-row
+  subqueries of a read (`NAMIDB_SUBQUERY_LIMIT_PUSHDOWN=0`; never below a
+  subquery that writes); a read whose result provably exceeds the row cap is
+  refused at once (`NAMIDB_EARLY_ROW_CAP=0`); `x IN $list` with at least 32
+  elements probes a hash set (`NAMIDB_IN_PARAM_SETS=0`); a node `MERGE`
+  without a unique constraint looks its key up instead of scanning the label
+  (`NAMIDB_MERGE_UNKEYED_LOOKUP=0`).
+- **Lookups.** Capped equality-index lookups decline as soon as their
+  postings exceed the cap (`NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE=0`); `IN`
+  search filters probe each index file once for all values
+  (`NAMIDB_FILTER_MEMBERSHIP_SEEK_MULTI_VALUE=0`); remembered posting lengths
+  decide before any read; speculative column reads next to a seek and the
+  probe fan-out follow the server's load (`NAMIDB_LOAD_AWARE=0`,
+  `NAMIDB_FILTER_MEMBERSHIP_SPECULATION=on|off`); long in-memory decodes
+  yield every `NAMIDB_COOPERATIVE_SLICE_US` (2000 µs). Numeric unique keys
+  inside a write transaction are probed instead of scanned
+  (`NAMIDB_TX_NUMERIC_PROBE=0`), and point lookups are batched
+  (`NAMIDB_POINT_LOOKUP_BATCHED=0`).
+- **Load signal.** The server counts running and queued reads and samples its
+  CPU use every 250 ms (cgroup-aware), exported as `namidb_reads_admitted`,
+  `namidb_reads_queued`, `namidb_cpu_busy_ratio` and
+  `namidb_load_pressure{level}` (`NAMIDB_LOAD_AWARE=0`).
+
+### Cypher surface
+
+- **Subquery expressions:** `COUNT { pattern [WHERE ...] }` and
+  `COUNT { MATCH ... RETURN ... }`, and `COLLECT { MATCH ... RETURN x }`,
+  usable in `WHERE`, `WITH`, `RETURN`, `ORDER BY`, `UNWIND` and `SET`.
+- **Map projection:** `n { .name, .age }`, `n { .*, extra: expr }`,
+  `n { .name, someVariable }` on nodes, relationships and maps.
+- **`CALL proc(...) YIELD a, b WHERE <predicate>`** filters the yielded rows.
+- **`CALL (a, b) { ... }`** variable-scope subqueries; `CALL () { ... }`
+  imports nothing.
+- **`CALL { ... } IN TRANSACTIONS [OF n ROWS]`** (auto-commit only) runs the
+  subquery in batches of `n` driving rows (default 1000, at most
+  `NAMIDB_IN_TRANSACTIONS_MAX_ROWS` = 1,000,000 outer rows), each batch its
+  own transaction with its own time limit, releasing the writer between
+  batches. The answer reports `transactions.committed_batches` /
+  `committed_rows`; on a failure, earlier batches stay committed and the
+  error names `failed_batch`. Refused inside an explicit Bolt transaction.
+  `NAMIDB_IN_TRANSACTIONS=0` runs it as one transaction.
+- **Statement lists over HTTP** (see **Breaking and behaviour changes**):
+  each statement runs as its own unit, schema statements included;
+  `NAMIDB_HTTP_MAX_STATEMENTS` (default 1000) and
+  `NAMIDB_HTTP_MULTI_RESPONSE_MAX_BYTES` (default 64 MiB) bound a list; the
+  answer carries the `X-NamiDB-Version` of its last successful statement and
+  `timeout_ms` applies to the list or per statement.
+- **`CALL` anywhere.** A procedure after `MATCH`, `WITH` or `UNWIND`, inside
+  `CALL { }`, or after `CREATE` / `MERGE` / `SET` / `REMOVE` / `DELETE` runs
+  once per input row (rows with equal arguments share one call) and sees the
+  statement's own uncommitted writes. A `CALL` after other clauses must name
+  its columns with `YIELD`; schema procedures after a write ask to run as
+  their own statement. `NAMIDB_CALL_AFTER_CLAUSES=0` and
+  `NAMIDB_CALL_AFTER_WRITE=0` restore the 3.5.5 "CALL must be the first
+  clause" rule; `NAMIDB_CONCURRENT_PROCEDURES=0` keeps such statements on the
+  single writer.
+- **Temporal values:** map forms of `date()`, `datetime()` and
+  `localdatetime()` (week, ordinal and quarter dates, `epochSeconds`,
+  `timezone`), more ISO strings, `time()` / `localtime()`, `duration()` from
+  ISO strings or maps, `duration.between` / `inMonths` / `inDays` /
+  `inSeconds`, temporal arithmetic, component accessors (`.year`, `.week`,
+  `.dayOfWeek`, `.epochMillis`, `.timezone`, ...), `date.truncate`,
+  `datetime.truncate`, `datetime.fromepoch` and `datetime.fromepochmillis`.
+  Durations and times written as properties are stored as ISO strings and
+  points as maps; there is no format change.
+- **Points:** cartesian and WGS-84 `point()`, `point.distance` (haversine
+  metres for WGS-84), `point.withinBBox` and the coordinate accessors.
+- **Math:** `exp`, `log`, `log10`, `log2`, `cbrt`, `e`, `pi`, the
+  trigonometric functions, `haversin`, `degrees`, `radians`, `isNaN`, `rand`
+  and `round(value, precision[, mode])`.
+- `NAMIDB_CYPHER_VALUE_FUNCTIONS=0` turns the new value functions off.
+
+### Schema
+
+- **`DROP CONSTRAINT name [IF EXISTS]`** and the definition forms
+  (`DROP CONSTRAINT ON (n:L) ASSERT n.p IS UNIQUE`, `FOR ... REQUIRE ...`,
+  composite keys) remove a uniqueness constraint and its backing index in one
+  metadata-only commit, over HTTP, Bolt, the CLI and the Python client. A new
+  `drop_constraint` schema operation reaches authorization hooks.
+- **`MERGE` without a constraint** looks its key up through a property index,
+  or with one label scan of only the key columns, instead of reading every
+  node with every property (`NAMIDB_MERGE_UNKEYED_LOOKUP=0`). Without a
+  constraint every matching node is matched, as before; only a unique
+  constraint prevents duplicates from other statements.
+- **Parallel relationships** (see **Breaking and behaviour changes**). All
+  relationships of a pair live in one row, so creating thousands on one pair
+  in a statement writes that row once; a write operator checks which pairs
+  already hold a relationship with one batched probe per chunk of rows
+  (`NAMIDB_EDGE_ROW_BATCH=0`; `NAMIDB_EDGE_ROW_SCOPE_MAX_ROWS`, default
+  65536, and `NAMIDB_EDGE_ROW_SCOPE_MAX_BYTES`, default 32 MiB, bound what it
+  keeps decoded). Counts and traversals of types that hold parallel
+  relationships read a small sidecar written next to each relationship SST
+  instead of decoding properties (`NAMIDB_PARALLEL_EDGE_META=0`,
+  `NAMIDB_PARALLEL_EDGE_META_CACHE_BYTES`, default 64 MiB, dropped on
+  memory reclaim). A type returns to the plain layout once its last parallel
+  relationship is deleted and compacted (`NAMIDB_PARALLEL_EDGES_UNFLAG=0`).
+  Byte caps keep a pair's row and a batch bounded:
+  `NAMIDB_PARALLEL_EDGES_MAX_ROW_BYTES` (4 MiB),
+  `NAMIDB_PARALLEL_EDGES_MAX_STAGED_BYTES` (128 MiB per request) and
+  `NAMIDB_PARALLEL_EDGES_MAX_BATCH_STAGED_BYTES` (twice that per batch).
+- **Relationship-property indexes.** `CREATE INDEX [name] [IF NOT EXISTS] FOR
+  ()-[r:T]-() ON (r.p)`, `DROP INDEX name` and `SHOW INDEXES` (entity type
+  `RELATIONSHIP`, state `BUILDING` until older data is covered). The planner
+  uses the index for `r.p = $v`, `-[r:T {p: $v}]->`, `r.p IN $list` and
+  ranges, then binds both endpoints; flush and compaction maintain it and
+  compaction backfills data written before it existed.
+  `NAMIDB_REL_INDEX=0` plans without it, `NAMIDB_REL_INDEX_DDL=0` refuses
+  the DDL, `NAMIDB_REL_INDEX_MAX_CANDIDATES` (200000) bounds a lookup.
+
+### Search
+
+- **Language analyzers.** `CREATE FULLTEXT INDEX ... OPTIONS {analyzer:
+  'spanish'}` (or `'english'`; the Neo4j `indexConfig` spelling works too)
+  stems singular and plural, gender and verb forms, still folding accents and
+  case. A prefix `foo*` matches every word it starts under stemming
+  (`NAMIDB_TEXT_PREFIX_STEM_COMPLETION=0`). `stopwords: true` removes stop
+  words and keeps a position gap where one was removed, so quoted phrases
+  stay exact (`NAMIDB_TEXT_STOPWORD_GAPS=0`). `analyzer: 'standard'` names
+  the default analyzer. Existing indexes keep their analyzer.
+  `NAMIDB_TEXT_LANGUAGE_ANALYZERS=0` refuses new language-analyzer indexes.
+- **`algo.nodeSimilarity`**: Jaccard or overlap similarity over shared
+  neighbours, with `topK`, `topN`, `similarityCutoff`, `degreeCutoff`,
+  `upperDegreeCutoff`, `sourceLabel`, `neighborLabel` and a pairwise form,
+  bounded by the query budget and `NAMIDB_ALGO_NODE_SIMILARITY_MAX_BYTES`
+  (512 MiB), the deadline and cancel.
+- **`search.bm25`.** `LIMIT` (with `SKIP` and `ORDER BY score DESC`) bounds
+  the ranking (`NAMIDB_SEARCH_LIMIT_PUSHDOWN=0`); an unbounded search that
+  provably exceeds `NAMIDB_SEARCH_MAX_RESULT_BYTES` fails fast with the same
+  413 and a hint (`NAMIDB_SEARCH_EARLY_RESULT_LIMIT=0`); an unbounded search
+  with a `filter` uses the index (`NAMIDB_SEARCH_UNBOUNDED_FILTER_INDEX=0`,
+  `NAMIDB_SEARCH_UNBOUNDED_FILTER_MEMBERSHIP=0`); a filtered ranking that
+  runs out of candidates scores the filter's members directly when they are
+  at most a quarter of the label and `NAMIDB_TEXT_FILTER_MEMBER_SCORE_MAX_IDS`
+  (65,536) (`NAMIDB_TEXT_FILTER_MEMBER_SCORE=0`). Segments of a generation
+  open and score concurrently (`NAMIDB_TEXT_SEGMENT_OPEN=serial`,
+  `NAMIDB_TEXT_SEGMENT_SEARCH=serial`), opened segment readers are kept
+  across statements (`NAMIDB_TEXT_READER_CACHE=0`) and prefix expansion reads
+  its dictionary blocks together (`NAMIDB_TEXT_PREFIX_EXPAND=serial`).
+- **Search procedures bind only what the statement reads of `node`**
+  (`NAMIDB_SEARCH_NODE_PROJECTION=0`); large hit sets bind from one column
+  scan (`NAMIDB_SEARCH_HYDRATE_COLUMN_MIN`, `..._RATIO`).
+- **Vector search.** Every stage of a clustered search honours the deadline
+  and cancel, and a wait for search-workspace memory ends at the deadline
+  (`NAMIDB_SEARCH_RESERVE_INTERRUPTIBLE=0`,
+  `NAMIDB_RANGE_READ_INTERRUPTIBLE=0`). Large-`k` exact re-ranks run in
+  bound-pruned waves (`NAMIDB_VECTOR_RERANK_WAVES=0`) and read a re-rank that
+  fits its allowance in one round (`NAMIDB_VECTOR_RERANK_COALESCE=0`);
+  nearby exact-row pages are fetched with one ranged read
+  (`NAMIDB_VECTOR_FINE_COALESCE=0`); candidates of several segments are
+  reconciled 4 at a time (`NAMIDB_VECTOR_RECONCILE_FANOUT=1`); hits are
+  hydrated in chunks of 1024, two in flight
+  (`NAMIDB_VECTOR_HYDRATE_PIPELINE=0`); an index declared int8 over a base
+  that returns exact scores is not re-scored
+  (`NAMIDB_VECTOR_SKIP_EXACT_RESCORE=0`).
+- **Filtered vector and hybrid.** Very selective filters are scored exactly
+  (`NAMIDB_VECTOR_FILTER_EXACT=0`, `NAMIDB_VECTOR_FILTER_EXACT_CAP`), the
+  index metadata says up front whether it can apply the filter's equalities
+  (`NAMIDB_VECTOR_FILTER_NATIVE_CHECK=0`), and the dense and sparse legs of
+  `search.hybrid` run on two threads when the CPU is idle
+  (`NAMIDB_HYBRID_PARALLEL_LEGS=0|1|auto`). `NAMIDB_VECTOR_FILTER_LEGACY=1`
+  turns the filtered-vector routes off at once.
+- **Opt-in in this release** (off by default, measured not to be a clear win
+  on every shape): the probe row budget (`NAMIDB_VECTOR_PROBE_ROWS=1`), the
+  re-rank row cap (`NAMIDB_VECTOR_RERANK_BUDGET=1`), adaptive probe
+  termination (`NAMIDB_VECTOR_ADAPTIVE_PROBE=1`), a member-restricted probe
+  as the first round or in place of the member scan
+  (`NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1`, `NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1`),
+  member-scan code priming (`NAMIDB_VECTOR_MEMBER_PRIME=1`), the full-text
+  member mask (`NAMIDB_TEXT_FILTER_MEMBER_MASK=1`) and the unsplit re-rank
+  pool (`NAMIDB_VECTOR_RERANK_UNSPLIT=1`).
+- **Storage API:** `try_vector_search_where`, `vector_filter_groups_native`,
+  `vector_scores_exact`; `VectorV5SearchOptions` gains `min_probe_rows`,
+  `max_probe_rows` and `step_rows` (code that builds it with a literal must
+  add `..Default::default()`).
+
+### Cold start and warm state
+
+- **Reads before the writer claim.** In multi-tenant mode a namespace serves
+  reads as soon as its manifest is loaded and its WAL tail recovered, and
+  claims the writer right after in the background; writes, flushes,
+  compactions and DDL wait for the claim. A failed claim retires that
+  incarnation (queued writes get a retryable 503) and the next request opens
+  afresh. A request with a minimum version above the published one waits,
+  bounded, for the claim (`NAMIDB_MIN_VERSION_CLAIM_WAIT_MS`, default
+  10000). `NAMIDB_DEFERRED_CLAIM=0` claims inside the open again.
+- **No listings on open.** The first manifest load resolves the pointer from
+  the advisory `current.json` in two round trips (`NAMIDB_POINTER_RESOLVE=list`);
+  the claim leaves the advisory PUT to the next commit or flush tick
+  (`NAMIDB_CLAIM_ADVISORY=inline`); pre-open no longer lists `manifest/`; the
+  fence probe uses a HEAD of the next pointer (`NAMIDB_FENCE_PROBE=list`);
+  the WAL claim lists from the floor recorded by recent manifest versions
+  instead of the whole retained `wal/` family
+  (`NAMIDB_CLAIM_WAL_FLOOR_HISTORY`, default 6 versions; `0` lists it all);
+  a lost pointer race and a claim after an orphaned commit resolve without
+  listing the pointer history (`NAMIDB_CAS_LOSS_RESOLVE=list`,
+  `NAMIDB_CLAIM_STALL_PROBE=0`, `NAMIDB_CLAIM_ADOPTED_BASE=0`,
+  `NAMIDB_PREPARED_ORPHAN_PROBE=0`). One writer id is used per open, so the
+  kept filter sets are not rebuilt after the first commit.
+- **Warm-up.** After an open, a background task warms node and edge SST
+  footers, search footers, vector codes, full-text dictionaries and tables
+  and the paged node sidecars a lookup walks first
+  (`NAMIDB_WARM_SIDECARS=0|navigation`), within the cache budgets: vector
+  codes first, then full-text metadata, then sidecar leaves
+  (`NAMIDB_WARM_TEXT_FIRST=1` puts full-text first). The open-time warm-up
+  does not yield (`NAMIDB_WARM_OPEN_YIELD=1` makes it yield); later warm-ups
+  wait before each bulk read while statements run, at most
+  `NAMIDB_WARM_YIELD_MAX_DEFER_MS` (2000) per read (`NAMIDB_WARM_YIELD=0`).
+  It then follows the published snapshot and warms
+  only what each flush or compaction adds (`NAMIDB_WARM_PUBLISHED=0`), on
+  single-tenant servers too (`NAMIDB_SINGLE_TENANT_WARM=0`). Full-text
+  warm-up is partial and reads dictionaries in chunks
+  (`NAMIDB_TEXT_PREFETCH=legacy`); flushed-corpus lookups use the shared node
+  cache (`NAMIDB_PERSISTED_NODE_CACHE=0`).
+- **Statements first.** Statements have a reserved lane of object-store read
+  permits (`NAMIDB_STORE_FOREGROUND_READS`, a quarter of the read cap, 16 to
+  256; `0` = one shared lane). Memory reclaim first returns the allocator's
+  free pages and clears read caches only if that is not enough
+  (`NAMIDB_RECLAIM_TRIM_FIRST=0`). Connections to the store are kept warm
+  while statements run (`NAMIDB_STORE_KEEPALIVE_SECS`,
+  `NAMIDB_STORE_KEEPALIVE_CONNECTIONS`, `NAMIDB_STORE_KEEPALIVE_ACTIVE_SECS`).
+- **Object-store requests are capped per class** on remote stores: reads
+  (`NAMIDB_STORE_MAX_INFLIGHT_READS`, 32 per CPU within 64 to 1024) and
+  writes (`NAMIDB_STORE_MAX_INFLIGHT_WRITES`, 64) are independent, and
+  single-shot puts up to `NAMIDB_STORE_SMALL_PUT_BYPASS_BYTES` (1 MiB) and
+  commits skip the write slots (`NAMIDB_STORE_COMMIT_BYPASS=0`). Waiting
+  honours the statement's deadline and cancel. `0` leaves a class
+  unbounded. Client options merge with the provider's environment and idle
+  connections close after `NAMIDB_STORE_POOL_IDLE_TIMEOUT` (60 s;
+  `NAMIDB_STORE_CLIENT_POOL=v354`).
+- **On-disk range cache.** Direct I/O by default
+  (`NAMIDB_NVME_CACHE_DIRECT_IO=auto|on|off`); a RAM hit is not re-written
+  to the device (`NAMIDB_NVME_CACHE_MEMORY_FIRST=0`); warm-up spans go to the
+  device only (`NAMIDB_NVME_CACHE_SPAN_DISK_ONLY=0`); write buffers are sized
+  from the budget and always page-aligned (`NAMIDB_NVME_CACHE_SIZING=v354`);
+  a device tier that cannot open degrades to RAM only instead of failing
+  reads (`NAMIDB_NVME_CACHE_DEGRADE=0`); cached blocks are probed
+  concurrently (`NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY`, 16); a read-through
+  gives up when its statement is interrupted
+  (`NAMIDB_RANGE_CACHE_INTERRUPTIBLE_READS=0`).
+
+### Replicas
+
+- **`namidb-server --role replica`** (`NAMIDB_ROLE=replica`), pointed at the
+  primary's store and root, serves reads over HTTP and Bolt in single- and
+  multi-tenant modes. It never claims, creates or writes a namespace; the
+  only object it writes is its retention lease in `manifest/pins/`, released
+  at SIGTERM before draining (`NAMIDB_REPLICA_RELEASE_FIRST=0`).
+- **Writes are refused before anything runs:** HTTP `421` with
+  `{"code": "not_primary"}` and `X-NamiDB-Role: replica`, Bolt
+  `Neo.ClientError.Cluster.NotALeader`. Bolt `ROUTE` on a replica names the
+  primary from `NAMIDB_REPLICA_PRIMARY_BOLT_ADDRESS`, or no writer.
+- **Following.** A replica long-polls the primary's new route
+  `GET /v0/replication/head?after=V&wait_ms=W` when
+  `NAMIDB_REPLICA_PRIMARY_URL` is set (`NAMIDB_REPLICATION_HEAD=0` removes
+  the route), and otherwise checks the store every
+  `NAMIDB_REPLICA_POLL_INTERVAL` (500 ms). It applies only the new WAL
+  segments of a clean extension and keeps its read caches across versions
+  that change no node data (`NAMIDB_FOLLOWER_CACHE_CARRY=0`).
+- **Bounded staleness.** Every answer carries `X-NamiDB-Version` and
+  `X-NamiDB-Replica-Lag-Ms` (the age of that read's snapshot). A read whose
+  snapshot would be older than `NAMIDB_REPLICA_MAX_STALENESS` (5 s) answers
+  503 `replica_stale` with `Retry-After`; once the store stops answering, a
+  replica's store reads fail fast (`NAMIDB_REPLICA_STORE_SILENCE`).
+- **Read-your-writes.** `X-NamiDB-Min-Version: N` or a Bolt bookmark makes a
+  read wait up to `NAMIDB_REPLICA_MIN_VERSION_WAIT` (2 s) for version N, then
+  answer 503 `replica_behind` (Bolt `BookmarkTimeout`). A single primary
+  accepts these tokens without waiting.
+- `/v0/health` on a replica reports its role, version, lag and staleness,
+  and answers 503 while it is stale.
+- **Settings:** `--role`, `--replica-poll-interval`, `--replica-max-staleness`,
+  `--replica-min-version-wait`, `--replica-primary-url` (token in
+  `NAMIDB_REPLICA_PRIMARY_TOKEN`), `NAMIDB_REPLICA_IDLE_POLL_INTERVAL` (4 s
+  for a namespace without reads for 30 s), `NAMIDB_REPLICA_HEAD_WAIT` (25 s,
+  capped at half the staleness bound) and
+  `NAMIDB_REPLICATION_HEAD_MAX_WAITERS` (512 long-polls per primary process).
+- **Embedded and Python:** the storage `Follower` (a read-only, non-claiming
+  view refreshed with HEAD requests only), `ReaderSession` opens without a
+  listing, and Python `Client(read_only=True)` is backed by the follower.
+
+### Operations
+
+- **Resumable index builds.** Full-text and vector base builds over existing
+  data save their progress to the store as they go and continue after a
+  restart from the last checkpoint; the installed index is identical to one
+  built without a stop. `NAMIDB_SEARCH_BUILD_CHECKPOINT_SECS` (180; `0` turns
+  every checkpoint off), `NAMIDB_SEARCH_BUILD_CHECKPOINT_BYTES` (256 MiB),
+  `NAMIDB_SEARCH_BUILD_CHECKPOINT_TTL` (72 h), `NAMIDB_SEARCH_BUILD_MAX_RESUMES`
+  (5), `NAMIDB_VECTOR_BUILD_CHECKPOINT=0`, `NAMIDB_SEARCH_BUILD_REMOTE_RUNS=0`.
+  A sweep shortly after an open deletes build jobs no build can resume
+  (`NAMIDB_SEARCH_BUILD_OPEN_SWEEP=0`). The janitor report gains `build_*`
+  fields. When several base builds are pending on a corpus over
+  `NAMIDB_SEARCH_BUILD_SPLIT_MIN_ROWS` (10,000) rows, each pass builds one
+  resumable base instead of sharing one scan that could not checkpoint
+  (`NAMIDB_SEARCH_BUILD_ONE_BASE_PER_PASS=0`).
+- **Claim.** See **Cold start and warm state**; per-step open timings are
+  logged in "opened namespace writer" and exported as
+  `namidb_namespace_open_seconds{phase}`.
+- **Compaction.** Compaction keeps making progress while writes continue
+  (NDV-fold tolerance), builds sidecars off the async runtime
+  (`NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME=0`), maintains and backfills
+  relationship indexes and parallel-relationship sidecars, and returns types
+  to the plain layout.
+- **Metrics.** Every route above has a counter on `/v0/metrics`; the families
+  are named after the feature (`namidb_concurrent_write*`,
+  `namidb_group_commit_*`, `namidb_parallel_edge_*`, `namidb_relationship_*`,
+  `namidb_plan_route_total`, `namidb_graph_route_total`,
+  `namidb_row_route_total`, `namidb_vector_*`, `namidb_text_*`,
+  `namidb_search_build_*`, `namidb_store_*`, `namidb_replica_*`,
+  `namidb_follower_*`, `namidb_warm_*`, `namidb_published_warm_*`, ...).
+- **Embedders:** `namidb_bolt::Backend` gains `run_with_config` and
+  `begin_tx_with_config` (with defaults), `TxConfig` is exported and
+  `BackendError` gains `NotALeader` and `BookmarkTimeout`. `namidb-server`
+  always depends on `reqwest` (already in the tree through `object_store`).
+
+### Upgrade and rollback
+
+- **No format change by default.** 3.6 keeps writing storage format 2, which
+  3.5.5 reads and writes. A database moves to format 3 in the commit that
+  first uses one of:
+  - a parallel relationship (a second relationship of one type between the
+    same two nodes);
+  - a relationship-property index;
+  - a full-text index with a language analyzer (`spanish` or `english`).
+
+  From then on that database needs 3.6: 3.5.x refuses to open it with its
+  `NewerStorageFormat` error instead of serving it wrongly, and does not
+  touch it. Dropping the last language-analyzer index lowers the format
+  again when nothing else needs format 3 (`NAMIDB_STORAGE_FORMAT_RELAX=0`
+  keeps it); parallel relationships and relationship indexes keep it. To
+  keep a database rollable to 3.5.5, set `NAMIDB_PARALLEL_EDGES=0`,
+  `NAMIDB_REL_INDEX_DDL=0` and `NAMIDB_TEXT_LANGUAGE_ANALYZERS=0` before it
+  is first written by 3.6; a rollback after either feature was used needs a
+  restore point taken before.
+- **Everything else rolls back to 3.5.5.** Build checkpoints under `build/`
+  and their leases are ignored by 3.5.5 (its janitor honours the leases until
+  they expire but does not delete `build/`); a deferred advisory pointer is a
+  state 3.5.5 already resolves.
+- **Planner statistics after a rollback.** The NDV fold leaves markers in
+  level-0 descriptors; 3.5.5 then reports the whole `(label, property)`
+  without an NDV estimate until compaction has rewritten them. Results are
+  unaffected; plans can change. Before a planned rollback, set
+  `NAMIDB_MANIFEST_NDV_FOLD=0` and let level 0 compact.
+- **Escape hatches.** Each switch below restores the 3.5.5 behaviour of one
+  change; all are read at start.
+
+  | Area | Switch (value that restores 3.5.5) |
+  |---|---|
+  | Parallel relationships | `NAMIDB_PARALLEL_EDGES=0`, `NAMIDB_PARALLEL_EDGE_META=0`, `NAMIDB_PARALLEL_EDGES_UNFLAG=0`, `NAMIDB_EDGE_ROW_BATCH=0`, `NAMIDB_MATCH_REL_PROPERTIES=0` |
+  | Relationship indexes | `NAMIDB_REL_INDEX=0`, `NAMIDB_REL_INDEX_DDL=0` |
+  | Format | `NAMIDB_STORAGE_FORMAT_RELAX=0` (keep raises), `NAMIDB_TEXT_LANGUAGE_ANALYZERS=0` |
+  | Concurrent writes | `NAMIDB_CONCURRENT_WRITES=0`, `NAMIDB_CONCURRENT_PROCEDURES=0`, `NAMIDB_CONCURRENT_WRITES_FORK_MEMORY=0`, `NAMIDB_CONCURRENT_WRITES_RELOCK_BOUNDED=0`, `NAMIDB_WRITE_ONE_DEADLINE=0`, `NAMIDB_DEFERRED_FORK_COUNTERS=0` |
+  | Group commit | `NAMIDB_GROUP_COMMIT_PIPELINE=0`, `NAMIDB_GROUP_COMMIT_INLINE=0`, `NAMIDB_GROUP_COMMIT_ADAPTIVE=0` |
+  | Staging caps | `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES=0`, `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES=0` |
+  | Write lookups | `NAMIDB_SIDECAR_PROBE_FANOUT=1`, `NAMIDB_LOOKUP_PROBE_FANOUT=1`, `NAMIDB_UNIQUE_PROBE_POINT_SEED=0`, `NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0`, `NAMIDB_WRITE_KEY_BATCH=0`, `NAMIDB_FRESH_OBJECT_CACHE_BYTES=0`, `NAMIDB_TX_NUMERIC_PROBE=0`, `NAMIDB_POINT_LOOKUP_BATCHED=0`, `NAMIDB_EQUALITY_SHARED_NUMERIC=0` |
+  | Deletes and MERGE | `NAMIDB_DELETE_BATCH=0`, `NAMIDB_MERGE_UNKEYED_LOOKUP=0` |
+  | Statement lifecycle | `NAMIDB_WRITE_CANCEL_ON_DISCONNECT=0`, `NAMIDB_BOLT_CANCEL_GRACE_MS=0`, `NAMIDB_WRITE_OFF_RUNTIME=0`, `NAMIDB_BOLT_TX_OFF_RUNTIME=0`, `NAMIDB_BOLT_TX_TIMEOUT=0`, `NAMIDB_TRIVIAL_READ_BYPASS=0` |
+  | HTTP surface | `NAMIDB_HTTP_MULTI_STATEMENTS=0`, `NAMIDB_HTTP_PACKED_VECTORS=0`, `NAMIDB_HTTP_COMPACT_PARAMS=0`, `NAMIDB_HTTP_VERSION_HEADER=0`, `NAMIDB_HTTP_OVERSIZE_DRAIN_BYTES=0`, `NAMIDB_HTTP_READ_BODY=legacy`, `NAMIDB_JSON_TEMPORAL_LEGACY=1` |
+  | Bolt | `NAMIDB_BOLT_AUTOCOMMIT_BOOKMARK=0`, `NAMIDB_BOLT_BOOKMARK_FORMAT=legacy` |
+  | Cypher | `NAMIDB_CYPHER_VALUE_FUNCTIONS=0`, `NAMIDB_IN_TRANSACTIONS=0`, `NAMIDB_CALL_AFTER_CLAUSES=0`, `NAMIDB_CALL_AFTER_WRITE=0`, `NAMIDB_VECTOR_SUBSCRIPT=0`, `NAMIDB_SCHEMA_LIST_LIVE_ONLY=0`, `NAMIDB_SCHEMA_LIST_SEED=0` |
+  | Planner | `NAMIDB_ANCHOR_SELECTIVITY=0`, `NAMIDB_CORRELATED_LOOKUP=0`, `NAMIDB_CORRELATED_BATCH=0`, `NAMIDB_SUBQUERY_LIMIT_PUSHDOWN=0`, `NAMIDB_EARLY_ROW_CAP=0`, `NAMIDB_IN_PARAM_SETS=0`, `NAMIDB_AGGREGATE_ACCOUNTING=0`, `NAMIDB_AGGREGATE_EXPAND_STREAM=0`, `NAMIDB_UNWIND_KEEP_LOOKUPS=0`, `NAMIDB_EXPAND_SCAN_TARGETS=0` |
+  | Rows and pagination | `NAMIDB_ROW_PIPELINE=legacy`, `NAMIDB_LATE_TOPN=legacy`, `NAMIDB_ORDERED_PREFIX=legacy`, `NAMIDB_KEYSET_SEEK=legacy` |
+  | Traversals | `NAMIDB_GRAPH_EXEC_LEGACY=1` (all of: `NAMIDB_VARLEN_LEVEL=0`, `NAMIDB_EXPAND_MULTIHOP_STUB=0`, `NAMIDB_EXPAND_CAP_EXIT=0`, `NAMIDB_EXPAND_SUBWINDOWS=0`, `NAMIDB_EXPAND_PROJECTION=0`, `NAMIDB_SEMI_JOIN_SEMI_MODE=0`, `NAMIDB_SEMI_APPLY_CAPPED=0`, `NAMIDB_DECORRELATE_COST_GATE=0`, `NAMIDB_TRAVERSAL_BATCH=0`, `NAMIDB_REL_PAGE_LATE=0`), `NAMIDB_EXISTENCE_PROBE_MAX_LABELS=8` |
+  | Lookups and filters | `NAMIDB_LOAD_AWARE=0`, `NAMIDB_FILTER_MEMBERSHIP_SPECULATION=on`, `NAMIDB_EQUALITY_SIDECAR_EARLY_DECLINE=0`, `NAMIDB_FILTER_MEMBERSHIP_SEEK_MULTI_VALUE=0`, `NAMIDB_COOPERATIVE_SLICE_US=0`, `NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT=0` |
+  | Full-text | `NAMIDB_SEARCH_LIMIT_PUSHDOWN=0`, `NAMIDB_SEARCH_EARLY_RESULT_LIMIT=0`, `NAMIDB_SEARCH_NODE_PROJECTION=0`, `NAMIDB_SEARCH_UNBOUNDED_FILTER_INDEX=0`, `NAMIDB_TEXT_FILTER_MEMBER_SCORE=0`, `NAMIDB_TEXT_SEGMENT_OPEN=serial`, `NAMIDB_TEXT_SEGMENT_SEARCH=serial`, `NAMIDB_TEXT_READER_CACHE=0`, `NAMIDB_TEXT_PREFIX_EXPAND=serial`, `NAMIDB_TEXT_PREFETCH=legacy`, `NAMIDB_TEXT_PREFIX_STEM_COMPLETION=0`, `NAMIDB_TEXT_STOPWORD_GAPS=0` |
+  | Vector | `NAMIDB_VECTOR_FILTER_LEGACY=1`, `NAMIDB_VECTOR_RERANK_WAVES=0`, `NAMIDB_VECTOR_RERANK_COALESCE=0`, `NAMIDB_VECTOR_FINE_COALESCE=0`, `NAMIDB_VECTOR_RECONCILE_FANOUT=1`, `NAMIDB_SEARCH_RESERVE_INTERRUPTIBLE=0`, `NAMIDB_RANGE_READ_INTERRUPTIBLE=0`, `NAMIDB_HYBRID_PARALLEL_LEGS=0`, `NAMIDB_VECTOR_FILTER_EXACT=0`, `NAMIDB_VECTOR_FILTER_NATIVE_CHECK=0`, `NAMIDB_VECTOR_FILTER_SIZING=0`, `NAMIDB_VECTOR_MEMBER_PROBE=0`, `NAMIDB_VECTOR_HYDRATE_PIPELINE=0`, `NAMIDB_VECTOR_SKIP_EXACT_RESCORE=0`, `NAMIDB_VECTOR_FILTER_PAGE_MASK=0` |
+  | Open and claim | `NAMIDB_DEFERRED_CLAIM=0`, `NAMIDB_POINTER_RESOLVE=list`, `NAMIDB_CLAIM_ADVISORY=inline`, `NAMIDB_FENCE_PROBE=list`, `NAMIDB_CLAIM_WAL_FLOOR_HISTORY=0`, `NAMIDB_CAS_LOSS_RESOLVE=list` |
+  | Warm state | `NAMIDB_WARM_YIELD=0`, `NAMIDB_WARM_PUBLISHED=0`, `NAMIDB_WARM_SIDECARS=0`, `NAMIDB_SINGLE_TENANT_WARM=0`, `NAMIDB_PERSISTED_NODE_CACHE=0`, `NAMIDB_PREFETCH_NODE_FANOUT=1`, `NAMIDB_RECLAIM_TRIM_FIRST=0`, `NAMIDB_STORE_KEEPALIVE_SECS=0` |
+  | Object store | `NAMIDB_STORE_MAX_INFLIGHT_READS=0`, `NAMIDB_STORE_MAX_INFLIGHT_WRITES=0`, `NAMIDB_STORE_FOREGROUND_READS=0`, `NAMIDB_STORE_CLIENT_POOL=v354` |
+  | On-disk range cache | `NAMIDB_NVME_CACHE_DIRECT_IO=off`, `NAMIDB_NVME_CACHE_MEMORY_FIRST=0`, `NAMIDB_NVME_CACHE_SPAN_DISK_ONLY=0`, `NAMIDB_NVME_CACHE_SIZING=v354`, `NAMIDB_NVME_CACHE_DEGRADE=0`, `NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY=1`, `NAMIDB_RANGE_CACHE_INTERRUPTIBLE_READS=0` |
+  | Builds and manifests | `NAMIDB_SEARCH_BUILD_CHECKPOINT_SECS=0`, `NAMIDB_VECTOR_BUILD_CHECKPOINT=0`, `NAMIDB_SEARCH_BUILD_OPEN_SWEEP=0`, `NAMIDB_SEARCH_BUILD_ONE_BASE_PER_PASS=0`, `NAMIDB_MANIFEST_NDV_FOLD=0`, `NAMIDB_COMPACT_INPUT_NDV_FOLD_TOLERANT=0`, `NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME=0` |
+  | Replicas and followers (new in 3.6; each restores an earlier 3.6 behaviour) | `NAMIDB_REPLICATION_HEAD=0`, `NAMIDB_FOLLOWER_INCREMENTAL=0`, `NAMIDB_FOLLOWER_HEAD_CHECK=list`, `NAMIDB_FOLLOWER_CACHES=0`, `NAMIDB_FOLLOWER_CACHE_CARRY=0`, `NAMIDB_FOLLOWER_CACHE_SHED=0`, `NAMIDB_FOLLOWER_LINEAGE_CHECK=0`, `NAMIDB_FOLLOWER_PARALLEL_META_KEYS_ONLY=0`, `NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ=0`, `NAMIDB_REPLICA_CONFIRM_AT_LOOKUP=0`, `NAMIDB_REPLICA_SNAPSHOT_AGE=0`, `NAMIDB_REPLICA_STALE_AT_RESPONSE=0`, `NAMIDB_REPLICA_STALE_ERRORS=0`, `NAMIDB_REPLICA_STORE_SILENCE=0`, `NAMIDB_REPLICA_REFUSE_WRITES_EARLY=0`, `NAMIDB_REPLICA_RELEASE_FIRST=0`, `NAMIDB_REPLICA_HEAD_WAIT_CAP=0`, `NAMIDB_REPLICA_ROUTE_SELF_WRITER=1`, `NAMIDB_REPLICA_WRITE_BEGIN=read` |
+  | Fixes inside 3.6 features (each restores an earlier 3.6 behaviour, for diagnosis only) | `NAMIDB_CONCURRENT_WRITES_FINAL_LIMITS=1`, `NAMIDB_CONCURRENT_WRITES_LOG_FAIR_SHARE=0`, `NAMIDB_CONCURRENT_WRITES_SCAN_MEMO_SKIPS=0`, `NAMIDB_STAGED_DURING_COMMIT_REQUEST_EXEMPT=0`, `NAMIDB_STAGED_DURING_COMMIT_ROLLBACK_RELEASE=0`, `NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE=0`, `NAMIDB_DROP_KEEPS_COMMIT_ERROR=0`, `NAMIDB_EDGE_ROW_SETTLE_DROP_BATCH=0`, `NAMIDB_ROLLBACK_PARALLEL_TYPES=0`, `NAMIDB_PARALLEL_TYPES_FROM_FOLD=0`, `NAMIDB_PARALLEL_EDGES_STAGED_PER_REQUEST=0`, `NAMIDB_PARALLEL_EDGE_META_DROP_WHEN_OFF=0`, `NAMIDB_PARALLEL_EDGE_META_RECLAIM=0`, `NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ=0`, `NAMIDB_GROUP_COMMIT_INLINE_AFTER_MS=0`, `NAMIDB_GROUP_COMMIT_INLINE_SKIP_IN_FLIGHT=0`, `NAMIDB_EQUALITY_MULTI_FLATTEN=0`, `NAMIDB_TX_NUMERIC_FORK_SCANS=0`, `NAMIDB_PROJECT_CREDIT=legacy`, `NAMIDB_WARM_SIDECAR_NAV_DEFER=0`, `NAMIDB_CLAIM_WAL_LIST=full`, `NAMIDB_CLAIM_STALL_PROBE=0`, `NAMIDB_CLAIM_ADOPTED_BASE=0`, `NAMIDB_PREPARED_ORPHAN_PROBE=0`, `NAMIDB_STORE_COMMIT_BYPASS=0`, `NAMIDB_NODE_SIMILARITY_HYDRATE=0`, `NAMIDB_VECTOR_MEMBER_PROBE_DENSE=0`, `NAMIDB_VECTOR_MEMBER_PROBE_MAX_SELECTIVITY=1` |
+
+### Known limitations
+
+- **Still slower than 3.5.5 on some first touches.** Against 3.5.5 on the
+  same store over a high-latency object store, these shapes remain slower;
+  every one returns identical rows:
+  - the first range-filtered vector search after an open can take about
+    twice as long (about 1.9 s against 1.0 s in our measurement): the
+    open-time warm-up of full-text metadata and sidecar leaves pushes the
+    vector code blocks out of a small RAM tier. A larger range cache avoids
+    it;
+  - right after an open, the second filtered full-text search over a broad
+    filter can take seconds where 3.5.5 answered in tens of milliseconds (the
+    first is at parity);
+  - a repeated filtered label-scan aggregate (count with a property filter)
+    is about 25-30 % slower in CPU when fully cached;
+  - a few searches run 10-25 % slower while the background warm-up of an
+    open or of a new flush is still running;
+  - a unique `CREATE` batch into a growing label right after the writer's own
+    flush is about 10-20 % slower; on a replica or a freshly restarted writer
+    it reads cold as before.
+- **Typed 413s for memory are not instant.** A statement that exceeds its
+  memory budget or the row cap is now refused sooner than in 3.5.5, but a
+  large one can still take several seconds before the typed 413.
+- **Memory under concurrency.** 3.6 completes more concurrent heavy queries
+  than 3.5.5 instead of refusing them, so the process's peak resident memory
+  sits at its configured ceiling (`NAMIDB_MEMORY_MAX_BYTES`), where the
+  governor stops the largest running query. The fresh-object cache
+  (`NAMIDB_FRESH_OBJECT_CACHE_BYTES`, 64 MiB) and the parallel-relationship
+  sidecar cache (64 MiB) sit outside the range-cache budget; both are
+  cleared on reclaim.
+- **No replica promotion.** A replica cannot become the primary; a primary
+  is started as a primary. Sending writes to the primary is up to the client
+  (a `neo4j://` routing driver with `NAMIDB_REPLICA_PRIMARY_BOLT_ADDRESS` set,
+  or a gateway). A driver connected with `bolt://` straight to a replica
+  retries a managed write transaction on `NotALeader` until its retry time
+  runs out.
+- **Writes that keep the single writer.** Explicit Bolt transactions, DDL,
+  and the write shapes listed under **Write path** as keeping the writer
+  serialize as in 3.5.5. Any rollback or DDL in a database makes every
+  in-flight concurrent statement of that database re-run.
+- **Many relationships on one pair.** Every `CREATE`, `SET` or `DELETE` of a
+  relationship of a parallel pair rewrites the pair's row, so thousands of
+  relationships between one pair across many statements cost quadratic
+  bytes; the byte caps turn that into a typed refusal.
+
 ## [3.5.5] - 2026-11-27
 
 ### Fixed
@@ -6184,7 +6945,8 @@ Change License: Apache License 2.0).
 - LDBC-shaped synthetic benchmark harness with a paired Kùzu runner
   under [`bench/`](./bench/).
 
-[Unreleased]: https://github.com/namidb/namidb/compare/v3.5.5...HEAD
+[Unreleased]: https://github.com/namidb/namidb/compare/v3.6.0...HEAD
+[3.6.0]: https://github.com/namidb/namidb/compare/v3.5.5...v3.6.0
 [3.5.5]: https://github.com/namidb/namidb/compare/v3.5.4...v3.5.5
 [3.5.4]: https://github.com/namidb/namidb/compare/v3.5.3...v3.5.4
 [3.5.3]: https://github.com/namidb/namidb/compare/v3.5.2...v3.5.3
