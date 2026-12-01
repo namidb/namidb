@@ -5549,6 +5549,7 @@ async fn db_schema_procedure(
             vec!["propertyKey"],
             snapshot
                 .observed_property_keys()
+                .await
                 .map_err(ExecError::from)?
                 .into_iter()
                 .map(|k| vec![RuntimeValue::String(k)])

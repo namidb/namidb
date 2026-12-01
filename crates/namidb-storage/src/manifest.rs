@@ -459,6 +459,67 @@ pub struct SstDescriptor {
     // for manifests written before this field existed (`serde(default)`).
     #[serde(default)]
     pub per_label_property_stats: Vec<PerLabelPropertyStat>,
+
+    /// 3.6.1: the property keys carried by the live rows of this node SST
+    /// (declared and undeclared, any value type), recorded at
+    /// flush/compaction so `db.propertyKeys()` answers from the manifest.
+    /// `None` on edge SSTs, on node SSTs written before this field existed,
+    /// and on SSTs rewritten by a build that does not know it (older readers
+    /// ignore the unknown field and drop it on their next manifest write);
+    /// readers then fall back to the per-label stats and the SST's property
+    /// page catalog. Additive: no storage-format change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_keys: Option<SstPropertyKeys>,
+}
+
+/// Most distinct property keys one SST records in
+/// [`SstDescriptor::property_keys`]; above it the set is marked truncated.
+pub const SST_PROPERTY_KEYS_MAX: usize = 512;
+/// Most bytes of key names one SST records; above it the set is marked
+/// truncated.
+pub const SST_PROPERTY_KEYS_MAX_BYTES: usize = 16 * 1024;
+
+/// The property-key set of one node SST (see
+/// [`SstDescriptor::property_keys`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SstPropertyKeys {
+    /// Sorted, distinct key names. Empty when `truncated`.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// The SST holds more than [`SST_PROPERTY_KEYS_MAX`] keys (or
+    /// [`SST_PROPERTY_KEYS_MAX_BYTES`] of names), so `keys` is not recorded
+    /// and readers use the property page catalog instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl SstPropertyKeys {
+    /// Bounded set from distinct names (any order).
+    pub fn from_names<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut keys: Vec<String> = names.into_iter().map(Into::into).collect();
+        keys.sort();
+        keys.dedup();
+        let bytes: usize = keys.iter().map(String::len).sum();
+        if keys.len() > SST_PROPERTY_KEYS_MAX || bytes > SST_PROPERTY_KEYS_MAX_BYTES {
+            return Self::truncated();
+        }
+        Self {
+            keys,
+            truncated: false,
+        }
+    }
+
+    /// A set that exceeded the cap.
+    pub fn truncated() -> Self {
+        Self {
+            keys: Vec::new(),
+            truncated: true,
+        }
+    }
 }
 
 /// Deterministic exact-edge accelerator path for current forward CSR names.
@@ -4171,6 +4232,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         }
     }
 
@@ -4207,6 +4269,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         }
     }
 

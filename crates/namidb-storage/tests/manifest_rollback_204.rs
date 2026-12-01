@@ -120,6 +120,7 @@ fn descriptor(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     }
 }
 
@@ -188,6 +189,11 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
         entry_count: 17,
         property_pages: None,
     });
+    // 3.6.1: the SST's property-key set is an unknown field to older
+    // decoders and must not break them.
+    node.property_keys = Some(namidb_storage::manifest::SstPropertyKeys::from_names([
+        "key", "emb", "txt",
+    ]));
 
     let edge_stats = || KindSpecificStats::Edges {
         key_count: 11,
@@ -310,6 +316,20 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
     );
 
     let current_node = &current_json["ssts"][0];
+    assert_eq!(
+        current_node["property_keys"]["keys"],
+        serde_json::json!(["emb", "key", "txt"])
+    );
+    assert!(
+        current_json["ssts"][1].get("property_keys").is_none(),
+        "an SST without a key set serializes exactly as before"
+    );
+    let reparsed: Manifest = serde_json::from_value(current_json.clone()).unwrap();
+    assert_eq!(
+        reparsed.ssts[0].property_keys,
+        current.ssts[0].property_keys
+    );
+    assert_eq!(reparsed.ssts[1].property_keys, None);
     assert_eq!(
         current_node["unique_property_indices"][0]["paged"]["path"],
         "sst/level1/nodes-articles-key.pidx"

@@ -5090,6 +5090,8 @@ struct NodeSidecarHarvest {
     node_locator_upload: crate::sst::paged_index::NodeLocatorRecordUpload,
     property_pages_upload: crate::sst::nodes::property_pages::NodePropertyPageUpload,
     per_label_property_stats: Vec<PerLabelPropertyStat>,
+    /// 3.6.1: property keys of the winners (`SstDescriptor::property_keys`).
+    property_keys: crate::manifest::SstPropertyKeys,
 }
 
 /// Per-index external vector collectors produced by the winner stream.
@@ -5320,7 +5322,7 @@ fn merge_node_sources(
             "compacted node property pages row count differs from Nodes SST",
         ));
     }
-    let per_label_property_stats = stats.finish(schema, label_dict)?;
+    let (per_label_property_stats, property_keys) = stats.finish_with_keys(schema, label_dict)?;
     Ok(NodeMergeOutput {
         finish,
         sidecars: NodeSidecarHarvest {
@@ -5331,6 +5333,7 @@ fn merge_node_sources(
             node_locator_upload,
             property_pages_upload,
             per_label_property_stats,
+            property_keys,
         },
         #[cfg(feature = "vector-index")]
         vector_members: vector_collectors,
@@ -6021,6 +6024,7 @@ async fn put_node_sst_leveled(
     // (`NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME=0` keeps it inline).
     let sidecar_paths = paths.clone();
     let sidecar_label = label.to_string();
+    let property_keys = sidecars.property_keys.clone();
     let finish_sidecars = move || -> Result<_> {
         let paths = sidecar_paths;
         let label = sidecar_label.as_str();
@@ -6134,6 +6138,7 @@ async fn put_node_sst_leveled(
         // Per-(label, property) stats recomputed off the winner stream so
         // they survive L0->L1 the same way the label index does (RFC 025).
         per_label_property_stats,
+        property_keys: crate::flush::sst_property_keys_enabled().then_some(property_keys),
     };
     Ok((descriptor, wrote_bloom))
 }
@@ -6479,6 +6484,7 @@ async fn build_vector_indexes_from_members(
             label_index: None,
             node_locator: None,
             per_label_property_stats: vec![],
+            property_keys: None,
         };
         new_descs.push(descriptor);
 
@@ -6615,6 +6621,7 @@ async fn build_text_indexes_from_members(
             label_index: None,
             node_locator: None,
             per_label_property_stats: vec![],
+            property_keys: None,
         };
         new_descs.push(descriptor);
 
@@ -6720,6 +6727,7 @@ async fn put_edge_sst_leveled(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
     Ok((descriptor, wrote_bloom))
 }
@@ -7057,6 +7065,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         }
     }
 
@@ -7104,6 +7113,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         }
     }
 

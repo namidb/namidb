@@ -15,6 +15,31 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`CALL db.propertyKeys()` keeps listing undeclared property keys after a
+  flush.** The procedure answered from the declared schema, the typed-column
+  statistics and the memtable, so a property without a declared type (a
+  date, a datetime, a list or vector, a string stored next to a unique or
+  indexed property) disappeared from the answer as soon as its rows were
+  flushed, and schema browsers showed only the declared keys. Every node SST
+  now records the property keys of its live rows in the manifest
+  (`property_keys`, written at flush and compaction, at most 512 keys or
+  16 KiB of names per SST), and the procedure answers from those sets: no
+  object-store request on a warm or freshly opened engine. An SST written
+  before this field (or over the cap) contributes the names of its per-label
+  statistics, and when those cannot cover it (a list or vector property),
+  its property page catalog is read once (a header, footer and catalog range
+  per SST, a few SSTs at a time) and remembered for the life of the process.
+  The Bolt `db.propertyKeys()` answer is now the same one, instead of a full
+  scan of every label that only looked at its first rows. A key whose last
+  holder was deleted keeps being listed until compaction rewrites the SSTs
+  that still hold it. Relationship property keys are still not listed
+  (before or after a flush), as in 3.6.0. The manifest field is additive:
+  3.6.0 and 3.5.5 read a manifest that has it and drop it when they rewrite
+  the manifest, after which this release falls back to the catalogs;
+  `NAMIDB_SST_PROPERTY_KEYS=0` stops recording it.
+
 ## [3.6.0] - 2026-12-01
 
 3.6.0 is a feature release. Write statements run concurrently, relationships

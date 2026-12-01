@@ -337,6 +337,15 @@ fn shared_posting_lengths() -> &'static Mutex<SnapshotByteCache<String, usize>> 
     CACHE.get_or_init(|| Mutex::new(SnapshotByteCache::new(4 * 1024 * 1024, 32 * 1024)))
 }
 
+/// Process-wide memo of the property page catalog names of node SSTs that
+/// record no key set in the manifest (`Snapshot::observed_property_keys`).
+/// Keyed by store and object path; SSTs are immutable. About 4 MiB at most.
+fn shared_catalog_names() -> &'static Mutex<SnapshotByteCache<String, Arc<Vec<String>>>> {
+    static CACHE: std::sync::OnceLock<Mutex<SnapshotByteCache<String, Arc<Vec<String>>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SnapshotByteCache::new(4 * 1024 * 1024, 16 * 1024)))
+}
+
 /// One equality sidecar probe: the postings it found, the posting length it
 /// advertised, and whether the posting was read only in part.
 type SidecarProbe = (Arc<EqualityPropertySidecar>, usize, bool);
@@ -4828,6 +4837,118 @@ impl<'mt> Snapshot<'mt> {
         set.into_iter().collect()
     }
 
+    /// Every property key observable through this snapshot, for
+    /// `db.propertyKeys()`: declared schema properties, legacy SST column
+    /// stats, the key set each flushed node SST records in the manifest
+    /// ([`SstDescriptor::property_keys`]), and the memtable delta (a key
+    /// written but never flushed still counts).
+    ///
+    /// 3.6.1: before this, a property without a `PropertyDef` (it rides in
+    /// the `__overflow_json` stream / property pages at flush) vanished from
+    /// the answer once its rows were flushed. Node SSTs written by this
+    /// build carry their key set, so the warm and cold answer is
+    /// manifest-only. An SST without the set (written before it existed, or
+    /// over [`crate::manifest::SST_PROPERTY_KEYS_MAX`] keys) contributes the
+    /// names of its per-label stats; when those cannot cover its property
+    /// page catalog (`property_count`, e.g. a list or vector property) the
+    /// catalog itself is read once (header, footer and catalog ranges) and
+    /// remembered for the life of the process, since an SST is immutable.
+    ///
+    /// A key whose last holder was deleted (or had it removed) keeps being
+    /// listed until compaction rewrites the SSTs that still hold an older
+    /// version carrying it, the same convention other engines follow.
+    pub async fn observed_property_keys(&self) -> Result<Vec<String>> {
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for label in self.observed_labels() {
+            for key in self.observed_property_types_for_label(&label).keys() {
+                set.insert(key.clone());
+            }
+        }
+        let mut catalogs: Vec<&SstDescriptor> = Vec::new();
+        for sst in &self.manifest.manifest.ssts {
+            if sst.kind != SstKind::Nodes {
+                continue;
+            }
+            if let Some(keys) = sst.property_keys.as_ref().filter(|keys| !keys.truncated) {
+                set.extend(keys.keys.iter().cloned());
+                continue;
+            }
+            let mut from_stats: BTreeSet<&str> = BTreeSet::new();
+            for stat in &sst.per_label_property_stats {
+                if stat.min.is_some() || stat.max.is_some() {
+                    from_stats.insert(stat.property.as_str());
+                }
+            }
+            set.extend(from_stats.iter().map(|name| (*name).to_string()));
+            let uncovered = crate::manifest::node_property_pages_sidecar(sst)
+                .is_some_and(|pages| pages.property_count as usize > from_stats.len());
+            if uncovered {
+                catalogs.push(sst);
+            }
+        }
+        if !catalogs.is_empty() {
+            use futures::StreamExt;
+            // Built eagerly (no closure in the stream type) so the future
+            // stays `Send` for every caller lifetime.
+            let mut pending = Vec::with_capacity(catalogs.len());
+            for sst in catalogs {
+                pending.push(self.node_property_catalog_names(sst));
+            }
+            let mut reads = futures::stream::iter(pending).buffer_unordered(8);
+            while let Some(names) = reads.next().await {
+                if let Some(names) = names? {
+                    set.extend(names.iter().cloned());
+                }
+            }
+        }
+        for (key, entry) in self.node_entries() {
+            let MemKey::Node { .. } = key else { continue };
+            let MemOp::Upsert(payload) = &entry.op else {
+                continue;
+            };
+            let record = NodeWriteRecord::decode(payload)?;
+            for (key, value) in &record.properties {
+                if !matches!(value, Value::Null) {
+                    set.insert(key.clone());
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    /// Property names in the property page catalog of one node SST that
+    /// records no key set, remembered process-wide (keyed by store and
+    /// object path; the object is immutable). `None` when the SST has no
+    /// usable property pages.
+    async fn node_property_catalog_names(
+        &self,
+        desc: &SstDescriptor,
+    ) -> Result<Option<Arc<Vec<String>>>> {
+        let Some(pages) = crate::manifest::node_property_pages_sidecar(desc) else {
+            return Ok(None);
+        };
+        let key = format!(
+            "{}|{}/{}",
+            crate::range_cache::cache_store_token(&self.store),
+            self.paths.namespace_prefix().as_ref(),
+            pages.path
+        );
+        if let Some(names) = shared_catalog_names().lock().unwrap().get(&key) {
+            return Ok(Some(names));
+        }
+        let Some(reader) = self.node_property_reader(desc).await? else {
+            return Ok(None);
+        };
+        let names: Vec<String> = reader.property_names().map(str::to_string).collect();
+        let bytes = names.iter().map(|name| name.len() + 24).sum::<usize>();
+        let names = Arc::new(names);
+        shared_catalog_names()
+            .lock()
+            .unwrap()
+            .insert(key, names.clone(), bytes);
+        Ok(Some(names))
+    }
+
     /// Observed property names and types for `label`, merging the
     /// declared `LabelDef` with `PropertyColumnStats` from every node
     /// SST in scope.
@@ -4845,35 +4966,10 @@ impl<'mt> Snapshot<'mt> {
     /// map; the writer never saw a non-null value to record.
     ///
     /// What this method does *not* report: properties supplied at
-    /// `CREATE` time without a matching `PropertyDef`. The flush path
-    /// drops those into the `__overflow_json` stream (RFC-002 §2.1)
-    /// rather than into typed columns, so the manifest has no type
-    /// information to surface. Schema-introspection callers that need
-    /// those still have to sample the actual data.
-    /// Every property key observable through this snapshot: declared schema
-    /// properties, SST column stats, and the memtable delta (a key written
-    /// but never flushed still counts — `db.propertyKeys()` serves this).
-    pub fn observed_property_keys(&self) -> Result<Vec<String>> {
-        use std::collections::BTreeSet;
-        let mut set: BTreeSet<String> = BTreeSet::new();
-        for label in self.observed_labels() {
-            for key in self.observed_property_types_for_label(&label).keys() {
-                set.insert(key.clone());
-            }
-        }
-        for (key, entry) in self.node_entries() {
-            let MemKey::Node { .. } = key else { continue };
-            let MemOp::Upsert(payload) = &entry.op else {
-                continue;
-            };
-            let record = NodeWriteRecord::decode(payload)?;
-            for key in record.properties.keys() {
-                set.insert(key.clone());
-            }
-        }
-        Ok(set.into_iter().collect())
-    }
-
+    /// `CREATE` time without a matching `PropertyDef` in id-primary node
+    /// SSTs (they ride in `__overflow_json` / property pages, with no
+    /// per-label type in these stats). [`Self::observed_property_keys`]
+    /// reports their names; per-label typed introspection still samples.
     pub fn observed_property_types_for_label(
         &self,
         label: &str,
@@ -16368,6 +16464,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: vec![],
+            property_keys: None,
         }
     }
 
@@ -19363,6 +19460,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         };
 
         let empty = Memtable::new();
@@ -19395,6 +19493,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
             ..descriptor.clone()
         };
         assert!(snap
@@ -19726,6 +19825,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         });
         base = LoadedManifest::new(
             base.pointer,
@@ -23641,6 +23741,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         });
         base = LoadedManifest::new(
             base.pointer.clone(),
@@ -24255,6 +24356,7 @@ mod tests {
                 label_index: None,
                 node_locator: None,
                 per_label_property_stats: vec![],
+                property_keys: None,
             }
         }
 
@@ -24295,6 +24397,7 @@ mod tests {
                 }),
                 node_locator: None,
                 per_label_property_stats: vec![],
+                property_keys: None,
             }
         }
 

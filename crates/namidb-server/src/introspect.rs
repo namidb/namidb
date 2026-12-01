@@ -253,13 +253,18 @@ fn db_relationship_types(snap: &Snapshot<'_>) -> RunOutcome {
     read_outcome(vec!["relationshipType".to_string()], rows)
 }
 
-/// `CALL db.propertyKeys()` — distinct property keys across all labels.
+/// `CALL db.propertyKeys()` — distinct property keys, the same answer the
+/// Cypher procedure gives (3.6.1: from the manifest key sets and the
+/// memtable, instead of a full scan of every label that only looked at the
+/// first sampled rows).
 async fn db_property_keys(snap: &Snapshot<'_>) -> RunOutcome {
-    let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for label in snap.listed_label_names() {
-        let (_count, props) = sample_label(snap, &label).await;
-        keys.extend(props.into_keys());
-    }
+    let keys = match snap.observed_property_keys().await {
+        Ok(keys) => keys,
+        Err(e) => {
+            warn!(error = %e, "introspect: observed_property_keys failed");
+            Vec::new()
+        }
+    };
     let rows = keys
         .into_iter()
         .map(|k| Row::new().with("propertyKey", RuntimeValue::String(k)))
