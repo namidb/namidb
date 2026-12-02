@@ -627,9 +627,19 @@ fn the_smallest_device_entry_is_configurable_and_sizes_the_index() {
     assert!(config.disk_index_estimate_bytes() > 3 * default_index);
     config.device_min_entry_bytes = 1000;
     assert!(config.validate().is_err(), "not a multiple of a page");
-    // Routing follows it: a 16 KiB entry reaches the device only below 64 KiB minimum.
+    // Routing follows it, capped by the page size: with the default 256 KiB
+    // pages, the default minimum keeps 16 KiB entries off the device.
+    config.device_min_entry_bytes = DISK_MIN_ENTRY_BYTES;
+    assert_eq!(config.page_size_bytes, DEFAULT_RANGE_CACHE_PAGE_BYTES);
+    assert_eq!(config.disk_min_entry_bytes(), DISK_MIN_ENTRY_BYTES);
     config.device_min_entry_bytes = 16 * 1024;
-    assert!(16 * 1024 >= config.disk_min_entry_bytes());
+    assert_eq!(config.disk_min_entry_bytes(), 16 * 1024);
+    config.page_size_bytes = 8 * 1024;
+    assert_eq!(
+        config.disk_min_entry_bytes(),
+        8 * 1024,
+        "never above a page"
+    );
 }
 
 fn block_file(dir: &Path, index: usize) -> PathBuf {

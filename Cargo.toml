@@ -15,6 +15,8 @@ members = [
     "crates/namidb-bench",
     "crates/namidb-bolt",
 ]
+# Vendored dependency patched through [patch.crates-io]; not a member.
+exclude = ["crates/vendor/foyer-storage"]
 
 [workspace.package]
 version = "3.6.0"
@@ -152,3 +154,10 @@ debug = false
 
 [profile.test]
 opt-level = 1
+
+# foyer-storage 0.22.6 with one fix: a failed NVMe device write no longer
+# panics the flusher (and, with `panic = "abort"`, the server). See
+# crates/vendor/foyer-storage/Cargo.toml.
+[patch.crates-io]
+foyer-storage = { path = "crates/vendor/foyer-storage" }
+

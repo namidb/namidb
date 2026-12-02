@@ -1543,7 +1543,10 @@ impl ImmutableRangeCache {
             direct_io: false,
             _directory_lock: None,
         };
-        let memory_capacity = config.memory_capacity_bytes();
+        // A device that does not open leaves its whole RAM budget to the
+        // RAM-only fallback, as a failed synchronous open does
+        // ([`open_or_degrade`]): no write buffers or index to reserve.
+        let memory_capacity = config.ram_budget_bytes;
         let namespace = config.key_namespace.clone();
         tokio::spawn(async move {
             #[cfg(test)]
@@ -6250,15 +6253,16 @@ mod tests {
                 .read_ranges_as(chunk, ReadGranularity::Block)
                 .await
                 .unwrap();
-            let written = (batch * 8 + chunk.len()) * 24 * 1024;
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while cache.disk_write_bytes() < written {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "blocks never reached the device"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            // Wait for the device itself: a byte count of the payloads
+            // undercounts what the device writes (each entry also carries
+            // its key and header, rounded up to 4 KiB), so it let the next
+            // batch in before this one was flushed, and a block was dropped.
+            let RangeCacheBackend::Hybrid(hybrid) = &cache.cache else {
+                panic!("a hybrid cache");
+            };
+            tokio::time::timeout(Duration::from_secs(20), hybrid.storage().wait())
+                .await
+                .unwrap_or_else(|_| panic!("batch {batch} never reached the device"));
         }
         cache.clear_memory();
         blocks.reverse();

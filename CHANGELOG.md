@@ -53,6 +53,19 @@ crates.io release will establish and document that API explicitly.
   sparse files and logs a warning. The device now takes its full size on
   disk from the start. `NAMIDB_NVME_CACHE_PREALLOCATE=0` restores sparse
   files.
+- **A failing NVMe drive no longer aborts the server.** Reserving the space
+  only covered a full filesystem: any other failed device write (`EIO` from
+  a failing drive, a drive that went read-only, a quota) still reached the
+  same Foyer flusher path, which panicked on a later write batch (the
+  block-manager assertion, or an unwrap of the write buffer that a failed
+  batch had not returned), and `panic = "abort"` ended the process. A drive
+  that keeps reading but fails writes would have crash-looped the engine.
+  Foyer's storage crate (0.22.6) is now vendored with one change to its
+  flusher: a failed write only leaves the entries it carried unindexed
+  (they miss and are read from the object store), and the device keeps
+  running. Entries already on the device are still checked (magic, checksum,
+  full key) before they are served. Covered by a test that fails device
+  writes with `RLIMIT_FSIZE`; the unpatched crate panicked within a second.
 - **The first reads after a start no longer wait for the NVMe cache to be
   recovered.** The device's recovery scan ran inside the first read that
   needed the shared range cache, so every query that arrived meanwhile waited
