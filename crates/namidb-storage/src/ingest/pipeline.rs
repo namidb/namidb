@@ -302,9 +302,12 @@ pub(super) struct DropRecord {
 #[derive(Debug)]
 pub(super) struct CommitFailure {
     sealed_last_lsn: u64,
-    /// `Some(m)` when the error was `Error::Precondition(m)` (every
-    /// "commit outcome indeterminate" error is): rebuilt as the same variant.
+    /// `Some(m)` when the error was `Error::Precondition(m)`: rebuilt as the
+    /// same variant.
     precondition: Option<String>,
+    /// `Some((version, detail))` when the outcome was unknown (3.6 S1): the
+    /// waiters get the same indeterminate error, never "rolled back".
+    unknown: Option<(u64, String)>,
     display: String,
 }
 
@@ -316,11 +319,21 @@ impl CommitFailure {
                 Error::Precondition(message) => Some(message.clone()),
                 _ => None,
             },
+            unknown: match error {
+                Error::CommitOutcomeUnknown { version, detail } => Some((*version, detail.clone())),
+                _ => None,
+            },
             display: error.to_string(),
         }
     }
 
     fn error(&self) -> Error {
+        if let Some((version, detail)) = &self.unknown {
+            return Error::CommitOutcomeUnknown {
+                version: *version,
+                detail: detail.clone(),
+            };
+        }
         match &self.precondition {
             Some(message) => Error::Precondition(message.clone()),
             None => Error::precondition(format!(
@@ -541,7 +554,22 @@ impl DurableIo {
         // `Precondition` routes to the retry instead of propagating.
         match wal_result {
             Ok(_) => {
-                let pointer = body_result?;
+                let pointer = match body_result {
+                    Ok(pointer) => pointer,
+                    // 3.6 S1: the WAL landed and the body create's answer was
+                    // lost: if the body landed too, a peer's stall repair
+                    // publishes this commit. Not a failure to retry.
+                    Err(Error::ObjectStore(error)) => {
+                        return Err(self.unknown_outcome(
+                            next.version,
+                            format!(
+                                "the WAL segment landed but the manifest body PUT failed ({error})"
+                            ),
+                        ))
+                    }
+                    Err(error) => return Err(error),
+                };
+                let version = next.version;
                 let probe = PointerCasProbe::for_manifest(&next);
                 // Two round trips, not three: the advisory for this version is
                 // published with the next commit or flush. The previous
@@ -568,7 +596,12 @@ impl DurableIo {
                 let new_current = match cas_result {
                     Ok(current) => current,
                     Err(err @ (Error::Fenced { .. } | Error::ManifestCommitCas { .. })) => {
-                        return Err(err)
+                        return Err(self.lost_after_first_round(version, err).await)
+                    }
+                    // The pointer exists and could not be read back.
+                    Err(err @ Error::CommitOutcomeUnknown { .. }) => {
+                        self.poisoned = true;
+                        return Err(err);
                     }
                     Err(cas_err) => {
                         self.resolve_failed_pointer_cas(probe, base_seq, cas_err)
@@ -601,20 +634,82 @@ impl DurableIo {
                     }
                 }
             }
+            // 3.6 S1: a WAL PUT whose answer was lost next to a body that
+            // landed (or whose answer was lost too) may still be adopted by
+            // a peer's stall repair: indeterminate.
+            Err(Error::ObjectStore(error))
+                if matches!(body_result, Ok(_) | Err(Error::ObjectStore(_))) =>
+            {
+                Err(self.unknown_outcome(
+                    next.version,
+                    format!(
+                        "the WAL segment PUT failed ({error}) after the manifest body was sent"
+                    ),
+                ))
+            }
             Err(other) => Err(other),
+        }
+    }
+
+    /// The commit's outcome cannot be known from here: poison the session
+    /// (the reopen repairs or discards the interrupted commit) and report it
+    /// as indeterminate.
+    fn unknown_outcome(&mut self, version: u64, detail: String) -> Error {
+        self.poisoned = true;
+        Error::CommitOutcomeUnknown { version, detail }
+    }
+
+    /// A fence or CAS loss of the pointer create after this commit's WAL
+    /// segment and manifest body both landed: definitive only when the store
+    /// shows another commit owns the version, indeterminate otherwise (3.6
+    /// S1). `NAMIDB_COMMIT_OUTCOME_CHECK=0` reports `err` as is (3.6.0).
+    async fn lost_after_first_round(&mut self, version: u64, err: Error) -> Error {
+        if !crate::manifest::commit_outcome_check_enabled() {
+            return err;
+        }
+        match self
+            .manifest_store
+            .confirm_commit_lost(self.fence.writer_id, version, &err)
+            .await
+        {
+            Ok(()) => err,
+            Err(unknown) => {
+                self.poisoned = true;
+                unknown
+            }
         }
     }
 
     /// Sequential commit used by the orphan-WAL retry: manifest body FIRST,
     /// then the WAL segment at `seq`, then the pointer CAS.
     async fn commit_body_first(&mut self, next: Manifest, seq: u64) -> Result<LoadedManifest> {
-        let pointer = self
+        let version = next.version;
+        let pointer = match self
             .manifest_store
             .put_body(&self.fence, &self.base, &next)
-            .await?;
-        self.wal_store
+            .await
+        {
+            Ok(pointer) => pointer,
+            // The body may have landed with its answer lost; without a WAL
+            // segment no repair can adopt it, so this stays a plain failure.
+            Err(error) => return Err(error),
+        };
+        match self
+            .wal_store
             .append_encoded(seq, self.segment.clone())
-            .await?;
+            .await
+        {
+            Ok(_) => {}
+            // 3.6 S1: the body landed and the WAL answer was lost: a repair
+            // adopts the commit if the segment landed too.
+            Err(Error::ObjectStore(error)) => {
+                return Err(self.unknown_outcome(
+                    version,
+                    format!("the manifest body landed but the WAL segment PUT failed ({error})"),
+                ))
+            }
+            Err(error) => return Err(error),
+        }
         let probe = PointerCasProbe::for_manifest(&next);
         match self
             .manifest_store
@@ -622,7 +717,13 @@ impl DurableIo {
             .await
         {
             Ok(current) => Ok(current),
-            Err(err @ (Error::Fenced { .. } | Error::ManifestCommitCas { .. })) => Err(err),
+            Err(err @ (Error::Fenced { .. } | Error::ManifestCommitCas { .. })) => {
+                Err(self.lost_after_first_round(version, err).await)
+            }
+            Err(err @ Error::CommitOutcomeUnknown { .. }) => {
+                self.poisoned = true;
+                Err(err)
+            }
             Err(cas_err) => self.resolve_failed_pointer_cas(probe, seq, cas_err).await,
         }
     }
@@ -643,20 +744,25 @@ impl DurableIo {
             Ok(m) => m,
             Err(read_err) => {
                 self.poisoned = true;
-                return Err(Error::precondition(format!(
-                    "commit outcome indeterminate: the manifest pointer CAS failed \
-                     ({cas_err}) and the pointer could not be re-read ({read_err}); \
-                     the session is poisoned and the write MAY become durable when \
-                     the interrupted commit is repaired on reopen"
-                )));
+                return Err(Error::CommitOutcomeUnknown {
+                    version: probe.version,
+                    detail: format!(
+                        "the manifest pointer CAS failed ({cas_err}) and the pointer could not \
+                         be re-read ({read_err}); the session is poisoned and the write MAY \
+                         become durable when the interrupted commit is repaired on reopen"
+                    ),
+                });
             }
         };
         if reloaded.manifest.epoch > self.fence.epoch {
             self.poisoned = true;
-            return Err(Error::Fenced {
+            // 3.6 S1: a claim on top of this commit does not prove it lost:
+            // the create may have landed (or a repair published it) first.
+            let fenced = Error::Fenced {
                 mine: self.fence.epoch.as_u64(),
                 current: reloaded.manifest.epoch.as_u64(),
-            });
+            };
+            return Err(self.lost_after_first_round(probe.version, fenced).await);
         }
         let ours = reloaded.manifest.version == probe.version
             && reloaded.manifest.writer_id == self.fence.writer_id
@@ -674,10 +780,13 @@ impl DurableIo {
             return Ok(reloaded);
         }
         if reloaded.manifest.version >= probe.version {
-            return Err(Error::ManifestCommitCas {
+            let lost = Error::ManifestCommitCas {
                 expected: probe.version.saturating_sub(1),
                 found: reloaded.manifest.version,
-            });
+            };
+            // 3.6 S1: only definitive when the store shows another commit
+            // owns the version.
+            return Err(self.lost_after_first_round(probe.version, lost).await);
         }
         // Definitively absent. Neutralize the orphans (body first: deleting
         // it kills the repair's "body exists, pointer does not" signature
@@ -691,12 +800,14 @@ impl DurableIo {
                 Err(object_store::Error::NotFound { .. }) => {}
                 Err(delete_err) => {
                     self.poisoned = true;
-                    return Err(Error::precondition(format!(
-                        "commit failed ({cas_err}) and orphan cleanup at {path} \
-                         failed too ({delete_err}); the session is poisoned and \
-                         the write MAY become durable when the interrupted \
-                         commit is repaired on reopen"
-                    )));
+                    return Err(Error::CommitOutcomeUnknown {
+                        version: probe.version,
+                        detail: format!(
+                            "commit failed ({cas_err}) and orphan cleanup at {path} failed too \
+                             ({delete_err}); the session is poisoned and the write MAY become \
+                             durable when the interrupted commit is repaired on reopen"
+                        ),
+                    });
                 }
             }
         }
@@ -1066,7 +1177,7 @@ impl WriterSession {
             self.pending_node_mutations = node_mutations;
         }
         self.durable_lsn = self.durable_lsn.max(last_lsn);
-        self.current = new_current;
+        self.install_current(new_current);
         self.next_wal_seq = committed_seq.saturating_add(1);
         // 3.6 fedge: the committed manifest now flags the batch's parallel
         // edge types; rows staged after a seal keep theirs pending until
@@ -1241,11 +1352,14 @@ impl WriterSession {
                 // The I/O task died (panic): whether the pointer CAS landed
                 // is unknown. Poison so the host reopens, which repairs or
                 // discards the interrupted commit by crash semantics.
-                outcome: Err(Error::precondition(format!(
-                    "commit outcome indeterminate: the commit task failed ({join_error}); \
-                     the session is poisoned and the write MAY become durable when the \
-                     interrupted commit is repaired on reopen"
-                ))),
+                outcome: Err(Error::CommitOutcomeUnknown {
+                    version: self.current.manifest.version.saturating_add(1),
+                    detail: format!(
+                        "the commit task failed ({join_error}); the session is poisoned and \
+                         the write MAY become durable when the interrupted commit is repaired \
+                         on reopen"
+                    ),
+                }),
                 poisoned: true,
                 records: in_flight.records,
                 payloads: in_flight.payloads,

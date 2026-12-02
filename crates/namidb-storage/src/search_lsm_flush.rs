@@ -521,7 +521,7 @@ pub(crate) async fn prepare_search_flush(
             )))
         }
     };
-    let mut projected = base.manifest.clone();
+    let mut projected = (*base.manifest).clone();
     projected.schema = final_schema.clone();
     // Staleness is judged per generation: DDL that changes one index's
     // native-filter set retires only that index's generation. Retiring every

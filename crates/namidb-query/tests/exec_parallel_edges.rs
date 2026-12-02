@@ -266,7 +266,7 @@ async fn a_single_relationship_per_pair_keeps_the_old_layout() {
     assert!(!manifest.has_parallel_edges("R"));
     let format = manifest.storage_format.clone().unwrap();
     assert_eq!((format.version, format.min_reader_version), (2, 2));
-    let json = serde_json::to_string(&manifest).unwrap();
+    let json = serde_json::to_string(&*manifest).unwrap();
     assert!(!json.contains("parallel_edge_types"), "{json}");
     assert!(!json.contains("relationship_indexes"), "{json}");
     let ids = read(&w, "MATCH ()-[r:R]->() RETURN elementId(r) AS c", "c").await;

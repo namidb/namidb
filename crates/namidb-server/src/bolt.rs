@@ -2713,6 +2713,11 @@ fn show_run_outcome(rows: Vec<Row>, fields: Vec<String>) -> RunOutcome {
 /// returning, so the client sees a retryable storage error and the retry
 /// lands on a reopened session.
 fn map_storage_err(e: namidb_storage::Error) -> BackendError {
+    // 3.6 S1: except a commit whose outcome is unknown: it may already be
+    // durable, so it must not carry the class drivers retry automatically.
+    if e.is_commit_outcome_unknown() {
+        return BackendError::Other(format!("{e}"));
+    }
     BackendError::Storage(format!("{e}"))
 }
 
@@ -2788,7 +2793,7 @@ fn map_tx_write_exec_err(
 
 /// [`map_exec_err`] over a borrowed error — group commit hands every waiter
 /// the same `Arc`'d failure, which cannot be moved out.
-fn map_exec_err_ref(e: &ExecError) -> BackendError {
+pub(crate) fn map_exec_err_ref(e: &ExecError) -> BackendError {
     // A deliberately-unsupported feature surfaces as the typed
     // `BackendError::Unsupported` (Neo.ClientError.Statement.NotSupported),
     // not a generic eval/storage bucket — so a driver can tell "not
@@ -2826,6 +2831,11 @@ fn map_exec_err_ref(e: &ExecError) -> BackendError {
             BackendError::Storage(exceeded.to_string())
         }
         ExecError::MemoryLimit(exceeded) => BackendError::ResourceLimit(exceeded.to_string()),
+        // 3.6 S1: a commit whose outcome is unknown (it may already be
+        // durable) is never the auto-retried TransientError class.
+        ExecError::Storage(err) if err.is_commit_outcome_unknown() => {
+            BackendError::Other(format!("storage: {err}"))
+        }
         ExecError::Storage(err) => match err {
             // Deterministic search result caps: same query, same outcome —
             // ClientError, not the auto-retried TransientError bucket.

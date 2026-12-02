@@ -49,6 +49,8 @@ mod replica_answer_tests; // 3.6 gate r3 (v3-F2, F4)
 mod replica_tests; // 3.6 c-replica
 #[cfg(test)]
 mod rv_commit_tests;
+#[cfg(test)]
+mod s1_outcome_tests; // 3.6 S1
 pub mod shared;
 mod single_tenant_warm;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
@@ -2653,6 +2655,13 @@ fn exec_error_classification(
             (StatusCode::CONFLICT, Some("cancelled"))
         }
         ExecError::RowCap(_) => (StatusCode::PAYLOAD_TOO_LARGE, Some("row_cap")),
+        // 3.6 S1: a commit whose outcome the store left ambiguous (it may
+        // already be durable), and a group ACK that timed out with its
+        // commit still in flight: unknown, not failed and not retry-safe.
+        e if is_commit_outcome_unknown(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(COMMIT_OUTCOME_UNKNOWN_CODE),
+        ),
         // A grouped write whose staged rows the writer dropped before any
         // commit: definitely not applied, so retrying it is safe (503).
         ExecError::Runtime(m) if m == GROUP_ROWS_DROPPED => {
@@ -2717,6 +2726,9 @@ fn exec_error_taxonomy(e: &namidb_query::exec::ExecError) -> (&'static str, &'st
             ("Neo.TransientError.Transaction.Terminated", "57014")
         }
         ExecError::RowCap(_) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
+        // 3.6 S1: an unknown commit outcome is never a TransientError (which
+        // drivers retry automatically, applying the write twice).
+        e if is_commit_outcome_unknown(e) => ("Neo.DatabaseError.General.UnknownError", "50N42"),
         // Same class as the shared commit failure it stands next to: a
         // transient error drivers may retry, since nothing was applied.
         ExecError::Runtime(m) if m == GROUP_ROWS_DROPPED => {
@@ -3289,6 +3301,14 @@ fn exec_failure_response(prefix: &str, e: &namidb_query::exec::ExecError) -> Res
     // `code` stays absent on unclassified 500s (loose clients see no new
     // requirement there); the taxonomy fields are additive everywhere.
     let body = match code {
+        // 3.6 S1: say outright that the write may have been applied.
+        Some(c @ COMMIT_OUTCOME_UNKNOWN_CODE) => Json(serde_json::json!({
+            "error": error,
+            "code": c,
+            "neo4j_code": neo4j_code,
+            "gql_status": gql_status,
+            "committed": "unknown",
+        })),
         Some(c) => Json(serde_json::json!({
             "error": error,
             "code": c,
@@ -3579,6 +3599,21 @@ pub(crate) enum GroupAck {
 
 pub(crate) const GROUP_ACK_INDETERMINATE: &str = "group commit still in flight past the write \
      timeout; outcome unknown — the write may yet become durable, verify before retrying";
+
+/// 3.6 S1: the HTTP `code` of a write whose outcome is unknown.
+pub(crate) const COMMIT_OUTCOME_UNKNOWN_CODE: &str = "commit_outcome_unknown";
+
+/// Whether `e` reports a write whose outcome is unknown (3.6 S1): a commit
+/// the store left ambiguous ([`namidb_storage::Error::CommitOutcomeUnknown`])
+/// or a group ACK that timed out with the commit in flight
+/// ([`GROUP_ACK_INDETERMINATE`]). Never a retryable class.
+pub(crate) fn is_commit_outcome_unknown(e: &namidb_query::exec::ExecError) -> bool {
+    match e {
+        namidb_query::exec::ExecError::Storage(error) => error.is_commit_outcome_unknown(),
+        namidb_query::exec::ExecError::Runtime(message) => message == GROUP_ACK_INDETERMINATE,
+        _ => false,
+    }
+}
 
 /// Await a group-commit ACK, bounded by the write deadline when one is
 /// configured. Never cancels the committer: one slow disk must not turn
@@ -12846,7 +12881,7 @@ mod tests {
         );
 
         // A higher version forces a rebuild (a distinct Arc), then caches it.
-        let mut m1 = m0.clone();
+        let mut m1 = (*m0).clone();
         m1.version += 1;
         let c3 = state.catalog_for(&m1);
         assert!(

@@ -885,12 +885,14 @@ async fn call_search_bm25_uses_the_index() {
     let p = paths("bm25-index");
     let ms = ManifestStore::new(store.clone(), p.clone());
     let mut base = ms.bootstrap(uuid::Uuid::now_v7()).await.unwrap();
-    let note_id = base.manifest.label_dict.intern("Note");
-    base.manifest.text_indexes.push(TextIndexDescriptor::new(
-        "note_ft".into(),
-        "Note".into(),
-        vec!["body".into()],
-    ));
+    let note_id = base.manifest_mut().label_dict.intern("Note");
+    base.manifest_mut()
+        .text_indexes
+        .push(TextIndexDescriptor::new(
+            "note_ft".into(),
+            "Note".into(),
+            vec!["body".into()],
+        ));
     let schema = SchemaBuilder::new()
         .label(LabelDef {
             name: "Note".into(),
@@ -1027,12 +1029,14 @@ async fn bm25_phrase_and_prefix_parity_between_index_and_flat() {
     let p_idx = paths("bm25-syntax-idx");
     let ms = ManifestStore::new(store_idx.clone(), p_idx.clone());
     let mut base = ms.bootstrap(uuid::Uuid::now_v7()).await.unwrap();
-    let note_id = base.manifest.label_dict.intern("Note");
-    base.manifest.text_indexes.push(TextIndexDescriptor::new(
-        "note_ft".into(),
-        "Note".into(),
-        vec!["body".into()],
-    ));
+    let note_id = base.manifest_mut().label_dict.intern("Note");
+    base.manifest_mut()
+        .text_indexes
+        .push(TextIndexDescriptor::new(
+            "note_ft".into(),
+            "Note".into(),
+            vec!["body".into()],
+        ));
     let schema = SchemaBuilder::new()
         .label(LabelDef {
             name: "Note".into(),
@@ -1633,12 +1637,14 @@ async fn text_index_gate_is_label_scoped() {
     let p = paths("bm25-gate");
     let ms = ManifestStore::new(store.clone(), p.clone());
     let mut base = ms.bootstrap(uuid::Uuid::now_v7()).await.unwrap();
-    let note_id = base.manifest.label_dict.intern("Note");
-    base.manifest.text_indexes.push(TextIndexDescriptor::new(
-        "note_ft".into(),
-        "Note".into(),
-        vec!["body".into()],
-    ));
+    let note_id = base.manifest_mut().label_dict.intern("Note");
+    base.manifest_mut()
+        .text_indexes
+        .push(TextIndexDescriptor::new(
+            "note_ft".into(),
+            "Note".into(),
+            vec!["body".into()],
+        ));
     let schema = SchemaBuilder::new()
         .label(LabelDef {
             name: "Note".into(),

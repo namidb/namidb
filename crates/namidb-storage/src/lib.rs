@@ -24,6 +24,7 @@ pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
 pub mod deferred_counters; // 3.6 c-write
+pub mod deferred_drop;
 pub mod error;
 pub mod fence;
 pub mod flush;
