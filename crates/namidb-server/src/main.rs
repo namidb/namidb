@@ -207,6 +207,42 @@ struct Cli {
     )]
     sweep_delete: bool,
 
+    /// Largest difference between this host's clock and the object store's
+    /// clock at which maintenance still refreshes the restore point window
+    /// and deletes. Each maintenance cycle and each admin sweep overwrites
+    /// and HEADs `<namespace>/gc/clock-probe` first; when the clocks differ
+    /// by more, or the probe fails, the cycle refreshes nothing and deletes
+    /// nothing (admin sweep: 503 `clock_skew` / `clock_probe_failed`), and
+    /// otherwise every cutoff is computed from the store's time. `0s` turns
+    /// the probe off.
+    #[arg(
+        long,
+        env = "NAMIDB_SWEEP_MAX_CLOCK_SKEW",
+        default_value = "300s",
+        value_parser = humantime::parse_duration,
+    )]
+    sweep_max_clock_skew: Duration,
+
+    /// Sweep on the first maintenance tick after a namespace opens and then
+    /// every this many ticks (`--compaction-interval` each). The restore
+    /// point window lease is still refreshed every tick. `1` sweeps every
+    /// tick; a larger value cuts the sweep's LIST requests by that factor
+    /// and delays reclaim by at most that many intervals.
+    #[arg(
+        long,
+        env = "NAMIDB_SWEEP_EVERY_TICKS",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    sweep_every_ticks: u32,
+
+    /// Re-check the retention pin leases every this many deletions of a
+    /// sweep pass and stop the pass when a backup, clone or point-in-time
+    /// copy took a lease below its horizon meanwhile. `0` keeps only the
+    /// re-check before the first deletion.
+    #[arg(long, env = "NAMIDB_SWEEP_PIN_RECHECK_EVERY", default_value_t = 1000)]
+    sweep_pin_recheck_every: usize,
+
     /// How long every committed version of the namespace stays restorable
     /// for a point-in-time backup (`as_of` on `POST /v0/admin/backup`, listed
     /// by `GET /v0/admin/restore-points`), e.g. `24h` or `7d`. The sweep keeps
@@ -541,6 +577,11 @@ fn main() -> anyhow::Result<()> {
     namidb_server::panic_log::install_from_env();
 
     let cli = Cli::parse();
+    namidb_server::configure_sweep_guards(namidb_server::SweepGuards {
+        max_clock_skew: cli.sweep_max_clock_skew,
+        every_ticks: cli.sweep_every_ticks,
+        pin_recheck_every: cli.sweep_pin_recheck_every,
+    });
     // 3.6 c-replica
     {
         let mut settings = namidb_server::replica::ReplicaSettings::from_env();

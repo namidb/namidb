@@ -350,6 +350,38 @@ pub struct Metrics {
     /// sweep. Rendered summed over namespaces, so no namespace label (and no
     /// user-controlled cardinality) reaches the exposition.
     store_bytes: std::sync::Mutex<std::collections::HashMap<String, StoreBytes>>,
+    /// The engine's deletion guards (clock probe, pin re-check, admin sweep
+    /// before the writer claim).
+    sweep_guards: SweepGuardMetrics,
+}
+
+/// Why a maintenance cycle skipped its window refresh and sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepSkip {
+    /// The host clock and the object store disagree beyond the allowed skew.
+    ClockSkew,
+    /// The clock probe's PUT or HEAD failed.
+    ProbeFailed,
+}
+
+impl SweepSkip {
+    const ALL: [Self; 2] = [Self::ClockSkew, Self::ProbeFailed];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ClockSkew => "skew",
+            Self::ProbeFailed => "probe_failed",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SweepGuardMetrics {
+    skipped: [AtomicU64; 2],
+    /// Last measured store-minus-local skew, in seconds.
+    last_skew_secs: AtomicI64,
+    pin_aborts: AtomicU64,
+    unclaimed_admin_sweeps: AtomicU64,
 }
 
 /// One namespace's object-store footprint as its last sweep listed it.
@@ -377,7 +409,40 @@ impl Metrics {
             compactions: std::array::from_fn(|_| CompactionMetrics::new()),
             queries: Arc::new(QueryRegistry::default()),
             store_bytes: Default::default(),
+            sweep_guards: SweepGuardMetrics::default(),
         })
+    }
+
+    /// Count one maintenance cycle (or admin sweep) that refreshed nothing
+    /// and deleted nothing because of the clock probe.
+    pub fn count_sweep_skip(&self, reason: SweepSkip) {
+        self.sweep_guards.skipped[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record the latest clock probe's store-minus-local skew.
+    pub fn observe_clock_skew(&self, skew_secs: i64) {
+        self.sweep_guards
+            .last_skew_secs
+            .store(skew_secs, Ordering::Relaxed);
+    }
+
+    /// Count one sweep pass stopped by a retention lease that landed while it
+    /// deleted.
+    pub fn count_sweep_pin_abort(&self) {
+        self.sweep_guards.pin_aborts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one admin sweep refused because this engine did not hold the
+    /// namespace's writer claim.
+    pub fn count_admin_sweep_unclaimed(&self) {
+        self.sweep_guards
+            .unclaimed_admin_sweeps
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cycles skipped for `reason` so far (tests and the admin surface).
+    pub fn sweep_skips(&self, reason: SweepSkip) -> u64 {
+        self.sweep_guards.skipped[reason as usize].load(Ordering::Relaxed)
     }
 
     /// The in-flight query registry (list + cancel admin surface).
@@ -843,6 +908,54 @@ impl Metrics {
         );
         let _ = writeln!(out, "# TYPE namidb_store_live_bytes gauge");
         let _ = writeln!(out, "namidb_store_live_bytes {}", store.live);
+
+        let guards = &self.sweep_guards;
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_skipped_clock_skew_total Maintenance cycles and admin sweeps that refreshed no restore point window and deleted nothing because the host clock disagreed with the object store, or the clock probe failed."
+        );
+        let _ = writeln!(out, "# TYPE namidb_sweep_skipped_clock_skew_total counter");
+        for reason in SweepSkip::ALL {
+            let _ = writeln!(
+                out,
+                "namidb_sweep_skipped_clock_skew_total{{reason=\"{}\"}} {}",
+                reason.as_str(),
+                guards.skipped[reason as usize].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_clock_skew_seconds Object-store time minus host time at the latest clock probe."
+        );
+        let _ = writeln!(out, "# TYPE namidb_sweep_clock_skew_seconds gauge");
+        let _ = writeln!(
+            out,
+            "namidb_sweep_clock_skew_seconds {}",
+            guards.last_skew_secs.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_aborted_by_pin_total Sweep passes stopped because a retention lease landed while they deleted."
+        );
+        let _ = writeln!(out, "# TYPE namidb_sweep_aborted_by_pin_total counter");
+        let _ = writeln!(
+            out,
+            "namidb_sweep_aborted_by_pin_total {}",
+            guards.pin_aborts.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_admin_sweep_writer_not_claimed_total Admin sweeps refused because this engine did not hold the namespace's writer claim."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE namidb_admin_sweep_writer_not_claimed_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "namidb_admin_sweep_writer_not_claimed_total {}",
+            guards.unclaimed_admin_sweeps.load(Ordering::Relaxed)
+        );
 
         out
     }

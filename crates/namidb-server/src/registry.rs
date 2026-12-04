@@ -138,9 +138,27 @@ pub struct NamespaceRegistry {
     /// 3.6 c-replica: `Some` on a read replica (`--role replica`): every
     /// namespace opens as a follower, never claimed and never created.
     replica: Option<Arc<crate::replica::ReplicaSettings>>,
+    /// Deletion guards and clock for this registry's sweeps when a test sets
+    /// them ([`Self::with_sweep_guards`]); `None` uses the process's.
+    sweep_override: Option<(
+        crate::maintenance::SweepGuards,
+        crate::maintenance::LocalClock,
+    )>,
 }
 
 impl NamespaceRegistry {
+    /// Run this registry's sweeps with `guards` and the host clock `clock`
+    /// instead of the process's (builder style, tests).
+    #[cfg(test)]
+    pub(crate) fn with_sweep_guards(
+        mut self,
+        guards: crate::maintenance::SweepGuards,
+        clock: crate::maintenance::LocalClock,
+    ) -> Self {
+        self.sweep_override = Some((guards, clock));
+        self
+    }
+
     /// 3.6 c-replica: serve every namespace as a read replica (builder
     /// style). The registry's store should be the replica's read-only store
     /// (see [`namidb_storage::replica_store`]).
@@ -177,6 +195,7 @@ impl NamespaceRegistry {
             maintenance,
             memtable_hard_bytes: std::sync::atomic::AtomicUsize::new(0),
             replica: None,
+            sweep_override: None,
         }
     }
 
@@ -205,10 +224,17 @@ impl NamespaceRegistry {
     }
 
     pub(crate) fn sweep_settings(&self) -> crate::maintenance::SweepSettings {
+        let (guards, clock) = self
+            .sweep_override
+            .unwrap_or_else(|| (crate::maintenance::sweep_guards(), Default::default()));
         crate::maintenance::SweepSettings {
             min_age: self.maintenance.sweep_min_age,
             superseded_min_age: self.maintenance.sweep_superseded_min_age,
             delete: self.maintenance.sweep_delete,
+            restore_point_retention: self.maintenance.restore_point_retention,
+            interval: self.maintenance.compaction_interval,
+            guards,
+            clock,
         }
     }
 
@@ -633,6 +659,11 @@ impl NamespaceRegistry {
             ManifestStore::new(self.store.clone(), paths.clone()),
             state.namespace.clone(),
             Some(state.cancel_tx.subscribe()),
+            crate::build_sweep::OpenSweepGate {
+                writer: Arc::downgrade(&state.writer),
+                settings: self.sweep_settings(),
+                metrics: Arc::clone(&self.metrics),
+            },
         );
         self.spawn_maintenance(Arc::clone(&state), paths);
         spawn_metadata_prefetch(&state);
@@ -1008,7 +1039,6 @@ impl NamespaceRegistry {
             let ms = Arc::clone(&maint_store);
             let interval = maint.compaction_interval;
             let sweep = self.sweep_settings();
-            let restore_point_retention = maint.restore_point_retention;
             let ns = state.namespace.clone();
             let handle = tokio::spawn(async move {
                 // Nothing in this loop runs before the writer claim: its sweep
@@ -1023,14 +1053,15 @@ impl NamespaceRegistry {
                 // Open (or release) the restore point window on open. A
                 // namespace evicted for longer than the window comes back
                 // with a lapsed lease and starts a fresh window: nothing was
-                // written while it was closed, so no point was lost.
-                crate::maintenance::keep_restore_point_window(
-                    &ms,
-                    restore_point_retention,
-                    interval,
-                    &ns,
-                )
-                .await;
+                // written while it was closed, so no point was lost. Every
+                // window refresh holds the sweep guard, so it never races an
+                // admin sweep's refresh (two refreshes reading the same held
+                // lease could otherwise write a floor back below the one a
+                // running sweep already reclaimed under).
+                {
+                    let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
+                    crate::maintenance::open_restore_point_window(&ms, &sweep, &ns, &metrics).await;
+                }
                 let mut tick = tokio::time::interval(interval);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await; // first tick fires immediately; skip
@@ -1079,12 +1110,16 @@ impl NamespaceRegistry {
                         }
                     }
                 }
+                // G6: ticks counted from open; the sweep runs on the first
+                // and then every `--sweep-every-ticks`.
+                let mut tick_index: u64 = 0;
                 loop {
                     tokio::select! {
                         biased;
                         _ = cancel.wait_for(|evicted| *evicted) => break,
                         _ = tick.tick() => {}
                     }
+                    tick_index += 1;
                     // Enqueue into the same single-flight scheduler as
                     // reactive flush triggers. A periodic request while a
                     // worker runs reserves at most one fresh follow-up.
@@ -1119,37 +1154,40 @@ impl NamespaceRegistry {
                             let _ = handle.await;
                         }
                     }
-                    // Do not sweep immutable compaction outputs while an
-                    // active or pending pass can still be between upload and
-                    // manifest install.
-                    s.compaction_scheduler.wait_idle().await;
-                    // A trigger can arrive immediately after `wait_idle`.
-                    // The fair write guard closes that race: compaction holds
-                    // a read guard across prepare+install, so no unreferenced
-                    // output can be uploaded while deletion is in progress.
-                    let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
-                    // Orphan sweep — no writer lock; the retention horizon
-                    // (RFC-027) keeps it from deleting a body a live reader
-                    // still references.
-                    if !restore_point_retention.is_zero() {
-                        crate::maintenance::keep_restore_point_window(
-                            &ms,
-                            restore_point_retention,
-                            interval,
-                            &ns,
-                        )
-                        .await;
-                    }
-                    let horizon = s.snapshot.retention_horizon();
-                    if let Err(e) = crate::maintenance::run_sweep(
-                        &ms,
-                        s.compaction_scheduler.sweep_options(sweep.options(horizon)),
-                        &ns,
-                        &metrics,
-                    )
-                    .await
-                    {
-                        error!(namespace = %ns, error = %e, "orphan sweep failed");
+                    if sweep.sweep_due(tick_index) {
+                        // Do not sweep immutable compaction outputs while an
+                        // active or pending pass can still be between upload
+                        // and manifest install.
+                        s.compaction_scheduler.wait_idle().await;
+                        // A trigger can arrive immediately after `wait_idle`.
+                        // The fair write guard closes that race: compaction
+                        // holds a read guard across prepare+install, so no
+                        // unreferenced output can be uploaded while deletion
+                        // is in progress.
+                        let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
+                        // Orphan sweep — no writer lock; the retention horizon
+                        // (RFC-027) keeps it from deleting a body a live
+                        // reader still references. The clock probe, then the
+                        // window refresh, run first (G2).
+                        let horizon = s.snapshot.retention_horizon();
+                        if let crate::maintenance::GuardedCycle::Swept(Err(e)) =
+                            crate::maintenance::guarded_cycle(
+                                &ms,
+                                &sweep,
+                                Some(s.compaction_scheduler.sweep_options(sweep.options(horizon))),
+                                &ns,
+                                &metrics,
+                            )
+                            .await
+                        {
+                            error!(namespace = %ns, error = %e, "orphan sweep failed");
+                        }
+                    } else {
+                        // Between sweeps the window lease is still refreshed
+                        // every tick, under the sweep guard like every refresh.
+                        let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
+                        let _ = crate::maintenance::guarded_cycle(&ms, &sweep, None, &ns, &metrics)
+                            .await;
                     }
                     // Read-side fence probe (RFC-027): drop readiness if a
                     // peer writer's epoch has fenced this namespace, so a
@@ -2623,5 +2661,491 @@ mod tests {
         ));
         drop(guard);
         assert!(reg.open_existing("fresh").await.expect("probe").is_none());
+    }
+
+    // ---- engine deletion guards (G1, G2, G6) ----
+
+    /// Delegating store that counts requests by kind (LIST, PUT, GET/HEAD,
+    /// DELETE) and can fail the clock probe's PUT.
+    #[derive(Debug, Default)]
+    struct GuardStore {
+        inner: Option<Arc<dyn ObjectStore>>,
+        fail_probe: std::sync::atomic::AtomicBool,
+        lists: std::sync::Mutex<Vec<String>>,
+        puts: std::sync::atomic::AtomicUsize,
+        gets: std::sync::atomic::AtomicUsize,
+        deletes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl GuardStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Some(Arc::new(object_store::memory::InMemory::new())),
+                ..Default::default()
+            })
+        }
+
+        fn inner(&self) -> &Arc<dyn ObjectStore> {
+            self.inner.as_ref().expect("inner store")
+        }
+
+        fn reset(&self) {
+            use std::sync::atomic::Ordering;
+            self.lists.lock().unwrap().clear();
+            self.puts.store(0, Ordering::SeqCst);
+            self.gets.store(0, Ordering::SeqCst);
+            self.deletes.store(0, Ordering::SeqCst);
+        }
+
+        fn lists_under(&self, needle: &str) -> usize {
+            self.lists
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|prefix| prefix.contains(needle))
+                .count()
+        }
+    }
+
+    impl std::fmt::Display for GuardStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "GuardStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GuardStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            use std::sync::atomic::Ordering;
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_probe.load(Ordering::SeqCst)
+                && location.as_ref().ends_with("/gc/clock-probe")
+            {
+                return Err(object_store::Error::Generic {
+                    store: "GuardStore",
+                    source: "injected clock probe failure".into(),
+                });
+            }
+            self.inner().put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner().put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner().get_opts(location, options).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.lists
+                .lock()
+                .unwrap()
+                .push(prefix.map(|p| p.as_ref().to_string()).unwrap_or_default());
+            self.inner().list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.lists
+                .lock()
+                .unwrap()
+                .push(prefix.map(|p| p.as_ref().to_string()).unwrap_or_default());
+            self.inner().list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner().copy_opts(from, to, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            use futures::StreamExt;
+            let deletes = Arc::clone(&self.deletes);
+            self.inner()
+                .delete_stream(locations)
+                .inspect(move |_| {
+                    deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+                .boxed()
+        }
+    }
+
+    fn guard_registry(
+        store: Arc<GuardStore>,
+        maintenance: MaintenanceConfig,
+        guards: crate::maintenance::SweepGuards,
+        clock: crate::maintenance::LocalClock,
+    ) -> NamespaceRegistry {
+        let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), Duration::ZERO);
+        NamespaceRegistry::new(
+            store,
+            String::new(),
+            0,
+            Duration::from_secs(3600),
+            metrics,
+            maintenance,
+        )
+        .with_sweep_guards(guards, clock)
+    }
+
+    fn guard_maintenance(retention: Duration, min_age: Duration) -> MaintenanceConfig {
+        MaintenanceConfig {
+            compaction_interval: Duration::from_secs(300),
+            sweep_min_age: min_age,
+            sweep_superseded_min_age: min_age,
+            sweep_delete: true,
+            restore_point_retention: retention,
+            ..MaintenanceConfig::default()
+        }
+    }
+
+    /// G1 over the multi-tenant route: an admin sweep sent while the
+    /// namespace's deferred writer claim is still pending waits for it (here
+    /// the claim's pointer create is held), answers 503 `writer_not_claimed`
+    /// after the bound, deletes nothing and writes no probe; once the claim
+    /// lands the same request runs and reports.
+    #[tokio::test(start_paused = true)]
+    async fn multi_tenant_admin_sweep_waits_for_the_deferred_claim() {
+        use object_store::ObjectStoreExt;
+        use tower::ServiceExt;
+        let gate = ClaimGate::new("acme");
+        seed_persons(&gate, "acme", 2).await;
+        let inner: Arc<dyn ObjectStore> = gate.inner.clone();
+        let orphan = object_store::path::Path::from("acme/sst/level0/planted-orphan.parquet");
+        inner
+            .put(&orphan, object_store::PutPayload::from_static(b"orphan"))
+            .await
+            .unwrap();
+        gate.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), Duration::ZERO);
+        let registry = Arc::new(NamespaceRegistry::new(
+            gate.clone(),
+            String::new(),
+            0,
+            Duration::from_secs(3600),
+            metrics.clone(),
+            MaintenanceConfig::default(),
+        ));
+        let shared = crate::shared::SharedAppState::new_with_memory(
+            registry,
+            Arc::new(crate::auth::AuthConfig::open()),
+            metrics.clone(),
+            Duration::ZERO,
+            Duration::ZERO,
+            0,
+            0,
+            Duration::ZERO,
+            0,
+            0,
+            Arc::new(crate::memory::MemoryGovernor::new(0)),
+            Duration::ZERO,
+            "acme".into(),
+        );
+        let app = crate::build_multi_tenant_router(shared);
+        let sweep = || {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/acme/v0/admin/sweep")
+                        .body(axum::body::Body::from("{\"min_age_secs\": 0}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let refused = sweep().await;
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "writer_not_claimed");
+        assert!(inner.head(&orphan).await.is_ok());
+        assert!(inner
+            .head(&object_store::path::Path::from("acme/gc/clock-probe"))
+            .await
+            .is_err());
+
+        let waiting = tokio::spawn(sweep());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!waiting.is_finished(), "the sweep waits for the claim");
+        gate.release();
+        let ran = waiting.await.unwrap();
+        assert_eq!(ran.status(), axum::http::StatusCode::OK);
+        assert!(inner
+            .head(&object_store::path::Path::from("acme/gc/clock-probe"))
+            .await
+            .is_ok());
+        assert!(metrics
+            .render()
+            .contains("namidb_admin_sweep_writer_not_claimed_total 1"));
+    }
+
+    /// Seed `namespace` on `store` with three commits, a restore point
+    /// window lease opened at the first, a running backup's 15-minute Point
+    /// lease and an orphan upload. Returns the window floor version.
+    async fn seed_guarded_namespace(store: &Arc<GuardStore>, namespace: &str) -> u64 {
+        use object_store::ObjectStoreExt;
+        let reg = guard_registry(
+            Arc::clone(store),
+            MaintenanceConfig::default(),
+            crate::maintenance::SweepGuards::default(),
+            Default::default(),
+        );
+        let state = reg.get_or_open(namespace).await.expect("seed open");
+        create_person(&state, "p0").await;
+        let ms = state.history.clone();
+        let lease = namidb_storage::refresh_restore_point_lease_at(
+            &ms,
+            Duration::from_secs(86_400),
+            Duration::from_secs(600),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        create_person(&state, "p1").await;
+        create_person(&state, "p2").await;
+        let point = namidb_storage::PinLease {
+            version: lease.floor.version,
+            expires_at_unix: chrono::Utc::now().timestamp() + 900,
+            scope: namidb_storage::PinScope::Point,
+        };
+        ms.store()
+            .put(
+                &ms.paths().pin_object("backup-running"),
+                object_store::PutPayload::from(serde_json::to_vec(&point).unwrap()),
+            )
+            .await
+            .unwrap();
+        ms.store()
+            .put(
+                &ms.paths().sst_object(0, "planted-orphan.parquet"),
+                object_store::PutPayload::from_static(b"orphan"),
+            )
+            .await
+            .unwrap();
+        drop(state);
+        drop(reg);
+        lease.floor.version
+    }
+
+    /// G2 in the maintenance loop, with the window and a running backup's
+    /// lease in place. A host clock 2 days fast or 10 minutes slow, or a
+    /// failing probe: no window refresh (the floor and its expiry do not
+    /// move), no expired-lease deletion, no sweep, for several ticks. The
+    /// same loop with the probe off (`max_clock_skew` 0, the 3.6.0 rule)
+    /// and the fast clock advances the floor to current, voids the backup's
+    /// lease and deletes the orphan; with the clocks in step it refreshes
+    /// the window and sweeps on every tick, keeping the floor and the
+    /// lease.
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_refreshes_and_deletes_nothing_beyond_the_allowed_skew() {
+        use object_store::ObjectStoreExt;
+        fn fast() -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now() + chrono::Duration::days(2)
+        }
+        fn slow() -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now() - chrono::Duration::minutes(10)
+        }
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Expect {
+            Guarded,
+            Hazard,
+            Swept,
+        }
+        let on = crate::maintenance::SweepGuards::default();
+        let off = crate::maintenance::SweepGuards {
+            max_clock_skew: Duration::ZERO,
+            ..on
+        };
+        type Clock = fn() -> chrono::DateTime<chrono::Utc>;
+        type Case = (
+            &'static str,
+            crate::maintenance::SweepGuards,
+            Option<Clock>,
+            bool,
+            Expect,
+        );
+        let cases: [Case; 5] = [
+            ("fast", on, Some(fast), false, Expect::Guarded),
+            ("slow", on, Some(slow), false, Expect::Guarded),
+            ("probe-fails", on, None, true, Expect::Guarded),
+            ("unguarded-fast", off, Some(fast), false, Expect::Hazard),
+            ("synced", on, None, false, Expect::Swept),
+        ];
+        for (name, guards, clock, fail_probe, expect) in cases {
+            let store = GuardStore::new();
+            let floor = seed_guarded_namespace(&store, "acme").await;
+            let lease_path =
+                object_store::path::Path::from("acme/manifest/pins/restore-points.json");
+            let backup_path =
+                object_store::path::Path::from("acme/manifest/pins/backup-running.json");
+            let orphan = object_store::path::Path::from("acme/sst/level0/planted-orphan.parquet");
+            let lease_before = store
+                .inner()
+                .get(&lease_path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            store
+                .fail_probe
+                .store(fail_probe, std::sync::atomic::Ordering::SeqCst);
+            let clock = clock.map_or_else(Default::default, crate::maintenance::LocalClock);
+            let reg = guard_registry(
+                Arc::clone(&store),
+                guard_maintenance(Duration::from_secs(86_400), Duration::ZERO),
+                guards,
+                clock,
+            );
+            let state = reg.get_or_open("acme").await.expect("open");
+            assert!(state.writer.lock().await.is_claimed());
+            store.reset();
+            // Open-time refresh plus three ticks.
+            tokio::time::sleep(Duration::from_secs(3 * 300 + 30)).await;
+            let swept = store.lists_under("acme/sst");
+            let lease_after = store
+                .inner()
+                .get(&lease_path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let held: namidb_storage::PinLease = serde_json::from_slice(&lease_after).unwrap();
+            let backup_kept = store.inner().head(&backup_path).await.is_ok();
+            let orphan_kept = store.inner().head(&orphan).await.is_ok();
+            match expect {
+                Expect::Guarded => {
+                    assert_eq!(lease_after, lease_before, "{name}: the window moved");
+                    assert!(backup_kept, "{name}: the backup's lease was voided");
+                    assert!(orphan_kept, "{name}: the sweep deleted");
+                    assert_eq!(swept, 0, "{name}: a sweep ran");
+                    assert_eq!(
+                        store.deletes.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "{name}"
+                    );
+                    let skips = reg
+                        .metrics
+                        .sweep_skips(crate::metrics::SweepSkip::ClockSkew)
+                        + reg
+                            .metrics
+                            .sweep_skips(crate::metrics::SweepSkip::ProbeFailed);
+                    assert!(skips >= 4, "{name}: {skips} skipped cycles");
+                }
+                Expect::Hazard => {
+                    assert!(held.version > floor, "{name}: the floor stayed at {floor}");
+                    assert!(!backup_kept, "{name}: the lease survived");
+                    assert!(!orphan_kept, "{name}");
+                }
+                Expect::Swept => {
+                    // The window was refreshed (a new expiry) without moving
+                    // its floor, the sweep ran on every tick, and it kept the
+                    // backup's lease and the orphan (written inside the
+                    // window, so kept by write time).
+                    assert_ne!(lease_after, lease_before, "{name}: not refreshed");
+                    assert_eq!(held.version, floor, "{name}: the floor moved");
+                    assert!(backup_kept, "{name}: the backup's lease was voided");
+                    assert!(orphan_kept, "{name}: the orphan inside the window");
+                    assert_eq!(swept, 3, "{name}: one sweep per tick");
+                }
+            }
+            state.cancel_and_abort_maintenance().await;
+        }
+    }
+
+    /// G6 request counting: an idle open namespace, 24 maintenance ticks.
+    /// With `every_ticks` 12 the sweep's LISTs (`sst/`, `wal/`, `manifest/`,
+    /// `build/`, `manifest/pins/`) fall 8x against `every_ticks` 1 (sweeps on
+    /// ticks 1, 12 and 24 instead of all 24), while the window lease is still
+    /// refreshed on every tick.
+    #[tokio::test(start_paused = true)]
+    async fn sweeping_every_twelfth_tick_cuts_the_sweep_lists() {
+        use std::sync::atomic::Ordering;
+        let mut measured = Vec::new();
+        for retention in [Duration::ZERO, Duration::from_secs(7 * 86_400)] {
+            for every in [1u32, 12] {
+                let store = GuardStore::new();
+                seed_guarded_namespace(&store, "idle").await;
+                let reg = guard_registry(
+                    Arc::clone(&store),
+                    guard_maintenance(retention, Duration::from_secs(86_400)),
+                    crate::maintenance::SweepGuards {
+                        every_ticks: every,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                );
+                let state = reg.get_or_open("idle").await.expect("open");
+                assert!(state.writer.lock().await.is_claimed());
+                tokio::time::sleep(Duration::from_secs(25)).await;
+                store.reset();
+                tokio::time::sleep(Duration::from_secs(24 * 300)).await;
+                let sst_lists = store.lists_under("idle/sst");
+                let all_lists = store.lists.lock().unwrap().len();
+                let puts = store.puts.load(Ordering::SeqCst);
+                let gets = store.gets.load(Ordering::SeqCst);
+                measured.push((retention.as_secs(), every, sst_lists, all_lists, puts, gets));
+                state.cancel_and_abort_maintenance().await;
+            }
+        }
+        eprintln!("retention_secs every sst_lists lists puts gets: {measured:?}");
+        for pair in measured.chunks(2) {
+            let (_, _, sst_every, lists_every, puts_every, _) = pair[0];
+            let (retention, _, sst_twelfth, lists_twelfth, puts_twelfth, _) = pair[1];
+            assert_eq!(sst_every, 24, "{measured:?}");
+            assert_eq!(sst_twelfth, 3, "{measured:?}");
+            assert!(lists_twelfth * 4 <= lists_every, "{measured:?}");
+            if retention > 0 {
+                // The window lease (and its clock probe) are still written
+                // every tick.
+                assert!(puts_twelfth >= 2 * 24, "{measured:?}");
+            } else {
+                assert!(puts_twelfth < puts_every, "{measured:?}");
+            }
+        }
     }
 }
