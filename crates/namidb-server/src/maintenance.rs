@@ -335,7 +335,8 @@ pub(crate) enum CompactionPass {
 /// (it is still unexpired), so the sweep that follows stays safe; it is
 /// logged and retried on the next tick.
 ///
-/// `now` is the object store's time ([`check_store_clock`]): the floor's
+/// `now` is the cycle's cutoff time ([`StoreClock::now`]: the earlier of
+/// the object store's time and the host's): the floor's
 /// cutoff (`now - retention`) and the held lease's expiry are judged
 /// against it, so a host clock that runs fast cannot advance the floor
 /// (which never moves back) past history the window still promises.
@@ -513,11 +514,18 @@ pub(crate) enum StoreClock {
 }
 
 impl StoreClock {
-    /// The store's time now.
+    /// The instant this cycle judges ages, lease expiry and the window floor
+    /// against: the earlier of the store's time and this host's time. Every
+    /// cutoff then lands no later than either clock puts it, so a sweep never
+    /// deletes anything the 3.6.0 rule (host time) would keep, nor anything
+    /// the store's own time would keep: within the allowed skew a host clock
+    /// that runs slow keeps the 3.6.0 cutoffs, and one that runs fast is
+    /// pulled back to the store's time.
     pub(crate) fn now(&self, clock: LocalClock) -> chrono::DateTime<chrono::Utc> {
+        let local = clock.now();
         match self {
-            Self::Unchecked => clock.now(),
-            Self::Checked(probe) => probe.store_now_at(clock.now()),
+            Self::Unchecked => local,
+            Self::Checked(probe) => probe.store_now_at(local).min(local),
         }
     }
 
@@ -625,8 +633,9 @@ pub(crate) enum GuardedCycle {
 }
 
 /// One maintenance cycle behind the deletion guards: probe the store's
-/// clock (G2), refresh the restore point window at the store's time, then,
-/// when `sweep` is given, run the sweep at the store's time with the pin
+/// clock (G2), refresh the restore point window at the cycle's cutoff time
+/// ([`StoreClock::now`]), then, when `sweep` is given, run the sweep at that
+/// time with the pin
 /// re-check between deletions (G4). The caller holds the scheduler's sweep
 /// guard, with or without `sweep`: the guard also serialises the window
 /// refreshes of the periodic loop and of an admin sweep. Two refreshes that
@@ -3263,6 +3272,34 @@ mod tests {
                 "{path} is referenced by the current manifest"
             );
         }
+    }
+
+    /// G2: within the allowed skew the cycle judges every cutoff at the
+    /// earlier of the two clocks, so the guard never deletes anything that
+    /// either the host clock (3.6.0) or the store's clock would keep.
+    #[test]
+    fn the_cycle_judges_cutoffs_at_the_earlier_clock() {
+        fn local() -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+        }
+        let clock = LocalClock(local);
+        let probe = |store_offset_secs: i64| {
+            StoreClock::Checked(namidb_storage::ClockProbe::from_instants(
+                local() + chrono::Duration::seconds(store_offset_secs),
+                local(),
+                local(),
+            ))
+        };
+        // Store ahead (host slow): the host's time, as 3.6.0 judged.
+        assert_eq!(probe(120).now(clock), local());
+        // Store behind (host fast): the store's time.
+        assert_eq!(
+            probe(-120).now(clock),
+            local() - chrono::Duration::seconds(119)
+        );
+        // In step, and with the probe off: the host's time.
+        assert_eq!(probe(0).now(clock), local());
+        assert_eq!(StoreClock::Unchecked.now(clock), local());
     }
 
     /// G6: the sweep runs on the first tick and then on every Nth; 1 (the

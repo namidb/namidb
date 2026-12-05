@@ -17,7 +17,7 @@
 //! claim (a deferred claim finishes after the open, and a previous writer
 //! this process has not fenced may still be building), and only after a
 //! clock probe within `--sweep-max-clock-skew`, judging job ages and build
-//! leases at the object store's time.
+//! leases at the earlier of the object store's time and the host's time.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;

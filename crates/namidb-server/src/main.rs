@@ -213,7 +213,8 @@ struct Cli {
     /// and HEADs `<namespace>/gc/clock-probe` first; when the clocks differ
     /// by more, or the probe fails, the cycle refreshes nothing and deletes
     /// nothing (admin sweep: 503 `clock_skew` / `clock_probe_failed`), and
-    /// otherwise every cutoff is computed from the store's time. `0s` turns
+    /// otherwise every cutoff is computed from the earlier of the store's
+    /// time and this host's time. `0s` turns
     /// the probe off.
     #[arg(
         long,

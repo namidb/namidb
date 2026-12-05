@@ -84,7 +84,9 @@ format 2). See **Upgrade and rollback**.
     (default `300s`, `0s` turns the probe off), or the probe fails, the cycle
     refreshes no window, deletes no expired lease and sweeps nothing (admin
     sweep: `503 clock_skew` / `clock_probe_failed`); otherwise the window
-    floor, lease expiry and age guards are computed from the store's time.
+    floor, lease expiry and age guards are computed from the earlier of the
+    store's time and the host's time, so no cutoff lands later than 3.6.0
+    put it.
     Before, a host clock two days fast advanced the window floor (which never
     moves back) by two days and voided a running backup's lease.
     `namidb_sweep_skipped_clock_skew_total{reason}` and
@@ -104,7 +106,7 @@ format 2). See **Upgrade and rollback**.
     of failing; destination errors still fail the copy.
   - The sweep of dead search index build jobs that runs shortly after a
     namespace opens waits for the writer claim and for the same clock probe,
-    and judges job ages and build leases at the store's time. Before, it ran
+    and judges job ages and build leases at the same earlier time. Before, it ran
     before a deferred claim had finished and by the host clock, so a clock two
     days fast could delete a running build's chunks.
   - Every refresh of the restore point window (on open, on each maintenance
