@@ -41,6 +41,75 @@ crates.io release will establish and document that API explicitly.
   the manifest, after which this release falls back to the catalogs;
   `NAMIDB_SST_PROPERTY_KEYS=0` stops recording it.
 
+- **A full filesystem under the NVMe range cache no longer aborts the
+  server.** Foyer creates the device's block files sparse, so when the
+  filesystem filled up, device writes failed with `ENOSPC`, and Foyer 0.22.6
+  then aborted the process on its next multi-block write (an assertion in its
+  block manager after a failed batch). The device's disk space is now
+  reserved (`fallocate`) when it opens; a device that does not fit is lowered
+  to the space there is, and one with room for fewer than eight block files
+  is served from RAM (`namidb_range_cache_nvme_degraded`). Existing block
+  files keep their entries. A filesystem that cannot reserve space keeps
+  sparse files and logs a warning. The device now takes its full size on
+  disk from the start. `NAMIDB_NVME_CACHE_PREALLOCATE=0` restores sparse
+  files.
+- **A failing NVMe drive no longer aborts the server.** Reserving the space
+  only covered a full filesystem: any other failed device write (`EIO` from
+  a failing drive, a drive that went read-only, a quota) still reached the
+  same Foyer flusher path, which panicked on a later write batch (the
+  block-manager assertion, or an unwrap of the write buffer that a failed
+  batch had not returned), and `panic = "abort"` ended the process. A drive
+  that keeps reading but fails writes would have crash-looped the engine.
+  Foyer's storage crate (0.22.6) is now vendored with one change to its
+  flusher: a failed write only leaves the entries it carried unindexed
+  (they miss and are read from the object store), and the device keeps
+  running. Entries already on the device are still checked (magic, checksum,
+  full key) before they are served. Covered by a test that fails device
+  writes with `RLIMIT_FSIZE`; the unpatched crate panicked within a second.
+- **The first reads after a start no longer wait for the NVMe cache to be
+  recovered.** The device's recovery scan ran inside the first read that
+  needed the shared range cache, so every query that arrived meanwhile waited
+  for it (about 0.1 s per GB of device). The device now opens in the
+  background: until it is recovered, reads go to the object store without
+  caching, then they use the device (`NAMIDB_NVME_CACHE_DEFER_OPEN=0` waits as
+  before). The scan reads 32 blob indexes at once instead of 4
+  (`NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY`).
+- **A large NVMe device no longer runs out of file descriptors.** The device
+  keeps one open file per 16 MiB block, so a 32 GiB device needed 2048 open
+  files and a container with the common 1024 limit could not open it (it fell
+  back to RAM). The server raises its soft open-file limit to the hard limit
+  at start (`NAMIDB_RAISE_NOFILE=0` leaves it); a device whose block files
+  would still take more than half of the limit is lowered to what fits; and
+  devices above 128 GiB get larger blocks (doubling up to 1 GiB, so at most
+  8192 block files: 512 MiB blocks for 4 TiB).
+- **Block files the NVMe device no longer uses are removed.** A device whose
+  capacity was lowered kept the block files past its new end on disk, and a
+  change of block size left entries at offsets nothing looks at. The cache
+  directory now records its block size (`.namidb-range-cache-geometry`); at
+  open, block files past the device's end are deleted, and a directory laid
+  out with another block size is emptied.
+- Bit flips, garbage, truncated and deleted block files, under a running
+  cache and across a restart, have regression tests: damaged entries are
+  refetched from the object store, never served.
+
+### Added
+
+- `NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES` (default 64 KiB, a multiple of 4 KiB):
+  the smallest entry the NVMe tier stores. Smaller entries, such as 16 KiB
+  vector-row pages, stay in RAM. Lowering it lets them reach the device, at
+  128 bytes of reserved index RAM per minimum entry of device capacity.
+
+### On-disk compatibility
+
+- A 3.6.0 cache directory of up to 128 GiB opens with the same layout and
+  keeps its entries; this release adds a geometry marker and allocates the
+  holes of its block files. A device above 128 GiB now uses larger blocks
+  and fewer block files: its 3.6.0 directory (no marker) keeps the block
+  files the new layout still opens, whose entries are served only if they
+  pass Foyer's checksum and key checks (otherwise they are refetched), and the
+  rest are deleted. 3.6.0 opens a directory written by this release and
+  ignores the marker.
+
 ## [3.6.0] - 2026-12-01
 
 3.6.0 is a feature release. Write statements run concurrently, relationships

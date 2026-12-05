@@ -528,6 +528,47 @@ fn mimalloc_reclaim() {
     unsafe { libmimalloc_sys::mi_collect(true) }
 }
 
+/// Raise the soft open-file limit to the hard limit, as the hard limit
+/// allows without privileges. Container runtimes commonly start processes
+/// with a soft limit of 1024, which the on-disk range cache alone (one open
+/// file per block) can exhaust, starving connections and object reads of
+/// descriptors. `NAMIDB_RAISE_NOFILE=0` keeps the inherited soft limit.
+fn raise_open_file_limit() {
+    if matches!(
+        std::env::var("NAMIDB_RAISE_NOFILE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "off")
+    ) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit only read and write the struct passed.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0
+                || limit.rlim_cur >= limit.rlim_max
+            {
+                return;
+            }
+            let soft = limit.rlim_cur;
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                tracing::info!(
+                    soft_before = soft,
+                    soft = limit.rlim_cur,
+                    "raised the open-file limit to its hard limit"
+                );
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     namidb_server::memory::set_allocator_reclaim(mimalloc_reclaim);
     tracing_subscriber::fmt()
@@ -539,6 +580,7 @@ fn main() -> anyhow::Result<()> {
     // Before anything can panic: with `panic = "abort"` a panic on any thread
     // ends the process, and this records why (see `NAMIDB_PANIC_LOG`).
     namidb_server::panic_log::install_from_env();
+    raise_open_file_limit();
 
     let cli = Cli::parse();
     // 3.6 c-replica
