@@ -295,13 +295,39 @@ impl WalStore {
         let opts = PutOptions::from(PutMode::Create);
         match self
             .store
-            .put_opts(&path, PutPayload::from(body), opts)
+            .put_opts(&path, PutPayload::from(body.clone()), opts)
             .await
         {
             Ok(_) => Ok(path),
-            Err(object_store::Error::AlreadyExists { .. }) => Err(Error::precondition(format!(
-                "WAL segment {seq} already exists; another writer raced ahead"
-            ))),
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                // 3.6.1: the slot can hold OUR segment: a create that landed
+                // with its answer lost is retried by the object-store client
+                // into `AlreadyExists`. Reporting that as a race sent the
+                // commit to the orphan-WAL retry, whose body-first attempt
+                // then lost to this commit's own first body and answered a
+                // retryable CAS loss, while a claim's stall repair later
+                // published the first body: a durable write reported as
+                // failed. A byte-identical slot is this commit's segment. A
+                // read-back that fails leaves the slot's owner unknown (the
+                // commit path reports that as indeterminate).
+                // `NAMIDB_COMMIT_OUTCOME_CHECK=0` keeps the 3.6.0 answer.
+                if crate::manifest::commit_outcome_check_enabled() {
+                    let existing = match self.store.get(&path).await {
+                        Ok(got) => got.bytes().await.map_err(Error::ObjectStore)?,
+                        Err(error) => return Err(Error::ObjectStore(error)),
+                    };
+                    if existing == body {
+                        tracing::warn!(
+                            seq,
+                            "WAL segment already durable with this commit's bytes (a retried create)"
+                        );
+                        return Ok(path);
+                    }
+                }
+                Err(Error::precondition(format!(
+                    "WAL segment {seq} already exists; another writer raced ahead"
+                )))
+            }
             Err(other) => Err(Error::ObjectStore(other)),
         }
     }
@@ -536,6 +562,27 @@ mod tests {
             Error::Precondition(msg) => assert!(msg.contains("42")),
             other => panic!("expected Precondition, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_retried_append_of_the_same_bytes_is_the_same_segment() {
+        // 3.6.1: a create whose answer was lost is retried into
+        // `AlreadyExists`; byte-identical content is this commit's segment.
+        let (store, paths) = store();
+        let wal = WalStore::new(store, paths);
+        let mut seg = WalSegment::new(7);
+        seg.push(rec(1, "ours"));
+        let first = wal.append_segment(&seg).await.unwrap();
+        let again = wal.append_segment(&seg).await.unwrap();
+        assert_eq!(first, again);
+        assert_eq!(wal.read_segment(7).await.unwrap().records.len(), 1);
+        // Different bytes in the slot stay a race.
+        let mut other = WalSegment::new(7);
+        other.push(rec(1, "theirs"));
+        assert!(matches!(
+            wal.append_segment(&other).await.unwrap_err(),
+            Error::Precondition(_)
+        ));
     }
 
     #[tokio::test]
