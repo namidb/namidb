@@ -139,6 +139,18 @@ pub enum Error {
     #[error("writer fenced: local epoch {mine}, current epoch {current}")]
     Fenced { mine: u64, current: u64 },
 
+    /// A commit whose WAL segment and manifest body both landed got an
+    /// answer from the store that proves neither its success nor its
+    /// failure: the write may already be durable (a peer's stall repair can
+    /// publish it), or may never become so. It must be reported as
+    /// indeterminate, never as a failure a client may blindly retry. The
+    /// session is poisoned; reopening it resolves the version.
+    #[error(
+        "commit outcome indeterminate (manifest version {version}): {detail}; the write \
+         may already be durable, verify before retrying"
+    )]
+    CommitOutcomeUnknown { version: u64, detail: String },
+
     /// `claim_writer` kept losing the manifest CAS to a body that already
     /// exists at `version` while the pointer never advanced to it — the
     /// signature of an orphan manifest body left by a writer that wrote
@@ -229,7 +241,19 @@ impl Error {
     /// cannot be classified from the error alone. Callers must consult
     /// `WriterSession::is_poisoned()` alongside this method.
     pub fn requires_writer_reopen(&self) -> bool {
-        matches!(self, Error::Fenced { .. } | Error::ManifestCommitCas { .. })
+        matches!(
+            self,
+            Error::Fenced { .. }
+                | Error::ManifestCommitCas { .. }
+                | Error::CommitOutcomeUnknown { .. }
+        )
+    }
+
+    /// `true` when a write that failed with this error may nevertheless be
+    /// (or become) durable: the client must be told the outcome is unknown,
+    /// with a class it does not retry automatically.
+    pub fn is_commit_outcome_unknown(&self) -> bool {
+        matches!(self, Error::CommitOutcomeUnknown { .. })
     }
 
     /// True when the failure is machine-local persistence (spool/scratch

@@ -4239,7 +4239,7 @@ pub async fn install_prepared(
                     })?,
             };
             let rebased = if follows_base {
-                let mut staged = current.manifest.clone();
+                let mut staged = (*current.manifest).clone();
                 for state in &mut staged.search_lsm {
                     if state.kind == key.0 && state.index_name == key.1 {
                         *state = working.clone();
@@ -7701,18 +7701,21 @@ mod tests {
         let paths = paths("physical-search-compact-e2e");
         let manifest_store = ManifestStore::new(store.clone(), paths.clone());
         let mut current = manifest_store.bootstrap(Uuid::now_v7()).await.unwrap();
-        let label_id = current.manifest.label_dict.intern("Doc").0;
-        current.manifest.vector_indexes.push(VectorIndexDescriptor {
-            name: "doc_embedding".into(),
-            label: "Doc".into(),
-            property: "embedding".into(),
-            dim: 2,
-            metric: VectorMetric::Cosine,
-            r: 8,
-            l_build: 16,
-            alpha: 1.2,
-            quantization: VectorQuantization::None,
-        });
+        let label_id = current.manifest_mut().label_dict.intern("Doc").0;
+        current
+            .manifest_mut()
+            .vector_indexes
+            .push(VectorIndexDescriptor {
+                name: "doc_embedding".into(),
+                label: "Doc".into(),
+                property: "embedding".into(),
+                dim: 2,
+                metric: VectorMetric::Cosine,
+                r: 8,
+                l_build: 16,
+                alpha: 1.2,
+                quantization: VectorQuantization::None,
+            });
         let schema = physical_search_schema();
         let fence = WriterFence::new(current.manifest.epoch);
 
@@ -7891,18 +7894,21 @@ mod tests {
         let paths = paths("physical-search-empty-e2e");
         let manifest_store = ManifestStore::new(store.clone(), paths.clone());
         let mut current = manifest_store.bootstrap(Uuid::now_v7()).await.unwrap();
-        let label_id = current.manifest.label_dict.intern("Doc").0;
-        current.manifest.vector_indexes.push(VectorIndexDescriptor {
-            name: "doc_embedding".into(),
-            label: "Doc".into(),
-            property: "embedding".into(),
-            dim: 2,
-            metric: VectorMetric::Cosine,
-            r: 8,
-            l_build: 16,
-            alpha: 1.2,
-            quantization: VectorQuantization::None,
-        });
+        let label_id = current.manifest_mut().label_dict.intern("Doc").0;
+        current
+            .manifest_mut()
+            .vector_indexes
+            .push(VectorIndexDescriptor {
+                name: "doc_embedding".into(),
+                label: "Doc".into(),
+                property: "embedding".into(),
+                dim: 2,
+                metric: VectorMetric::Cosine,
+                r: 8,
+                l_build: 16,
+                alpha: 1.2,
+                quantization: VectorQuantization::None,
+            });
         let schema = physical_search_schema();
         let fence = WriterFence::new(current.manifest.epoch);
         let first = sorted_node_id(1);
@@ -8004,12 +8010,15 @@ mod tests {
         let paths = paths("physical-text-delta-run-e2e");
         let manifest_store = ManifestStore::new(store.clone(), paths.clone());
         let mut current = manifest_store.bootstrap(Uuid::now_v7()).await.unwrap();
-        let label_id = current.manifest.label_dict.intern("Doc").0;
-        current.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "doc_body".into(),
-            "Doc".into(),
-            vec!["body".into()],
-        ));
+        let label_id = current.manifest_mut().label_dict.intern("Doc").0;
+        current
+            .manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "doc_body".into(),
+                "Doc".into(),
+                vec!["body".into()],
+            ));
         let schema = physical_text_schema();
         let fence = WriterFence::new(current.manifest.epoch);
         let first = sorted_node_id(1);
@@ -8282,7 +8291,7 @@ mod tests {
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person" through
         // both flushes and the L0->L1 compaction (the dict is cloned forward).
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         let alice = sorted_node_id(1);
@@ -8419,7 +8428,7 @@ mod tests {
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         let alice = sorted_node_id(1);
@@ -8520,7 +8529,7 @@ mod tests {
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         let alice = sorted_node_id(1);
@@ -9091,7 +9100,7 @@ mod tests {
         // type; readers must not trust their negative answers.
         let mut incomplete_coverage = current.clone();
         let descriptor = incomplete_coverage
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|sst| sst.kind == SstKind::Nodes)
@@ -9116,7 +9125,7 @@ mod tests {
         // manifest predates both the locator and paged mirrors.
         let mut legacy = current.clone();
         let descriptor = legacy
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|sst| sst.kind == SstKind::Nodes)
@@ -9201,7 +9210,7 @@ mod tests {
         let p = paths("compact-migrate-missing-property-pages");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let sc = schema();
         let alice = sorted_node_id(7);
@@ -9223,7 +9232,7 @@ mod tests {
         // without copying its authoritative Parquet object.
         let mut missing_pages = current.clone();
         let source = missing_pages
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|sst| sst.kind == SstKind::Nodes)
@@ -9311,7 +9320,7 @@ mod tests {
         let p = paths("compact-ddl-index-migration");
         let ms = ManifestStore::new(s, p);
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let old_schema = SchemaBuilder::new()
             .label(LabelDef {
@@ -9387,7 +9396,7 @@ mod tests {
         let p = paths("compact-oversized-paged-key");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let indexed_schema = SchemaBuilder::new()
             .label(LabelDef {
@@ -9739,7 +9748,7 @@ mod tests {
         let p = paths("compact-full-l0-backlog");
         let ms = ManifestStore::new(s, p);
         let mut current = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        current.manifest.label_dict.intern("Person");
+        current.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(current.manifest.epoch);
 
         const BACKLOG: usize = 7;
@@ -9788,7 +9797,7 @@ mod tests {
         let p = paths("compact-cascade");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         let a = sorted_node_id(1);
@@ -9864,7 +9873,7 @@ mod tests {
         let p = paths("compact-tomb-levels");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         let alice = sorted_node_id(1);
@@ -10142,12 +10151,14 @@ mod tests {
         let p = paths("compact-text");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let note_id = base.manifest.label_dict.intern("Note");
-        base.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "note_ft".into(),
-            "Note".into(),
-            vec!["body".into()],
-        ));
+        let note_id = base.manifest_mut().label_dict.intern("Note");
+        base.manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "note_ft".into(),
+                "Note".into(),
+                vec!["body".into()],
+            ));
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Note".into(),
@@ -10323,12 +10334,14 @@ mod tests {
         let p = paths("compact-text-preserved-barrier");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let note_id = base.manifest.label_dict.intern("Note");
-        base.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "note_ft".into(),
-            "Note".into(),
-            vec!["body".into()],
-        ));
+        let note_id = base.manifest_mut().label_dict.intern("Note");
+        base.manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "note_ft".into(),
+                "Note".into(),
+                vec!["body".into()],
+            ));
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Note".into(),
@@ -10466,12 +10479,14 @@ mod tests {
         let p = paths("compact-text-lost-barrier");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let note_id = base.manifest.label_dict.intern("Note");
-        base.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "note_ft".into(),
-            "Note".into(),
-            vec!["body".into()],
-        ));
+        let note_id = base.manifest_mut().label_dict.intern("Note");
+        base.manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "note_ft".into(),
+                "Note".into(),
+                vec!["body".into()],
+            ));
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Note".into(),
@@ -10513,7 +10528,7 @@ mod tests {
         // Downgrade: the old writer preserves ordinary descriptors but drops
         // the unknown top-level state, and the barrier is lost outright.
         let mut downgraded = settled.clone();
-        downgraded.manifest.search_lsm.clear();
+        downgraded.manifest_mut().search_lsm.clear();
         let barrier_ids: HashSet<Uuid> = downgraded
             .manifest
             .ssts
@@ -10537,7 +10552,7 @@ mod tests {
             s.delete(&Path::from(absolute)).await.unwrap();
         }
         downgraded
-            .manifest
+            .manifest_mut()
             .ssts
             .retain(|descriptor| !barrier_ids.contains(&descriptor.id));
         // The stall precondition: metadata alone still promises an adoption,
@@ -10608,12 +10623,14 @@ mod tests {
         let p = paths("compact-text-legacy");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let note_id = base.manifest.label_dict.intern("Note");
-        base.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "note_ft".into(),
-            "Note".into(),
-            vec!["body".into()],
-        ));
+        let note_id = base.manifest_mut().label_dict.intern("Note");
+        base.manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "note_ft".into(),
+                "Note".into(),
+                vec!["body".into()],
+            ));
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Note".into(),
@@ -10744,7 +10761,7 @@ mod tests {
         let p = paths(ns);
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let sc = parity_schema();
 
@@ -11164,7 +11181,7 @@ mod tests {
         let p = paths("compact-stream-shadow");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         let x = sorted_node_id(1);
@@ -11233,7 +11250,7 @@ mod tests {
             let p = paths("compact-stream-tomb-gc");
             let ms = ManifestStore::new(s.clone(), p.clone());
             let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-            base.manifest.label_dict.intern("Person");
+            base.manifest_mut().label_dict.intern("Person");
             let fence = WriterFence::new(base.manifest.epoch);
 
             let x = sorted_node_id(1);
@@ -11292,7 +11309,7 @@ mod tests {
             let p = paths("compact-stream-tomb-keep");
             let ms = ManifestStore::new(s.clone(), p.clone());
             let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-            base.manifest.label_dict.intern("Person");
+            base.manifest_mut().label_dict.intern("Person");
             let fence = WriterFence::new(base.manifest.epoch);
 
             let x = sorted_node_id(1);
@@ -11403,7 +11420,7 @@ mod tests {
         let p = paths("compact-stream-chunks");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         // Two 40-row flushes overlapping on ids 21..=40; the merged bucket
@@ -11680,18 +11697,20 @@ mod tests {
         let p = paths("compact-vector");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let doc_id = base.manifest.label_dict.intern("Doc");
-        base.manifest.vector_indexes.push(VectorIndexDescriptor {
-            name: "doc_emb".into(),
-            label: "Doc".into(),
-            property: "emb".into(),
-            dim: 16,
-            metric: VectorMetric::Cosine,
-            r: 32,
-            l_build: 64,
-            alpha: 1.2,
-            quantization: VectorQuantization::None,
-        });
+        let doc_id = base.manifest_mut().label_dict.intern("Doc");
+        base.manifest_mut()
+            .vector_indexes
+            .push(VectorIndexDescriptor {
+                name: "doc_emb".into(),
+                label: "Doc".into(),
+                property: "emb".into(),
+                dim: 16,
+                metric: VectorMetric::Cosine,
+                r: 32,
+                l_build: 64,
+                alpha: 1.2,
+                quantization: VectorQuantization::None,
+            });
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Doc".into(),
@@ -11943,23 +11962,27 @@ mod tests {
         let p = paths("compact-stream-index-parity");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let doc_label = base.manifest.label_dict.intern("Doc");
-        base.manifest.vector_indexes.push(VectorIndexDescriptor {
-            name: "doc_emb".into(),
-            label: "Doc".into(),
-            property: "emb".into(),
-            dim: 8,
-            metric: VectorMetric::Cosine,
-            r: 32,
-            l_build: 64,
-            alpha: 1.2,
-            quantization: crate::manifest::VectorQuantization::None,
-        });
-        base.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "note_ft".into(),
-            "Doc".into(),
-            vec!["body".into()],
-        ));
+        let doc_label = base.manifest_mut().label_dict.intern("Doc");
+        base.manifest_mut()
+            .vector_indexes
+            .push(VectorIndexDescriptor {
+                name: "doc_emb".into(),
+                label: "Doc".into(),
+                property: "emb".into(),
+                dim: 8,
+                metric: VectorMetric::Cosine,
+                r: 32,
+                l_build: 64,
+                alpha: 1.2,
+                quantization: crate::manifest::VectorQuantization::None,
+            });
+        base.manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "note_ft".into(),
+                "Doc".into(),
+                vec!["body".into()],
+            ));
         let sc = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Doc".into(),
@@ -12159,23 +12182,27 @@ mod tests {
         let p = paths("compact-sidecar-only-keeps-search");
         let ms = ManifestStore::new(s.clone(), p.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let doc_label = base.manifest.label_dict.intern("Doc");
-        base.manifest.vector_indexes.push(VectorIndexDescriptor {
-            name: "doc_emb".into(),
-            label: "Doc".into(),
-            property: "emb".into(),
-            dim: 2,
-            metric: VectorMetric::Cosine,
-            r: 16,
-            l_build: 32,
-            alpha: 1.2,
-            quantization: VectorQuantization::None,
-        });
-        base.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "doc_text".into(),
-            "Doc".into(),
-            vec!["body".into()],
-        ));
+        let doc_label = base.manifest_mut().label_dict.intern("Doc");
+        base.manifest_mut()
+            .vector_indexes
+            .push(VectorIndexDescriptor {
+                name: "doc_emb".into(),
+                label: "Doc".into(),
+                property: "emb".into(),
+                dim: 2,
+                metric: VectorMetric::Cosine,
+                r: 16,
+                l_build: 32,
+                alpha: 1.2,
+                quantization: VectorQuantization::None,
+            });
+        base.manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "doc_text".into(),
+                "Doc".into(),
+                vec!["body".into()],
+            ));
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Doc".into(),
@@ -12279,7 +12306,7 @@ mod tests {
 
         let mut legacy = settled.clone();
         let node = legacy
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|sst| sst.kind == SstKind::Nodes)
@@ -12395,7 +12422,7 @@ mod tests {
         .await
         .unwrap();
         let node = legacy_paged
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|sst| sst.kind == SstKind::Nodes)

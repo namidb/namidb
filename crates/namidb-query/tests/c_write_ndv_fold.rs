@@ -95,7 +95,7 @@ async fn level0_sketches_fold_into_one_holder_with_the_same_ndv() {
     );
     assert!((45..=55).contains(&b), "b ndv {b}");
     // Each body carries at most one ~1 KiB sketch per property for level 0.
-    let body = serde_json::to_vec(manifest).unwrap().len();
+    let body = serde_json::to_vec(&**manifest).unwrap().len();
     assert!(
         body < l0.len() * 2_500 + 2 * 4_000,
         "manifest body {body} bytes for {} level-0 SSTs",

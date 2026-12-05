@@ -133,7 +133,7 @@ pub async fn copy_namespace_snapshot_resumable(
     let src_manifests = ManifestStore::new(src_store.clone(), src_paths.clone());
     let manifest: Manifest = match version {
         Some(v) => src_manifests.load_manifest_at(v).await?,
-        None => src_manifests.load_current().await?.manifest,
+        None => Arc::unwrap_or_clone(src_manifests.load_current().await?.manifest),
     };
     let source_version = manifest.version;
 

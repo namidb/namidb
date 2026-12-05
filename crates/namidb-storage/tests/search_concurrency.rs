@@ -290,7 +290,7 @@ async fn search_stays_snapshot_exact_under_flush_compaction_and_sweeps() {
 
     // Signal completion with a sentinel version.
     let mut sentinel = manifest_store.load_current().await.unwrap();
-    sentinel.manifest.version = u64::MAX;
+    sentinel.manifest_mut().version = u64::MAX;
     manifest_tx.send(sentinel).unwrap();
 
     let mut total_iterations = 0;

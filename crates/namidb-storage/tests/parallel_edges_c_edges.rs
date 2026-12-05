@@ -807,7 +807,7 @@ async fn format_marker(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) {
         stamp(&plain) == (2, 2, 2),
         "never-duplicate store: format 2",
     );
-    let json = serde_json::to_string(&plain.snapshot().manifest().manifest).unwrap();
+    let json = serde_json::to_string(&*plain.snapshot().manifest().manifest).unwrap();
     check(
         fails,
         !json.contains("parallel_edge") && !json.contains("__namidb_par"),

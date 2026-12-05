@@ -468,7 +468,7 @@ async fn search(
     store: &Arc<dyn ObjectStore>,
     paths: &NamespacePaths,
     base: &LoadedManifest,
-    manifest: Manifest,
+    manifest: impl Into<Arc<Manifest>>,
     query: &[f32],
     k: usize,
     tag: Option<&str>,
