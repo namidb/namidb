@@ -15,6 +15,17 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.6.1] - 2026-12-04
+
+3.6.1 is a patch release. Writes hold the writer lock for less time, a write
+whose outcome the object store left unknown is reported as unknown instead of
+as a retryable failure, the orphan sweep gains guards against a wrong host
+clock, a missing writer claim and copies that start mid-deletion, the NVMe
+range cache survives a full or failing drive, and several bugs found during
+the 3.6.0 rollout are fixed. There is no storage format change: a bucket
+written by 3.6.1 opens on 3.6.0 (and on 3.5.5 when it is still in storage
+format 2). See **Upgrade and rollback**.
+
 ### Changed
 
 - **The writer shares the committed manifest instead of copying it.** A
@@ -99,6 +110,32 @@ crates.io release will establish and document that API explicitly.
   - Every refresh of the restore point window (on open, on each maintenance
     tick, before an admin sweep) holds the namespace's sweep guard, so two
     refreshes never land out of order.
+
+- **A relationship limit is a client error with its own code.** A `CREATE`
+  that would add one more relationship to a pair already holding
+  `NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR` relationships of that type answered
+  HTTP 500 without a `code`, with the transient taxonomy that drivers retry
+  on their own, although the same statement can only fail again. It now
+  answers `409` with `code: "relationship_limit"` and
+  `Neo.ClientError.Statement.ResourceLimitExceeded` (Bolt: the same
+  non-transient class). The message is unchanged, nothing of the statement
+  is applied, and the writer keeps serving.
+- **One large unflushed document no longer fails every full-text search of
+  its label.** While a node whose indexed text exceeded
+  `NAMIDB_BM25_MAX_DOCUMENT_BYTES` (default 1 MiB) was not yet flushed, the
+  index's merge of unflushed documents gave up and handed the search to the
+  exact scan, which refuses such a document, so every `search.bm25` and
+  hybrid search on the label answered `413 search_document_limit` until the
+  next flush. The merge now scores the document the way the index will
+  after the flush (the index has always indexed such documents whole). The
+  exact scan, used when no full-text index covers the search, still refuses
+  them.
+- **`nodes(p)` of a `shortestPath` between two bound nodes ends on the whole
+  target node.** With both ends bound by an earlier `MATCH`, the single-pair
+  search ended the path on the target's row value, which carried only the
+  properties the statement read elsewhere, so the last node of `nodes(p)`
+  came back with null properties. The target is now read whole with the
+  path's other nodes, as the multi-target search already did.
 
 - **`CALL db.propertyKeys()` keeps listing undeclared property keys after a
   flush.** The procedure answered from the declared schema, the typed-column
@@ -206,6 +243,41 @@ crates.io release will establish and document that API explicitly.
   pass Foyer's checksum and key checks (otherwise they are refetched), and the
   rest are deleted. 3.6.0 opens a directory written by this release and
   ignores the marker.
+
+### Upgrade and rollback
+
+- **No storage format change.** 3.6.1 writes the manifest, WAL, SST and
+  pointer formats of 3.6.0. A database in storage format 2 still rolls back
+  to 3.5.5, and one in format 3 to 3.6.0. The only additions are the
+  manifest's `property_keys` per node SST, which 3.6.0 and 3.5.5 read and
+  drop when they rewrite the manifest, the `<namespace>/gc/clock-probe`
+  object, which older releases ignore (no sweep lists `gc/`), and the NVMe
+  cache directory's geometry marker. 3.6.0 claims and repairs every
+  interrupted commit this release can leave.
+- **Rolling back to 3.6.0** loses only what 3.6.1 adds: unknown commit
+  outcomes are reported as retryable failures again, the sweep runs without
+  the clock, claim and lease re-check guards, and `db.propertyKeys()` falls
+  back to the 3.6.0 answer once the manifest has been rewritten.
+- **New settings and their defaults.** All are read at start.
+
+  | Setting | Default | Effect |
+  |---|---|---|
+  | `NAMIDB_COMMIT_OUTCOME_CHECK` | on | Unknown commit outcomes are reported as `commit_outcome_unknown`; `0` restores the 3.6.0 classification. |
+  | `NAMIDB_DEFERRED_DROP` | on | Superseded manifests and snapshots are released on a background thread; `0` releases them inline. |
+  | `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU` | unset (64 per namespace, 128 per process, as in 3.6.0) | New value `2` opts into 32 per CPU within 64..256 and 256 per process; `1` keeps the 3.6 pre-fix scaling. |
+  | `NAMIDB_SWEEP_MAX_CLOCK_SKEW` (`--sweep-max-clock-skew`) | `300s` | Beyond this host/store clock difference, or on a failed probe, maintenance refreshes no window and deletes nothing; `0s` turns the probe off. |
+  | `NAMIDB_SWEEP_PIN_RECHECK_EVERY` (`--sweep-pin-recheck-every`) | `1000` | Retention leases are re-checked every N deletions; `0` keeps only the check before the first deletion. |
+  | `NAMIDB_SWEEP_EVERY_TICKS` (`--sweep-every-ticks`) | `1` | The sweep runs on the first maintenance tick and every Nth; the window is refreshed every tick. |
+  | `NAMIDB_SST_PROPERTY_KEYS` | on | Node SSTs record their property keys in the manifest; `0` stops recording. |
+  | `NAMIDB_NVME_CACHE_PREALLOCATE` | on | The NVMe device reserves its disk space at open; `0` keeps sparse files. |
+  | `NAMIDB_NVME_CACHE_DEFER_OPEN` | on | The NVMe device opens in the background; `0` waits for its recovery. |
+  | `NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY` | `32` | Blob indexes read at once during device recovery (3.6.0: 4). |
+  | `NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES` | 64 KiB | Smallest entry stored on the NVMe device. |
+  | `NAMIDB_RAISE_NOFILE` | on | The server raises its soft open-file limit to the hard limit at start; `0` leaves it. |
+
+  The admin sweep can now answer `503` with `writer_not_claimed`,
+  `clock_skew` or `clock_probe_failed`; a caller that runs it right after an
+  open should retry.
 
 ## [3.6.0] - 2026-12-01
 
@@ -7143,7 +7215,8 @@ Change License: Apache License 2.0).
 - LDBC-shaped synthetic benchmark harness with a paired Kùzu runner
   under [`bench/`](./bench/).
 
-[Unreleased]: https://github.com/namidb/namidb/compare/v3.6.0...HEAD
+[Unreleased]: https://github.com/namidb/namidb/compare/v3.6.1...HEAD
+[3.6.1]: https://github.com/namidb/namidb/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/namidb/namidb/compare/v3.5.5...v3.6.0
 [3.5.5]: https://github.com/namidb/namidb/compare/v3.5.4...v3.5.5
 [3.5.4]: https://github.com/namidb/namidb/compare/v3.5.3...v3.5.4
