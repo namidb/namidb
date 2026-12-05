@@ -29,7 +29,8 @@ pub mod deferred_drop;
 pub mod error;
 pub mod fence;
 pub mod flush;
-// 3.6 p2
+pub mod flush_pool; // 3.7 S2
+                    // 3.6 p2
 pub mod follower;
 pub mod format;
 pub mod fresh_objects; // 3.6 r4-uniq

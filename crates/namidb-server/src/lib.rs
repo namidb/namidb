@@ -727,7 +727,7 @@ impl AppState {
         let bytes = writer.memtable_bytes();
         self.memtable_bytes_gauge
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
-        if self.memtable_flush_bytes > 0 && bytes >= self.memtable_flush_bytes {
+        if flush_due(bytes, self.memtable_flush_bytes, self.memtable_stall_bytes) {
             self.flush_notify.notify_one();
         }
         self.write_stall_for(writer.max_l0_bucket_len(), bytes)
@@ -1396,6 +1396,19 @@ pub async fn run_with_memory_limits(
         );
         config.http_max_body_bytes = http_max_body_bytes;
     }
+    // 3.7 S2: size the flush build pool for this process's CPUs and memory.
+    let (flush_build_threads, flush_threads_explicit) =
+        namidb_storage::flush_pool::configure_flush_build_threads(memory_max_bytes);
+    info!(
+        flush_build_threads,
+        explicit = flush_threads_explicit,
+        soft_flush_trigger_bytes = memtable_flush_trigger(
+            config.memtable_flush_bytes,
+            config.memtable_stall_bytes,
+            soft_flush_enabled(),
+        ),
+        "flush build pool"
+    );
     // The restore point window is kept by the maintenance loop, before each
     // sweep. Without the loop nothing would keep it, and restore points
     // would silently never exist.
@@ -3383,6 +3396,46 @@ const MEMTABLE_HARD_FACTOR: usize = 2;
 /// (`0` = no bound).
 pub(crate) fn memtable_hard_bytes(stall_bytes: usize) -> usize {
     stall_bytes.saturating_mul(MEMTABLE_HARD_FACTOR)
+}
+
+/// `NAMIDB_MEMTABLE_SOFT_FLUSH`: `0`/`false`/`off`/`no` restores the 3.6
+/// trigger (only `--memtable-flush-bytes` starts an early flush).
+pub(crate) const MEMTABLE_SOFT_FLUSH_ENV: &str = "NAMIDB_MEMTABLE_SOFT_FLUSH";
+
+fn soft_flush_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var(MEMTABLE_SOFT_FLUSH_ENV)
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// The memtable size at which a committed write starts a flush (`0` =
+/// never): `--memtable-flush-bytes`, and (3.7 S2) at the latest half of the
+/// hard bound, so a flush is under way well before writes have to wait for
+/// one, also when the byte trigger is off or set above the stall threshold.
+pub(crate) fn memtable_flush_trigger(flush_bytes: usize, stall_bytes: usize, soft: bool) -> usize {
+    let soft_bytes = if soft {
+        memtable_hard_bytes(stall_bytes) / 2
+    } else {
+        0
+    };
+    match (flush_bytes, soft_bytes) {
+        (0, soft) => soft,
+        (bytes, 0) => bytes,
+        (bytes, soft) => bytes.min(soft),
+    }
+}
+
+/// Whether a memtable of `bytes` should wake the flush task now.
+pub(crate) fn flush_due(bytes: usize, flush_bytes: usize, stall_bytes: usize) -> bool {
+    let trigger = memtable_flush_trigger(flush_bytes, stall_bytes, soft_flush_enabled());
+    trigger > 0 && bytes >= trigger
 }
 
 /// How often a write held back by a full memtable re-checks it.
@@ -8276,7 +8329,11 @@ async fn run_write_section_multi(
                 let ack = group.register(&writer);
                 drop(arrival);
                 let bytes = writer.memtable_bytes();
-                if shared.memtable_flush_bytes > 0 && bytes >= shared.memtable_flush_bytes {
+                if flush_due(
+                    bytes,
+                    shared.memtable_flush_bytes,
+                    shared.memtable_stall_bytes,
+                ) {
                     ns_state.flush_notify.notify_one();
                 }
                 let stall = shared.write_stall_for(writer.max_l0_bucket_len(), bytes);
@@ -8357,7 +8414,11 @@ async fn run_write_section_multi(
             Ok(_) => {
                 ns_state.snapshot.store(writer.owned_snapshot());
                 let bytes = writer.memtable_bytes();
-                if shared.memtable_flush_bytes > 0 && bytes >= shared.memtable_flush_bytes {
+                if flush_due(
+                    bytes,
+                    shared.memtable_flush_bytes,
+                    shared.memtable_stall_bytes,
+                ) {
                     ns_state.flush_notify.notify_one();
                 }
                 shared.write_stall_for(writer.max_l0_bucket_len(), bytes)
@@ -10789,6 +10850,29 @@ mod tests {
         );
         // Disabled stays disabled.
         assert_eq!(memtable_thresholds_within(0, 0, max), (0, 0));
+    }
+
+    /// 3.7 S2: a flush starts at the latest at half of the hard bound.
+    #[test]
+    fn memtable_flush_trigger_is_at_most_half_the_hard_bound() {
+        const MIB: usize = 1024 * 1024;
+        // Defaults: the byte trigger is already earlier than half the bound.
+        assert_eq!(memtable_flush_trigger(64 * MIB, 256 * MIB, true), 64 * MIB);
+        // Trigger off or set above the stall threshold: half the hard bound.
+        assert_eq!(memtable_flush_trigger(0, 256 * MIB, true), 256 * MIB);
+        assert_eq!(
+            memtable_flush_trigger(1024 * MIB, 256 * MIB, true),
+            256 * MIB
+        );
+        // No hard bound: only the byte trigger.
+        assert_eq!(memtable_flush_trigger(64 * MIB, 0, true), 64 * MIB);
+        assert_eq!(memtable_flush_trigger(0, 0, true), 0);
+        // The switch off restores 3.6.
+        assert_eq!(memtable_flush_trigger(0, 256 * MIB, false), 0);
+        assert_eq!(
+            memtable_flush_trigger(1024 * MIB, 256 * MIB, false),
+            1024 * MIB
+        );
     }
 
     /// 150 rows of 1024-dimension embeddings: about 3 MiB of JSON.

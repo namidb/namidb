@@ -165,6 +165,21 @@ commits (compaction, DDL, a reopen) is refused and the next flush runs under
 the lock. Immutable SST objects are HEADed once per process
 (`range_cache::head_create_only`), not once per published snapshot.
 
+Since 3.7 the encoding runs on a bounded pool (`flush_pool`,
+`NAMIDB_FLUSH_BUILD_THREADS`, default half the CPUs, 1 to 8, at most one per
+512 MiB of the memory ceiling, `1` = the 3.6 serial build). The node SST's
+body (its record batches, chunk by chunk, fed in order to the one Parquet
+writer), each of its sidecars (unique, equality, composite, label index,
+exact locator, property pages, statistics) and each edge type's two
+directions are independent pieces built from the same frozen rows; they are
+assembled in the serial order, so the flush writes the objects the serial
+build writes. The pool lives inside the one process-wide flush build gate, so
+at most one flush encodes at a time, and nothing it does touches the commit,
+install or recovery path: a crash during the build leaves only unreferenced
+objects, which the janitor sweeps. A committed write starts a flush at
+`NAMIDB_MEMTABLE_FLUSH_BYTES` and at the latest at half of the memtable hard
+bound (`NAMIDB_MEMTABLE_SOFT_FLUSH=0` restores the 3.6 trigger).
+
 The ordering — **WAL durable and manifest committed before the memtable is touched and before the client is acked** — is the core invariant: a failed commit never ACKs a record it did not make durable and reference, and the memtable is untouched until the pointer CAS succeeds, so recovery never resurrects an unacked write nor drops an acked one.
 
 Failure handling is precise. A WAL `Precondition` (seq collision with an orphan) triggers a single **body-first** retry (`commit_body_first`) at a freshly listed seq: PUT body → PUT WAL → CAS pointer, so the common "body `base+1` already taken" case fails fast as `ManifestCommitCas` without minting a second orphan WAL. A terminal retry failure sets `poisoned = true` — the single-writer contract is to drop the session and reopen. `put_body` tolerates `AlreadyExists` when the durable body is provably *ours* (`existing_body_is_ours`: byte-identical, or equal modulo the audit-only `created_at`, which the embedded `writer_id` makes unforgeable); otherwise it reloads and either returns `Fenced` (epoch advanced) or `ManifestCommitCas`.

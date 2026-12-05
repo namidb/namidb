@@ -17,6 +17,10 @@ use crate::sst::paged_index::create_spool_file;
 const DEFAULT_SORT_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 const MIN_SORT_MEMORY_BYTES: usize = 64 * 1024;
 const MERGE_FAN_IN: usize = 32;
+/// Scratch run IO buffers (3.7): records are written and read one at a
+/// time, so unbuffered each costs several syscalls.
+const RUN_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+const RUN_READ_BUFFER_BYTES: usize = 8 * 1024;
 const RECORD_FIXED_BYTES: usize = 4 + 4 + 16 + 4;
 const RECORD_MEMORY_OVERHEAD: usize = 64;
 
@@ -136,11 +140,14 @@ impl ExternalPairSorter {
         }
         self.buffered.sort_unstable();
         let count = self.buffered.len() as u64;
-        let mut file = create_spool_file()?;
+        // Anonymous scratch read back by this process: buffered, and not
+        // fsynced (a crash discards it either way).
+        let mut writer =
+            std::io::BufWriter::with_capacity(RUN_WRITE_BUFFER_BYTES, create_spool_file()?);
         for record in &self.buffered {
-            write_record(&mut file, record)?;
+            write_record(&mut writer, record)?;
         }
-        file.sync_data()?;
+        let mut file = writer.into_inner().map_err(|error| error.into_error())?;
         file.rewind()?;
         self.buffered.clear();
         self.buffered_bytes = 0;
@@ -183,7 +190,7 @@ impl Ord for HeapRecord {
 
 #[derive(Debug)]
 struct RunReader {
-    file: std::fs::File,
+    file: std::io::BufReader<std::fs::File>,
     remaining: u64,
 }
 
@@ -201,7 +208,7 @@ impl ExternalPairMerge {
             runs: runs
                 .into_iter()
                 .map(|run| RunReader {
-                    file: run.file,
+                    file: std::io::BufReader::with_capacity(RUN_READ_BUFFER_BYTES, run.file),
                     remaining: run.count,
                 })
                 .collect(),
@@ -247,23 +254,24 @@ fn merge_runs(runs: Vec<SortRun>) -> Result<SortRun> {
             .ok_or_else(|| Error::invariant("secondary-index run count exceeds u64"))
     })?;
     let mut merge = ExternalPairMerge::new(runs)?;
-    let mut file = create_spool_file()?;
+    let mut writer =
+        std::io::BufWriter::with_capacity(RUN_WRITE_BUFFER_BYTES, create_spool_file()?);
     let mut written = 0_u64;
     while let Some(record) = merge.next_pair()? {
-        write_record(&mut file, &record)?;
+        write_record(&mut writer, &record)?;
         written += 1;
     }
+    let mut file = writer.into_inner().map_err(|error| error.into_error())?;
     if written != count {
         return Err(Error::invariant(
             "secondary-index merge lost scratch records",
         ));
     }
-    file.sync_data()?;
     file.rewind()?;
     Ok(SortRun { file, count })
 }
 
-fn write_record(file: &mut std::fs::File, record: &ExternalPair) -> Result<()> {
+fn write_record(file: &mut impl Write, record: &ExternalPair) -> Result<()> {
     let key_len = u32::try_from(record.key.len())
         .map_err(|_| Error::invariant("secondary-index scratch key exceeds u32"))?;
     let mut checksum = crc32fast::Hasher::new();
@@ -278,7 +286,7 @@ fn write_record(file: &mut std::fs::File, record: &ExternalPair) -> Result<()> {
     Ok(())
 }
 
-fn read_record(file: &mut std::fs::File) -> Result<ExternalPair> {
+fn read_record(file: &mut impl Read) -> Result<ExternalPair> {
     let mut header = [0_u8; RECORD_FIXED_BYTES];
     file.read_exact(&mut header)?;
     let property = u32::from_le_bytes(

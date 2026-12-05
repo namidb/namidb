@@ -624,6 +624,29 @@ and call `POST /v0/admin/flush` from cron or a sidecar instead. Manual flush is
 also the authenticated pressure-relief escape hatch when new Cypher admission
 is closed; its SST build still needs transient headroom.
 
+A committed write also starts a flush once the memtable reaches
+`--memtable-flush-bytes` / `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB) and,
+since 3.7, at the latest at half of the memtable hard bound (twice
+`NAMIDB_MEMTABLE_STALL_BYTES`), also when the byte trigger is `0` or set
+higher (`NAMIDB_MEMTABLE_SOFT_FLUSH=0` restores the 3.6 trigger).
+
+Since 3.7 a flush builds its node SST (body chunks and each sidecar) and each
+edge type (both directions) in parallel on a bounded pool, with the writer
+lock released as before. `NAMIDB_FLUSH_BUILD_THREADS` sets the pool size; the
+default is half the CPUs the process may use (the container's CPU quota), at
+least 1 and at most 8, and at most one per 512 MiB of
+`NAMIDB_MEMORY_MAX_BYTES` when that is set, so containers with fewer than 4
+CPUs or less than 1 GiB keep building serially and the other half of the
+CPUs keeps serving writes during a flush.
+`NAMIDB_FLUSH_BUILD_THREADS=1` runs the 3.6 serial build. The objects are the
+ones the serial build writes. The pool size is logged at boot
+(`flush build pool`) and exported with the flush timings
+(`namidb_flush_builds_total`, `namidb_flush_build_seconds_total`,
+`namidb_flush_search_seconds_total`, `namidb_flush_upload_seconds_total`,
+`namidb_flush_build_max_seconds`, `namidb_flush_build_threads`,
+`namidb_flush_build_peak_threads`); a build phase over 2 s logs
+`slow flush build`.
+
 ## Metrics and the slow-query log
 
 `GET /v0/metrics` renders the process query metrics in the Prometheus

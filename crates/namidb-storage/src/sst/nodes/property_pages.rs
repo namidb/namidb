@@ -37,6 +37,11 @@ const PAGE_ROW_FIXED_LEN: usize = 32;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const VALUE_STREAM_BUFFER_BYTES: usize = 16 * 1024;
 const RUN_FAN_IN: usize = 32;
+/// Scratch IO buffers (3.7): sort runs and spools are written and read
+/// record by record, so unbuffered they cost one or two syscalls per cell.
+const SPOOL_WRITE_BUFFER_BYTES: usize = 16 * 1024;
+const RUN_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+const RUN_READ_BUFFER_BYTES: usize = 8 * 1024;
 const FLAG_COMPLETE: u32 = 1;
 const CODEC_RAW: u8 = 0;
 const CODEC_ZSTD: u8 = 1;
@@ -188,6 +193,9 @@ impl NodePropertyPageConfig {
 #[derive(Debug, Default)]
 struct DiskSpool {
     file: Option<File>,
+    /// `len` counts these bytes too; they reach `file` before any read,
+    /// seek or hand-off of it.
+    pending: Vec<u8>,
     len: u64,
 }
 
@@ -199,12 +207,31 @@ impl DiskSpool {
         Ok(self.file.as_mut().expect("spool file installed"))
     }
 
+    /// Write the buffered bytes out to the file.
+    fn drain(&mut self) -> std::io::Result<()> {
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            self.ensure()?.write_all(&pending)?;
+            self.pending = pending;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    /// The file for reading or seeking, with every written byte in it.
+    fn file_mut(&mut self) -> std::io::Result<Option<&mut File>> {
+        self.drain()?;
+        Ok(self.file.as_mut())
+    }
+
     fn rewind(&mut self) -> std::io::Result<()> {
+        self.drain()?;
         self.ensure()?.seek(SeekFrom::Start(0))?;
         Ok(())
     }
 
     fn into_file(mut self) -> Result<(File, u64)> {
+        self.drain()?;
         self.ensure()?;
         let mut file = self.file.take().expect("spool file installed");
         file.flush()?;
@@ -223,15 +250,24 @@ impl DiskSpool {
 
 impl Write for DiskSpool {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = self.ensure()?.write(bytes)?;
-        self.len = self
+        let len = self
             .len
-            .checked_add(written as u64)
+            .checked_add(bytes.len() as u64)
             .ok_or_else(|| std::io::Error::other("node property spool exceeds u64"))?;
-        Ok(written)
+        if self.pending.len() + bytes.len() > SPOOL_WRITE_BUFFER_BYTES {
+            self.drain()?;
+        }
+        if bytes.len() >= SPOOL_WRITE_BUFFER_BYTES {
+            self.ensure()?.write_all(bytes)?;
+        } else {
+            self.pending.extend_from_slice(bytes);
+        }
+        self.len = len;
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        self.drain()?;
         self.ensure()?.flush()
     }
 }
@@ -418,11 +454,14 @@ impl CellSorter {
             return Ok(());
         }
         self.buffered.sort_unstable();
-        let mut file = create_spool_file()?;
+        // Anonymous scratch read back by this process: buffered, and not
+        // fsynced (a crash discards it either way).
+        let mut writer =
+            std::io::BufWriter::with_capacity(RUN_WRITE_BUFFER_BYTES, create_spool_file()?);
         for cell in &self.buffered {
-            write_run_cell(&mut file, cell)?;
+            write_run_cell(&mut writer, cell)?;
         }
-        file.sync_data()?;
+        let mut file = writer.into_inner().map_err(|error| error.into_error())?;
         file.seek(SeekFrom::Start(0))?;
         let run = SortRun {
             file,
@@ -507,7 +546,7 @@ impl PartialOrd for HeapCell {
 
 #[derive(Debug)]
 struct RunCursor {
-    file: File,
+    file: std::io::BufReader<File>,
     remaining: u64,
 }
 
@@ -523,7 +562,7 @@ impl CellMerge {
         let mut cursors: Vec<RunCursor> = runs
             .into_iter()
             .map(|run| RunCursor {
-                file: run.file,
+                file: std::io::BufReader::with_capacity(RUN_READ_BUFFER_BYTES, run.file),
                 remaining: run.count,
             })
             .collect();
@@ -562,11 +601,12 @@ fn merge_runs(runs: Vec<SortRun>) -> Result<SortRun> {
             .ok_or_else(|| Error::invariant("node property run count exceeds u64"))
     })?;
     let mut merge = CellMerge::new(runs)?;
-    let mut output = create_spool_file()?;
+    let mut writer =
+        std::io::BufWriter::with_capacity(RUN_WRITE_BUFFER_BYTES, create_spool_file()?);
     while let Some(cell) = merge.next_cell()? {
-        write_run_cell(&mut output, &cell)?;
+        write_run_cell(&mut writer, &cell)?;
     }
-    output.sync_data()?;
+    let mut output = writer.into_inner().map_err(|error| error.into_error())?;
     output.seek(SeekFrom::Start(0))?;
     Ok(SortRun {
         file: output,
@@ -574,7 +614,7 @@ fn merge_runs(runs: Vec<SortRun>) -> Result<SortRun> {
     })
 }
 
-fn write_run_cell(writer: &mut File, cell: &SortCell) -> Result<()> {
+fn write_run_cell(writer: &mut impl Write, cell: &SortCell) -> Result<()> {
     let property_len = u32::try_from(cell.property.len())
         .map_err(|_| Error::invariant("node property name exceeds u32"))?;
     let mut fixed = [0u8; RUN_RECORD_FIXED_LEN];
@@ -1754,8 +1794,7 @@ fn copy_value_extent(
         ));
     }
     let reader = source
-        .file
-        .as_mut()
+        .file_mut()?
         .ok_or_else(|| corrupted("node property canonical value spool disappeared"))?;
     reader.seek(SeekFrom::Start(extent.offset))?;
     let mut remaining = u64::from(extent.len);
@@ -3508,8 +3547,7 @@ fn copy_exact_spool(
 ) -> Result<()> {
     let len = source.len;
     let reader = source
-        .file
-        .as_mut()
+        .file_mut()?
         .ok_or_else(|| Error::invariant("node property source spool disappeared"))?;
     copy_exact_reader(reader, len, destination, buffer)
 }
@@ -3538,8 +3576,7 @@ fn spool_checksums(spool: &mut DiskSpool) -> Result<(u32, u64)> {
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     let len = spool.len;
     let reader = spool
-        .file
-        .as_mut()
+        .file_mut()?
         .ok_or_else(|| Error::invariant("node property checksum spool disappeared"))?;
     let mut remaining = len;
     while remaining > 0 {

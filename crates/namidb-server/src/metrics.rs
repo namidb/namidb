@@ -1402,6 +1402,7 @@ impl Metrics {
         render_c_int2_counters(&mut out); // 3.6 c-int2
         render_cf_edges_counters(&mut out); // 3.6 cf-edges
         render_cf_writes_counters(&mut out); // 3.6 cf-writes
+        render_flush_build_counters(&mut out); // 3.7 S2
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -4517,6 +4518,67 @@ fn render_cf_edges_counters(out: &mut String) {
             out,
             "namidb_parallel_edges_guard_total{{event=\"{event}\"}} {value}"
         );
+    }
+}
+
+// 3.7 S2
+fn render_flush_build_counters(out: &mut String) {
+    use std::fmt::Write as _;
+    let stats = namidb_storage::flush_pool::flush_build_stats();
+    let secs = |micros: u64| micros as f64 / 1_000_000.0;
+    for (name, kind, help, value) in [
+        (
+            "namidb_flush_builds_total",
+            "counter",
+            "Flushes whose SSTs and sidecars were built and uploaded.",
+            stats.builds as f64,
+        ),
+        (
+            "namidb_flush_build_rows_total",
+            "counter",
+            "Memtable rows those flushes covered.",
+            stats.rows as f64,
+        ),
+        (
+            "namidb_flush_build_seconds_total",
+            "counter",
+            "Time flushes spent encoding SSTs and sidecars (the pooled phase).",
+            secs(stats.build_micros),
+        ),
+        (
+            "namidb_flush_search_seconds_total",
+            "counter",
+            "Time flushes spent building search deltas.",
+            secs(stats.search_micros),
+        ),
+        (
+            "namidb_flush_upload_seconds_total",
+            "counter",
+            "Time flushes spent uploading their objects.",
+            secs(stats.upload_micros),
+        ),
+        (
+            "namidb_flush_build_max_seconds",
+            "gauge",
+            "The longest single flush SST/sidecar build phase since start.",
+            secs(stats.max_build_micros),
+        ),
+        (
+            "namidb_flush_build_threads",
+            "gauge",
+            "Threads one flush build may use (NAMIDB_FLUSH_BUILD_THREADS).",
+            namidb_storage::flush_pool::flush_build_threads() as f64,
+        ),
+        (
+            "namidb_flush_build_peak_threads",
+            "gauge",
+            "Most threads one flush build has had running at once since start.",
+            namidb_storage::flush_pool::flush_build_peak_threads() as f64,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
     }
 }
 

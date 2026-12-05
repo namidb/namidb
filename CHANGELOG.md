@@ -15,7 +15,89 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-05
+
+3.7.0 is a minor release. Flushes build their SSTs in parallel and take
+seconds instead of minutes, so sustained batch ingest no longer runs into the
+memtable bound and the engine holds less memory; restore points
+can be thinned (opt-in); and manifest bodies are smaller. There is no storage
+format change: a bucket written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it
+is in storage format 2). See **Upgrade and rollback**.
+
 ### Added
+
+- **Parallel flush.** A flush used to encode the node SST, each of its
+  sidecars and every edge type one after the other on one thread, and under
+  batch ingest that thread was the bound: the memtable reached its hard bound
+  and writes waited for the flush for tens of seconds or were refused. The
+  node SST's body (its record batches, chunk by chunk), each of its sidecars
+  (unique, equality, composite, label index, exact locator, property pages,
+  statistics) and both directions of every edge type now build on a bounded
+  pool, with the writer lock released as before. The flush writes the
+  objects the serial build writes: a differential over random memtables
+  (multi-label nodes, unique, equality and composite indexes, vectors,
+  full-text bodies, binary and list properties, tombstones, declared and
+  ad-hoc edge properties, a relationship index, parallel relationships)
+  found every object of every new SST byte-identical. `NAMIDB_FLUSH_BUILD_THREADS`
+  sets the pool size; the default is half the CPUs the process may use (its
+  container CPU quota), at least 1 and at most 8, and at most one per 512 MiB
+  of `NAMIDB_MEMORY_MAX_BYTES` when that is set, so containers with fewer than
+  4 CPUs or less than 1 GiB keep the serial build and half the CPUs keep
+  serving writes while a flush builds. `NAMIDB_FLUSH_BUILD_THREADS=1` runs the 3.6 serial
+  build. New metrics: `namidb_flush_builds_total`,
+  `namidb_flush_build_rows_total`, `namidb_flush_build_seconds_total`,
+  `namidb_flush_search_seconds_total`, `namidb_flush_upload_seconds_total`,
+  `namidb_flush_build_max_seconds`, `namidb_flush_build_threads`,
+  `namidb_flush_build_peak_threads`; the pool size is logged at boot
+  (`flush build pool`) and a build phase over 2 s logs `slow flush build`.
+  Measured on a shared 16-CPU host (engine container 8 CPUs, 12 GiB;
+  in-memory object store behind 1 ms and 30 ms of added latency; 500-row
+  batches; each image run twice in A-B-C-C-B-A order; host CPU pressure 10
+  to 70 % and recorded with every run):
+  - 300 s of node batches at 64 connections (1 ms): 3.6.1 accepted 19,800
+    to 19,900 rows/s, refused 258 to 318 batches (`writer is busy`) and
+    acknowledged nothing for 152 to 169 s while its memtable sat at the hard
+    bound behind flushes of 110 to 180 s; 3.7.0 accepted 27,300 to 40,400
+    rows/s with no refusal, 0 to 6 s without an acknowledgement, flushes of
+    5.5 to 9 s on average (longest 15 s) and 20 to 37 % less peak memory.
+  - One-minute workloads (nodes and relationships, 16 and 64 connections,
+    1 ms and 30 ms): a 3.7.0 flush took 6 s at the median and 20 s at the
+    longest (80 flushes; 3.6.0 and 3.6.1: 52 s and 223 s over 28), 3.7.0
+    refused no batch (3.6.0 refused 64 node batches in one run at 64
+    connections), it had at most 12 s without an acknowledgement in a
+    minute (relationships at 64 connections and 30 ms; 3.6.x: 15 s) and its
+    peak memory was
+    21 to 60 % lower (1.2 to 3.6 GiB against 1.5 to 6.9 GiB). It accepted
+    fewer rows per second in those windows (nodes 0 to 37 %, relationships
+    26 to 65 % fewer), because the
+    earlier releases did not finish a flush inside them: their new
+    relationships were still in memory, while 3.7.0 had flushed them and
+    every further relationship read the flushed pages from the store (about
+    28,000 store reads per minute against 35 at 30 ms). That work is
+    deferred, not saved: with relationship batches alone, where 3.6.1's
+    flushes also complete, both releases made the same store reads and
+    accepted the same rate (1 ms: 17,000 and 17,400 rows/s at 16
+    connections, 8,300 and 8,700 at 64; 30 ms: 9,500 and 8,500 at 16, 2,300
+    and 3,400 at 64 with a wide spread between runs).
+  - The default pool is half the CPUs because the build competes with the
+    writes landing meanwhile: on 8 GiB / 2 CPUs a 2-thread pool accepted
+    34,100 node rows/s against 43,200 with the serial build and 44,200 on
+    3.6.1 (a later repeat under twice the host load ranked them the other
+    way, 28,700 and 19,200), and on 8 CPUs 4 threads flushed as fast as 8.
+  - Extra memory is bounded by the pool: at most `threads - 1` node chunks
+    (8 MiB of payload each, `NAMIDB_COMPACTION_MERGE_CHUNK_BYTES`) decoded at
+    once beyond the serial build, and each edge type's two directions built
+    together instead of one after the other, from the rows the serial build
+    already holds. In 512 MiB / 0.5 CPU, 2 GiB / 1 CPU and 8 GiB / 2 CPU
+    containers the default pool is one thread, and peak memory stayed at or
+    below 3.6.1's (512 MiB: both at the ceiling, where 3.6.1 stopped
+    answering in one run and 3.7.0 refused 2 batches with
+    `memory_pressure`; 2 GiB: 1.75 against 1.81 GiB; 8 GiB: 1.50 against
+    1.77 GiB).
+  - Killing the engine with `SIGKILL` during flushes under batch ingest (9
+    times, 4 of them while a build provably had scratch files open) lost no
+    acknowledged write; 3.6.0 then opened, recovered, wrote and flushed each
+    database with no error.
 
 - **Thin restore points (opt-in, off by default).** With
   `NAMIDB_SWEEP_THIN_ACCELERATORS=1` the sweep reclaims the range
@@ -54,6 +136,21 @@ crates.io release will establish and document that API explicitly.
 
 ### Changed
 
+- **Flushes start earlier.** A committed write starts a flush once the
+  memtable reaches `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB, unchanged)
+  and now at the latest at half of the memtable hard bound (twice
+  `NAMIDB_MEMTABLE_STALL_BYTES`), also when the byte trigger is `0` or set
+  above that. With the defaults the byte trigger is already the earlier one.
+  `NAMIDB_MEMTABLE_SOFT_FLUSH=0` restores the 3.6 trigger.
+- **Flush scratch files are buffered.** The external sorts behind the node
+  property pages and the paged secondary indexes wrote and read their
+  scratch runs one record at a time, a few system calls per property cell,
+  and fsynced every run; the property-page spools wrote each value
+  separately. They now go through small buffers (64 KiB per run being
+  written, 8 KiB per run being merged, 16 KiB per spool), and
+  the anonymous scratch runs are no longer fsynced (they are unlinked files
+  that only the building process reads back, and a crash discards them
+  either way). The objects a flush or compaction writes are unchanged.
 - **Slimmer manifest bodies, same format.** Every commit writes a whole
   manifest body, and the restore point window keeps one per commit, so what a
   body carries without need is paid many times over. Two fields no longer
@@ -91,6 +188,39 @@ crates.io release will establish and document that API explicitly.
   version and commit time with one ranged read of the body's first 4 KiB
   instead of the whole body, falling back to the whole body when the header
   is not there or the store refuses the range.
+
+### Upgrade and rollback
+
+- **No storage format change.** 3.7.0 writes the manifest, WAL, SST and
+  pointer formats of 3.6.x. A database in storage format 2 still rolls back
+  to 3.5.5, and one in format 3 to 3.6.0 or 3.6.1. A parallel flush writes
+  the objects a serial flush writes; merged proven-empty search ranges and
+  capped string bounds are values 3.6.0 already reads; thinning marks live
+  under `<namespace>/gc/marks/`, which older releases neither list nor
+  delete. 3.6.0 opens, recovers and claims every state this release can
+  leave, including one interrupted in the middle of a flush.
+- **Rolling back to 3.6.x** loses only what 3.7.0 adds: flushes build
+  serially again and start only at `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest
+  bodies grow again as 3.6 writes them, and thinning stops (marks already
+  written are ignored; accelerators already thinned stay absent from old
+  restore points, whose copies answer the same and log one
+  `edge point accelerator unavailable` warning per missing edge point index
+  read until compacted).
+- **New settings and their defaults.** All are read at start unless noted.
+
+  | Setting | Default | Effect |
+  |---|---|---|
+  | `NAMIDB_FLUSH_BUILD_THREADS` | half the CPUs (container quota), 1 to 8, at most one per 512 MiB of `NAMIDB_MEMORY_MAX_BYTES` | Threads one flush build may use; `1` runs the 3.6 serial build (at most 16). |
+  | `NAMIDB_MEMTABLE_SOFT_FLUSH` | on | A write starts a flush at the latest at half of the memtable hard bound; `0` restores the 3.6 trigger. |
+  | `NAMIDB_SWEEP_THIN_ACCELERATORS` (`--sweep-thin-accelerators`) | off | Thin restore points (see **Added**); needs `NAMIDB_RESTORE_POINT_RETENTION` above zero. |
+  | `NAMIDB_SWEEP_THIN_GRACE` (`--sweep-thin-grace`) | `1h` (at least `15m`) | Store time between marking and deleting a thinning candidate. |
+  | `NAMIDB_SWEEP_MAX_THIN_DELETES` (`--sweep-max-thin-deletes`) | `50000` | Thinning deletions per pass (also the mark chunk size). |
+  | `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES` | on (read on every use) | Merge adjacent proven-empty search ranges; `0` writes the lists as 3.6 did. |
+  | `NAMIDB_MANIFEST_STAT_STRING_CAP` | `64` bytes | Prefix kept for per-SST text and binary min/max; `0` keeps whole values. |
+
+  `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
+  asks for it on an engine with thinning off answers `400`. Restore point
+  headers are always read with one 4 KiB ranged read (no setting).
 
 ## [3.6.1] - 2026-12-04
 
@@ -7300,7 +7430,8 @@ Change License: Apache License 2.0).
 - LDBC-shaped synthetic benchmark harness with a paired Kùzu runner
   under [`bench/`](./bench/).
 
-[Unreleased]: https://github.com/namidb/namidb/compare/v3.6.1...HEAD
+[Unreleased]: https://github.com/namidb/namidb/compare/v3.7.0...HEAD
+[3.7.0]: https://github.com/namidb/namidb/compare/v3.6.1...v3.7.0
 [3.6.1]: https://github.com/namidb/namidb/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/namidb/namidb/compare/v3.5.5...v3.6.0
 [3.5.5]: https://github.com/namidb/namidb/compare/v3.5.4...v3.5.5

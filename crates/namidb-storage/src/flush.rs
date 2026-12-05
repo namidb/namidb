@@ -515,8 +515,11 @@ pub(crate) async fn build_and_upload(
     let build_label_dict = base.manifest.label_dict.clone();
     let build_rel_indexes = base.manifest.relationship_indexes.clone();
     let build_par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
+    // 3.7 S2: the pieces build on a bounded pool; one thread is the 3.6
+    // serial code path.
+    let threads = crate::flush_pool::flush_build_threads();
     let (pendings, node_rows) = run_flush_build(move || {
-        let pendings = build_pending_ssts(
+        let pendings = build_pending_ssts_with(
             &build_paths,
             &node_rows,
             edge_buckets,
@@ -524,6 +527,7 @@ pub(crate) async fn build_and_upload(
             &build_label_dict,
             &build_rel_indexes,
             &build_par_backfill,
+            threads,
         )?;
         Ok((pendings, node_rows))
     })
@@ -608,8 +612,26 @@ pub(crate) async fn build_and_upload(
     let upload_elapsed = flush_started.elapsed() - build_elapsed - search_elapsed;
 
     let ssts_written = new_ssts.len().saturating_add(search_descriptor_count);
+    crate::flush_pool::record_flush_build(
+        frozen.len(),
+        threads,
+        build_elapsed,
+        search_elapsed,
+        upload_elapsed,
+    );
+    if build_elapsed >= std::time::Duration::from_secs(2) {
+        tracing::info!(
+            rows = frozen.len(),
+            threads,
+            build_ms = build_elapsed.as_millis() as u64,
+            search_ms = search_elapsed.as_millis() as u64,
+            upload_ms = upload_elapsed.as_millis() as u64,
+            "slow flush build"
+        );
+    }
     debug!(
         rows = frozen.len(),
+        threads,
         build_ms = build_elapsed.as_millis() as u64,
         search_ms = search_elapsed.as_millis() as u64,
         upload_ms = upload_elapsed.as_millis() as u64,
@@ -871,6 +893,433 @@ fn build_pending_ssts(
     }
 
     Ok(pendings)
+}
+
+/// [`build_pending_ssts`] on `threads` threads (3.7 S2). One thread runs the
+/// 3.6 serial code unchanged.
+#[allow(clippy::too_many_arguments)]
+fn build_pending_ssts_with(
+    paths: &NamespacePaths,
+    node_rows: &[NodeRow],
+    edge_buckets: BTreeMap<String, Vec<EdgeRow>>,
+    schema: &Schema,
+    label_dict: &LabelDictionary,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_backfill: &std::collections::BTreeSet<String>,
+    threads: usize,
+) -> Result<Vec<PendingSst>> {
+    if threads <= 1 {
+        return build_pending_ssts(
+            paths,
+            node_rows,
+            edge_buckets,
+            schema,
+            label_dict,
+            rel_indexes,
+            par_backfill,
+        );
+    }
+    let pool = crate::flush_pool::BuildPool::new(threads);
+    build_pending_ssts_parallel(
+        paths,
+        node_rows,
+        edge_buckets,
+        schema,
+        label_dict,
+        rel_indexes,
+        par_backfill,
+        &pool,
+    )
+}
+
+/// The parallel flush build (3.7 S2). The node SST (its body chunks and each
+/// of its sidecars) and every edge type (both directions) are independent
+/// pieces of work; they run on `pool` and are assembled in the order the
+/// serial build produces them. Every piece reads only the frozen rows and
+/// writes only its own output, so the objects are the ones the serial build
+/// writes, apart from the fresh SST UUIDs and their `created_at`.
+#[allow(clippy::too_many_arguments)]
+fn build_pending_ssts_parallel(
+    paths: &NamespacePaths,
+    node_rows: &[NodeRow],
+    edge_buckets: BTreeMap<String, Vec<EdgeRow>>,
+    schema: &Schema,
+    label_dict: &LabelDictionary,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    par_backfill: &std::collections::BTreeSet<String>,
+    pool: &crate::flush_pool::BuildPool,
+) -> Result<Vec<PendingSst>> {
+    // `None` is the node SST; it goes first, as it is usually the largest.
+    let mut items: Vec<Option<(String, Vec<EdgeRow>)>> = Vec::with_capacity(edge_buckets.len() + 1);
+    if !node_rows.is_empty() {
+        items.push(None);
+    }
+    items.extend(edge_buckets.into_iter().map(Some));
+    let built = pool.map(items, |item| match item {
+        None => Ok(vec![prepare_node_pending_parallel(
+            paths, node_rows, schema, label_dict, pool,
+        )?]),
+        Some((edge_type, rows)) => {
+            let force = par_backfill.contains(&edge_type);
+            let (forward, inverse) = prepare_edge_type_pendings(
+                paths,
+                &edge_type,
+                rows,
+                schema,
+                rel_indexes,
+                force,
+                pool,
+            )?;
+            Ok(vec![forward, inverse])
+        }
+    })?;
+    Ok(built.into_iter().flatten().collect())
+}
+
+/// The two SSTs of one edge type, as the serial loop of
+/// [`build_pending_ssts`] builds them, with the directions in parallel.
+fn prepare_edge_type_pendings(
+    paths: &NamespacePaths,
+    edge_type: &str,
+    rows: Vec<EdgeRow>,
+    schema: &Schema,
+    rel_indexes: &[crate::manifest::RelationshipIndexDescriptor],
+    force: bool,
+    pool: &crate::flush_pool::BuildPool,
+) -> Result<(PendingSst, PendingSst)> {
+    let edge_def = schema.edge_type(edge_type).cloned();
+    let declared_property_names: Vec<String> = edge_def
+        .as_ref()
+        .map(|def| {
+            def.properties
+                .iter()
+                .map(|property| property.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let forward_rows = build_edge_stream_rows(&rows, &declared_property_names)?;
+    drop(rows);
+    let inverse_rows = transpose_forward_to_inverse(&forward_rows);
+    let declared = &declared_property_names;
+    let edge_def = edge_def.as_ref();
+    let forward_rows = &forward_rows;
+    let inverse_rows = &inverse_rows;
+    pool.join(
+        move || {
+            let forward =
+                build_edge_sst(edge_type, edge_def, forward_rows, EdgeDirection::Forward)?;
+            let mut pending =
+                prepare_edge_pending(paths, edge_type, EdgeDirection::Forward, forward);
+            if let Some(mut collector) =
+                crate::rel_index::RelIndexCollector::for_type(rel_indexes, edge_type, declared)?
+            {
+                for row in forward_rows {
+                    collector.observe(row)?;
+                }
+                let descriptor = &pending.descriptor;
+                let (indices, bodies) = collector.finish(
+                    paths,
+                    descriptor.level.as_u32(),
+                    &descriptor.id,
+                    edge_type,
+                )?;
+                pending.descriptor.equality_property_indices = indices;
+                pending.index_sidecars.extend(bodies);
+            }
+            attach_parallel_meta(
+                paths,
+                &mut pending,
+                forward_rows,
+                declared,
+                EdgeDirection::Forward,
+                edge_type,
+                force,
+            )?;
+            Ok(pending)
+        },
+        move || {
+            let inverse =
+                build_edge_sst(edge_type, edge_def, inverse_rows, EdgeDirection::Inverse)?;
+            let mut pending =
+                prepare_edge_pending(paths, edge_type, EdgeDirection::Inverse, inverse);
+            attach_parallel_meta(
+                paths,
+                &mut pending,
+                inverse_rows,
+                declared,
+                EdgeDirection::Inverse,
+                edge_type,
+                force,
+            )?;
+            Ok(pending)
+        },
+    )
+}
+
+/// Row ranges of the chunks [`IncrementalNodeSstWriter`] hands its Parquet
+/// writer for `rows`: a chunk closes once it holds `chunk_rows` rows or its
+/// upsert payloads reach `chunk_max_bytes` (`0` = rows only).
+fn node_chunk_ranges(
+    rows: &[NodeRow],
+    chunk_rows: usize,
+    chunk_max_bytes: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let chunk_rows = chunk_rows.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        if let MemOp::Upsert(payload) = &row.op {
+            bytes = bytes.saturating_add(payload.len());
+        }
+        if i + 1 - start >= chunk_rows || (chunk_max_bytes > 0 && bytes >= chunk_max_bytes) {
+            ranges.push(start..i + 1);
+            start = i + 1;
+            bytes = 0;
+        }
+    }
+    if start < rows.len() {
+        ranges.push(start..rows.len());
+    }
+    ranges
+}
+
+/// [`build_node_sst`] with the record batches of up to `pool.threads()`
+/// chunks built in parallel. The chunks are the ones the serial writer
+/// forms and they reach the one Parquet writer in the same order, so the
+/// body is byte for byte the serial body. At most `pool.threads()` built
+/// batches are held at once.
+fn build_node_sst_pooled(
+    label: &LabelDef,
+    rows: &[NodeRow],
+    pool: &crate::flush_pool::BuildPool,
+) -> Result<NodeSstFinish> {
+    let ranges = node_chunk_ranges(rows, NODE_SST_BATCH_ROWS, node_sst_chunk_max_bytes());
+    if pool.threads() <= 1 || ranges.len() <= 1 {
+        return build_node_sst(label, rows);
+    }
+    let options = NodeSstWriterOptions {
+        expected_keys: rows.len() as u64,
+        ..Default::default()
+    };
+    let mut writer = NodeSstWriter::new(label.clone(), options)?;
+    let arrow_schema = writer.schema().clone();
+    for group in ranges.chunks(pool.threads()) {
+        let batches = pool.map(group.to_vec(), |range| {
+            build_node_record_batch(&arrow_schema, label, &rows[range])
+        })?;
+        for (batch, binary_keys) in batches {
+            if batch.num_rows() > 0 {
+                writer.write_batch_with_binary_keys(&batch, binary_keys)?;
+            }
+        }
+    }
+    writer.finish()
+}
+
+/// One independent piece of the node SST.
+enum NodePart {
+    Body(NodeSstFinish),
+    Pages(crate::sst::nodes::property_pages::NodePropertyPageUpload),
+    Locator(
+        (
+            crate::manifest::NodeLocatorDescriptor,
+            (Path, SidecarPayload),
+        ),
+    ),
+    Equality(EqualityPropertySidecars),
+    Unique(UniquePropertySidecars),
+    Composite(CompositePropertySidecars),
+    Label(LabelIndexSidecar),
+    Stats((Vec<PerLabelPropertyStat>, crate::manifest::SstPropertyKeys)),
+}
+
+/// [`build_pending_ssts`]'s node SST plus [`prepare_node_pending`], with the
+/// body and every sidecar built as separate pieces on `pool`. The exact
+/// locator and the property pages, which the serial build feeds from one
+/// decode per row, decode separately here so that they can run apart.
+fn prepare_node_pending_parallel(
+    paths: &NamespacePaths,
+    rows: &[NodeRow],
+    schema: &Schema,
+    label_dict: &LabelDictionary,
+    pool: &crate::flush_pool::BuildPool,
+) -> Result<PendingSst> {
+    let column_label = LabelDef {
+        name: String::new(),
+        properties: Vec::new(),
+    };
+    let index_props = union_indexed_props(schema);
+    let shadowed = shadowed_numeric_names(schema);
+    let property_config = crate::sst::nodes::property_pages::NodePropertyPageConfig::from_env()?;
+    let id = crate::flush_pool::flush_sst_id(SstKind::Nodes.path_tag(), "");
+    let level = SstLevel::L0;
+    let lvl = level.as_u32();
+    let parts = pool.map((0u8..8).collect(), |part| {
+        Ok(match part {
+            0 => NodePart::Body(build_node_sst_pooled(&column_label, rows, pool)?),
+            1 => {
+                let mut builder =
+                    crate::sst::nodes::property_pages::NodePropertyPageBuilder::new_bound(
+                        property_config.clone(),
+                        id,
+                    )?;
+                for (ordinal, row) in rows.iter().enumerate() {
+                    let ordinal = u64::try_from(ordinal)
+                        .map_err(|_| Error::invariant("node property ordinal exceeds u64"))?;
+                    let record = match &row.op {
+                        MemOp::Upsert(payload) => Some(NodeWriteRecord::decode(payload)?),
+                        MemOp::Tombstone => None,
+                    };
+                    let empty = BTreeMap::new();
+                    let properties = record.as_ref().map_or(&empty, |record| &record.properties);
+                    builder.push_sorted(row.id, ordinal, properties)?;
+                }
+                NodePart::Pages(builder.finish()?)
+            }
+            2 => {
+                let mut locator_records = crate::sst::paged_index::NodeLocatorRecordBuilder::new();
+                for row in rows {
+                    let record = match &row.op {
+                        MemOp::Upsert(payload) => Some(NodeWriteRecord::decode(payload)?),
+                        MemOp::Tombstone => None,
+                    };
+                    locator_records
+                        .push(&row.id, &encode_exact_node_record(row, record.as_ref())?)?;
+                }
+                NodePart::Locator(prepare_node_locator_sidecar(
+                    paths,
+                    lvl,
+                    &id,
+                    locator_records,
+                )?)
+            }
+            3 => NodePart::Equality(prepare_equality_property_sidecars(
+                paths,
+                lvl,
+                &id,
+                "",
+                &index_props,
+                rows,
+                &shadowed,
+            )?),
+            4 => NodePart::Unique(prepare_unique_property_sidecars(
+                paths,
+                lvl,
+                &id,
+                "",
+                &index_props,
+                rows,
+            )?),
+            5 => NodePart::Composite(prepare_composite_property_sidecars(
+                paths,
+                lvl,
+                &id,
+                "",
+                &schema.indexes,
+                rows,
+            )?),
+            6 => NodePart::Label(prepare_label_index_sidecar(paths, lvl, &id, rows)?),
+            _ => NodePart::Stats(compute_per_label_property_stats_and_keys(
+                rows, schema, label_dict,
+            )?),
+        })
+    })?;
+    let mut finish = None;
+    let mut property_upload = None;
+    let mut locator = None;
+    let mut equality = None;
+    let mut unique = None;
+    let mut composite = None;
+    let mut label = None;
+    let mut label_stats = None;
+    for part in parts {
+        match part {
+            NodePart::Body(v) => finish = Some(v),
+            NodePart::Pages(v) => property_upload = Some(v),
+            NodePart::Locator(v) => locator = Some(v),
+            NodePart::Equality(v) => equality = Some(v),
+            NodePart::Unique(v) => unique = Some(v),
+            NodePart::Composite(v) => composite = Some(v),
+            NodePart::Label(v) => label = Some(v),
+            NodePart::Stats(v) => label_stats = Some(v),
+        }
+    }
+    let missing = || Error::invariant("parallel node SST build lost a part");
+    let finish = finish.ok_or_else(missing)?;
+    let property_upload = property_upload.ok_or_else(missing)?;
+    let (mut node_locator, locator_sidecar) = locator.ok_or_else(missing)?;
+    let (equality_property_indices, equality_sidecars) = equality.ok_or_else(missing)?;
+    let (unique_property_indices, unique_sidecars) = unique.ok_or_else(missing)?;
+    let (composite_equality_indices, composite_sidecars) = composite.ok_or_else(missing)?;
+    let (label_index, label_sidecar) = label.ok_or_else(missing)?;
+    let (per_label_property_stats, property_keys) = label_stats.ok_or_else(missing)?;
+
+    // From here on this is `prepare_node_pending`, in its order.
+    let file_name = format!(
+        "{}-{}.parquet",
+        uuid_path_id(&id),
+        SstKind::Nodes.path_tag()
+    );
+    let body_path = paths.sst_object(lvl, &file_name);
+    let relative_path = relative_sst_path(lvl, &file_name);
+    let body_len = finish.body.len() as u64;
+    let (bloom_descriptor, bloom_path, bloom_body) =
+        prepare_bloom_sidecar(paths, lvl, &id, SstKind::Nodes.path_tag(), "", finish.bloom);
+    let mut index_sidecars: Vec<(Path, SidecarPayload)> = unique_sidecars;
+    index_sidecars.extend(equality_sidecars);
+    index_sidecars.extend(composite_sidecars);
+    if let Some((path, body)) = label_sidecar {
+        index_sidecars.push((path, body));
+    }
+    let stats = finish.stats;
+    index_sidecars.push(locator_sidecar);
+    let property_stats = property_upload.stats();
+    if property_upload.sst_id() != id || property_stats.node_count != stats.row_count {
+        return Err(Error::invariant(
+            "node property pages are not bound to their Nodes SST",
+        ));
+    }
+    let (property_pages, property_sidecar) =
+        prepare_node_property_pages_upload_sidecar(paths, lvl, &id, &id, property_upload)?;
+    node_locator.property_pages = Some(property_pages);
+    index_sidecars.push(property_sidecar);
+    let descriptor = SstDescriptor {
+        id,
+        kind: SstKind::Nodes,
+        scope: String::new(),
+        level,
+        path: relative_path,
+        size_bytes: body_len,
+        row_count: stats.row_count,
+        created_at: Utc::now(),
+        min_key: stats.min_node_id,
+        max_key: stats.max_node_id,
+        min_lsn: stats.min_lsn,
+        max_lsn: stats.max_lsn,
+        schema_version_min: stats.schema_version_min,
+        schema_version_max: stats.schema_version_max,
+        property_stats: stats.property_stats,
+        kind_specific: KindSpecificStats::Nodes {
+            tombstone_count: stats.tombstone_count,
+        },
+        bloom: bloom_descriptor,
+        unique_property_indices,
+        equality_property_indices,
+        composite_equality_indices,
+        label_index,
+        node_locator: Some(node_locator),
+        per_label_property_stats,
+        property_keys: sst_property_keys_enabled().then_some(property_keys),
+    };
+    Ok(PendingSst {
+        descriptor,
+        body_path,
+        body: finish.body.into(),
+        bloom_path,
+        bloom_body,
+        index_sidecars,
+    })
 }
 
 /// Union of every `indexed` or `unique` property across all schema labels, as
@@ -1319,6 +1768,10 @@ pub(crate) fn build_edge_sst(
     }
 
     let mut writer = EdgeSstWriter::new(options);
+    writer.set_sst_id(crate::flush_pool::flush_sst_id(
+        direction.path_tag(),
+        edge_type,
+    ));
     for row in rows {
         writer.append(row.clone())?;
     }
@@ -1335,7 +1788,7 @@ fn prepare_node_pending(
     schema: &Schema,
     label_dict: &LabelDictionary,
 ) -> Result<PendingSst> {
-    let id = Uuid::now_v7();
+    let id = crate::flush_pool::flush_sst_id(SstKind::Nodes.path_tag(), "");
     let level = SstLevel::L0;
     let file_name = format!(
         "{}-{}.parquet",
@@ -4307,6 +4760,195 @@ mod tests {
         .unwrap();
         let per_row = (NODE_RECORD_DECODES.with(|n| n.get()) - before) / rows.len();
         assert_eq!(per_row, 7);
+    }
+
+    /// 3.7 S2: chunk ranges follow the serial writer's chunking, and the
+    /// pooled node body is byte for byte the serial body.
+    #[test]
+    fn pooled_node_body_is_the_serial_body() {
+        // Other tests set NAMIDB_NODE_SST_ROW_GROUP_ROWS under this lock;
+        // both writers here must read the same row-group target.
+        let _env = crate::read::tests::ROW_GROUP_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rows: Vec<NodeRow> = (0..300u32)
+            .map(|i| {
+                let mut id = [0u8; 16];
+                id[12..].copy_from_slice(&i.to_be_bytes());
+                let op = if i % 17 == 5 {
+                    MemOp::Tombstone
+                } else {
+                    let mut properties = BTreeMap::from([
+                        ("n".to_string(), Value::I64(i64::from(i))),
+                        ("s".to_string(), Value::Str("x".repeat((i % 50) as usize))),
+                    ]);
+                    if i % 3 == 0 {
+                        properties.insert("emb".into(), Value::Vec(vec![i as f32; 4]));
+                    }
+                    MemOp::Upsert(
+                        NodeWriteRecord {
+                            properties,
+                            schema_version: 1,
+                            labels: vec![0],
+                        }
+                        .encode()
+                        .unwrap(),
+                    )
+                };
+                NodeRow {
+                    id,
+                    lsn: u64::from(i) + 1,
+                    op,
+                }
+            })
+            .collect();
+        let label = LabelDef {
+            name: String::new(),
+            properties: Vec::new(),
+        };
+        for (chunk_rows, chunk_bytes) in [(7usize, 0usize), (1000, 600), (16, 900), (1, 0)] {
+            let ranges = node_chunk_ranges(&rows, chunk_rows, chunk_bytes);
+            assert_eq!(ranges.first().map(|r| r.start), Some(0));
+            assert_eq!(ranges.last().map(|r| r.end), Some(rows.len()));
+            assert!(ranges.windows(2).all(|w| w[0].end == w[1].start));
+            // The serial writer with the same bounds.
+            let options = NodeSstWriterOptions {
+                expected_keys: rows.len() as u64,
+                ..Default::default()
+            };
+            let mut serial = IncrementalNodeSstWriter::new(&label, options, chunk_rows).unwrap();
+            serial.chunk_max_bytes = chunk_bytes;
+            for row in &rows {
+                serial.push(row.clone()).unwrap();
+            }
+            let serial = serial.finish().unwrap();
+            // The pooled writer over the same ranges.
+            let pool = crate::flush_pool::BuildPool::new(4);
+            let options = NodeSstWriterOptions {
+                expected_keys: rows.len() as u64,
+                ..Default::default()
+            };
+            let mut writer = NodeSstWriter::new(label.clone(), options).unwrap();
+            let schema = writer.schema().clone();
+            for group in ranges.chunks(pool.threads()) {
+                for (batch, keys) in pool
+                    .map(group.to_vec(), |r| {
+                        build_node_record_batch(&schema, &label, &rows[r])
+                    })
+                    .unwrap()
+                {
+                    writer.write_batch_with_binary_keys(&batch, keys).unwrap();
+                }
+            }
+            let pooled = writer.finish().unwrap();
+            assert_eq!(
+                serial.body, pooled.body,
+                "chunks {chunk_rows}/{chunk_bytes}"
+            );
+            assert_eq!(format!("{:?}", serial.stats), format!("{:?}", pooled.stats));
+        }
+        // The production entry point, with the default bounds.
+        let pool = crate::flush_pool::BuildPool::new(3);
+        let pooled = build_node_sst_pooled(&label, &rows, &pool).unwrap();
+        assert_eq!(build_node_sst(&label, &rows).unwrap().body, pooled.body);
+    }
+
+    /// 3.7 S2: the whole pooled build produces the serial build's SST set
+    /// (kinds, scopes, row counts, sidecar count) on a mixed memtable.
+    #[test]
+    fn pooled_build_has_the_serial_shape() {
+        let _env = crate::read::tests::ROW_GROUP_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rows: Vec<NodeRow> = (0..64u32)
+            .map(|i| {
+                let mut id = [0u8; 16];
+                id[12..].copy_from_slice(&i.to_be_bytes());
+                NodeRow {
+                    id,
+                    lsn: u64::from(i) + 1,
+                    op: MemOp::Upsert(
+                        NodeWriteRecord {
+                            properties: BTreeMap::from([("k".into(), Value::I64(i64::from(i)))]),
+                            schema_version: 1,
+                            labels: vec![0],
+                        }
+                        .encode()
+                        .unwrap(),
+                    ),
+                }
+            })
+            .collect();
+        let edge = |s: u32, d: u32| {
+            let mut src = [0u8; 16];
+            src[12..].copy_from_slice(&s.to_be_bytes());
+            let mut dst = [0u8; 16];
+            dst[12..].copy_from_slice(&d.to_be_bytes());
+            EdgeRow {
+                src,
+                dst,
+                lsn: 1000 + u64::from(s * 64 + d),
+                op: MemOp::Upsert(
+                    EdgeWriteRecord {
+                        properties: BTreeMap::from([("w".into(), Value::I64(i64::from(d)))]),
+                        schema_version: 1,
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            }
+        };
+        let buckets: BTreeMap<String, Vec<EdgeRow>> = ["A", "B", "C"]
+            .iter()
+            .map(|t| {
+                (
+                    t.to_string(),
+                    (0..20u32)
+                        .flat_map(|s| (0..3u32).map(move |d| edge(s, d)))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut dict = LabelDictionary::default();
+        dict.intern("L");
+        let schema = SchemaBuilder::new().build();
+        let shape = |pendings: Vec<PendingSst>| {
+            pendings
+                .iter()
+                .map(|p| {
+                    (
+                        format!("{:?}", p.descriptor.kind),
+                        p.descriptor.scope.clone(),
+                        p.descriptor.row_count,
+                        p.index_sidecars.len(),
+                        p.bloom_body.is_some(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let paths = make_paths("flush-pool-shape");
+        let serial = build_pending_ssts(
+            &paths,
+            &rows,
+            buckets.clone(),
+            &schema,
+            &dict,
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let pooled = build_pending_ssts_with(
+            &paths,
+            &rows,
+            buckets,
+            &schema,
+            &dict,
+            &[],
+            &Default::default(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(shape(serial), shape(pooled));
     }
 
     #[test]

@@ -583,6 +583,12 @@ impl PropertyStream {
 }
 
 impl EdgeSstWriter {
+    /// Name the SST `id` instead of the fresh UUIDv7 [`Self::new`] chose.
+    /// Call it before the first row: the id is bound into the body.
+    pub(crate) fn set_sst_id(&mut self, id: Uuid) {
+        self.sst_id = id;
+    }
+
     pub fn new(options: EdgeSstWriterOptions) -> Self {
         let bloom =
             BloomFilter::with_capacity(options.expected_keys.max(1), options.bits_per_key.max(1));

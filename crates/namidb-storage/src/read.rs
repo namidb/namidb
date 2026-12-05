@@ -16369,7 +16369,7 @@ impl SnapshotCell {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use namidb_core::{EdgeTypeDef, LabelDef, NamespaceId, PropertyDef, SchemaBuilder};
@@ -19889,7 +19889,7 @@ mod tests {
     /// Serialises the tests that force small node-SST row groups through
     /// `NAMIDB_NODE_SST_ROW_GROUP_ROWS`, restoring the previous value so
     /// parallel tests never observe a partial state.
-    static ROW_GROUP_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static ROW_GROUP_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // Intentional: the guard serialises env mutation across the whole
     // flush; each test drives its own single-threaded runtime.
