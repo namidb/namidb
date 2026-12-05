@@ -159,6 +159,21 @@ own uploads right away. Each sweep publishes `namidb_store_bytes{kind}` and
 `namidb_store_live_bytes` on `/v0/metrics`. `POST /v0/admin/sweep` runs a
 sweep on demand.
 
+Deletion guards, all on by default (details under "Deletion guards" in
+`docs/architecture/restore-points.md`). `POST /v0/admin/sweep` waits up to
+60 s for this engine's writer claim and otherwise answers
+`503 writer_not_claimed`. Each maintenance cycle and admin sweep first reads
+the object store's clock (an overwrite and HEAD of `<namespace>/gc/clock-probe`);
+beyond `--sweep-max-clock-skew` / `NAMIDB_SWEEP_MAX_CLOCK_SKEW` (default
+`300s`, `0s` off), or on a probe failure, it refreshes no restore point window
+and deletes nothing (`namidb_sweep_skipped_clock_skew_total`; admin sweep
+`503 clock_skew` / `clock_probe_failed`). A pass re-checks retention leases
+every `--sweep-pin-recheck-every` / `NAMIDB_SWEEP_PIN_RECHECK_EVERY` deletions
+(default `1000`). `--sweep-every-ticks` / `NAMIDB_SWEEP_EVERY_TICKS` (default
+`1`) runs the periodic sweep on the first tick and then every N ticks, cutting
+its LIST requests by N; the restore point window is still refreshed every
+tick.
+
 `--restore-point-retention` / `NAMIDB_RESTORE_POINT_RETENTION` (default `0`,
 off; e.g. `24h`, `7d`) keeps that history on purpose: every committed version
 of the last `retention` stays restorable, so `POST /v0/admin/backup` with
@@ -516,10 +531,12 @@ without string-matching the message:
 | Feature not supported | 400 | `unsupported` | `Neo.ClientError.Statement.NotSupported` | `0A000` |
 | Runtime evaluation error (division by zero, missing `$param`, type mismatch) | 400 | `eval_error` | `Neo.ClientError.Statement.ArgumentError` | `22000` |
 | Unique-constraint violation | 409 | `constraint` | `Neo.ClientError.Schema.ConstraintValidationFailed` | `23000` |
+| Relationship limit (`NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR` relationships of the type already link the pair; nothing applied) | 409 | `relationship_limit` | `Neo.ClientError.Statement.ResourceLimitExceeded` | `54000` |
 | Query timeout | 504 | `timeout` | `Neo.ClientError.Transaction.TransactionTimedOut` | `57014` |
 | Row cap / search result caps / per-query working-memory budget | 413 | `row_cap`, `search_result_limit`, `search_document_limit`, `query_memory_limit` | `Neo.ClientError.Statement.ResourceLimitExceeded` | `54000` |
 | Transient resource pressure | 503 | `search_index_cache_capacity`, `search_workspace_capacity`, `memory_pressure` | `Neo.TransientError.General.DatabaseUnavailable` | `53000` |
 | Grouped write rolled back before it became durable (the writer dropped its staged batch; not applied) | 503 | `write_rolled_back` | `Neo.TransientError.General.DatabaseUnavailable` | `53000` |
+| Write whose outcome is unknown (it may already be durable; the body also carries `"committed": "unknown"`): verify before retrying | 500 | `commit_outcome_unknown` | `Neo.DatabaseError.General.UnknownError` | `50N42` |
 | Unclassified server fault | 500 | — | `Neo.DatabaseError.General.UnknownError` | `50N42` |
 
 The same classes drive the Bolt `FAILURE` code, so official Neo4j drivers —

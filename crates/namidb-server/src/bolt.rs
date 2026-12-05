@@ -2713,6 +2713,11 @@ fn show_run_outcome(rows: Vec<Row>, fields: Vec<String>) -> RunOutcome {
 /// returning, so the client sees a retryable storage error and the retry
 /// lands on a reopened session.
 fn map_storage_err(e: namidb_storage::Error) -> BackendError {
+    // 3.6 S1: except a commit whose outcome is unknown: it may already be
+    // durable, so it must not carry the class drivers retry automatically.
+    if e.is_commit_outcome_unknown() {
+        return BackendError::Other(format!("{e}"));
+    }
     BackendError::Storage(format!("{e}"))
 }
 
@@ -2788,7 +2793,7 @@ fn map_tx_write_exec_err(
 
 /// [`map_exec_err`] over a borrowed error — group commit hands every waiter
 /// the same `Arc`'d failure, which cannot be moved out.
-fn map_exec_err_ref(e: &ExecError) -> BackendError {
+pub(crate) fn map_exec_err_ref(e: &ExecError) -> BackendError {
     // A deliberately-unsupported feature surfaces as the typed
     // `BackendError::Unsupported` (Neo.ClientError.Statement.NotSupported),
     // not a generic eval/storage bucket — so a driver can tell "not
@@ -2826,11 +2831,17 @@ fn map_exec_err_ref(e: &ExecError) -> BackendError {
             BackendError::Storage(exceeded.to_string())
         }
         ExecError::MemoryLimit(exceeded) => BackendError::ResourceLimit(exceeded.to_string()),
+        // 3.6 S1: a commit whose outcome is unknown (it may already be
+        // durable) is never the auto-retried TransientError class.
+        ExecError::Storage(err) if err.is_commit_outcome_unknown() => {
+            BackendError::Other(format!("storage: {err}"))
+        }
         ExecError::Storage(err) => match err {
             // Deterministic search result caps: same query, same outcome —
             // ClientError, not the auto-retried TransientError bucket.
             namidb_storage::Error::SearchResultLimitExceeded { .. }
-            | namidb_storage::Error::SearchDocumentLimitExceeded { .. } => {
+            | namidb_storage::Error::SearchDocumentLimitExceeded { .. }
+            | namidb_storage::Error::RelationshipLimit { .. } => {
                 BackendError::ResourceLimit(format!("storage: {err}"))
             }
             // Genuinely transient conditions (cache/workspace pressure,
@@ -4729,5 +4740,289 @@ mod tests {
             0,
             "nothing may be staged on a retired incarnation"
         );
+    }
+
+    /// Every object-store request, by kind, while `counting` is on, and how
+    /// many sequential rounds they formed: a round starts when a request
+    /// begins with none in flight. Each counted request waits a few
+    /// milliseconds so requests sent together (a `join!`) overlap.
+    #[derive(Debug)]
+    struct RoundCountingStore {
+        inner: Arc<dyn ObjectStore>,
+        counting: AtomicBool,
+        log: std::sync::Mutex<Vec<(&'static str, String)>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        rounds: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RoundCountingStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                counting: AtomicBool::new(false),
+                log: std::sync::Mutex::new(Vec::new()),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                rounds: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn start(&self) {
+            self.log.lock().unwrap().clear();
+            self.rounds.store(0, Ordering::SeqCst);
+            self.counting.store(true, Ordering::SeqCst);
+        }
+
+        /// `(requests by kind, rounds, the log)`, and stop counting.
+        fn stop(
+            &self,
+        ) -> (
+            BTreeMap<&'static str, usize>,
+            usize,
+            Vec<(&'static str, String)>,
+        ) {
+            self.counting.store(false, Ordering::SeqCst);
+            let log = self.log.lock().unwrap().clone();
+            let mut kinds = BTreeMap::new();
+            for (kind, _) in &log {
+                *kinds.entry(*kind).or_insert(0) += 1;
+            }
+            (kinds, self.rounds.load(Ordering::SeqCst), log)
+        }
+
+        fn note(&self, kind: &'static str, location: Option<&object_store::path::Path>) -> bool {
+            if !self.counting.load(Ordering::SeqCst) {
+                return false;
+            }
+            let key = location.map(|l| l.as_ref().to_string()).unwrap_or_default();
+            self.log.lock().unwrap().push((kind, key));
+            true
+        }
+
+        async fn timed<T>(
+            &self,
+            counted: bool,
+            request: impl std::future::Future<Output = T>,
+        ) -> T {
+            if !counted {
+                return request.await;
+            }
+            if self.in_flight.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.rounds.fetch_add(1, Ordering::SeqCst);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let out = request.await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            out
+        }
+    }
+
+    impl std::fmt::Display for RoundCountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RoundCountingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for RoundCountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            let counted = self.note("PUT", Some(location));
+            self.timed(counted, self.inner.put_opts(location, payload, opts))
+                .await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            let counted = self.note("PUT_MULTIPART", Some(location));
+            self.timed(counted, self.inner.put_multipart_opts(location, opts))
+                .await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let kind = if options.head { "HEAD" } else { "GET" };
+            let counted = self.note(kind, Some(location));
+            self.timed(counted, self.inner.get_opts(location, options))
+                .await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.note("LIST", prefix);
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            let counted = self.note("LIST", prefix);
+            self.timed(counted, self.inner.list_with_delimiter(prefix))
+                .await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            let counted = self.note("COPY", Some(to));
+            self.timed(counted, self.inner.copy_opts(from, to, options))
+                .await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.note("DELETE", None);
+            self.inner.delete_stream(locations)
+        }
+    }
+
+    /// 3.6.1: the object-store cost of ONE Bolt auto-commit write on a warm
+    /// writer, as a monitoring probe sends it (`MERGE … SET … RETURN` under
+    /// group commit, its bookmark taken for the closing SUCCESS and then
+    /// presented by the next read). The budget is the commit protocol and
+    /// nothing else: WAL PUT ∥ manifest body PUT, then pointer create (∥ the
+    /// previous commit's deferred advisory `current.json`, when one is owed)
+    /// — two sequential rounds, no read, no LIST. Fails if a request or a
+    /// round is added to this path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bolt_auto_commit_write_costs_two_rounds_on_a_warm_writer() {
+        let counting = RoundCountingStore::new();
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let (_, paths) = namidb_storage::parse_uri("memory://bolt-write-rounds").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let state = AppState::new(writer, None, "rounds".into())
+            .with_group_commit(std::time::Duration::from_millis(5))
+            .with_write_timeout(std::time::Duration::from_secs(10));
+        state.spawn_group_committer();
+        let backend = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+        let write = |probe: &str, n: usize| {
+            format!(
+                "MERGE (c:Probe {{probe: '{probe}'}}) SET c.nonce = 'n{n}', c.at = {n} \
+                 RETURN c.nonce AS nonce"
+            )
+        };
+        let read =
+            |probe: &str| format!("MATCH (c:Probe {{probe: '{probe}'}}) RETURN c.nonce AS nonce");
+        // The probe property is indexed up front: an unindexed MERGE filter
+        // would queue an automatic index build, whose background compaction
+        // is not this write's cost.
+        backend
+            .run(
+                "CREATE INDEX probe_key IF NOT EXISTS FOR (c:Probe) ON (c.probe)",
+                Params::new(),
+            )
+            .await
+            .unwrap();
+        state.compaction_scheduler.wait_idle().await;
+        // Warm: both probe nodes exist, are flushed to an SST (as a periodic
+        // flush leaves them), and have been written and read since.
+        for n in 0..3 {
+            for probe in ["h", "b"] {
+                backend.run(&write(probe, n), Params::new()).await.unwrap();
+            }
+        }
+        {
+            let mut w = state.writer.lock().await;
+            let schema = w.snapshot().manifest().manifest.schema.clone();
+            w.flush(schema).await.unwrap();
+            state.snapshot.store(w.owned_snapshot());
+        }
+        state.compaction_scheduler.wait_idle().await;
+        for n in 3..6 {
+            for probe in ["h", "b"] {
+                backend.run(&write(probe, n), Params::new()).await.unwrap();
+                backend.run(&read(probe), Params::new()).await.unwrap();
+            }
+        }
+
+        let mut n = 6;
+        // (a) after another commit: this write carries that commit's
+        // deferred advisory; (b) after the advisory was published (a flush
+        // tick does that): only the three commit PUTs.
+        for (case, owed) in [("after a commit", true), ("advisory published", false)] {
+            backend.run(&write("h", n), Params::new()).await.unwrap();
+            n += 1;
+            if !owed {
+                let w = state.writer.lock().await;
+                w.manifest_store().publish_pending_advisory().await.unwrap();
+            }
+            state.compaction_scheduler.wait_idle().await;
+            let before = state.snapshot.manifest_version();
+            counting.start();
+            let outcome = backend.run(&write("b", n), Params::new()).await.unwrap();
+            let bookmark = backend.auto_commit_bookmark(None).await.unwrap();
+            let parsed = namidb_bolt::Bookmark::parse(&bookmark).unwrap();
+            backend
+                .await_version(None, std::slice::from_ref(&parsed))
+                .await
+                .unwrap();
+            let (kinds, rounds, log) = counting.stop();
+            n += 1;
+            assert_ne!(outcome.statement_type, StatementType::Read);
+            assert!(
+                matches!(outcome.rows[0].get("nonce"), Some(namidb_query::RuntimeValue::String(s)) if *s == format!("n{}", n - 1)),
+                "{case}: the write answered {:?}",
+                outcome.rows
+            );
+            // The bookmark denotes the durable commit, and a read made with
+            // it sees the write.
+            assert!(
+                parsed.version > before,
+                "{case}: bookmark {bookmark} not past v{before}"
+            );
+            assert!(state.snapshot.manifest_version() >= parsed.version);
+            let seen = backend.run(&read("b"), Params::new()).await.unwrap();
+            assert!(
+                matches!(seen.rows[0].get("nonce"), Some(namidb_query::RuntimeValue::String(s)) if *s == format!("n{}", n - 1)),
+                "{case}: read after the bookmark saw {:?}",
+                seen.rows
+            );
+            let puts = kinds.get("PUT").copied().unwrap_or(0);
+            let others: usize = kinds
+                .iter()
+                .filter(|(kind, _)| **kind != "PUT")
+                .map(|(_, count)| count)
+                .sum();
+            let budget = if owed { 4 } else { 3 };
+            assert_eq!(
+                others, 0,
+                "{case}: no read, LIST or delete on the write path: {log:?}"
+            );
+            assert!(puts <= budget, "{case}: {puts} PUTs > {budget}: {log:?}");
+            assert!(
+                rounds <= 2,
+                "{case}: {rounds} sequential rounds > 2: {log:?}"
+            );
+            for (_, key) in &log {
+                assert!(
+                    key.contains("/wal/") || key.contains("/manifest/"),
+                    "{case}: unexpected object {key}: {log:?}"
+                );
+            }
+        }
     }
 }

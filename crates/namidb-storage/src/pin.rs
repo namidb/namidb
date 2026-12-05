@@ -185,6 +185,17 @@ impl RetentionPin {
     /// The lease stored at `path`, or `None` when it is absent, undecodable
     /// or expired. Read-only.
     pub async fn read_live_lease(store: &dyn ObjectStore, path: &Path) -> Result<Option<PinLease>> {
+        Self::read_live_lease_at(store, path, unix_now()).await
+    }
+
+    /// [`Self::read_live_lease`] judged at `now_unix` (the object store's
+    /// time from a clock probe, so a fast host clock cannot void a running
+    /// build's lease).
+    pub async fn read_live_lease_at(
+        store: &dyn ObjectStore,
+        path: &Path,
+        now_unix: i64,
+    ) -> Result<Option<PinLease>> {
         let body = match store.get(path).await {
             Ok(result) => result.bytes().await.map_err(Error::ObjectStore)?,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
@@ -192,7 +203,7 @@ impl RetentionPin {
         };
         Ok(serde_json::from_slice::<PinLease>(&body)
             .ok()
-            .filter(|lease| lease.expires_at_unix >= unix_now()))
+            .filter(|lease| lease.expires_at_unix >= now_unix))
     }
 
     pub fn version(&self) -> u64 {

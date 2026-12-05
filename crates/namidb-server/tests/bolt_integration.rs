@@ -2087,6 +2087,18 @@ async fn bolt_neo4j_type_introspection_and_counters() {
         .iter()
         .any(|r| r.get("label") == Some(&Value::String("Person".into()))));
 
+    // db.propertyKeys(): the same answer as the Cypher procedure (3.6.1),
+    // every node property key, declared or not.
+    let (fields, rows) = pull_all(&mut stream, "CALL db.propertyKeys()").await;
+    assert_eq!(fields, vec!["propertyKey".to_string()]);
+    for key in ["name", "age"] {
+        assert!(
+            rows.iter()
+                .any(|r| r.get("propertyKey") == Some(&Value::String(key.into()))),
+            "db.propertyKeys() lacks `{key}`: {rows:?}"
+        );
+    }
+
     // apoc.meta.nodeTypeProperties(): APOC shape, propertyTypes is a list.
     let (fields, rows) = pull_all(&mut stream, "CALL apoc.meta.nodeTypeProperties()").await;
     assert!(fields.iter().any(|f| f == "nodeLabels"));

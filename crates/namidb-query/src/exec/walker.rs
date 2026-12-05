@@ -4523,34 +4523,43 @@ async fn bidirectional_first_path(
         let interior: Vec<NodeId> = nodes[1..nodes.len() - 1].to_vec();
         let mut hydrated: HashMap<NodeId, namidb_storage::NodeView> = HashMap::new();
         let mut newly_dead = Vec::new();
-        if !interior.is_empty() {
-            if materialise_trail {
-                // One batched read through the shared node tier rather than
-                // one uncached point read per node.
-                let views = snapshot.batch_lookup_nodes("", &interior).await?;
-                for (id, view) in interior.iter().zip(views) {
-                    match view {
-                        Some(view) => {
-                            hydrated.insert(*id, view);
-                        }
-                        None => newly_dead.push(*id),
+        if materialise_trail {
+            // One batched read through the shared node tier rather than
+            // one uncached point read per node. 3.6.1: the bound target is
+            // read whole with it, as the unidirectional search reads every
+            // node it reaches: the row's value of a target bound by an
+            // earlier MATCH carries only the properties that statement
+            // reads elsewhere (projection pushdown keeps the source whole
+            // for `nodes(p)`, not the target), so `nodes(p)` ended on a node
+            // without its properties.
+            let mut wanted = interior.clone();
+            wanted.push(dst);
+            let views = snapshot.batch_lookup_nodes("", &wanted).await?;
+            for (id, view) in wanted.iter().zip(views) {
+                match view {
+                    Some(view) => {
+                        hydrated.insert(*id, view);
                     }
+                    // A bound target that reads as absent keeps its row
+                    // value; only the interior proves liveness here.
+                    None if *id == dst => {}
+                    None => newly_dead.push(*id),
                 }
-            } else {
-                match prepare_expand_targets(snapshot, &[], &interior, true, false, false).await? {
-                    ExpandTargets::Membership(live) => {
-                        newly_dead.extend(
-                            interior
-                                .iter()
-                                .copied()
-                                .filter(|id| !live.get(id).copied().unwrap_or(false)),
-                        );
-                    }
-                    _ => {
-                        return Err(ExecError::Runtime(
-                            "shortest path existence proof returned materialised views".into(),
-                        ))
-                    }
+            }
+        } else if !interior.is_empty() {
+            match prepare_expand_targets(snapshot, &[], &interior, true, false, false).await? {
+                ExpandTargets::Membership(live) => {
+                    newly_dead.extend(
+                        interior
+                            .iter()
+                            .copied()
+                            .filter(|id| !live.get(id).copied().unwrap_or(false)),
+                    );
+                }
+                _ => {
+                    return Err(ExecError::Runtime(
+                        "shortest path existence proof returned materialised views".into(),
+                    ))
                 }
             }
         }
@@ -4573,7 +4582,10 @@ async fn bidirectional_first_path(
             let value = if *node == src {
                 src_value.clone()
             } else if *node == dst {
-                dst_value.clone().map(|nv| RuntimeValue::Node(Box::new(nv)))
+                match hydrated.remove(node) {
+                    Some(view) => Some(RuntimeValue::Node(Box::new(NodeValue::from(view)))),
+                    None => dst_value.clone().map(|nv| RuntimeValue::Node(Box::new(nv))),
+                }
             } else {
                 hydrated
                     .remove(node)
@@ -5549,6 +5561,7 @@ async fn db_schema_procedure(
             vec!["propertyKey"],
             snapshot
                 .observed_property_keys()
+                .await
                 .map_err(ExecError::from)?
                 .into_iter()
                 .map(|k| vec![RuntimeValue::String(k)])

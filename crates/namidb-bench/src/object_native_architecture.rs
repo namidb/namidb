@@ -816,6 +816,7 @@ fn build_vector_segments(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
     let base_segment = SearchSegmentRef {
         sst_id: base_id,

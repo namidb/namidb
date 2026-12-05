@@ -186,7 +186,7 @@ async fn aged(store: &Arc<dyn ObjectStore>, ns: &NamespacePaths, versions: u64) 
         .unwrap();
     // Later versions carry the same SSTs and WAL closure: only the family
     // grows, which is what made the claim slower with age.
-    let mut manifest = loaded.manifest.clone();
+    let mut manifest = (*loaded.manifest).clone();
     let mut pointer = loaded.pointer.clone();
     for _ in 0..versions {
         manifest = manifest.next_version(manifest.writer_id);

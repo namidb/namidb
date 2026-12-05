@@ -207,6 +207,43 @@ struct Cli {
     )]
     sweep_delete: bool,
 
+    /// Largest difference between this host's clock and the object store's
+    /// clock at which maintenance still refreshes the restore point window
+    /// and deletes. Each maintenance cycle and each admin sweep overwrites
+    /// and HEADs `<namespace>/gc/clock-probe` first; when the clocks differ
+    /// by more, or the probe fails, the cycle refreshes nothing and deletes
+    /// nothing (admin sweep: 503 `clock_skew` / `clock_probe_failed`), and
+    /// otherwise every cutoff is computed from the earlier of the store's
+    /// time and this host's time. `0s` turns
+    /// the probe off.
+    #[arg(
+        long,
+        env = "NAMIDB_SWEEP_MAX_CLOCK_SKEW",
+        default_value = "300s",
+        value_parser = humantime::parse_duration,
+    )]
+    sweep_max_clock_skew: Duration,
+
+    /// Sweep on the first maintenance tick after a namespace opens and then
+    /// every this many ticks (`--compaction-interval` each). The restore
+    /// point window lease is still refreshed every tick. `1` sweeps every
+    /// tick; a larger value cuts the sweep's LIST requests by that factor
+    /// and delays reclaim by at most that many intervals.
+    #[arg(
+        long,
+        env = "NAMIDB_SWEEP_EVERY_TICKS",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    sweep_every_ticks: u32,
+
+    /// Re-check the retention pin leases every this many deletions of a
+    /// sweep pass and stop the pass when a backup, clone or point-in-time
+    /// copy took a lease below its horizon meanwhile. `0` keeps only the
+    /// re-check before the first deletion.
+    #[arg(long, env = "NAMIDB_SWEEP_PIN_RECHECK_EVERY", default_value_t = 1000)]
+    sweep_pin_recheck_every: usize,
+
     /// How long every committed version of the namespace stays restorable
     /// for a point-in-time backup (`as_of` on `POST /v0/admin/backup`, listed
     /// by `GET /v0/admin/restore-points`), e.g. `24h` or `7d`. The sweep keeps
@@ -528,6 +565,47 @@ fn mimalloc_reclaim() {
     unsafe { libmimalloc_sys::mi_collect(true) }
 }
 
+/// Raise the soft open-file limit to the hard limit, as the hard limit
+/// allows without privileges. Container runtimes commonly start processes
+/// with a soft limit of 1024, which the on-disk range cache alone (one open
+/// file per block) can exhaust, starving connections and object reads of
+/// descriptors. `NAMIDB_RAISE_NOFILE=0` keeps the inherited soft limit.
+fn raise_open_file_limit() {
+    if matches!(
+        std::env::var("NAMIDB_RAISE_NOFILE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "off")
+    ) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit only read and write the struct passed.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0
+                || limit.rlim_cur >= limit.rlim_max
+            {
+                return;
+            }
+            let soft = limit.rlim_cur;
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                tracing::info!(
+                    soft_before = soft,
+                    soft = limit.rlim_cur,
+                    "raised the open-file limit to its hard limit"
+                );
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     namidb_server::memory::set_allocator_reclaim(mimalloc_reclaim);
     tracing_subscriber::fmt()
@@ -539,8 +617,14 @@ fn main() -> anyhow::Result<()> {
     // Before anything can panic: with `panic = "abort"` a panic on any thread
     // ends the process, and this records why (see `NAMIDB_PANIC_LOG`).
     namidb_server::panic_log::install_from_env();
+    raise_open_file_limit();
 
     let cli = Cli::parse();
+    namidb_server::configure_sweep_guards(namidb_server::SweepGuards {
+        max_clock_skew: cli.sweep_max_clock_skew,
+        every_ticks: cli.sweep_every_ticks,
+        pin_recheck_every: cli.sweep_pin_recheck_every,
+    });
     // 3.6 c-replica
     {
         let mut settings = namidb_server::replica::ReplicaSettings::from_env();

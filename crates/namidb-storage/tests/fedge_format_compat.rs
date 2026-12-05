@@ -48,7 +48,7 @@ async fn unused_features_write_the_old_format_and_used_ones_gate_it() {
     w.commit_batch().await.unwrap();
     let schema = w.snapshot().manifest().manifest.schema.clone();
     w.flush(schema).await.unwrap();
-    let manifest = w.snapshot().manifest().manifest.clone();
+    let manifest = (*w.snapshot().manifest().manifest).clone();
     let format = manifest.storage_format.clone().unwrap();
     assert_eq!(
         (

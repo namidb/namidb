@@ -72,7 +72,9 @@ pub async fn try_introspect(
     } else if norm.starts_with("call db.relationshiptypes(") {
         db_relationship_types(snap)
     } else if norm.starts_with("call db.propertykeys(") {
-        db_property_keys(snap).await
+        // An error here is a read failure (a property page catalog of an
+        // SST without a key set), not an empty schema: report it.
+        return Some(db_property_keys(snap).await);
     } else if norm.starts_with("call apoc.meta.nodetypeproperties(") {
         apoc_node_type_properties(snap).await
     } else if norm.starts_with("call apoc.meta.reltypeproperties(") {
@@ -253,18 +255,24 @@ fn db_relationship_types(snap: &Snapshot<'_>) -> RunOutcome {
     read_outcome(vec!["relationshipType".to_string()], rows)
 }
 
-/// `CALL db.propertyKeys()` — distinct property keys across all labels.
-async fn db_property_keys(snap: &Snapshot<'_>) -> RunOutcome {
-    let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for label in snap.listed_label_names() {
-        let (_count, props) = sample_label(snap, &label).await;
-        keys.extend(props.into_keys());
-    }
+/// `CALL db.propertyKeys()` — distinct property keys, the same answer the
+/// Cypher procedure gives (3.6.1: from the manifest key sets and the
+/// memtable, instead of a full scan of every label that only looked at the
+/// first sampled rows).
+///
+/// A failed read is returned as a (transient) storage error, like the Cypher
+/// procedure does, instead of an empty list a client would show as "no
+/// properties".
+async fn db_property_keys(snap: &Snapshot<'_>) -> Result<RunOutcome, BackendError> {
+    let keys = snap.observed_property_keys().await.map_err(|e| {
+        warn!(error = %e, "introspect: observed_property_keys failed");
+        BackendError::Storage(format!("db.propertyKeys(): {e}"))
+    })?;
     let rows = keys
         .into_iter()
         .map(|k| Row::new().with("propertyKey", RuntimeValue::String(k)))
         .collect();
-    read_outcome(vec!["propertyKey".to_string()], rows)
+    Ok(read_outcome(vec!["propertyKey".to_string()], rows))
 }
 
 /// `CALL dbms.components()` — product name, version, edition. Drivers

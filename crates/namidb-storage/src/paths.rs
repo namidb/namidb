@@ -125,6 +125,20 @@ impl NamespacePaths {
     pub fn build_chunk(&self, job_id: &str, name: &str) -> Path {
         self.join(&["build", job_id, name])
     }
+    /// Root of the garbage collector's own bookkeeping (`gc/`): the clock
+    /// probe ([`Self::clock_probe`]). Outside `sst/`, `wal/`, `manifest/` and
+    /// `build/`, so no sweep (of this release or an older one) lists or
+    /// deletes it, and a backup, which copies a manifest closure, never
+    /// copies it.
+    pub fn gc_dir(&self) -> Path {
+        self.join(&["gc"])
+    }
+    /// The object the writer overwrites and HEADs at the start of each
+    /// maintenance cycle to read the object store's clock
+    /// ([`crate::clock_probe`]).
+    pub fn clock_probe(&self) -> Path {
+        self.join(&["gc", "clock-probe"])
+    }
     pub fn wal_dir(&self) -> Path {
         self.join(&["wal"])
     }

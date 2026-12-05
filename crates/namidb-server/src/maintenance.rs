@@ -334,16 +334,25 @@ pub(crate) enum CompactionPass {
 /// between two ticks. A failed refresh leaves the previous lease in force
 /// (it is still unexpired), so the sweep that follows stays safe; it is
 /// logged and retried on the next tick.
+///
+/// `now` is the cycle's cutoff time ([`StoreClock::now`]: the earlier of
+/// the object store's time and the host's): the floor's
+/// cutoff (`now - retention`) and the held lease's expiry are judged
+/// against it, so a host clock that runs fast cannot advance the floor
+/// (which never moves back) past history the window still promises.
 pub(crate) async fn keep_restore_point_window(
     manifest_store: &namidb_storage::ManifestStore,
     retention: std::time::Duration,
     interval: std::time::Duration,
     namespace: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) {
     let margin = interval
         .saturating_mul(2)
         .max(namidb_storage::DEFAULT_PIN_TTL);
-    match namidb_storage::refresh_restore_point_lease(manifest_store, retention, margin).await {
+    match namidb_storage::refresh_restore_point_lease_at(manifest_store, retention, margin, now)
+        .await
+    {
         Ok(Some(lease)) => tracing::debug!(
             namespace,
             floor = lease.floor.version,
@@ -355,13 +364,104 @@ pub(crate) async fn keep_restore_point_window(
     }
 }
 
+/// The engine's deletion guards (see `--sweep-max-clock-skew`,
+/// `--sweep-every-ticks`, `--sweep-pin-recheck-every`). They only ever make
+/// deletion rarer, so they are on by default. Process-wide: the binary sets
+/// them once with [`configure_sweep_guards`] before it serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepGuards {
+    /// Largest store-minus-local clock difference at which a maintenance
+    /// cycle (or an admin sweep) still refreshes the restore point window
+    /// and deletes; beyond it, or when the probe fails, it does neither.
+    /// Zero turns the probe off (3.6.0 behaviour: local time).
+    pub max_clock_skew: std::time::Duration,
+    /// The periodic sweep runs on the first maintenance tick after open and
+    /// then every this many ticks; the window lease is still refreshed every
+    /// tick. `1` sweeps every tick (3.6.0 behaviour).
+    pub every_ticks: u32,
+    /// Re-check the retention pin leases every this many deletions within a
+    /// pass, and stop the pass when one landed below its horizon. `0` keeps
+    /// only the re-check before the first deletion (3.6.0 behaviour).
+    pub pin_recheck_every: usize,
+}
+
+impl Default for SweepGuards {
+    fn default() -> Self {
+        Self {
+            max_clock_skew: namidb_storage::DEFAULT_MAX_CLOCK_SKEW,
+            every_ticks: 1,
+            pin_recheck_every: namidb_storage::DEFAULT_PIN_RECHECK_EVERY,
+        }
+    }
+}
+
+static SWEEP_GUARDS: std::sync::OnceLock<SweepGuards> = std::sync::OnceLock::new();
+
+/// Set the process's [`SweepGuards`] (the first call wins). Unset, every
+/// namespace runs with [`SweepGuards::default`].
+pub fn configure_sweep_guards(guards: SweepGuards) {
+    let guards = SweepGuards {
+        every_ticks: guards.every_ticks.max(1),
+        ..guards
+    };
+    if SWEEP_GUARDS.set(guards).is_err() {
+        warn!("sweep guards were already configured; keeping the first setting");
+    }
+}
+
+/// The process's [`SweepGuards`].
+pub(crate) fn sweep_guards() -> SweepGuards {
+    SWEEP_GUARDS.get().copied().unwrap_or_default()
+}
+
+/// This process's clock as the deletion guards read it. A plain function so
+/// a test can run the host clock fast or slow.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalClock(pub(crate) fn() -> chrono::DateTime<chrono::Utc>);
+
+impl LocalClock {
+    pub(crate) fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        (self.0)()
+    }
+}
+
+impl Default for LocalClock {
+    fn default() -> Self {
+        Self(chrono::Utc::now)
+    }
+}
+
+impl std::fmt::Debug for LocalClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalClock")
+    }
+}
+
+impl PartialEq for LocalClock {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for LocalClock {}
+
 /// The sweep settings a server runs with (see `Config::sweep_min_age`,
-/// `Config::sweep_superseded_min_age`, `Config::sweep_delete`).
+/// `Config::sweep_superseded_min_age`, `Config::sweep_delete`), the
+/// restore point window the sweep refreshes first, and the deletion guards
+/// ([`SweepGuards`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SweepSettings {
     pub(crate) min_age: std::time::Duration,
     pub(crate) superseded_min_age: std::time::Duration,
     pub(crate) delete: bool,
+    /// The restore point window (`Config::restore_point_retention`); zero
+    /// when it is off.
+    pub(crate) restore_point_retention: std::time::Duration,
+    /// The maintenance interval, which sizes the window lease's renewal
+    /// margin (`Config::compaction_interval`).
+    pub(crate) interval: std::time::Duration,
+    pub(crate) guards: SweepGuards,
+    pub(crate) clock: LocalClock,
 }
 
 impl Default for SweepSettings {
@@ -371,6 +471,10 @@ impl Default for SweepSettings {
             min_age: std::time::Duration::from_secs(24 * 3600),
             superseded_min_age: namidb_storage::DEFAULT_SUPERSEDED_MIN_AGE,
             delete: true,
+            restore_point_retention: std::time::Duration::ZERO,
+            interval: std::time::Duration::ZERO,
+            guards: sweep_guards(),
+            clock: LocalClock::default(),
         }
     }
 }
@@ -386,8 +490,227 @@ impl SweepSettings {
             max_level: 1,
             delete: self.delete,
             exact_window: false,
+            // Set from the clock probe by `guarded_cycle`.
+            now: None,
+            pin_recheck_every: self.guards.pin_recheck_every,
         }
     }
+
+    /// Whether the periodic loop sweeps on its `tick`-th tick (1-based):
+    /// on the first one after open, then every `every_ticks`.
+    pub(crate) fn sweep_due(&self, tick: u64) -> bool {
+        let every = u64::from(self.guards.every_ticks.max(1));
+        tick == 1 || tick.is_multiple_of(every)
+    }
+}
+
+/// The object store's clock for one maintenance cycle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StoreClock {
+    /// The probe is off (`--sweep-max-clock-skew 0`): local time.
+    Unchecked,
+    /// Probed, and within the allowed skew.
+    Checked(namidb_storage::ClockProbe),
+}
+
+impl StoreClock {
+    /// The instant this cycle judges ages, lease expiry and the window floor
+    /// against: the earlier of the store's time and this host's time. Every
+    /// cutoff then lands no later than either clock puts it, so a sweep never
+    /// deletes anything the 3.6.0 rule (host time) would keep, nor anything
+    /// the store's own time would keep: within the allowed skew a host clock
+    /// that runs slow keeps the 3.6.0 cutoffs, and one that runs fast is
+    /// pulled back to the store's time.
+    pub(crate) fn now(&self, clock: LocalClock) -> chrono::DateTime<chrono::Utc> {
+        let local = clock.now();
+        match self {
+            Self::Unchecked => local,
+            Self::Checked(probe) => probe.store_now_at(local).min(local),
+        }
+    }
+
+    fn skew_secs(&self) -> Option<i64> {
+        match self {
+            Self::Unchecked => None,
+            Self::Checked(probe) => Some(probe.skew_secs()),
+        }
+    }
+}
+
+/// Why a maintenance cycle refreshed nothing and deleted nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClockRefusal {
+    /// The host and the store disagree by more than the allowed skew.
+    Skewed { skew_secs: i64, max_secs: u64 },
+    /// The probe's PUT or HEAD failed.
+    ProbeFailed(String),
+}
+
+impl ClockRefusal {
+    /// The admin sweep's 503 body.
+    pub(crate) fn body(&self) -> serde_json::Value {
+        match self {
+            Self::Skewed {
+                skew_secs,
+                max_secs,
+            } => serde_json::json!({
+                "error": "clock_skew",
+                "skew_secs": skew_secs,
+                "max_skew_secs": max_secs,
+            }),
+            Self::ProbeFailed(detail) => serde_json::json!({
+                "error": "clock_probe_failed",
+                "detail": detail,
+            }),
+        }
+    }
+}
+
+/// G2: read the object store's clock before anything this cycle refreshes
+/// or deletes ([`namidb_storage::clock_probe`]). `Err` means the cycle must
+/// neither refresh the window nor sweep (nor delete an expired lease, which
+/// the sweep does first).
+pub(crate) async fn check_store_clock(
+    manifest_store: &namidb_storage::ManifestStore,
+    settings: &SweepSettings,
+    namespace: &str,
+    metrics: &Metrics,
+) -> Result<StoreClock, ClockRefusal> {
+    let max = settings.guards.max_clock_skew;
+    if max.is_zero() {
+        return Ok(StoreClock::Unchecked);
+    }
+    let clock = settings.clock;
+    match namidb_storage::probe_store_clock(
+        manifest_store.store().as_ref(),
+        manifest_store.paths(),
+        || clock.now(),
+    )
+    .await
+    {
+        Ok(probe) => {
+            metrics.observe_clock_skew(probe.skew_secs());
+            if probe.within(max) {
+                Ok(StoreClock::Checked(probe))
+            } else {
+                metrics.count_sweep_skip(crate::metrics::SweepSkip::ClockSkew);
+                warn!(
+                    namespace,
+                    skew_secs = probe.skew_secs(),
+                    max_skew_secs = max.as_secs(),
+                    "host clock disagrees with the object store; no window refresh and no sweep this cycle"
+                );
+                Err(ClockRefusal::Skewed {
+                    skew_secs: probe.skew_secs(),
+                    max_secs: max.as_secs(),
+                })
+            }
+        }
+        Err(e) => {
+            metrics.count_sweep_skip(crate::metrics::SweepSkip::ProbeFailed);
+            warn!(
+                namespace,
+                error = %e,
+                "object store clock probe failed; no window refresh and no sweep this cycle"
+            );
+            Err(ClockRefusal::ProbeFailed(e.to_string()))
+        }
+    }
+}
+
+/// What [`guarded_cycle`] did.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one per cycle, matched once
+pub(crate) enum GuardedCycle {
+    /// Nothing was due: no window, no sweep.
+    Idle,
+    /// The clock check refused the cycle: nothing refreshed, nothing deleted.
+    Refused(ClockRefusal),
+    /// The window was refreshed (when on); no sweep was asked for.
+    Refreshed,
+    /// The window was refreshed (when on) and the sweep ran.
+    Swept(namidb_storage::Result<JanitorReport>),
+}
+
+/// One maintenance cycle behind the deletion guards: probe the store's
+/// clock (G2), refresh the restore point window at the cycle's cutoff time
+/// ([`StoreClock::now`]), then, when `sweep` is given, run the sweep at that
+/// time with the pin
+/// re-check between deletions (G4). The caller holds the scheduler's sweep
+/// guard, with or without `sweep`: the guard also serialises the window
+/// refreshes of the periodic loop and of an admin sweep. Two refreshes that
+/// read the same held lease could otherwise land out of order and write a
+/// floor back below the one a running sweep reclaimed under, and a floor
+/// whose body is gone restarts the window at the current version.
+///
+/// The window is refreshed before the sweep reads the pins, so the sweep
+/// keeps exactly the configured history.
+pub(crate) async fn guarded_cycle(
+    manifest_store: &namidb_storage::ManifestStore,
+    settings: &SweepSettings,
+    sweep: Option<SweepOptions>,
+    namespace: &str,
+    metrics: &Metrics,
+) -> GuardedCycle {
+    let retention = settings.restore_point_retention;
+    if sweep.is_none() && retention.is_zero() {
+        return GuardedCycle::Idle;
+    }
+    let clock = match check_store_clock(manifest_store, settings, namespace, metrics).await {
+        Ok(clock) => clock,
+        Err(refusal) => return GuardedCycle::Refused(refusal),
+    };
+    if !retention.is_zero() {
+        keep_restore_point_window(
+            manifest_store,
+            retention,
+            settings.interval,
+            namespace,
+            clock.now(settings.clock),
+        )
+        .await;
+    }
+    let Some(options) = sweep else {
+        return GuardedCycle::Refreshed;
+    };
+    let options = SweepOptions {
+        now: Some(clock.now(settings.clock)),
+        ..options
+    };
+    let result = run_sweep(manifest_store, options, namespace, metrics)
+        .await
+        .map(|mut report| {
+            report.clock_skew_secs = clock.skew_secs();
+            if report.aborted_by_pin {
+                metrics.count_sweep_pin_abort();
+            }
+            report
+        });
+    GuardedCycle::Swept(result)
+}
+
+/// Open (or release, when retention is off) the restore point window when a
+/// namespace's maintenance starts. Releasing needs no clock; opening or
+/// advancing it waits for a clock probe within the allowed skew, like every
+/// later refresh. The caller holds the sweep guard ([`guarded_cycle`]).
+pub(crate) async fn open_restore_point_window(
+    manifest_store: &namidb_storage::ManifestStore,
+    settings: &SweepSettings,
+    namespace: &str,
+    metrics: &Metrics,
+) {
+    if settings.restore_point_retention.is_zero() {
+        keep_restore_point_window(
+            manifest_store,
+            std::time::Duration::ZERO,
+            settings.interval,
+            namespace,
+            settings.clock.now(),
+        )
+        .await;
+        return;
+    }
+    let _ = guarded_cycle(manifest_store, settings, None, namespace, metrics).await;
 }
 
 /// Run one orphan sweep for a namespace, log it, and publish the store
@@ -2949,5 +3272,52 @@ mod tests {
                 "{path} is referenced by the current manifest"
             );
         }
+    }
+
+    /// G2: within the allowed skew the cycle judges every cutoff at the
+    /// earlier of the two clocks, so the guard never deletes anything that
+    /// either the host clock (3.6.0) or the store's clock would keep.
+    #[test]
+    fn the_cycle_judges_cutoffs_at_the_earlier_clock() {
+        fn local() -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+        }
+        let clock = LocalClock(local);
+        let probe = |store_offset_secs: i64| {
+            StoreClock::Checked(namidb_storage::ClockProbe::from_instants(
+                local() + chrono::Duration::seconds(store_offset_secs),
+                local(),
+                local(),
+            ))
+        };
+        // Store ahead (host slow): the host's time, as 3.6.0 judged.
+        assert_eq!(probe(120).now(clock), local());
+        // Store behind (host fast): the store's time.
+        assert_eq!(
+            probe(-120).now(clock),
+            local() - chrono::Duration::seconds(119)
+        );
+        // In step, and with the probe off: the host's time.
+        assert_eq!(probe(0).now(clock), local());
+        assert_eq!(StoreClock::Unchecked.now(clock), local());
+    }
+
+    /// G6: the sweep runs on the first tick and then on every Nth; 1 (the
+    /// default) and 0 (treated as 1) sweep every tick.
+    #[test]
+    fn the_sweep_is_due_on_the_first_tick_and_every_nth() {
+        let due = |every: u32| -> Vec<u64> {
+            let settings = SweepSettings {
+                guards: SweepGuards {
+                    every_ticks: every,
+                    ..SweepGuards::default()
+                },
+                ..SweepSettings::default()
+            };
+            (1..=25).filter(|&t| settings.sweep_due(t)).collect()
+        };
+        assert_eq!(due(1), (1..=25).collect::<Vec<_>>());
+        assert_eq!(due(0), (1..=25).collect::<Vec<_>>());
+        assert_eq!(due(12), vec![1, 12, 24]);
     }
 }

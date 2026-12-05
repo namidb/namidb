@@ -121,6 +121,35 @@ pub const DEFAULT_RANGE_CACHE_PAGE_BYTES: usize = 256 * 1024;
 /// Default Foyer block size. A block is the disk eviction unit and bounds the
 /// largest serialized entry.
 pub const DEFAULT_NVME_CACHE_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+/// Most block files a device gets from the default block size. Foyer keeps
+/// one open file per block for the life of the process, so a 4 TiB device of
+/// 16 MiB blocks would hold 262,144 descriptors; larger devices get larger
+/// blocks instead ([`default_nvme_block_bytes`]).
+pub const DEFAULT_NVME_CACHE_MAX_BLOCK_FILES: usize = 8192;
+/// Largest default block size.
+const MAX_DEFAULT_NVME_CACHE_BLOCK_BYTES: usize = 1024 * 1024 * 1024;
+/// Default concurrency of the device recovery scan at open
+/// (`NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY`). Recovery reads one blob index
+/// per flushed write buffer; 3.5.4 to 3.6.0 read four at a time.
+pub const DEFAULT_NVME_CACHE_RECOVER_CONCURRENCY: usize = 32;
+/// Share of the process's open-file limit the block files may hold.
+const BLOCK_FILE_SHARE_OF_FD_LIMIT: usize = 2;
+/// Marker recording the block size a cache directory was laid out with.
+const GEOMETRY_FILE: &str = ".namidb-range-cache-geometry";
+
+/// Default block size for a device of `capacity_bytes`: 16 MiB, doubled
+/// (up to 1 GiB) until the device has at most
+/// [`DEFAULT_NVME_CACHE_MAX_BLOCK_FILES`] blocks. Every device up to 128 GiB
+/// keeps the 3.6.0 block size and therefore its existing contents.
+pub fn default_nvme_block_bytes(capacity_bytes: usize) -> usize {
+    let mut block = DEFAULT_NVME_CACHE_BLOCK_BYTES;
+    while capacity_bytes / block > DEFAULT_NVME_CACHE_MAX_BLOCK_FILES
+        && block < MAX_DEFAULT_NVME_CACHE_BLOCK_BYTES
+    {
+        block *= 2;
+    }
+    block
+}
 
 /// Smallest entry a hybrid cache writes to its device. Smaller entries (index
 /// pages, re-rank rows) are cached in its memory tier only; the persistent
@@ -215,6 +244,19 @@ pub struct DeviceTierOptions {
     /// entry larger than one write buffer holds, which the device dropped
     /// (`NAMIDB_NVME_CACHE_SIZING=v354` restores the 3.5.4 sizing).
     pub sized_buffers: bool,
+    /// Blob indexes the recovery scan reads at once when the device opens
+    /// (`NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY`, default
+    /// [`DEFAULT_NVME_CACHE_RECOVER_CONCURRENCY`]; 4 before 3.6.1).
+    pub recover_concurrency: usize,
+    /// Reserve the device's disk space when it opens
+    /// (`NAMIDB_NVME_CACHE_PREALLOCATE`, default on). Foyer creates sparse
+    /// block files, so a filesystem that fills up fails device writes with
+    /// `ENOSPC`, and Foyer 0.22 aborts the process on the second block
+    /// write after one fails (`BlockManager::on_writing_finish` asserts a
+    /// block it already made evictable). Reserved files never fail a write
+    /// for space; a device that does not fit is lowered to the space there
+    /// is, or served from RAM.
+    pub preallocate: bool,
 }
 
 impl Default for DeviceTierOptions {
@@ -224,6 +266,8 @@ impl Default for DeviceTierOptions {
             memory_first_hits: true,
             span_disk_only: true,
             sized_buffers: true,
+            recover_concurrency: DEFAULT_NVME_CACHE_RECOVER_CONCURRENCY,
+            preallocate: true,
         }
     }
 }
@@ -236,6 +280,8 @@ impl DeviceTierOptions {
             memory_first_hits: false,
             span_disk_only: false,
             sized_buffers: false,
+            recover_concurrency: 4,
+            preallocate: false,
         }
     }
 
@@ -256,6 +302,12 @@ impl DeviceTierOptions {
         }
         if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_SPAN_DISK_ONLY")? {
             options.span_disk_only = value;
+        }
+        if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_PREALLOCATE")? {
+            options.preallocate = value;
+        }
+        if let Some(value) = optional_usize_env("NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY")? {
+            options.recover_concurrency = value.clamp(1, 1024);
         }
         if let Some(raw) = optional_nonempty_env("NAMIDB_NVME_CACHE_SIZING")? {
             options.sized_buffers = match raw.to_ascii_lowercase().as_str() {
@@ -483,6 +535,11 @@ pub struct RangeCacheConfig {
     pub key_namespace: String,
     /// Device-tier behaviour (ignored without `disk_path`).
     pub device: DeviceTierOptions,
+    /// Smallest entry written to the device
+    /// (`NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES`, default [`DISK_MIN_ENTRY_BYTES`]).
+    /// Smaller entries stay in RAM; the persistent index is reserved for a
+    /// device full of entries of this size.
+    pub device_min_entry_bytes: usize,
 }
 
 impl RangeCacheConfig {
@@ -499,6 +556,7 @@ impl RangeCacheConfig {
             write_buffer_bytes: 0,
             key_namespace: "default".into(),
             device: DeviceTierOptions::default(),
+            device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
         }
     }
 
@@ -530,12 +588,13 @@ impl RangeCacheConfig {
             disk_capacity_bytes,
             max_entry_bytes: DEFAULT_RANGE_CACHE_MAX_ENTRY_BYTES,
             page_size_bytes: DEFAULT_RANGE_CACHE_PAGE_BYTES,
-            block_size_bytes: DEFAULT_NVME_CACHE_BLOCK_BYTES,
+            block_size_bytes: default_nvme_block_bytes(disk_capacity_bytes),
             write_buffer_bytes,
             // Persistent data can outlive one store client. Force callers to
             // provide an identity that includes deployment/bucket.
             key_namespace: String::new(),
             device,
+            device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
         }
     }
 
@@ -590,7 +649,7 @@ impl RangeCacheConfig {
             .unwrap_or_else(|| DEFAULT_RANGE_CACHE_PAGE_BYTES.min(max_entry_bytes));
         let block_size_bytes = if disk_path.is_some() {
             optional_usize_env("NAMIDB_NVME_CACHE_BLOCK_BYTES")?
-                .unwrap_or(DEFAULT_NVME_CACHE_BLOCK_BYTES)
+                .unwrap_or_else(|| default_nvme_block_bytes(disk_capacity_bytes))
         } else {
             0
         };
@@ -628,6 +687,8 @@ impl RangeCacheConfig {
             write_buffer_bytes,
             key_namespace,
             device,
+            device_min_entry_bytes: optional_usize_env("NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES")?
+                .unwrap_or(DISK_MIN_ENTRY_BYTES),
         };
         let mut config = config;
         if degrade_to_memory_enabled() {
@@ -689,7 +750,7 @@ impl RangeCacheConfig {
     /// Smallest entry written to the device: [`DISK_MIN_ENTRY_BYTES`], or the
     /// page size when pages are smaller.
     pub fn disk_min_entry_bytes(&self) -> usize {
-        DISK_MIN_ENTRY_BYTES.min(self.page_size_bytes).max(1)
+        self.device_min_entry_bytes.min(self.page_size_bytes).max(1)
     }
 
     /// Largest entry written to the device: the max entry, but never more
@@ -830,6 +891,14 @@ impl RangeCacheConfig {
                         "max entry {} plus serialization headroom exceeds NVMe block size \
                          {block_size}",
                         self.max_entry_bytes
+                    )));
+                }
+                if self.device_min_entry_bytes < PAGE_BYTES
+                    || !self.device_min_entry_bytes.is_multiple_of(PAGE_BYTES)
+                {
+                    return Err(RangeCacheError::Configuration(format!(
+                        "NVMe minimum entry {} must be a non-zero multiple of {PAGE_BYTES}",
+                        self.device_min_entry_bytes
                     )));
                 }
                 if self.write_buffer_bytes < PAGE_BYTES {
@@ -1028,44 +1097,74 @@ pub struct DeviceTierStats {
 /// A hybrid cache therefore routes each key by its length alone
 /// ([`ImmutableRangeCache::memory_only`]), so lookups, read-throughs and
 /// inserts of one key always use the same tier.
+///
+/// A hybrid cache opened with [`ImmutableRangeCache::open_deferred`] starts
+/// as [`Self::Deferred`]: until its device has been recovered every lookup
+/// misses and every read-through goes straight to the object store (no
+/// Foyer call at all, so no key can reach two tiers), and then it serves
+/// from the recovered cache.
 #[derive(Clone)]
 enum RangeCacheBackend {
     Memory(Cache<String, Bytes>),
     Hybrid(HybridCache<String, Bytes>),
+    Deferred(Arc<DeferredBackend>),
+}
+
+/// The cache a deferred open is still building.
+#[derive(Default)]
+struct DeferredBackend {
+    ready: std::sync::OnceLock<ImmutableRangeCache>,
+    opened: tokio::sync::Notify,
 }
 
 impl RangeCacheBackend {
-    fn usage(&self) -> usize {
+    /// The backend that serves now: a deferred one's recovered cache, or
+    /// `None` while it is still opening.
+    fn current(&self) -> Option<&RangeCacheBackend> {
         match self {
-            Self::Memory(cache) => cache.usage(),
-            Self::Hybrid(cache) => cache.memory().usage(),
+            Self::Deferred(deferred) => deferred.ready.get().map(|cache| &cache.cache),
+            backend => Some(backend),
+        }
+    }
+
+    fn usage(&self) -> usize {
+        match self.current() {
+            Some(Self::Memory(cache)) => cache.usage(),
+            Some(Self::Hybrid(cache)) => cache.memory().usage(),
+            _ => 0,
         }
     }
 
     fn evict_all(&self) {
-        match self {
-            Self::Memory(cache) => cache.evict_all(),
-            Self::Hybrid(cache) => cache.memory().evict_all(),
+        match self.current() {
+            Some(Self::Memory(cache)) => cache.evict_all(),
+            Some(Self::Hybrid(cache)) => cache.memory().evict_all(),
+            _ => {}
         }
     }
 
     fn disk_read_bytes(&self) -> usize {
-        match self {
-            Self::Memory(_) => 0,
-            Self::Hybrid(cache) => cache.statistics().disk_read_bytes(),
+        match self.current() {
+            Some(Self::Hybrid(cache)) => cache.statistics().disk_read_bytes(),
+            _ => 0,
         }
     }
 
     fn disk_write_bytes(&self) -> usize {
-        match self {
-            Self::Memory(_) => 0,
-            Self::Hybrid(cache) => cache.statistics().disk_write_bytes(),
+        match self.current() {
+            Some(Self::Hybrid(cache)) => cache.statistics().disk_write_bytes(),
+            _ => 0,
         }
     }
 
     /// `memory_only` keeps a hybrid cache's entry off its device.
     fn insert(&self, key: String, value: Bytes, memory_only: bool) {
         match self {
+            Self::Deferred(_) => {
+                if let Some(backend) = self.current() {
+                    backend.insert(key, value, memory_only);
+                }
+            }
             Self::Memory(cache) => {
                 cache.insert(key, value);
             }
@@ -1082,28 +1181,26 @@ impl RangeCacheBackend {
     /// memory tier. `false` for a memory-only cache or when admission
     /// refuses it.
     fn insert_disk_only(&self, key: String, value: Bytes) -> bool {
-        match self {
-            Self::Memory(_) => false,
-            Self::Hybrid(cache) => cache.storage_writer(key).insert(value).is_some(),
+        match self.current() {
+            Some(Self::Hybrid(cache)) => cache.storage_writer(key).insert(value).is_some(),
+            _ => false,
         }
     }
 
     /// Drop the RAM copy of a hybrid cache's entry, keeping its device copy.
     fn evict_memory(&self, key: &str) {
-        match self {
-            Self::Memory(_) => {}
-            Self::Hybrid(cache) => {
-                cache.memory().remove(key);
-            }
+        if let Some(Self::Hybrid(cache)) = self.current() {
+            cache.memory().remove(key);
         }
     }
 
     fn remove(&self, key: &str) {
-        match self {
-            Self::Memory(cache) => {
+        match self.current() {
+            Some(Self::Memory(cache)) => {
                 cache.remove(key);
             }
-            Self::Hybrid(cache) => cache.remove(key),
+            Some(Self::Hybrid(cache)) => cache.remove(key),
+            _ => {}
         }
     }
 
@@ -1116,6 +1213,10 @@ impl RangeCacheBackend {
         memory_only: bool,
     ) -> Result<Option<(Bytes, Source)>, RangeCacheError> {
         match self {
+            Self::Deferred(_) => match self.current() {
+                Some(backend) => Box::pin(backend.get(key, memory_only)).await,
+                None => Ok(None),
+            },
             Self::Memory(cache) => Ok(cache
                 .get(key)
                 .map(|entry| (entry.value().clone(), entry.source()))),
@@ -1144,6 +1245,16 @@ impl RangeCacheBackend {
         FU: Future<Output = Result<Bytes, anyhow::Error>> + Send + 'static,
     {
         match self {
+            Self::Deferred(_) => match self.current() {
+                Some(backend) => {
+                    Box::pin(backend.get_or_fetch(key, fetch, memory_only, memory_first)).await
+                }
+                // Still opening: the authoritative read, uncached.
+                None => {
+                    let value = fetch().await.map_err(RangeCacheError::Fetch)?;
+                    Ok((value, Source::Outer))
+                }
+            },
             Self::Memory(cache) => {
                 let entry = cache.get_or_fetch(key, fetch).await?;
                 Ok((entry.value().clone(), entry.source()))
@@ -1172,6 +1283,10 @@ impl RangeCacheBackend {
 
     async fn destroy_storage(&self) -> Result<(), RangeCacheError> {
         match self {
+            Self::Deferred(_) => match self.current() {
+                Some(backend) => Box::pin(backend.destroy_storage()).await,
+                None => Ok(()),
+            },
             // Nothing is persisted, so `clear_memory` already emptied it.
             Self::Memory(_) => Ok(()),
             Self::Hybrid(cache) => {
@@ -1183,6 +1298,10 @@ impl RangeCacheBackend {
 
     async fn close(&self) -> Result<(), RangeCacheError> {
         match self {
+            Self::Deferred(_) => match self.current() {
+                Some(backend) => Box::pin(backend.close()).await,
+                None => Ok(()),
+            },
             Self::Memory(_) => Ok(()),
             Self::Hybrid(cache) => {
                 cache.close().await?;
@@ -1227,6 +1346,7 @@ impl ImmutableRangeCache {
         if config.disk_path.is_some() {
             config.block_size_bytes = align_up(config.block_size_bytes, PAGE_BYTES)?;
             config.disk_capacity_bytes = align_down(config.disk_capacity_bytes, PAGE_BYTES);
+            fit_block_files_to_fd_limit(&mut config, open_file_limit())?;
         }
 
         let memory_capacity = config.memory_capacity_bytes();
@@ -1290,6 +1410,15 @@ impl ImmutableRangeCache {
             let path = disk_path.as_path();
             std::fs::create_dir_all(path)?;
             let lock = lock_cache_directory(path)?;
+            prepare_block_files(path, config.block_size_bytes, config.disk_capacity_bytes)?;
+            if config.device.preallocate {
+                config.disk_capacity_bytes = reserve_block_files(
+                    path,
+                    config.block_size_bytes,
+                    config.disk_capacity_bytes,
+                    reserve_file_space,
+                )?;
+            }
             let direct_io =
                 resolve_direct_io(path, config.device.direct_io, open_block_file_direct)?;
             let device = FsDeviceBuilder::new(path).with_capacity(config.disk_capacity_bytes);
@@ -1299,7 +1428,7 @@ impl ImmutableRangeCache {
             let engine = BlockEngineConfig::new(device)
                 .with_block_size(config.block_size_bytes)
                 .with_indexer_shards(FOYER_INDEXER_SHARDS)
-                .with_recover_concurrency(4)
+                .with_recover_concurrency(config.device.recover_concurrency.max(1))
                 .with_flushers(1)
                 .with_reclaimers(1)
                 .with_buffer_pool_size(config.write_buffer_bytes)
@@ -1338,28 +1467,136 @@ impl ImmutableRangeCache {
         })
     }
 
+    /// The configuration in effect: for a deferred open, the opened cache's
+    /// once it is ready (its device may have been lowered to the disk space
+    /// there was, or have fallen back to RAM), the requested one before.
     pub fn config(&self) -> &RangeCacheConfig {
-        &self.config
+        match &self.cache {
+            RangeCacheBackend::Deferred(deferred) => deferred
+                .ready
+                .get()
+                .map_or(self.config.as_ref(), ImmutableRangeCache::config),
+            _ => &self.config,
+        }
     }
 
-    /// Whether the device was opened with direct I/O (false without one).
+    /// Whether the device was opened with direct I/O (false without one,
+    /// and while a deferred open is still recovering it).
     pub fn direct_io(&self) -> bool {
-        self.direct_io
+        match &self.cache {
+            RangeCacheBackend::Deferred(deferred) => deferred
+                .ready
+                .get()
+                .is_some_and(ImmutableRangeCache::direct_io),
+            _ => self.direct_io,
+        }
+    }
+
+    /// Whether the cache serves lookups: false while a deferred open is
+    /// still recovering its device.
+    pub fn is_ready(&self) -> bool {
+        self.cache.current().is_some()
+    }
+
+    /// Wait until a deferred open has finished (at once for any other).
+    pub async fn ready(&self) {
+        if let RangeCacheBackend::Deferred(deferred) = &self.cache {
+            loop {
+                let opened = deferred.opened.notified();
+                if deferred.ready.get().is_some() {
+                    return;
+                }
+                opened.await;
+            }
+        }
+    }
+
+    /// Open a hybrid cache whose device is recovered in the background.
+    ///
+    /// Recovery reads one blob index per flushed write buffer, which takes
+    /// seconds to minutes on a multi-terabyte device; [`Self::open`] makes
+    /// every reader wait for it. The cache returned here is usable at once:
+    /// until recovery ends it caches nothing and every read goes to the
+    /// object store, then it serves from the recovered device. A device that
+    /// fails to open leaves a RAM-only cache of the same RAM tier
+    /// (`on_failure` is told, for the degraded flag). Must be called inside a
+    /// tokio runtime that outlives the cache: Foyer's workers run on it.
+    pub fn open_deferred(
+        mut config: RangeCacheConfig,
+        on_failure: fn(&RangeCacheError),
+    ) -> Result<Self, RangeCacheError> {
+        config.validate()?;
+        if !config.is_hybrid() {
+            return Err(RangeCacheError::Configuration(
+                "a deferred open needs an NVMe device".into(),
+            ));
+        }
+        config.block_size_bytes = align_up(config.block_size_bytes, PAGE_BYTES)?;
+        config.disk_capacity_bytes = align_down(config.disk_capacity_bytes, PAGE_BYTES);
+        fit_block_files_to_fd_limit(&mut config, open_file_limit())?;
+        config.validate()?;
+        let deferred = Arc::new(DeferredBackend::default());
+        let cache = Self {
+            cache: RangeCacheBackend::Deferred(deferred.clone()),
+            config: Arc::new(config.clone()),
+            counters: Arc::new(RangeCacheCounters::default()),
+            direct_io: false,
+            _directory_lock: None,
+        };
+        // A device that does not open leaves its whole RAM budget to the
+        // RAM-only fallback, as a failed synchronous open does
+        // ([`open_or_degrade`]): no write buffers or index to reserve.
+        let memory_capacity = config.ram_budget_bytes;
+        let namespace = config.key_namespace.clone();
+        tokio::spawn(async move {
+            #[cfg(test)]
+            deferred_open_hold().await;
+            let started = std::time::Instant::now();
+            let opened = match Self::open(config).await {
+                Ok(opened) => {
+                    tracing::info!(
+                        recover_ms = started.elapsed().as_millis() as u64,
+                        "NVMe range cache recovered; serving from it"
+                    );
+                    opened
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        memory_capacity,
+                        "range cache device did not open; serving it from RAM only"
+                    );
+                    on_failure(&error);
+                    let mut fallback = RangeCacheConfig::memory_only(memory_capacity.max(1));
+                    fallback.key_namespace = namespace;
+                    match Self::open(fallback).await {
+                        Ok(fallback) => fallback,
+                        Err(error) => {
+                            tracing::error!(%error, "RAM-only range cache did not open either");
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = deferred.ready.set(opened);
+            deferred.opened.notify_waiters();
+        });
+        Ok(cache)
     }
 
     pub fn is_hybrid(&self) -> bool {
         // Foyer 0.22.3's `HybridCache::is_hybrid()` misidentifies its noop
         // storage engine as enabled because its `TypeId` check observes the
         // erased Arc. Our validated configuration is the authoritative mode.
-        self.config.is_hybrid()
+        self.config().is_hybrid()
     }
 
     pub fn ram_budget_bytes(&self) -> usize {
-        self.config.ram_budget_bytes
+        self.config().ram_budget_bytes
     }
 
     pub fn memory_capacity_bytes(&self) -> usize {
-        self.config.memory_capacity_bytes()
+        self.config().memory_capacity_bytes()
     }
 
     pub fn memory_usage_bytes(&self) -> usize {
@@ -1367,15 +1604,15 @@ impl ImmutableRangeCache {
     }
 
     pub fn write_buffer_reservation_bytes(&self) -> usize {
-        self.config.write_buffer_reservation_bytes()
+        self.config().write_buffer_reservation_bytes()
     }
 
     pub fn disk_index_estimate_bytes(&self) -> usize {
-        self.config.disk_index_estimate_bytes()
+        self.config().disk_index_estimate_bytes()
     }
 
     pub fn disk_capacity_bytes(&self) -> usize {
-        self.config.disk_capacity_bytes
+        self.config().disk_capacity_bytes
     }
 
     pub fn disk_read_bytes(&self) -> usize {
@@ -1402,7 +1639,7 @@ impl ImmutableRangeCache {
             disk_eligible_bytes: self.counters.disk_eligible_bytes.load(Ordering::Relaxed),
             memory_first_hits: self.counters.memory_first_hits.load(Ordering::Relaxed),
             disk_only_inserts: self.counters.disk_only_inserts.load(Ordering::Relaxed),
-            direct_io: self.direct_io,
+            direct_io: self.direct_io(),
         }
     }
 
@@ -1761,7 +1998,7 @@ impl ImmutableRangeCache {
     /// [`DeviceTierOptions::span_disk_only`], else a plain insert (3.5.4).
     fn persist_span(&self, path: &str, token: &str, span: Range<u64>, wire: Bytes) {
         // Refused by admission: only a later miss.
-        let _ = if self.config.device.span_disk_only {
+        let _ = if self.config().device.span_disk_only {
             self.insert_disk_only(path, token, span, wire)
         } else {
             self.insert(path, token, span, wire)
@@ -1780,7 +2017,7 @@ impl ImmutableRangeCache {
         let key = ImmutableRangeKey::new(path, token, span)?;
         let found = self.get_key(&key).await?;
         if let Some(bytes) = &found {
-            if self.config.device.span_disk_only
+            if self.config().device.span_disk_only
                 && self.is_hybrid()
                 && !self.memory_only(bytes.len())
             {
@@ -1843,7 +2080,8 @@ impl ImmutableRangeCache {
         let end = key.range.end;
         let counters = self.counters.clone();
         let memory_only = self.memory_only(expected);
-        let memory_first = self.is_hybrid() && !memory_only && self.config.device.memory_first_hits;
+        let memory_first =
+            self.is_hybrid() && !memory_only && self.config().device.memory_first_hits;
         let (value, source) = self
             .cache
             .get_or_fetch(
@@ -1924,7 +2162,7 @@ impl ImmutableRangeCache {
         let Ok(len) = usize::try_from(key.len()) else {
             return false;
         };
-        if len == 0 || len > self.config.max_entry_bytes {
+        if len == 0 || len > self.config().max_entry_bytes {
             return false;
         }
         if self.is_hybrid() && !self.memory_only(len) {
@@ -1942,8 +2180,8 @@ impl ImmutableRangeCache {
     /// memory too. Routing remains a function of the length alone.
     fn memory_only(&self, len: usize) -> bool {
         self.is_hybrid()
-            && (len < self.config.disk_min_entry_bytes()
-                || len > self.config.disk_max_entry_bytes())
+            && (len < self.config().disk_min_entry_bytes()
+                || len > self.config().disk_max_entry_bytes())
     }
 
     fn validate_value(
@@ -3616,6 +3854,42 @@ fn degrade_to_memory_enabled() -> bool {
     }
 }
 
+/// Tests hold a deferred open's recovery until they release it.
+#[cfg(test)]
+pub(crate) static DEFERRED_OPEN_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static DEFERRED_OPEN_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(test)]
+async fn deferred_open_hold() {
+    loop {
+        let released = DEFERRED_OPEN_RELEASE.notified();
+        if !DEFERRED_OPEN_HELD.load(Ordering::SeqCst) {
+            return;
+        }
+        released.await;
+    }
+}
+
+/// `NAMIDB_NVME_CACHE_DEFER_OPEN` (default on): the shared cache's device is
+/// recovered in the background while reads go to the object store
+/// ([`ImmutableRangeCache::open_deferred`]); `0` makes the first reads wait
+/// for the recovery, as 3.6.0 did.
+fn defer_open_enabled() -> bool {
+    match optional_switch_env("NAMIDB_NVME_CACHE_DEFER_OPEN") {
+        Ok(value) => value.unwrap_or(true),
+        Err(error) => {
+            tracing::warn!(%error, "ignoring malformed NAMIDB_NVME_CACHE_DEFER_OPEN");
+            true
+        }
+    }
+}
+
+fn mark_shared_range_cache_degraded(_: &RangeCacheError) {
+    SHARED_RANGE_CACHE_DEGRADED.store(true, Ordering::Relaxed);
+}
+
 /// Lazily open the process-wide immutable range cache.
 ///
 /// No environment configuration yields `Ok(None)`. Configuration is sampled
@@ -3634,8 +3908,12 @@ pub async fn shared_range_cache() -> Result<Option<ImmutableRangeCache>, RangeCa
                 return ImmutableRangeCache::open(config).await.map(Some);
             }
             let ram_budget_bytes = shared_cache_capacities().range_page_capacity_bytes();
-            let (cache, degraded) =
-                open_or_degrade(RangeCacheConfig::from_env(), ram_budget_bytes).await;
+            let (cache, degraded) = open_or_degrade(
+                RangeCacheConfig::from_env(),
+                ram_budget_bytes,
+                defer_open_enabled(),
+            )
+            .await;
             if degraded {
                 SHARED_RANGE_CACHE_DEGRADED.store(true, Ordering::Relaxed);
             }
@@ -3653,14 +3931,36 @@ pub fn shared_range_cache_degraded() -> bool {
 /// Open `resolved`, or a RAM-only cache of `ram_budget_bytes` when it is a
 /// configuration error or fails to open. Returns the cache and whether it
 /// degraded.
+///
+/// With `defer`, a hybrid configuration opens with
+/// [`ImmutableRangeCache::open_deferred`]: a device that fails to open is
+/// then found in the background and sets the degraded flag there.
 async fn open_or_degrade(
     resolved: Result<Option<RangeCacheConfig>, RangeCacheError>,
     ram_budget_bytes: usize,
+    defer: bool,
 ) -> (Option<ImmutableRangeCache>, bool) {
     match resolved {
         Ok(None) => return (None, false),
         Ok(Some(config)) => {
             let path = config.disk_path.clone();
+            if config.is_hybrid() && defer {
+                match ImmutableRangeCache::open_deferred(
+                    config.clone(),
+                    mark_shared_range_cache_degraded,
+                ) {
+                    Ok(cache) => return (Some(cache), false),
+                    Err(error) => {
+                        tracing::error!(
+                            path = ?path,
+                            %error,
+                            ram_budget_bytes,
+                            "range cache did not open as configured; serving it from RAM only"
+                        );
+                        return open_memory_fallback(ram_budget_bytes).await;
+                    }
+                }
+            }
             match ImmutableRangeCache::open(config).await {
                 Ok(cache) => return (Some(cache), false),
                 Err(error) => {
@@ -3681,6 +3981,10 @@ async fn open_or_degrade(
             );
         }
     }
+    open_memory_fallback(ram_budget_bytes).await
+}
+
+async fn open_memory_fallback(ram_budget_bytes: usize) -> (Option<ImmutableRangeCache>, bool) {
     if ram_budget_bytes == 0 {
         return (None, true);
     }
@@ -3733,6 +4037,234 @@ pub(crate) fn clear_shared_range_cache_memory() {
     if let Some(cache) = SHARED_RANGE_CACHE.get().and_then(Option::as_ref) {
         cache.clear_memory();
     }
+}
+
+/// The process's soft open-file limit (`RLIMIT_NOFILE`); `None` when it is
+/// unlimited or unknown.
+fn open_file_limit() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit only writes the struct passed.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
+            && limit.rlim_cur != libc::RLIM_INFINITY
+        {
+            return usize::try_from(limit.rlim_cur).ok();
+        }
+    }
+    None
+}
+
+/// Foyer opens every block file at start and keeps it open. A device whose
+/// block files would take more than half of the open-file `limit` is lowered
+/// to the capacity that fits (logged), instead of failing to open with
+/// `EMFILE` or leaving the engine too few descriptors for its connections,
+/// spool files and object reads. A limit too small for eight blocks is an
+/// open failure (the cache then runs from RAM only).
+fn fit_block_files_to_fd_limit(
+    config: &mut RangeCacheConfig,
+    limit: Option<usize>,
+) -> Result<(), RangeCacheError> {
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    let block = config.block_size_bytes.max(PAGE_BYTES);
+    let allowed = limit / BLOCK_FILE_SHARE_OF_FD_LIMIT;
+    let blocks = config.disk_capacity_bytes / block;
+    if blocks <= allowed {
+        return Ok(());
+    }
+    if allowed < 8 {
+        return Err(RangeCacheError::Io(std::io::Error::other(format!(
+            "the open-file limit {limit} leaves no room for the {blocks} block files of the \
+             NVMe range cache; raise RLIMIT_NOFILE or NAMIDB_NVME_CACHE_BLOCK_BYTES"
+        ))));
+    }
+    let capacity = allowed * block;
+    tracing::warn!(
+        requested_bytes = config.disk_capacity_bytes,
+        effective_bytes = capacity,
+        open_file_limit = limit,
+        block_bytes = block,
+        "NVMe range-cache capacity lowered to the block files the open-file limit allows"
+    );
+    config.disk_capacity_bytes = capacity;
+    Ok(())
+}
+
+/// Lay out `dir` for a device of `capacity` bytes in `block`-byte files.
+///
+/// A directory recorded with another block size is emptied: its entries
+/// would be looked for at the wrong offsets (Foyer's checksums reject them,
+/// but every one would cost a device read and a refetch). Block files past
+/// the device's last block, left by a larger capacity, are removed: Foyer
+/// never opens them again, so they would hold their disk space forever. A
+/// directory without a record (3.6.0) keeps its block files.
+fn prepare_block_files(dir: &Path, block: usize, capacity: usize) -> Result<(), RangeCacheError> {
+    let marker = dir.join(GEOMETRY_FILE);
+    let wanted = format!("block_bytes={block}\n");
+    let recorded = match std::fs::read_to_string(&marker) {
+        Ok(recorded) => Some(recorded),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let reset = recorded
+        .as_deref()
+        .is_some_and(|recorded| recorded != wanted);
+    let blocks = capacity / block.max(PAGE_BYTES);
+    let (mut removed, mut removed_bytes) = (0usize, 0u64);
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some(index) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(FOYER_BLOCK_FILE_PREFIX))
+            .and_then(|index| index.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if reset || index >= blocks {
+            removed_bytes += entry.metadata().map_or(0, |meta| meta.len());
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::warn!(
+            path = %dir.display(),
+            removed,
+            removed_bytes,
+            block_bytes = block,
+            capacity_bytes = capacity,
+            geometry_changed = reset,
+            "range cache: removed block files the device no longer uses"
+        );
+    }
+    if recorded.as_deref() != Some(wanted.as_str()) {
+        let staging = dir.join(format!("{GEOMETRY_FILE}.tmp"));
+        std::fs::write(&staging, &wanted)?;
+        std::fs::rename(&staging, &marker)?;
+    }
+    Ok(())
+}
+
+/// Fewest block files a device is opened with; less is served from RAM.
+const MIN_DEVICE_BLOCK_FILES: usize = 8;
+
+/// Outcome of reserving one block file's space.
+#[derive(Debug, PartialEq, Eq)]
+enum Reservation {
+    Reserved,
+    /// The filesystem has no room (or the quota is used up).
+    NoSpace,
+    /// The filesystem cannot reserve space; the device keeps sparse files.
+    Unsupported,
+}
+
+/// Reserve `len` bytes of disk space for `file` without writing it.
+fn reserve_file_space(file: &File, len: u64) -> std::io::Result<Reservation> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let len = libc::off_t::try_from(len).map_err(std::io::Error::other)?;
+        loop {
+            // SAFETY: a valid open descriptor and no buffers.
+            let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
+            if rc == 0 {
+                return Ok(Reservation::Reserved);
+            }
+            let error = std::io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOSPC) | Some(libc::EDQUOT) => Ok(Reservation::NoSpace),
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => Ok(Reservation::Unsupported),
+                _ => Err(error),
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, len);
+        Ok(Reservation::Unsupported)
+    }
+}
+
+/// Reserve the disk space of every block file of a `capacity`-byte device
+/// of `block`-byte files in `dir`, returning the capacity that fits.
+///
+/// Existing block files keep their contents (only their holes are
+/// allocated). When the filesystem runs out of room, the block file that did
+/// not fit and every later one are removed and the device is lowered to the
+/// blocks that were reserved; fewer than [`MIN_DEVICE_BLOCK_FILES`] is an
+/// error, which serves the cache from RAM.
+fn reserve_block_files(
+    dir: &Path,
+    block: usize,
+    capacity: usize,
+    reserve: fn(&File, u64) -> std::io::Result<Reservation>,
+) -> Result<usize, RangeCacheError> {
+    let block = block.max(PAGE_BYTES);
+    let blocks = capacity / block;
+    let path_of = |index: usize| dir.join(format!("{FOYER_BLOCK_FILE_PREFIX}{index:08}"));
+    let started = std::time::Instant::now();
+    for index in 0..blocks {
+        let path = path_of(index);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        match reserve(&file, block as u64)? {
+            Reservation::Reserved => {}
+            Reservation::Unsupported => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    "range cache: the filesystem cannot reserve the device's space; \
+                     a full filesystem will fail device writes"
+                );
+                return Ok(capacity);
+            }
+            Reservation::NoSpace => {
+                drop(file);
+                for later in index..blocks {
+                    match std::fs::remove_file(path_of(later)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if index < MIN_DEVICE_BLOCK_FILES {
+                    return Err(RangeCacheError::Io(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        format!(
+                            "no room for the NVMe range cache in {}: {index} of {blocks} \
+                             block files of {block} bytes fit",
+                            dir.display()
+                        ),
+                    )));
+                }
+                tracing::warn!(
+                    path = %dir.display(),
+                    requested_bytes = capacity,
+                    effective_bytes = index * block,
+                    block_bytes = block,
+                    "NVMe range-cache capacity lowered to the disk space there is"
+                );
+                return Ok(index * block);
+            }
+        }
+    }
+    tracing::debug!(
+        path = %dir.display(),
+        blocks,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "range cache: device space reserved"
+    );
+    Ok(capacity)
 }
 
 fn lock_cache_directory(path: &Path) -> Result<File, RangeCacheError> {
@@ -3992,6 +4524,10 @@ fn optional_usize_env(name: &str) -> Result<Option<usize>, RangeCacheError> {
         ))),
     }
 }
+
+#[cfg(test)]
+#[path = "range_cache_fault_tests.rs"]
+mod fault_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5481,7 +6017,7 @@ mod tests {
             )),
             Ok(Some(hybrid_config(&busy_dir))),
         ] {
-            let (cache, degraded) = open_or_degrade(resolved, budget).await;
+            let (cache, degraded) = open_or_degrade(resolved, budget, false).await;
             assert!(degraded);
             let cache = cache.expect("a RAM-only cache");
             assert!(!cache.is_hybrid());
@@ -5499,13 +6035,13 @@ mod tests {
         }
         holder.close().await.unwrap();
 
-        let (cache, degraded) = open_or_degrade(Ok(None), budget).await;
+        let (cache, degraded) = open_or_degrade(Ok(None), budget, true).await;
         assert!(
             cache.is_none() && !degraded,
             "no configuration stays no cache"
         );
         let (cache, degraded) =
-            open_or_degrade(Err(RangeCacheError::Configuration("bad".into())), 0).await;
+            open_or_degrade(Err(RangeCacheError::Configuration("bad".into())), 0, true).await;
         assert!(
             cache.is_none() && degraded,
             "a zero budget has nothing to fall back to"
@@ -5717,15 +6253,16 @@ mod tests {
                 .read_ranges_as(chunk, ReadGranularity::Block)
                 .await
                 .unwrap();
-            let written = (batch * 8 + chunk.len()) * 24 * 1024;
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while cache.disk_write_bytes() < written {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "blocks never reached the device"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            // Wait for the device itself: a byte count of the payloads
+            // undercounts what the device writes (each entry also carries
+            // its key and header, rounded up to 4 KiB), so it let the next
+            // batch in before this one was flushed, and a block was dropped.
+            let RangeCacheBackend::Hybrid(hybrid) = &cache.cache else {
+                panic!("a hybrid cache");
+            };
+            tokio::time::timeout(Duration::from_secs(20), hybrid.storage().wait())
+                .await
+                .unwrap_or_else(|_| panic!("batch {batch} never reached the device"));
         }
         cache.clear_memory();
         blocks.reverse();

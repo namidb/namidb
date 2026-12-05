@@ -2005,6 +2005,7 @@ async fn build_text_segment_merge(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
     let scratch_bytes = artifact
         .metrics
@@ -2952,6 +2953,7 @@ pub(super) async fn prepare_text_catch_up(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
     let output_bytes = artifact.len;
     let file_len = artifact.file.metadata()?.len();
@@ -3764,6 +3766,7 @@ async fn build_vector_delta_run(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
     let elapsed = elapsed_millis(started);
     let output_bytes = artifact.len;
@@ -4144,6 +4147,7 @@ async fn build_text_delta_run(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
     let output_bytes = artifact.len;
     let scratch_bytes = artifact
@@ -4689,6 +4693,7 @@ fn finish_vector_base(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
     let segment = SearchSegmentRef {
         sst_id: id,
@@ -5573,6 +5578,7 @@ impl TextBaseWork {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         };
         Ok(Some(BuiltSearchCompaction {
             prepared: PreparedSearchCompaction {
@@ -6119,6 +6125,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         }
     }
 

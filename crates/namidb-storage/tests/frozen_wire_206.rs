@@ -139,7 +139,7 @@ async fn a_2_1_0_manifest_stays_inside_the_frozen_206_wire_contract() {
         !current.manifest.search_lsm.is_empty(),
         "the fixture must exercise the 2.1.0-only state a downgrade drops"
     );
-    let wire = serde_json::to_value(&current.manifest).unwrap();
+    let wire = serde_json::to_value(&*current.manifest).unwrap();
     let object = wire
         .as_object()
         .expect("a manifest serializes as an object");

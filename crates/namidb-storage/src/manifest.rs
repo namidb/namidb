@@ -167,6 +167,20 @@ impl Manifest {
         self.require_format(crate::parallel_edges::PARALLEL_EDGES_MIN_FORMAT);
     }
 
+    /// Whether [`Self::mark_parallel_edges`] of `edge_type` would leave this
+    /// manifest unchanged (the type is flagged and the format raised).
+    pub fn parallel_edges_marked(&self, edge_type: &str) -> bool {
+        let format = crate::parallel_edges::PARALLEL_EDGES_MIN_FORMAT;
+        self.parallel_edge_types
+            .binary_search_by(|t| t.as_str().cmp(edge_type))
+            .is_ok()
+            && self.storage_format.as_ref().is_some_and(|stamp| {
+                stamp.version >= format
+                    && stamp.min_reader_version >= format
+                    && stamp.min_writer_version >= format
+            })
+    }
+
     /// Raise this manifest's reader/writer requirement to at least `format`.
     pub fn require_format(&mut self, format: u32) {
         let stamp = self
@@ -459,6 +473,67 @@ pub struct SstDescriptor {
     // for manifests written before this field existed (`serde(default)`).
     #[serde(default)]
     pub per_label_property_stats: Vec<PerLabelPropertyStat>,
+
+    /// 3.6.1: the property keys carried by the live rows of this node SST
+    /// (declared and undeclared, any value type), recorded at
+    /// flush/compaction so `db.propertyKeys()` answers from the manifest.
+    /// `None` on edge SSTs, on node SSTs written before this field existed,
+    /// and on SSTs rewritten by a build that does not know it (older readers
+    /// ignore the unknown field and drop it on their next manifest write);
+    /// readers then fall back to the per-label stats and the SST's property
+    /// page catalog. Additive: no storage-format change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_keys: Option<SstPropertyKeys>,
+}
+
+/// Most distinct property keys one SST records in
+/// [`SstDescriptor::property_keys`]; above it the set is marked truncated.
+pub const SST_PROPERTY_KEYS_MAX: usize = 512;
+/// Most bytes of key names one SST records; above it the set is marked
+/// truncated.
+pub const SST_PROPERTY_KEYS_MAX_BYTES: usize = 16 * 1024;
+
+/// The property-key set of one node SST (see
+/// [`SstDescriptor::property_keys`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SstPropertyKeys {
+    /// Sorted, distinct key names. Empty when `truncated`.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// The SST holds more than [`SST_PROPERTY_KEYS_MAX`] keys (or
+    /// [`SST_PROPERTY_KEYS_MAX_BYTES`] of names), so `keys` is not recorded
+    /// and readers use the property page catalog instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl SstPropertyKeys {
+    /// Bounded set from distinct names (any order).
+    pub fn from_names<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut keys: Vec<String> = names.into_iter().map(Into::into).collect();
+        keys.sort();
+        keys.dedup();
+        let bytes: usize = keys.iter().map(String::len).sum();
+        if keys.len() > SST_PROPERTY_KEYS_MAX || bytes > SST_PROPERTY_KEYS_MAX_BYTES {
+            return Self::truncated();
+        }
+        Self {
+            keys,
+            truncated: false,
+        }
+    }
+
+    /// A set that exceeded the cap.
+    pub fn truncated() -> Self {
+        Self {
+            keys: Vec::new(),
+            truncated: true,
+        }
+    }
 }
 
 /// Deterministic exact-edge accelerator path for current forward CSR names.
@@ -1112,6 +1187,17 @@ impl std::fmt::Debug for ManifestStore {
     }
 }
 
+/// Whose pointer a create that answered `AlreadyExists` lost to.
+enum LostPointerCreate {
+    /// The durable pointer is byte-identical to ours: our commit landed.
+    Ours {
+        e_tag: Option<String>,
+        version: Option<String>,
+    },
+    /// Another commit's pointer.
+    Other,
+}
+
 /// Result of [`ManifestStore::load_current`].
 #[derive(Debug, Clone)]
 pub struct LoadedManifest {
@@ -1125,7 +1211,13 @@ pub struct LoadedManifest {
     /// Immutable manifest payload paired with [`Self::index`]. Code that
     /// deliberately mutates a fixture or derived copy must construct a fresh
     /// `LoadedManifest` through [`Self::new`] before handing it to a reader.
-    pub manifest: Manifest,
+    ///
+    /// Shared behind an `Arc` (in memory only; the serialized body is
+    /// unchanged): forking a write statement, building a snapshot and
+    /// installing a commit only bump a reference count. A new version is
+    /// always derived explicitly (`next_version`, or a deliberate
+    /// `(*loaded.manifest).clone()`), never by mutating a shared one.
+    pub manifest: Arc<Manifest>,
     /// Pre-computed sorted-by-min-key index over `manifest.ssts`, bucketed
     /// by `(kind, scope)`. The read path uses this to skip the linear scan
     /// every lookup used to do. Wrapped in `Arc` so cloning a
@@ -1141,7 +1233,17 @@ impl LoadedManifest {
         pointer: ManifestPointer,
         pointer_etag: Option<String>,
         pointer_version: Option<String>,
-        manifest: Manifest,
+        manifest: impl Into<Arc<Manifest>>,
+    ) -> Self {
+        Self::from_shared(pointer, pointer_etag, pointer_version, manifest.into())
+    }
+
+    /// [`Self::new`] over a manifest that is already shared.
+    pub fn from_shared(
+        pointer: ManifestPointer,
+        pointer_etag: Option<String>,
+        pointer_version: Option<String>,
+        manifest: Arc<Manifest>,
     ) -> Self {
         let index = Arc::new(DescriptorIndex::build(&manifest.ssts));
         Self {
@@ -1151,6 +1253,20 @@ impl LoadedManifest {
             manifest,
             index,
         }
+    }
+
+    /// Copy-on-write access to the manifest, for fixtures and derived
+    /// copies: the first call on a shared manifest copies it, so no other
+    /// holder ever sees the change. The descriptor index is NOT rebuilt; pass
+    /// the result through [`Self::new`] before a reader uses changed SSTs.
+    pub fn manifest_mut(&mut self) -> &mut Manifest {
+        Arc::make_mut(&mut self.manifest)
+    }
+
+    /// Whether `self` and `other` share one manifest allocation (and its
+    /// descriptor index): no deep copy separates them.
+    pub fn shares_manifest_with(&self, other: &LoadedManifest) -> bool {
+        Arc::ptr_eq(&self.manifest, &other.manifest) && Arc::ptr_eq(&self.index, &other.index)
     }
 }
 
@@ -1934,6 +2050,34 @@ impl ManifestStore {
         let put_res = match self.put_create(&pointer_path, pointer_bytes.clone()).await {
             Ok(r) => r,
             Err(Error::ObjectStore(object_store::Error::AlreadyExists { .. })) => {
+                // The pointer exists. It can be OURS: a peer's
+                // `repair_stalled_commit` publishes an interrupted commit with
+                // exactly the bytes this create sends (the content is
+                // deterministic), and a create whose response was lost is
+                // retried by the client into `AlreadyExists` too. Our commit
+                // is then durable and must be reported as committed, not as a
+                // CAS loss or fence (3.6 S1, outcome classification).
+                let lost_to = if commit_outcome_check_enabled() {
+                    self.pointer_create_lost_to(&pointer_path, &pointer, &pointer_bytes)
+                        .await?
+                } else {
+                    LostPointerCreate::Other
+                };
+                match lost_to {
+                    LostPointerCreate::Ours { e_tag, version } => {
+                        warn!(
+                            version = pointer.version,
+                            "manifest pointer already published with this commit's bytes \
+                             (a peer's stall repair or a retried create); the commit is durable"
+                        );
+                        // The publisher wrote the advisory; whatever is still
+                        // owed goes out the checked way (it is dropped once a
+                        // newer pointer exists), never inline over a newer one.
+                        self.defer_advisory(pointer.version, pointer_bytes);
+                        return Ok(LoadedManifest::new(pointer, e_tag, version, new_manifest));
+                    }
+                    LostPointerCreate::Other => {}
+                }
                 // Another writer already published this version's pointer.
                 // Reload to surface the actual state. Same fence/CAS split as
                 // the body branch in `put_body`: an advanced epoch means we
@@ -1978,6 +2122,106 @@ impl ManifestStore {
             put_res.version,
             new_manifest,
         ))
+    }
+
+    /// Who owns `pointer_path` after our create of it answered
+    /// `AlreadyExists`: [`LostPointerCreate::Ours`] when the durable pointer
+    /// is byte-identical to the one we sent, [`LostPointerCreate::Other`]
+    /// when it is not. A read that cannot tell (a store error, or the pointer
+    /// vanished in between) is [`Error::CommitOutcomeUnknown`]: our commit
+    /// may be the published one. Costs one GET, on the lost-create path only.
+    async fn pointer_create_lost_to(
+        &self,
+        pointer_path: &Path,
+        pointer: &ManifestPointer,
+        pointer_bytes: &Bytes,
+    ) -> Result<LostPointerCreate> {
+        let unknown = |detail: String| Error::CommitOutcomeUnknown {
+            version: pointer.version,
+            detail,
+        };
+        let got = match self.store.get(pointer_path).await {
+            Ok(got) => got,
+            Err(error) => {
+                return Err(unknown(format!(
+                    "the pointer create answered AlreadyExists and the pointer could not be \
+                     re-read ({error})"
+                )))
+            }
+        };
+        let (e_tag, version) = (got.meta.e_tag.clone(), got.meta.version.clone());
+        let existing = got.bytes().await.map_err(|error| {
+            unknown(format!(
+                "the pointer create answered AlreadyExists and the pointer body could not be \
+                 read ({error})"
+            ))
+        })?;
+        Ok(if existing == *pointer_bytes {
+            LostPointerCreate::Ours { e_tag, version }
+        } else {
+            LostPointerCreate::Other
+        })
+    }
+
+    /// Classify a fence or CAS loss reported for a commit whose WAL segment
+    /// and manifest body at `version` both landed (3.6 S1): `Ok(())` when the
+    /// loss is definitive (the published pointer names another body, or the
+    /// body there is another writer's), so `error` stands and a retry is
+    /// safe; otherwise [`Error::CommitOutcomeUnknown`], since a pointer to our
+    /// body makes our write durable. Reads only on this failure path.
+    pub async fn confirm_commit_lost(
+        &self,
+        writer_id: Uuid,
+        version: u64,
+        error: &Error,
+    ) -> Result<()> {
+        let unknown = |detail: String| Error::CommitOutcomeUnknown {
+            version,
+            detail: format!("{error}, then {detail}"),
+        };
+        let body_path = self.paths.manifest_version(version);
+        match self.store.get(&self.paths.pointer_version(version)).await {
+            Ok(got) => {
+                let bytes = got
+                    .bytes()
+                    .await
+                    .map_err(|e| unknown(format!("the pointer could not be read ({e})")))?;
+                match serde_json::from_slice::<ManifestPointer>(&bytes) {
+                    Ok(published) if published.manifest_path != body_path.as_ref() => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) => return Err(unknown(format!("the pointer did not parse ({e})"))),
+                }
+            }
+            // No pointer at our version: someone else is ahead of a
+            // version other than ours (a lost race resolved below by the
+            // body), or the pointer is still to come from a repair.
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(unknown(format!("the pointer could not be read ({e})"))),
+        }
+        let body = match self.store.get(&body_path).await {
+            Ok(got) => got
+                .bytes()
+                .await
+                .map_err(|e| unknown(format!("the manifest body could not be read ({e})")))?,
+            // Our body is gone: nothing can ever publish it.
+            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(e) => {
+                return Err(unknown(format!(
+                    "the manifest body could not be read ({e})"
+                )))
+            }
+        };
+        #[derive(serde::Deserialize)]
+        struct Writer {
+            writer_id: Uuid,
+        }
+        match serde_json::from_slice::<Writer>(&body) {
+            Ok(found) if found.writer_id != writer_id => Ok(()),
+            Ok(_) => Err(unknown(format!(
+                "the manifest body at version {version} is this writer's and may be published"
+            ))),
+            Err(e) => Err(unknown(format!("the manifest body did not parse ({e})"))),
+        }
     }
 
     /// Atomically bump epoch under CAS. Used by a new writer when it claims
@@ -2372,19 +2616,44 @@ impl ManifestStore {
         // Flush/compaction PUT SSTs strictly before the manifest body, so
         // they existed when the body was created; a missing one means the
         // janitor has since swept the unpublished orphan's outputs.
+        //
+        // That holds for every object the SST references, not only its body:
+        // the bloom, every index side-car, the label index, the node locator
+        // and the edge point index are uploaded with the body, before the
+        // manifest. A sweep reclaims unreferenced objects one by one, in LIST
+        // order, so an orphan swept part-way can have lost a side-car while
+        // its body is still there; adopting it would publish a version whose
+        // lookups, label scans or restores fail on the missing object.
+        // Refusing loses nothing: no pointer names the orphan, so nothing it
+        // holds was acknowledged, and the base version still references the
+        // WAL a flush or compaction drained.
         let base_ssts: HashSet<&str> = base.manifest.ssts.iter().map(|s| s.path.as_str()).collect();
+        let base_objects = crate::janitor::manifest_object_paths(&base.manifest);
         for sst in orphan
             .ssts
             .iter()
             .filter(|s| !base_ssts.contains(s.path.as_str()))
         {
             // SST descriptor paths are relative to the namespace prefix
-            // (same resolution the read path uses).
-            let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), sst.path);
-            match self.store.head(&Path::from(absolute)).await {
-                Ok(_) => {}
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(Error::ObjectStore(e)),
+            // (same resolution the read path uses). The body first, then
+            // every side-car the base does not already reference.
+            for relative in crate::janitor::descriptor_object_paths(sst)
+                .into_iter()
+                .filter(|relative| *relative == sst.path || !base_objects.contains(relative))
+            {
+                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), relative);
+                match self.store.head(&Path::from(absolute)).await {
+                    Ok(_) => {}
+                    Err(object_store::Error::NotFound { .. }) => {
+                        warn!(
+                            version,
+                            path = %relative,
+                            "orphan manifest body references a missing object; not adopting it"
+                        );
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(Error::ObjectStore(e)),
+                }
             }
             if let Some(properties) = node_property_pages_sidecar(sst) {
                 if !properties.is_bound_to(sst) {
@@ -2650,9 +2919,31 @@ impl ManifestStore {
     }
 }
 
-/// Decode a manifest body read for `pointer`: parse, check that this build
-/// can read its storage format and that it is the version the pointer names,
-/// and build the descriptor index.
+/// The error for a commit whose outcome the store left ambiguous:
+/// [`Error::CommitOutcomeUnknown`], or with `NAMIDB_COMMIT_OUTCOME_CHECK=0`
+/// the 3.6.0 `Precondition` ("commit outcome indeterminate: ...").
+pub fn commit_outcome_unknown(version: u64, detail: String) -> Error {
+    if commit_outcome_check_enabled() {
+        Error::CommitOutcomeUnknown { version, detail }
+    } else {
+        Error::precondition(format!("commit outcome indeterminate: {detail}"))
+    }
+}
+
+/// 3.6 S1: `NAMIDB_COMMIT_OUTCOME_CHECK` (default on). A pointer create
+/// that answers `AlreadyExists` reads the pointer back and is a success when
+/// it holds this commit's exact bytes (a peer's stall repair published it),
+/// and a fence or CAS loss after the commit's WAL segment and body landed is
+/// reported as indeterminate unless the store shows another commit owns the
+/// version. `0` maps both straight to the fence / CAS loss, as 3.6.0 did.
+pub fn commit_outcome_check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("NAMIDB_COMMIT_OUTCOME_CHECK")
+            .is_ok_and(|raw| matches!(raw.trim(), "0" | "false" | "off" | "no"))
+    })
+}
+
 /// 3.6 gatefix2 (stress-r2-1): whether a claim that adopted an orphan body
 /// claims on it as published instead of resolving the pointer family again
 /// (a LIST that grows with retention). `NAMIDB_CLAIM_ADOPTED_BASE=0`
@@ -2665,6 +2956,9 @@ fn adopted_base_enabled() -> bool {
     })
 }
 
+/// Decode a manifest body read for `pointer`: parse, check that this build
+/// can read its storage format and that it is the version the pointer names,
+/// and build the descriptor index.
 fn decode_loaded_manifest(
     manifest_path: &Path,
     manifest_body: &[u8],
@@ -3371,12 +3665,15 @@ mod tests {
             .bootstrap(Uuid::now_v7())
             .await
             .expect("bootstrap adopts a pointer-less v0");
-        assert_eq!(loaded.manifest, copied, "in-memory manifest is the v0 body");
+        assert_eq!(
+            *loaded.manifest, copied,
+            "in-memory manifest is the v0 body"
+        );
         assert_eq!(loaded.pointer.version, 0);
         assert_eq!(loaded.pointer.manifest_path, v0.as_ref());
 
         let reloaded = ms.load_current().await.unwrap();
-        assert_eq!(reloaded.manifest, copied);
+        assert_eq!(*reloaded.manifest, copied);
 
         // A body that does not hold version 0 is corruption, not adopted.
         let (other_store, paths) = self::store();
@@ -3427,8 +3724,9 @@ mod tests {
         let a_next = base.manifest.next_version(fence.writer_id);
         let _committed = ms.commit(&fence, &base, a_next).await.unwrap();
 
-        // Writer B still holds the stale base; its commit must lose CAS.
-        let b_next = base.manifest.next_version(fence.writer_id);
+        // Writer B (another writer) still holds the stale base; its commit
+        // must lose CAS.
+        let b_next = base.manifest.next_version(Uuid::now_v7());
         let err = ms.commit(&fence, &base, b_next).await.unwrap_err();
         match err {
             Error::ManifestCommitCas { expected, found } => {
@@ -3651,6 +3949,36 @@ mod tests {
             .put(
                 &paths.sst_object(0, "property-parent.npp"),
                 Bytes::from(vec![0; 272]).into(),
+            )
+            .await
+            .unwrap();
+        // G3: the node locator the descriptor names is uploaded with the
+        // body too; until it is durable the orphan is not complete.
+        assert!(
+            ms.orphan_ready_to_publish(&base, orphan.version, &encoded)
+                .await
+                .unwrap()
+                .is_none(),
+            "manifest must not publish before its node locator PUT"
+        );
+        store
+            .put(
+                &paths.sst_object(0, "property-parent.nloc2"),
+                Bytes::from_static(b"nloc").into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ms.orphan_ready_to_publish(&base, orphan.version, &encoded)
+                .await
+                .unwrap()
+                .is_none(),
+            "manifest must not publish before its bloom PUT"
+        );
+        store
+            .put(
+                &paths.sst_object(0, "0195-nodes-Person.bloom"),
+                Bytes::from_static(b"bloom").into(),
             )
             .await
             .unwrap();
@@ -3956,7 +4284,7 @@ mod tests {
 
         // Try to write the same version we already have — must error out
         // *before* hitting object storage.
-        let mut bad = base.manifest.clone();
+        let mut bad = (*base.manifest).clone();
         bad.version = base.manifest.version; // not + 1
         let err = ms.commit(&fence, &base, bad).await.unwrap_err();
         match err {
@@ -4057,6 +4385,8 @@ mod tests {
     async fn cas_pointer_create_conflict_is_cas_loss() {
         // Exercises cas_pointer's AlreadyExists branch directly: PUT the body,
         // let a competitor publish the pointer first, then our create loses.
+        // The competitor here claimed the namespace (a newer epoch), so its
+        // pointer bytes differ from ours: a loss, never our commit.
         let (store, paths) = store();
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let w = Uuid::now_v7();
@@ -4066,11 +4396,12 @@ mod tests {
         let next = base.manifest.next_version(fence.writer_id);
         let pointer = ms.put_body(&fence, &base, &next).await.unwrap();
 
-        // Competitor publishes p1 first.
+        let mut competitor = pointer.clone();
+        competitor.epoch = Epoch(base.manifest.epoch.as_u64() + 1);
         store
             .put_opts(
                 &paths.pointer_version(1),
-                PutPayload::from(serde_json::to_vec(&pointer).unwrap()),
+                PutPayload::from(serde_json::to_vec(&competitor).unwrap()),
                 PutOptions::from(PutMode::Create),
             )
             .await
@@ -4080,13 +4411,38 @@ mod tests {
             .cas_pointer(&fence, &base, next, pointer)
             .await
             .unwrap_err();
-        match err {
-            Error::ManifestCommitCas { expected, found } => {
-                assert_eq!(expected, 0);
-                assert_eq!(found, 1);
-            }
-            other => panic!("expected ManifestCommitCas, got {other:?}"),
-        }
+        assert!(
+            matches!(err, Error::Fenced { .. } | Error::ManifestCommitCas { .. }),
+            "a pointer another writer published is a loss, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cas_pointer_create_conflict_with_our_bytes_is_our_commit() {
+        // 3.6 S1: the pointer already holds exactly the bytes this create
+        // sends (a peer's stall repair published our body, or a retried
+        // create): the commit is durable and is reported as committed.
+        let (store, paths) = store();
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let w = Uuid::now_v7();
+        let base = ms.bootstrap(w).await.unwrap();
+        let fence = WriterFence::new(base.manifest.epoch);
+
+        let next = base.manifest.next_version(fence.writer_id);
+        let pointer = ms.put_body(&fence, &base, &next).await.unwrap();
+        store
+            .put_opts(
+                &paths.pointer_version(1),
+                PutPayload::from(serde_json::to_vec(&pointer).unwrap()),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+            .unwrap();
+
+        let loaded = ms.cas_pointer(&fence, &base, next, pointer).await.unwrap();
+        assert_eq!(loaded.manifest.version, 1);
+        assert_eq!(loaded.manifest.writer_id, fence.writer_id);
+        assert_eq!(ms.load_current().await.unwrap().manifest.version, 1);
     }
 
     #[tokio::test]
@@ -4171,6 +4527,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         }
     }
 
@@ -4207,6 +4564,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         }
     }
 

@@ -910,7 +910,7 @@ impl Client {
                 format::inspect(
                     self.store.clone(),
                     self.paths.clone(),
-                    snapshot.manifest().manifest.clone(),
+                    (*snapshot.manifest().manifest).clone(),
                 )
                 .await
                 .map_err(map_storage_err)

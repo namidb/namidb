@@ -1859,6 +1859,15 @@ impl NodePropertyPageReader {
         self.header.property_count
     }
 
+    /// Names of the properties that have at least one cell in this SST
+    /// (from the catalog already resident after [`Self::open`]; no I/O).
+    pub fn property_names(&self) -> impl Iterator<Item = &str> {
+        self.catalog
+            .iter()
+            .filter(|entry| entry.entry_count > 0)
+            .map(|entry| entry.name.as_str())
+    }
+
     pub fn cell_count(&self) -> u64 {
         self.header.cell_count
     }

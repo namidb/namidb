@@ -1062,7 +1062,7 @@ impl WriterSession {
             records_replayed = 0;
             used_snapshot = false;
             self.fence = fence;
-            self.current = claimed;
+            self.install_current(claimed);
             self.next_wal_seq = next_wal_seq;
             self.pending = WalSegment::new(next_wal_seq);
             self.claim = ClaimState::Claimed;
@@ -2522,6 +2522,20 @@ impl WriterSession {
     /// [`commit_batch`] / [`flush`] / [`open`]. The snapshot does NOT
     /// see records that have only been queued via `upsert_*` /
     /// `tombstone_*` (they aren't durable yet).
+    /// Replace the committed manifest this session builds on. The replaced
+    /// one is dropped off the caller's thread (see [`crate::deferred_drop`]):
+    /// when this held its last reference, its destructor would otherwise run
+    /// under the writer lock.
+    fn install_current(&mut self, next: LoadedManifest) {
+        let replaced = std::mem::replace(&mut self.current, next);
+        crate::deferred_drop::defer(replaced);
+    }
+
+    /// The committed manifest this session builds on (shared, never copied).
+    pub fn current_loaded(&self) -> &LoadedManifest {
+        &self.current
+    }
+
     pub fn snapshot(&self) -> Snapshot<'_> {
         let mut snap = Snapshot::new(
             self.current.clone(),
@@ -2589,10 +2603,23 @@ impl WriterSession {
         // label name first interned in the same batch, which the committed
         // `current.manifest.label_dict` does not know about yet. The live
         // dict is a superset, so committed labels still resolve.
+        //
+        // The committed manifest is shared (an `Arc`): it is copied only when
+        // the overlay really differs from it, i.e. a label was interned or a
+        // parallel type flagged since the last commit. Otherwise the overlay
+        // snapshot shares the committed manifest, as `snapshot` does.
         let mut current = self.current.clone();
-        current.manifest.label_dict = self.label_dict.clone();
-        for edge_type in &self.pending_parallel_types {
-            current.manifest.mark_parallel_edges(edge_type);
+        let labels_differ = current.manifest.label_dict != self.label_dict;
+        let unmarked_parallel = self
+            .pending_parallel_types
+            .iter()
+            .any(|edge_type| !current.manifest.parallel_edges_marked(edge_type));
+        if labels_differ || unmarked_parallel {
+            let manifest = Arc::make_mut(&mut current.manifest);
+            manifest.label_dict = self.label_dict.clone();
+            for edge_type in &self.pending_parallel_types {
+                manifest.mark_parallel_edges(edge_type);
+            }
         }
         let mut snap = Snapshot::new(
             current,
@@ -3080,7 +3107,7 @@ impl WriterSession {
         self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         let outcome =
             install_prepared(&self.manifest_store, &self.fence, &self.current, prepared).await?;
-        self.current = outcome.committed.clone();
+        self.install_current(outcome.committed.clone());
         // Reclaim cache side-map entries for SSTs this compaction merged away.
         self.prune_sst_cache();
         Ok(outcome)
@@ -3105,7 +3132,7 @@ impl WriterSession {
             prepared,
         )
         .await?;
-        self.current = outcome.committed.clone();
+        self.install_current(outcome.committed.clone());
         self.prune_sst_cache();
         Ok(outcome)
     }
@@ -3309,7 +3336,7 @@ impl WriterSession {
         // Release the guard's disjoint mutable field borrows before publishing
         // the newly committed manifest through the rest of the session.
         drop(restore);
-        self.current = outcome.committed.clone();
+        self.install_current(outcome.committed.clone());
         // Drop cache side-map entries for SSTs this flush superseded, so the
         // (formerly insert-only) metadata/edge-stream/edge-reader maps do not
         // grow without bound under flush/compaction churn.
@@ -3361,7 +3388,7 @@ impl WriterSession {
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
-        self.current = committed;
+        self.install_current(committed);
         self.refresh_published();
         Ok(true)
     }
@@ -3500,7 +3527,7 @@ impl WriterSession {
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
-        self.current = committed.clone();
+        self.install_current(committed.clone());
         let released = self.memtable.release_flushed(&frozen);
         self.prune_sst_cache();
         self.refresh_published();
@@ -3667,7 +3694,7 @@ impl WriterSession {
         // 4. Post-commit fixup (mirror flush()) + the PR#40 next_lsn rebase:
         //    seed past the attached SST high-water so a later online write
         //    cannot be silently shadowed by an attached row.
-        self.current = committed.clone();
+        self.install_current(committed.clone());
         self.label_dict = attached_label_dict;
         self.next_lsn = self.next_lsn.max(attached_max_lsn.saturating_add(1)).max(1);
         self.refresh_published();
@@ -3767,7 +3794,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
         // 3.6 fmw: logical state changed outside the staging chokepoints.
@@ -3835,7 +3862,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
         // 3.6 fmw: logical state changed outside the staging chokepoints.
@@ -3894,7 +3921,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         // The manifest no longer references the `.vg` objects. Release both
         // decoded graphs and cached bodies immediately (and reject a late
         // decode from a stale pinned snapshot) instead of waiting for LRU
@@ -3961,7 +3988,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         // Mirrors vector DROP: purge decoded `.ft` indexes and raw bodies as
         // part of the successful metadata transition.
         self.prune_sst_cache();
@@ -4150,7 +4177,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
         // 3.6 fmw: logical state changed outside the staging chokepoints.
@@ -4492,7 +4519,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         self.refresh_published();
         Ok(version)
     }
@@ -4741,7 +4768,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         self.refresh_published();
         Ok(version)
     }
@@ -4764,7 +4791,7 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         let version = committed.manifest.version;
-        self.current = committed;
+        self.install_current(committed);
         self.refresh_published();
         self.property_index_cache.reset_preserving_node_counts();
         // 3.6 fmw: logical state changed outside the staging chokepoints.
@@ -8752,13 +8779,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_batch_retry_after_transient_wal_failure_succeeds() {
-        // Attempt 0: the pipelined WAL PUT fails transiently while the body
-        // PUT lands. The retry re-PUTs the WAL (Create succeeds — the slot
-        // is empty) and hits AlreadyExists on its own body; put_body must
-        // adopt it (identical modulo created_at) and complete the commit.
-        // Before the fix the retry died with ManifestCommitCas and the
-        // orphan body wedged the namespace.
+    async fn commit_batch_after_a_failed_wal_put_next_to_a_landed_body_is_indeterminate() {
+        // Attempt 0: the pipelined WAL PUT fails while the body PUT lands.
+        // A WAL error can hide a segment that landed with its answer lost,
+        // and a peer's stall repair adopts body + segment: the outcome is
+        // unknown (3.6 S1), never a plain retryable failure, and the session
+        // is poisoned. (3.6.0, and `NAMIDB_COMMIT_OUTCOME_CHECK=0`, kept the
+        // session and let the retry adopt its own body.)
         let fault = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
         let store: Arc<dyn ObjectStore> = fault.clone();
         let paths = make_paths("ingest-wal-retry");
@@ -8774,25 +8801,32 @@ mod tests {
         fault.fail_next_put_containing(paths.wal_segment(1).as_ref());
         let err = session.commit_batch().await.unwrap_err();
         assert!(
-            !matches!(err, Error::ManifestCommitCas { .. }),
-            "a transient WAL failure is retryable, got {err:?}"
+            err.is_commit_outcome_unknown(),
+            "a WAL failure next to a landed body is indeterminate, got {err:?}"
         );
+        assert!(session.is_poisoned());
+        drop(session);
 
-        // Same pending batch, same seq — the retry must succeed.
+        // The reopen repairs the interrupted commit (here: no segment, so
+        // the slot is fenced and the orphan body removed) and the namespace
+        // keeps committing; no orphan wedge is left behind.
+        let mut session = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let bob = sorted_node_id(2);
+        session
+            .upsert_node("Person", bob, &node_record("Bob", Some(31)))
+            .unwrap();
         let out = session.commit_batch().await.unwrap();
-        match out {
-            CommitOutcome::Committed { wal_seq, .. } => assert_eq!(wal_seq, 1),
-            other => panic!("expected Committed, got {other:?}"),
-        }
+        assert!(matches!(out, CommitOutcome::Committed { .. }));
         let snap = session.snapshot();
-        assert!(snap.lookup_node("Person", alice).await.unwrap().is_some());
+        assert!(snap.lookup_node("Person", bob).await.unwrap().is_some());
         drop(snap);
         drop(session);
 
-        // And the namespace reopens cleanly (no orphan wedge left behind).
         let session = WriterSession::open(store, paths).await.unwrap();
         let snap = session.snapshot();
-        assert!(snap.lookup_node("Person", alice).await.unwrap().is_some());
+        assert!(snap.lookup_node("Person", bob).await.unwrap().is_some());
     }
 
     #[tokio::test]

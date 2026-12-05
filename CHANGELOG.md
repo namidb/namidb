@@ -15,6 +15,278 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.6.1] - 2026-12-04
+
+3.6.1 is a patch release. Writes hold the writer lock for less time, a write
+whose outcome the object store left unknown is reported as unknown instead of
+as a retryable failure, the orphan sweep gains guards against a wrong host
+clock, a missing writer claim and copies that start mid-deletion, the NVMe
+range cache survives a full or failing drive, and several bugs found during
+the 3.6.0 rollout are fixed. There is no storage format change: a bucket
+written by 3.6.1 opens on 3.6.0 (and on 3.5.5 when it is still in storage
+format 2). See **Upgrade and rollback**.
+
+### Changed
+
+- **The writer shares the committed manifest instead of copying it.** A
+  concurrent-write fork, a read snapshot, a commit's base and the install of
+  a committed group now share one in-memory manifest (a reference count)
+  rather than deep-copying it under the writer lock, so the time a commit
+  holds the lock no longer grows with the number of SSTs and labels; the
+  read-your-own-writes overlay copies it only when a label or a parallel
+  relationship type was added since the last commit. The superseded
+  manifest and snapshot are released on a background thread
+  (`NAMIDB_DEFERRED_DROP=0` releases them inline as in 3.6.0). Nothing
+  written to the object store changes: a bucket written by this version
+  opens on 3.6.0 and 3.6.0 can claim and repair any state it leaves.
+- **The concurrent-write bounds keep their 3.6.0 defaults.**
+  `NAMIDB_CONCURRENT_WRITES_MAX` stays 64 and
+  `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` 128. With the manifest no longer
+  copied per fork, many-core hosts can take more:
+  `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` opts into 32 per CPU within
+  64..256 per namespace and 256 per process (128 of the 512 blocking threads
+  stay free for reads and file I/O); `=1` keeps the 3.6 pre-fix scaling, and
+  explicit values still win.
+
+### Fixed
+
+- **A write whose outcome is unknown is no longer reported as a retryable
+  failure.** When the final create of a commit's pointer answered "already
+  exists", the commit was always reported as lost, even when the pointer
+  held this commit's own bytes (published by another engine's stall repair
+  or by a retried request): the write was durable but the client was told
+  to retry, and a retry duplicated it. The engine now reads the pointer
+  back and reports such a commit as committed. The same holds for the log
+  segment: a segment create that landed with its answer lost, retried into
+  "already exists", was taken for another writer's segment; the commit
+  then retried under a new segment number, lost to its own first manifest
+  and answered a retryable conflict while the next claim published it. A
+  slot holding this commit's exact bytes is now this commit's segment.
+  When the commit's log segment and manifest already landed but the store
+  cannot show whether another commit took the version (a fence, a lost
+  race, an unreadable
+  pointer, or a lost answer for the log segment or manifest next to a
+  landed partner), the write is reported as of unknown outcome: HTTP 500
+  with code `commit_outcome_unknown` and `"committed": "unknown"`, Bolt
+  `Neo.DatabaseError.General.UnknownError` (never a transient error that
+  drivers retry on their own), and the writer reopens before the next
+  write. A loss the store proves (another engine's commit owns the version)
+  is still reported as before. `NAMIDB_COMMIT_OUTCOME_CHECK=0` restores
+  the 3.6.0 classification.
+
+- **The orphan sweep and the restore point window are guarded against a
+  wrong host clock, a missing writer claim and copies that start
+  mid-deletion.** All guards only make deletion rarer and are on by default
+  (see "Deletion guards" in `docs/architecture/restore-points.md`):
+  - `POST /v0/admin/sweep` waits up to 60 s for this engine's writer claim
+    (a deferred claim finishes after the open) and otherwise answers
+    `503 {"error":"writer_not_claimed"}`; with the claim it refreshes the
+    restore point window before it sweeps. Before, an admin sweep sent right
+    after an open could run before the claim had judged an interrupted
+    commit.
+  - Each maintenance cycle and each admin sweep first overwrites and HEADs
+    `<namespace>/gc/clock-probe` to read the object store's clock. When the
+    host and the store differ by more than `NAMIDB_SWEEP_MAX_CLOCK_SKEW`
+    (default `300s`, `0s` turns the probe off), or the probe fails, the cycle
+    refreshes no window, deletes no expired lease and sweeps nothing (admin
+    sweep: `503 clock_skew` / `clock_probe_failed`); otherwise the window
+    floor, lease expiry and age guards are computed from the earlier of the
+    store's time and the host's time, so no cutoff lands later than 3.6.0
+    put it.
+    Before, a host clock two days fast advanced the window floor (which never
+    moves back) by two days and voided a running backup's lease.
+    `namidb_sweep_skipped_clock_skew_total{reason}` and
+    `namidb_sweep_clock_skew_seconds` report it.
+  - A sweep pass re-checks the retention leases every
+    `NAMIDB_SWEEP_PIN_RECHECK_EVERY` deletions (default `1000`; `0` keeps
+    only the check before the first deletion) and stops when a backup, clone
+    or point-in-time copy took a lease meanwhile
+    (`namidb_sweep_aborted_by_pin_total`).
+  - A writer claim adopts an interrupted commit only when every object its
+    new SSTs reference (bloom, index side-cars, label index, locator, edge
+    point index, not only the body and property pages) is still durable;
+    otherwise the commit is dropped and the rows stay in the WAL of the
+    previous version.
+  - A backup or clone omits an optional accelerator that disappears between
+    its HEAD and its read, as it already did for one that was absent, instead
+    of failing; destination errors still fail the copy.
+  - The sweep of dead search index build jobs that runs shortly after a
+    namespace opens waits for the writer claim and for the same clock probe,
+    and judges job ages and build leases at the same earlier time. Before, it ran
+    before a deferred claim had finished and by the host clock, so a clock two
+    days fast could delete a running build's chunks.
+  - Every refresh of the restore point window (on open, on each maintenance
+    tick, before an admin sweep) holds the namespace's sweep guard, so two
+    refreshes never land out of order.
+
+- **A relationship limit is a client error with its own code.** A `CREATE`
+  that would add one more relationship to a pair already holding
+  `NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR` relationships of that type answered
+  HTTP 500 without a `code`, with the transient taxonomy that drivers retry
+  on their own, although the same statement can only fail again. It now
+  answers `409` with `code: "relationship_limit"` and
+  `Neo.ClientError.Statement.ResourceLimitExceeded` (Bolt: the same
+  non-transient class). The message is unchanged, nothing of the statement
+  is applied, and the writer keeps serving.
+- **One large unflushed document no longer fails every full-text search of
+  its label.** While a node whose indexed text exceeded
+  `NAMIDB_BM25_MAX_DOCUMENT_BYTES` (default 1 MiB) was not yet flushed, the
+  index's merge of unflushed documents gave up and handed the search to the
+  exact scan, which refuses such a document, so every `search.bm25` and
+  hybrid search on the label answered `413 search_document_limit` until the
+  next flush. The merge now scores the document the way the index will
+  after the flush (the index has always indexed such documents whole). The
+  exact scan, used when no full-text index covers the search, still refuses
+  them.
+- **`nodes(p)` of a `shortestPath` between two bound nodes ends on the whole
+  target node.** With both ends bound by an earlier `MATCH`, the single-pair
+  search ended the path on the target's row value, which carried only the
+  properties the statement read elsewhere, so the last node of `nodes(p)`
+  came back with null properties. The target is now read whole with the
+  path's other nodes, as the multi-target search already did.
+
+- **`CALL db.propertyKeys()` keeps listing undeclared property keys after a
+  flush.** The procedure answered from the declared schema, the typed-column
+  statistics and the memtable, so a property without a declared type (a
+  date, a datetime, a list or vector, a string stored next to a unique or
+  indexed property) disappeared from the answer as soon as its rows were
+  flushed, and schema browsers showed only the declared keys. Every node SST
+  now records the property keys of its live rows in the manifest
+  (`property_keys`, written at flush and compaction, at most 512 keys or
+  16 KiB of names per SST), and the procedure answers from those sets: no
+  object-store request on a warm or freshly opened engine. An SST written
+  before this field (or over the cap) contributes the names of its per-label
+  statistics, and when those cannot cover it (a list or vector property),
+  its property page catalog is read once (a header, footer and catalog range
+  per SST, a few SSTs at a time) and remembered for the life of the process.
+  The Bolt `db.propertyKeys()` answer is now the same one, instead of a full
+  scan of every label that only looked at its first rows, and a failed read
+  is reported as a transient error instead of an empty list. A key whose last
+  holder was deleted keeps being listed until compaction rewrites the SSTs
+  that still hold it. Relationship property keys are still not listed
+  (before or after a flush), as in 3.6.0. The manifest field is additive:
+  3.6.0 and 3.5.5 read a manifest that has it and drop it when they rewrite
+  the manifest, after which this release falls back to the catalogs;
+  `NAMIDB_SST_PROPERTY_KEYS=0` stops recording it.
+
+- **A full filesystem under the NVMe range cache no longer aborts the
+  server.** Foyer creates the device's block files sparse, so when the
+  filesystem filled up, device writes failed with `ENOSPC`, and Foyer 0.22.6
+  then aborted the process on its next multi-block write (an assertion in its
+  block manager after a failed batch). The device's disk space is now
+  reserved (`fallocate`) when it opens; a device that does not fit is lowered
+  to the space there is, and one with room for fewer than eight block files
+  is served from RAM (`namidb_range_cache_nvme_degraded`). Existing block
+  files keep their entries. A filesystem that cannot reserve space keeps
+  sparse files and logs a warning. The device now takes its full size on
+  disk from the start. `NAMIDB_NVME_CACHE_PREALLOCATE=0` restores sparse
+  files.
+- **A failing NVMe drive no longer aborts the server.** Reserving the space
+  only covered a full filesystem: any other failed device write (`EIO` from
+  a failing drive, a drive that went read-only, a quota) still reached the
+  same Foyer flusher path, which panicked on a later write batch (the
+  block-manager assertion, or an unwrap of the write buffer that a failed
+  batch had not returned), and `panic = "abort"` ended the process. A drive
+  that keeps reading but fails writes would have crash-looped the engine.
+  Foyer's storage crate (0.22.6) is now vendored with one change to its
+  flusher: a failed write only leaves the entries it carried unindexed
+  (they miss and are read from the object store), and the device keeps
+  running. Entries already on the device are still checked (magic, checksum,
+  full key) before they are served. Covered by a test that fails device
+  writes with `RLIMIT_FSIZE`; the unpatched crate panicked within a second.
+- **The first reads after a start no longer wait for the NVMe cache to be
+  recovered.** The device's recovery scan ran inside the first read that
+  needed the shared range cache, so every query that arrived meanwhile waited
+  for it (about 0.1 s per GB of device). The device now opens in the
+  background: until it is recovered, reads go to the object store without
+  caching, then they use the device (`NAMIDB_NVME_CACHE_DEFER_OPEN=0` waits as
+  before). The scan reads 32 blob indexes at once instead of 4
+  (`NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY`).
+- **A large NVMe device no longer runs out of file descriptors.** The device
+  keeps one open file per 16 MiB block, so a 32 GiB device needed 2048 open
+  files and a container with the common 1024 limit could not open it (it fell
+  back to RAM). The server raises its soft open-file limit to the hard limit
+  at start (`NAMIDB_RAISE_NOFILE=0` leaves it); a device whose block files
+  would still take more than half of the limit is lowered to what fits; and
+  devices above 128 GiB get larger blocks (doubling up to 1 GiB, so at most
+  8192 block files: 512 MiB blocks for 4 TiB).
+- **Block files the NVMe device no longer uses are removed.** A device whose
+  capacity was lowered kept the block files past its new end on disk, and a
+  change of block size left entries at offsets nothing looks at. The cache
+  directory now records its block size (`.namidb-range-cache-geometry`); at
+  open, block files past the device's end are deleted, and a directory laid
+  out with another block size is emptied.
+- Bit flips, garbage, truncated and deleted block files, under a running
+  cache and across a restart, have regression tests: damaged entries are
+  refetched from the object store, never served.
+
+### Added
+
+- `NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES` (default 64 KiB, a multiple of 4 KiB):
+  the smallest entry the NVMe tier stores. Smaller entries, such as 16 KiB
+  vector-row pages, stay in RAM. Lowering it lets them reach the device, at
+  128 bytes of reserved index RAM per minimum entry of device capacity.
+
+- **`NAMIDB_SWEEP_EVERY_TICKS` (`--sweep-every-ticks`, default `1`).** The
+  periodic sweep runs on the first maintenance tick after a namespace opens
+  and then every N ticks, while the restore point window lease is still
+  refreshed every tick. Every sweep LISTs the namespace's `manifest/`,
+  `sst/`, `wal/`, `build/` and `manifest/pins/` prefixes in full, so N cuts
+  those LIST requests by N, at the cost of reclaiming up to N intervals
+  later.
+- **The sweep report counts every object by family, action and reason.**
+  `JanitorReport` (the admin sweep's JSON body) gains `classes` (rows of
+  `family`, `action`, `reason`, `objects`, `bytes`, filled in dry runs too,
+  so a `{"dry_run": true}` sweep can be compared with an offline
+  classification of a bucket inventory), `clock_skew_secs` and
+  `pin_rechecks`.
+
+### On-disk compatibility
+
+- A 3.6.0 cache directory of up to 128 GiB opens with the same layout and
+  keeps its entries; this release adds a geometry marker and allocates the
+  holes of its block files. A device above 128 GiB now uses larger blocks
+  and fewer block files: its 3.6.0 directory (no marker) keeps the block
+  files the new layout still opens, whose entries are served only if they
+  pass Foyer's checksum and key checks (otherwise they are refetched), and the
+  rest are deleted. 3.6.0 opens a directory written by this release and
+  ignores the marker.
+
+### Upgrade and rollback
+
+- **No storage format change.** 3.6.1 writes the manifest, WAL, SST and
+  pointer formats of 3.6.0. A database in storage format 2 still rolls back
+  to 3.5.5, and one in format 3 to 3.6.0. The only additions are the
+  manifest's `property_keys` per node SST, which 3.6.0 and 3.5.5 read and
+  drop when they rewrite the manifest, the `<namespace>/gc/clock-probe`
+  object, which older releases ignore (no sweep lists `gc/`), and the NVMe
+  cache directory's geometry marker. 3.6.0 claims and repairs every
+  interrupted commit this release can leave.
+- **Rolling back to 3.6.0** loses only what 3.6.1 adds: unknown commit
+  outcomes are reported as retryable failures again, the sweep runs without
+  the clock, claim and lease re-check guards, and `db.propertyKeys()` falls
+  back to the 3.6.0 answer once the manifest has been rewritten.
+- **New settings and their defaults.** All are read at start.
+
+  | Setting | Default | Effect |
+  |---|---|---|
+  | `NAMIDB_COMMIT_OUTCOME_CHECK` | on | Unknown commit outcomes are reported as `commit_outcome_unknown`; `0` restores the 3.6.0 classification. |
+  | `NAMIDB_DEFERRED_DROP` | on | Superseded manifests and snapshots are released on a background thread; `0` releases them inline. |
+  | `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU` | unset (64 per namespace, 128 per process, as in 3.6.0) | New value `2` opts into 32 per CPU within 64..256 and 256 per process; `1` keeps the 3.6 pre-fix scaling. |
+  | `NAMIDB_SWEEP_MAX_CLOCK_SKEW` (`--sweep-max-clock-skew`) | `300s` | Beyond this host/store clock difference, or on a failed probe, maintenance refreshes no window and deletes nothing; `0s` turns the probe off. |
+  | `NAMIDB_SWEEP_PIN_RECHECK_EVERY` (`--sweep-pin-recheck-every`) | `1000` | Retention leases are re-checked every N deletions; `0` keeps only the check before the first deletion. |
+  | `NAMIDB_SWEEP_EVERY_TICKS` (`--sweep-every-ticks`) | `1` | The sweep runs on the first maintenance tick and every Nth; the window is refreshed every tick. |
+  | `NAMIDB_SST_PROPERTY_KEYS` | on | Node SSTs record their property keys in the manifest; `0` stops recording. |
+  | `NAMIDB_NVME_CACHE_PREALLOCATE` | on | The NVMe device reserves its disk space at open; `0` keeps sparse files. |
+  | `NAMIDB_NVME_CACHE_DEFER_OPEN` | on | The NVMe device opens in the background; `0` waits for its recovery. |
+  | `NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY` | `32` | Blob indexes read at once during device recovery (3.6.0: 4). |
+  | `NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES` | 64 KiB | Smallest entry stored on the NVMe device. |
+  | `NAMIDB_RAISE_NOFILE` | on | The server raises its soft open-file limit to the hard limit at start; `0` leaves it. |
+
+  The admin sweep can now answer `503` with `writer_not_claimed`,
+  `clock_skew` or `clock_probe_failed`; a caller that runs it right after an
+  open should retry.
+
 ## [3.6.0] - 2026-12-01
 
 3.6.0 is a feature release. Write statements run concurrently, relationships
@@ -64,8 +336,9 @@ anything on its side. Each one names its switch, if it has one.
 - **An inline property map on a `MATCH` relationship filters.**
   `MATCH (a)-[r:T {p: 1}]->(b)` ignored the map in 3.5.5 (also under `SET`
   and `DELETE`, and a `count(r)` returned the whole type). It now filters,
-  so results can shrink. The same map on a variable-length or `OPTIONAL`
-  relationship is rejected with a message pointing to `WHERE`.
+  so results can shrink, also in `OPTIONAL MATCH`. The same map on a
+  variable-length relationship is rejected with a message pointing to
+  `WHERE`.
   `NAMIDB_MATCH_REL_PROPERTIES=0` restores the 3.5.5 behaviour.
 - **HTTP renders temporal values as ISO-8601.** A `DATE` value is now
   `"2026-11-25"` instead of a day count (`"20782"`); MCP also renders
@@ -6950,7 +7223,8 @@ Change License: Apache License 2.0).
 - LDBC-shaped synthetic benchmark harness with a paired Kùzu runner
   under [`bench/`](./bench/).
 
-[Unreleased]: https://github.com/namidb/namidb/compare/v3.6.0...HEAD
+[Unreleased]: https://github.com/namidb/namidb/compare/v3.6.1...HEAD
+[3.6.1]: https://github.com/namidb/namidb/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/namidb/namidb/compare/v3.5.5...v3.6.0
 [3.5.5]: https://github.com/namidb/namidb/compare/v3.5.4...v3.5.5
 [3.5.4]: https://github.com/namidb/namidb/compare/v3.5.3...v3.5.4

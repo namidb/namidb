@@ -19,11 +19,13 @@ pub mod backup;
 pub mod cache;
 pub mod cache_budget;
 pub mod cancel;
+pub mod clock_probe;
 pub mod cold_path; // 3.6 fcold
 pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
 pub mod deferred_counters; // 3.6 c-write
+pub mod deferred_drop;
 pub mod error;
 pub mod fence;
 pub mod flush;
@@ -169,11 +171,12 @@ pub use ingest::{
     PARALLEL_TYPES_FROM_FOLD_ENV,
 };
 // 3.6 fmw: concurrent write statements.
+pub use clock_probe::{probe_store_clock, ClockProbe, DEFAULT_MAX_CLOCK_SKEW};
 pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};
 pub use ingest::ForkOutcome;
 pub use janitor::{
     descriptor_object_paths, manifest_object_paths, sweep_orphans, sweep_orphans_with,
-    JanitorReport, SweepOptions, DEFAULT_SUPERSEDED_MIN_AGE,
+    JanitorReport, SweepClass, SweepOptions, DEFAULT_PIN_RECHECK_EVERY, DEFAULT_SUPERSEDED_MIN_AGE,
 };
 pub use local::LocalFileObjectStore;
 pub use manifest::{
@@ -223,9 +226,10 @@ pub use recovery::{
     MemtableSnapshotEntry, MemtableSnapshotFile, RecoveredMemtable, WalEntry, WalOp,
 };
 pub use restore_point::{
-    list_restore_points, refresh_restore_point_lease, release_restore_point_lease,
-    resolve_restore_point, restore_point_window, AsOf, RestorePoint, RestorePointLease,
-    RestorePointPage, RestorePointResolution, RestorePointWindow, MAX_RESTORE_POINT_PAGE,
+    list_restore_points, refresh_restore_point_lease, refresh_restore_point_lease_at,
+    release_restore_point_lease, resolve_restore_point, restore_point_window, AsOf, RestorePoint,
+    RestorePointLease, RestorePointPage, RestorePointResolution, RestorePointWindow,
+    MAX_RESTORE_POINT_PAGE,
 };
 pub use sst::paged_index::set_default_spool_dir;
 #[cfg(feature = "vector-index")]

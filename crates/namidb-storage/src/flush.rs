@@ -1429,6 +1429,8 @@ fn prepare_node_pending(
     node_locator.property_pages = Some(property_pages);
     index_sidecars.push(property_sidecar);
 
+    let (per_label_property_stats, property_keys) =
+        compute_per_label_property_stats_and_keys(rows, schema, label_dict)?;
     let descriptor = SstDescriptor {
         id,
         kind: SstKind::Nodes,
@@ -1454,7 +1456,8 @@ fn prepare_node_pending(
         composite_equality_indices,
         label_index,
         node_locator: Some(node_locator),
-        per_label_property_stats: compute_per_label_property_stats(rows, schema, label_dict)?,
+        per_label_property_stats,
+        property_keys: sst_property_keys_enabled().then_some(property_keys),
     };
 
     Ok(PendingSst {
@@ -1686,6 +1689,15 @@ impl LabelIndexCollector {
     }
 }
 
+/// 3.6.1: whether flush and compaction record each node SST's property-key
+/// set in the manifest ([`crate::manifest::SstDescriptor::property_keys`]).
+/// `NAMIDB_SST_PROPERTY_KEYS=0` stops it; readers then use the per-label
+/// stats and property page catalogs, as for SSTs written by 3.6.0.
+pub(crate) fn sst_property_keys_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_SST_PROPERTY_KEYS"))
+}
+
 /// Compute per-(label, property) statistics for an id-primary node SST
 /// (RFC 025). Walks the reconciled rows, and for every label a row carries,
 /// folds each scalar property value into a `(LabelId, property)` accumulator:
@@ -1693,11 +1705,14 @@ impl LabelIndexCollector {
 /// label's live-row count minus the non-null count (a property absent / null /
 /// non-scalar on a row carrying the label counts as null). Tombstones
 /// contribute nothing (only `MemOp::Upsert` rows are folded).
-pub(crate) fn compute_per_label_property_stats(
+///
+/// 3.6.1: the same pass also yields the SST's bounded property-key set
+/// ([`crate::manifest::SstDescriptor::property_keys`]).
+pub(crate) fn compute_per_label_property_stats_and_keys(
     rows: &[NodeRow],
     schema: &Schema,
     label_dict: &LabelDictionary,
-) -> Result<Vec<PerLabelPropertyStat>> {
+) -> Result<(Vec<PerLabelPropertyStat>, crate::manifest::SstPropertyKeys)> {
     let mut collector = PerLabelStatsCollector::new();
     for row in rows {
         let MemOp::Upsert(payload) = &row.op else {
@@ -1706,7 +1721,7 @@ pub(crate) fn compute_per_label_property_stats(
         let rec = NodeWriteRecord::decode(payload)?;
         collector.observe(&rec);
     }
-    collector.finish(schema, label_dict)
+    collector.finish_with_keys(schema, label_dict)
 }
 
 /// One `(LabelId, property)` accumulator of [`PerLabelStatsCollector`].
@@ -1717,13 +1732,18 @@ struct PerLabelStatAcc {
     non_null: u64,
 }
 
-/// Streaming accumulator behind [`compute_per_label_property_stats`]: the
+/// Streaming accumulator behind [`compute_per_label_property_stats_and_keys`]: the
 /// compaction merge feeds it one reconciled winner record at a time, so the
 /// stats only ever hold the per-`(label, property)` accumulators — never
 /// the merged rows themselves.
 pub(crate) struct PerLabelStatsCollector {
     accs: BTreeMap<(u32, String), PerLabelStatAcc>,
     live_per_label: BTreeMap<u32, u64>,
+    /// 3.6.1: every non-null property key of the observed rows (labelled or
+    /// not, any value type), bounded by the manifest cap.
+    keys: std::collections::BTreeSet<String>,
+    key_bytes: usize,
+    keys_truncated: bool,
 }
 
 impl PerLabelStatsCollector {
@@ -1731,10 +1751,29 @@ impl PerLabelStatsCollector {
         Self {
             accs: BTreeMap::new(),
             live_per_label: BTreeMap::new(),
+            keys: std::collections::BTreeSet::new(),
+            key_bytes: 0,
+            keys_truncated: false,
         }
     }
 
     pub(crate) fn observe(&mut self, rec: &NodeWriteRecord) {
+        if !self.keys_truncated {
+            for (name, value) in &rec.properties {
+                if matches!(value, Value::Null) || self.keys.contains(name) {
+                    continue;
+                }
+                self.key_bytes += name.len();
+                self.keys.insert(name.clone());
+                if self.keys.len() > crate::manifest::SST_PROPERTY_KEYS_MAX
+                    || self.key_bytes > crate::manifest::SST_PROPERTY_KEYS_MAX_BYTES
+                {
+                    self.keys_truncated = true;
+                    self.keys.clear();
+                    break;
+                }
+            }
+        }
         for &lid in &rec.labels {
             *self.live_per_label.entry(lid).or_default() += 1;
             for (name, value) in &rec.properties {
@@ -1764,6 +1803,21 @@ impl PerLabelStatsCollector {
         }
     }
 
+    /// [`Self::finish`] plus the bounded property-key set of the observed
+    /// rows.
+    pub(crate) fn finish_with_keys(
+        mut self,
+        schema: &Schema,
+        label_dict: &LabelDictionary,
+    ) -> Result<(Vec<PerLabelPropertyStat>, crate::manifest::SstPropertyKeys)> {
+        let keys = if self.keys_truncated {
+            crate::manifest::SstPropertyKeys::truncated()
+        } else {
+            crate::manifest::SstPropertyKeys::from_names(std::mem::take(&mut self.keys))
+        };
+        Ok((self.finish(schema, label_dict)?, keys))
+    }
+
     /// Fold the accumulators into the manifest-level stat rows.
     pub(crate) fn finish(
         self,
@@ -1773,6 +1827,7 @@ impl PerLabelStatsCollector {
         let Self {
             mut accs,
             live_per_label,
+            ..
         } = self;
 
         // Seed declared-but-absent properties. A property declared on a label
@@ -2860,6 +2915,7 @@ fn prepare_edge_pending(
         label_index: None,
         node_locator: None,
         per_label_property_stats: Vec::new(),
+        property_keys: None,
     };
 
     PendingSst {

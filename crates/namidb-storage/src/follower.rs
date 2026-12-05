@@ -1455,7 +1455,7 @@ fn carries_node_caches(
         // only gates the unflag, never a cached node value.
         parallel_edge_meta,
         relationship_indexes,
-    } = &prev.manifest.manifest;
+    } = &*prev.manifest.manifest;
     let n = &next.manifest.manifest;
     let same_metadata = *schema == n.schema
         && *label_dict == n.label_dict

@@ -78,6 +78,49 @@ as a `floor`, which keeps strictly more (it is only slower, since it loads
 every version above the floor). A scope this build does not know is read as a
 `floor` for the same reason.
 
+## Deletion guards
+
+Every rule above compares a time the writer computes with times the object
+store assigned, and assumes the namespace's writer is the one deleting. The
+maintenance loop and `POST /v0/admin/sweep` check both before they refresh
+the window or delete anything. The guards only ever make deletion rarer, so
+they are on by default:
+
+| Guard | Rule | Setting (default) |
+| --- | --- | --- |
+| Writer claim | An admin sweep waits up to 60 s for this engine's writer claim (a deferred claim finishes in the background after the open) and otherwise answers `503 {"error":"writer_not_claimed"}`. With the claim it refreshes the window before it sweeps. The maintenance loop already waited for the claim. | always on |
+| Clock probe | Each maintenance cycle and each admin sweep first overwrites and HEADs `<namespace>/gc/clock-probe`; its `Last-Modified` is the store's time. When the store and the host differ by more than the allowed skew, or the probe fails, the cycle refreshes no window, deletes no expired lease and sweeps nothing (admin sweep: `503 clock_skew` / `clock_probe_failed`), and counts `namidb_sweep_skipped_clock_skew_total`. Otherwise the floor cutoff, lease expiry and every age guard are computed from the earlier of the store's time and the host's time, so no cutoff lands later than the host clock alone (3.6.0) put it. | `NAMIDB_SWEEP_MAX_CLOCK_SKEW` (`300s`; `0s` turns the probe off) |
+| Pin re-check | Besides the re-check before the first deletion, a pass re-lists the pin leases every N deletions and stops (`aborted_by_pin`) when a backup, clone or point-in-time copy took a lease below its horizon meanwhile. | `NAMIDB_SWEEP_PIN_RECHECK_EVERY` (`1000`; `0` keeps only the first) |
+| Orphan adoption | A writer claim adopts an interrupted commit (a manifest body without its pointer) only when every object its new SSTs reference (body, bloom, index side-cars, label index, locator, edge point index) is still there; otherwise the body is dropped and the namespace stays on the previous version, whose WAL still holds the rows. | always on |
+| Backup copies | An optional accelerator that disappears between a copy's HEAD and its read is omitted (its descriptor cleared), as when it was absent; a destination failure still fails the copy. | always on |
+| Open build sweep | The sweep of dead search index build jobs shortly after a namespace opens waits for the writer claim and the clock probe, and judges job ages and build leases at the same earlier time; refused, it deletes nothing until the next open (the periodic sweep reclaims dead jobs too). | as the clock probe |
+| Sweep cadence | The periodic sweep runs on the first tick after a namespace opens and then every N ticks; the window lease (with its clock probe) is still refreshed every tick. Each sweep LISTs `manifest/`, `sst/`, `wal/`, `build/` and `manifest/pins/` in full, so N cuts those LIST requests by N and delays reclaim by at most N intervals. | `NAMIDB_SWEEP_EVERY_TICKS` (`1`) |
+
+`gc/` is outside every prefix a sweep lists, in this release and the ones
+before it, and a backup copies a manifest closure only, so the probe object
+is invisible to older engines and to backups. Every window refresh (on
+open, on each tick, before an admin sweep) holds the namespace's sweep
+guard, so two refreshes that read the same lease never land out of order. Retention pin holders write
+their lease expiry by their own clock: within the allowed skew a lease is
+judged at most that much early or late, well inside its 15-minute TTL.
+
+### The sweep report
+
+`JanitorReport` (the admin sweep's JSON body, and the periodic sweep's log
+line) carries `classes`: one row per family, action and reason with the
+object count and bytes, filled in dry runs too, so a dry run
+(`{"dry_run": true}`) can be compared with an offline classification of a
+bucket inventory family by family. Families are `sst` (bodies and mandatory
+side-cars), `sst_accelerator` (`.nloc2`, `.nloc`, `.npp`, `.epidx`, and an
+`.eqidx_*` / `.idx_*` `.pidx` whose sibling `.bin` is listed), `sst_other`,
+`wal`, `wal_other`, `manifest_body`, `manifest_pointer`, `manifest_other`,
+`pin_lease`, `build` and `memtable_snapshot`; actions are `keep` and
+`reclaim`; reasons name the rule (`live`, `restore_window`, `too_young`,
+`retained`, `window_floor`, `point_pinned`, `superseded`, `orphan`,
+`retired`, `expired`, and so on). The reclaim rows add up to the bytes the
+pass frees. `clock_skew_secs` is the probe's measurement and `pin_rechecks`
+the re-checks the pass ran.
+
 ## Storage cost
 
 The window keeps everything the namespace writes during `retention + min_age`:

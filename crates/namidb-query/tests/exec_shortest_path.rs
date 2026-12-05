@@ -509,3 +509,93 @@ async fn all_shortest_paths_keeps_every_same_level_arrival() {
         }
     }
 }
+
+/// 3.6.1: with both ends bound by an earlier MATCH, the single-pair
+/// (bidirectional) route ended `nodes(p)` on the target's row value, which
+/// projection pushdown had cut to the properties the statement reads
+/// elsewhere (here only `name`, for the seek), so the last node came back
+/// without its properties. Run through the optimizer, as the server does,
+/// on unflushed and on flushed rows.
+#[tokio::test]
+async fn a_bound_target_ends_the_path_with_all_its_properties() {
+    use namidb_core::schema::{DataType, LabelDef, PropertyDef, SchemaBuilder};
+    use namidb_query::{optimize, StatsCatalog};
+
+    let schema = SchemaBuilder::new()
+        .label(LabelDef {
+            name: "Person".into(),
+            properties: vec![
+                PropertyDef::new("name", DataType::Utf8, true).unwrap(),
+                PropertyDef::new("age", DataType::Int64, true).unwrap(),
+            ],
+        })
+        .unwrap()
+        .build();
+    let mut writer = WriterSession::open(store(), paths("sp-bound-target"))
+        .await
+        .unwrap();
+    let ids: Vec<NodeId> = (0..4).map(|_| NodeId::new()).collect();
+    for (i, &id) in ids.iter().enumerate() {
+        let mut record = person(&format!("n{i}"));
+        record
+            .properties
+            .insert("age".into(), CoreValue::I64(30 + i as i64));
+        writer.upsert_node("Person", id, &record).unwrap();
+    }
+    for pair in ids.windows(2) {
+        writer
+            .upsert_edge("KNOWS", pair[0], pair[1], &edge())
+            .unwrap();
+    }
+    writer.commit_batch().await.unwrap();
+
+    let cases = [
+        ("n3", vec![30, 31, 32, 33]),
+        // One hop: no interior at all.
+        ("n1", vec![30, 31]),
+    ];
+    for flushed in [false, true] {
+        if flushed {
+            writer.flush(schema.clone()).await.unwrap();
+        }
+        let snapshot = writer.snapshot();
+        for (target, expected) in &cases {
+            let before = namidb_storage::route_telemetry::snapshot().shortest_bidirectional;
+            let q = parse(&format!(
+                "MATCH (a:Person {{name: 'n0'}}), (b:Person {{name: '{target}'}}) \
+                 MATCH p = shortestPath((a)-[:KNOWS*..5]->(b)) \
+                 RETURN [n IN nodes(p) | n.age] AS ages, last(nodes(p)) AS end"
+            ))
+            .unwrap();
+            let plan = optimize(lower(&q).unwrap(), &StatsCatalog::empty());
+            let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+            assert_eq!(rows.len(), 1, "flushed={flushed} target={target}");
+            let ages: Vec<i64> = match rows[0].get("ages") {
+                Some(RuntimeValue::List(items)) => items
+                    .iter()
+                    .map(|v| match v {
+                        RuntimeValue::Integer(age) => *age,
+                        other => panic!("flushed={flushed} target={target}: age {other:?}"),
+                    })
+                    .collect(),
+                other => panic!("ages not a list: {other:?}"),
+            };
+            assert_eq!(&ages, expected, "flushed={flushed} target={target}");
+            match rows[0].get("end") {
+                Some(RuntimeValue::Node(node)) => {
+                    assert_eq!(
+                        node.properties.get("name"),
+                        Some(&RuntimeValue::String((*target).into())),
+                        "flushed={flushed}"
+                    );
+                }
+                other => panic!("end not a node: {other:?}"),
+            }
+            let after = namidb_storage::route_telemetry::snapshot().shortest_bidirectional;
+            assert!(
+                after > before,
+                "the single pair takes the bidirectional route"
+            );
+        }
+    }
+}

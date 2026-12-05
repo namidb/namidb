@@ -337,6 +337,15 @@ fn shared_posting_lengths() -> &'static Mutex<SnapshotByteCache<String, usize>> 
     CACHE.get_or_init(|| Mutex::new(SnapshotByteCache::new(4 * 1024 * 1024, 32 * 1024)))
 }
 
+/// Process-wide memo of the property page catalog names of node SSTs that
+/// record no key set in the manifest (`Snapshot::observed_property_keys`).
+/// Keyed by store and object path; SSTs are immutable. About 4 MiB at most.
+fn shared_catalog_names() -> &'static Mutex<SnapshotByteCache<String, Arc<Vec<String>>>> {
+    static CACHE: std::sync::OnceLock<Mutex<SnapshotByteCache<String, Arc<Vec<String>>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SnapshotByteCache::new(4 * 1024 * 1024, 16 * 1024)))
+}
+
 /// One equality sidecar probe: the postings it found, the posting length it
 /// advertised, and whether the posting was read only in part.
 type SidecarProbe = (Arc<EqualityPropertySidecar>, usize, bool);
@@ -4828,6 +4837,118 @@ impl<'mt> Snapshot<'mt> {
         set.into_iter().collect()
     }
 
+    /// Every property key observable through this snapshot, for
+    /// `db.propertyKeys()`: declared schema properties, legacy SST column
+    /// stats, the key set each flushed node SST records in the manifest
+    /// ([`SstDescriptor::property_keys`]), and the memtable delta (a key
+    /// written but never flushed still counts).
+    ///
+    /// 3.6.1: before this, a property without a `PropertyDef` (it rides in
+    /// the `__overflow_json` stream / property pages at flush) vanished from
+    /// the answer once its rows were flushed. Node SSTs written by this
+    /// build carry their key set, so the warm and cold answer is
+    /// manifest-only. An SST without the set (written before it existed, or
+    /// over [`crate::manifest::SST_PROPERTY_KEYS_MAX`] keys) contributes the
+    /// names of its per-label stats; when those cannot cover its property
+    /// page catalog (`property_count`, e.g. a list or vector property) the
+    /// catalog itself is read once (header, footer and catalog ranges) and
+    /// remembered for the life of the process, since an SST is immutable.
+    ///
+    /// A key whose last holder was deleted (or had it removed) keeps being
+    /// listed until compaction rewrites the SSTs that still hold an older
+    /// version carrying it, the same convention other engines follow.
+    pub async fn observed_property_keys(&self) -> Result<Vec<String>> {
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for label in self.observed_labels() {
+            for key in self.observed_property_types_for_label(&label).keys() {
+                set.insert(key.clone());
+            }
+        }
+        let mut catalogs: Vec<&SstDescriptor> = Vec::new();
+        for sst in &self.manifest.manifest.ssts {
+            if sst.kind != SstKind::Nodes {
+                continue;
+            }
+            if let Some(keys) = sst.property_keys.as_ref().filter(|keys| !keys.truncated) {
+                set.extend(keys.keys.iter().cloned());
+                continue;
+            }
+            let mut from_stats: BTreeSet<&str> = BTreeSet::new();
+            for stat in &sst.per_label_property_stats {
+                if stat.min.is_some() || stat.max.is_some() {
+                    from_stats.insert(stat.property.as_str());
+                }
+            }
+            set.extend(from_stats.iter().map(|name| (*name).to_string()));
+            let uncovered = crate::manifest::node_property_pages_sidecar(sst)
+                .is_some_and(|pages| pages.property_count as usize > from_stats.len());
+            if uncovered {
+                catalogs.push(sst);
+            }
+        }
+        if !catalogs.is_empty() {
+            use futures::StreamExt;
+            // Built eagerly (no closure in the stream type) so the future
+            // stays `Send` for every caller lifetime.
+            let mut pending = Vec::with_capacity(catalogs.len());
+            for sst in catalogs {
+                pending.push(self.node_property_catalog_names(sst));
+            }
+            let mut reads = futures::stream::iter(pending).buffer_unordered(8);
+            while let Some(names) = reads.next().await {
+                if let Some(names) = names? {
+                    set.extend(names.iter().cloned());
+                }
+            }
+        }
+        for (key, entry) in self.node_entries() {
+            let MemKey::Node { .. } = key else { continue };
+            let MemOp::Upsert(payload) = &entry.op else {
+                continue;
+            };
+            let record = NodeWriteRecord::decode(payload)?;
+            for (key, value) in &record.properties {
+                if !matches!(value, Value::Null) {
+                    set.insert(key.clone());
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    /// Property names in the property page catalog of one node SST that
+    /// records no key set, remembered process-wide (keyed by store and
+    /// object path; the object is immutable). `None` when the SST has no
+    /// usable property pages.
+    async fn node_property_catalog_names(
+        &self,
+        desc: &SstDescriptor,
+    ) -> Result<Option<Arc<Vec<String>>>> {
+        let Some(pages) = crate::manifest::node_property_pages_sidecar(desc) else {
+            return Ok(None);
+        };
+        let key = format!(
+            "{}|{}/{}",
+            crate::range_cache::cache_store_token(&self.store),
+            self.paths.namespace_prefix().as_ref(),
+            pages.path
+        );
+        if let Some(names) = shared_catalog_names().lock().unwrap().get(&key) {
+            return Ok(Some(names));
+        }
+        let Some(reader) = self.node_property_reader(desc).await? else {
+            return Ok(None);
+        };
+        let names: Vec<String> = reader.property_names().map(str::to_string).collect();
+        let bytes = names.iter().map(|name| name.len() + 24).sum::<usize>();
+        let names = Arc::new(names);
+        shared_catalog_names()
+            .lock()
+            .unwrap()
+            .insert(key, names.clone(), bytes);
+        Ok(Some(names))
+    }
+
     /// Observed property names and types for `label`, merging the
     /// declared `LabelDef` with `PropertyColumnStats` from every node
     /// SST in scope.
@@ -4845,35 +4966,10 @@ impl<'mt> Snapshot<'mt> {
     /// map; the writer never saw a non-null value to record.
     ///
     /// What this method does *not* report: properties supplied at
-    /// `CREATE` time without a matching `PropertyDef`. The flush path
-    /// drops those into the `__overflow_json` stream (RFC-002 §2.1)
-    /// rather than into typed columns, so the manifest has no type
-    /// information to surface. Schema-introspection callers that need
-    /// those still have to sample the actual data.
-    /// Every property key observable through this snapshot: declared schema
-    /// properties, SST column stats, and the memtable delta (a key written
-    /// but never flushed still counts — `db.propertyKeys()` serves this).
-    pub fn observed_property_keys(&self) -> Result<Vec<String>> {
-        use std::collections::BTreeSet;
-        let mut set: BTreeSet<String> = BTreeSet::new();
-        for label in self.observed_labels() {
-            for key in self.observed_property_types_for_label(&label).keys() {
-                set.insert(key.clone());
-            }
-        }
-        for (key, entry) in self.node_entries() {
-            let MemKey::Node { .. } = key else { continue };
-            let MemOp::Upsert(payload) = &entry.op else {
-                continue;
-            };
-            let record = NodeWriteRecord::decode(payload)?;
-            for key in record.properties.keys() {
-                set.insert(key.clone());
-            }
-        }
-        Ok(set.into_iter().collect())
-    }
-
+    /// `CREATE` time without a matching `PropertyDef` in id-primary node
+    /// SSTs (they ride in `__overflow_json` / property pages, with no
+    /// per-label type in these stats). [`Self::observed_property_keys`]
+    /// reports their names; per-label typed introspection still samples.
     pub fn observed_property_types_for_label(
         &self,
         label: &str,
@@ -16178,10 +16274,17 @@ impl SnapshotCell {
     fn publish(&self, snap: Arc<OwnedSnapshot>) {
         crate::search_progress::record_cell(self.progress_id, &snap.manifest().manifest);
         let version = snap.manifest_version();
-        let mut inner = self.inner.lock().expect("snapshot cell poisoned");
-        *inner = snap;
-        // Under the lock: concurrent publishes announce in publish order.
-        self.version_tx.send_replace(version);
+        let replaced = {
+            let mut inner = self.inner.lock().expect("snapshot cell poisoned");
+            let replaced = std::mem::replace(&mut *inner, snap);
+            // Under the lock: concurrent publishes announce in publish order.
+            self.version_tx.send_replace(version);
+            replaced
+        };
+        // The superseded snapshot (often the last holder of its manifest and
+        // memtable) is dropped off the publisher's thread, which usually
+        // holds the writer lock.
+        crate::deferred_drop::defer(replaced);
     }
 
     /// Pick up the current snapshot, registering its version as live until
@@ -16368,6 +16471,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: vec![],
+            property_keys: None,
         }
     }
 
@@ -16643,7 +16747,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
 
@@ -16690,7 +16794,7 @@ mod tests {
         let paths = make_paths("read-deadline");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
 
@@ -16815,7 +16919,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(indexed_city_label())
@@ -16908,7 +17012,7 @@ mod tests {
         let paths = make_paths("eqidx-optional-fallback");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(indexed_city_label())
@@ -17039,7 +17143,7 @@ mod tests {
         let paths = make_paths("label-scoped-sidecar-fallback");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(LabelDef {
@@ -17160,8 +17264,8 @@ mod tests {
         let paths = make_paths("global-prefix-sparse-label");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let other_label = base.manifest.label_dict.intern("Other").0;
-        let norma_label = base.manifest.label_dict.intern("Norma").0;
+        let other_label = base.manifest_mut().label_dict.intern("Other").0;
+        let norma_label = base.manifest_mut().label_dict.intern("Norma").0;
         let schema = SchemaBuilder::new()
             .label(label("Other"))
             .unwrap()
@@ -17234,7 +17338,7 @@ mod tests {
         let paths = make_paths("limited-index-overlap-memtable");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let norma = base.manifest.label_dict.intern("Norma").get();
+        let norma = base.manifest_mut().label_dict.intern("Norma").get();
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Norma".into(),
@@ -17417,8 +17521,8 @@ mod tests {
         let paths = make_paths("ordered-prefix-multi-sst-frontier");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let other = base.manifest.label_dict.intern("Other").0;
-        let norma = base.manifest.label_dict.intern("Norma").0;
+        let other = base.manifest_mut().label_dict.intern("Other").0;
+        let norma = base.manifest_mut().label_dict.intern("Norma").0;
         let schema = SchemaBuilder::new()
             .label(label("Other"))
             .unwrap()
@@ -17496,8 +17600,8 @@ mod tests {
         let paths = make_paths("ordered-prefix-exact-safe-frontier");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let other = base.manifest.label_dict.intern("Other").get();
-        let norma = base.manifest.label_dict.intern("Norma").get();
+        let other = base.manifest_mut().label_dict.intern("Other").get();
+        let norma = base.manifest_mut().label_dict.intern("Norma").get();
         let schema = SchemaBuilder::new()
             .label(label("Other"))
             .unwrap()
@@ -17602,7 +17706,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(indexed_city_label())
@@ -17663,7 +17767,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(indexed_city_label())
@@ -17718,7 +17822,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(indexed_city_label())
@@ -17774,7 +17878,7 @@ mod tests {
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // No flush here: the snapshot reads the live memtable. Seed the dict so
         // the record's on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
 
         let alice = sorted_node_id(2);
         let mut mt = Memtable::new();
@@ -18877,7 +18981,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
 
@@ -18929,7 +19033,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person".
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
 
@@ -19179,7 +19283,7 @@ mod tests {
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the on-row LabelId(0) resolves to "Person" for both
         // the flushed SST rows and the live-memtable rows.
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
 
@@ -19363,6 +19467,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         };
 
         let empty = Memtable::new();
@@ -19395,6 +19500,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
             ..descriptor.clone()
         };
         assert!(snap
@@ -19420,7 +19526,7 @@ mod tests {
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Seed the dict so the recovered record's on-row LabelId(0) resolves to
         // "Person". `next_version` clones the dict forward into `with_wal`.
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
 
         let alice = sorted_node_id(5);
@@ -19473,7 +19579,7 @@ mod tests {
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Bake a declared schema into the manifest directly so the
         // snapshot sees it without going through a writer commit.
-        base.manifest.schema = SchemaBuilder::new()
+        base.manifest_mut().schema = SchemaBuilder::new()
             .label(person_label())
             .unwrap()
             .edge_type(knows_edge())
@@ -19500,8 +19606,8 @@ mod tests {
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         // Two distinct labels: "Person" -> LabelId(0), "Company" -> LabelId(1).
         // Seed the dict so each record's on-row id resolves to its name.
-        base.manifest.label_dict.intern("Person");
-        base.manifest.label_dict.intern("Company");
+        base.manifest_mut().label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Company");
 
         // Two nodes with distinct labels, one edge that ties them
         // together, no `SchemaBuilder` ever ran.
@@ -19554,8 +19660,8 @@ mod tests {
         // Seed the dict so each flushed SST row's on-row id resolves to its
         // name (`next_version` clones the dict forward into the committed
         // manifest).
-        base.manifest.label_dict.intern("Person");
-        base.manifest.label_dict.intern("Company");
+        base.manifest_mut().label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Company");
         let fence = WriterFence::new(base.manifest.epoch);
 
         // Declare the node labels so the flush writes node SSTs, but leave
@@ -19649,7 +19755,7 @@ mod tests {
         let paths = make_paths("schema-props-declared-only");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.schema = SchemaBuilder::new().label(person_label()).unwrap().build();
+        base.manifest_mut().schema = SchemaBuilder::new().label(person_label()).unwrap().build();
         let mt = Memtable::new();
         let view = mt.snapshot_view();
         let snap = Snapshot::new(base, &view, store, paths);
@@ -19677,7 +19783,7 @@ mod tests {
         let paths = make_paths("schema-props-drift");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.schema = SchemaBuilder::new()
+        base.manifest_mut().schema = SchemaBuilder::new()
             // Declared schema only knows about `name`.
             .label(LabelDef {
                 name: "Person".into(),
@@ -19687,7 +19793,7 @@ mod tests {
             .build();
         // Inject a stale SST descriptor that still reports an `age`
         // column from before the migration.
-        base.manifest.ssts.push(SstDescriptor {
+        base.manifest_mut().ssts.push(SstDescriptor {
             id: Uuid::now_v7(),
             kind: SstKind::Nodes,
             scope: "Person".into(),
@@ -19726,6 +19832,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         });
         base = LoadedManifest::new(
             base.pointer,
@@ -19818,7 +19925,7 @@ mod tests {
     ) -> (LoadedManifest, String) {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
 
@@ -19838,7 +19945,7 @@ mod tests {
             flush_batch_with_row_group_rows(rows_per_group, &ms, &fence, &base, &schema, rows)
                 .await;
         let desc = committed
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|d| matches!(d.kind, SstKind::Nodes))
@@ -19919,7 +20026,7 @@ mod tests {
     ) {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Doc");
+        base.manifest_mut().label_dict.intern("Doc");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(limited_doc_label())
@@ -19993,7 +20100,7 @@ mod tests {
     ) -> LoadedManifest {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Doc");
+        base.manifest_mut().label_dict.intern("Doc");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(object_native_doc_label(embedding_dim as u32))
@@ -20138,7 +20245,7 @@ mod tests {
 
         let mut incompatible = committed.clone();
         incompatible
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|descriptor| descriptor.kind == SstKind::Nodes)
@@ -20168,7 +20275,7 @@ mod tests {
                 .unwrap();
         let mut no_pages = committed.clone();
         no_pages
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|descriptor| descriptor.kind == SstKind::Nodes)
@@ -20444,7 +20551,7 @@ mod tests {
         // node SST: the footer/page CRC salt binds its exact SST UUID.
         let mut transplanted = committed.clone();
         transplanted
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|descriptor| descriptor.kind == SstKind::Nodes)
@@ -20600,7 +20707,7 @@ mod tests {
         let paths = make_paths("node-predicate-after-lww");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Doc");
+        base.manifest_mut().label_dict.intern("Doc");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(limited_doc_label())
@@ -20708,8 +20815,8 @@ mod tests {
     ) -> LoadedManifest {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: &str, labels: Vec<u32>| MemOp::Upsert(labelled_payload(name, labels));
@@ -20755,7 +20862,7 @@ mod tests {
         let paths = make_paths("binary-vectors-mixed");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Device");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         // Whole-number floats survive the JSON memtable payload bit for bit.
@@ -20913,8 +21020,8 @@ mod tests {
         let paths = make_paths("tiny-label-projected");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: &str, labels: Vec<u32>| MemOp::Upsert(labelled_payload(name, labels));
@@ -20981,8 +21088,8 @@ mod tests {
         let paths = make_paths("small-label-projected-disjoint");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: &str, labels: Vec<u32>| MemOp::Upsert(labelled_payload(name, labels));
@@ -21096,8 +21203,8 @@ mod tests {
         let paths = make_paths("dense-label-memtable-decodes");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: &str, labels: Vec<u32>| MemOp::Upsert(labelled_payload(name, labels));
@@ -21267,7 +21374,7 @@ mod tests {
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
         for label in 0..5 {
-            base.manifest.label_dict.intern(&format!("L{label}"));
+            base.manifest_mut().label_dict.intern(&format!("L{label}"));
         }
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().build();
@@ -21404,7 +21511,7 @@ mod tests {
             let ms = ManifestStore::new(store.clone(), paths.clone());
             let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
             for name in &names {
-                base.manifest.label_dict.intern(name);
+                base.manifest_mut().label_dict.intern(name);
             }
             let fence = WriterFence::new(base.manifest.epoch);
             let schema = SchemaBuilder::new().build();
@@ -21451,7 +21558,7 @@ mod tests {
                     let mut committed = second.clone();
                     if parquet_only {
                         // The SSTs without their property pages.
-                        let mut manifest = committed.manifest.clone();
+                        let mut manifest = (*committed.manifest).clone();
                         for desc in &mut manifest.ssts {
                             if let Some(locator) = desc.node_locator.as_mut() {
                                 locator.property_pages = None;
@@ -21668,8 +21775,8 @@ mod tests {
         let paths = make_paths("sparse-label-overlap");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: &str, labels: Vec<u32>| MemOp::Upsert(labelled_payload(name, labels));
@@ -21831,8 +21938,8 @@ mod tests {
         let paths = make_paths("delete-only-flush");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: &str, labels: Vec<u32>| MemOp::Upsert(labelled_payload(name, labels));
@@ -21886,8 +21993,8 @@ mod tests {
         let paths = make_paths("stale-postings-limit");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let first = flush_batch(
@@ -21969,8 +22076,8 @@ mod tests {
         let paths = make_paths("overlap-membership");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         // Even ids are Devices, odd ones Other.
@@ -22083,7 +22190,7 @@ mod tests {
         // range reaches its postings. The locator still keeps the ones it
         // does not hold off the point reader.
         let with_manifest = |edit: &dyn Fn(&mut SstDescriptor)| {
-            let mut manifest = committed.manifest.clone();
+            let mut manifest = (*committed.manifest).clone();
             manifest
                 .ssts
                 .iter_mut()
@@ -22124,7 +22231,7 @@ mod tests {
         // SSTs that share keys and LSNs have no newest one: fail closed.
         let mut tangled = committed.clone();
         for desc in tangled
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .filter(|desc| desc.kind == SstKind::Nodes)
@@ -22158,8 +22265,8 @@ mod tests {
         let paths = make_paths("two-phase-selected-rows");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: &str, labels: Vec<u32>| MemOp::Upsert(labelled_payload(name, labels));
@@ -22194,7 +22301,7 @@ mod tests {
         .await;
         // Without label postings (an SST written before the label index) the
         // sidecar routes cannot run, so every Device scan below is two-phase.
-        let mut manifest = second.manifest.clone();
+        let mut manifest = (*second.manifest).clone();
         for desc in manifest
             .ssts
             .iter_mut()
@@ -22258,8 +22365,8 @@ mod tests {
         let paths = make_paths("overlap-filtered-limit");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
-        base.manifest.label_dict.intern("Other");
+        base.manifest_mut().label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Other");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         // `name` is a declared column, `tag` lives in the overflow JSON.
@@ -22319,7 +22426,7 @@ mod tests {
         .await;
         // Without label postings the label routes cannot answer, so every
         // scan below is the structural merge.
-        let mut manifest = second.manifest.clone();
+        let mut manifest = (*second.manifest).clone();
         for desc in manifest
             .ssts
             .iter_mut()
@@ -22482,7 +22589,7 @@ mod tests {
         let paths = make_paths("overlap-filtered-legacy");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Device");
+        base.manifest_mut().label_dict.intern("Device");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(device_label()).unwrap().build();
         let upsert = |name: String, tag: i64, labels: Vec<u32>| {
@@ -22533,7 +22640,7 @@ mod tests {
 
         // Rewrite the second SST as a label-scoped body: same rows in the same
         // order, `name` declared, no property pages.
-        let mut manifest = second.manifest.clone();
+        let mut manifest = (*second.manifest).clone();
         let idx = manifest
             .ssts
             .iter()
@@ -22730,7 +22837,7 @@ mod tests {
         let mutate_node = |loaded: &mut LoadedManifest,
                            mutate: &mut dyn FnMut(&mut SstDescriptor)| {
             let descriptor = loaded
-                .manifest
+                .manifest_mut()
                 .ssts
                 .iter_mut()
                 .find(|descriptor| descriptor.kind == SstKind::Nodes)
@@ -22781,7 +22888,7 @@ mod tests {
 
         let mut descending_label_ids = committed.clone();
         let other_id = descending_label_ids
-            .manifest
+            .manifest_mut()
             .label_dict
             .intern("Other")
             .get();
@@ -22854,7 +22961,7 @@ mod tests {
         second_index.label_count = 1;
         second_index.posting_count = 1;
         second_index.per_label_counts = vec![(doc_id, 1)];
-        overflow.manifest.ssts.push(second);
+        overflow.manifest_mut().ssts.push(second);
         assert_eq!(count(overflow.clone(), None), None);
         assert_eq!(count(overflow, Some("Doc")), None);
     }
@@ -22866,7 +22973,7 @@ mod tests {
         let (_ms, _fence, _schema, mut committed) =
             limited_doc_fixture(&store, &paths, 8, 4, false).await;
         let descriptor = committed
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|descriptor| descriptor.kind == SstKind::Nodes)
@@ -22998,7 +23105,7 @@ mod tests {
         let paths = make_paths("batch-node-locator");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
         const TOTAL: usize = 32_768;
@@ -23077,7 +23184,7 @@ mod tests {
         let paths = make_paths("optional-accelerator-fallback");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(LabelDef {
@@ -23116,7 +23223,7 @@ mod tests {
         // body is structurally valid.
         let mut stale = committed.clone();
         stale
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|sst| sst.kind == SstKind::Nodes)
@@ -23225,7 +23332,7 @@ mod tests {
         let paths = make_paths("equality-authority-markers");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new()
             .label(indexed_city_label())
@@ -23313,7 +23420,7 @@ mod tests {
         // exact scan fallback without touching a deliberately missing path.
         let mut legacy = committed;
         let equality = legacy
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|descriptor| descriptor.kind == SstKind::Nodes)
@@ -23477,7 +23584,7 @@ mod tests {
         // behave exactly like the historical full decode.
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        base.manifest.label_dict.intern("Person");
+        base.manifest_mut().label_dict.intern("Person");
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
         let rows: Vec<(NodeId, u64, MemOp)> = (1..=6u8)
@@ -23491,7 +23598,7 @@ mod tests {
             .collect();
         let mut committed = flush_batch(&ms, &fence, &base, &schema, rows).await;
         committed
-            .manifest
+            .manifest_mut()
             .ssts
             .iter_mut()
             .find(|sst| sst.kind == SstKind::Nodes)
@@ -23569,7 +23676,7 @@ mod tests {
         let paths = make_paths("mixed-unique-equality-coverage");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let person_lid = base.manifest.label_dict.intern("Person").get();
+        let person_lid = base.manifest_mut().label_dict.intern("Person").get();
         let fence = WriterFence::new(base.manifest.epoch);
         let person = LabelDef {
             name: "Person".into(),
@@ -23615,7 +23722,7 @@ mod tests {
                 .unwrap();
         }
         let stats = finish.stats;
-        base.manifest.ssts.push(SstDescriptor {
+        base.manifest_mut().ssts.push(SstDescriptor {
             id: legacy_sst_id,
             kind: SstKind::Nodes,
             scope: "Person".into(),
@@ -23641,6 +23748,7 @@ mod tests {
             label_index: None,
             node_locator: None,
             per_label_property_stats: Vec::new(),
+            property_keys: None,
         });
         base = LoadedManifest::new(
             base.pointer.clone(),
@@ -23812,8 +23920,8 @@ mod tests {
         let paths = make_paths("sidecar-scope");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let account_lid = base.manifest.label_dict.intern("Account").get();
-        let widget_lid = base.manifest.label_dict.intern("Widget").get();
+        let account_lid = base.manifest_mut().label_dict.intern("Account").get();
+        let widget_lid = base.manifest_mut().label_dict.intern("Widget").get();
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().build();
 
@@ -23883,8 +23991,8 @@ mod tests {
         // descriptor accordingly; accepting the same map on an id-primary
         // (`scope == ""`) SST could hide an equal value owned by another
         // label, so current rolling-upgrade code rejects that unsafe shape.
-        committed.manifest.ssts[account_sst].scope = "Account".into();
-        committed.manifest.ssts[account_sst]
+        committed.manifest_mut().ssts[account_sst].scope = "Account".into();
+        committed.manifest_mut().ssts[account_sst]
             .unique_property_indices
             .push(crate::manifest::UniquePropertyIndexDescriptor {
                 property: "code".into(),
@@ -23952,8 +24060,8 @@ mod tests {
         let paths = make_paths("global-property-postings");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let a_label = base.manifest.label_dict.intern("A").get();
-        let b_label = base.manifest.label_dict.intern("B").get();
+        let a_label = base.manifest_mut().label_dict.intern("A").get();
+        let b_label = base.manifest_mut().label_dict.intern("B").get();
         let fence = WriterFence::new(base.manifest.epoch);
         let key_def = || {
             PropertyDef::new("key", DataType::Utf8, false)
@@ -24255,6 +24363,7 @@ mod tests {
                 label_index: None,
                 node_locator: None,
                 per_label_property_stats: vec![],
+                property_keys: None,
             }
         }
 
@@ -24295,6 +24404,7 @@ mod tests {
                 }),
                 node_locator: None,
                 per_label_property_stats: vec![],
+                property_keys: None,
             }
         }
 
@@ -24302,27 +24412,31 @@ mod tests {
         let paths = make_paths("index-freshness-label-range");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let note_label = base.manifest.label_dict.intern("Note").get();
-        let other_label = base.manifest.label_dict.intern("Other").get();
-        base.manifest.vector_indexes.push(VectorIndexDescriptor {
-            name: "note_vec".into(),
-            label: "Note".into(),
-            property: "embedding".into(),
-            dim: 4,
-            metric: VectorMetric::Cosine,
-            r: 16,
-            l_build: 32,
-            alpha: 1.2,
-            quantization: VectorQuantization::None,
-        });
-        base.manifest.text_indexes.push(TextIndexDescriptor::new(
-            "note_ft".into(),
-            "Note".into(),
-            vec!["body".into()],
-        ));
+        let note_label = base.manifest_mut().label_dict.intern("Note").get();
+        let other_label = base.manifest_mut().label_dict.intern("Other").get();
+        base.manifest_mut()
+            .vector_indexes
+            .push(VectorIndexDescriptor {
+                name: "note_vec".into(),
+                label: "Note".into(),
+                property: "embedding".into(),
+                dim: 4,
+                metric: VectorMetric::Cosine,
+                r: 16,
+                l_build: 32,
+                alpha: 1.2,
+                quantization: VectorQuantization::None,
+            });
+        base.manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                "note_ft".into(),
+                "Note".into(),
+                vec!["body".into()],
+            ));
         let member_min = *sorted_node_id(10).as_bytes();
         let member_max = *sorted_node_id(20).as_bytes();
-        base.manifest.ssts.extend([
+        base.manifest_mut().ssts.extend([
             index_sst(SstKind::VectorGraph, "note_vec", member_min, member_max, 10),
             index_sst(SstKind::TextIndex, "note_ft", member_min, member_max, 10),
         ]);
@@ -24357,7 +24471,7 @@ mod tests {
         // A new, unrelated-label UUIDv7 range is disjoint from every index
         // member range: it cannot add a Note or remove/relabel an indexed id.
         let mut unrelated = base.clone();
-        unrelated.manifest.ssts.push(node_sst(
+        unrelated.manifest_mut().ssts.push(node_sst(
             *sorted_node_id(30).as_bytes(),
             *sorted_node_id(30).as_bytes(),
             20,
@@ -24368,7 +24482,7 @@ mod tests {
         // A live write carrying the indexed label is always dirty, even when
         // its id range is disjoint (new Note document).
         let mut same_label = base.clone();
-        same_label.manifest.ssts.push(node_sst(
+        same_label.manifest_mut().ssts.push(node_sst(
             *sorted_node_id(30).as_bytes(),
             *sorted_node_id(30).as_bytes(),
             20,
@@ -24379,7 +24493,7 @@ mod tests {
         // Relabel/update of an existing member carries only Other now. Its id
         // still overlaps the member range, so the index cannot serve stale.
         let mut relabel = base.clone();
-        relabel.manifest.ssts.push(node_sst(
+        relabel.manifest_mut().ssts.push(node_sst(
             *sorted_node_id(15).as_bytes(),
             *sorted_node_id(15).as_bytes(),
             20,
@@ -24390,7 +24504,7 @@ mod tests {
         // Even a disjoint range cannot be label-scoped when the Nodes SST has
         // no label-index metadata: it might carry a new Note row.
         let mut unknown_labels = base.clone();
-        unknown_labels.manifest.ssts.push(node_sst(
+        unknown_labels.manifest_mut().ssts.push(node_sst(
             *sorted_node_id(30).as_bytes(),
             *sorted_node_id(30).as_bytes(),
             20,
@@ -24401,7 +24515,7 @@ mod tests {
         // Tombstone-only SSTs have no live label-index sidecar. Absence of that
         // proof remains conservative and forces fallback.
         let mut tombstone = base.clone();
-        tombstone.manifest.ssts.push(node_sst(
+        tombstone.manifest_mut().ssts.push(node_sst(
             *sorted_node_id(15).as_bytes(),
             *sorted_node_id(15).as_bytes(),
             20,
@@ -24412,11 +24526,11 @@ mod tests {
         // Legacy index descriptors used 00..FF, so an unrelated SST can never
         // prove range disjointness until authoritative recompaction rebuilds it.
         let mut legacy = base.clone();
-        for desc in &mut legacy.manifest.ssts {
+        for desc in &mut legacy.manifest_mut().ssts {
             desc.min_key = [0u8; 16];
             desc.max_key = [0xFFu8; 16];
         }
-        legacy.manifest.ssts.push(node_sst(
+        legacy.manifest_mut().ssts.push(node_sst(
             *sorted_node_id(30).as_bytes(),
             *sorted_node_id(30).as_bytes(),
             20,
@@ -24427,21 +24541,21 @@ mod tests {
         // Multiple index SSTs: a fresh descriptor's LSN must not mask a change
         // that is newer than and overlaps the older descriptor.
         let mut multiple = base.clone();
-        multiple.manifest.ssts.push(index_sst(
+        multiple.manifest_mut().ssts.push(index_sst(
             SstKind::VectorGraph,
             "note_vec",
             *sorted_node_id(40).as_bytes(),
             *sorted_node_id(50).as_bytes(),
             30,
         ));
-        multiple.manifest.ssts.push(index_sst(
+        multiple.manifest_mut().ssts.push(index_sst(
             SstKind::TextIndex,
             "note_ft",
             *sorted_node_id(40).as_bytes(),
             *sorted_node_id(50).as_bytes(),
             30,
         ));
-        multiple.manifest.ssts.push(node_sst(
+        multiple.manifest_mut().ssts.push(node_sst(
             *sorted_node_id(15).as_bytes(),
             *sorted_node_id(15).as_bytes(),
             20,
@@ -24489,7 +24603,7 @@ mod tests {
         let paths = make_paths("unique-sidecar-posting-lsn");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let account_lid = base.manifest.label_dict.intern("Account").get();
+        let account_lid = base.manifest_mut().label_dict.intern("Account").get();
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().build();
 
@@ -24575,7 +24689,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            committed.manifest.ssts[sst_idx]
+            committed.manifest_mut().ssts[sst_idx]
                 .unique_property_indices
                 .push(crate::manifest::UniquePropertyIndexDescriptor {
                     property: "code".into(),
@@ -24610,8 +24724,8 @@ mod tests {
         let paths = make_paths("sidecar-scope-mem");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let widget_lid = base.manifest.label_dict.intern("Widget").get();
-        let fresh_lid = base.manifest.label_dict.intern("Fresh").get();
+        let widget_lid = base.manifest_mut().label_dict.intern("Widget").get();
+        let fresh_lid = base.manifest_mut().label_dict.intern("Fresh").get();
         let fence = WriterFence::new(base.manifest.epoch);
         let schema = SchemaBuilder::new().build();
 
@@ -24662,8 +24776,8 @@ mod tests {
         let paths = make_paths("sidecar-scope-eq");
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
-        let person_lid = base.manifest.label_dict.intern("Person").get();
-        let widget_lid = base.manifest.label_dict.intern("Widget").get();
+        let person_lid = base.manifest_mut().label_dict.intern("Person").get();
+        let widget_lid = base.manifest_mut().label_dict.intern("Widget").get();
         let fence = WriterFence::new(base.manifest.epoch);
         // `city` is declared indexed, so the Person flush emits an equality
         // sidecar for it.
@@ -24726,7 +24840,7 @@ mod tests {
                     })
             })
             .expect("Widget SST present");
-        committed.manifest.ssts[widget_sst]
+        committed.manifest_mut().ssts[widget_sst]
             .equality_property_indices
             .push(crate::manifest::EqualityIndexDescriptor {
                 property: "city".into(),

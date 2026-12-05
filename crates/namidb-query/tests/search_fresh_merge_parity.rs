@@ -668,3 +668,53 @@ async fn past_the_bound_the_read_scans_and_requests_a_flush() {
         hits(&run(&oracle.snapshot(), &cypher, &params).await)
     );
 }
+
+/// 3.6.1: an unflushed document larger than `NAMIDB_BM25_MAX_DOCUMENT_BYTES`
+/// made the freshness merge give up, and the exact scan it fell back to
+/// refuses an oversized document, so every search of the label answered
+/// `search_document_limit` until the next flush. The index itself indexes
+/// such a document at flush, so the merge now scores it the same way: the
+/// answer before the flush is exactly the flushed index's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_unflushed_document_is_merged_not_refused() {
+    let (mut writer, mut model) = indexed("fresh-oversized", Layout::Ft4Base).await;
+    let limit = namidb_storage::search_workspace::bm25_max_document_bytes();
+    let mut doc = model.new_doc(20_000);
+    let body = "graph engine ".repeat(limit / 13 + 64);
+    assert!(body.len() > limit);
+    doc.body = Some(body);
+    let big = NodeId::new();
+    model.write(&mut writer, big, doc);
+    writer.commit_batch().await.unwrap();
+
+    let parsed = namidb_storage::text::parse_query("graph");
+    assert!(
+        writer
+            .snapshot()
+            .text_search(INDEX, LABEL, &parsed, Some(10))
+            .await
+            .unwrap()
+            .is_some(),
+        "the merge must serve, not fall back to the exact scan"
+    );
+    let mut fresh = Vec::new();
+    for k in [Some(10), None] {
+        let (cypher, params) = bm25("graph engine", k, None);
+        let served = hits(&run(&writer.snapshot(), &cypher, &params).await);
+        assert!(
+            served.iter().any(|(id, _)| *id == big),
+            "k={k:?}: the oversized document is a hit"
+        );
+        fresh.push(served);
+    }
+
+    writer.flush(schema()).await.unwrap();
+    for (k, fresh) in [Some(10), None].into_iter().zip(fresh) {
+        let (cypher, params) = bm25("graph engine", k, None);
+        assert_eq!(
+            hits(&run(&writer.snapshot(), &cypher, &params).await),
+            fresh,
+            "k={k:?}: the merged answer is the flushed index's"
+        );
+    }
+}

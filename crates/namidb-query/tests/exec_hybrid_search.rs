@@ -681,12 +681,15 @@ mod indexed_sparse_filter {
             .bootstrap(uuid::Uuid::now_v7())
             .await
             .unwrap();
-        let label_id = current.manifest.label_dict.intern("Doc");
-        current.manifest.text_indexes.push(TextIndexDescriptor::new(
-            INDEX_NAME.into(),
-            "Doc".into(),
-            vec!["body".into()],
-        ));
+        let label_id = current.manifest_mut().label_dict.intern("Doc");
+        current
+            .manifest_mut()
+            .text_indexes
+            .push(TextIndexDescriptor::new(
+                INDEX_NAME.into(),
+                "Doc".into(),
+                vec!["body".into()],
+            ));
         let schema = SchemaBuilder::new()
             .label(LabelDef {
                 name: "Doc".into(),

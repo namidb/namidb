@@ -1220,8 +1220,6 @@ dependencies = [
 [[package]]
 name = "foyer-storage"
 version = "0.22.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "118192f532ba013f0cdc607efc22324b9ed855baed185608af0daa986e835c6b"
 dependencies = [
  "allocator-api2",
  "anyhow",
@@ -2236,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "namidb"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "namidb-core",
  "namidb-graph",
@@ -2246,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-ann"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "namidb-core",
  "rand 0.8.6",
@@ -2259,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-bench"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2287,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-bolt"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2307,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-cli"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2328,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-core"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2344,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-graph"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -2366,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-markdown"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2389,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-mcp"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2409,10 +2407,11 @@ dependencies = [
 
 [[package]]
 name = "namidb-py"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "bytes",
  "chrono",
+ "foyer-storage",
  "namidb-core",
  "namidb-markdown",
  "namidb-query",
@@ -2427,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-query"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2453,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-server"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2495,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-storage"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "anyhow",
  "arrow",

@@ -133,7 +133,7 @@ pub async fn copy_namespace_snapshot_resumable(
     let src_manifests = ManifestStore::new(src_store.clone(), src_paths.clone());
     let manifest: Manifest = match version {
         Some(v) => src_manifests.load_manifest_at(v).await?,
-        None => src_manifests.load_current().await?.manifest,
+        None => Arc::unwrap_or_clone(src_manifests.load_current().await?.manifest),
     };
     let source_version = manifest.version;
 
@@ -735,21 +735,30 @@ async fn copy_optional_accelerator(
 ) -> Result<Option<u64>> {
     let from = Path::from(format!("{}/{}", src_prefix.as_ref(), relative));
     let to = Path::from(format!("{}/{}", dst_prefix.as_ref(), relative));
-    match src.head(&from).await {
-        Ok(_) => {}
-        Err(object_store::Error::NotFound { .. }) => {
+    // A source that is gone, at the first HEAD or at any read of the copy
+    // (a sweep reclaimed it between the two), is an absent accelerator.
+    // Every destination failure propagates: in particular a destination
+    // multipart `NotFound` must not be mistaken for an absent source
+    // accelerator and silently swallowed.
+    match copy_object_tolerant(src, dst, &from, &to, COPY_PART_SIZE, resume).await? {
+        CopyOutcome::Copied(size) => Ok(Some(size)),
+        CopyOutcome::SourceMissing(_) => {
             debug!(
                 path = relative,
                 "optional snapshot accelerator is absent; omitting its destination descriptor"
             );
-            return Ok(None);
+            Ok(None)
         }
-        Err(error) => return Err(Error::ObjectStore(error)),
     }
-    // Once the source is known to exist, propagate every copy failure. In
-    // particular a destination multipart `NotFound` must not be mistaken for
-    // an absent source accelerator and silently swallowed.
-    copy_object(src, dst, &from, &to, resume).await.map(Some)
+}
+
+/// What [`copy_object_tolerant`] did.
+enum CopyOutcome {
+    Copied(u64),
+    /// The source answered `NotFound` (to the HEAD or to a part read).
+    /// Nothing was written at the destination: a multipart upload was
+    /// aborted before completion, so it never became visible.
+    SourceMissing(object_store::Error),
 }
 
 /// [`copy_object`] with the part size explicit so tests can force the
@@ -771,30 +780,82 @@ async fn copy_object_with_part_size(
     part_size: usize,
     resume: bool,
 ) -> Result<u64> {
+    match copy_object_tolerant(src, dst, from, to, part_size, resume).await? {
+        CopyOutcome::Copied(size) => Ok(size),
+        CopyOutcome::SourceMissing(error) => {
+            tracing::warn!(path = %from, %error, "snapshot object copy failed: the source is gone");
+            Err(Error::ObjectStore(error))
+        }
+    }
+}
+
+/// [`copy_object_with_part_size`] that reports a missing source as
+/// [`CopyOutcome::SourceMissing`] instead of an error.
+async fn copy_object_tolerant(
+    src: &Arc<dyn ObjectStore>,
+    dst: &Arc<dyn ObjectStore>,
+    from: &Path,
+    to: &Path,
+    part_size: usize,
+    resume: bool,
+) -> Result<CopyOutcome> {
     let started = std::time::Instant::now();
-    let meta = src.head(from).await.map_err(Error::ObjectStore)?;
+    let meta = match src.head(from).await {
+        Ok(meta) => meta,
+        Err(error @ object_store::Error::NotFound { .. }) => {
+            return Ok(CopyOutcome::SourceMissing(error))
+        }
+        Err(error) => return Err(Error::ObjectStore(error)),
+    };
     let size = meta.size;
     if resume {
         match dst.head(to).await {
             Ok(existing) if existing.size == size => {
                 debug!(path = %to, size, "snapshot object already copied; keeping it");
-                return Ok(size);
+                return Ok(CopyOutcome::Copied(size));
             }
             Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
             Err(error) => return Err(Error::ObjectStore(error)),
         }
     }
     let result = copy_object_parts(src, dst, from, to, part_size, size, meta.e_tag).await;
-    if let Err(error) = &result {
-        tracing::warn!(
-            path = %from,
-            size,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            %error,
-            "snapshot object copy failed"
-        );
+    match result {
+        Ok(len) => Ok(CopyOutcome::Copied(len)),
+        Err(PartsError::SourceMissing(error)) => Ok(CopyOutcome::SourceMissing(error)),
+        Err(PartsError::Other(error)) => {
+            tracing::warn!(
+                path = %from,
+                size,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                %error,
+                "snapshot object copy failed"
+            );
+            Err(error)
+        }
     }
-    result
+}
+
+/// A failed [`copy_object_parts`]: the source read answered `NotFound`, or
+/// anything else (a destination error included).
+enum PartsError {
+    SourceMissing(object_store::Error),
+    Other(Error),
+}
+
+impl From<Error> for PartsError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// A source part read's error, with `NotFound` told apart.
+fn source_read_error(error: Error) -> PartsError {
+    match error {
+        Error::ObjectStore(error @ object_store::Error::NotFound { .. }) => {
+            PartsError::SourceMissing(error)
+        }
+        other => PartsError::Other(other),
+    }
 }
 
 async fn copy_object_parts(
@@ -805,7 +866,7 @@ async fn copy_object_parts(
     part_size: usize,
     size: u64,
     e_tag: Option<String>,
-) -> Result<u64> {
+) -> std::result::Result<u64, PartsError> {
     let part = part_size.max(1) as u64;
     if size <= part {
         // An empty object has no range to read (a zero-length range is
@@ -813,7 +874,9 @@ async fn copy_object_parts(
         let bytes = if size == 0 {
             bytes::Bytes::new()
         } else {
-            read_part(src, from, 0..size, e_tag.as_deref()).await?
+            read_part(src, from, 0..size, e_tag.as_deref())
+                .await
+                .map_err(source_read_error)?
         };
         let len = bytes.len() as u64;
         dst.put_opts(
@@ -821,11 +884,15 @@ async fn copy_object_parts(
             PutPayload::from(bytes),
             PutOptions::from(PutMode::Overwrite),
         )
-        .await?;
+        .await
+        .map_err(|e| PartsError::Other(Error::ObjectStore(e)))?;
         return Ok(len);
     }
 
-    let upload = dst.put_multipart(to).await.map_err(Error::ObjectStore)?;
+    let upload = dst
+        .put_multipart(to)
+        .await
+        .map_err(|e| PartsError::Other(Error::ObjectStore(e)))?;
     let mut write = WriteMultipart::new_with_chunk_size(upload, part_size);
     let ranges = (0..size.div_ceil(part)).map(|i| i * part..((i + 1) * part).min(size));
     let e_tag = e_tag.as_deref();
@@ -835,28 +902,31 @@ async fn copy_object_parts(
     let streamed = async {
         let mut len = 0u64;
         while let Some(bytes) = parts.next().await {
-            let bytes = bytes?;
+            let bytes = bytes.map_err(source_read_error)?;
             len += bytes.len() as u64;
             // Backpressure: don't read the source faster than the parts
             // upload, or the copy degrades into buffering.
             write
                 .wait_for_capacity(COPY_MAX_IN_FLIGHT_PARTS)
                 .await
-                .map_err(Error::ObjectStore)?;
+                .map_err(|e| PartsError::Other(Error::ObjectStore(e)))?;
             write.put(bytes);
         }
         if len != size {
-            return Err(Error::precondition(format!(
+            return Err(PartsError::Other(Error::precondition(format!(
                 "snapshot object {from} read {len} bytes of {size}"
-            )));
+            ))));
         }
-        Ok::<u64, Error>(len)
+        Ok::<u64, PartsError>(len)
     }
     .await;
     drop(parts);
     match streamed {
         Ok(len) => {
-            write.finish().await.map_err(Error::ObjectStore)?;
+            write
+                .finish()
+                .await
+                .map_err(|e| PartsError::Other(Error::ObjectStore(e)))?;
             Ok(len)
         }
         Err(e) => {
@@ -1600,6 +1670,271 @@ mod tests {
                         || index.paged.is_some()
                         || index.paged_build_unsupported
                 })));
+    }
+
+    /// Source store whose optional accelerators vanish between the copy's
+    /// HEAD and its first GET (a sweep reclaimed them mid-copy), and whose
+    /// `fail_puts_of` destination writes fail.
+    #[derive(Debug)]
+    struct VanishingStore {
+        inner: Arc<dyn ObjectStore>,
+        vanish: Vec<String>,
+        vanished: AtomicUsize,
+        fail_puts_of: Option<String>,
+    }
+
+    impl std::fmt::Display for VanishingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "VanishingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for VanishingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if self
+                .fail_puts_of
+                .as_deref()
+                .is_some_and(|suffix| location.as_ref().ends_with(suffix))
+            {
+                return Err(object_store::Error::Generic {
+                    store: "vanishing",
+                    source: "injected destination failure".into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if !options.head
+                && self
+                    .vanish
+                    .iter()
+                    .any(|relative| location.as_ref().ends_with(relative.as_str()))
+            {
+                self.inner.delete(location).await?;
+                self.vanished.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+    }
+
+    /// G5: an optional accelerator that a sweep deletes after the copy's
+    /// HEAD and before its GET is omitted (its descriptor cleared), and the
+    /// clone restores exactly. A mandatory object vanishing the same way,
+    /// and a destination write failing, still fail the copy.
+    #[tokio::test]
+    async fn an_accelerator_deleted_between_head_and_get_is_omitted() {
+        let schema = SchemaBuilder::new()
+            .label(LabelDef {
+                name: "Person".into(),
+                properties: vec![PropertyDef::new("key", DataType::Utf8, false)
+                    .unwrap()
+                    .with_unique(true)],
+            })
+            .unwrap()
+            .build();
+        let build = |name: &'static str| {
+            let schema = schema.clone();
+            async move {
+                let (src_store, src_paths) = (store(), paths(name));
+                let mut writer = WriterSession::open(src_store.clone(), src_paths.clone())
+                    .await
+                    .unwrap();
+                let mut properties = BTreeMap::new();
+                properties.insert("key".into(), Value::Str("person-1".into()));
+                writer
+                    .upsert_node(
+                        "Person",
+                        NodeId::from_uuid(uuid::Uuid::from_u128(1)),
+                        &NodeWriteRecord {
+                            properties,
+                            schema_version: 1,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                writer.commit_batch().await.unwrap();
+                writer.flush(schema).await.unwrap();
+                let manifest = ManifestStore::new(src_store.clone(), src_paths.clone())
+                    .load_current()
+                    .await
+                    .unwrap()
+                    .manifest;
+                (src_store, src_paths, manifest)
+            }
+        };
+
+        let (src_store, src_paths, manifest) = build("bk-vanish-src").await;
+        let accelerators: Vec<String> = manifest
+            .ssts
+            .iter()
+            .flat_map(|sst| {
+                sst.unique_property_indices
+                    .iter()
+                    .filter_map(|index| index.paged.as_ref().map(|paged| paged.path.clone()))
+                    .chain(
+                        sst.node_locator
+                            .as_ref()
+                            .map(|locator| locator.path.clone()),
+                    )
+                    .chain(crate::manifest::edge_point_sidecar_path(sst))
+            })
+            .collect();
+        assert!(!accelerators.is_empty());
+        let vanishing = Arc::new(VanishingStore {
+            inner: src_store.clone(),
+            vanish: accelerators.clone(),
+            vanished: AtomicUsize::new(0),
+            fail_puts_of: None,
+        });
+        let (dst_store, dst_paths) = (store(), paths("bk-vanish-dst"));
+        copy_namespace_snapshot(
+            vanishing.clone() as Arc<dyn ObjectStore>,
+            src_paths.clone(),
+            dst_store.clone(),
+            dst_paths.clone(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("a vanished accelerator is omitted, not a failure");
+        assert!(vanishing.vanished.load(Ordering::SeqCst) >= 1);
+        let restored = ManifestStore::new(dst_store.clone(), dst_paths.clone())
+            .load_current()
+            .await
+            .unwrap()
+            .manifest;
+        for sst in restored
+            .ssts
+            .iter()
+            .filter(|sst| sst.kind == crate::manifest::SstKind::Nodes)
+        {
+            assert!(sst.node_locator.is_none());
+            assert!(sst
+                .unique_property_indices
+                .iter()
+                .all(|index| index.paged.is_none()));
+        }
+        let reopened = WriterSession::open(dst_store.clone(), dst_paths.clone())
+            .await
+            .unwrap();
+        assert!(reopened
+            .snapshot()
+            .lookup_node_by_property("Person", "key", "person-1")
+            .await
+            .unwrap()
+            .is_some());
+
+        // A mandatory body vanishing mid-copy still fails it.
+        let (src_store, src_paths, manifest) = build("bk-vanish-mandatory").await;
+        let body = manifest
+            .ssts
+            .iter()
+            .find(|sst| sst.kind == crate::manifest::SstKind::Nodes)
+            .unwrap()
+            .path
+            .clone();
+        let vanishing = Arc::new(VanishingStore {
+            inner: src_store,
+            vanish: vec![body],
+            vanished: AtomicUsize::new(0),
+            fail_puts_of: None,
+        });
+        let (dst_store, dst_paths) = (store(), paths("bk-vanish-mandatory-dst"));
+        let err = copy_namespace_snapshot(
+            vanishing as Arc<dyn ObjectStore>,
+            src_paths,
+            dst_store,
+            dst_paths,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::ObjectStore(object_store::Error::NotFound { .. })
+            ),
+            "{err:?}"
+        );
+
+        // A destination failure on an accelerator stays fatal.
+        let (src_store, src_paths, manifest) = build("bk-vanish-dst-fails").await;
+        let locator = manifest
+            .ssts
+            .iter()
+            .find_map(|sst| sst.node_locator.as_ref().map(|l| l.path.clone()))
+            .expect("the flush wrote a node locator");
+        let failing_dst = Arc::new(VanishingStore {
+            inner: store(),
+            vanish: Vec::new(),
+            vanished: AtomicUsize::new(0),
+            fail_puts_of: Some(locator),
+        });
+        let err = copy_namespace_snapshot(
+            src_store,
+            src_paths,
+            failing_dst as Arc<dyn ObjectStore>,
+            paths("bk-vanish-dst-fails-dst"),
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err:?}");
     }
 
     /// Plan item 9 (25 TB readiness): a backup taken over an Active
