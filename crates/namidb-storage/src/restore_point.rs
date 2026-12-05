@@ -791,6 +791,8 @@ mod tests {
             max_level: 4,
             delete: true,
             exact_window: true,
+            now: None,
+            pin_recheck_every: crate::DEFAULT_PIN_RECHECK_EVERY,
         }
     }
 

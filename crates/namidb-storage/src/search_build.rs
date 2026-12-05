@@ -1227,6 +1227,19 @@ pub async fn sweep_dead_jobs(
     manifest_store: &crate::manifest::ManifestStore,
     max_jobs: usize,
 ) -> Result<DeadJobSweep> {
+    sweep_dead_jobs_at(manifest_store, max_jobs, Utc::now()).await
+}
+
+/// [`sweep_dead_jobs`] with ages and lease expiry judged at `now`: the
+/// object store's time from a clock probe
+/// ([`crate::clock_probe::probe_store_clock`]), so a host clock that runs
+/// fast can neither age a fresh job past its guard nor void a running
+/// build's lease.
+pub async fn sweep_dead_jobs_at(
+    manifest_store: &crate::manifest::ManifestStore,
+    max_jobs: usize,
+    now: DateTime<Utc>,
+) -> Result<DeadJobSweep> {
     let store = manifest_store.store();
     let store = store.as_ref();
     let paths = manifest_store.paths();
@@ -1250,7 +1263,6 @@ pub async fn sweep_dead_jobs(
     if jobs.is_empty() && leases.is_empty() {
         return Ok(sweep);
     }
-    let now = Utc::now();
     let old = |modified: DateTime<Utc>| {
         (now - modified).num_seconds() >= OPEN_SWEEP_UNCHECKPOINTED_GUARD_SECS
     };
@@ -1265,10 +1277,13 @@ pub async fn sweep_dead_jobs(
             continue;
         }
         let checkpoint = latest_checkpoint_in(store, &objects, job).await?;
-        let lease_live =
-            crate::pin::RetentionPin::read_live_lease(store, &paths.build_pin_object(job))
-                .await?
-                .is_some();
+        let lease_live = crate::pin::RetentionPin::read_live_lease_at(
+            store,
+            &paths.build_pin_object(job),
+            now.timestamp(),
+        )
+        .await?
+        .is_some();
         let dead = match &checkpoint {
             Some(checkpoint) if checkpoint.basis_version <= current.version => {
                 !lease_live || !checkpoint.applies_to(current)

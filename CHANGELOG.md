@@ -17,6 +17,49 @@ crates.io release will establish and document that API explicitly.
 
 ### Fixed
 
+- **The orphan sweep and the restore point window are guarded against a
+  wrong host clock, a missing writer claim and copies that start
+  mid-deletion.** All guards only make deletion rarer and are on by default
+  (see "Deletion guards" in `docs/architecture/restore-points.md`):
+  - `POST /v0/admin/sweep` waits up to 60 s for this engine's writer claim
+    (a deferred claim finishes after the open) and otherwise answers
+    `503 {"error":"writer_not_claimed"}`; with the claim it refreshes the
+    restore point window before it sweeps. Before, an admin sweep sent right
+    after an open could run before the claim had judged an interrupted
+    commit.
+  - Each maintenance cycle and each admin sweep first overwrites and HEADs
+    `<namespace>/gc/clock-probe` to read the object store's clock. When the
+    host and the store differ by more than `NAMIDB_SWEEP_MAX_CLOCK_SKEW`
+    (default `300s`, `0s` turns the probe off), or the probe fails, the cycle
+    refreshes no window, deletes no expired lease and sweeps nothing (admin
+    sweep: `503 clock_skew` / `clock_probe_failed`); otherwise the window
+    floor, lease expiry and age guards are computed from the store's time.
+    Before, a host clock two days fast advanced the window floor (which never
+    moves back) by two days and voided a running backup's lease.
+    `namidb_sweep_skipped_clock_skew_total{reason}` and
+    `namidb_sweep_clock_skew_seconds` report it.
+  - A sweep pass re-checks the retention leases every
+    `NAMIDB_SWEEP_PIN_RECHECK_EVERY` deletions (default `1000`; `0` keeps
+    only the check before the first deletion) and stops when a backup, clone
+    or point-in-time copy took a lease meanwhile
+    (`namidb_sweep_aborted_by_pin_total`).
+  - A writer claim adopts an interrupted commit only when every object its
+    new SSTs reference (bloom, index side-cars, label index, locator, edge
+    point index, not only the body and property pages) is still durable;
+    otherwise the commit is dropped and the rows stay in the WAL of the
+    previous version.
+  - A backup or clone omits an optional accelerator that disappears between
+    its HEAD and its read, as it already did for one that was absent, instead
+    of failing; destination errors still fail the copy.
+  - The sweep of dead search index build jobs that runs shortly after a
+    namespace opens waits for the writer claim and for the same clock probe,
+    and judges job ages and build leases at the store's time. Before, it ran
+    before a deferred claim had finished and by the host clock, so a clock two
+    days fast could delete a running build's chunks.
+  - Every refresh of the restore point window (on open, on each maintenance
+    tick, before an admin sweep) holds the namespace's sweep guard, so two
+    refreshes never land out of order.
+
 - **`CALL db.propertyKeys()` keeps listing undeclared property keys after a
   flush.** The procedure answered from the declared schema, the typed-column
   statistics and the memtable, so a property without a declared type (a
@@ -98,6 +141,20 @@ crates.io release will establish and document that API explicitly.
   the smallest entry the NVMe tier stores. Smaller entries, such as 16 KiB
   vector-row pages, stay in RAM. Lowering it lets them reach the device, at
   128 bytes of reserved index RAM per minimum entry of device capacity.
+
+- **`NAMIDB_SWEEP_EVERY_TICKS` (`--sweep-every-ticks`, default `1`).** The
+  periodic sweep runs on the first maintenance tick after a namespace opens
+  and then every N ticks, while the restore point window lease is still
+  refreshed every tick. Every sweep LISTs the namespace's `manifest/`,
+  `sst/`, `wal/`, `build/` and `manifest/pins/` prefixes in full, so N cuts
+  those LIST requests by N, at the cost of reclaiming up to N intervals
+  later.
+- **The sweep report counts every object by family, action and reason.**
+  `JanitorReport` (the admin sweep's JSON body) gains `classes` (rows of
+  `family`, `action`, `reason`, `objects`, `bytes`, filled in dry runs too,
+  so a `{"dry_run": true}` sweep can be compared with an offline
+  classification of a bucket inventory), `clock_skew_secs` and
+  `pin_rechecks`.
 
 ### On-disk compatibility
 

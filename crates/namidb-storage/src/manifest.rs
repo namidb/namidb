@@ -2433,19 +2433,44 @@ impl ManifestStore {
         // Flush/compaction PUT SSTs strictly before the manifest body, so
         // they existed when the body was created; a missing one means the
         // janitor has since swept the unpublished orphan's outputs.
+        //
+        // That holds for every object the SST references, not only its body:
+        // the bloom, every index side-car, the label index, the node locator
+        // and the edge point index are uploaded with the body, before the
+        // manifest. A sweep reclaims unreferenced objects one by one, in LIST
+        // order, so an orphan swept part-way can have lost a side-car while
+        // its body is still there; adopting it would publish a version whose
+        // lookups, label scans or restores fail on the missing object.
+        // Refusing loses nothing: no pointer names the orphan, so nothing it
+        // holds was acknowledged, and the base version still references the
+        // WAL a flush or compaction drained.
         let base_ssts: HashSet<&str> = base.manifest.ssts.iter().map(|s| s.path.as_str()).collect();
+        let base_objects = crate::janitor::manifest_object_paths(&base.manifest);
         for sst in orphan
             .ssts
             .iter()
             .filter(|s| !base_ssts.contains(s.path.as_str()))
         {
             // SST descriptor paths are relative to the namespace prefix
-            // (same resolution the read path uses).
-            let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), sst.path);
-            match self.store.head(&Path::from(absolute)).await {
-                Ok(_) => {}
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(Error::ObjectStore(e)),
+            // (same resolution the read path uses). The body first, then
+            // every side-car the base does not already reference.
+            for relative in crate::janitor::descriptor_object_paths(sst)
+                .into_iter()
+                .filter(|relative| *relative == sst.path || !base_objects.contains(relative))
+            {
+                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), relative);
+                match self.store.head(&Path::from(absolute)).await {
+                    Ok(_) => {}
+                    Err(object_store::Error::NotFound { .. }) => {
+                        warn!(
+                            version,
+                            path = %relative,
+                            "orphan manifest body references a missing object; not adopting it"
+                        );
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(Error::ObjectStore(e)),
+                }
             }
             if let Some(properties) = node_property_pages_sidecar(sst) {
                 if !properties.is_bound_to(sst) {
@@ -3712,6 +3737,36 @@ mod tests {
             .put(
                 &paths.sst_object(0, "property-parent.npp"),
                 Bytes::from(vec![0; 272]).into(),
+            )
+            .await
+            .unwrap();
+        // G3: the node locator the descriptor names is uploaded with the
+        // body too; until it is durable the orphan is not complete.
+        assert!(
+            ms.orphan_ready_to_publish(&base, orphan.version, &encoded)
+                .await
+                .unwrap()
+                .is_none(),
+            "manifest must not publish before its node locator PUT"
+        );
+        store
+            .put(
+                &paths.sst_object(0, "property-parent.nloc2"),
+                Bytes::from_static(b"nloc").into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ms.orphan_ready_to_publish(&base, orphan.version, &encoded)
+                .await
+                .unwrap()
+                .is_none(),
+            "manifest must not publish before its bloom PUT"
+        );
+        store
+            .put(
+                &paths.sst_object(0, "0195-nodes-Person.bloom"),
+                Bytes::from_static(b"bloom").into(),
             )
             .await
             .unwrap();

@@ -159,6 +159,21 @@ own uploads right away. Each sweep publishes `namidb_store_bytes{kind}` and
 `namidb_store_live_bytes` on `/v0/metrics`. `POST /v0/admin/sweep` runs a
 sweep on demand.
 
+Deletion guards, all on by default (details under "Deletion guards" in
+`docs/architecture/restore-points.md`). `POST /v0/admin/sweep` waits up to
+60 s for this engine's writer claim and otherwise answers
+`503 writer_not_claimed`. Each maintenance cycle and admin sweep first reads
+the object store's clock (an overwrite and HEAD of `<namespace>/gc/clock-probe`);
+beyond `--sweep-max-clock-skew` / `NAMIDB_SWEEP_MAX_CLOCK_SKEW` (default
+`300s`, `0s` off), or on a probe failure, it refreshes no restore point window
+and deletes nothing (`namidb_sweep_skipped_clock_skew_total`; admin sweep
+`503 clock_skew` / `clock_probe_failed`). A pass re-checks retention leases
+every `--sweep-pin-recheck-every` / `NAMIDB_SWEEP_PIN_RECHECK_EVERY` deletions
+(default `1000`). `--sweep-every-ticks` / `NAMIDB_SWEEP_EVERY_TICKS` (default
+`1`) runs the periodic sweep on the first tick and then every N ticks, cutting
+its LIST requests by N; the restore point window is still refreshed every
+tick.
+
 `--restore-point-retention` / `NAMIDB_RESTORE_POINT_RETENTION` (default `0`,
 off; e.g. `24h`, `7d`) keeps that history on purpose: every committed version
 of the last `retention` stays restorable, so `POST /v0/admin/backup` with

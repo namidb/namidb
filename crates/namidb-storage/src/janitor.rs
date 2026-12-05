@@ -222,9 +222,111 @@ pub struct JanitorReport {
     pub build_basis_retained: usize,
     /// Bytes held by the objects in `build_basis_retained`.
     pub build_basis_retained_bytes: u64,
+    /// Pin re-checks run between deletions ([`SweepOptions::pin_recheck_every`]),
+    /// not counting the one before the first deletion.
+    pub pin_rechecks: usize,
+    /// Store-minus-local clock difference, in whole seconds, measured by the
+    /// caller's clock probe ([`crate::clock_probe`]) before this pass; `None`
+    /// when the caller ran none. Set by the caller, not by the sweep.
+    pub clock_skew_secs: Option<i64>,
+    /// Every object this pass classified, as counts and bytes per family,
+    /// action and reason ([`SweepClass`]). Filled in dry runs too, so a dry
+    /// run can be compared, family by family, with an offline classification
+    /// of a bucket inventory. A pass stopped by a pin (`aborted_by_pin`)
+    /// holds only what it classified before it stopped.
+    pub classes: Vec<SweepClass>,
 }
 
+/// One row of [`JanitorReport::classes`]: how many objects of one family the
+/// sweep kept or reclaimed for one reason, and their bytes.
+///
+/// Families (by object key, relative to the namespace prefix):
+///
+/// - `sst`: a canonical `sst/level<N>/<file>` object that is not an optional
+///   accelerator: SST bodies and their mandatory side-cars (bloom, `.bin`
+///   indexes, label index, CSR, vector and text bodies, and every `.pidx`
+///   that is a primary index body);
+/// - `sst_accelerator`: a canonical `sst/` object a reader can do without,
+///   by name: `.nloc2`, `.nloc`, `.npp`, `.epidx`, and an `.eqidx_*` /
+///   `.idx_*` `.pidx` whose sibling `.bin` is in the same listing (only then
+///   is it the `paged` copy of that index). Reporting only: no deletion
+///   depends on this split;
+/// - `sst_other`: anything else under `sst/`, left alone;
+/// - `wal`: `wal/<seq>.wal` segments (`wal_other`: anything else, left alone);
+/// - `manifest_body`, `manifest_pointer`: `manifest/v<N>.json`,
+///   `manifest/pointer/p<N>.json` (`manifest_other`: `current.json` and
+///   anything else, left alone);
+/// - `pin_lease`: `manifest/pins/*.json`;
+/// - `build`: `build/` objects and dead build leases;
+/// - `memtable_snapshot`: `memtable_snapshot.bin`.
+///
+/// Actions are `keep` and `reclaim` (deleted, or that a dry run would
+/// delete). Reasons:
+///
+/// - keep: `live` (referenced by a retained version), `build_basis` (kept
+///   only by a running index build's basis), `restore_window` (written since
+///   the restore point window opened), `too_young` (under its age guard),
+///   `retained` (a manifest version at or above the horizon),
+///   `window_floor` (a manifest body at or above the window floor),
+///   `point_pinned`, `advisory` (a pointer at or above `current.json`'s),
+///   `honoured` (an unexpired pin lease), `undecodable`, `live_job`,
+///   `current` (a memtable snapshot current recovery uses), `unrecognised`;
+/// - reclaim: `orphan` (never referenced by a version this pass loaded),
+///   `superseded` (referenced only by a version this pass retires),
+///   `retired` (a manifest version below every retained floor), `expired`
+///   (a void pin lease), `dead_job`, `stale`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SweepClass {
+    pub family: &'static str,
+    pub action: &'static str,
+    pub reason: &'static str,
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+/// [`SweepClass::action`] values.
+const KEEP: &str = "keep";
+const RECLAIM: &str = "reclaim";
+
 impl JanitorReport {
+    /// Count one object in [`Self::classes`].
+    fn tally(
+        &mut self,
+        family: &'static str,
+        action: &'static str,
+        reason: &'static str,
+        bytes: u64,
+    ) {
+        match self
+            .classes
+            .iter_mut()
+            .find(|c| c.family == family && c.action == action && c.reason == reason)
+        {
+            Some(class) => {
+                class.objects += 1;
+                class.bytes = class.bytes.saturating_add(bytes);
+            }
+            None => self.classes.push(SweepClass {
+                family,
+                action,
+                reason,
+                objects: 1,
+                bytes,
+            }),
+        }
+    }
+
+    /// Objects and bytes in [`Self::classes`] with `action` (`"keep"` or
+    /// `"reclaim"`), optionally of one family only.
+    pub fn class_total(&self, action: &str, family: Option<&str>) -> (u64, u64) {
+        self.classes
+            .iter()
+            .filter(|c| c.action == action && family.is_none_or(|f| c.family == f))
+            .fold((0, 0), |(objects, bytes), c| {
+                (objects + c.objects, bytes.saturating_add(c.bytes))
+            })
+    }
+
     /// Bytes of the SST and WAL objects in the live set.
     pub fn live_bytes(&self) -> u64 {
         self.live_sst_bytes.saturating_add(self.live_wal_bytes)
@@ -276,7 +378,22 @@ pub struct SweepOptions {
     /// inside the window (failed uploads, abandoned compaction outputs);
     /// costs one manifest read per version in the window.
     pub exact_window: bool,
+    /// The instant the pass judges ages and lease expiry against. `None`
+    /// uses this process's clock. A writer passes the object store's time
+    /// from its clock probe ([`crate::clock_probe`]): every `last_modified`
+    /// the sweep compares is a store stamp, so a host clock that runs fast
+    /// can neither age objects early nor void a running backup's lease.
+    pub now: Option<chrono::DateTime<Utc>>,
+    /// Re-check the retention pin leases after every this many deletions,
+    /// and stop the pass when a lease the pass did not honour has landed
+    /// below its horizon (a backup or clone that started mid-pass). The
+    /// re-check before the first deletion always runs; `0` runs only that
+    /// one (3.6.0 behaviour).
+    pub pin_recheck_every: usize,
 }
+
+/// Default for [`SweepOptions::pin_recheck_every`].
+pub const DEFAULT_PIN_RECHECK_EVERY: usize = 1000;
 
 impl SweepOptions {
     /// The options [`sweep_orphans`] uses: superseded objects wait
@@ -295,7 +412,74 @@ impl SweepOptions {
             max_level,
             delete,
             exact_window: false,
+            now: None,
+            pin_recheck_every: DEFAULT_PIN_RECHECK_EVERY,
         }
+    }
+}
+
+/// The pin re-check between deletions ([`SweepOptions::pin_recheck_every`]).
+struct PinRecheck<'a> {
+    store: &'a dyn object_store::ObjectStore,
+    paths: &'a crate::paths::NamespacePaths,
+    now_unix: i64,
+    honoured: &'a std::collections::HashMap<String, crate::pin::PinLease>,
+    horizon: u64,
+    every: usize,
+    since_last: usize,
+}
+
+impl PinRecheck<'_> {
+    /// Count one deletion; every `every` deletions re-list the leases.
+    /// `true` means a lease landed that this pass does not honour: stop.
+    async fn after_delete(&mut self, report: &mut JanitorReport) -> Result<bool> {
+        if self.every == 0 {
+            return Ok(false);
+        }
+        self.since_last += 1;
+        if self.since_last < self.every {
+            return Ok(false);
+        }
+        self.since_last = 0;
+        report.pin_rechecks += 1;
+        let changed = pins_changed_below_horizon(
+            self.store,
+            self.paths,
+            self.now_unix,
+            self.honoured,
+            self.horizon,
+        )
+        .await?;
+        if changed {
+            warn!(
+                horizon = self.horizon,
+                pin_rechecks = report.pin_rechecks,
+                "retention pin arrived during deletion; stopping the pass"
+            );
+            report.aborted_by_pin = true;
+        }
+        Ok(changed)
+    }
+}
+
+/// Whether `name` (a file directly under `sst/level<N>/`) is an optional
+/// accelerator by name alone ([`SweepClass`]'s `sst_accelerator`), or may be
+/// one once its sibling `.bin` is known (`Some(stem)`: an `.eqidx_*` /
+/// `.idx_*` `.pidx`, whose `<stem>.bin` decides).
+fn accelerator_by_name(name: &str) -> (bool, Option<&str>) {
+    if name.ends_with(".nloc2")
+        || name.ends_with(".nloc")
+        || name.ends_with(".npp")
+        || name.ends_with(".epidx")
+    {
+        return (true, None);
+    }
+    if name.ends_with(".labelidx.pidx") || name.contains(".eqtix_") || name.contains(".rixidx_") {
+        return (false, None);
+    }
+    match name.strip_suffix(".pidx") {
+        Some(stem) if stem.contains(".eqidx_") || stem.contains(".idx_") => (false, Some(stem)),
+        _ => (false, None),
     }
 }
 
@@ -579,7 +763,8 @@ pub async fn sweep_orphans_with(
     let mut report = JanitorReport::default();
     let min_age_secs = min_age.as_secs() as i64;
     let superseded_secs = superseded_min_age.as_secs() as i64;
-    let now = Utc::now();
+    // The store's time when the caller probed it (see `SweepOptions::now`).
+    let now = opts.now.unwrap_or_else(Utc::now);
 
     // Retention pin leases (see `crate::pin`): cross-process readers — a
     // running backup, the restore point window — that the in-process horizon
@@ -613,10 +798,12 @@ pub async fn sweep_orphans_with(
         };
         let Ok(lease) = serde_json::from_slice::<crate::pin::PinLease>(&body) else {
             debug!(path = %meta.location, "undecodable pin lease; leaving it alone");
+            report.tally("pin_lease", KEEP, "undecodable", meta.size);
             continue;
         };
         if lease.expires_at_unix < now_unix {
             report.expired_pins_reclaimed += 1;
+            report.tally("pin_lease", RECLAIM, "expired", meta.size);
             if delete {
                 store
                     .delete(&meta.location)
@@ -626,6 +813,7 @@ pub async fn sweep_orphans_with(
             continue;
         }
         report.pins_honoured += 1;
+        report.tally("pin_lease", KEEP, "honoured", meta.size);
         if let Some(job) = meta
             .location
             .filename()
@@ -899,6 +1087,18 @@ pub async fn sweep_orphans_with(
         report.aborted_by_pin = true;
         return Ok(report);
     }
+    // The same re-check every `pin_recheck_every` deletions: a long pass
+    // (tens of thousands of deletes) must not run on past a lease that a
+    // backup, clone or point-in-time copy took after the check above.
+    let mut recheck = PinRecheck {
+        store: store.as_ref(),
+        paths,
+        now_unix,
+        honoured: &honoured,
+        horizon,
+        every: if delete { opts.pin_recheck_every } else { 0 },
+        since_last: 0,
+    };
 
     // How one unreferenced object is classified.
     enum Verdict {
@@ -924,6 +1124,10 @@ pub async fn sweep_orphans_with(
     // references. Listing `0..=expected_max_level` cannot see a level N+1
     // output stranded when compaction loses its install CAS.
     let sst_root = object_store::path::Path::from(format!("{ns_prefix_str}/sst"));
+    // For the report only: `.bin` names seen, and `.pidx` index objects
+    // whose family waits for them (see `accelerator_by_name`).
+    let mut sst_bins: HashSet<String> = HashSet::new();
+    let mut pending_pidx: Vec<(String, &'static str, &'static str, u64)> = Vec::new();
     let mut sst_objects = store.list(Some(&sst_root));
     while let Some(meta) = sst_objects.try_next().await.map_err(Error::ObjectStore)? {
         report.store_sst_bytes = report.store_sst_bytes.saturating_add(meta.size);
@@ -935,6 +1139,7 @@ pub async fn sweep_orphans_with(
             .and_then(|s| s.strip_prefix('/'))
         else {
             debug!(path = %absolute, "list returned object outside namespace prefix; skipping");
+            report.tally("sst_other", KEEP, "unrecognised", meta.size);
             continue;
         };
         let Some((level, file_name)) = relative
@@ -948,12 +1153,33 @@ pub async fn sweep_orphans_with(
             })
         else {
             debug!(path = %absolute, "non-canonical object below sst prefix; leaving it alone");
+            report.tally("sst_other", KEEP, "unrecognised", meta.size);
             continue;
         };
         if file_name.is_empty() || file_name.contains('/') {
             debug!(path = %absolute, "nested/non-canonical SST object; leaving it alone");
+            report.tally("sst_other", KEEP, "unrecognised", meta.size);
             continue;
         }
+        // The report's family: an accelerator by name, or an index `.pidx`
+        // whose family its sibling `.bin` decides once the listing is done.
+        let (accelerator, pidx_stem) = accelerator_by_name(file_name);
+        if file_name.ends_with(".bin") {
+            sst_bins.insert(format!("{level}/{file_name}"));
+        }
+        let family = if accelerator {
+            "sst_accelerator"
+        } else {
+            "sst"
+        };
+        let mut tally = |report: &mut JanitorReport, action: &'static str, reason: &'static str| {
+            match pidx_stem {
+                Some(stem) => {
+                    pending_pidx.push((format!("{level}/{stem}.bin"), action, reason, meta.size))
+                }
+                None => report.tally(family, action, reason, meta.size),
+            }
+        };
         if level > expected_max_level {
             debug!(
                 path = %absolute,
@@ -968,6 +1194,9 @@ pub async fn sweep_orphans_with(
                 report.build_basis_retained += 1;
                 report.build_basis_retained_bytes =
                     report.build_basis_retained_bytes.saturating_add(meta.size);
+                tally(&mut report, KEEP, "build_basis");
+            } else {
+                tally(&mut report, KEEP, "live");
             }
             continue;
         }
@@ -975,11 +1204,13 @@ pub async fn sweep_orphans_with(
             Verdict::Retain => {
                 report.restore_window_retained += 1;
                 report.restore_window_bytes = report.restore_window_bytes.saturating_add(meta.size);
+                tally(&mut report, KEEP, "restore_window");
                 continue;
             }
             Verdict::TooYoung => {
                 report.skipped_too_young += 1;
                 debug!(path = %absolute, "orphan candidate too young, deferring");
+                tally(&mut report, KEEP, "too_young");
                 continue;
             }
             Verdict::Reclaim { superseded } => {
@@ -987,6 +1218,9 @@ pub async fn sweep_orphans_with(
                     report.superseded_reclaimed += 1;
                     report.superseded_bytes_freed =
                         report.superseded_bytes_freed.saturating_add(meta.size);
+                    tally(&mut report, RECLAIM, "superseded");
+                } else {
+                    tally(&mut report, RECLAIM, "orphan");
                 }
             }
         }
@@ -1001,8 +1235,13 @@ pub async fn sweep_orphans_with(
             // deleted (its cached HEAD and remembered upload body).
             crate::range_cache::forget_create_only_head(&store, &meta.location);
             report.orphans_deleted += 1;
+            if recheck.after_delete(&mut report).await? {
+                settle_pidx(&mut report, &sst_bins, pending_pidx);
+                return Ok(report);
+            }
         }
     }
+    settle_pidx(&mut report, &sst_bins, std::mem::take(&mut pending_pidx));
 
     // Reclaim dead WAL segments. Without this every `commit_batch` leaves one
     // immutable `wal/<seq>.wal` behind forever (flush only clears the manifest
@@ -1042,21 +1281,25 @@ pub async fn sweep_orphans_with(
             .and_then(|name| name.strip_suffix(".wal"))
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         else {
+            report.tally("wal_other", KEEP, "unrecognised", meta.size);
             continue;
         };
         if live.wal.contains(&seq) {
             report.live_wal_bytes = report.live_wal_bytes.saturating_add(meta.size);
+            report.tally("wal", KEEP, "live", meta.size);
             continue;
         }
         match classify(meta.last_modified, superseded.wal.contains(&seq)) {
             Verdict::Retain => {
                 report.restore_window_retained += 1;
                 report.restore_window_bytes = report.restore_window_bytes.saturating_add(meta.size);
+                report.tally("wal", KEEP, "restore_window", meta.size);
                 continue;
             }
             Verdict::TooYoung => {
                 report.skipped_too_young += 1;
                 debug!(path = %meta.location, "dead WAL segment too young, deferring");
+                report.tally("wal", KEEP, "too_young", meta.size);
                 continue;
             }
             Verdict::Reclaim { superseded } => {
@@ -1064,6 +1307,9 @@ pub async fn sweep_orphans_with(
                     report.superseded_reclaimed += 1;
                     report.superseded_bytes_freed =
                         report.superseded_bytes_freed.saturating_add(meta.size);
+                    report.tally("wal", RECLAIM, "superseded", meta.size);
+                } else {
+                    report.tally("wal", RECLAIM, "orphan", meta.size);
                 }
             }
         }
@@ -1074,6 +1320,9 @@ pub async fn sweep_orphans_with(
                 .delete(&meta.location)
                 .await
                 .map_err(Error::ObjectStore)?;
+            if recheck.after_delete(&mut report).await? {
+                return Ok(report);
+            }
         }
     }
 
@@ -1096,7 +1345,13 @@ pub async fn sweep_orphans_with(
         // legacy `current.json` and anything else fail both parses and are
         // left untouched.
         let Some((is_pointer, version)) = parse_manifest_object(&meta.location) else {
+            report.tally("manifest_other", KEEP, "unrecognised", meta.size);
             continue;
+        };
+        let family = if is_pointer {
+            "manifest_pointer"
+        } else {
+            "manifest_body"
         };
         // Keep current and every version a pinned reader could still load. For
         // pointers this also keeps the family contiguous over [horizon,
@@ -1104,12 +1359,19 @@ pub async fn sweep_orphans_with(
         // Bodies also stay for the restore point window and point leases;
         // history is read by `load_manifest_at`, which needs no pointer.
         if version >= horizon {
+            report.tally(family, KEEP, "retained", meta.size);
             continue;
         }
         if is_pointer && advisory_floor.is_some_and(|floor| version >= floor) {
+            report.tally(family, KEEP, "advisory", meta.size);
             continue;
         }
-        if !is_pointer && (version >= body_floor || point_versions.contains(&version)) {
+        if !is_pointer && version >= body_floor {
+            report.tally(family, KEEP, "window_floor", meta.size);
+            continue;
+        }
+        if !is_pointer && point_versions.contains(&version) {
+            report.tally(family, KEEP, "point_pinned", meta.size);
             continue;
         }
         let fast = !is_pointer && fast_retired.contains(&version);
@@ -1117,8 +1379,15 @@ pub async fn sweep_orphans_with(
         if !fast && age_secs < min_age_secs {
             report.skipped_too_young += 1;
             debug!(path = %meta.location, age_secs, "retired manifest/pointer object too young, deferring");
+            report.tally(family, KEEP, "too_young", meta.size);
             continue;
         }
+        report.tally(
+            family,
+            RECLAIM,
+            if fast { "superseded" } else { "retired" },
+            meta.size,
+        );
         if is_pointer {
             report.pointer_files_reclaimed += 1;
             report.pointer_bytes_freed = report.pointer_bytes_freed.saturating_add(meta.size);
@@ -1131,10 +1400,13 @@ pub async fn sweep_orphans_with(
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(other) => return Err(Error::ObjectStore(other)),
             }
+            if recheck.after_delete(&mut report).await? {
+                return Ok(report);
+            }
         }
     }
 
-    sweep_build_jobs(
+    if sweep_build_jobs(
         store.as_ref(),
         paths,
         &current.manifest,
@@ -1143,8 +1415,12 @@ pub async fn sweep_orphans_with(
         min_age_secs,
         delete,
         &mut report,
+        &mut recheck,
     )
-    .await?;
+    .await?
+    {
+        return Ok(report);
+    }
 
     // Reclaim a stale `memtable_snapshot.bin`. The snapshot is a cold-start
     // cache over the CURRENT manifest's unflushed WAL closure; version 2 names
@@ -1163,12 +1439,17 @@ pub async fn sweep_orphans_with(
             let stale = crate::recovery::decode_memtable_snapshot(&body)
                 .map(|snapshot| !snapshot.covers_manifest(&current.manifest))
                 .unwrap_or(false);
+            if !stale {
+                report.tally("memtable_snapshot", KEEP, "current", meta.size);
+            }
             if stale {
                 let age_secs = (now - meta.last_modified).num_seconds();
                 if age_secs < min_age_secs {
                     report.skipped_too_young += 1;
                     debug!(path = %snap_path, age_secs, "stale memtable snapshot too young, deferring");
+                    report.tally("memtable_snapshot", KEEP, "too_young", meta.size);
                 } else {
+                    report.tally("memtable_snapshot", RECLAIM, "stale", meta.size);
                     report.memtable_snapshots_reclaimed += 1;
                     report.memtable_snapshot_bytes_freed = report
                         .memtable_snapshot_bytes_freed
@@ -1198,7 +1479,8 @@ async fn sweep_build_jobs(
     min_age_secs: i64,
     delete: bool,
     report: &mut JanitorReport,
-) -> Result<()> {
+    recheck: &mut PinRecheck<'_>,
+) -> Result<bool> {
     let build_dir = paths.build_dir();
     let mut jobs: std::collections::BTreeMap<String, Vec<object_store::ObjectMeta>> =
         Default::default();
@@ -1212,6 +1494,7 @@ async fn sweep_build_jobs(
             .and_then(|mut parts| parts.next())
             .map(|part| part.as_ref().to_owned())
         else {
+            report.tally("build", KEEP, "unrecognised", meta.size);
             continue;
         };
         jobs.entry(job).or_default().push(meta);
@@ -1245,18 +1528,24 @@ async fn sweep_build_jobs(
         for meta in objects {
             let name = meta.location.filename().unwrap_or_default();
             if keep.contains(name) {
+                report.tally("build", KEEP, "live_job", meta.size);
                 continue;
             }
             if !old_enough(meta.last_modified) {
                 report.skipped_too_young += 1;
+                report.tally("build", KEEP, "too_young", meta.size);
                 continue;
             }
             report.build_objects_reclaimed += 1;
             report.build_bytes_freed = report.build_bytes_freed.saturating_add(meta.size);
+            report.tally("build", RECLAIM, "dead_job", meta.size);
             if delete {
                 match store.delete(&meta.location).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
                     Err(other) => return Err(Error::ObjectStore(other)),
+                }
+                if recheck.after_delete(report).await? {
+                    return Ok(true);
                 }
             }
         }
@@ -1269,6 +1558,7 @@ async fn sweep_build_jobs(
         };
         if dead && lease_live && leases.get(job).is_some_and(|written| old_enough(*written)) {
             report.build_objects_reclaimed += 1;
+            report.tally("build", RECLAIM, "dead_job", 0);
             if delete {
                 match store.delete(&paths.build_pin_object(job)).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
@@ -1282,6 +1572,7 @@ async fn sweep_build_jobs(
     for (job, written) in leases {
         if !jobs.contains_key(job) && old_enough(*written) {
             report.build_objects_reclaimed += 1;
+            report.tally("build", RECLAIM, "dead_job", 0);
             if delete {
                 match store.delete(&paths.build_pin_object(job)).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
@@ -1290,7 +1581,26 @@ async fn sweep_build_jobs(
             }
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Count the `.eqidx_*` / `.idx_*` `.pidx` objects the SST loop held back,
+/// now that every `.bin` of the listing is known: `sst_accelerator` when the
+/// sibling `.bin` is present (the `paged` copy), `sst` otherwise (a primary
+/// index body).
+fn settle_pidx(
+    report: &mut JanitorReport,
+    bins: &HashSet<String>,
+    pending: Vec<(String, &'static str, &'static str, u64)>,
+) {
+    for (sibling, action, reason, bytes) in pending {
+        let family = if bins.contains(&sibling) {
+            "sst_accelerator"
+        } else {
+            "sst"
+        };
+        report.tally(family, action, reason, bytes);
+    }
 }
 
 #[cfg(test)]
@@ -2614,5 +2924,636 @@ mod tests {
             .unwrap();
         assert_eq!(free.memtable_snapshots_reclaimed, 0);
         assert!(store.head(&snap_path).await.is_err());
+    }
+
+    // ---- engine deletion guards (G2, G3, G4, report classes) ----
+
+    /// Delegating store that counts deletions and, on the `lease_at`-th one,
+    /// first writes a retention lease (a backup or clone that starts while
+    /// the sweep deletes), or from the `fail_from`-th one on fails every
+    /// deletion (an object-store outage mid-pass).
+    #[derive(Debug)]
+    struct HookStore {
+        inner: Arc<dyn ObjectStore>,
+        deletes: Arc<std::sync::atomic::AtomicUsize>,
+        lease_at: Option<(usize, object_store::path::Path, Bytes)>,
+        fail_from: Option<usize>,
+        /// From this deletion on, delete the object and then report a
+        /// failure (an unknown outcome: the request timed out after the
+        /// store applied it).
+        lost_ack_from: Option<usize>,
+    }
+
+    impl HookStore {
+        fn new(inner: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner,
+                deletes: Default::default(),
+                lease_at: None,
+                fail_from: None,
+                lost_ack_from: None,
+            }
+        }
+    }
+
+    impl std::fmt::Display for HookStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HookStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HookStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            use futures::StreamExt;
+            let inner = self.inner.clone();
+            let deletes = self.deletes.clone();
+            let lease = self.lease_at.clone();
+            let fail_from = self.fail_from;
+            let lost_ack_from = self.lost_ack_from;
+            locations
+                .then(move |location| {
+                    let inner = inner.clone();
+                    let deletes = deletes.clone();
+                    let lease = lease.clone();
+                    async move {
+                        let location = location?;
+                        let n = deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        if fail_from.is_some_and(|k| n >= k) {
+                            return Err(object_store::Error::Generic {
+                                store: "hook",
+                                source: "injected delete failure".into(),
+                            });
+                        }
+                        if let Some((at, path, body)) = &lease {
+                            if *at == n {
+                                inner.put(path, PutPayload::from(body.clone())).await?;
+                            }
+                        }
+                        inner.delete(&location).await?;
+                        if lost_ack_from.is_some_and(|k| n >= k) {
+                            return Err(object_store::Error::Generic {
+                                store: "hook",
+                                source: "injected lost delete acknowledgement".into(),
+                            });
+                        }
+                        Ok(location)
+                    }
+                })
+                .boxed()
+        }
+    }
+
+    /// Plant `n` unreferenced SST objects (orphans of failed uploads).
+    async fn plant_orphans(store: &Arc<dyn ObjectStore>, paths: &NamespacePaths, n: usize) {
+        for i in 0..n {
+            store
+                .put(
+                    &paths.sst_object(0, &format!("{i:04}-orphan-Person.parquet")),
+                    PutPayload::from(Bytes::from_static(b"abandoned upload")),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn orphans_left(store: &Arc<dyn ObjectStore>, paths: &NamespacePaths) -> usize {
+        store
+            .list(Some(&paths.sst_dir(0)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|meta| meta.location.as_ref().contains("-orphan-"))
+            .count()
+    }
+
+    fn point_lease(version: u64, ttl_secs: i64) -> Bytes {
+        scoped_lease(version, ttl_secs, PinScope::Point)
+    }
+
+    fn scoped_lease(version: u64, ttl_secs: i64, scope: PinScope) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&PinLease {
+                version,
+                expires_at_unix: chrono::Utc::now().timestamp() + ttl_secs,
+                scope,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// G4: a backup (Point lease below the horizon) that starts while a long
+    /// pass is deleting stops the pass at the next re-check, and the next
+    /// pass, with the lease in view, completes. With the periodic re-check
+    /// off (the 3.6.0 rule: one check before the first delete) the same
+    /// sequence deletes straight through the new lease.
+    #[tokio::test]
+    async fn a_lease_that_lands_mid_deletion_stops_the_pass() {
+        for every in [10usize, 0] {
+            let inner = make_store();
+            let paths = make_paths(&format!("janitor-recheck-{every}"));
+            let (session, _) = session_with_commits(&inner, &paths, &["Ada", "Bob", "Cy"]).await;
+            drop(session);
+            plant_orphans(&inner, &paths, 25).await;
+            let mut hook = HookStore::new(inner.clone());
+            hook.lease_at = Some((5, paths.pin_object("clone-mid-pass"), point_lease(1, 900)));
+            let store: Arc<dyn ObjectStore> = Arc::new(hook);
+            let ms = ManifestStore::new(store.clone(), paths.clone());
+            let options = SweepOptions {
+                pin_recheck_every: every,
+                ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+            };
+            let report = sweep_orphans_with(&ms, options).await.unwrap();
+            if every == 0 {
+                assert!(!report.aborted_by_pin, "{report:?}");
+                assert_eq!(orphans_left(&inner, &paths).await, 0);
+                continue;
+            }
+            assert!(report.aborted_by_pin, "{report:?}");
+            assert_eq!(report.pin_rechecks, 1);
+            assert_eq!(
+                report.orphans_deleted, 10,
+                "the pass stops at the first re-check after the lease"
+            );
+            assert_eq!(orphans_left(&inner, &paths).await, 15);
+            assert!(
+                inner.head(&paths.manifest_version(1)).await.is_ok(),
+                "nothing below the new lease is touched after it landed"
+            );
+            // The next pass honours the lease and finishes the orphans.
+            let next = sweep_orphans_with(&ms, options).await.unwrap();
+            assert!(!next.aborted_by_pin, "{next:?}");
+            assert_eq!(next.pins_honoured, 1);
+            assert_eq!(orphans_left(&inner, &paths).await, 0);
+            assert!(inner.head(&paths.manifest_version(1)).await.is_ok());
+        }
+    }
+
+    /// Failure injection: the store starts failing deletions part-way. The
+    /// pass errors out having deleted a prefix (each deletion stands on its
+    /// own), and the next pass resumes and completes: the sweep is
+    /// idempotent and resumable.
+    #[tokio::test]
+    async fn a_pass_that_fails_mid_deletion_resumes_on_the_next() {
+        let inner = make_store();
+        let paths = make_paths("janitor-delete-fails");
+        let (session, _) = session_with_commits(&inner, &paths, &["Ada", "Bob"]).await;
+        drop(session);
+        plant_orphans(&inner, &paths, 12).await;
+        let mut hook = HookStore::new(inner.clone());
+        hook.fail_from = Some(8);
+        let failing: Arc<dyn ObjectStore> = Arc::new(hook);
+        let options = SweepOptions::new(u64::MAX, Duration::ZERO, 4, true);
+        let err = sweep_orphans_with(&ManifestStore::new(failing, paths.clone()), options)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err}");
+        assert_eq!(orphans_left(&inner, &paths).await, 5);
+        let healthy = ManifestStore::new(inner.clone(), paths.clone());
+        let resumed = sweep_orphans_with(&healthy, options).await.unwrap();
+        assert_eq!(resumed.orphans_deleted, 5);
+        assert_eq!(orphans_left(&inner, &paths).await, 0);
+        // The namespace is intact.
+        let reopened = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let again = sweep_orphans_with(&healthy, options).await.unwrap();
+        assert_eq!(again.orphans_deleted, 0);
+    }
+
+    /// G2 (storage half): ages and lease expiry are judged against the time
+    /// the caller passes. A pass that judged them by a host clock two days
+    /// fast voids a running backup's 15-minute lease and ages a fresh upload
+    /// past the 24 h guard; the same pass at the store's time keeps both.
+    #[tokio::test]
+    async fn ages_and_lease_expiry_follow_the_time_the_pass_is_given() {
+        let store = make_store();
+        let paths = make_paths("janitor-store-time");
+        let (session, _) = session_with_commits(&store, &paths, &["Ada", "Bob"]).await;
+        drop(session);
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let lease_path = paths.pin_object("backup-running");
+        let fresh = paths.sst_object(0, "fresh-upload-Person.parquet");
+        let plant = || async {
+            store
+                .put(&lease_path, PutPayload::from(point_lease(1, 900)))
+                .await
+                .unwrap();
+            store
+                .put(&fresh, PutPayload::from(Bytes::from_static(b"in-flight")))
+                .await
+                .unwrap();
+        };
+        let day = Duration::from_secs(86_400);
+        let at = |now| SweepOptions {
+            now: Some(now),
+            ..SweepOptions::new(u64::MAX, day, 4, true)
+        };
+
+        plant().await;
+        let store_time = sweep_orphans_with(&ms, at(chrono::Utc::now()))
+            .await
+            .unwrap();
+        assert_eq!(store_time.pins_honoured, 1);
+        assert_eq!(store_time.expired_pins_reclaimed, 0);
+        assert_eq!(store_time.orphans_deleted, 0);
+        assert!(store.head(&lease_path).await.is_ok());
+        assert!(store.head(&fresh).await.is_ok());
+
+        // What the probe prevents: a fast host clock judging the same objects.
+        let fast = sweep_orphans_with(&ms, at(chrono::Utc::now() + chrono::Duration::days(2)))
+            .await
+            .unwrap();
+        assert_eq!(fast.expired_pins_reclaimed, 1, "{fast:?}");
+        assert!(store.head(&lease_path).await.is_err());
+        assert!(store.head(&fresh).await.is_err());
+    }
+
+    /// The report shape a dry run is compared with an offline inventory
+    /// classification by: every listed object lands in exactly one
+    /// (family, action, reason) row, a dry run and the real pass after it
+    /// classify identically, and the reclaim rows add up to the bytes the
+    /// pass frees. `.pidx` objects split by their sibling `.bin`.
+    #[tokio::test]
+    async fn the_report_classifies_every_object_by_family_and_reason() {
+        let store = make_store();
+        let paths = make_paths("janitor-classes");
+        let (mut session, _) = session_with_commits(&store, &paths, &["Ada", "Bob"]).await;
+        session.flush(person_schema()).await.unwrap();
+        drop(session);
+        for name in [
+            "aa.eqidx_name.pidx",
+            "aa.eqidx_name.bin",
+            "bb.eqidx_name.pidx",
+            "cc.eqtix_a+b.pidx",
+            "dd.rixidx_since.pidx",
+            "ee.labelidx.pidx",
+            "ff.nloc2",
+            "gg-orphan.parquet",
+        ] {
+            store
+                .put(
+                    &paths.sst_object(0, name),
+                    PutPayload::from(Bytes::from_static(b"0123456789")),
+                )
+                .await
+                .unwrap();
+        }
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let listed: Vec<object_store::ObjectMeta> = store
+            .list(Some(&paths.namespace_prefix()))
+            .try_collect()
+            .await
+            .unwrap();
+        let options = SweepOptions::new(u64::MAX, Duration::ZERO, 4, false);
+        let dry = sweep_orphans_with(&ms, options).await.unwrap();
+        let classified: u64 = dry.classes.iter().map(|c| c.objects).sum();
+        assert_eq!(classified as usize, listed.len(), "{:#?}", dry.classes);
+        let row = |family: &str, reason: &str| {
+            dry.classes
+                .iter()
+                .find(|c| c.family == family && c.reason == reason)
+                .map_or(0, |c| c.objects)
+        };
+        // aa (.bin sibling) and ff are accelerators; bb, cc, dd, ee are
+        // primary bodies and count as `sst`.
+        assert_eq!(row("sst_accelerator", "orphan"), 2, "{:#?}", dry.classes);
+        assert!(row("sst", "orphan") >= 6, "{:#?}", dry.classes);
+        assert!(row("sst", "live") >= 1);
+        assert!(row("wal", "superseded") + row("wal", "orphan") >= 1);
+        assert!(row("manifest_body", "retained") >= 1);
+        let (_, reclaim_bytes) = dry.class_total("reclaim", None);
+        assert_eq!(
+            reclaim_bytes,
+            dry.bytes_freed
+                + dry.wal_bytes_freed
+                + dry.manifest_bytes_freed
+                + dry.pointer_bytes_freed
+                + dry.memtable_snapshot_bytes_freed
+                + dry.build_bytes_freed,
+            "{:#?}",
+            dry.classes
+        );
+        let real = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                delete: true,
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+        let mut dry_rows = dry.classes.clone();
+        let mut real_rows = real.classes.clone();
+        dry_rows.sort_by_key(|c| (c.family, c.action, c.reason));
+        real_rows.sort_by_key(|c| (c.family, c.action, c.reason));
+        assert_eq!(dry_rows, real_rows);
+        assert!(store
+            .head(&paths.sst_object(0, "gg-orphan.parquet"))
+            .await
+            .is_err());
+    }
+
+    /// G3: an interrupted flush (its SSTs, side-cars and manifest body are
+    /// written, its pointer is not) whose sweep removed one side-car before
+    /// the body is not adopted by the next writer claim: the body is dropped,
+    /// the namespace opens on the previous version and still serves every
+    /// row from its WAL. With every side-car present it is adopted.
+    #[tokio::test]
+    async fn an_interrupted_flush_missing_a_side_car_is_not_adopted() {
+        // Learn the side-cars one flush writes.
+        let probe_store = make_store();
+        let probe_paths = make_paths("janitor-orphan-probe");
+        let (mut session, _) =
+            session_with_commits(&probe_store, &probe_paths, &["Ada", "Bob", "Cy"]).await;
+        let base_paths = manifest_object_paths(session.current_manifest());
+        session.flush(person_schema()).await.unwrap();
+        let victims: Vec<String> = session
+            .current_manifest()
+            .ssts
+            .iter()
+            .filter(|sst| !base_paths.contains(&sst.path))
+            .flat_map(|sst| {
+                let body = sst.path.clone();
+                descriptor_object_paths(sst)
+                    .into_iter()
+                    .filter(move |path| *path != body)
+            })
+            .collect();
+        drop(session);
+        assert!(
+            victims.len() >= 2,
+            "the flush wrote side-cars (bloom, index): {victims:?}"
+        );
+
+        let side_cars = |orphan: &crate::manifest::Manifest, base: &HashSet<String>| {
+            orphan
+                .ssts
+                .iter()
+                .filter(|sst| !base.contains(&sst.path))
+                .flat_map(|sst| {
+                    let body = sst.path.clone();
+                    descriptor_object_paths(sst)
+                        .into_iter()
+                        .filter(move |path| *path != body)
+                })
+                .collect::<Vec<_>>()
+        };
+        for victim_index in (0..victims.len()).map(Some).chain(std::iter::once(None)) {
+            let store = make_store();
+            let paths = make_paths("janitor-orphan-sidecar");
+            let (mut session, _) =
+                session_with_commits(&store, &paths, &["Ada", "Bob", "Cy"]).await;
+            let base_version = session.current_manifest().version;
+            let base_objects = manifest_object_paths(session.current_manifest());
+            let advisory = store
+                .get(&paths.current_pointer())
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            session.flush(person_schema()).await.unwrap();
+            let orphan = session.current_manifest().clone();
+            drop(session);
+            assert_eq!(orphan.version, base_version + 1);
+            // Un-publish the flush: no pointer, advisory back on the base.
+            store
+                .delete(&paths.pointer_version(orphan.version))
+                .await
+                .unwrap();
+            store
+                .put(&paths.current_pointer(), PutPayload::from(advisory))
+                .await
+                .unwrap();
+            let victim = victim_index.map(|i| side_cars(&orphan, &base_objects)[i].clone());
+            if let Some(victim) = &victim {
+                let path = object_store::path::Path::from(format!(
+                    "{}/{}",
+                    paths.namespace_prefix().as_ref(),
+                    victim
+                ));
+                store.delete(&path).await.unwrap();
+                crate::range_cache::forget_create_only_head(&store, &path);
+            }
+
+            let reopened = WriterSession::open(store.clone(), paths.clone())
+                .await
+                .unwrap();
+            let adopted = reopened
+                .current_manifest()
+                .ssts
+                .iter()
+                .any(|sst| orphan.ssts.iter().any(|o| o.path == sst.path));
+            assert_eq!(
+                adopted,
+                victim.is_none(),
+                "victim {victim:?}: adopted={adopted}"
+            );
+            let rows = reopened.snapshot().scan_label("Person").await.unwrap();
+            assert_eq!(rows.len(), 3, "victim {victim:?}");
+            for name in ["Ada", "Bob", "Cy"] {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.properties.get("name") == Some(&Value::Str(name.into()))),
+                    "victim {victim:?}: {name} missing"
+                );
+            }
+        }
+    }
+
+    /// G4 with a lagging follower: a reader session (Floor lease at an old
+    /// version) that registers while a long pass deletes stops the pass at
+    /// the next re-check, and nothing at or above its floor is touched
+    /// afterwards. Without the periodic re-check the pass runs on.
+    #[tokio::test]
+    async fn a_follower_floor_lease_that_lands_mid_deletion_stops_the_pass() {
+        for every in [7usize, 0] {
+            let inner = make_store();
+            let paths = make_paths(&format!("janitor-floor-recheck-{every}"));
+            let (session, commits) =
+                session_with_commits(&inner, &paths, &["Ada", "Bob", "Cy"]).await;
+            drop(session);
+            plant_orphans(&inner, &paths, 30).await;
+            let mut hook = HookStore::new(inner.clone());
+            hook.lease_at = Some((
+                3,
+                paths.pin_object("follower-lagging"),
+                scoped_lease(commits[0].0, 900, PinScope::Floor),
+            ));
+            let store: Arc<dyn ObjectStore> = Arc::new(hook);
+            let ms = ManifestStore::new(store.clone(), paths.clone());
+            let options = SweepOptions {
+                pin_recheck_every: every,
+                ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+            };
+            let report = sweep_orphans_with(&ms, options).await.unwrap();
+            assert_eq!(report.aborted_by_pin, every != 0, "{report:?}");
+            if every == 0 {
+                assert_eq!(orphans_left(&inner, &paths).await, 0);
+                continue;
+            }
+            assert_eq!(report.orphans_deleted, 7, "{report:?}");
+            assert_eq!(orphans_left(&inner, &paths).await, 23);
+            for (version, _) in &commits {
+                assert!(
+                    inner.head(&paths.manifest_version(*version)).await.is_ok(),
+                    "v{version} at or above the follower's floor"
+                );
+            }
+        }
+    }
+
+    /// Failure injection, unknown outcomes: from the 4th deletion on the
+    /// store applies each delete and then reports a failure (the request
+    /// timed out after it landed). The pass stops at the first one, the
+    /// next pass finds those objects already gone and completes, and the
+    /// namespace is intact.
+    #[tokio::test]
+    async fn deletions_with_lost_acknowledgements_resume_cleanly() {
+        let inner = make_store();
+        let paths = make_paths("janitor-lost-acks");
+        let (session, _) = session_with_commits(&inner, &paths, &["Ada", "Bob"]).await;
+        drop(session);
+        plant_orphans(&inner, &paths, 10).await;
+        let mut hook = HookStore::new(inner.clone());
+        hook.lost_ack_from = Some(4);
+        let flaky: Arc<dyn ObjectStore> = Arc::new(hook);
+        let options = SweepOptions::new(u64::MAX, Duration::ZERO, 4, true);
+        let err = sweep_orphans_with(&ManifestStore::new(flaky, paths.clone()), options)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("lost delete"), "{err}");
+        assert_eq!(orphans_left(&inner, &paths).await, 6, "the 4th landed");
+        let healthy = ManifestStore::new(inner.clone(), paths.clone());
+        let resumed = sweep_orphans_with(&healthy, options).await.unwrap();
+        assert_eq!(resumed.orphans_deleted, 6);
+        assert_eq!(orphans_left(&inner, &paths).await, 0);
+        let reopened = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// Two cleaners at once (an admin sweep racing a periodic one, or a
+    /// fenced writer's last pass racing its successor's): both passes
+    /// succeed, every orphan is gone, a running backup's lease and every
+    /// object it pins survive, and the namespace reads back whole.
+    #[tokio::test]
+    async fn two_cleaners_at_once_are_idempotent() {
+        let store = make_store();
+        let paths = make_paths("janitor-two-cleaners");
+        let (mut session, _) = session_with_commits(&store, &paths, &["Ada", "Bob"]).await;
+        session.flush(person_schema()).await.unwrap();
+        drop(session);
+        let lease_path = paths.pin_object("backup-running");
+        store
+            .put(&lease_path, PutPayload::from(point_lease(1, 900)))
+            .await
+            .unwrap();
+        plant_orphans(&store, &paths, 40).await;
+        let options = SweepOptions {
+            now: Some(chrono::Utc::now()),
+            pin_recheck_every: 5,
+            ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+        };
+        let ms_a = ManifestStore::new(store.clone(), paths.clone());
+        let ms_b = ManifestStore::new(store.clone(), paths.clone());
+        let (a, b) = tokio::join!(
+            sweep_orphans_with(&ms_a, options),
+            sweep_orphans_with(&ms_b, options)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(!a.aborted_by_pin && !b.aborted_by_pin, "{a:?} {b:?}");
+        assert!(a.orphans_deleted + b.orphans_deleted >= 40);
+        assert_eq!(orphans_left(&store, &paths).await, 0);
+        assert!(store.head(&lease_path).await.is_ok());
+        assert!(store.head(&paths.manifest_version(1)).await.is_ok());
+        let reopened = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

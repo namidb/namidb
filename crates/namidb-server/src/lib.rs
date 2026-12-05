@@ -32,6 +32,7 @@ mod json_params;
 mod multi_statement;
 #[doc(hidden)]
 pub use isolate::running_isolated_reads;
+pub use maintenance::{configure_sweep_guards, SweepGuards};
 #[doc(hidden)]
 pub use read_body::set_read_body_on_query_thread_for_tests;
 mod maintenance;
@@ -434,7 +435,7 @@ pub struct AppState {
     pub(crate) history: ManifestStore,
     /// Sweep settings for `POST /v0/admin/sweep` (the periodic sweep reads
     /// the same values from [`Config`]).
-    pub(crate) sweep: maintenance::SweepSettings,
+    pub(crate) sweep: Arc<maintenance::SweepSettings>,
     /// 3.6 review (SRV-5): the registry incarnation a multi-tenant view
     /// ([`Self::for_namespace`]) was built from; `None` single-tenant. The
     /// view's foreground writer locks refuse it once it is retired (or
@@ -503,7 +504,7 @@ impl AppState {
             // One namespace: the process-wide gate already caps it.
             query_gate: None,
             history,
-            sweep: maintenance::SweepSettings::default(),
+            sweep: Arc::new(maintenance::SweepSettings::default()),
             incarnation: None,
             replica: None,
         }
@@ -584,7 +585,7 @@ impl AppState {
             group_commit: ns.group_commit.clone(),
             backup: None,
             query_gate: ns.query_gate.clone(),
-            sweep: shared.registry.sweep_settings(),
+            sweep: Arc::new(shared.registry.sweep_settings()),
             incarnation: Some(Arc::downgrade(ns)),
             replica: ns.replica.clone(),
         }
@@ -601,7 +602,7 @@ impl AppState {
 
     /// Sweep settings used by `POST /v0/admin/sweep` (builder style).
     pub(crate) fn with_sweep_settings(mut self, sweep: maintenance::SweepSettings) -> Self {
-        self.sweep = sweep;
+        self.sweep = Arc::new(sweep);
         self
     }
 
@@ -1755,11 +1756,7 @@ pub async fn run_with_memory_limits(
     let build_sweep_store = ManifestStore::new(store.clone(), paths.clone());
     let writer = match &replica_link {
         Some((link, store)) => replica::detached_writer(store.clone(), paths, link)?,
-        None => {
-            let writer = WriterSession::open(store, paths).await?;
-            build_sweep::spawn_open_sweep(build_sweep_store, namespace.clone(), None);
-            writer
-        }
+        None => WriterSession::open(store, paths).await?,
     };
     let replica_link = replica_link.map(|(link, _)| link);
 
@@ -1784,11 +1781,26 @@ pub async fn run_with_memory_limits(
             min_age: config.sweep_min_age,
             superseded_min_age: config.sweep_superseded_min_age,
             delete: config.sweep_delete,
+            restore_point_retention: config.restore_point_retention,
+            interval: config.compaction_interval,
+            ..maintenance::SweepSettings::default()
         })
         .with_group_commit(config.group_commit_window);
     let state = match &replica_link {
         Some(link) => replica::into_replica_state(state, Arc::clone(link)),
-        None => state,
+        None => {
+            build_sweep::spawn_open_sweep(
+                build_sweep_store,
+                state.namespace.clone(),
+                None,
+                build_sweep::OpenSweepGate {
+                    writer: Arc::downgrade(&state.writer),
+                    settings: *state.sweep,
+                    metrics: Arc::clone(&state.metrics),
+                },
+            );
+            state
+        }
     };
     if state.group_commit.is_some() {
         info!(
@@ -2088,18 +2100,22 @@ pub async fn run_with_memory_limits(
     if replica_link.is_none() && config.compaction_interval > Duration::ZERO {
         let state_for_maint = state.clone();
         let interval = config.compaction_interval;
-        let sweep = state.sweep;
-        let restore_point_retention = config.restore_point_retention;
+        let sweep = *state.sweep;
         tokio::spawn(async move {
             // Open (or release, when retention is off) the restore point
-            // window now rather than one interval from now.
-            maintenance::keep_restore_point_window(
-                &maint_manifest_store,
-                restore_point_retention,
-                interval,
-                &state_for_maint.namespace,
-            )
-            .await;
+            // window now rather than one interval from now. Every window
+            // refresh holds the sweep guard, so it never races an admin
+            // sweep's refresh of the same lease.
+            {
+                let _sweep_guard = state_for_maint.compaction_scheduler.sweep_guard().await;
+                maintenance::open_restore_point_window(
+                    &maint_manifest_store,
+                    &sweep,
+                    &state_for_maint.namespace,
+                    &state_for_maint.metrics,
+                )
+                .await;
+            }
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await; // first tick fires immediately; skip.
@@ -2133,8 +2149,12 @@ pub async fn run_with_memory_limits(
                     );
                 }
             }
+            // G6: ticks counted from open; the sweep runs on the first and
+            // then every `--sweep-every-ticks`.
+            let mut tick_index: u64 = 0;
             loop {
                 tick.tick().await;
+                tick_index += 1;
                 // Enqueue into the same single-flight scheduler used by
                 // reactive flush triggers. It captures its basis only when
                 // each admitted pass actually begins.
@@ -2159,14 +2179,19 @@ pub async fn run_with_memory_limits(
                     &state_for_maint.namespace,
                     None,
                 );
+                let sweep_due = sweep.sweep_due(tick_index);
                 // Sweep only after the entire active+pending burst is idle;
                 // otherwise it can race immutable outputs uploaded by the
                 // off-lock prepare before their manifest install.
-                state_for_maint.compaction_scheduler.wait_idle().await;
+                if sweep_due {
+                    state_for_maint.compaction_scheduler.wait_idle().await;
+                }
                 // `wait_idle` is only a point-in-time observation. Take the
                 // scheduler's fair write guard as well so a reactive trigger
                 // racing this boundary either finishes before the sweep or
-                // waits until deletion has completed.
+                // waits until deletion has completed. A tick that only
+                // refreshes the window takes it too, so the refresh never
+                // races an admin sweep's.
                 let _sweep_guard = state_for_maint.compaction_scheduler.sweep_guard().await;
                 // Orphan sweep — no writer lock. The `max_level` arg is only a
                 // floor now: sweep_orphans scans up to the deepest level any
@@ -2185,23 +2210,20 @@ pub async fn run_with_memory_limits(
                     &state_for_maint.namespace,
                 )
                 .await;
-                // Advance the restore point window before the sweep reads the
-                // pins, so the sweep keeps exactly the configured history.
-                if !restore_point_retention.is_zero() {
-                    maintenance::keep_restore_point_window(
-                        &maint_manifest_store,
-                        restore_point_retention,
-                        interval,
-                        &state_for_maint.namespace,
-                    )
-                    .await;
-                }
+                // Probe the store's clock, then advance the restore point
+                // window before the sweep reads the pins, so the sweep keeps
+                // exactly the configured history (G2). Between sweeps the
+                // window is still refreshed every tick, so it cannot lapse.
                 let horizon = state_for_maint.snapshot.retention_horizon();
-                if let Err(e) = maintenance::run_sweep(
-                    &maint_manifest_store,
+                let options = sweep_due.then(|| {
                     state_for_maint
                         .compaction_scheduler
-                        .sweep_options(sweep.options(horizon)),
+                        .sweep_options(sweep.options(horizon))
+                });
+                if let maintenance::GuardedCycle::Swept(Err(e)) = maintenance::guarded_cycle(
+                    &maint_manifest_store,
+                    &sweep,
+                    options,
                     &state_for_maint.namespace,
                     &state_for_maint.metrics,
                 )
@@ -6653,26 +6675,93 @@ impl AdminSweepRequest {
     }
 }
 
-/// Run one sweep for a namespace on behalf of `POST /v0/admin/sweep`. Takes
-/// the scheduler's sweep guard first, so no compaction prepare is between
-/// upload and install while the sweep classifies and deletes.
+/// How long an admin sweep waits for this engine's writer claim (G1) before
+/// it answers `503 writer_not_claimed`.
+const ADMIN_SWEEP_CLAIM_WAIT: Duration = Duration::from_secs(60);
+
+/// The handles one admin sweep runs against.
+struct AdminSweepTarget<'a> {
+    scheduler: &'a CompactionScheduler,
+    history: &'a ManifestStore,
+    snapshot: &'a SnapshotCell,
+    writer: &'a Mutex<WriterSession>,
+    /// The incarnation was evicted (or its deferred claim gave up).
+    retired: &'a (dyn Fn() -> bool + Send + Sync),
+    namespace: &'a str,
+    metrics: &'a Metrics,
+}
+
+/// G1: wait (bounded) until this engine holds the namespace's writer claim.
+/// Nothing may be deleted before it: a previous writer this process has not
+/// fenced yet may still be committing, and an interrupted commit at the next
+/// version has not been judged (adopted or dropped) yet. A deferred claim
+/// holds the writer mutex until it finishes, so acquiring the mutex waits
+/// for it; a claim that gave up leaves the session unclaimed (and the
+/// incarnation retired).
+#[allow(clippy::result_large_err)] // the Err is the finished HTTP response
+async fn await_writer_claim(target: &AdminSweepTarget<'_>) -> Result<(), Response> {
+    let claimed = match tokio::time::timeout(ADMIN_SWEEP_CLAIM_WAIT, target.writer.lock()).await {
+        Ok(writer) => writer.is_claimed(),
+        Err(_) => false,
+    };
+    if claimed && !(target.retired)() {
+        return Ok(());
+    }
+    target.metrics.count_admin_sweep_unclaimed();
+    warn!(
+        namespace = %target.namespace,
+        "admin sweep refused: this engine does not hold the writer claim"
+    );
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorBody {
+            error: "writer_not_claimed".into(),
+        }),
+    )
+        .into_response())
+}
+
+/// Run one sweep for a namespace on behalf of `POST /v0/admin/sweep`: wait
+/// for this engine's writer claim (G1), take the scheduler's sweep guard (so
+/// no compaction prepare is between upload and install while the sweep
+/// classifies and deletes), probe the store's clock and refresh the restore
+/// point window at the store's time (G2), then sweep.
 async fn admin_sweep_run(
-    scheduler: &CompactionScheduler,
-    history: &ManifestStore,
-    snapshot: &SnapshotCell,
+    target: AdminSweepTarget<'_>,
     settings: maintenance::SweepSettings,
     request: &AdminSweepRequest,
-    namespace: &str,
-    metrics: &Metrics,
 ) -> Response {
-    let _sweep_guard = scheduler.sweep_guard().await;
-    let options = scheduler.sweep_options(request.options(settings, snapshot.retention_horizon()));
-    match maintenance::run_sweep(history, options, namespace, metrics).await {
-        Ok(report) => Json(report).into_response(),
-        Err(e) => (
+    if let Err(response) = await_writer_claim(&target).await {
+        return response;
+    }
+    let _sweep_guard = target.scheduler.sweep_guard().await;
+    let options = target
+        .scheduler
+        .sweep_options(request.options(settings, target.snapshot.retention_horizon()));
+    match maintenance::guarded_cycle(
+        target.history,
+        &settings,
+        Some(options),
+        target.namespace,
+        target.metrics,
+    )
+    .await
+    {
+        maintenance::GuardedCycle::Swept(Ok(report)) => Json(report).into_response(),
+        maintenance::GuardedCycle::Swept(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
                 error: format!("sweep failed: {e}"),
+            }),
+        )
+            .into_response(),
+        maintenance::GuardedCycle::Refused(refusal) => {
+            (StatusCode::SERVICE_UNAVAILABLE, Json(refusal.body())).into_response()
+        }
+        maintenance::GuardedCycle::Idle | maintenance::GuardedCycle::Refreshed => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: "sweep did not run".into(),
             }),
         )
             .into_response(),
@@ -6708,14 +6797,19 @@ async fn admin_sweep(
         Ok(request) => request,
         Err(response) => return *response,
     };
+    let retired = || state.incarnation_retired();
     admin_sweep_run(
-        &state.compaction_scheduler,
-        &state.history,
-        &state.snapshot,
-        state.sweep,
+        AdminSweepTarget {
+            scheduler: &state.compaction_scheduler,
+            history: &state.history,
+            snapshot: &state.snapshot,
+            writer: &state.writer,
+            retired: &retired,
+            namespace: &state.namespace,
+            metrics: &state.metrics,
+        },
+        *state.sweep,
         &request,
-        &state.namespace,
-        &state.metrics,
     )
     .await
 }
@@ -6781,14 +6875,19 @@ async fn dispatch_admin_sweep_multi(
     if ns_state.is_retired() {
         return namespace_retired_response();
     }
+    let retired = || ns_state.is_retired();
     admin_sweep_run(
-        &ns_state.compaction_scheduler,
-        &ns_state.history,
-        &ns_state.snapshot,
+        AdminSweepTarget {
+            scheduler: &ns_state.compaction_scheduler,
+            history: &ns_state.history,
+            snapshot: &ns_state.snapshot,
+            writer: &ns_state.writer,
+            retired: &retired,
+            namespace: &ns_state.namespace,
+            metrics: &shared.metrics,
+        },
         shared.registry.sweep_settings(),
         &request,
-        &ns_state.namespace,
-        &shared.metrics,
     )
     .await
 }
@@ -11761,6 +11860,7 @@ mod tests {
                 min_age: Duration::ZERO,
                 superseded_min_age: Duration::ZERO,
                 delete: true,
+                ..maintenance::SweepSettings::default()
             },
         );
         {
@@ -11832,6 +11932,187 @@ mod tests {
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// A single-tenant state over a seeded memory namespace for the
+    /// deletion-guard tests: `claimed` false leaves the writer's claim
+    /// pending (a deferred-claim open), and `settings` are the sweep's.
+    async fn guard_state(
+        name: &str,
+        claimed: bool,
+        settings: maintenance::SweepSettings,
+    ) -> (
+        AppState,
+        Arc<dyn object_store::ObjectStore>,
+        namidb_storage::NamespacePaths,
+    ) {
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+        {
+            let mut seed = WriterSession::open(store.clone(), paths.clone())
+                .await
+                .unwrap();
+            seed.upsert_node(
+                "Doc",
+                namidb_core::id::NodeId::new(),
+                &namidb_storage::NodeWriteRecord {
+                    properties: std::collections::BTreeMap::from([(
+                        "i".to_string(),
+                        namidb_core::value::Value::I64(1),
+                    )]),
+                    schema_version: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            seed.commit_batch().await.unwrap();
+        }
+        let writer = if claimed {
+            WriterSession::open(store.clone(), paths.clone())
+                .await
+                .unwrap()
+        } else {
+            WriterSession::open_prepared(
+                store.clone(),
+                paths.clone(),
+                namidb_storage::SessionCaches::shared(),
+                namidb_storage::format::FormatUpgrade::Allow,
+                namidb_storage::ingest::OpenBootstrap::Never,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(writer.is_claimed(), claimed);
+        let state = AppState::new(writer, None, name.into()).with_sweep_settings(settings);
+        (state, store, paths)
+    }
+
+    fn guard_settings() -> maintenance::SweepSettings {
+        maintenance::SweepSettings {
+            min_age: Duration::ZERO,
+            superseded_min_age: Duration::ZERO,
+            delete: true,
+            restore_point_retention: Duration::from_secs(86_400),
+            interval: Duration::from_secs(300),
+            guards: maintenance::SweepGuards::default(),
+            clock: maintenance::LocalClock::default(),
+        }
+    }
+
+    /// G1: an admin sweep on an engine that does not hold the namespace's
+    /// writer claim answers 503 `writer_not_claimed` and touches nothing (no
+    /// probe, no window, no deletion); one that waited for a claim still in
+    /// flight runs once the claim lands; and with the claim it refreshes the
+    /// restore point window before sweeping.
+    #[tokio::test(start_paused = true)]
+    async fn admin_sweep_needs_the_writer_claim_and_refreshes_the_window_first() {
+        use object_store::ObjectStoreExt;
+        let (state, store, paths) = guard_state("guard-unclaimed", false, guard_settings()).await;
+        let orphan = paths.sst_object(0, "planted-orphan.parquet");
+        store
+            .put(&orphan, object_store::PutPayload::from_static(b"orphan"))
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+        let resp = post_admin_json(&app, "/v0/admin/sweep", "unused", serde_json::json!({})).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(resp).await["error"], "writer_not_claimed");
+        assert!(store.head(&paths.clock_probe()).await.is_err(), "no probe");
+        assert!(
+            store
+                .head(&paths.pin_object(namidb_storage::restore_point::RESTORE_POINT_LEASE_ID))
+                .await
+                .is_err(),
+            "no window refresh"
+        );
+        assert!(store.head(&orphan).await.is_ok());
+        assert!(state
+            .metrics
+            .render()
+            .contains("namidb_admin_sweep_writer_not_claimed_total 1"));
+
+        // A claim in flight (the deferred claim holds the writer mutex): the
+        // sweep waits for it, then runs.
+        let held = Arc::clone(&state.writer).lock_owned().await;
+        let waiting = tokio::spawn({
+            let app = app.clone();
+            async move {
+                post_admin_json(&app, "/v0/admin/sweep", "unused", serde_json::json!({})).await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!waiting.is_finished(), "the sweep must wait for the claim");
+        let mut held = held;
+        held.complete_claim().await.unwrap();
+        drop(held);
+        let resp = waiting.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert_eq!(report["clock_skew_secs"], 0, "{report}");
+        assert!(report["classes"].as_array().is_some_and(|c| !c.is_empty()));
+        // The window lease was written before the sweep ran.
+        assert!(store
+            .head(&paths.pin_object(namidb_storage::restore_point::RESTORE_POINT_LEASE_ID))
+            .await
+            .is_ok());
+        assert_eq!(report["pins_honoured"], 1, "{report}");
+
+        // A claim that never lands within the bound: 503, not a wait forever.
+        let _stuck = Arc::clone(&state.writer).lock_owned().await;
+        let resp = post_admin_json(&app, "/v0/admin/sweep", "unused", serde_json::json!({})).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(resp).await["error"], "writer_not_claimed");
+    }
+
+    /// G2 on the admin sweep: a host clock 2 days fast or 10 minutes slow
+    /// answers 503 `clock_skew` and refreshes and deletes nothing. The same
+    /// request with the clocks in step opens the window and sweeps, so the
+    /// refusals are the guard. (A failing probe: the registry tests.)
+    #[tokio::test]
+    async fn admin_sweep_refuses_on_clock_skew_and_on_a_failed_probe() {
+        use object_store::ObjectStoreExt;
+        fn fast() -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now() + chrono::Duration::days(2)
+        }
+        fn slow() -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now() - chrono::Duration::minutes(10)
+        }
+        for (name, clock, refused) in [
+            ("guard-fast", Some(fast as fn() -> _), Some("clock_skew")),
+            ("guard-slow", Some(slow as fn() -> _), Some("clock_skew")),
+            ("guard-synced", None, None),
+        ] {
+            let settings = maintenance::SweepSettings {
+                clock: clock.map_or_else(Default::default, maintenance::LocalClock),
+                ..guard_settings()
+            };
+            let (state, store, paths) = guard_state(name, true, settings).await;
+            let orphan = paths.sst_object(0, "planted-orphan.parquet");
+            store
+                .put(&orphan, object_store::PutPayload::from_static(b"orphan"))
+                .await
+                .unwrap();
+            let app = build_router(state.clone());
+            let resp = post_admin_json(
+                &app,
+                "/v0/admin/sweep",
+                "unused",
+                serde_json::json!({ "min_age_secs": 0 }),
+            )
+            .await;
+            let lease = paths.pin_object(namidb_storage::restore_point::RESTORE_POINT_LEASE_ID);
+            match refused {
+                Some(code) => {
+                    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                    assert_eq!(body_json(resp).await["error"], code, "{name}");
+                    assert!(store.head(&orphan).await.is_ok(), "{name}: deleted");
+                    assert!(store.head(&lease).await.is_err(), "{name}: refreshed");
+                }
+                None => {
+                    assert_eq!(resp.status(), StatusCode::OK, "{name}");
+                    assert!(store.head(&lease).await.is_ok(), "{name}");
+                }
+            }
+        }
+    }
     /// POST a JSON body to an admin path with a bearer token.
     async fn post_admin_json(
         app: &Router,
