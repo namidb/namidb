@@ -186,6 +186,14 @@ Point-in-time copies of a thinned version answer the same, slower until
 compacted. The admin sweep takes `"thin_accelerators"` (see "Thin restore
 points" in `docs/architecture/restore-points.md`).
 
+Manifest bodies (one per commit, kept for the restore point window) are
+slimmer since 3.7, with no format change: adjacent proven-empty search event
+ranges are merged (`NAMIDB_MANIFEST_MERGE_EMPTY_RANGES`, default on, `0`
+writes them as 3.6 did), and the per-SST minimum and maximum of text and
+binary properties keep a 64-byte prefix that is still a valid bound
+(`NAMIDB_MANIFEST_STAT_STRING_CAP`, default `64` bytes, `0` keeps whole
+values). Reading is the same either way, and 3.6.0 reads both.
+
 `--restore-point-retention` / `NAMIDB_RESTORE_POINT_RETENTION` (default `0`,
 off; e.g. `24h`, `7d`) keeps that history on purpose: every committed version
 of the last `retention` stays restorable, so `POST /v0/admin/backup` with

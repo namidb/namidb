@@ -52,6 +52,46 @@ crates.io release will establish and document that API explicitly.
   missing edge point index read until they are compacted. Marks under
   `gc/marks/` are invisible to them.
 
+### Changed
+
+- **Slimmer manifest bodies, same format.** Every commit writes a whole
+  manifest body, and the restore point window keeps one per commit, so what a
+  body carries without need is paid many times over. Two fields no longer
+  grow without bound:
+  - The proven-empty event ranges of a search index (one per flush that left
+    the index unchanged, never merged while the index had no delta segment)
+    are merged whenever a flush, a flush rebase or a compaction changes the
+    index's state; the compatibility barrier written in the same commit binds
+    the merged list. The ranges are a set of events, so no answer changes.
+    The rebase checks of a background flush and of a prepared compaction now
+    compare these ranges as events instead of as list prefixes, so a flush
+    that merged its event into the range a compaction captured no longer
+    abandons the compaction. `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES=0` writes
+    the lists exactly as 3.6 did.
+  - The per-SST minimum and maximum of a text or binary property keep a
+    64-byte prefix (cut on a character boundary) instead of the whole value:
+    the prefix as the minimum, and the prefix followed by U+10FFFF (for
+    binary, the prefix with its last byte incremented) as the maximum, both
+    still valid bounds. No planner decision reads string bounds; plans,
+    estimates and answers are unchanged. `NAMIDB_MANIFEST_STAT_STRING_CAP`
+    sets the cap (default `64` bytes, `0` keeps whole values).
+
+  On a namespace with six full-text and vector indexes and 600 flushes that
+  left them unchanged, the current body went from 145,313 bytes (3.6.0,
+  3,705 ranges) to 58,229 bytes (64 ranges), a ratio of 0.40, as the offline
+  estimate predicted; the first flush of 3.7 on the 3.6.0 namespace brought
+  its body to 57,500 bytes. Commits and flushes make the same requests in
+  the same rounds. There is no storage format change: 3.6.0 reads, searches,
+  writes, compacts and copies point-in-time restores of namespaces written by
+  this release, and 3.5.5 reads, searches, writes and compacts them while
+  they are in storage format 2, with identical answers; an older writer
+  appends to merged lists, and this release reads bodies written by both.
+- **Restore point headers read 4 KiB.** Listing restore points, resolving a
+  point in time and refreshing the restore point window read a manifest's
+  version and commit time with one ranged read of the body's first 4 KiB
+  instead of the whole body, falling back to the whole body when the header
+  is not there or the store refuses the range.
+
 ## [3.6.1] - 2026-12-04
 
 3.6.1 is a patch release. Writes hold the writer lock for less time, a write

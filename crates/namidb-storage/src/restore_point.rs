@@ -159,8 +159,20 @@ pub enum RestorePointResolution {
     },
 }
 
+/// How much of a manifest body [`load_restore_point`] reads first. `version`
+/// and `created_at` are the body's first fields and end within its first
+/// couple of hundred bytes.
+pub const RESTORE_POINT_HEADER_BYTES: u64 = 4096;
+
 /// Read the version and commit time of a retained manifest without decoding
 /// its SST list.
+///
+/// 3.7 S7: one ranged GET of the body's first
+/// [`RESTORE_POINT_HEADER_BYTES`] instead of the whole body (bodies of large
+/// namespaces run to tens of megabytes, and the window refresh and the
+/// restore point resolver read them on every pass). A body whose header does
+/// not fit there, or a store that refuses the range, falls back to the whole
+/// body, as before.
 pub async fn load_restore_point(ms: &ManifestStore, version: u64) -> Result<RestorePoint> {
     #[derive(Deserialize)]
     struct Header {
@@ -168,8 +180,28 @@ pub async fn load_restore_point(ms: &ManifestStore, version: u64) -> Result<Rest
         created_at: DateTime<Utc>,
     }
     let path = ms.paths().manifest_version(version);
-    let body = ms.store().get(&path).await?.bytes().await?;
-    let header: Header = serde_json::from_slice(&body)?;
+    let prefix = match ms
+        .store()
+        .get_range(&path, 0..RESTORE_POINT_HEADER_BYTES)
+        .await
+    {
+        Ok(prefix) => Some(prefix),
+        Err(e @ object_store::Error::NotFound { .. }) => return Err(Error::ObjectStore(e)),
+        Err(error) => {
+            debug!(path = %path, error = %error, "ranged manifest header read failed; reading the whole body");
+            None
+        }
+    };
+    let header = match prefix.as_deref().and_then(manifest_header) {
+        Some((version, created_at)) => Header {
+            version,
+            created_at,
+        },
+        None => {
+            let body = ms.store().get(&path).await?.bytes().await?;
+            serde_json::from_slice(&body)?
+        }
+    };
     if header.version != version {
         return Err(Error::Corrupted {
             path: path.as_ref().to_string(),
@@ -180,6 +212,59 @@ pub async fn load_restore_point(ms: &ManifestStore, version: u64) -> Result<Rest
         version,
         created_at: header.created_at,
     })
+}
+
+/// The top-level `version` and `created_at` of a manifest body from a prefix
+/// of it, or `None` when the prefix ends (or stops being a JSON object)
+/// before both were read. The rest of the body is never looked at.
+fn manifest_header(prefix: &[u8]) -> Option<(u64, DateTime<Utc>)> {
+    use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, Visitor};
+
+    type Slot = (Option<u64>, Option<DateTime<Utc>>);
+    struct Fields<'a>(&'a mut Slot);
+    impl<'de> Visitor<'de> for Fields<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a manifest object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "version" if self.0 .0.is_none() => self.0 .0 = Some(map.next_value()?),
+                    "created_at" if self.0 .1.is_none() => self.0 .1 = Some(map.next_value()?),
+                    "version" | "created_at" => {
+                        return Err(A::Error::custom("duplicate manifest header field"))
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                if self.0 .0.is_some() && self.0 .1.is_some() {
+                    // Both read: stop before the (possibly cut) rest.
+                    return Err(A::Error::custom("header complete"));
+                }
+            }
+            Ok(())
+        }
+    }
+    struct Seed<'a>(&'a mut Slot);
+    impl<'de> DeserializeSeed<'de> for Seed<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<(), D::Error> {
+            deserializer.deserialize_map(Fields(self.0))
+        }
+    }
+    let mut slot: Slot = (None, None);
+    let mut deserializer = serde_json::Deserializer::from_slice(prefix);
+    // The result is an error by design once both fields are read.
+    let _ = Seed(&mut slot).deserialize(&mut deserializer);
+    match slot {
+        (Some(version), Some(created_at)) => Some((version, created_at)),
+        _ => None,
+    }
 }
 
 /// The window lease, whether or not it has expired. `None` when absent or
@@ -1182,5 +1267,219 @@ mod tests {
         // A neighbour the point lease does not cover is gone.
         assert!(restored_state(&store, &paths, old + 1).await.is_err());
         pin.release().await.unwrap();
+    }
+
+    /// Records every GET: whether it asked for a range, and the bytes the
+    /// answer carried.
+    #[derive(Debug, Default)]
+    struct HeaderProbeStore {
+        inner: InMemory,
+        gets: std::sync::Mutex<Vec<(bool, u64)>>,
+        refuse_ranges: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for HeaderProbeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HeaderProbeStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HeaderProbeStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let ranged = options.range.is_some();
+            if ranged && self.refuse_ranges.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::NotImplemented {
+                    operation: "ranged get".into(),
+                    implementer: "HeaderProbeStore".into(),
+                });
+            }
+            let result = self.inner.get_opts(location, options).await?;
+            let len = result.range.end - result.range.start;
+            self.gets.lock().unwrap().push((ranged, len));
+            Ok(result)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// 3.7 S7 (c): a restore point is read from the first 4 KiB of its
+    /// body, whatever the body's size; a header past that, a store that
+    /// refuses ranges, and a missing body behave as before.
+    #[tokio::test]
+    async fn restore_point_header_reads_four_kib_at_most() {
+        let probe = Arc::new(HeaderProbeStore::default());
+        let store: Arc<dyn ObjectStore> = probe.clone();
+        let paths = NamespacePaths::new("t", NamespaceId::new("rp-header").unwrap());
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+
+        // A real body grown far past 4 KiB.
+        let mut session = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let mut last = 0;
+        for n in 0..40u8 {
+            session
+                .upsert_node("Person", id(n), &person(&format!("p{n}"), n as i64))
+                .unwrap();
+            if let CommitOutcome::Committed {
+                manifest_version, ..
+            } = session.commit_batch().await.unwrap()
+            {
+                last = manifest_version;
+            }
+            session.flush(schema()).await.unwrap();
+        }
+        let current = ms.load_current().await.unwrap();
+        let body_len = serde_json::to_vec(&*current.manifest).unwrap().len() as u64;
+        assert!(body_len > 4 * RESTORE_POINT_HEADER_BYTES, "body {body_len}");
+        probe.gets.lock().unwrap().clear();
+        let point = load_restore_point(&ms, current.manifest.version)
+            .await
+            .unwrap();
+        assert_eq!(point.version, current.manifest.version);
+        assert_eq!(point.created_at, current.manifest.created_at);
+        assert_eq!(
+            *probe.gets.lock().unwrap(),
+            vec![(true, RESTORE_POINT_HEADER_BYTES)],
+            "one ranged GET of the header only"
+        );
+        assert!(last > 0);
+
+        // A body shorter than the range: one ranged GET of the whole body.
+        let small = ms.paths().manifest_version(900);
+        store
+            .put(
+                &small,
+                br#"{"version":900,"epoch":1,"writer_id":"w","created_at":"2026-12-01T10:00:00Z","ssts":[]}"#
+                    .to_vec()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        probe.gets.lock().unwrap().clear();
+        let point = load_restore_point(&ms, 900).await.unwrap();
+        assert_eq!(point.created_at.to_rfc3339(), "2026-12-01T10:00:00+00:00");
+        assert_eq!(probe.gets.lock().unwrap().len(), 1);
+
+        // Header past 4 KiB (a field order no engine writes): whole body.
+        let late = ms.paths().manifest_version(901);
+        let body = format!(
+            r#"{{"padding":"{}","version":901,"created_at":"2026-12-01T11:00:00Z"}}"#,
+            "p".repeat(5000)
+        );
+        store
+            .put(&late, body.clone().into_bytes().into())
+            .await
+            .unwrap();
+        probe.gets.lock().unwrap().clear();
+        let point = load_restore_point(&ms, 901).await.unwrap();
+        assert_eq!(point.created_at.to_rfc3339(), "2026-12-01T11:00:00+00:00");
+        assert_eq!(
+            *probe.gets.lock().unwrap(),
+            vec![
+                (true, RESTORE_POINT_HEADER_BYTES),
+                (false, body.len() as u64)
+            ]
+        );
+
+        // A body naming another version is still corrupt.
+        let wrong = ms.paths().manifest_version(902);
+        store
+            .put(
+                &wrong,
+                br#"{"version":7,"created_at":"2026-12-01T11:00:00Z"}"#
+                    .to_vec()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            load_restore_point(&ms, 902).await,
+            Err(Error::Corrupted { .. })
+        ));
+        // A duplicated header field is not trusted from the prefix; the
+        // whole body decides (and rejects it, as before).
+        let dup = ms.paths().manifest_version(903);
+        store
+            .put(
+                &dup,
+                br#"{"version":903,"version":903,"created_at":"2026-12-01T11:00:00Z"}"#
+                    .to_vec()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert!(load_restore_point(&ms, 903).await.is_err());
+
+        // A store that refuses ranges: the whole body, as before.
+        probe
+            .refuse_ranges
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        probe.gets.lock().unwrap().clear();
+        let point = load_restore_point(&ms, current.manifest.version)
+            .await
+            .unwrap();
+        assert_eq!(point.created_at, current.manifest.created_at);
+        assert_eq!(*probe.gets.lock().unwrap(), vec![(false, body_len)]);
+        probe
+            .refuse_ranges
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // Missing: NotFound, with no second request.
+        probe.gets.lock().unwrap().clear();
+        match load_restore_point(&ms, 5000).await {
+            Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        assert!(probe.gets.lock().unwrap().is_empty());
     }
 }

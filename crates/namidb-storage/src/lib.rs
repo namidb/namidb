@@ -38,6 +38,7 @@ pub mod janitor;
 pub mod load;
 pub mod local;
 pub mod manifest;
+pub mod manifest_slim; // 3.7 S7
 pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write

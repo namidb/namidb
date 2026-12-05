@@ -3471,11 +3471,17 @@ pub(super) fn verify_search_segments_append_only(
         && current.status == captured.status
         && current.base_frontier == captured.base_frontier
         && current.equal_lsn_conflict_count == captured.equal_lsn_conflict_count;
+    // Proven-empty ranges are compared as events, not as a list prefix: a
+    // flush that landed meanwhile may have merged its new event into the
+    // last captured range (3.7 S7). Below the captured frontier the events
+    // must be exactly the captured ones; above it only new events exist.
     let prefix_matches = current.next_event_seq >= captured.next_event_seq
         && current.segments.starts_with(&captured.segments)
-        && current
-            .proven_empty_event_ranges
-            .starts_with(&captured.proven_empty_event_ranges);
+        && crate::manifest_slim::same_events_below(
+            &captured.proven_empty_event_ranges,
+            &current.proven_empty_event_ranges,
+            captured.next_event_seq,
+        );
     if !identity_matches || !prefix_matches {
         return Err(Error::precondition(format!(
             "abandoning prepared compaction: Search-LSM generation '{}' did not advance \
@@ -4023,6 +4029,11 @@ fn prepare_rebased_barrier(
     state: &SearchLsmState,
 ) -> Result<Option<RebasedBarrier>> {
     let mut state = state.clone();
+    // 3.7 S7: merge adjacent proven-empty ranges whenever a compaction
+    // rewrites a state; the new barrier below binds the merged list.
+    if state.compat_barrier_sst_id.is_some() {
+        crate::manifest_slim::merge_if_enabled(&mut state.proven_empty_event_ranges);
+    }
     let Some(old_id) = state.compat_barrier_sst_id else {
         if state.status == SearchLsmStatus::Active {
             return Err(Error::invariant(

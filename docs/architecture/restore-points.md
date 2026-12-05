@@ -127,7 +127,11 @@ The window keeps everything the namespace writes during `retention + min_age`:
 
 - **Manifest bodies:** one per commit. A body lists every SST, so its size
   grows with the namespace (a few KiB for a small namespace, more for one
-  with thousands of SSTs). `commits in window × body size`.
+  with thousands of SSTs). `commits in window × body size`. Since 3.7 a
+  body merges adjacent proven-empty search event ranges and keeps only a
+  64-byte prefix of text and binary statistics bounds, which removed the
+  largest share of the bodies of namespaces with search indexes and many
+  small flushes (see `docs/architecture/search-lsm.md`).
 - **WAL segments:** one per commit (one per group with group commit), the
   size of the batch.
 - **Flush outputs and superseded SSTs:** every L0 SST flushed in the window,
@@ -139,7 +143,9 @@ The sweep logs `restore_window_retained` / `restore_window_bytes`
 (`JanitorReport`) for the objects kept only for the window. Two second-order
 costs: the sweep, and a writer's cold open, LIST the `manifest/` and `wal/`
 prefixes, which grow with the number of commits kept; and every point listed
-by `GET /v0/admin/restore-points` is one manifest read. As a rule of thumb,
+by `GET /v0/admin/restore-points` is one manifest read (since 3.7 a ranged
+read of the body's first 4 KiB, where its version and commit time are, with
+a fallback to the whole body). As a rule of thumb,
 a namespace that ingests 1 GiB/day with a 7-day window and ~3× compaction
 amplification keeps on the order of 20 GiB of history on top of its live data,
 plus its manifests.

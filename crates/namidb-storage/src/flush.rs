@@ -1859,6 +1859,10 @@ impl PerLabelStatsCollector {
             }
         }
 
+        // 3.7 S7: string and binary bounds keep a 64-byte prefix that is
+        // still a valid bound (see `manifest_slim`). The NDV sketch above
+        // saw every whole value; only the stored bounds are cut.
+        let cap = crate::manifest_slim::stat_string_cap();
         let mut out = Vec::with_capacity(accs.len());
         for ((label_id, property), acc) in accs {
             let live = live_per_label
@@ -1869,8 +1873,12 @@ impl PerLabelStatsCollector {
                 label_id,
                 property,
                 null_count: live.saturating_sub(acc.non_null),
-                min: acc.min,
-                max: acc.max,
+                min: acc
+                    .min
+                    .map(|min| crate::manifest_slim::cap_stat_min(min, cap)),
+                max: acc
+                    .max
+                    .map(|max| crate::manifest_slim::cap_stat_max(max, cap)),
                 ndv_estimate: if acc.hll.is_empty() {
                     None
                 } else {

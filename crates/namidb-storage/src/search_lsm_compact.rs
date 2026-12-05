@@ -1427,7 +1427,6 @@ pub(super) fn rebase_prepared_search_compaction_with(
                 ));
             }
             let selected_len = captured.segments.len();
-            let empty_prefix_len = captured.proven_empty_event_ranges.len();
             let mut segments = Vec::with_capacity(
                 usize::from(prepared.output.is_some())
                     .saturating_add(current.segments.len().saturating_sub(selected_len)),
@@ -1464,7 +1463,14 @@ pub(super) fn rebase_prepared_search_compaction_with(
             if prepared.output.is_none() {
                 proven_empty.extend(selection.selected_event_ranges.iter().copied());
             }
-            proven_empty.extend_from_slice(&current.proven_empty_event_ranges[empty_prefix_len..]);
+            // The events proved empty after the capture: on an append-only
+            // list the suffix past the captured prefix, on a merged one
+            // (3.7 S7) the part at or above the captured frontier, which
+            // `verify_search_segments_append_only` proved is all new.
+            proven_empty.extend(crate::manifest_slim::events_from(
+                &current.proven_empty_event_ranges,
+                captured.next_event_seq,
+            ));
             rebased.proven_empty_event_ranges = proven_empty;
 
             // Events exactly empty when first classified are now covered by
