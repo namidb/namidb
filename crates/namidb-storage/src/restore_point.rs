@@ -793,6 +793,7 @@ mod tests {
             exact_window: true,
             now: None,
             pin_recheck_every: crate::DEFAULT_PIN_RECHECK_EVERY,
+            thin: None,
         }
     }
 

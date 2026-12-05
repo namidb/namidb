@@ -174,6 +174,18 @@ every `--sweep-pin-recheck-every` / `NAMIDB_SWEEP_PIN_RECHECK_EVERY` deletions
 its LIST requests by N; the restore point window is still refreshed every
 tick.
 
+`--sweep-thin-accelerators` / `NAMIDB_SWEEP_THIN_ACCELERATORS` (default off)
+thins restore points: the sweep reclaims the range accelerators (node
+locators, property pages, edge point indexes, and paged property indexes
+whose `.bin` body is kept) of SSTs kept only for the restore point window,
+in a mark-then-delete pass with `--sweep-thin-grace` /
+`NAMIDB_SWEEP_THIN_GRACE` (default `1h`, at least `15m`) between marking and
+deleting and at most `--sweep-max-thin-deletes` /
+`NAMIDB_SWEEP_MAX_THIN_DELETES` (default `50000`) deletions per pass.
+Point-in-time copies of a thinned version answer the same, slower until
+compacted. The admin sweep takes `"thin_accelerators"` (see "Thin restore
+points" in `docs/architecture/restore-points.md`).
+
 `--restore-point-retention` / `NAMIDB_RESTORE_POINT_RETENTION` (default `0`,
 off; e.g. `24h`, `7d`) keeps that history on purpose: every committed version
 of the last `retention` stays restorable, so `POST /v0/admin/backup` with

@@ -2981,6 +2981,7 @@ mod tests {
     /// lease.
     #[tokio::test(start_paused = true)]
     async fn maintenance_refreshes_and_deletes_nothing_beyond_the_allowed_skew() {
+        use futures::StreamExt;
         use object_store::ObjectStoreExt;
         fn fast() -> chrono::DateTime<chrono::Utc> {
             chrono::Utc::now() + chrono::Duration::days(2)
@@ -3007,12 +3008,25 @@ mod tests {
             bool,
             Expect,
         );
-        let cases: [Case; 5] = [
+        // Thin restore points on (zero grace, so a pass that ran could
+        // delete at once): the clock guard still refreshes nothing, marks
+        // nothing and deletes nothing.
+        let thin = crate::maintenance::SweepGuards {
+            thin: Some(namidb_storage::ThinOptions {
+                grace: Duration::ZERO,
+                max_deletes: 50_000,
+            }),
+            ..on
+        };
+        let cases: [Case; 8] = [
             ("fast", on, Some(fast), false, Expect::Guarded),
             ("slow", on, Some(slow), false, Expect::Guarded),
             ("probe-fails", on, None, true, Expect::Guarded),
             ("unguarded-fast", off, Some(fast), false, Expect::Hazard),
             ("synced", on, None, false, Expect::Swept),
+            ("thin-fast", thin, Some(fast), false, Expect::Guarded),
+            ("thin-slow", thin, Some(slow), false, Expect::Guarded),
+            ("thin-probe-fails", thin, None, true, Expect::Guarded),
         ];
         for (name, guards, clock, fail_probe, expect) in cases {
             let store = GuardStore::new();
@@ -3075,6 +3089,12 @@ mod tests {
                             .metrics
                             .sweep_skips(crate::metrics::SweepSkip::ProbeFailed);
                     assert!(skips >= 4, "{name}: {skips} skipped cycles");
+                    let marks = store
+                        .inner()
+                        .list(Some(&object_store::path::Path::from("acme/gc/marks")))
+                        .count()
+                        .await;
+                    assert_eq!(marks, 0, "{name}: a thinning mark was written");
                 }
                 Expect::Hazard => {
                     assert!(held.version > floor, "{name}: the floor stayed at {floor}");

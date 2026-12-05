@@ -382,6 +382,11 @@ struct SweepGuardMetrics {
     last_skew_secs: AtomicI64,
     pin_aborts: AtomicU64,
     unclaimed_admin_sweeps: AtomicU64,
+    /// Thin restore points (`JanitorReport::thin_*`), summed over passes.
+    thin_marked: AtomicU64,
+    thin_deleted: AtomicU64,
+    thin_bytes_deleted: AtomicU64,
+    thin_skipped_live: AtomicU64,
 }
 
 /// One namespace's object-store footprint as its last sweep listed it.
@@ -430,6 +435,19 @@ impl Metrics {
     /// deleted.
     pub fn count_sweep_pin_abort(&self) {
         self.sweep_guards.pin_aborts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add one deleting sweep pass's thinning counts.
+    pub fn observe_thin(&self, report: &namidb_storage::JanitorReport) {
+        let g = &self.sweep_guards;
+        g.thin_marked
+            .fetch_add(report.thin_marked as u64, Ordering::Relaxed);
+        g.thin_deleted
+            .fetch_add(report.thin_deleted as u64, Ordering::Relaxed);
+        g.thin_bytes_deleted
+            .fetch_add(report.thin_bytes_deleted, Ordering::Relaxed);
+        g.thin_skipped_live
+            .fetch_add(report.thin_skipped_live as u64, Ordering::Relaxed);
     }
 
     /// Count one admin sweep refused because this engine did not hold the
@@ -956,6 +974,32 @@ impl Metrics {
             "namidb_admin_sweep_writer_not_claimed_total {}",
             guards.unclaimed_admin_sweeps.load(Ordering::Relaxed)
         );
+        for (name, help, value) in [
+            (
+                "namidb_sweep_thin_marked",
+                "Optional accelerators of restore points marked for thinning.",
+                &guards.thin_marked,
+            ),
+            (
+                "namidb_sweep_thin_deleted",
+                "Optional accelerators of restore points deleted by thinning.",
+                &guards.thin_deleted,
+            ),
+            (
+                "namidb_sweep_thin_bytes_deleted",
+                "Bytes of the optional accelerators deleted by thinning.",
+                &guards.thin_bytes_deleted,
+            ),
+            (
+                "namidb_sweep_thin_skipped_live",
+                "Marked accelerators kept because they were live again when due.",
+                &guards.thin_skipped_live,
+            ),
+        ] {
+            let _ = writeln!(out, "# HELP {name}_total {help}");
+            let _ = writeln!(out, "# TYPE {name}_total counter");
+            let _ = writeln!(out, "{name}_total {}", value.load(Ordering::Relaxed));
+        }
 
         out
     }

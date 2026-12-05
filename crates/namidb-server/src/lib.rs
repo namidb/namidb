@@ -6681,6 +6681,13 @@ struct AdminSweepRequest {
     /// `--sweep-delete`.
     #[serde(default)]
     dry_run: Option<bool>,
+    /// Restore point thinning (`--sweep-thin-accelerators`) for this sweep.
+    /// `true` on a dry run reports what thinning would mark and delete even
+    /// when the server's flag is off (with the default grace and cap); a
+    /// deleting sweep may ask for it only when the flag is on. `false` turns
+    /// it off for this sweep. Absent: the server's setting.
+    #[serde(default)]
+    thin_accelerators: Option<bool>,
 }
 
 /// Smallest `min_age` an admin sweep runs with, whatever the request asks
@@ -6711,13 +6718,47 @@ impl AdminSweepRequest {
             .map(Duration::from_secs)
             .unwrap_or(settings.min_age)
             .max(ADMIN_SWEEP_MIN_AGE_FLOOR);
+        let delete = self.delete(&settings);
+        let thin = match self.thin_accelerators {
+            Some(false) => None,
+            Some(true) if !delete => settings
+                .guards
+                .thin
+                .or(Some(namidb_storage::ThinOptions::default())),
+            _ => settings.guards.thin,
+        };
         SweepOptions {
             exact_window: self.exact_window,
             min_age,
             superseded_min_age: settings.superseded_min_age.min(min_age),
-            delete: self.dry_run.map_or(settings.delete, |dry_run| !dry_run),
+            delete,
+            thin,
             ..settings.options(horizon)
         }
+    }
+
+    fn delete(&self, settings: &maintenance::SweepSettings) -> bool {
+        self.dry_run.map_or(settings.delete, |dry_run| !dry_run)
+    }
+
+    /// A deleting sweep cannot turn thinning on: only the server's flag can.
+    #[allow(clippy::result_large_err)] // the Err is the finished HTTP response
+    fn check_thin(&self, settings: &maintenance::SweepSettings) -> Result<(), Response> {
+        if self.thin_accelerators == Some(true)
+            && self.delete(settings)
+            && settings.guards.thin.is_none()
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "restore point thinning is off on this server \
+                            (--sweep-thin-accelerators); only a dry run may ask for it"
+                        .into(),
+                }),
+            )
+                .into_response());
+        }
+        Ok(())
     }
 }
 
@@ -6777,6 +6818,9 @@ async fn admin_sweep_run(
     settings: maintenance::SweepSettings,
     request: &AdminSweepRequest,
 ) -> Response {
+    if let Err(response) = request.check_thin(&settings) {
+        return response;
+    }
     if let Err(response) = await_writer_claim(&target).await {
         return response;
     }
@@ -6827,7 +6871,7 @@ fn admin_sweep_forbidden() -> Response {
 /// `POST /v0/admin/sweep` — run the orphan sweep now and return its report.
 ///
 /// Optional JSON body `{ "exact_window": bool, "min_age_secs": u64,
-/// "dry_run": bool }`. `exact_window` reclaims garbage inside the restore
+/// "dry_run": bool, "thin_accelerators": bool }`. `exact_window` reclaims garbage inside the restore
 /// point window (one manifest read per version in it). Outside the request
 /// timeout like the other maintenance routes: the sweep waits for an
 /// in-flight compaction pass to install first.
@@ -12107,6 +12151,71 @@ mod tests {
             guards: maintenance::SweepGuards::default(),
             clock: maintenance::LocalClock::default(),
         }
+    }
+
+    /// S5: `thin_accelerators` on an admin sweep. With the server's flag off
+    /// a dry run may ask for the thinning report (and writes no mark), a
+    /// deleting sweep may not (400, nothing runs); with the flag on the
+    /// deleting sweep marks.
+    #[tokio::test(start_paused = true)]
+    async fn admin_sweep_thin_accelerators_needs_the_flag_to_delete() {
+        use futures::StreamExt;
+        use object_store::ObjectStoreExt;
+        let (state, store, paths) = guard_state("guard-thin", true, guard_settings()).await;
+        let app = build_router(state.clone());
+        let marks = |store: Arc<dyn object_store::ObjectStore>,
+                     paths: namidb_storage::NamespacePaths| async move {
+            store.list(Some(&paths.gc_marks_dir())).count().await
+        };
+        let resp = post_admin_json(
+            &app,
+            "/v0/admin/sweep",
+            "unused",
+            serde_json::json!({ "thin_accelerators": true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            store.head(&paths.clock_probe()).await.is_err(),
+            "nothing ran"
+        );
+        let resp = post_admin_json(
+            &app,
+            "/v0/admin/sweep",
+            "unused",
+            serde_json::json!({ "thin_accelerators": true, "dry_run": true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert!(report["thin_candidates"].is_u64(), "{report}");
+        assert_eq!(report["thin_deleted"], 0, "{report}");
+        assert_eq!(marks(store.clone(), paths.clone()).await, 0);
+
+        let on = maintenance::SweepSettings {
+            guards: maintenance::SweepGuards {
+                thin: Some(namidb_storage::ThinOptions::default()),
+                ..maintenance::SweepGuards::default()
+            },
+            ..guard_settings()
+        };
+        let state = state.with_sweep_settings(on);
+        let app = build_router(state);
+        let resp = post_admin_json(
+            &app,
+            "/v0/admin/sweep",
+            "unused",
+            serde_json::json!({ "thin_accelerators": true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert_eq!(report["thin_deleted"], 0, "{report}");
+        assert_eq!(
+            report["thin_marked"].as_u64().unwrap_or(0) > 0,
+            marks(store, paths).await > 0,
+            "{report}"
+        );
     }
 
     /// G1: an admin sweep on an engine that does not hold the namespace's

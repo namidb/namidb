@@ -15,6 +15,43 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- **Thin restore points (opt-in, off by default).** With
+  `NAMIDB_SWEEP_THIN_ACCELERATORS=1` the sweep reclaims the range
+  accelerators of SSTs that only the restore point window keeps: node
+  locators (`.nloc2`, `.nloc`), node property pages (`.npp`), edge point
+  indexes (`.epidx`) and paged property indexes (`.idx_*` / `.eqidx_*`
+  `.pidx`) whose `.bin` body is listed beside them. Label indexes,
+  composite and relationship property indexes, a `.pidx` without its
+  `.bin`, every object a manifest names in a mandatory role and every object
+  of the current version or of a leased one (backup, clone, point-in-time
+  copy, index build, follower floor) are never touched. It is a
+  mark-then-delete pass: a pass records its candidates under
+  `<namespace>/gc/marks/`, and a later pass, once the mark is older than
+  `NAMIDB_SWEEP_THIN_GRACE` (default `1h`, at least `15m`), re-checks every
+  path against the current manifests and leases and deletes at most
+  `NAMIDB_SWEEP_MAX_THIN_DELETES` (default `50000`) of them, stopping when a
+  retention lease lands meanwhile. A point-in-time copy of a thinned version
+  answers every query exactly like one of the unthinned version, more
+  slowly until it is compacted. `POST /v0/admin/sweep` takes
+  `"thin_accelerators"` (`false` skips thinning for one pass; `true` with
+  `"dry_run": true` reports the candidates on an engine with the flag off),
+  the report gains `thin_*` counters and an `sst_accelerator` / `thinned`
+  class row, and the metrics gain `namidb_sweep_thin_marked_total`,
+  `namidb_sweep_thin_deleted_total`, `namidb_sweep_thin_bytes_deleted_total`
+  and `namidb_sweep_thin_skipped_live_total`. On a synthetic namespace
+  with 30 rounds of updates, flushes and compactions (374 MB in the
+  bucket), thinning reclaimed 251 objects and 159 MB (42 %); copying and
+  restoring a thinned point moved 52 % fewer bytes and took a third less
+  time, and the first queries on the restored copy ran about 9 % slower
+  until it was compacted. There is no storage format change: a thinned
+  bucket opens, reads, compacts, sweeps and backs up on 3.6.0 (and on 3.5.5
+  while it is in storage format 2) with the same answers; their copies of a
+  thinned point log one `edge point accelerator unavailable` warning per
+  missing edge point index read until they are compacted. Marks under
+  `gc/marks/` are invisible to them.
+
 ## [3.6.1] - 2026-12-04
 
 3.6.1 is a patch release. Writes hold the writer lock for less time, a write
