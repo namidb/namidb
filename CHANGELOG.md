@@ -28,12 +28,14 @@ crates.io release will establish and document that API explicitly.
   (`NAMIDB_DEFERRED_DROP=0` releases them inline as in 3.6.0). Nothing
   written to the object store changes: a bucket written by this version
   opens on 3.6.0 and 3.6.0 can claim and repair any state it leaves.
-- **More concurrent write statements per process by default.**
-  `NAMIDB_CONCURRENT_WRITES_MAX` now defaults to 32 per CPU within 64..256
-  (was 64) and `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` to 256 (was 128),
-  leaving 128 of the 512 blocking threads free.
-  `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=0` restores 64 and 128; explicit
-  values still win.
+- **The concurrent-write bounds keep their 3.6.0 defaults.**
+  `NAMIDB_CONCURRENT_WRITES_MAX` stays 64 and
+  `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` 128. With the manifest no longer
+  copied per fork, many-core hosts can take more:
+  `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` opts into 32 per CPU within
+  64..256 per namespace and 256 per process (128 of the 512 blocking threads
+  stay free for reads and file I/O); `=1` keeps the 3.6 pre-fix scaling, and
+  explicit values still win.
 
 ### Fixed
 
@@ -254,8 +256,9 @@ anything on its side. Each one names its switch, if it has one.
 - **An inline property map on a `MATCH` relationship filters.**
   `MATCH (a)-[r:T {p: 1}]->(b)` ignored the map in 3.5.5 (also under `SET`
   and `DELETE`, and a `count(r)` returned the whole type). It now filters,
-  so results can shrink. The same map on a variable-length or `OPTIONAL`
-  relationship is rejected with a message pointing to `WHERE`.
+  so results can shrink, also in `OPTIONAL MATCH`. The same map on a
+  variable-length relationship is rejected with a message pointing to
+  `WHERE`.
   `NAMIDB_MATCH_REL_PROPERTIES=0` restores the 3.5.5 behaviour.
 - **HTTP renders temporal values as ISO-8601.** A `DATE` value is now
   `"2026-11-25"` instead of a day count (`"20782"`); MCP also renders

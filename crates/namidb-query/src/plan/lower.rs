@@ -1625,10 +1625,14 @@ fn lower_rel_node(
             ));
         }
     };
+    // `optional` is only set for a per-hop OPTIONAL expand, which
+    // `optional_per_hop` never picks for a relationship with a map (an
+    // OPTIONAL MATCH with one runs as an optional Apply over a plain MATCH);
+    // the check stays as a guard.
     if !rel_filters.is_empty() && (rel.length.is_some() || optional) {
         return Err(LowerError::new(
             LowerErrorKind::UnsupportedFeature,
-            "an inline property map on a variable-length or OPTIONAL relationship is not supported yet; filter it in WHERE",
+            "an inline property map on a variable-length relationship is not supported yet; filter it in WHERE",
             rel.span,
         ));
     }

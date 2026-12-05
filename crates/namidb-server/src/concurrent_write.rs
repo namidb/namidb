@@ -23,12 +23,12 @@
 //! [`namidb_query::exec::concurrent`], statements that would need a label
 //! scan to populate an index, and anything a fork reports it cannot
 //! describe. `NAMIDB_CONCURRENT_WRITES=0` restores 3.5.5 exactly;
-//! `NAMIDB_CONCURRENT_WRITES_MAX` (default 32 per CPU within 64..=256 since
-//! 3.6 S1; 64 in 3.6.0) bounds the forks in flight per namespace (beyond it
-//! statements wait for the writer, as before); 3.6 c-write adds a
-//! process-wide bound (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`, default 256
-//! since 3.6 S1; 128 in 3.6.0). `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=0`
-//! restores both 3.6.0 defaults, `=1` the 3.6 pre-fix CPU scaling.
+//! `NAMIDB_CONCURRENT_WRITES_MAX` (default 64) bounds the forks in flight
+//! per namespace (beyond it statements wait for the writer, as before); 3.6
+//! c-write adds a process-wide bound (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`,
+//! default 128). `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` opts into the 3.6
+//! S1 wider bounds (32 per CPU within 64..=256, and 256), `=1` the 3.6
+//! pre-fix CPU scaling.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,17 +72,19 @@ pub(crate) fn max_in_flight() -> usize {
 ///
 /// 3.6 S1: with the writer section no longer copying the manifest per fork,
 /// 64 forks left many-core hosts idle while statements beyond them queued
-/// for the writer (admission fallbacks at 256 connections). The default is
-/// 32 per CPU within 64..=256, and [`max_in_flight_total`] keeps at least
-/// [`BLOCKING_POOL_RESERVED`] threads of the pool for reads and file I/O.
-/// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=0` restores the 3.6.0 defaults
-/// (64 per namespace, 128 per process); `=1` keeps the 3.6 pre-fix scaling
-/// (32 per CPU within 32..=256).
+/// for the writer (admission fallbacks at 256 connections). The
+/// wider bound is 32 per CPU within 64..=256, and [`max_in_flight_total`]
+/// keeps at least [`BLOCKING_POOL_RESERVED`] threads of the pool for reads
+/// and file I/O. Until its read-interference gate has run, 3.6.1 keeps the
+/// 3.6.0 defaults (64 per namespace, 128 per process) and the wider bound is
+/// an opt-in: `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2`. `=1` keeps the 3.6
+/// pre-fix scaling (32 per CPU within 32..=256, 128 per process), as in
+/// 3.6.0.
 fn default_max_in_flight() -> usize {
     match scale_mode() {
         ScaleMode::Fixed => FIXED_MAX_IN_FLIGHT,
         ScaleMode::PreFix => max_in_flight_for_cpus(process_cpus()),
-        ScaleMode::Default => default_max_in_flight_for_cpus(process_cpus()),
+        ScaleMode::Wide => default_max_in_flight_for_cpus(process_cpus()),
     }
 }
 
@@ -98,19 +100,21 @@ const BLOCKING_POOL_RESERVED: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScaleMode {
-    /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=0`: 3.6.0's fixed bounds.
+    /// Unset or `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=0`: 3.6.0's fixed
+    /// bounds (the default).
     Fixed,
     /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=1`: 3.6 pre-fix scaling.
     PreFix,
-    /// Unset (3.6 S1).
-    Default,
+    /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2`: the 3.6 S1 wider bound
+    /// (opt-in).
+    Wide,
 }
 
 fn scale_mode() -> ScaleMode {
     match std::env::var("NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU") {
         Ok(value) if value.trim() == "1" => ScaleMode::PreFix,
-        Ok(value) if value.trim() == "0" => ScaleMode::Fixed,
-        _ => ScaleMode::Default,
+        Ok(value) if value.trim() == "2" => ScaleMode::Wide,
+        _ => ScaleMode::Fixed,
     }
 }
 
@@ -126,7 +130,8 @@ fn max_in_flight_for_cpus(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(32, 256)
 }
 
-/// 3.6 S1 default: `min(256, 32 x cpus)`, at least the 3.6.0 value of 64.
+/// 3.6 S1 wider bound (opt-in): `min(256, 32 x cpus)`, at least the 3.6.0
+/// value of 64.
 fn default_max_in_flight_for_cpus(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(FIXED_MAX_IN_FLIGHT, 256)
 }
@@ -135,11 +140,11 @@ fn default_max_in_flight_for_cpus(cpus: usize) -> usize {
 /// flight across every namespace of the process (`0` = no process-wide
 /// bound, 3.6.0-rc1). Each runs on a blocking thread and buffers its write
 /// set; beyond the bound statements wait for their writer, as in 3.5.5.
-/// 3.6 cf-writes (WP-6) defaulted it to 128. 3.6 S1: the default is
-/// `min(256, 512 - 128)` = 256, which still leaves
-/// [`BLOCKING_POOL_RESERVED`] threads of the 512-thread pool to the reads,
-/// the off-runtime writes (one per active namespace) and the blocking file
-/// I/O they wait on. `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=0` restores 128.
+/// 3.6 cf-writes (WP-6) defaulted it to 128, and it stays 128. 3.6 S1: with
+/// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` it is `min(256, 512 - 128)` =
+/// 256, which still leaves [`BLOCKING_POOL_RESERVED`] threads of the
+/// 512-thread pool to the reads, the off-runtime writes (one per active
+/// namespace) and the blocking file I/O they wait on.
 pub(crate) fn max_in_flight_total() -> usize {
     env_usize(
         "NAMIDB_CONCURRENT_WRITES_MAX_TOTAL",
@@ -148,7 +153,7 @@ pub(crate) fn max_in_flight_total() -> usize {
 }
 
 fn default_max_in_flight_total() -> usize {
-    if scale_mode() == ScaleMode::Fixed {
+    if scale_mode() != ScaleMode::Wide {
         return FIXED_MAX_IN_FLIGHT_TOTAL;
     }
     256.min(BLOCKING_POOL_THREADS - BLOCKING_POOL_RESERVED)
@@ -1226,7 +1231,8 @@ mod tests {
         assert_eq!(max_in_flight_for_cpus(2), 64, "the 3.6.0-rc1 default");
         assert_eq!(max_in_flight_for_cpus(4), 128);
         assert_eq!(max_in_flight_for_cpus(64), 256);
-        // 3.6 S1 default: never below 3.6.0's 64, 256 from 8 CPUs.
+        // 3.6 S1 wider bound (opt-in): never below 3.6.0's 64, 256 from 8
+        // CPUs.
         assert_eq!(default_max_in_flight_for_cpus(1), 64);
         assert_eq!(default_max_in_flight_for_cpus(2), 64);
         assert_eq!(default_max_in_flight_for_cpus(4), 128);
@@ -1241,14 +1247,14 @@ mod tests {
                 assert_eq!(default_max_in_flight(), 64);
                 assert_eq!(default_max_in_flight_total(), 128);
             }
-            ScaleMode::Default => {
+            ScaleMode::Wide => {
                 assert_eq!(
                     default_max_in_flight(),
                     default_max_in_flight_for_cpus(process_cpus())
                 );
                 assert_eq!(default_max_in_flight_total(), 256);
             }
-            ScaleMode::PreFix => {}
+            ScaleMode::PreFix => assert_eq!(default_max_in_flight_total(), 128),
         }
     }
 
