@@ -2411,6 +2411,7 @@ version = "3.6.1"
 dependencies = [
  "bytes",
  "chrono",
+ "foyer-storage",
  "namidb-core",
  "namidb-markdown",
  "namidb-query",
