@@ -2561,17 +2561,15 @@ impl FreshTextMerge {
                 }
             }
         }
-        let max_document_bytes = crate::search_workspace::bm25_max_document_bytes();
         let mut current = Vec::with_capacity(fresh.current.len());
         for document in &fresh.current {
-            let bytes = document
-                .fields
-                .iter()
-                .fold(0usize, |sum, field| sum.saturating_add(field.len()));
-            // The flat scan refuses an oversized document; let it.
-            if bytes > max_document_bytes {
-                return None;
-            }
+            // 3.6.1: a document above `NAMIDB_BM25_MAX_DOCUMENT_BYTES` is
+            // analysed too. The flush indexes it whole (the ceiling bounds
+            // only the exact scan's per-document workspace), so the merge
+            // answers as the index will; handing it to the exact scan made
+            // every search of the label fail until the next flush. The
+            // document is already in memory and is tokenized once, keeping
+            // only the scored terms' counts (and tokens only for phrases).
             let analysis = analyse(&document.fields)?;
             document_count = document_count.checked_add(1)?;
             total_document_len = total_document_len.checked_add(analysis.len)?;

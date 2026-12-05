@@ -2719,6 +2719,12 @@ fn exec_error_classification(
         ExecError::Storage(namidb_storage::Error::SearchDocumentLimitExceeded { .. }) => {
             (StatusCode::PAYLOAD_TOO_LARGE, Some("search_document_limit"))
         }
+        // 3.6.1: a pair already at NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR. The
+        // statement was rolled back and fails the same way again: a client
+        // error with its own code (3.6.0: a 500 without one).
+        ExecError::Storage(namidb_storage::Error::RelationshipLimit { .. }) => {
+            (StatusCode::CONFLICT, Some("relationship_limit"))
+        }
         other if other.is_unsupported() => (StatusCode::BAD_REQUEST, Some("unsupported")),
         // A runtime evaluation error (division by zero, missing $parameter,
         // type mismatch) is the caller's program being wrong, not a server
@@ -2763,7 +2769,8 @@ fn exec_error_taxonomy(e: &namidb_query::exec::ExecError) -> (&'static str, &'st
         ExecError::Constraint(_) => ("Neo.ClientError.Schema.ConstraintValidationFailed", "23000"),
         ExecError::Storage(
             namidb_storage::Error::SearchResultLimitExceeded { .. }
-            | namidb_storage::Error::SearchDocumentLimitExceeded { .. },
+            | namidb_storage::Error::SearchDocumentLimitExceeded { .. }
+            | namidb_storage::Error::RelationshipLimit { .. },
         ) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
         ExecError::Storage(_) => ("Neo.TransientError.General.DatabaseUnavailable", "53000"),
         other if other.is_unsupported() => ("Neo.ClientError.Statement.NotSupported", "0A000"),
@@ -10884,6 +10891,72 @@ mod tests {
         assert!(json["error"]
             .as_str()
             .is_some_and(|message| message.contains("NAMIDB_BM25_MAX_DOCUMENT_BYTES")));
+    }
+
+    /// 3.6.1: a pair already at `NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR` (4096
+    /// by default) answered an unclassified 500 with a transient taxonomy,
+    /// so drivers retried a statement that can only fail again. It is now a
+    /// 409 `relationship_limit` client error; nothing of the statement is
+    /// applied and the writer keeps serving.
+    #[tokio::test]
+    async fn a_relationship_limit_is_a_409_with_its_own_code() {
+        let app = fixture(None).await;
+        let cypher = |query: &str| serde_json::json!({ "query": query });
+        let (status, text) = post_json(
+            &app,
+            "/v0/cypher",
+            cypher("CREATE (:A {k: 1}), (:B {k: 1})"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (status, text) = post_json(
+            &app,
+            "/v0/cypher",
+            cypher("MATCH (a:A), (b:B) UNWIND range(1, 4097) AS i CREATE (a)-[:R]->(b)"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["code"], "relationship_limit", "{text}");
+        assert_eq!(
+            json["neo4j_code"], "Neo.ClientError.Statement.ResourceLimitExceeded",
+            "{text}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR")),
+            "{text}"
+        );
+        let (status, text) = post_json(
+            &app,
+            "/v0/cypher",
+            cypher("MATCH (:A)-[r:R]->(:B) RETURN count(r) AS n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            json["rows"][0]["n"], 0,
+            "nothing of the statement applied: {text}"
+        );
+        let (status, text) = post_json(
+            &app,
+            "/v0/cypher",
+            cypher("MATCH (a:A), (b:B) CREATE (a)-[:R]->(b)"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the writer keeps serving: {text}");
+
+        let error =
+            namidb_query::exec::ExecError::Storage(namidb_storage::Error::RelationshipLimit {
+                cap: 4096,
+                rel_type: "R".into(),
+            });
+        assert!(matches!(
+            crate::bolt::map_exec_err_ref(&error),
+            namidb_bolt::BackendError::ResourceLimit(_)
+        ));
     }
 
     /// NDB-03: resource exhaustion carries its own taxonomy — a client must

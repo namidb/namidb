@@ -2840,7 +2840,8 @@ pub(crate) fn map_exec_err_ref(e: &ExecError) -> BackendError {
             // Deterministic search result caps: same query, same outcome —
             // ClientError, not the auto-retried TransientError bucket.
             namidb_storage::Error::SearchResultLimitExceeded { .. }
-            | namidb_storage::Error::SearchDocumentLimitExceeded { .. } => {
+            | namidb_storage::Error::SearchDocumentLimitExceeded { .. }
+            | namidb_storage::Error::RelationshipLimit { .. } => {
                 BackendError::ResourceLimit(format!("storage: {err}"))
             }
             // Genuinely transient conditions (cache/workspace pressure,

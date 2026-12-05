@@ -130,6 +130,17 @@ pub enum Error {
         limit_bytes: usize,
     },
 
+    /// A `CREATE` would add one more relationship of `rel_type` to a pair of
+    /// nodes that already has `cap` of them
+    /// (`NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR`). Deterministic: the statement is
+    /// rolled back and the same statement fails again. 3.6.0 reported it as
+    /// a [`Self::Precondition`], which HTTP answered as an unclassified 500.
+    #[error(
+        "relationship limit reached: {cap} `{rel_type}` relationships already link \
+         these two nodes (NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR)"
+    )]
+    RelationshipLimit { cap: usize, rel_type: String },
+
     /// The expected manifest version does not exist yet.
     #[error("manifest version {0} not found")]
     ManifestNotFound(u64),

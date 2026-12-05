@@ -531,10 +531,12 @@ without string-matching the message:
 | Feature not supported | 400 | `unsupported` | `Neo.ClientError.Statement.NotSupported` | `0A000` |
 | Runtime evaluation error (division by zero, missing `$param`, type mismatch) | 400 | `eval_error` | `Neo.ClientError.Statement.ArgumentError` | `22000` |
 | Unique-constraint violation | 409 | `constraint` | `Neo.ClientError.Schema.ConstraintValidationFailed` | `23000` |
+| Relationship limit (`NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR` relationships of the type already link the pair; nothing applied) | 409 | `relationship_limit` | `Neo.ClientError.Statement.ResourceLimitExceeded` | `54000` |
 | Query timeout | 504 | `timeout` | `Neo.ClientError.Transaction.TransactionTimedOut` | `57014` |
 | Row cap / search result caps / per-query working-memory budget | 413 | `row_cap`, `search_result_limit`, `search_document_limit`, `query_memory_limit` | `Neo.ClientError.Statement.ResourceLimitExceeded` | `54000` |
 | Transient resource pressure | 503 | `search_index_cache_capacity`, `search_workspace_capacity`, `memory_pressure` | `Neo.TransientError.General.DatabaseUnavailable` | `53000` |
 | Grouped write rolled back before it became durable (the writer dropped its staged batch; not applied) | 503 | `write_rolled_back` | `Neo.TransientError.General.DatabaseUnavailable` | `53000` |
+| Write whose outcome is unknown (it may already be durable; the body also carries `"committed": "unknown"`): verify before retrying | 500 | `commit_outcome_unknown` | `Neo.DatabaseError.General.UnknownError` | `50N42` |
 | Unclassified server fault | 500 | — | `Neo.DatabaseError.General.UnknownError` | `50N42` |
 
 The same classes drive the Bolt `FAILURE` code, so official Neo4j drivers —

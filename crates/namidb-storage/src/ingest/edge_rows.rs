@@ -779,11 +779,10 @@ impl WriterSession {
             Some(row) => {
                 let cap = parallel_edges::max_per_pair();
                 if row.len() >= cap {
-                    return Err(Error::precondition(format!(
-                        "relationship limit reached: {cap} `{}` relationships already link \
-                         these two nodes (NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR)",
-                        key.0
-                    )));
+                    return Err(Error::RelationshipLimit {
+                        cap,
+                        rel_type: key.0.to_string(),
+                    });
                 }
                 let ordinal = row.push(record.properties.clone())?;
                 parallel_edges::note_create(true);

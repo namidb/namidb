@@ -305,7 +305,11 @@ async fn many_on_one_pair(store: Arc<dyn ObjectStore>, fails: &mut Vec<String>) 
     match capped {
         Err(error) => check(
             fails,
-            error.to_string().contains("relationship limit reached"),
+            error.to_string().contains("relationship limit reached")
+                && matches!(
+                    error,
+                    namidb_storage::Error::RelationshipLimit { cap: 1000, .. }
+                ),
             format!("cap error is typed: {error}"),
         ),
         Ok(_) => fails.push("the 1001st relationship of a pair must be refused".into()),
