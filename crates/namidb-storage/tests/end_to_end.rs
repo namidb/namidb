@@ -138,9 +138,20 @@ async fn cas_loss_under_concurrent_commits() {
     let base = ms.bootstrap(writer).await.unwrap();
     let fence = WriterFence::new(base.manifest.epoch);
 
-    // Both tasks observe the same base manifest and race to commit v1.
+    // Both tasks observe the same base manifest and race to commit v1 with
+    // different content (as two batches differ by their WAL segment). Two
+    // byte-identical commits would both be reported committed since 3.6.1:
+    // the durable body and pointer are then exactly each one's (S1).
     let next_a = base.manifest.next_version(writer);
-    let next_b = base.manifest.next_version(writer);
+    let mut next_b = base.manifest.next_version(writer);
+    next_b
+        .wal_segments
+        .push(namidb_storage::manifest::WalSegmentDescriptor {
+            seq: 1,
+            path: "wal/00000000000000000001.wal".into(),
+            last_lsn: 1,
+            xxh3: Some(1),
+        });
 
     let ms_a = ms.clone();
     let base_a = base.clone();

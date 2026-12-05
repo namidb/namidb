@@ -4441,7 +4441,7 @@ mod tests {
 
         let loaded = ms.cas_pointer(&fence, &base, next, pointer).await.unwrap();
         assert_eq!(loaded.manifest.version, 1);
-        assert_eq!(loaded.manifest.writer_id, w);
+        assert_eq!(loaded.manifest.writer_id, fence.writer_id);
         assert_eq!(ms.load_current().await.unwrap().manifest.version, 1);
     }
 

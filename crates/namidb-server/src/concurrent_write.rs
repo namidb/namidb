@@ -1240,7 +1240,7 @@ mod tests {
         assert_eq!(default_max_in_flight_for_cpus(32), 256);
         assert_eq!(FIXED_MAX_IN_FLIGHT, 64);
         assert_eq!(FIXED_MAX_IN_FLIGHT_TOTAL, 128);
-        assert!(BLOCKING_POOL_THREADS - 256 >= BLOCKING_POOL_RESERVED);
+        const { assert!(BLOCKING_POOL_THREADS - 256 >= BLOCKING_POOL_RESERVED) };
         assert!(default_max_in_flight() >= 32);
         match scale_mode() {
             ScaleMode::Fixed => {
