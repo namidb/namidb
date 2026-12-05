@@ -56,9 +56,15 @@ format 2). See **Upgrade and rollback**.
   held this commit's own bytes (published by another engine's stall repair
   or by a retried request): the write was durable but the client was told
   to retry, and a retry duplicated it. The engine now reads the pointer
-  back and reports such a commit as committed. When the commit's log
-  segment and manifest already landed but the store cannot show whether
-  another commit took the version (a fence, a lost race, an unreadable
+  back and reports such a commit as committed. The same holds for the log
+  segment: a segment create that landed with its answer lost, retried into
+  "already exists", was taken for another writer's segment; the commit
+  then retried under a new segment number, lost to its own first manifest
+  and answered a retryable conflict while the next claim published it. A
+  slot holding this commit's exact bytes is now this commit's segment.
+  When the commit's log segment and manifest already landed but the store
+  cannot show whether another commit took the version (a fence, a lost
+  race, an unreadable
   pointer, or a lost answer for the log segment or manifest next to a
   landed partner), the write is reported as of unknown outcome: HTTP 500
   with code `commit_outcome_unknown` and `"committed": "unknown"`, Bolt
