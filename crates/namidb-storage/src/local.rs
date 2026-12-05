@@ -943,8 +943,9 @@ mod tests {
         let v1 = ms.commit(&fence, &base, next).await.unwrap();
         assert_eq!(v1.manifest.version, 1);
 
-        // A stale writer B holding the old base must lose CAS.
-        let b_next = base.manifest.next_version(fence.writer_id);
+        // A stale writer B (another writer) holding the old base must lose
+        // CAS.
+        let b_next = base.manifest.next_version(Uuid::now_v7());
         let err = ms.commit(&fence, &base, b_next).await.unwrap_err();
         match err {
             crate::error::Error::ManifestCommitCas { expected, found } => {
@@ -984,8 +985,11 @@ mod tests {
             let next = base_a.manifest.next_version(fence_a.writer_id);
             ms_a.commit(&fence_a, &base_a, next).await
         });
+        // B is another writer: two commits of identical content would both be
+        // the same durable state (3.6 S1 reports a re-published commit of ours
+        // as committed).
         let h_b = tokio::spawn(async move {
-            let next = base_b.manifest.next_version(fence_b.writer_id);
+            let next = base_b.manifest.next_version(Uuid::now_v7());
             ms_b.commit(&fence_b, &base_b, next).await
         });
 

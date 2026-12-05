@@ -2919,9 +2919,17 @@ impl ManifestStore {
     }
 }
 
-/// Decode a manifest body read for `pointer`: parse, check that this build
-/// can read its storage format and that it is the version the pointer names,
-/// and build the descriptor index.
+/// The error for a commit whose outcome the store left ambiguous:
+/// [`Error::CommitOutcomeUnknown`], or with `NAMIDB_COMMIT_OUTCOME_CHECK=0`
+/// the 3.6.0 `Precondition` ("commit outcome indeterminate: ...").
+pub fn commit_outcome_unknown(version: u64, detail: String) -> Error {
+    if commit_outcome_check_enabled() {
+        Error::CommitOutcomeUnknown { version, detail }
+    } else {
+        Error::precondition(format!("commit outcome indeterminate: {detail}"))
+    }
+}
+
 /// 3.6 S1: `NAMIDB_COMMIT_OUTCOME_CHECK` (default on). A pointer create
 /// that answers `AlreadyExists` reads the pointer back and is a success when
 /// it holds this commit's exact bytes (a peer's stall repair published it),
@@ -2948,6 +2956,9 @@ fn adopted_base_enabled() -> bool {
     })
 }
 
+/// Decode a manifest body read for `pointer`: parse, check that this build
+/// can read its storage format and that it is the version the pointer names,
+/// and build the descriptor index.
 fn decode_loaded_manifest(
     manifest_path: &Path,
     manifest_body: &[u8],
@@ -3713,8 +3724,9 @@ mod tests {
         let a_next = base.manifest.next_version(fence.writer_id);
         let _committed = ms.commit(&fence, &base, a_next).await.unwrap();
 
-        // Writer B still holds the stale base; its commit must lose CAS.
-        let b_next = base.manifest.next_version(fence.writer_id);
+        // Writer B (another writer) still holds the stale base; its commit
+        // must lose CAS.
+        let b_next = base.manifest.next_version(Uuid::now_v7());
         let err = ms.commit(&fence, &base, b_next).await.unwrap_err();
         match err {
             Error::ManifestCommitCas { expected, found } => {
@@ -4373,6 +4385,8 @@ mod tests {
     async fn cas_pointer_create_conflict_is_cas_loss() {
         // Exercises cas_pointer's AlreadyExists branch directly: PUT the body,
         // let a competitor publish the pointer first, then our create loses.
+        // The competitor here claimed the namespace (a newer epoch), so its
+        // pointer bytes differ from ours: a loss, never our commit.
         let (store, paths) = store();
         let ms = ManifestStore::new(store.clone(), paths.clone());
         let w = Uuid::now_v7();
@@ -4382,11 +4396,12 @@ mod tests {
         let next = base.manifest.next_version(fence.writer_id);
         let pointer = ms.put_body(&fence, &base, &next).await.unwrap();
 
-        // Competitor publishes p1 first.
+        let mut competitor = pointer.clone();
+        competitor.epoch = Epoch(base.manifest.epoch.as_u64() + 1);
         store
             .put_opts(
                 &paths.pointer_version(1),
-                PutPayload::from(serde_json::to_vec(&pointer).unwrap()),
+                PutPayload::from(serde_json::to_vec(&competitor).unwrap()),
                 PutOptions::from(PutMode::Create),
             )
             .await
@@ -4396,13 +4411,38 @@ mod tests {
             .cas_pointer(&fence, &base, next, pointer)
             .await
             .unwrap_err();
-        match err {
-            Error::ManifestCommitCas { expected, found } => {
-                assert_eq!(expected, 0);
-                assert_eq!(found, 1);
-            }
-            other => panic!("expected ManifestCommitCas, got {other:?}"),
-        }
+        assert!(
+            matches!(err, Error::Fenced { .. } | Error::ManifestCommitCas { .. }),
+            "a pointer another writer published is a loss, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cas_pointer_create_conflict_with_our_bytes_is_our_commit() {
+        // 3.6 S1: the pointer already holds exactly the bytes this create
+        // sends (a peer's stall repair published our body, or a retried
+        // create): the commit is durable and is reported as committed.
+        let (store, paths) = store();
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let w = Uuid::now_v7();
+        let base = ms.bootstrap(w).await.unwrap();
+        let fence = WriterFence::new(base.manifest.epoch);
+
+        let next = base.manifest.next_version(fence.writer_id);
+        let pointer = ms.put_body(&fence, &base, &next).await.unwrap();
+        store
+            .put_opts(
+                &paths.pointer_version(1),
+                PutPayload::from(serde_json::to_vec(&pointer).unwrap()),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+            .unwrap();
+
+        let loaded = ms.cas_pointer(&fence, &base, next, pointer).await.unwrap();
+        assert_eq!(loaded.manifest.version, 1);
+        assert_eq!(loaded.manifest.writer_id, w);
+        assert_eq!(ms.load_current().await.unwrap().manifest.version, 1);
     }
 
     #[tokio::test]

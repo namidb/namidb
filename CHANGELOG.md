@@ -15,7 +15,45 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+### Changed
+
+- **The writer shares the committed manifest instead of copying it.** A
+  concurrent-write fork, a read snapshot, a commit's base and the install of
+  a committed group now share one in-memory manifest (a reference count)
+  rather than deep-copying it under the writer lock, so the time a commit
+  holds the lock no longer grows with the number of SSTs and labels; the
+  read-your-own-writes overlay copies it only when a label or a parallel
+  relationship type was added since the last commit. The superseded
+  manifest and snapshot are released on a background thread
+  (`NAMIDB_DEFERRED_DROP=0` releases them inline as in 3.6.0). Nothing
+  written to the object store changes: a bucket written by this version
+  opens on 3.6.0 and 3.6.0 can claim and repair any state it leaves.
+- **More concurrent write statements per process by default.**
+  `NAMIDB_CONCURRENT_WRITES_MAX` now defaults to 32 per CPU within 64..256
+  (was 64) and `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL` to 256 (was 128),
+  leaving 128 of the 512 blocking threads free.
+  `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=0` restores 64 and 128; explicit
+  values still win.
+
 ### Fixed
+
+- **A write whose outcome is unknown is no longer reported as a retryable
+  failure.** When the final create of a commit's pointer answered "already
+  exists", the commit was always reported as lost, even when the pointer
+  held this commit's own bytes (published by another engine's stall repair
+  or by a retried request): the write was durable but the client was told
+  to retry, and a retry duplicated it. The engine now reads the pointer
+  back and reports such a commit as committed. When the commit's log
+  segment and manifest already landed but the store cannot show whether
+  another commit took the version (a fence, a lost race, an unreadable
+  pointer, or a lost answer for the log segment or manifest next to a
+  landed partner), the write is reported as of unknown outcome: HTTP 500
+  with code `commit_outcome_unknown` and `"committed": "unknown"`, Bolt
+  `Neo.DatabaseError.General.UnknownError` (never a transient error that
+  drivers retry on their own), and the writer reopens before the next
+  write. A loss the store proves (another engine's commit owns the version)
+  is still reported as before. `NAMIDB_COMMIT_OUTCOME_CHECK=0` restores
+  the 3.6.0 classification.
 
 - **The orphan sweep and the restore point window are guarded against a
   wrong host clock, a missing writer claim and copies that start

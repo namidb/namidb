@@ -3632,7 +3632,11 @@ pub(crate) const COMMIT_OUTCOME_UNKNOWN_CODE: &str = "commit_outcome_unknown";
 pub(crate) fn is_commit_outcome_unknown(e: &namidb_query::exec::ExecError) -> bool {
     match e {
         namidb_query::exec::ExecError::Storage(error) => error.is_commit_outcome_unknown(),
-        namidb_query::exec::ExecError::Runtime(message) => message == GROUP_ACK_INDETERMINATE,
+        // `NAMIDB_COMMIT_OUTCOME_CHECK=0`: the 3.6.0 class for the timeout.
+        namidb_query::exec::ExecError::Runtime(message) => {
+            message == GROUP_ACK_INDETERMINATE
+                && namidb_storage::manifest::commit_outcome_check_enabled()
+        }
         _ => false,
     }
 }

@@ -559,7 +559,9 @@ impl DurableIo {
                     // 3.6 S1: the WAL landed and the body create's answer was
                     // lost: if the body landed too, a peer's stall repair
                     // publishes this commit. Not a failure to retry.
-                    Err(Error::ObjectStore(error)) => {
+                    Err(Error::ObjectStore(error))
+                        if crate::manifest::commit_outcome_check_enabled() =>
+                    {
                         return Err(self.unknown_outcome(
                             next.version,
                             format!(
@@ -638,7 +640,8 @@ impl DurableIo {
             // landed (or whose answer was lost too) may still be adopted by
             // a peer's stall repair: indeterminate.
             Err(Error::ObjectStore(error))
-                if matches!(body_result, Ok(_) | Err(Error::ObjectStore(_))) =>
+                if crate::manifest::commit_outcome_check_enabled()
+                    && matches!(body_result, Ok(_) | Err(Error::ObjectStore(_))) =>
             {
                 Err(self.unknown_outcome(
                     next.version,
@@ -702,7 +705,7 @@ impl DurableIo {
             Ok(_) => {}
             // 3.6 S1: the body landed and the WAL answer was lost: a repair
             // adopts the commit if the segment landed too.
-            Err(Error::ObjectStore(error)) => {
+            Err(Error::ObjectStore(error)) if crate::manifest::commit_outcome_check_enabled() => {
                 return Err(self.unknown_outcome(
                     version,
                     format!("the manifest body landed but the WAL segment PUT failed ({error})"),
@@ -744,14 +747,14 @@ impl DurableIo {
             Ok(m) => m,
             Err(read_err) => {
                 self.poisoned = true;
-                return Err(Error::CommitOutcomeUnknown {
-                    version: probe.version,
-                    detail: format!(
+                return Err(crate::manifest::commit_outcome_unknown(
+                    probe.version,
+                    format!(
                         "the manifest pointer CAS failed ({cas_err}) and the pointer could not \
                          be re-read ({read_err}); the session is poisoned and the write MAY \
                          become durable when the interrupted commit is repaired on reopen"
                     ),
-                });
+                ));
             }
         };
         if reloaded.manifest.epoch > self.fence.epoch {
@@ -800,14 +803,14 @@ impl DurableIo {
                 Err(object_store::Error::NotFound { .. }) => {}
                 Err(delete_err) => {
                     self.poisoned = true;
-                    return Err(Error::CommitOutcomeUnknown {
-                        version: probe.version,
-                        detail: format!(
+                    return Err(crate::manifest::commit_outcome_unknown(
+                        probe.version,
+                        format!(
                             "commit failed ({cas_err}) and orphan cleanup at {path} failed too \
                              ({delete_err}); the session is poisoned and the write MAY become \
                              durable when the interrupted commit is repaired on reopen"
                         ),
-                    });
+                    ));
                 }
             }
         }
@@ -1352,14 +1355,14 @@ impl WriterSession {
                 // The I/O task died (panic): whether the pointer CAS landed
                 // is unknown. Poison so the host reopens, which repairs or
                 // discards the interrupted commit by crash semantics.
-                outcome: Err(Error::CommitOutcomeUnknown {
-                    version: self.current.manifest.version.saturating_add(1),
-                    detail: format!(
+                outcome: Err(crate::manifest::commit_outcome_unknown(
+                    self.current.manifest.version.saturating_add(1),
+                    format!(
                         "the commit task failed ({join_error}); the session is poisoned and \
                          the write MAY become durable when the interrupted commit is repaired \
                          on reopen"
                     ),
-                }),
+                )),
                 poisoned: true,
                 records: in_flight.records,
                 payloads: in_flight.payloads,

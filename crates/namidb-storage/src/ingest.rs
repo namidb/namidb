@@ -8779,13 +8779,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_batch_retry_after_transient_wal_failure_succeeds() {
-        // Attempt 0: the pipelined WAL PUT fails transiently while the body
-        // PUT lands. The retry re-PUTs the WAL (Create succeeds — the slot
-        // is empty) and hits AlreadyExists on its own body; put_body must
-        // adopt it (identical modulo created_at) and complete the commit.
-        // Before the fix the retry died with ManifestCommitCas and the
-        // orphan body wedged the namespace.
+    async fn commit_batch_after_a_failed_wal_put_next_to_a_landed_body_is_indeterminate() {
+        // Attempt 0: the pipelined WAL PUT fails while the body PUT lands.
+        // A WAL error can hide a segment that landed with its answer lost,
+        // and a peer's stall repair adopts body + segment: the outcome is
+        // unknown (3.6 S1), never a plain retryable failure, and the session
+        // is poisoned. (3.6.0, and `NAMIDB_COMMIT_OUTCOME_CHECK=0`, kept the
+        // session and let the retry adopt its own body.)
         let fault = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
         let store: Arc<dyn ObjectStore> = fault.clone();
         let paths = make_paths("ingest-wal-retry");
@@ -8801,25 +8801,32 @@ mod tests {
         fault.fail_next_put_containing(paths.wal_segment(1).as_ref());
         let err = session.commit_batch().await.unwrap_err();
         assert!(
-            !matches!(err, Error::ManifestCommitCas { .. }),
-            "a transient WAL failure is retryable, got {err:?}"
+            err.is_commit_outcome_unknown(),
+            "a WAL failure next to a landed body is indeterminate, got {err:?}"
         );
+        assert!(session.is_poisoned());
+        drop(session);
 
-        // Same pending batch, same seq — the retry must succeed.
+        // The reopen repairs the interrupted commit (here: no segment, so
+        // the slot is fenced and the orphan body removed) and the namespace
+        // keeps committing; no orphan wedge is left behind.
+        let mut session = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let bob = sorted_node_id(2);
+        session
+            .upsert_node("Person", bob, &node_record("Bob", Some(31)))
+            .unwrap();
         let out = session.commit_batch().await.unwrap();
-        match out {
-            CommitOutcome::Committed { wal_seq, .. } => assert_eq!(wal_seq, 1),
-            other => panic!("expected Committed, got {other:?}"),
-        }
+        assert!(matches!(out, CommitOutcome::Committed { .. }));
         let snap = session.snapshot();
-        assert!(snap.lookup_node("Person", alice).await.unwrap().is_some());
+        assert!(snap.lookup_node("Person", bob).await.unwrap().is_some());
         drop(snap);
         drop(session);
 
-        // And the namespace reopens cleanly (no orphan wedge left behind).
         let session = WriterSession::open(store, paths).await.unwrap();
         let snap = session.snapshot();
-        assert!(snap.lookup_node("Person", alice).await.unwrap().is_some());
+        assert!(snap.lookup_node("Person", bob).await.unwrap().is_some());
     }
 
     #[tokio::test]
