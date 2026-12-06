@@ -620,7 +620,15 @@ impl DurableIo {
                 // without minting a new WAL orphan.
                 let _ = body_result;
                 crate::cancel::check()?;
-                let listed = self.wal_store.list_segments().await?;
+                // 3.7: `base_seq` is occupied, so only the segments above it
+                // can raise the answer; list from there (a start-after LIST)
+                // instead of the whole retained family.
+                // `NAMIDB_WAL_TAIL_SEEK=off` lists the family as 3.6 did.
+                let listed = if self.wal_store.tail_seek_applies() {
+                    self.wal_store.list_segments_after(Some(base_seq)).await?
+                } else {
+                    self.wal_store.list_segments().await?
+                };
                 let fresh = listed
                     .last()
                     .map(|r| r.seq.saturating_add(1))

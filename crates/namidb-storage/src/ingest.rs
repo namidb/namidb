@@ -512,11 +512,7 @@ fn next_wal_seq_after(listed: &[crate::wal::WalSegmentRef]) -> u64 {
 /// matters). `None` (list the whole family, the 3.5 claim) when the manifest
 /// references no segment or `NAMIDB_CLAIM_WAL_LIST=full`.
 fn claim_wal_floor(manifest: &crate::manifest::Manifest) -> Option<u64> {
-    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let full = *FULL.get_or_init(|| {
-        std::env::var("NAMIDB_CLAIM_WAL_LIST").is_ok_and(|raw| raw.trim() == "full")
-    });
-    if full {
+    if claim_lists_whole_wal() {
         return None;
     }
     manifest
@@ -524,6 +520,15 @@ fn claim_wal_floor(manifest: &crate::manifest::Manifest) -> Option<u64> {
         .iter()
         .map(|segment| segment.seq)
         .max()
+}
+
+/// `NAMIDB_CLAIM_WAL_LIST=full`: a claim lists the whole WAL family (the
+/// 3.5 claim), with neither a floor nor a tail seek.
+fn claim_lists_whole_wal() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| {
+        std::env::var("NAMIDB_CLAIM_WAL_LIST").is_ok_and(|raw| raw.trim() == "full")
+    })
 }
 
 /// 3.6 r4-uniq (v4-wal-list-restart): how many manifest versions below
@@ -594,20 +599,108 @@ pub fn history_wal_floors() -> u64 {
     HISTORY_WAL_FLOORS.load(Ordering::Relaxed)
 }
 
+/// How a claim found its next WAL seq (`wal_list_route` in the open log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalListRoute {
+    /// No listing (the claim has not run).
+    #[default]
+    None,
+    /// Listed above the highest segment the claimed manifest references.
+    Floor,
+    /// The manifest references none: the highest segment was found with
+    /// one-page probes ([`crate::wal::WalStore::seek_highest_segment`]).
+    Seek,
+    /// The seek could not conclude and listed the whole family.
+    SeekFallback,
+    /// Listed above a floor found in older manifest versions
+    /// (`NAMIDB_WAL_TAIL_SEEK=off`).
+    History,
+    /// Listed the whole family.
+    Full,
+}
+
+impl WalListRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Floor => "floor",
+            Self::Seek => "seek",
+            Self::SeekFallback => "seek_fallback",
+            Self::History => "history",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// What finding a claim's next WAL seq cost.
+#[derive(Debug, Clone, Copy, Default)]
+struct WalListing {
+    route: WalListRoute,
+    /// One-page LIST probes of a seek.
+    probes: u32,
+}
+
+/// The next WAL seq above every visible segment, without a lower bound: a
+/// tail seek where the store supports it, the whole family otherwise.
+async fn next_wal_seq_unbounded(wal_store: &crate::wal::WalStore) -> Result<(u64, WalListing)> {
+    if !claim_lists_whole_wal() && wal_store.tail_seek_applies() {
+        let seek = wal_store.seek_highest_segment().await?;
+        let route = if seek.fell_back {
+            WalListRoute::SeekFallback
+        } else {
+            WalListRoute::Seek
+        };
+        let next = seek.highest.map_or(1, |seq| seq.saturating_add(1));
+        return Ok((
+            next,
+            WalListing {
+                route,
+                probes: seek.probes,
+            },
+        ));
+    }
+    let listed = wal_store.list_segments().await?;
+    Ok((
+        next_wal_seq_after(&listed),
+        WalListing {
+            route: WalListRoute::Full,
+            probes: 0,
+        },
+    ))
+}
+
 /// The next WAL seq for a claim over `manifest`, listing only above its
-/// [`claim_wal_floor`].
+/// [`claim_wal_floor`]; with no floor, a tail seek (3.7) or, with
+/// `NAMIDB_WAL_TAIL_SEEK=off`, a floor from older manifest versions.
 async fn claim_next_wal_seq(
     wal_store: &crate::wal::WalStore,
     manifest_store: &ManifestStore,
     manifest: &crate::manifest::Manifest,
-) -> Result<u64> {
+) -> Result<(u64, WalListing)> {
     let floor = match claim_wal_floor(manifest) {
-        Some(floor) => Some(floor),
-        None => history_wal_floor(manifest_store, manifest).await,
+        Some(floor) => Some((floor, WalListRoute::Floor)),
+        None if !claim_lists_whole_wal() && wal_store.tail_seek_applies() => {
+            // 3.7: the claimed manifest references no segment (a flushed
+            // namespace). Its older versions may not either (claims and
+            // maintenance commits of an idle namespace write none), and the
+            // family the restore point window keeps can hold hundreds of
+            // thousands of segments: find its highest one with a few
+            // one-page probes instead.
+            return next_wal_seq_unbounded(wal_store).await;
+        }
+        None => history_wal_floor(manifest_store, manifest)
+            .await
+            .map(|floor| (floor, WalListRoute::History)),
     };
-    let listed = wal_store.list_segments_after(floor).await?;
-    let from_floor = floor.map(|seq| seq.saturating_add(1)).unwrap_or(1);
-    Ok(next_wal_seq_after(&listed).max(from_floor))
+    let listed = wal_store
+        .list_segments_after(floor.map(|(seq, _)| seq))
+        .await?;
+    let from_floor = floor.map(|(seq, _)| seq.saturating_add(1)).unwrap_or(1);
+    let route = floor.map_or(WalListRoute::Full, |(_, route)| route);
+    Ok((
+        next_wal_seq_after(&listed).max(from_floor),
+        WalListing { route, probes: 0 },
+    ))
 }
 
 /// The refusal a session without a usable claim gives a mutation.
@@ -661,6 +754,10 @@ pub struct OpenReport {
     pub claim_advisory_deferred: bool,
     /// LIST of the WAL directory after the claim.
     pub wal_list: std::time::Duration,
+    /// How that listing found the next WAL seq.
+    pub wal_list_route: WalListRoute,
+    /// One-page LIST probes of a tail seek (0 for any other route).
+    pub wal_list_probes: u32,
     /// From the start of the open until the session could serve reads.
     pub ready: std::time::Duration,
     /// From the start of the open until the writer claim landed.
@@ -678,6 +775,12 @@ impl OpenReport {
         self.resolve = load.resolve;
         self.body = load.body;
         self.parse = load.parse;
+    }
+
+    fn record_wal_list(&mut self, listing: WalListing, elapsed: std::time::Duration) {
+        self.wal_list = elapsed;
+        self.wal_list_route = listing.route;
+        self.wal_list_probes = listing.probes;
     }
 
     fn record_claim(&mut self, claim: &crate::manifest::ClaimReport, elapsed: std::time::Duration) {
@@ -714,6 +817,8 @@ impl OpenReport {
             claim_advisory_deferred = self.claim_advisory_deferred,
             claim_rounds = self.claim_rounds,
             wal_list_ms = ms(self.wal_list),
+            wal_list_route = self.wal_list_route.as_str(),
+            wal_list_probes = self.wal_list_probes,
             deferred_claim = self.deferred_claim,
             bootstrapped = self.bootstrapped,
             wal_segments,
@@ -1044,7 +1149,10 @@ impl WriterSession {
         )
         .await
         {
-            Ok(next) => next,
+            Ok((next, listing)) => {
+                report.record_wal_list(listing, list_started.elapsed());
+                next
+            }
             Err(error) => {
                 if let ClaimState::Pending(pending) = &mut self.claim {
                     pending.landed = Some((claimed, fence, claim));
@@ -1052,7 +1160,6 @@ impl WriterSession {
                 return Err(error);
             }
         };
-        report.wal_list = list_started.elapsed();
         let records_replayed;
         let used_snapshot;
         if claimed.manifest.version == self.current.manifest.version.saturating_add(1) {
@@ -1254,9 +1361,9 @@ impl WriterSession {
                     (recovered, recover_started.elapsed())
                 };
                 let (claimed, (recovered, recover_elapsed)) = futures::join!(claim, recover);
-                let (claimed, listed, claim, claim_elapsed, wal_list) = claimed?;
+                let (claimed, (listed, listing), claim, claim_elapsed, wal_list) = claimed?;
                 report.record_claim(&claim, claim_elapsed);
-                report.wal_list = wal_list;
+                report.record_wal_list(listing, wal_list);
                 if claimed.0.manifest.wal_segments == loaded_manifest.wal_segments {
                     recovered_early = Some(recovered?);
                     report.recover = recover_elapsed;
@@ -1276,8 +1383,10 @@ impl WriterSession {
                 let loaded = manifest_store.bootstrap(writer_id).await?;
                 let fence = WriterFence::with_writer_id(loaded.manifest.epoch, writer_id);
                 let list_started = std::time::Instant::now();
-                let listed = next_wal_seq_after(&wal_store.list_segments().await?);
-                report.wal_list = list_started.elapsed();
+                // Above every segment already there, as a full listing
+                // answers.
+                let (listed, listing) = next_wal_seq_unbounded(&wal_store).await?;
+                report.record_wal_list(listing, list_started.elapsed());
                 ((loaded, fence), listed)
             }
             Err(other) => return Err(other),
