@@ -37,3 +37,11 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39", "chrono"] }
 pyo3-async-runtimes = { version = "0.22", features = ["tokio-runtime"] }
+
+# Never compiled (`cfg(any())` is false on every target). It names the
+# vendored foyer-storage as a path dependency so that `maturin sdist` copies
+# crates/vendor/foyer-storage into the source distribution; without it the
+# sdist's [patch.crates-io] entry points at a missing directory and a source
+# install fails at `cargo metadata`.
+[target.'cfg(any())'.dependencies]
+foyer-storage = { path = "../vendor/foyer-storage" }
