@@ -1405,6 +1405,22 @@ impl NamespaceState {
                             }
                         }
                     }
+                    // 3.7: the claim and the last commit or flush leave their
+                    // advisory `current.json` PUT to the next flush tick.
+                    // Settle it now, so the next open of this namespace
+                    // resolves its pointer from the advisory in two round
+                    // trips instead of walking forward from a stale one. It
+                    // is sent only while no newer pointer exists.
+                    if writer.is_claimed() && writer.manifest_store().has_pending_advisory() {
+                        if let Err(error) = writer.manifest_store().publish_pending_advisory().await
+                        {
+                            warn!(
+                                namespace = %self.namespace,
+                                %error,
+                                "advisory current.json PUT at eviction failed"
+                            );
+                        }
+                    }
                 }
                 // The read caches are process-wide and shared across
                 // namespaces (their budgets are global); dropping the state
@@ -2012,6 +2028,52 @@ mod tests {
             3,
             "acked writes were lost across evict/reopen"
         );
+    }
+
+    /// 3.7: an evicted namespace sends the advisory `current.json` PUT its
+    /// last commit still owed, so the next open of the namespace resolves
+    /// its pointer from the advisory instead of walking forward.
+    #[tokio::test]
+    async fn eviction_settles_the_owed_advisory() {
+        use object_store::ObjectStoreExt;
+        let maint = MaintenanceConfig {
+            flush_interval: Duration::from_secs(3600),
+            compaction_interval: Duration::from_secs(3600),
+            ..MaintenanceConfig::default()
+        };
+        let reg = evicting_registry("registry-evict-advisory", maint);
+        let acme = reg.get_or_open("acme").await.expect("open acme");
+        for name in ["ada", "grace"] {
+            create_person(&acme, name).await;
+        }
+        assert!(acme
+            .writer
+            .lock()
+            .await
+            .manifest_store()
+            .has_pending_advisory());
+        let handles = acme.take_maintenance_handles();
+        drop(acme);
+
+        let _beta = open_evicting(&reg, "beta").await;
+        join_with_timeout(handles).await;
+
+        let paths = NamespacePaths::new("", NamespaceId::new("acme").unwrap());
+        let current = ManifestStore::new(reg.store.clone(), paths.clone())
+            .load_current()
+            .await
+            .unwrap();
+        let advisory = reg
+            .store
+            .get(&paths.current_pointer())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let advisory: namidb_storage::manifest::ManifestPointer =
+            serde_json::from_slice(&advisory).unwrap();
+        assert_eq!(advisory.version, current.pointer.version);
     }
 
     /// After evict + reopen the new incarnation is the only writer — the
