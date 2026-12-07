@@ -10723,6 +10723,224 @@ impl<'mt> Snapshot<'mt> {
             .collect())
     }
 
+    /// [`Self::out_edges_via_sst`] (`Forward`) or [`Self::in_edges_via_sst`]
+    /// (`Inverse`) of every key in `keys`, in the same order and with the same
+    /// views, relationship properties included. The keys each candidate SST
+    /// admits are looked up together ([`PagedEdgeReader::lookup_many`]) and
+    /// their property rows read with each property page decoded once
+    /// ([`PagedEdgeReader::read_property_rows_many`]). `NAMIDB_EDGE_BATCH=0`
+    /// reads key by key.
+    pub async fn batch_edge_lookup_via_sst(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<Vec<EdgeListView>> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        namidb_core::profile_scope!("Snapshot::batch_edge_lookup_via_sst");
+        if keys.len() < 2 || !edge_batch_enabled() {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(self.edge_lookup_via_sst(edge_type, *key, direction).await?);
+            }
+            return Ok(out);
+        }
+        let want_kind = match direction {
+            EdgeDirection::Forward => SstKind::EdgesFwd,
+            EdgeDirection::Inverse => SstKind::EdgesInv,
+        };
+        type Latest = BTreeMap<[u8; 16], (u64, Option<EdgeView>)>;
+        // 1. Memtable, then the writer's staged overlay, per key.
+        let mut latest: Vec<Latest> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let key_bytes = *key.as_bytes();
+            let mut map: Latest = BTreeMap::new();
+            for (mk, entry) in self.edge_mem_entries_for_key(edge_type, *key, direction) {
+                let MemKey::Edge {
+                    edge_type: et,
+                    src: s,
+                    dst: d,
+                } = mk
+                else {
+                    continue;
+                };
+                if et != edge_type {
+                    continue;
+                }
+                let (my_key_id, partner_id) = match direction {
+                    EdgeDirection::Forward => (*s.as_bytes(), *d.as_bytes()),
+                    EdgeDirection::Inverse => (*d.as_bytes(), *s.as_bytes()),
+                };
+                if my_key_id != key_bytes {
+                    continue;
+                }
+                let view = match &entry.op {
+                    MemOp::Tombstone => None,
+                    MemOp::Upsert(payload) => {
+                        let rec = EdgeWriteRecord::decode(payload)?;
+                        Some(EdgeView {
+                            edge_type: edge_type.to_string(),
+                            src: *s,
+                            dst: *d,
+                            properties: rec.properties,
+                            lsn: entry.lsn,
+                            ordinal: 0,
+                        })
+                    }
+                };
+                update_partner_winner(&mut map, partner_id, entry.lsn, view);
+            }
+            latest.push(map);
+        }
+
+        // 2. Candidate SSTs per key (per-key order), keys per SST.
+        let candidates: Vec<Vec<usize>> = keys
+            .iter()
+            .map(|key| {
+                self.manifest.index.lookup_candidates(
+                    &self.manifest.manifest.ssts,
+                    want_kind,
+                    edge_type,
+                    key.as_bytes(),
+                )
+            })
+            .collect();
+        let mut admitted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (key_index, ssts) in candidates.iter().enumerate() {
+            for idx in ssts {
+                admitted.entry(*idx).or_default().push(key_index);
+            }
+        }
+        let mut probes: Vec<(usize, Vec<usize>)> = Vec::with_capacity(admitted.len());
+        for (idx, mut key_indices) in admitted {
+            let desc = &self.manifest.manifest.ssts[idx];
+            if let Some(filter) = self.bloom_filter(desc).await? {
+                key_indices.retain(|key_index| filter.contains(keys[*key_index].as_bytes()));
+            }
+            if key_indices.is_empty() {
+                continue;
+            }
+            key_indices.sort_by_key(|key_index| *keys[*key_index].as_bytes());
+            probes.push((idx, key_indices));
+        }
+        let declared_property_names: Vec<String> = self
+            .manifest
+            .manifest
+            .schema
+            .edge_type(edge_type)
+            .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default();
+        /// One key's rows in one SST: the lookup, its overflow strings and
+        /// its declared property columns.
+        type Hydrated = (
+            EdgeLookup,
+            Option<Vec<Option<String>>>,
+            Vec<(String, Vec<Option<String>>)>,
+        );
+        /// One declared property's values, per found key (taken once).
+        type DeclaredColumns = (String, Vec<Option<Vec<Option<String>>>>);
+        let names = &declared_property_names;
+        let looked_up: Vec<Vec<(usize, usize, Hydrated)>> = stream::iter(probes)
+            .map(|(idx, key_indices)| async move {
+                let desc = &self.manifest.manifest.ssts[idx];
+                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
+                let reader = self.fetch_paged_edge_reader(&absolute).await?;
+                let wanted: Vec<[u8; 16]> = key_indices
+                    .iter()
+                    .map(|key_index| *keys[*key_index].as_bytes())
+                    .collect();
+                let lookups = reader.lookup_many(&wanted).await?;
+                let mut found: Vec<(usize, EdgeLookup)> = Vec::new();
+                let mut ranges: Vec<std::ops::Range<u64>> = Vec::new();
+                for (key_index, lookup) in key_indices.into_iter().zip(lookups) {
+                    let Some(lookup) = lookup else { continue };
+                    let row_start = u64::try_from(lookup.edge_offset)
+                        .map_err(|_| Error::invariant("edge lookup offset does not fit u64"))?;
+                    let row_end = row_start
+                        .checked_add(lookup.partners.len() as u64)
+                        .ok_or_else(|| Error::invariant("edge lookup row range overflows u64"))?;
+                    ranges.push(row_start..row_end);
+                    found.push((key_index, lookup));
+                }
+                let mut overflow = reader
+                    .read_property_rows_many(OVERFLOW_JSON_NAME, &ranges)
+                    .await?
+                    .map(|values| values.into_iter().map(Some).collect::<Vec<_>>());
+                let mut declared: Vec<DeclaredColumns> = Vec::new();
+                for name in names {
+                    if let Some(values) = reader.read_property_rows_many(name, &ranges).await? {
+                        declared.push((name.clone(), values.into_iter().map(Some).collect()));
+                    }
+                }
+                let mut out = Vec::with_capacity(found.len());
+                for (position, (key_index, lookup)) in found.into_iter().enumerate() {
+                    let key_overflow = overflow.as_mut().and_then(|values| values[position].take());
+                    let key_declared = declared
+                        .iter_mut()
+                        .map(|(name, values)| {
+                            (name.clone(), values[position].take().unwrap_or_default())
+                        })
+                        .collect();
+                    out.push((idx, key_index, (lookup, key_overflow, key_declared)));
+                }
+                Ok::<_, Error>(out)
+            })
+            .buffered(EDGE_BATCH_SST_READS)
+            .try_collect()
+            .await?;
+        let mut found: HashMap<(usize, usize), Hydrated> = HashMap::new();
+        for (idx, key_index, hydrated) in looked_up.into_iter().flatten() {
+            found.insert((idx, key_index), hydrated);
+        }
+
+        // 3. Per key, its SSTs in the per-key order, then materialise.
+        let mut out = Vec::with_capacity(keys.len());
+        for (key_index, (ssts, mut map)) in candidates.iter().zip(latest).enumerate() {
+            let key = keys[key_index];
+            for idx in ssts {
+                let Some((lookup, overflow, declared)) = found.remove(&(*idx, key_index)) else {
+                    continue;
+                };
+                for (i, partner_id) in lookup.partners.iter().enumerate() {
+                    let lsn = lookup.lsns[i];
+                    let view = if lookup.tombstones[i] {
+                        None
+                    } else {
+                        let partner_node = NodeId::from_uuid(Uuid::from_bytes(*partner_id));
+                        let (src_id, dst_id) = match direction {
+                            EdgeDirection::Forward => (key, partner_node),
+                            EdgeDirection::Inverse => (partner_node, key),
+                        };
+                        let properties = decode_edge_properties(
+                            overflow.as_ref().and_then(|values| values.get(i)),
+                            &declared,
+                            i,
+                        )?;
+                        Some(EdgeView {
+                            edge_type: edge_type.to_string(),
+                            src: src_id,
+                            dst: dst_id,
+                            properties,
+                            lsn,
+                            ordinal: 0,
+                        })
+                    };
+                    update_partner_winner(&mut map, *partner_id, lsn, view);
+                }
+            }
+            let mut edges: Vec<EdgeView> = map.into_values().filter_map(|(_, view)| view).collect();
+            edges.sort_by(|a, b| match direction {
+                EdgeDirection::Forward => a.dst.cmp(&b.dst),
+                EdgeDirection::Inverse => a.src.cmp(&b.src),
+            });
+            if self.edge_type_has_parallel_rows(edge_type) {
+                edges = crate::parallel_edges::expand_views(edges)?;
+            }
+            out.push(EdgeListView { edges });
+        }
+        Ok(out)
+    }
+
     /// [`Self::sorted_partners_via_sst`] of every key in `keys`, in the same
     /// order and with the same results: the memtable and staged overlay
     /// first, then each key's candidate SSTs in the per-key order, highest
@@ -19546,6 +19764,132 @@ pub(crate) mod tests {
                 namidb_core::PropertyDef::new("since", DataType::Int64, true).unwrap(),
                 namidb_core::PropertyDef::new("weight", DataType::Float64, true).unwrap(),
             ],
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_edge_reads_match_per_key_reads_across_ssts_and_memtable() {
+        let store = make_store();
+        let paths = make_paths("edge-batch-reads");
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+        let fence = WriterFence::new(base.manifest.epoch);
+        let schema = SchemaBuilder::new()
+            .label(person_label())
+            .unwrap()
+            .edge_type(knows_edge_with_declared())
+            .unwrap()
+            .build();
+        let upsert = |since: i64, note: Option<&str>| {
+            let mut props: BTreeMap<String, Value> = BTreeMap::new();
+            props.insert("since".into(), Value::I64(since));
+            if let Some(note) = note {
+                props.insert("note".into(), Value::Str(note.into()));
+            }
+            MemOp::Upsert(
+                EdgeWriteRecord {
+                    properties: props,
+                    schema_version: 1,
+                }
+                .encode()
+                .unwrap(),
+            )
+        };
+        let node = |i: u64| {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&i.to_be_bytes());
+            bytes[15] = 1;
+            NodeId::from_uuid(Uuid::from_bytes(bytes))
+        };
+        let edge = |src: u64, dst: u64| MemKey::Edge {
+            edge_type: "KNOWS".into(),
+            src: node(src),
+            dst: node(dst),
+        };
+        // First SST: 300 sources, a few partners each.
+        let mut lsn = 10u64;
+        let mut mt = Memtable::new();
+        for src in 1..=300u64 {
+            for k in 0..(src % 5) {
+                let dst = 1 + (src * 7 + k * 13) % 320;
+                lsn += 1;
+                mt.apply(
+                    edge(src, dst),
+                    lsn,
+                    upsert(lsn as i64, (k == 1).then_some("a")),
+                );
+            }
+        }
+        let after = flush(&ms, &fence, &base, &mt.freeze(), schema.clone())
+            .await
+            .unwrap();
+        // Second SST: updates (higher LSN), deletions and new edges.
+        let mut mt = Memtable::new();
+        for src in (1..=300u64).step_by(3) {
+            let dst = 1 + (src * 7) % 320;
+            lsn += 1;
+            let op = if src % 2 == 0 {
+                MemOp::Tombstone
+            } else {
+                upsert(-(lsn as i64), Some("b"))
+            };
+            mt.apply(edge(src, dst), lsn, op);
+            lsn += 1;
+            mt.apply(edge(src, 400 + src), lsn, upsert(lsn as i64, None));
+        }
+        let after = flush(&ms, &fence, &after.committed, &mt.freeze(), schema.clone())
+            .await
+            .unwrap();
+        // Unflushed memtable on top: one more update and one deletion.
+        let mut live = Memtable::new();
+        lsn += 1;
+        // Source 5's first partner (k = 0 above).
+        live.apply(edge(5, 1 + 5 * 7), lsn, upsert(7, Some("m")));
+        lsn += 1;
+        live.apply(edge(4, 400 + 4), lsn, MemOp::Tombstone);
+        let view = live.snapshot_view();
+        let snap = Snapshot::new(after.committed, &view, store, paths);
+
+        let mut keys: Vec<NodeId> = (0..=330u64).rev().map(node).collect();
+        keys.extend((1..40u64).map(node));
+        keys.push(node(405));
+        for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
+            let full = snap
+                .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let topology = snap
+                .batch_edge_lookup_topology("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let partners = snap
+                .batch_sorted_partners_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let mut with_properties = 0;
+            for (i, key) in keys.iter().enumerate() {
+                let one = snap
+                    .edge_lookup_via_sst("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(full[i].edges, one.edges, "{direction:?} key {i}");
+                with_properties += one
+                    .edges
+                    .iter()
+                    .filter(|e| e.properties.contains_key("note"))
+                    .count();
+                let one = snap
+                    .edge_lookup_topology("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(topology[i].edges, one.edges, "{direction:?} key {i}");
+                let one = snap
+                    .sorted_partners_via_sst("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(partners[i], one, "{direction:?} key {i}");
+            }
+            assert!(with_properties > 0, "the batch must hydrate properties");
         }
     }
 

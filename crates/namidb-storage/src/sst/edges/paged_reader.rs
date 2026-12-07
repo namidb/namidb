@@ -759,6 +759,125 @@ impl PagedEdgeReader {
         Ok(Some(out))
     }
 
+    /// [`Self::read_property_rows`] of every range in `rows`, in the same
+    /// order: the same values, with the page index read and parsed once and
+    /// each property page read and decoded once for all the ranges.
+    /// `None` when the SST has no such stream.
+    pub async fn read_property_rows_many(
+        &self,
+        name: &str,
+        rows: &[Range<u64>],
+    ) -> Result<Option<Vec<Vec<Option<String>>>>> {
+        for range in rows {
+            if range.start > range.end || range.end > self.footer.edge_count {
+                return Err(self.object.corrupted(format!(
+                    "property row range [{}, {}) exceeds edge_count {}",
+                    range.start, range.end, self.footer.edge_count
+                )));
+            }
+        }
+        let Some(entry) = self.footer.find(SECTION_PROPERTY_STREAM, name) else {
+            return Ok(None);
+        };
+        if !matches!(
+            entry.codec,
+            CODEC_PROPERTY_PAGED_NONE | CODEC_PROPERTY_PAGED_ZSTD
+        ) {
+            let eager = self.eager_reader().await?;
+            let values = if name == OVERFLOW_JSON_NAME {
+                eager.read_overflow_strings()?
+            } else {
+                eager.read_declared_property_strings(name)?
+            };
+            let Some(values) = values else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for range in rows {
+                let start = usize::try_from(range.start)
+                    .map_err(|_| Error::invariant("property row start does not fit usize"))?;
+                let end = usize::try_from(range.end)
+                    .map_err(|_| Error::invariant("property row end does not fit usize"))?;
+                out.push(values[start..end].to_vec());
+            }
+            return Ok(Some(out));
+        }
+        if rows.iter().all(|range| range.is_empty()) {
+            return Ok(Some(vec![Vec::new(); rows.len()]));
+        }
+
+        let header = self
+            .object
+            .read_section_range(entry, 0..PROPERTY_PAGES_HEADER_LEN as u64)
+            .await?;
+        let prefix_len = PropertyPageIndex::required_prefix_len(&header, entry.length)?;
+        let prefix = self
+            .object
+            .read_section_range(entry, 0..prefix_len as u64)
+            .await?;
+        let index = PropertyPageIndex::parse_prefix(&prefix, entry.length)?;
+        if index.row_count != self.footer.edge_count {
+            return Err(self.object.corrupted(format!(
+                "property stream '{name}' rows {} != edge_count {}",
+                index.row_count, self.footer.edge_count
+            )));
+        }
+        let mut page_ends = Vec::with_capacity(index.entries.len());
+        for page in &index.entries {
+            page_ends.push(
+                page.first_row
+                    .checked_add(u64::from(page.row_count))
+                    .ok_or_else(|| self.object.corrupted("property page row end exceeds u64"))?,
+            );
+        }
+        let mut decoded_pages: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for range in rows {
+            let mut values = Vec::with_capacity(
+                usize::try_from(range.end - range.start)
+                    .map_err(|_| Error::invariant("property row range does not fit usize"))?,
+            );
+            if !range.is_empty() {
+                for (page_index, page) in index.entries.iter().enumerate() {
+                    let page_end = page_ends[page_index];
+                    if page_end <= range.start || page.first_row >= range.end {
+                        continue;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        decoded_pages.entry(page_index)
+                    {
+                        let encoded_end =
+                            page.offset.checked_add(page.encoded_len).ok_or_else(|| {
+                                self.object.corrupted("property page byte end exceeds u64")
+                            })?;
+                        let encoded = self
+                            .object
+                            .read_section_range(entry, page.offset..encoded_end)
+                            .await?;
+                        let decoded = decode_property_page(
+                            &encoded,
+                            *page,
+                            entry.codec == CODEC_PROPERTY_PAGED_ZSTD,
+                        )
+                        .map_err(|error| with_object_path(error, self.object.path()))?;
+                        slot.insert(decoded);
+                    }
+                    let decoded = &decoded_pages[&page_index];
+                    let take_start = range.start.saturating_sub(page.first_row) as usize;
+                    let take_end = (range.end.min(page_end) - page.first_row) as usize;
+                    values.extend_from_slice(&decoded[take_start..take_end]);
+                }
+            }
+            if values.len() as u64 != range.end - range.start {
+                return Err(self
+                    .object
+                    .corrupted("property pages did not cover the requested row range"));
+            }
+            out.push(values);
+        }
+        Ok(Some(out))
+    }
+
     /// Resolve a key to its sorted key-array position.
     pub async fn position_of(&self, key: &[u8; 16]) -> Result<Option<u64>> {
         if !self.range_complete {

@@ -14742,8 +14742,8 @@ const EDGE_BATCH_KEYS: usize = 256;
 
 /// Whether `count` nodes' adjacency along `edge_type` in `mode` is read with
 /// one batched storage call ([`neighbours_of_many`]) instead of one read per
-/// node. Reads that hydrate edge properties, and identity reads of types
-/// with parallel rows, stay per node; `NAMIDB_EDGE_BATCH=0` turns it off.
+/// node. Identity reads of types with parallel rows stay per node;
+/// `NAMIDB_EDGE_BATCH=0` turns it off.
 fn batched_neighbours(
     snapshot: &Snapshot<'_>,
     edge_type: &str,
@@ -14755,7 +14755,7 @@ fn batched_neighbours(
         && match mode {
             EdgeReadMode::Topology => true,
             EdgeReadMode::SparseIdentity => !snapshot.edge_type_has_parallel_rows(edge_type),
-            EdgeReadMode::Properties => false,
+            EdgeReadMode::Properties => true,
         }
 }
 
@@ -14796,6 +14796,13 @@ async fn neighbours_of_many(
                         })
                         .collect()
                 })
+                .collect()
+        } else if mode == EdgeReadMode::Properties {
+            snapshot
+                .batch_edge_lookup_via_sst(edge_type, nodes, dir)
+                .await?
+                .into_iter()
+                .map(|view| view.edges)
                 .collect()
         } else {
             snapshot
