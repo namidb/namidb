@@ -1745,7 +1745,7 @@ pub(crate) fn execute_capped<'a>(
                                 .map(|n| {
                                     Row::new().with(
                                         alias,
-                                        RuntimeValue::Node(Box::new(NodeValue::from(n))),
+                                        RuntimeValue::Node(Arc::new(NodeValue::from(n))),
                                     )
                                 })
                                 .collect();
@@ -2791,7 +2791,7 @@ pub(crate) async fn scan_nodes(
     let nodes = scan_node_views(snapshot, label, predicates, projection, limit).await?;
     Ok(nodes
         .into_iter()
-        .map(|n| Row::new().with(alias, RuntimeValue::Node(Box::new(NodeValue::from(n)))))
+        .map(|n| Row::new().with(alias, RuntimeValue::Node(Arc::new(NodeValue::from(n)))))
         .collect())
 }
 
@@ -4157,7 +4157,7 @@ pub(crate) async fn execute_expand_projected_into(
                             if let Some(nv) = &target_node_value {
                                 new_row.set(
                                     target_alias.to_string(),
-                                    RuntimeValue::Node(Box::new(nv.clone())),
+                                    RuntimeValue::Node(Arc::new(nv.clone())),
                                 );
                             }
                         }
@@ -4168,7 +4168,7 @@ pub(crate) async fn execute_expand_projected_into(
                         if materialise_trail {
                             new_trail.push(rel_value);
                             if let Some(nv) = target_node_value {
-                                new_trail.push(RuntimeValue::Node(Box::new(nv)));
+                                new_trail.push(RuntimeValue::Node(Arc::new(nv)));
                             } else {
                                 new_trail.push(RuntimeValue::Null);
                             }
@@ -4846,7 +4846,7 @@ async fn execute_expand_level_window(
                                     None
                                 };
                                 trail.push(match node {
-                                    Some(node) => RuntimeValue::Node(Box::new(node)),
+                                    Some(node) => RuntimeValue::Node(Arc::new(node)),
                                     None => RuntimeValue::Null,
                                 });
                             }
@@ -4861,7 +4861,7 @@ async fn execute_expand_level_window(
                                 } else if skip_target_materialize && !back_reference {
                                     hit.set(
                                         target_alias.to_string(),
-                                        RuntimeValue::Node(Box::new(stub())),
+                                        RuntimeValue::Node(Arc::new(stub())),
                                     );
                                 }
                                 if let Some(name) = rel_alias {
@@ -4970,7 +4970,7 @@ pub(crate) fn projected_node(
     if let Some(keep) = keep {
         record_projection(&view, keep);
     }
-    RuntimeValue::Node(Box::new(NodeValue::from_owned_projected(view, keep)))
+    RuntimeValue::Node(Arc::new(NodeValue::from_owned_projected(view, keep)))
 }
 
 /// [`projected_node`] for a borrowed view (only the kept values are cloned).
@@ -4981,7 +4981,7 @@ fn projected_node_ref(
     if let Some(keep) = keep {
         record_projection(view, keep);
     }
-    RuntimeValue::Node(Box::new(NodeValue::from_view_projected(view, keep)))
+    RuntimeValue::Node(Arc::new(NodeValue::from_view_projected(view, keep)))
 }
 
 fn record_projection(view: &namidb_storage::NodeView, keep: &BTreeSet<String>) {
@@ -5150,13 +5150,13 @@ async fn bidirectional_first_path(
                 src_value.clone()
             } else if *node == dst {
                 match hydrated.remove(node) {
-                    Some(view) => Some(RuntimeValue::Node(Box::new(NodeValue::from(view)))),
-                    None => dst_value.clone().map(|nv| RuntimeValue::Node(Box::new(nv))),
+                    Some(view) => Some(RuntimeValue::Node(Arc::new(NodeValue::from(view)))),
+                    None => dst_value.clone().map(|nv| RuntimeValue::Node(Arc::new(nv))),
                 }
             } else {
                 hydrated
                     .remove(node)
-                    .map(|view| RuntimeValue::Node(Box::new(NodeValue::from(view))))
+                    .map(|view| RuntimeValue::Node(Arc::new(NodeValue::from(view))))
             };
             trail.push(value.unwrap_or(RuntimeValue::Null));
         }
@@ -5801,7 +5801,7 @@ async fn execute_expand_shortest_grouped(
                 let views = snapshot.batch_lookup_nodes("", &wanted).await?;
                 for (id, view) in wanted.into_iter().zip(views) {
                     let value = match view {
-                        Some(view) => RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                        Some(view) => RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                         None => RuntimeValue::Null,
                     };
                     node_cache.insert(id, value);
@@ -5850,7 +5850,7 @@ async fn execute_expand_shortest_grouped(
                             Some(v) => v.clone(),
                             None => {
                                 let v = match scan_node_for_id(snapshot, *node).await? {
-                                    Some(v) => RuntimeValue::Node(Box::new(NodeValue::from(v))),
+                                    Some(v) => RuntimeValue::Node(Arc::new(NodeValue::from(v))),
                                     None => RuntimeValue::Null,
                                 };
                                 node_cache.insert(*node, v.clone());
@@ -6183,7 +6183,7 @@ async fn flat_call_procedure(
                     let mut nodes = Vec::with_capacity(path.len());
                     for id in path {
                         nodes.push(match scan_node_for_id(snapshot, id).await? {
-                            Some(view) => RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            Some(view) => RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                             None => node_runtime(id),
                         });
                     }
@@ -6403,7 +6403,7 @@ async fn db_schema_procedure(
                         .collect();
                     properties.insert("indexes".to_string(), RuntimeValue::List(indexes));
                     properties.insert("constraints".to_string(), RuntimeValue::List(constraints));
-                    RuntimeValue::Node(Box::new(NodeValue {
+                    RuntimeValue::Node(Arc::new(NodeValue {
                         id: virtual_schema_node_id(&label),
                         labels: BTreeSet::from([label]),
                         properties,
@@ -6615,7 +6615,7 @@ async fn bm25_search(
     for ((_, score), node) in ranked.iter().zip(nodes) {
         if let Some(node) = node {
             raw.push(vec![
-                RuntimeValue::Node(Box::new(node)),
+                RuntimeValue::Node(Arc::new(node)),
                 RuntimeValue::Float(*score),
             ]);
         }
@@ -6803,7 +6803,7 @@ async fn residual_filter_survivors(
             return Ok(None);
         };
         let mut row = Row::new();
-        row.set("node".to_string(), RuntimeValue::Node(Box::new(node)));
+        row.set("node".to_string(), RuntimeValue::Node(Arc::new(node)));
         if evaluate(filter, &row, params)?.as_bool() == Some(true) {
             survivors.push((id, score));
         }
@@ -7113,11 +7113,12 @@ async fn bind_vector_nodes(
     let mut out = Vec::with_capacity(rows.len());
     for (position, mut row) in rows.into_iter().enumerate() {
         match hydrated.remove(&position) {
-            Some(Some(node)) => row.set("node".to_string(), RuntimeValue::Node(Box::new(node))),
+            Some(Some(node)) => row.set("node".to_string(), RuntimeValue::Node(Arc::new(node))),
             Some(None) => return Ok(None),
             None => {
                 if let Some(RuntimeValue::Node(node)) = row.bindings.get_mut("node") {
-                    node.properties
+                    Arc::make_mut(node)
+                        .properties
                         .retain(|name, _| keys.iter().any(|key| key == name));
                 }
             }
@@ -7508,7 +7509,7 @@ async fn bm25_ranked_flat_scan(
                 let mut row = Row::new();
                 row.set(
                     "node".to_string(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 );
                 if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                     return Ok(());
@@ -7845,7 +7846,7 @@ async fn bm25_ranked_filtered(
                         let mut row = Row::new();
                         row.set(
                             "node".to_string(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                         );
                         if evaluate(filter, &row, params)?.as_bool() == Some(true) {
                             survivors.push((*id, *score));
@@ -8113,7 +8114,7 @@ async fn bm25_score_admitted(
             let mut row = Row::new();
             row.set(
                 "node".to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                 continue;
@@ -9890,7 +9891,7 @@ async fn hybrid_search_procedure(
             let Some(mut node) = node else { continue };
             if let Some(pf) = pf.as_ref() {
                 let mut row = Row::new();
-                row.set("node".to_string(), RuntimeValue::Node(Box::new(node)));
+                row.set("node".to_string(), RuntimeValue::Node(Arc::new(node)));
                 row.set("score".to_string(), RuntimeValue::Float(*score));
                 if evaluate(pf, &row, params)?.as_bool() != Some(true) {
                     continue;
@@ -9898,13 +9899,13 @@ async fn hybrid_search_procedure(
                 let Some(RuntimeValue::Node(checked)) = row.bindings.remove("node") else {
                     unreachable!("the filter row binds its node");
                 };
-                node = *checked;
+                node = Arc::unwrap_or_clone(checked);
             }
             if let Some(keys) = kept_keys.as_ref() {
                 node.properties.retain(|name, _| keys.contains(name));
             }
             raw.push(vec![
-                RuntimeValue::Node(Box::new(node)),
+                RuntimeValue::Node(Arc::new(node)),
                 RuntimeValue::Float(*score),
             ]);
         }
@@ -9929,7 +9930,7 @@ async fn hybrid_search_procedure(
 /// A `node_id` YIELD value: a node carrying just its id (labels/properties
 /// empty — the procedure output is about identity + score/component).
 fn node_runtime(id: NodeId) -> RuntimeValue {
-    RuntimeValue::Node(Box::new(NodeValue {
+    RuntimeValue::Node(Arc::new(NodeValue {
         id,
         labels: BTreeSet::new(),
         properties: std::collections::BTreeMap::new(),
@@ -10806,7 +10807,7 @@ async fn vector_search_rows_routed(
         // even reading/scoring the embedding: a row excluded by metadata must
         // not make the KNN fail because its embedding is malformed.
         let mut row = Row::new();
-        row.set(alias.to_string(), RuntimeValue::Node(Box::new(node)));
+        row.set(alias.to_string(), RuntimeValue::Node(Arc::new(node)));
         if let Some(filter) = source_filter {
             if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                 return Ok(());
@@ -10928,7 +10929,7 @@ async fn vector_search_rows_routed(
             if let Some(view) = view {
                 row.set(
                     alias.to_string(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 );
             }
         }
@@ -11851,7 +11852,7 @@ async fn seek_filter_membership(
         let mut row = Row::new();
         row.set(
             alias.to_string(),
-            RuntimeValue::Node(Box::new(NodeValue::from(projected))),
+            RuntimeValue::Node(Arc::new(NodeValue::from(projected))),
         );
         match evaluate(filter, &row, params) {
             Ok(value) => value.as_bool() == Some(true),
@@ -12562,7 +12563,7 @@ async fn patch_membership_ids(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)?.as_bool() == Some(true) {
                 admitted.push(id);
@@ -13557,7 +13558,7 @@ async fn compute_filter_membership(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)
                 .map_err(|e| Visit::Failed(e.into()))?
@@ -13719,7 +13720,7 @@ async fn filtered_flat_eligible(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)?.as_bool() == Some(true) {
                 if admitted.len() == FILTERED_FLAT_ELIGIBLE_CAP {
@@ -13754,7 +13755,7 @@ async fn filtered_flat_eligible(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)
                 .map_err(|e| Visit::Failed(e.into()))?
@@ -14085,7 +14086,7 @@ async fn try_index_search(
                 let mut row = Row::new();
                 row.set(
                     alias.to_string(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 );
                 if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                     continue;
@@ -14646,7 +14647,7 @@ async fn try_index_search(
                         },
                     };
                     let mut row = Row::new();
-                    row.set(alias.to_string(), RuntimeValue::Node(Box::new(node_value)));
+                    row.set(alias.to_string(), RuntimeValue::Node(Arc::new(node_value)));
                     row.set(score_alias.to_string(), RuntimeValue::Float(score));
                     // Fresh-delta rows already passed the source predicate
                     // before scoring. Persisted hits still need the
@@ -16552,7 +16553,7 @@ async fn try_indexed_ordered_node_prefix(
             .map(|view| {
                 Row::new().with(
                     alias.clone(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 )
             })
             .collect();
@@ -16587,7 +16588,7 @@ async fn try_indexed_ordered_node_prefix(
                 }
                 Row::new().with(
                     alias.clone(),
-                    RuntimeValue::Node(Box::new(NodeValue {
+                    RuntimeValue::Node(Arc::new(NodeValue {
                         id: *id,
                         labels: BTreeSet::from([label.clone()]),
                         properties,
@@ -16618,7 +16619,7 @@ async fn try_indexed_ordered_node_prefix(
             node.properties
                 .retain(|key, _| cols.iter().any(|col| col == key));
         }
-        rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
+        rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Arc::new(node))));
     }
     record_ordered(OrderedPrefixRoute::WindowRows, rows.len());
     Ok(Some(rows))
@@ -17963,7 +17964,7 @@ async fn try_fused_scan_aggregate(
         scanned += 1;
         let mut row = Row::new().with(
             alias.clone(),
-            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
         );
         for stage in &stages {
             match stage {
@@ -18909,7 +18910,7 @@ fn execute_factor_operator<'a>(
                 for n in nodes {
                     let slot = Slot {
                         name: alias_arc.clone(),
-                        value: RuntimeValue::Node(Box::new(NodeValue::from(n))),
+                        value: RuntimeValue::Node(Arc::new(NodeValue::from(n))),
                     };
                     leaves.push(set.arena.push(root, vec![slot]));
                 }
@@ -20163,7 +20164,7 @@ async fn execute_expand_factor(
                         // needs for its source-id read.
                         slots.push(Slot {
                             name: target_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue {
+                            value: RuntimeValue::Node(Arc::new(NodeValue {
                                 id: target_id,
                                 labels: target_labels.iter().map(|l| l.to_string()).collect(),
                                 properties: std::collections::BTreeMap::new(),
@@ -20375,7 +20376,7 @@ fn descend_multiway<'a>(
                     })?;
                 slots.push(Slot::new(
                     Arc::<str>::from(v.alias.as_str()),
-                    RuntimeValue::Node(Box::new(value)),
+                    RuntimeValue::Node(Arc::new(value)),
                 ));
             }
             if state.meter.active() {
@@ -22099,7 +22100,7 @@ mod tests {
     /// clone or compare property maps (fifth field report follow-up).
     fn identity_fingerprint_ignores_properties() {
         let id = namidb_core::id::NodeId::new();
-        let slim = RuntimeValue::Node(Box::new(NodeValue {
+        let slim = RuntimeValue::Node(Arc::new(NodeValue {
             id,
             labels: std::collections::BTreeSet::from(["A".to_string()]),
             properties: BTreeMap::new(),
@@ -22109,13 +22110,13 @@ mod tests {
             "embedding".to_string(),
             RuntimeValue::Vector(vec![0.5; 768]),
         );
-        let fat = RuntimeValue::Node(Box::new(NodeValue {
+        let fat = RuntimeValue::Node(Arc::new(NodeValue {
             id,
             labels: std::collections::BTreeSet::from(["A".to_string()]),
             properties: fat_props,
         }));
         assert_eq!(fingerprint_value(&slim), fingerprint_value(&fat));
-        let other = RuntimeValue::Node(Box::new(NodeValue {
+        let other = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
             labels: std::collections::BTreeSet::new(),
             properties: BTreeMap::new(),

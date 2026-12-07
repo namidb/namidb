@@ -23,6 +23,7 @@
 //! (List/Map/Node/Rel are rejected with an explicit error).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures::future::BoxFuture;
@@ -945,7 +946,7 @@ fn execute_write_inner_mode<'a>(
                         let mut new_row = row;
                         new_row.set(
                             alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                         );
                         out.push(new_row);
                     }
@@ -991,7 +992,7 @@ fn execute_write_inner_mode<'a>(
                         let mut new_row = row.clone();
                         new_row.set(
                             alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                         );
                         out.push(new_row);
                     }
@@ -1101,7 +1102,7 @@ fn execute_write_inner_mode<'a>(
                                 let mut new_row = row.clone();
                                 new_row.set(
                                     alias.clone(),
-                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                                 );
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1232,7 +1233,7 @@ fn execute_write_inner_mode<'a>(
                                 let mut new_row = row;
                                 new_row.set(
                                     alias.clone(),
-                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                                 );
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1329,7 +1330,7 @@ fn execute_write_inner_mode<'a>(
                                 let mut new_row = row.clone();
                                 new_row.set(
                                     alias.clone(),
-                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                                 );
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1350,7 +1351,7 @@ fn execute_write_inner_mode<'a>(
                             let mut new_row = row;
                             new_row.set(
                                 alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                             );
                             out.push(new_row);
                             if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1701,7 +1702,7 @@ async fn execute_discarded_correlated_node_set(
             let mut row = Row::new().with(unwind_alias.clone(), parameter_row.clone());
             row.set(
                 alias.clone(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             let _ = apply_sets(items, row, writer, params, outcome).await?;
             if let Some(key) = lookup_key {
@@ -1982,7 +1983,7 @@ async fn execute_discarded_correlated_single_node_merge(
                 .filter(|node| materialized_node_matches(node, shape.labels, &expected))
             {
                 Some(node) => {
-                    row.set(shape.alias.to_string(), RuntimeValue::Node(Box::new(node)));
+                    row.set(shape.alias.to_string(), RuntimeValue::Node(Arc::new(node)));
                     apply_sets(on_match_sets, row, writer, params, outcome).await?
                 }
                 None => {
@@ -3082,7 +3083,7 @@ async fn apply_create(
                     labels: labels.iter().cloned().collect(),
                     properties: runtime_props,
                 };
-                row.set(alias.clone(), RuntimeValue::Node(Box::new(node_value)));
+                row.set(alias.clone(), RuntimeValue::Node(Arc::new(node_value)));
             }
             CreateElement::Rel {
                 alias,
@@ -3229,7 +3230,7 @@ async fn apply_node_property_run(
     let Some(RuntimeValue::Node(node)) = row.get(target_alias).cloned() else {
         unreachable!("node_property_run checked the binding");
     };
-    let mut node = *node;
+    let mut node = Arc::unwrap_or_clone(node);
     let label_vec: Vec<String> = node.labels.iter().cloned().collect();
     let mut core_props = node_runtime_props_to_core(&node.properties)?;
     let mut keys: Vec<&str> = Vec::with_capacity(items.len());
@@ -3292,7 +3293,7 @@ async fn apply_node_property_run(
 fn synchronize_node_bindings(row: &mut Row, updated: &NodeValue) {
     for value in row.bindings.values_mut() {
         if matches!(value, RuntimeValue::Node(node) if node.id == updated.id) {
-            *value = RuntimeValue::Node(Box::new(updated.clone()));
+            *value = RuntimeValue::Node(Arc::new(updated.clone()));
         }
     }
 }
@@ -3378,6 +3379,7 @@ async fn apply_set(
             let core = runtime_to_core(&new_val, value).map_err(ExecError::Runtime)?;
             match row.get(target_alias).cloned() {
                 Some(RuntimeValue::Node(n)) => {
+                    let n = Arc::unwrap_or_clone(n);
                     // Enforce unique constraints if `key` is a declared unique
                     // property on one of the node's labels. Self-update (setting
                     // the node's own value) is allowed.
@@ -3483,7 +3485,8 @@ async fn apply_set(
             target_alias,
             labels,
         } => match row.get(target_alias).cloned() {
-            Some(RuntimeValue::Node(mut n)) => {
+            Some(RuntimeValue::Node(n)) => {
+                let mut n = Arc::unwrap_or_clone(n);
                 // Union the new labels into the node's set, then re-upsert
                 // (keyed by id) so the row carries the full set.
                 let added_labels: Vec<String> = labels
@@ -3584,7 +3587,7 @@ async fn apply_set_map(
 ) -> Result<Row, ExecError> {
     let incoming: Vec<(String, RuntimeValue)> = match evaluate(value, &row, params)? {
         RuntimeValue::Map(m) => m.into_iter().collect(),
-        RuntimeValue::Node(n) => n.properties.into_iter().collect(),
+        RuntimeValue::Node(n) => Arc::unwrap_or_clone(n).properties.into_iter().collect(),
         RuntimeValue::Rel(r) => r.properties.into_iter().collect(),
         RuntimeValue::Null => {
             if !replace {
@@ -3603,6 +3606,7 @@ async fn apply_set_map(
 
     match row.get(target_alias).cloned() {
         Some(RuntimeValue::Node(n)) => {
+            let n = Arc::unwrap_or_clone(n);
             let final_runtime = merged_props(replace, &n.properties, &incoming);
             let mut final_core = node_runtime_props_to_core(&final_runtime)?;
             let labels: Vec<String> = n.labels.iter().cloned().collect();
@@ -3700,7 +3704,8 @@ async fn apply_remove(
     refresh_staged_write_target(&mut row, target_alias, writer)?;
     match op {
         RemoveOp::Property { target_alias, key } => match row.get(target_alias).cloned() {
-            Some(RuntimeValue::Node(mut n)) => {
+            Some(RuntimeValue::Node(n)) => {
+                let mut n = Arc::unwrap_or_clone(n);
                 let labels: Vec<String> = n.labels.iter().cloned().collect();
                 if let Some(label) = not_null_label(writer, &labels, key) {
                     return Err(ExecError::Constraint(format!(
@@ -3750,7 +3755,8 @@ async fn apply_remove(
             target_alias,
             labels,
         } => match row.get(target_alias).cloned() {
-            Some(RuntimeValue::Node(mut n)) => {
+            Some(RuntimeValue::Node(n)) => {
+                let mut n = Arc::unwrap_or_clone(n);
                 // Set difference, then re-upsert (keyed by id). A node may end
                 // up with zero labels — Cypher permits unlabelled nodes.
                 let removed = labels.iter().filter(|l| n.labels.remove(*l)).count();
@@ -4557,7 +4563,7 @@ async fn find_merge_matches(
             let mut new_row = outer_row.clone();
             new_row.set(
                 head_alias.to_string(),
-                RuntimeValue::Node(Box::new(node_val)),
+                RuntimeValue::Node(Arc::new(node_val)),
             );
             matched_rows.push(new_row);
         }
@@ -4692,7 +4698,7 @@ async fn find_merge_matches(
                     let mut new_row = source_row;
                     new_row.set(
                         target_alias.to_string(),
-                        RuntimeValue::Node(Box::new((**value).clone())),
+                        RuntimeValue::Node(Arc::new((**value).clone())),
                     );
                     for _ in 1..matched {
                         next.push(new_row.clone());
@@ -4719,7 +4725,7 @@ async fn find_merge_matches(
                     let mut new_row = source_row.clone();
                     new_row.set(
                         target_alias.to_string(),
-                        RuntimeValue::Node(Box::new((**value).clone())),
+                        RuntimeValue::Node(Arc::new((**value).clone())),
                     );
                     if let Some(name) = rel_alias {
                         new_row.set(name.to_string(), RuntimeValue::Rel(Box::new(rel_value)));
@@ -4789,7 +4795,7 @@ async fn find_merge_matches(
                 let mut new_row = source_row.clone();
                 new_row.set(
                     target_alias.to_string(),
-                    RuntimeValue::Node(Box::new(partner_node)),
+                    RuntimeValue::Node(Arc::new(partner_node)),
                 );
                 if let Some(name) = rel_alias {
                     new_row.set(name.to_string(), RuntimeValue::Rel(Box::new(rel_value)));
@@ -5319,7 +5325,7 @@ async fn seed_merge_head(
             let mut new_row = outer_row.clone();
             new_row.set(
                 head_alias.to_string(),
-                RuntimeValue::Node(Box::new(node_val)),
+                RuntimeValue::Node(Arc::new(node_val)),
             );
             out.push(new_row);
         }
@@ -5344,7 +5350,7 @@ enum MergeTail<'a> {
     Fresh(MergeNodePattern<'a>),
     BackReference {
         node_id: NodeId,
-        value: Box<NodeValue>,
+        value: Arc<NodeValue>,
     },
 }
 

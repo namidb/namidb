@@ -24,6 +24,7 @@
 //! same groups, same counts.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use namidb_core::id::NodeId;
 use namidb_storage::Snapshot;
@@ -481,7 +482,7 @@ pub(crate) async fn execute_path_count(
         Ok(Row::new()
             .with(
                 group_node.alias.clone(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             )
             .with(output, RuntimeValue::Integer(w)))
     };

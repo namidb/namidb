@@ -5,6 +5,7 @@
 //! RFC-008 §"Tipo runtime: RuntimeValue".
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use namidb_core::id::NodeId;
 use namidb_core::value::Value as CoreValue;
@@ -20,7 +21,7 @@ pub enum RuntimeValue {
     String(String),
     List(Vec<RuntimeValue>),
     Map(BTreeMap<String, RuntimeValue>),
-    Node(Box<NodeValue>),
+    Node(Arc<NodeValue>),
     Rel(Box<RelValue>),
     /// Days since 1970-01-01. Cypher `date()`.
     Date(i32),
@@ -311,6 +312,47 @@ mod tests {
             RuntimeValue::String("ok".into())
         );
         assert_eq!(RuntimeValue::from(CoreValue::Null), RuntimeValue::Null);
+    }
+
+    fn sample_node() -> NodeValue {
+        NodeValue {
+            id: NodeId::new(),
+            labels: ["Person".to_string()].into_iter().collect(),
+            properties: [
+                ("name".to_string(), RuntimeValue::String("Ann".into())),
+                ("age".to_string(), RuntimeValue::Integer(41)),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    /// 3.7: a node value is shared between the rows that hold it. A copy is
+    /// a reference, equality is still by content, and a change made through
+    /// one holder (`Arc::make_mut`) is never seen by another.
+    #[test]
+    fn shared_node_values_copy_on_write() {
+        let node = sample_node();
+        let a = RuntimeValue::Node(Arc::new(node.clone()));
+        let mut b = a.clone();
+        match (&a, &b) {
+            (RuntimeValue::Node(x), RuntimeValue::Node(y)) => assert!(Arc::ptr_eq(x, y)),
+            _ => unreachable!(),
+        }
+        assert_eq!(a, b);
+        assert_eq!(a, RuntimeValue::Node(Arc::new(node)));
+        if let RuntimeValue::Node(n) = &mut b {
+            Arc::make_mut(n)
+                .properties
+                .insert("age".into(), RuntimeValue::Integer(42));
+        }
+        assert_ne!(a, b);
+        match &a {
+            RuntimeValue::Node(n) => {
+                assert_eq!(n.properties.get("age"), Some(&RuntimeValue::Integer(41)))
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

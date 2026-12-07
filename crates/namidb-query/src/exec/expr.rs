@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use regex::Regex;
 
@@ -311,9 +312,10 @@ fn property_ref<'v>(target: &'v RuntimeValue, key: &str) -> Option<&'v RuntimeVa
 /// [`property_access`] on an owned target: moves the property out.
 pub(crate) fn property_take(target: RuntimeValue, key: &str) -> RuntimeValue {
     match target {
-        RuntimeValue::Node(mut n) if key != "_id" => {
-            n.properties.remove(key).unwrap_or(RuntimeValue::Null)
-        }
+        RuntimeValue::Node(n) if key != "_id" => match Arc::try_unwrap(n) {
+            Ok(mut n) => n.properties.remove(key).unwrap_or(RuntimeValue::Null),
+            Err(n) => n.properties.get(key).cloned().unwrap_or(RuntimeValue::Null),
+        },
         RuntimeValue::Rel(mut r) if key != "_id" => {
             r.properties.remove(key).unwrap_or(RuntimeValue::Null)
         }
@@ -2545,6 +2547,32 @@ mod tests {
         r
     }
 
+    /// `property_take` on a node another row still holds copies the
+    /// property and leaves the shared node whole; on the only holder it
+    /// moves it out. Both answer the same value.
+    #[test]
+    fn property_take_on_a_shared_node_leaves_it_whole() {
+        let node = Arc::new(NodeValue {
+            id: namidb_core::id::NodeId::new(),
+            labels: Default::default(),
+            properties: [("k".to_string(), RuntimeValue::String("v".into()))]
+                .into_iter()
+                .collect(),
+        });
+        let held = RuntimeValue::Node(node.clone());
+        assert_eq!(
+            property_take(RuntimeValue::Node(node.clone()), "k"),
+            RuntimeValue::String("v".into())
+        );
+        assert_eq!(property_take(held.clone(), "missing"), RuntimeValue::Null);
+        assert_eq!(node.properties.len(), 1);
+        drop(held);
+        assert_eq!(
+            property_take(RuntimeValue::Node(node), "k"),
+            RuntimeValue::String("v".into())
+        );
+    }
+
     fn eval_str(src: &str, row: &Row, params: &Params) -> RuntimeValue {
         let q = parse(&format!("RETURN {} AS r", src)).unwrap();
         let item = match &q.head.clauses[0] {
@@ -2704,7 +2732,7 @@ mod tests {
     fn property_access_on_node() {
         let mut props = BTreeMap::new();
         props.insert("name".into(), RuntimeValue::String("Ada".into()));
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
             labels: std::iter::once("Person".to_string()).collect(),
             properties: props,
@@ -3232,7 +3260,7 @@ mod tests {
     #[test]
     fn dot_underscore_id_on_node_returns_uuid_string() {
         let id = namidb_core::id::NodeId::new();
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
             id,
             labels: std::iter::once("Person".to_string()).collect(),
             properties: BTreeMap::new(),
@@ -3250,7 +3278,7 @@ mod tests {
         let id = namidb_core::id::NodeId::new();
         let mut props = BTreeMap::new();
         props.insert("id".into(), RuntimeValue::String("external-42".into()));
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
             id,
             labels: std::iter::once("Person".to_string()).collect(),
             properties: props,
@@ -3264,7 +3292,7 @@ mod tests {
     fn dot_id_on_node_without_property_returns_null() {
         // No user-defined `id` property → accessor must yield Null, not
         // fall back to the internal NodeId.
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
             labels: std::iter::once("Person".to_string()).collect(),
             properties: BTreeMap::new(),
@@ -3276,7 +3304,7 @@ mod tests {
 
     #[test]
     fn label_eq_internal_function() {
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
             labels: std::iter::once("Person".to_string()).collect(),
             properties: BTreeMap::new(),

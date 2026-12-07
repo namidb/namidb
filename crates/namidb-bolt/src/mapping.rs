@@ -14,6 +14,7 @@
 //!   `id` slot and carry the full UUID as the `element_id` string.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use namidb_query::exec::{NodeValue, RelValue};
 use namidb_query::RuntimeValue;
@@ -192,7 +193,10 @@ pub(crate) fn runtime_to_bolt_owned(v: RuntimeValue, mode: ElementIdMode) -> Val
                 fields: vec![Value::Int(seconds), Value::Int(nanos)],
             }
         }
-        RuntimeValue::Node(n) => node_to_bolt_owned(*n, mode),
+        RuntimeValue::Node(n) => match Arc::try_unwrap(n) {
+            Ok(n) => node_to_bolt_owned(n, mode),
+            Err(n) => node_to_bolt(&n, mode),
+        },
         RuntimeValue::Rel(r) => rel_to_bolt_owned(*r, mode),
         RuntimeValue::Path(items) => path_to_bolt_owned(items, mode),
         RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => {
@@ -367,7 +371,7 @@ fn path_to_bolt_owned(items: Vec<RuntimeValue>, mode: ElementIdMode) -> Value {
     for v in items {
         match v {
             RuntimeValue::Node(boxed) => {
-                let node = *boxed;
+                let node = Arc::unwrap_or_clone(boxed);
                 let node_id = node.id;
                 let idx = match node_index.get(&node_id) {
                     Some(&i) => i,
@@ -722,7 +726,7 @@ mod tests {
                 m
             },
         };
-        let rt = RuntimeValue::Node(Box::new(node));
+        let rt = RuntimeValue::Node(Arc::new(node));
         let bolt = runtime_to_bolt(&rt, ElementIdMode::Include);
         let (tag, fields) = match bolt {
             Value::Struct { tag, fields } => (tag, fields),
@@ -741,7 +745,7 @@ mod tests {
             labels: std::iter::once("Person".to_string()).collect(),
             properties: BTreeMap::new(),
         };
-        let rt = RuntimeValue::Node(Box::new(node));
+        let rt = RuntimeValue::Node(Arc::new(node));
         let bolt = runtime_to_bolt(&rt, ElementIdMode::None);
         let fields = match bolt {
             Value::Struct { fields, .. } => fields,
@@ -940,16 +944,16 @@ mod tests {
         };
 
         let cases = vec![
-            RuntimeValue::Node(Box::new(a.clone())),
+            RuntimeValue::Node(Arc::new(a.clone())),
             RuntimeValue::Rel(Box::new(rel.clone())),
             RuntimeValue::Path(vec![
-                RuntimeValue::Node(Box::new(a.clone())),
+                RuntimeValue::Node(Arc::new(a.clone())),
                 RuntimeValue::Rel(Box::new(rel.clone())),
-                RuntimeValue::Node(Box::new(b.clone())),
+                RuntimeValue::Node(Arc::new(b.clone())),
             ]),
             RuntimeValue::List(vec![
                 RuntimeValue::Map(
-                    [("node".to_string(), RuntimeValue::Node(Box::new(b.clone())))]
+                    [("node".to_string(), RuntimeValue::Node(Arc::new(b.clone())))]
                         .into_iter()
                         .collect(),
                 ),
@@ -958,7 +962,7 @@ mod tests {
             // Malformed executor paths retain the borrowed converter's plain
             // list fallback rather than changing wire semantics.
             RuntimeValue::Path(vec![
-                RuntimeValue::Node(Box::new(a)),
+                RuntimeValue::Node(Arc::new(a)),
                 RuntimeValue::String("not-a-rel".to_string()),
             ]),
         ];

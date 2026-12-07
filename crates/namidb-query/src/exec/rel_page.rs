@@ -20,6 +20,7 @@
 //! `NAMIDB_REL_PAGE_LATE=0` restores the 3.5.5 path.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use namidb_core::id::NodeId;
 use namidb_storage::Snapshot;
@@ -300,7 +301,7 @@ pub(crate) async fn try_late_page(
             for row in &mut rows {
                 if let Some(id) = stub_id(row, target) {
                     let node = keyed[&id].clone();
-                    row.set(target.to_string(), RuntimeValue::Node(Box::new(node)));
+                    row.set(target.to_string(), RuntimeValue::Node(Arc::new(node)));
                 }
             }
         }
