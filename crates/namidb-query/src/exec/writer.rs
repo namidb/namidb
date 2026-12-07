@@ -846,6 +846,13 @@ fn execute_write_inner_mode<'a>(
                                 new_row.set(alias.clone(), item);
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                                    // 3.7: the statement's deadline too. A
+                                    // long list (`UNWIND range(1, 50000000)`)
+                                    // was expanded to the end before the
+                                    // first check, a minute past a 1.5 s
+                                    // write timeout on a host that built the
+                                    // list itself in time.
+                                    crate::exec::limits::check_deadline()?;
                                     meter.observe(&out)?;
                                 }
                             }
