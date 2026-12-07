@@ -20,9 +20,7 @@ crates.io release will establish and document that API explicitly.
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take
 seconds instead of minutes, so sustained batch ingest no longer runs into the
 memtable bound and the engine holds less memory; restore points
-can be thinned (opt-in); manifest bodies are smaller; and opening an idle
-namespace no longer lists the write-ahead log its restore points keep, which
-took over ten seconds on large ones. There is no storage
+can be thinned (opt-in); and manifest bodies are smaller. There is no storage
 format change: a bucket written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it
 is in storage format 2). See **Upgrade and rollback**.
 
@@ -193,56 +191,119 @@ is in storage format 2). See **Upgrade and rollback**.
 
 ### Fixed
 
-- **A cold open no longer lists the retained WAL.** A writer claim picks its
-  next WAL segment above every segment in the bucket. When the claimed
-  manifest referenced none (a flushed namespace, the usual state of one that
-  was idle) and neither did its six previous versions (each wake of an idle
-  namespace adds a claim version, and maintenance commits add more), the
-  claim listed the whole `wal/` family, which the restore point window keeps
-  for days: one LIST page per thousand segments, over ten seconds on a
-  namespace with a few hundred thousand of them, although nothing needed
-  replay, and writes (and reads that wait for the claim) waited behind it.
-  Segment keys are fixed-width hex, so key order is seq order: the claim
-  now finds the highest segment with a few rounds of concurrent one-page
-  LISTs that start after a seq (`start-after` on S3 and GCS), narrowing
-  until one reaches the end of the listing. The cost grows with
-  the logarithm of the seq instead of with the number of segments, and the
-  answer is the one a full listing gives, so the next seq, recovery (which
-  replays exactly the segments the manifest references, as before), orphan
-  segments, retried creates and a fenced writer's collisions behave as
-  before. A store that ignores the offset is detected and listed in full;
-  Azure, local file and HTTP stores and S3 Express directory buckets, whose
-  offset listing reads from the start, keep the full listing. A commit whose
-  segment create collides with an orphan lists only above the collided seq.
-  The open log gains
-  `wal_list_route` (`floor`, `seek`, `seek_fallback`, `history`, `full`)
-  and `wal_list_probes`. `NAMIDB_WAL_TAIL_SEEK=off` restores the 3.6 claim
-  (older manifest versions, then the whole family).
-- **A lagging advisory costs one round trip, not one per version.** The
-  first load of an open reads the pointer after the advisory `current.json`
-  instead of only probing it, and probes the one after it alongside; an
-  advisory one version behind (a claim or flush whose advisory PUT was still
-  owed when the process stopped) resolves in three round trips instead of
-  five, and a longer lag probes sixteen pointers per round trip instead of
-  one. An evicted namespace sends the advisory PUT it still owes.
-  `NAMIDB_POINTER_RESOLVE_LOOKAHEAD=0` restores the 3.6 walk.
+Query correctness. A differential pass of about 400 queries against a
+reference openCypher engine (expressions with nulls, mixed numeric types,
+lists, maps and NaN; predicates on indexed and unindexed properties; pattern
+predicates, subqueries, comprehensions and aggregates) found the wrong
+answers below. All of them are also in 3.6.1. The remaining differences are
+the order of `collect()` without `ORDER BY` (unspecified) and the items listed
+under **Known differences**.
 
-  Measured on a local S3-compatible store behind 25 ms of added latency per
-  request, opening (deferred claim) a flushed namespace whose last eight
-  versions are idle claims, with its advisory one version behind, three
-  opens per size, before (both settings off, the 3.7.0 open path) and
-  after, medians:
+- **Chained comparisons.** `1 <= 2 < 3` returned null and `a < b < c` in a
+  `WHERE` matched nothing (the interactive query IC4 of the LDBC benchmark
+  compared a date this way). A chain of comparisons now means the
+  conjunction of its neighbouring pairs, `a < b AND b < c`, for every mix of
+  `=`, `<>`, `<`, `<=`, `>`, `>=`, with the usual null logic, wherever an
+  expression may appear (`WHERE`, `RETURN`, `CASE`, comprehensions,
+  quantifiers). Each operand is evaluated once: a middle operand that can
+  differ between evaluations (`rand()`, the current time, a subquery or
+  pattern expression) is bound once and compared on both sides. A chain over
+  an indexed property is a range and takes the index route like the
+  written-out conjunction.
+- **Operator precedence.** `IN`, `IS [NOT] NULL`, `STARTS WITH`,
+  `ENDS WITH`, `CONTAINS` and `=~` bind tighter than the comparisons
+  (`1 = 1 IN [true]` is `1 = (1 IN [true])`, false); unary minus binds tighter
+  than `^` (`-2^2` is `4.0`) and `^` is left-associative (`2^3^2` is `64.0`);
+  unary `+` is accepted. `-9223372036854775808` is a valid integer literal.
+- **A pattern predicate whose two ends are bound outside it**
+  (`WHERE NOT (f)-[:KNOWS]-(person)`, as in IC10) failed with HTTP 500
+  `Expand back-reference target ... is not a Node`: the correlated subplan
+  carried only the first node. It now carries every outer variable the
+  pattern or the `EXISTS { … WHERE … }` block reads; a variable read only in
+  the block's `WHERE` used to be silently null there.
+- **Arithmetic.** `%` is the truncated remainder (`-7 % 3` is `-1`).
+  Integer overflow in `+`, `-`, `*`, unary minus, `/` and `abs()` is an
+  error instead of a wrapped value. An integer `%` or `/` by zero is an error;
+  `1 % 0` and `-9223372036854775808 % -1` used to abort the server process.
+  A float divided by integer zero is `±Infinity` or `NaN` like float zero.
+- **Equality and ordering.** Lists and maps compare element by element
+  with null logic (`[1, null] = [1, null]` is null, `[1, 2] = [2, null]` is
+  false); an integer and a float compare exactly (`9007199254740993 =
+  9007199254740992.0` is false); `NaN` compared with a number is false;
+  lists compare lexicographically with `<`, `min()` and `max()`. `ORDER BY`
+  over mixed types follows the openCypher global order (maps, nodes,
+  relationships, lists, paths, temporals, strings, booleans, numbers, null),
+  with `NaN` above every other number.
+- **Smaller value fixes.** `null IN []` is false; `single()` with a null
+  element is null when it cannot decide; `range()` with a null bound and a
+  list slice with a null bound are null; `round(x)` of a negative half
+  rounds up (`round(-2.5)` is `-2.0`); `toInteger('4.7')` is `4`;
+  `toString()` of a float always shows a fraction or an exponent (`1.0`,
+  `1.0E20`, `NaN`, `Infinity`), as does a float concatenated to a string.
+- **New functions.** `startNode`, `endNode`, `lower`, `upper`,
+  `char_length`, `character_length`, `isEmpty`, `btrim`, `toStringList`,
+  `toIntegerList`, `toFloatList`, `toBooleanList`. `startNode(r)` and
+  `endNode(r)` read the node from the graph (a relationship value holds its
+  endpoints' ids); in a `MATCH ... WHERE` whose relationship is bound before
+  the `MATCH` (IC14), the node is read once per input row.
+- **Pattern forms that were refused.** `exists((a)-->(b))`, `EXISTS { … }`,
+  pattern predicates and pattern comprehensions are accepted in any
+  expression position: in `RETURN` and `WITH` items (`not((a)-[:KNOWS]-(b))
+  AS isNew`, as in IC7), inside `CASE`, list comprehensions and quantifiers
+  (`[p IN posts WHERE (p)-[:HAS_TAG]->()<-[:HAS_INTEREST]-(person)]`, as in
+  IC10), and nested in one another (IC14). An aggregate inside a list or
+  comprehension (`[x IN collect(n.v) WHERE x > 0]`, `{c: count(*)}`) is
+  extracted like any other aggregate.
+- **shortestPath without an upper bound.** `shortestPath((a)-[*]-(b))`,
+  `-[*1..]-` and `allShortestPaths((a)-[*0..]-(b))` (IC13, IC14) used to be
+  refused. A lower bound of 0 or 1 now searches breadth-first until the
+  target is reached or the reachable graph is exhausted, each node expanded
+  once, under the query's deadline and memory limit (the bidirectional
+  search now checks both); a lower bound of 2 or more keeps the 64-hop cap
+  of open variable-length patterns. The endpoints may be declared inline
+  (`shortestPath((a:Person {id: 1})-[*]-(b:Person {id: 2}))`) or be new
+  variables: they are matched first, and the answer is one shortest path per
+  pair of endpoints (an endpoint that was not bound before used to be
+  refused).
+- **shortestPath to several targets, and allShortestPaths.** With the path
+  bound (`p = shortestPath(...)`), the breadth-first search from one start
+  node to two or more targets, and every `allShortestPaths`, read the node
+  record of every node it reached, one storage read at a time, to build
+  trails it mostly discarded: IC1 (one person to the 20 persons of a first
+  name, at most 3 hops) timed out at 30 s on a graph of 330,000 nodes, and
+  IC14 with it. The search now keeps node ids and reads the nodes of the
+  paths it returns only.
+- **A pattern that starts at a new unlabelled node and reaches a bound
+  one** (the `OPTIONAL MATCH
+  (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum)` of IC5, with
+  `forum` bound) scanned every node of the graph for each outer row, and was
+  refused with `query_memory_limit` on small graphs. The pattern now starts
+  at the first bound node and walks back to the head with each hop
+  inverted. The matches are the same; rows without `ORDER BY` can come in
+  another order. A labelled head (left to the statistics-based choice of
+  3.6, which covers one hop), a head with inline properties or a `WHERE`
+  pin on its id, a named path, a shortest path and a variable-length hop on
+  the inverted side keep the written order.
+- **An `OR` of equalities anchors.** `WHERE (a.id = x AND b.id = y) OR
+  (a.id = y AND b.id = x)` keeps only rows whose `a.id` is `x` or `y`, but no
+  conjunct said so: the pattern was enumerated in full and filtered at the
+  end (each weight comprehension of IC14 read every comment reply in the
+  graph and did not finish in 30 s). For a property of a variable the
+  `MATCH` introduces that every disjunct of a top-level `OR` pins with an
+  equality, the `MATCH` now adds the implied `a.id IN [x, y]`, which an index
+  lookup anchors on; on that comprehension it took 0.46 s. The `OR` stays and
+  the rows are the same. The values must be literals, parameters, variables,
+  property reads, `id()`, `elementId()`, `startNode()` or `endNode()`.
 
-  | Retained segments | Open before | Open after | WAL listing before | WAL listing after | LIST requests before / after |
-  |---|---|---|---|---|---|
-  | 20,000 | 2.49 s | 0.53 s | 2.15 s | 0.28 s | 21 / 31 |
-  | 100,000 | 10.05 s | 1.40 s | 9.72 s | 1.09 s | 101 / 63 |
-  | 300,000 | 29.54 s | 0.78 s | 29.13 s | 0.54 s | 301 / 63 |
+### Known differences
 
-  Reads were served after 0.20 to 0.27 s before and 0.14 to 0.22 s after
-  (the pointer resolve went from 135 to 171 ms to 72 to 135 ms); the claim
-  is the same two PUTs. Every open replayed nothing and picked the seq a
-  full listing picks.
+- A float `Infinity` or `NaN` is returned as `null` in HTTP JSON responses
+  (Bolt returns the float).
+- `toString()` of a list, `normalize()` and `valueType()` are not supported.
+- `toStringList([null])` is `[null]`.
+- Maps are not ordered by `<` (the comparison is null).
+- `shortestPath` with a lower bound of 2 or more finds no path when the two
+  endpoints are adjacent; the reference engine refuses that form.
 
 ### Upgrade and rollback
 
@@ -256,8 +317,7 @@ is in storage format 2). See **Upgrade and rollback**.
   leave, including one interrupted in the middle of a flush.
 - **Rolling back to 3.6.x** loses only what 3.7.0 adds: flushes build
   serially again and start only at `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest
-  bodies grow again as 3.6 writes them, a cold open of a flushed namespace
-  lists its retained WAL again, and thinning stops (marks already
+  bodies grow again as 3.6 writes them, and thinning stops (marks already
   written are ignored; accelerators already thinned stay absent from old
   restore points, whose copies answer the same and log one
   `edge point accelerator unavailable` warning per missing edge point index
@@ -273,8 +333,6 @@ is in storage format 2). See **Upgrade and rollback**.
   | `NAMIDB_SWEEP_MAX_THIN_DELETES` (`--sweep-max-thin-deletes`) | `50000` | Thinning deletions per pass (also the mark chunk size). |
   | `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES` | on (read on every use) | Merge adjacent proven-empty search ranges; `0` writes the lists as 3.6 did. |
   | `NAMIDB_MANIFEST_STAT_STRING_CAP` | `64` bytes | Prefix kept for per-SST text and binary min/max; `0` keeps whole values. |
-  | `NAMIDB_WAL_TAIL_SEEK` | `auto` | A claim over a manifest that references no WAL segment finds the highest one with one-page probes; `auto` on every store but Azure, local file and HTTP stores and S3 Express directory buckets, `on` on every store, `off` restores the 3.6 claim (older manifest versions, then the whole `wal/` family). |
-  | `NAMIDB_POINTER_RESOLVE_LOOKAHEAD` | on | The first load of an open reads the pointer after the advisory and probes the one after it; `0` restores the 3.6 forward walk. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
