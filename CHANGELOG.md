@@ -255,6 +255,29 @@ is in storage format 2). See **Upgrade and rollback**.
   first pass on, and the short reads were unchanged. One background build
   runs at a time, so a fresh process does not decode several relationship
   types at once.
+- **Correlated pattern checks and subqueries reuse their work within a
+  statement.** A read statement now keeps, per correlated `[NOT] EXISTS`,
+  pattern comprehension and `CALL { WITH … }` subquery, the answer for each
+  distinct value of the variables it imports, and reuses it for every row
+  that repeats them. A pattern check against one bound node (`(p)-[:T]->()<-
+  [:I]-(person)` per post) reads that node's relationships once into a set
+  after 32 checks against it, and pairs the set lacks are answered without a
+  storage read; a `[NOT] EXISTS` over a short chain of single hops ending at
+  a bound node runs for up to 1024 outer rows at once instead of once per
+  row. A list comprehension with a pattern in its body
+  (`[p IN posts WHERE (p)-[:T]->()]`) no longer copies the whole list onto
+  every element. Answers are unchanged: a differential against the per-row
+  paths and against a reference graph database over random graphs with
+  parallel relationships and self-loops found no difference. Nothing is
+  reused across statements or inside write statements; the memo holds at
+  most 64 MiB (`NAMIDB_SUBQUERY_MEMO_BYTES`) and a quarter of the query's
+  remaining memory budget. `NAMIDB_SUBQUERY_MEMO=0`,
+  `NAMIDB_EXPAND_INTO_SET=0` and `NAMIDB_SEMI_APPLY_BATCH=0` restore the
+  per-row paths. With one connection and warm caches, a friend
+  recommendation that counts each friend-of-friend's posts sharing a tag with
+  the person's interests took 75 to 80% less time, and a path weighting that
+  runs two 3-hop pattern comprehensions per relationship of every shortest
+  path 20 to 25% less.
 
 ### Fixed
 
