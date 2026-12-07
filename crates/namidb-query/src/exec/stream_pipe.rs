@@ -651,10 +651,12 @@ pub(crate) async fn try_streamed_topn(
             HashMap::with_capacity(ids.len());
         for chunk in ids.chunks(HYDRATE_CHUNK) {
             crate::exec::limits::check_deadline()?;
-            for (id, view) in chunk
-                .iter()
-                .zip(snapshot.batch_lookup_nodes("", chunk).await?)
-            {
+            // 3.7: a projected binding reads only the properties it keeps.
+            let fetched = match plain_projection {
+                Some(keep) => snapshot.batch_lookup_nodes_projected(chunk, keep).await?,
+                None => snapshot.batch_lookup_nodes("", chunk).await?,
+            };
+            for (id, view) in chunk.iter().zip(fetched) {
                 // Proven by the expansion; a disagreement takes the plain path.
                 let Some(view) = view else {
                     return Ok(None);

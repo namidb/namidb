@@ -281,7 +281,10 @@ pub(crate) async fn try_late_page(
             traversal_work::record_page_key_reads(ids.len());
             for chunk in ids.chunks(KEY_READ_CHUNK) {
                 crate::exec::limits::check_deadline()?;
-                let views = snapshot.batch_lookup_nodes("", chunk).await?;
+                // 3.7: only the sort and filter keys are read.
+                let views = snapshot
+                    .batch_lookup_nodes_projected(chunk, &shape.key_properties)
+                    .await?;
                 for (id, view) in chunk.iter().zip(views) {
                     // Proven to exist by the expansion; a disagreement falls
                     // back to the plain path.
@@ -329,10 +332,12 @@ pub(crate) async fn try_late_page(
     let mut views: HashMap<NodeId, namidb_storage::NodeView> = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(KEY_READ_CHUNK) {
         crate::exec::limits::check_deadline()?;
-        for (id, view) in chunk
-            .iter()
-            .zip(snapshot.batch_lookup_nodes("", chunk).await?)
-        {
+        // 3.7: a projected binding reads only the properties it keeps.
+        let fetched = match keep {
+            Some(keep) => snapshot.batch_lookup_nodes_projected(chunk, keep).await?,
+            None => snapshot.batch_lookup_nodes("", chunk).await?,
+        };
+        for (id, view) in chunk.iter().zip(fetched) {
             let Some(view) = view else {
                 return Ok(None);
             };

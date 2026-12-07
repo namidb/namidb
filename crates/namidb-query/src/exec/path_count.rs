@@ -238,7 +238,8 @@ async fn keep_members(
     let ids: Vec<NodeId> = raw.keys().copied().collect();
     let ids_bytes = ids.capacity().saturating_mul(std::mem::size_of::<NodeId>());
     meter.add(ids_bytes)?;
-    let proven = prepare_expand_targets(snapshot, &node.labels, &ids, true, false, false).await?;
+    let proven =
+        prepare_expand_targets(snapshot, &node.labels, &ids, true, false, false, None).await?;
     drop(ids);
     meter.release(ids_bytes);
     // Whatever the proof read is dropped; its membership map is charged

@@ -3247,6 +3247,17 @@ pub(crate) async fn execute_expand_projected_into(
     let mut rows = rows;
     // Endpoints of the current seed window, resolved once for all of its
     // seeds; see `window_expand_targets`.
+    // 3.7: the properties the consumer keeps of each endpoint, when the hop
+    // binds the endpoint itself (one hop, no path, not a back-reference):
+    // the endpoint reads then decode only those (`prepare_expand_targets`).
+    let endpoint_projection = projection.filter(|_| {
+        max == 1
+            && min == 1
+            && !back_reference
+            && path_binding.is_none()
+            && shortest == crate::plan::ShortestMode::None
+            && !skip_target_materialize
+    });
     let mut window_targets: Option<WindowTargets> = None;
     // 3.6 c-plan: once the hop has resolved a large share of its target
     // label batch by batch, read the label's projected columns once and
@@ -3337,6 +3348,7 @@ pub(crate) async fn execute_expand_projected_into(
                         target_labels,
                         skip_target_materialize,
                         cap.is_some().then_some(capped_target_budget),
+                        endpoint_projection,
                     )
                     .await?;
                     if let (Some(plan), Some(window)) = (scan_plan.as_mut(), targets.as_ref()) {
@@ -3789,6 +3801,7 @@ pub(crate) async fn execute_expand_projected_into(
                                     skip_target_materialize,
                                     true,
                                     max > 1,
+                                    endpoint_projection,
                                 )
                                 .await?;
                                 if let Some(plan) = scan_plan.as_mut() {
@@ -4608,6 +4621,7 @@ async fn execute_expand_level_window(
                             skip_target_materialize,
                             true,
                             true,
+                            None,
                         )
                         .await?
                     };
@@ -5000,7 +5014,8 @@ async fn bidirectional_first_path(
                 }
             }
         } else if !interior.is_empty() {
-            match prepare_expand_targets(snapshot, &[], &interior, true, false, false).await? {
+            match prepare_expand_targets(snapshot, &[], &interior, true, false, false, None).await?
+            {
                 ExpandTargets::Membership(live) => {
                     newly_dead.extend(
                         interior
@@ -5670,7 +5685,9 @@ async fn execute_expand_shortest_grouped(
                         .filter(|id| matches!(node_cache.get(id), Some(RuntimeValue::Null))),
                 );
             } else if !interior.is_empty() {
-                match prepare_expand_targets(snapshot, &[], &interior, true, false, false).await? {
+                match prepare_expand_targets(snapshot, &[], &interior, true, false, false, None)
+                    .await?
+                {
                     ExpandTargets::Membership(live) => newly_dead.extend(
                         interior
                             .iter()
@@ -14932,6 +14949,7 @@ async fn window_expand_targets(
     target_labels: &[String],
     skip_target_materialize: bool,
     target_budget: Option<usize>,
+    endpoint_projection: Option<&BTreeSet<String>>,
 ) -> Result<(Option<WindowTargets>, Option<usize>), ExecError> {
     let sub_windows =
         crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
@@ -15025,6 +15043,7 @@ async fn window_expand_targets(
             skip_target_materialize,
             true,
             false,
+            endpoint_projection,
         )
         .await?;
         if sub_windows {
@@ -15557,6 +15576,7 @@ fn expand_target_view_budget() -> usize {
         .unwrap_or(250_000)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_expand_targets(
     snapshot: &Snapshot<'_>,
     target_labels: &[String],
@@ -15564,6 +15584,7 @@ pub(crate) async fn prepare_expand_targets(
     skip_target_materialize: bool,
     views_usable: bool,
     multi_hop: bool,
+    endpoint_projection: Option<&BTreeSet<String>>,
 ) -> Result<ExpandTargets, ExecError> {
     if unique_targets.is_empty() {
         return Ok(if skip_target_materialize {
@@ -15632,6 +15653,39 @@ pub(crate) async fn prepare_expand_targets(
         return Ok(ExpandTargets::Membership(
             unique_targets.iter().copied().zip(matches).collect(),
         ));
+    }
+
+    // 3.7: a single hop whose consumer keeps only some of the endpoint's
+    // properties reads just those (`Snapshot::batch_lookup_nodes_projected`):
+    // the views it returns carry every label, so they decide the target
+    // labels here, and an endpoint they do not return is absent. Neither the
+    // node caches nor the label sidecar are consulted; nothing is decoded
+    // beyond the kept properties. `NAMIDB_PROJECTED_NODE_READS=0` restores
+    // the path below.
+    if let Some(keep) = endpoint_projection {
+        if !multi_hop
+            && views_usable
+            && unique_targets.len() <= expand_target_view_budget()
+            && namidb_storage::read::projected_node_reads_enabled()
+        {
+            crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
+            let fetched = snapshot
+                .batch_lookup_nodes_projected(unique_targets, keep)
+                .await?;
+            let mut views = HashMap::with_capacity(unique_targets.len());
+            let mut rejected = std::collections::HashSet::new();
+            for (id, view) in unique_targets.iter().copied().zip(fetched) {
+                match view {
+                    Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
+                        views.insert(id, view);
+                    }
+                    _ => {
+                        rejected.insert(id);
+                    }
+                }
+            }
+            return Ok(ExpandTargets::Views(views, rejected));
+        }
     }
 
     // `batch_lookup_nodes` sweeps by id across every node descriptor, but it
@@ -19693,6 +19747,7 @@ async fn execute_expand_factor(
                 skip_target_materialize,
                 true,
                 max > 1,
+                None,
             )
             .await?;
             for ((cur_parent, tail, rels), neighbours) in step_neighbours {
