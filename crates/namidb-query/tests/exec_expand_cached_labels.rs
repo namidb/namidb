@@ -41,6 +41,10 @@ fn names(rows: &[namidb_query::Row]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_warm_hop_takes_endpoint_labels_from_cached_views() {
+    // This counts the label-sidecar probes of the whole-read path; the
+    // projected endpoint reads (3.7) consult neither the sidecar nor the
+    // caches, so they are switched off here.
+    namidb_storage::read::set_projected_node_reads_for_tests(Some(false));
     let node_cache = Arc::new(NodeViewCache::new(256 << 20));
     let sst_cache = SstCache::new(256 * 1024 * 1024);
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

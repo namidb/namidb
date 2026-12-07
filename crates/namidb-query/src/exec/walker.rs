@@ -15656,7 +15656,7 @@ pub(crate) async fn prepare_expand_targets(
     }
 
     // 3.7: a single hop whose consumer keeps only some of the endpoint's
-    // properties reads just those (`Snapshot::batch_lookup_nodes_projected`):
+    // properties reads just those (`Snapshot::try_batch_lookup_nodes_projected`):
     // the views it returns carry every label, so they decide the target
     // labels here, and an endpoint they do not return is absent. Neither the
     // node caches nor the label sidecar are consulted; nothing is decoded
@@ -15668,23 +15668,27 @@ pub(crate) async fn prepare_expand_targets(
             && unique_targets.len() <= expand_target_view_budget()
             && namidb_storage::read::projected_node_reads_enabled()
         {
-            crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
-            let fetched = snapshot
-                .batch_lookup_nodes_projected(unique_targets, keep)
-                .await?;
-            let mut views = HashMap::with_capacity(unique_targets.len());
-            let mut rejected = std::collections::HashSet::new();
-            for (id, view) in unique_targets.iter().copied().zip(fetched) {
-                match view {
-                    Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
-                        views.insert(id, view);
-                    }
-                    _ => {
-                        rejected.insert(id);
+            // `None`: the route would read whole records; the path below
+            // does that better (label proof first, cached views).
+            if let Some(fetched) = snapshot
+                .try_batch_lookup_nodes_projected(unique_targets, keep)
+                .await?
+            {
+                crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
+                let mut views = HashMap::with_capacity(unique_targets.len());
+                let mut rejected = std::collections::HashSet::new();
+                for (id, view) in unique_targets.iter().copied().zip(fetched) {
+                    match view {
+                        Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
+                            views.insert(id, view);
+                        }
+                        _ => {
+                            rejected.insert(id);
+                        }
                     }
                 }
+                return Ok(ExpandTargets::Views(views, rejected));
             }
-            return Ok(ExpandTargets::Views(views, rejected));
         }
     }
 

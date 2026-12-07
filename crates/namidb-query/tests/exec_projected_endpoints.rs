@@ -198,7 +198,7 @@ async fn graph(seed: u64, people: usize, msgs: usize) -> Graph {
     }
     w.commit_batch().await.unwrap();
     // Declared columns on even seeds, schemaless properties on odd ones.
-    w.flush(if seed % 2 == 0 {
+    w.flush(if seed.is_multiple_of(2) {
         schema()
     } else {
         Schema::empty()
@@ -217,7 +217,7 @@ async fn graph(seed: u64, people: usize, msgs: usize) -> Graph {
         }
     }
     w.commit_batch().await.unwrap();
-    w.flush(if seed % 2 == 0 {
+    w.flush(if seed.is_multiple_of(2) {
         schema()
     } else {
         Schema::empty()
