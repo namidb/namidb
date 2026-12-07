@@ -5026,7 +5026,8 @@ impl<'mt> Snapshot<'mt> {
             if let Some(cached) = shared.get(&cache_key) {
                 namidb_core::profile::record("Snapshot::lookup_node.l2_hit", 0);
                 // Promote into L1 so subsequent intra-snap calls skip L2.
-                self.node_cache.insert_without_eviction(cache_key.clone(), cached.clone());
+                self.node_cache
+                    .insert_without_eviction(cache_key.clone(), cached.clone());
                 return Ok(cached);
             }
         }
@@ -5042,7 +5043,8 @@ impl<'mt> Snapshot<'mt> {
             .await?
             .filter(|v| label.is_empty() || v.labels.contains(label));
         // Insert into L1.
-        self.node_cache.insert_without_eviction(cache_key.clone(), result.clone());
+        self.node_cache
+            .insert_without_eviction(cache_key.clone(), result.clone());
         // Insert into L2 if attached.
         if let Some(shared) = &self.shared_node_cache {
             shared.insert(cache_key, result.clone());
@@ -5068,7 +5070,8 @@ impl<'mt> Snapshot<'mt> {
         }
         if let Some(shared) = &self.shared_node_cache {
             if let Some(cached) = shared.get(&cache_key) {
-                self.node_cache.insert_without_eviction(cache_key.clone(), cached.clone());
+                self.node_cache
+                    .insert_without_eviction(cache_key.clone(), cached.clone());
                 return Ok(cached);
             }
         }
@@ -5078,7 +5081,8 @@ impl<'mt> Snapshot<'mt> {
             .pop()
             .flatten()
             .filter(|v| label.is_empty() || v.labels.contains(label));
-        self.node_cache.insert_without_eviction(cache_key.clone(), result.clone());
+        self.node_cache
+            .insert_without_eviction(cache_key.clone(), result.clone());
         if let Some(shared) = &self.shared_node_cache {
             shared.insert(cache_key, result.clone());
         }
@@ -6435,7 +6439,8 @@ impl<'mt> Snapshot<'mt> {
             }
             let id = NodeId::from_uuid(Uuid::from_bytes(*id_bytes));
             let cache_key = self.node_cache_key(label, id);
-            self.node_cache.insert_without_eviction(cache_key.clone(), view.clone());
+            self.node_cache
+                .insert_without_eviction(cache_key.clone(), view.clone());
             if let Some(ref shared) = shared {
                 shared.insert(cache_key, view);
             }

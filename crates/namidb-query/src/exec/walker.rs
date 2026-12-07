@@ -15029,7 +15029,10 @@ pub(crate) async fn prepare_expand_targets(
         {
             match cached {
                 Some(Some(view)) => {
-                    if target_labels.iter().all(|label| view.labels.contains(label)) {
+                    if target_labels
+                        .iter()
+                        .all(|label| view.labels.contains(label))
+                    {
                         known.insert(id, view);
                     } else {
                         rejected.insert(id);

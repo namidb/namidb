@@ -122,10 +122,9 @@ async fn a_warm_hop_takes_endpoint_labels_from_cached_views() {
         .unwrap();
     assert_eq!(names(&rows_again), names(&rows));
     // And a hop over both labels at once sees each endpoint once.
-    let any = lower(
-        &parse("MATCH (h:Person {name: 'hub'})-[:KNOWS]->(t) RETURN t.name AS n").unwrap(),
-    )
-    .unwrap();
+    let any =
+        lower(&parse("MATCH (h:Person {name: 'hub'})-[:KNOWS]->(t) RETURN t.name AS n").unwrap())
+            .unwrap();
     let all = execute(&any, &writer.snapshot(), &Params::new())
         .await
         .unwrap();

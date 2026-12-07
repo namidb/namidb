@@ -282,7 +282,10 @@ async fn all_shortest_paths_read_only_the_nodes_of_their_paths() {
     let row = &rows[0].bindings;
     let n = (WIDTH as i64).pow(LAYERS as u32 - 2);
     assert_eq!(row["n"], namidb_query::RuntimeValue::Integer(n), "{query}");
-    assert_eq!(row["l"], namidb_query::RuntimeValue::Integer(LAYERS as i64 - 1));
+    assert_eq!(
+        row["l"],
+        namidb_query::RuntimeValue::Integer(LAYERS as i64 - 1)
+    );
     assert_eq!(row["s"], namidb_query::RuntimeValue::Integer(LAYERS as i64));
     assert!(reads < 400, "{query}: {reads} store reads");
 }

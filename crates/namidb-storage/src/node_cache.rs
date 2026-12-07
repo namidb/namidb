@@ -653,9 +653,7 @@ mod tests {
         assert_eq!(c.entries(), 2);
         assert_eq!(c.evictions(), 0);
         assert!(c.get(&one).is_some(), "the first entry stays");
-        assert!(c
-            .get(&NodeCacheKey::new(NS, 1, "Person", nid(3)))
-            .is_none());
+        assert!(c.get(&NodeCacheKey::new(NS, 1, "Person", nid(3))).is_none());
         // Replacing an entry that is already there still works when full.
         c.insert_without_eviction(one.clone(), None);
         assert!(matches!(c.get(&one), Some(None)));
