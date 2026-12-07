@@ -580,6 +580,12 @@ impl<'src> Lexer<'src> {
                     SourceSpan::new(start, self.pos),
                 )
             })
+        } else if text == "9223372036854775808" {
+            // 2^63 is only valid negated (`-9223372036854775808`, the
+            // smallest integer). It lexes to `i64::MIN`, a value no other
+            // literal produces; the parser accepts it right after a unary
+            // minus and rejects it anywhere else.
+            Ok(Token::Integer(i64::MIN))
         } else {
             text.parse::<i64>().map(Token::Integer).map_err(|_| {
                 ParseError::new(

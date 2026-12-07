@@ -156,6 +156,12 @@ fn shapes() -> Vec<(&'static str, &'static str)> {
             "t.IDX > 2990 AND t.tag IS NOT NULL",
         ),
         ("ORed with another property", "t.IDX > 2995 OR t.tag = 'r1'"),
+        // Chained comparisons (openCypher): `a < x < b` is `a < x AND x < b`
+        // and takes the same index route as the written-out band.
+        ("a chained band", "10 < t.IDX < 25"),
+        ("a chained inclusive band", "20 <= t.IDX <= 20"),
+        ("a chained band, descending", "25 > t.IDX >= 10.5"),
+        ("a chained tail", "2990 < t.IDX <= 1000000"),
     ]
 }
 
@@ -184,9 +190,16 @@ async fn numeric_ranges_agree_with_the_scan_and_use_the_index() {
             "\n{name}: the indexed range disagreed with its unindexed twin.\n  \
              {indexed}\n    -> {got:?}\n  {unindexed}\n    -> {expected:?}\n"
         );
-        if after.property_native > before.property_native {
+        let took_index = after.property_native > before.property_native;
+        if took_index {
             served += 1;
         }
+        // A chained band is the written-out conjunction, and each of these
+        // is narrow: it must take the index like its spelled-out twin.
+        assert!(
+            !name.starts_with("a chained") || took_index,
+            "{name}: the chained range `{indexed}` did not take the index route"
+        );
     }
 
     // Agreement is trivial if every shape declined. Most of these are narrow
