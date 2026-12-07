@@ -999,6 +999,14 @@ impl MemoryGovernor {
     }
 
     async fn reclaim_off_worker(self: &Arc<Self>, initial: usize) -> usize {
+        // 3.7: without a ceiling there is nothing to reclaim for
+        // (`reclaim_if_needed` returns at once). Every read admission used
+        // to queue that no-op on the blocking pool anyway (a zero reclaim
+        // threshold is always "reached"), and the admissions that found it
+        // queued waited for it and sampled procfs a second time.
+        if self.max_bytes == 0 {
+            return initial;
+        }
         let Some(permit) = self.try_schedule_reclaim(initial) else {
             // At the hard ceiling, do not reject from a sample taken while
             // the one useful reclaim is still in flight. Subscribe before the
@@ -2114,6 +2122,13 @@ mod tests {
         }
         assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 3);
 
+        // The process sampler of a governor without a ceiling: the second
+        // admission within the window reuses the first one's sample.
+        let real = MemoryGovernor::new(0).with_sample_reuse(reuse);
+        if real.observe_admission_resident().is_some() {
+            assert!(real.recent_admission_sample().is_some());
+        }
+
         // No reuse window (a test sampler's default): every admission samples.
         REUSE_VALUE.store(100, Ordering::SeqCst);
         let every = MemoryGovernor::new(1000).with_resident_sampler(counted);
@@ -2122,5 +2137,25 @@ mod tests {
             every.observe_admission_resident();
         }
         assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 3);
+    }
+
+    /// 3.7: a governor without a ceiling neither queues a reclaim pass nor
+    /// waits for one another admission queued.
+    #[tokio::test]
+    async fn admissions_without_a_ceiling_never_wait_for_a_reclaim() {
+        let governor = Arc::new(MemoryGovernor::new(0));
+        governor
+            .reclaim_job_scheduled
+            .store(true, Ordering::Release);
+        let resident = tokio::time::timeout(Duration::from_secs(5), governor.reclaim_off_worker(7))
+            .await
+            .expect("an admission without a ceiling waited for a reclaim pass");
+        assert_eq!(resident, 7);
+        governor
+            .reclaim_job_scheduled
+            .store(false, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        governor.await_query_headroom(deadline).await.unwrap();
+        assert!(!governor.reclaim_job_scheduled.load(Ordering::Acquire));
     }
 }
