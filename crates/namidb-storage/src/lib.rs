@@ -109,8 +109,9 @@ pub mod search_build;
 pub mod search_build_split;
 
 pub use adjacency::{
-    adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,
-    AdjacencyCache, AdjacencyKey, EdgeAdjacency, EdgeSlice, DEFAULT_ADJACENCY_BUDGET_MIB,
+    adjacency_budget_bytes, adjacency_enabled, adjacency_mode, build_adjacency,
+    shared_adjacency_cache, AdjacencyCache, AdjacencyKey, AdjacencyMode, AdjacencySource,
+    EdgeAdjacency, EdgeSlice, DEFAULT_ADJACENCY_BUDGET_MIB,
 };
 pub use backup::{
     copy_namespace_snapshot, copy_namespace_snapshot_resumable, delete_namespace_objects,

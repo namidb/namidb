@@ -62,9 +62,13 @@ impl CacheCapacities {
     fn requested_from_env(max_bytes: usize) -> Self {
         let sst_enabled = env_enabled("NAMIDB_SST_CACHE");
         let node_enabled = env_enabled("NAMIDB_NODE_CACHE");
-        // A complete CSR is O(edge_count) resident state. Unlike the small,
-        // bounded SST/node caches it is an explicit latency-for-memory opt-in.
-        let adjacency_enabled = env_opt_in("NAMIDB_ADJACENCY");
+        // The CSR tier is on by default (3.7) and `NAMIDB_ADJACENCY=0` turns
+        // it off. A CSR is O(edge count) per edge type, so without an explicit
+        // `NAMIDB_ADJACENCY_BUDGET_MIB` it asks for the larger of the legacy
+        // default and a quarter of the process maximum; the proportional
+        // split below still keeps every tier inside that maximum, and a CSR
+        // that does not fit is simply served from the paged SST path.
+        let adjacency_enabled = crate::adjacency::adjacency_enabled();
 
         let sst = |name, default_mib| {
             if sst_enabled {
@@ -131,7 +135,14 @@ impl CacheCapacities {
                 0
             },
             adjacency_bytes: if adjacency_enabled {
-                legacy_budget_bytes("NAMIDB_ADJACENCY_BUDGET_MIB", DEFAULT_ADJACENCY_BUDGET_MIB)
+                if std::env::var_os("NAMIDB_ADJACENCY_BUDGET_MIB").is_some() {
+                    legacy_budget_bytes(
+                        "NAMIDB_ADJACENCY_BUDGET_MIB",
+                        DEFAULT_ADJACENCY_BUDGET_MIB,
+                    )
+                } else {
+                    (DEFAULT_ADJACENCY_BUDGET_MIB * 1024 * 1024).max(max_bytes / 4)
+                }
             } else {
                 0
             },
@@ -477,12 +488,12 @@ pub fn shared_cache_capacities() -> CacheCapacities {
             "resolved process-wide cache capacities"
         );
         // adjacency_cache_bytes=0 reads like a budget-split bug in the field
-        // (fourth field report, item 62); it is the opt-in tier's request.
+        // (fourth field report, item 62); say why.
         if capacities.adjacency_capacity_bytes() == 0 {
             tracing::info!(
-                "adjacency (CSR) cache disabled: it is opt-in by object-native \
-                 design; set NAMIDB_ADJACENCY=1 to enable and the split will \
-                 assign it a proportional share"
+                "adjacency (CSR) cache disabled: NAMIDB_ADJACENCY turns it off \
+                 or the cache maximum is 0; graph expansions read the paged \
+                 edge SST path"
             );
         }
         capacities
@@ -526,15 +537,6 @@ fn env_enabled(name: &str) -> bool {
     std::env::var(name)
         .map(|value| value != "0")
         .unwrap_or(true)
-}
-
-fn env_opt_in(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 #[cfg(test)]

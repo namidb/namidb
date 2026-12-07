@@ -7,7 +7,7 @@
 //!
 //! ## Shape
 //!
-//! For each `(manifest_version, edge_type, direction)` triple, an
+//! For each `(edge SST set, edge_type, direction)` triple, an
 //! [`EdgeAdjacency`] holds five parallel arrays — a slim CSR mirror of the
 //! on-disk format ([`crate::sst::edges`]):
 //!
@@ -17,22 +17,41 @@
 //! - `lsns`: per-edge LSN.
 //! - `tombstones`: per-edge bit; true ⇒ this edge has been deleted at `lsn`.
 //!
-//! The [`AdjacencyCache`] is an `Arc`-shared, bounded-budget process-wide
-//! cache. Snapshots that share a `manifest_version` see the same
-//! `Arc<EdgeAdjacency>` and pay the build cost exactly once across queries.
+//! ## Keyed by the immutable SST set (3.7)
+//!
+//! A CSR is a pure function of the edge SSTs of one `(edge type, direction)`:
+//! SST objects are immutable and their paths unique. The cache key is
+//! therefore the namespace plus the sorted list of those SST paths
+//! ([`AdjacencyKey::for_sst_set`]), not the manifest version. A commit that
+//! leaves the edge SSTs of a type alone (every WAL group commit, a node-only
+//! flush, an index build) keeps serving the same CSR; only a flush or a
+//! compaction of that edge type makes a new one. Memtable edges and
+//! tombstones are never in the CSR: readers overlay them at read time with
+//! the same last-LSN-wins rule as the SST path.
+//!
+//! When the new SST set is a superset of a cached one (a flush added SSTs),
+//! the build merges the cached CSR with the rows of the added SSTs only
+//! instead of decoding every SST again.
+//!
+//! ## Build off the request path
+//!
+//! On the default route a missing CSR is built by a background task once
+//! the `(edge type, direction)` shows repeated demand; the request that
+//! misses, and every request until the build lands, reads the paged SST path,
+//! which returns the same topology. Explicit callers
+//! (`Snapshot::out_edges_via_csr`) and `NAMIDB_ADJACENCY=1` build inline.
 //!
 //! ## Slim, not fat
 //!
-//! v0 stores topology only. `EdgeView.properties` for SST-sourced edges
+//! The CSR stores topology only. `EdgeView.properties` for SST-sourced edges
 //! comes back as an empty map. Memtable-sourced edges keep their full
-//! property maps (decoded from the upsert payload, like today). The
-//! routing decision lives behind the `NAMIDB_ADJACENCY` env var so the
-//! path remains usable for tests that need full edge properties.
-//! Plan-aware routing will eliminate the caveat by inspecting
-//! whether the query accesses `r.*` and falling back to the SST path
-//! per call site when it does.
+//! property maps (decoded from the upsert payload, like today). On the
+//! default route only the topology reads (`edge_lookup_topology`,
+//! `sorted_partners`) use the CSR; `out_edges` / `in_edges`, which return
+//! edge properties, stay on the SST path unless `NAMIDB_ADJACENCY=1` forces
+//! the slim route for them too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -49,23 +68,40 @@ use crate::sst::edges::reader::EdgeSstReader;
 use crate::sst::edges::EdgeDirection;
 
 /// Default budget for an [`AdjacencyCache`]: 512 MiB. Override via
-/// `NAMIDB_ADJACENCY_BUDGET_MIB`.
+/// `NAMIDB_ADJACENCY_BUDGET_MIB`. Without the override the request is the
+/// larger of this and a quarter of `NAMIDB_CACHE_MAX_BYTES` (see
+/// [`crate::cache_budget`]), scaled like every other tier.
 pub const DEFAULT_ADJACENCY_BUDGET_MIB: usize = 512;
 
-/// Read the opt-in `NAMIDB_ADJACENCY` switch.
-///
-/// The range-readable SST path is the production default: a complete CSR for
-/// every `(edge type, direction)` is `O(edge_count)` resident state and
-/// defeats the object-native memory contract. Operators may still trade RAM
-/// for the lowest warm traversal latency with `1`, `true`, `yes`, or `on`.
-/// Missing and unrecognised values fail closed to the bounded paged path.
+/// How the `NAMIDB_ADJACENCY` switch routes edge reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdjacencyMode {
+    /// `0`, `false`, `no`, `off`, or an unrecognised value: every read stays
+    /// on the paged SST path and no CSR is built.
+    Off,
+    /// Unset (the default): topology reads use a CSR when one is resident,
+    /// and a missing CSR is built in the background on demand.
+    Default,
+    /// `1`, `true`, `yes`, `on`: every edge read, `out_edges` / `in_edges`
+    /// included, resolves through the CSR and a missing one is built inline.
+    Forced,
+}
+
+/// Read the `NAMIDB_ADJACENCY` switch. See [`AdjacencyMode`].
+pub fn adjacency_mode() -> AdjacencyMode {
+    match std::env::var("NAMIDB_ADJACENCY") {
+        Err(_) => AdjacencyMode::Default,
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => AdjacencyMode::Forced,
+            _ => AdjacencyMode::Off,
+        },
+    }
+}
+
+/// Whether topology reads may use the CSR (default on; `NAMIDB_ADJACENCY=0`
+/// turns it off).
 pub fn adjacency_enabled() -> bool {
-    std::env::var("NAMIDB_ADJACENCY").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    adjacency_mode() != AdjacencyMode::Off
 }
 
 /// Read `NAMIDB_ADJACENCY_BUDGET_MIB` or fall back to [`DEFAULT_ADJACENCY_BUDGET_MIB`].
@@ -74,16 +110,13 @@ pub fn adjacency_budget_bytes() -> usize {
 }
 
 /// Process-wide shared [`AdjacencyCache`]: one instance for every
-/// [`crate::WriterSession`] the process opens. Its legacy
-/// `NAMIDB_ADJACENCY_BUDGET_MIB` ceiling is scaled under the process-wide
-/// `NAMIDB_CACHE_MAX_BYTES` maximum.
+/// [`crate::WriterSession`] the process opens. Its ceiling is a share of the
+/// process-wide `NAMIDB_CACHE_MAX_BYTES` maximum.
 /// Sharing is only sound because [`AdjacencyKey`] embeds the namespace
-/// prefix — the bare `(manifest_version, edge_type, direction)` triple
-/// collides across tenants (per-namespace manifest versions both start
-/// at 1) and would serve one tenant's CSR to another.
+/// prefix — two tenants can hold SSTs under the same relative path.
 ///
 /// The enable flag and budget are read once, on first use. Returns `None`
-/// when adjacency is not explicitly enabled or
+/// when `NAMIDB_ADJACENCY` turns adjacency off or
 /// `NAMIDB_CACHE_MAX_BYTES=0` at first use.
 /// Callers needing a private
 /// instance inject one via
@@ -118,11 +151,13 @@ impl<'a> EdgeSlice<'a> {
 }
 
 /// In-RAM CSR slim adjacency for a single
-/// `(manifest_version, edge_type, direction)` triple.
+/// `(edge SST set, edge_type, direction)` triple.
 #[derive(Debug)]
 pub struct EdgeAdjacency {
     pub edge_type: String,
     pub direction: EdgeDirection,
+    /// Manifest version of the snapshot that built it. Diagnostics and the
+    /// supersede rule only: the cache key is the SST set.
     pub manifest_version: u64,
     keys: Vec<NodeId>,
     offsets: Vec<u32>,
@@ -170,6 +205,22 @@ impl EdgeAdjacency {
         })
     }
 
+    /// Every `(key, partner, lsn, tombstone)` row in `(key, partner)` order.
+    fn rows(&self) -> impl Iterator<Item = ([u8; 16], [u8; 16], u64, bool)> + '_ {
+        self.keys.iter().enumerate().flat_map(move |(idx, key)| {
+            let lo = self.offsets[idx] as usize;
+            let hi = self.offsets[idx + 1] as usize;
+            (lo..hi).map(move |i| {
+                (
+                    *key.as_bytes(),
+                    *self.partners[i].as_bytes(),
+                    self.lsns[i],
+                    self.tombstones[i],
+                )
+            })
+        })
+    }
+
     /// Approximate memory footprint used by [`AdjacencyCache`] for budget
     /// accounting. Counts the buffer-backing storage of each Vec plus a
     /// small overhead allowance.
@@ -187,10 +238,21 @@ impl EdgeAdjacency {
     }
 }
 
+/// Identity of the data one CSR was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AdjacencySource {
+    /// The sorted relative paths of the edge SSTs of one
+    /// `(edge type, direction)`. SST objects are immutable and their paths
+    /// unique, so equal lists mean equal contents.
+    SstSet(Arc<[String]>),
+    /// A caller-chosen generation label (tests, private caches).
+    Generation(u64),
+}
+
 /// Hash key for the adjacency cache. Must mirror exactly the tuple that
-/// uniquely identifies one CSR — collisions across different
-/// `manifest_version`s (or, now that the cache is shared process-wide,
-/// across namespaces) would surface stale or foreign data.
+/// uniquely identifies one CSR — collisions across different SST sets (or,
+/// now that the cache is shared process-wide, across namespaces) would
+/// surface stale or foreign data.
 ///
 /// `namespace` is the object-store namespace prefix (`<root>/<ns>`, no
 /// trailing slash — [`crate::paths::NamespacePaths::namespace_prefix`]);
@@ -198,33 +260,96 @@ impl EdgeAdjacency {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AdjacencyKey {
     pub namespace: Arc<str>,
-    pub manifest_version: u64,
+    pub source: AdjacencySource,
     pub edge_type: String,
     pub direction: EdgeDirection,
 }
 
 impl AdjacencyKey {
+    /// Key labelled by a caller-chosen generation.
     pub fn new(
         namespace: impl Into<Arc<str>>,
-        manifest_version: u64,
+        generation: u64,
         edge_type: impl Into<String>,
         direction: EdgeDirection,
     ) -> Self {
         Self {
             namespace: namespace.into(),
-            manifest_version,
+            source: AdjacencySource::Generation(generation),
             edge_type: edge_type.into(),
             direction,
         }
+    }
+
+    /// Key of the CSR built from exactly the edge SSTs `paths` (any order).
+    pub fn for_sst_set(
+        namespace: impl Into<Arc<str>>,
+        mut paths: Vec<String>,
+        edge_type: impl Into<String>,
+        direction: EdgeDirection,
+    ) -> Self {
+        paths.sort_unstable();
+        paths.dedup();
+        Self {
+            namespace: namespace.into(),
+            source: AdjacencySource::SstSet(paths.into()),
+            edge_type: edge_type.into(),
+            direction,
+        }
+    }
+
+    /// The key a snapshot whose manifest is `manifest` resolves for
+    /// `(edge_type, direction)`.
+    pub fn for_manifest(
+        namespace: Arc<str>,
+        manifest: &LoadedManifest,
+        edge_type: &str,
+        direction: EdgeDirection,
+    ) -> Self {
+        let paths = manifest
+            .index
+            .scope_descriptors(sst_kind(direction), edge_type)
+            .iter()
+            .map(|idx| manifest.manifest.ssts[*idx].path.clone())
+            .collect();
+        Self::for_sst_set(namespace, paths, edge_type, direction)
+    }
+
+    fn sst_set(&self) -> Option<&[String]> {
+        match &self.source {
+            AdjacencySource::SstSet(paths) => Some(paths),
+            AdjacencySource::Generation(_) => None,
+        }
+    }
+
+    fn same_scope(&self, other: &Self) -> bool {
+        self.direction == other.direction
+            && self.edge_type == other.edge_type
+            && self.namespace == other.namespace
+    }
+}
+
+fn sst_kind(direction: EdgeDirection) -> SstKind {
+    match direction {
+        EdgeDirection::Forward => SstKind::EdgesFwd,
+        EdgeDirection::Inverse => SstKind::EdgesInv,
     }
 }
 
 fn adjacency_entry_weight(key: &AdjacencyKey, adjacency: &EdgeAdjacency) -> usize {
     const MAP_ENTRY_OVERHEAD_BYTES: usize = 192;
+    let source_bytes = key.sst_set().map_or(0, |paths| {
+        paths.iter().fold(0usize, |total, path| {
+            total
+                .saturating_add(path.capacity())
+                .saturating_add(std::mem::size_of::<String>())
+        })
+    });
     adjacency
         .approx_bytes()
         .saturating_add(std::mem::size_of::<AdjacencyKey>())
         .saturating_add(key.edge_type.capacity())
+        .saturating_add(source_bytes)
         // Arc clones normally share this buffer, but charging it once per
         // entry bounds churn across distinct, arbitrarily long namespaces.
         .saturating_add(key.namespace.len())
@@ -240,29 +365,59 @@ struct CacheStats {
     hits: AtomicU64,
     misses: AtomicU64,
     builds: AtomicU64,
+    incremental_builds: AtomicU64,
+    background_builds: AtomicU64,
     evictions: AtomicU64,
 }
+
+/// Distinct snapshots that must miss one key before the default route
+/// starts a background build for it (see [`AdjacencyCache::note_demand`]).
+pub const ADJACENCY_BUILD_DEMAND_SNAPSHOTS: u32 = 4;
+
+/// Paged lookups one snapshot makes against one `(edge type, direction)`
+/// with no resident CSR before it asks for a background build.
+pub const ADJACENCY_BUILD_DEMAND_LOOKUPS: u32 = 64;
+
+/// Lower bound of the resident bytes of one CSR edge (partner, LSN and
+/// tombstone), used to refuse a background build that cannot fit.
+const ADJACENCY_BYTES_PER_EDGE: usize = 16 + 8 + 1;
+
+/// Bound of the bookkeeping sets (demand counters, rejected keys).
+const ADJACENCY_BOOKKEEPING_MAX: usize = 4096;
 
 /// Process-wide CSR cache shared across `Snapshot`s — by default across
 /// every `WriterSession` in the process ([`shared_adjacency_cache`]), so
 /// the budget is global; keys embed the namespace so tenants never
 /// collide.
 ///
-/// v0 implementation: a `HashMap` guarded by a `Mutex` plus a manual
-/// budget check on insert. When the inserted entry would push
-/// `used_bytes > capacity_bytes`, we drop the entry with the **smallest**
-/// `manifest_version` first (oldest), then any remaining entries until we
-/// fit. This is enough for LDBC SF1 where the cache contains a handful of
-/// `(edge_type, direction)` slots and version churn is low.
+/// A `HashMap` guarded by a `Mutex` plus a manual budget check on insert.
+/// When the inserted entry would push `used_bytes > capacity_bytes`, the
+/// least recently used entry is dropped first until it fits. Inserting the
+/// CSR of a newer SST set of one `(namespace, edge type, direction)` drops
+/// the older sets of that scope: snapshots that still read them hold their
+/// own `Arc`.
 pub struct AdjacencyCache {
     inner: Mutex<Inner>,
     capacity_bytes: usize,
     stats: Arc<CacheStats>,
 }
 
+struct Resident {
+    adjacency: Arc<EdgeAdjacency>,
+    last_used: u64,
+}
+
 struct Inner {
-    map: HashMap<AdjacencyKey, Arc<EdgeAdjacency>>,
+    map: HashMap<AdjacencyKey, Resident>,
     used_bytes: usize,
+    tick: u64,
+    /// Keys with a background build in flight.
+    building: HashSet<AdjacencyKey>,
+    /// Keys whose CSR is larger than the whole cache: never built again in
+    /// the background (the paged path serves them).
+    rejected: HashSet<AdjacencyKey>,
+    /// Snapshots that missed a key, for [`AdjacencyCache::note_demand`].
+    demand: HashMap<AdjacencyKey, u32>,
 }
 
 impl std::fmt::Debug for AdjacencyCache {
@@ -282,12 +437,33 @@ impl std::fmt::Debug for AdjacencyCache {
     }
 }
 
+/// Clears a key's in-flight mark when the background build ends, however it
+/// ends (success, error, or the runtime dropping the task).
+struct BuildingGuard {
+    cache: Arc<AdjacencyCache>,
+    key: Option<AdjacencyKey>,
+}
+
+impl Drop for BuildingGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut inner) = self.cache.inner.lock() {
+                inner.building.remove(&key);
+            }
+        }
+    }
+}
+
 impl AdjacencyCache {
     pub fn new(capacity_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
                 used_bytes: 0,
+                tick: 0,
+                building: HashSet::new(),
+                rejected: HashSet::new(),
+                demand: HashMap::new(),
             }),
             capacity_bytes,
             stats: Arc::new(CacheStats::default()),
@@ -318,6 +494,14 @@ impl AdjacencyCache {
     pub fn builds(&self) -> u64 {
         self.stats.builds.load(Ordering::Relaxed)
     }
+    /// Builds that merged a resident CSR with the added SSTs only.
+    pub fn incremental_builds(&self) -> u64 {
+        self.stats.incremental_builds.load(Ordering::Relaxed)
+    }
+    /// Builds started off the request path.
+    pub fn background_builds(&self) -> u64 {
+        self.stats.background_builds.load(Ordering::Relaxed)
+    }
     pub fn evictions(&self) -> u64 {
         self.stats.evictions.load(Ordering::Relaxed)
     }
@@ -325,11 +509,14 @@ impl AdjacencyCache {
     /// Probe-only fast path. Used internally by `get_or_build`; exposed
     /// so unit tests can verify a build closure was not invoked.
     pub fn get(&self, key: &AdjacencyKey) -> Option<Arc<EdgeAdjacency>> {
-        let inner = self.inner.lock().unwrap();
-        match inner.map.get(key) {
-            Some(arc) => {
+        let mut inner = self.inner.lock().unwrap();
+        inner.tick = inner.tick.wrapping_add(1);
+        let tick = inner.tick;
+        match inner.map.get_mut(key) {
+            Some(resident) => {
+                resident.last_used = tick;
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                Some(arc.clone())
+                Some(resident.adjacency.clone())
             }
             None => {
                 self.stats.misses.fetch_add(1, Ordering::Relaxed);
@@ -357,48 +544,255 @@ impl AdjacencyCache {
         }
         let built = build().await?;
         self.stats.builds.fetch_add(1, Ordering::Relaxed);
-        let arc = Arc::new(built);
-        let weight = adjacency_entry_weight(&key, &arc);
+        Ok(self.admit(key, Arc::new(built)))
+    }
 
+    /// Insert a built CSR (or return the one a racing builder inserted).
+    /// An entry larger than the whole cache is returned without being
+    /// retained, and remembered so background builds do not repeat it.
+    fn admit(&self, key: AdjacencyKey, arc: Arc<EdgeAdjacency>) -> Arc<EdgeAdjacency> {
+        let weight = adjacency_entry_weight(&key, &arc);
         let mut inner = self.inner.lock().unwrap();
-        if let Some(existing) = inner.map.get(&key) {
+        inner.tick = inner.tick.wrapping_add(1);
+        let tick = inner.tick;
+        if let Some(existing) = inner.map.get_mut(&key) {
             // Another caller won the race; discard our build.
-            return Ok(existing.clone());
+            existing.last_used = tick;
+            return existing.adjacency.clone();
         }
+        inner.demand.remove(&key);
         if self.capacity_bytes == 0 || weight > self.capacity_bytes {
             // Correctness never depends on retention: serve this build to the
             // caller without letting one CSR exceed the cache ceiling.
-            return Ok(arc);
+            if inner.rejected.len() >= ADJACENCY_BOOKKEEPING_MAX {
+                inner.rejected.clear();
+            }
+            inner.rejected.insert(key);
+            return arc;
         }
-        // Evict to budget if necessary. Drop oldest (lowest
-        // manifest_version) first.
+        // A newer SST set of the same scope supersedes the older ones.
+        if key.sst_set().is_some() {
+            let superseded: Vec<AdjacencyKey> = inner
+                .map
+                .iter()
+                .filter(|(other, resident)| {
+                    other.sst_set().is_some()
+                        && other.same_scope(&key)
+                        && resident.adjacency.manifest_version < arc.manifest_version
+                })
+                .map(|(other, _)| other.clone())
+                .collect();
+            for victim_key in superseded {
+                if let Some(victim) = inner.map.remove(&victim_key) {
+                    inner.used_bytes = inner
+                        .used_bytes
+                        .saturating_sub(adjacency_entry_weight(&victim_key, &victim.adjacency));
+                    self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        // Evict to budget if necessary: least recently used first.
         while inner.used_bytes.saturating_add(weight) > self.capacity_bytes && !inner.map.is_empty()
         {
-            // Pop the oldest manifest_version first; among ties, any entry
-            // is acceptable. We pick by manifest_version + edge_type only
-            // (no Ord on EdgeDirection) so two directions of the same
-            // version do not have a defined order — fine for a tie-break.
             let victim_key = inner
                 .map
-                .keys()
-                .min_by(|left, right| {
-                    left.manifest_version
-                        .cmp(&right.manifest_version)
-                        .then_with(|| left.edge_type.cmp(&right.edge_type))
-                })
-                .cloned();
+                .iter()
+                .min_by_key(|(_, resident)| resident.last_used)
+                .map(|(key, _)| key.clone());
             let Some(vk) = victim_key else { break };
             if let Some(victim) = inner.map.remove(&vk) {
                 inner.used_bytes = inner
                     .used_bytes
-                    .saturating_sub(adjacency_entry_weight(&vk, &victim));
+                    .saturating_sub(adjacency_entry_weight(&vk, &victim.adjacency));
                 self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
         shrink_map_if_sparse(&mut inner.map);
-        inner.map.insert(key, arc.clone());
+        inner.map.insert(
+            key,
+            Resident {
+                adjacency: arc.clone(),
+                last_used: tick,
+            },
+        );
         inner.used_bytes = inner.used_bytes.saturating_add(weight);
-        Ok(arc)
+        arc
+    }
+
+    /// Count one more snapshot that missed `key`; returns the count so far.
+    pub fn note_demand(&self, key: &AdjacencyKey) -> u32 {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(count) = inner.demand.get_mut(key) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        if inner.demand.len() >= ADJACENCY_BOOKKEEPING_MAX {
+            inner.demand.clear();
+        }
+        inner.demand.insert(key.clone(), 1);
+        1
+    }
+
+    /// The resident CSR of the largest SST set that is a subset of `key`'s,
+    /// in the same scope: the base of an incremental build.
+    fn incremental_base(&self, key: &AdjacencyKey) -> Option<(Arc<[String]>, Arc<EdgeAdjacency>)> {
+        let wanted = key.sst_set()?;
+        let inner = self.inner.lock().unwrap();
+        inner
+            .map
+            .iter()
+            .filter_map(|(other, resident)| {
+                let AdjacencySource::SstSet(paths) = &other.source else {
+                    return None;
+                };
+                (other.same_scope(key)
+                    && paths.len() < wanted.len()
+                    && paths
+                        .iter()
+                        .all(|path| wanted.binary_search(path).is_ok()))
+                .then(|| (paths.clone(), resident.adjacency.clone()))
+            })
+            .max_by_key(|(paths, _)| paths.len())
+    }
+
+    /// Start a background build of the CSR for `key` from `manifest` unless
+    /// it is resident, already building, or known not to fit. Returns
+    /// whether a build was started. Needs a Tokio runtime; without one it
+    /// does nothing (the caller keeps the paged path).
+    pub fn request_background_build(
+        self: &Arc<Self>,
+        key: AdjacencyKey,
+        manifest: LoadedManifest,
+        store: Arc<dyn object_store::ObjectStore>,
+        paths: NamespacePaths,
+        sst_cache: Option<SstCache>,
+    ) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        // Rows of the SSTs bound the CSR from above (each row is at most one
+        // CSR edge): a type that cannot fit is never downloaded and decoded
+        // just to be rejected.
+        let rows: u64 = manifest
+            .index
+            .scope_descriptors(sst_kind(key.direction), &key.edge_type)
+            .iter()
+            .map(|idx| manifest.manifest.ssts[*idx].row_count)
+            .sum();
+        let estimate = usize::try_from(rows)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(ADJACENCY_BYTES_PER_EDGE);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.map.contains_key(&key)
+                || inner.building.contains(&key)
+                || inner.rejected.contains(&key)
+            {
+                return false;
+            }
+            if estimate > self.capacity_bytes {
+                if inner.rejected.len() >= ADJACENCY_BOOKKEEPING_MAX {
+                    inner.rejected.clear();
+                }
+                inner.rejected.insert(key);
+                return false;
+            }
+            inner.building.insert(key.clone());
+        }
+        self.stats.background_builds.fetch_add(1, Ordering::Relaxed);
+        let cache = self.clone();
+        handle.spawn(async move {
+            let guard = BuildingGuard {
+                cache: cache.clone(),
+                key: Some(key.clone()),
+            };
+            let edge_type = key.edge_type.clone();
+            let direction = key.direction;
+            match cache
+                .build_for_key(&key, &manifest, store.as_ref(), &paths, sst_cache.as_ref(), true)
+                .await
+            {
+                Ok(adjacency) => {
+                    cache.stats.builds.fetch_add(1, Ordering::Relaxed);
+                    cache.admit(key, Arc::new(adjacency));
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        edge_type = %edge_type,
+                        ?direction,
+                        error = %error,
+                        "background adjacency build failed; the paged path keeps serving"
+                    );
+                }
+            }
+            drop(guard);
+        });
+        true
+    }
+
+    /// Resolve `key` inline: resident, or built now (incrementally when a
+    /// subset SST set is resident).
+    pub async fn get_or_build_for_manifest(
+        &self,
+        key: AdjacencyKey,
+        manifest: &LoadedManifest,
+        store: &dyn object_store::ObjectStore,
+        paths: &NamespacePaths,
+        sst_cache: Option<&SstCache>,
+    ) -> Result<Arc<EdgeAdjacency>> {
+        if let Some(hit) = self.get(&key) {
+            return Ok(hit);
+        }
+        let built = self
+            .build_for_key(&key, manifest, store, paths, sst_cache, false)
+            .await?;
+        self.stats.builds.fetch_add(1, Ordering::Relaxed);
+        Ok(self.admit(key, Arc::new(built)))
+    }
+
+    async fn build_for_key(
+        &self,
+        key: &AdjacencyKey,
+        manifest: &LoadedManifest,
+        store: &dyn object_store::ObjectStore,
+        paths: &NamespacePaths,
+        sst_cache: Option<&SstCache>,
+        off_thread: bool,
+    ) -> Result<EdgeAdjacency> {
+        let base = self.incremental_base(key);
+        let skip: HashSet<&str> = base
+            .as_ref()
+            .map(|(set, _)| set.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let bodies = fetch_scope_bodies(
+            manifest,
+            store,
+            paths,
+            sst_cache,
+            &key.edge_type,
+            key.direction,
+            &skip,
+            // A background build reads the bodies once; admitting whole edge
+            // SSTs would push the bounded SST tiers' hot entries out.
+            !off_thread,
+        )
+        .await?;
+        if base.is_some() {
+            self.stats.incremental_builds.fetch_add(1, Ordering::Relaxed);
+        }
+        let base = base.map(|(_, adjacency)| adjacency);
+        let edge_type = key.edge_type.clone();
+        let direction = key.direction;
+        let manifest_version = manifest.manifest.version;
+        if off_thread {
+            crate::background::spawn_blocking(move || {
+                adjacency_from_bodies(edge_type, direction, manifest_version, base, bodies)
+            })
+            .await
+            .map_err(|panic| Error::invariant(format!("adjacency build: {panic}")))?
+        } else {
+            adjacency_from_bodies(edge_type, direction, manifest_version, base, bodies)
+        }
     }
 
     /// Eagerly drop every CSR belonging to `namespace` (the namespace
@@ -417,9 +811,11 @@ impl AdjacencyCache {
             if let Some(victim) = inner.map.remove(&key) {
                 inner.used_bytes = inner
                     .used_bytes
-                    .saturating_sub(adjacency_entry_weight(&key, &victim));
+                    .saturating_sub(adjacency_entry_weight(&key, &victim.adjacency));
             }
         }
+        inner.demand.retain(|k, _| k.namespace.as_ref() != namespace);
+        inner.rejected.retain(|k| k.namespace.as_ref() != namespace);
         shrink_map_if_sparse(&mut inner.map);
     }
 
@@ -438,6 +834,7 @@ impl AdjacencyCache {
         // allocation as well as the CSR values.
         inner.map = HashMap::new();
         inner.used_bytes = 0;
+        inner.demand = HashMap::new();
     }
 
     /// Count of CSR entries whose key belongs to `namespace`. Observability
@@ -455,7 +852,7 @@ impl AdjacencyCache {
     }
 }
 
-fn shrink_map_if_sparse(map: &mut HashMap<AdjacencyKey, Arc<EdgeAdjacency>>) {
+fn shrink_map_if_sparse(map: &mut HashMap<AdjacencyKey, Resident>) {
     if map.capacity() > 64 && map.len().saturating_mul(2) < map.capacity() {
         map.shrink_to_fit();
     }
@@ -466,10 +863,8 @@ fn shrink_map_if_sparse(map: &mut HashMap<AdjacencyKey, Arc<EdgeAdjacency>>) {
 /// the supplied `SstCache` (so the second build of the same body is a
 /// `Arc::clone`). Per `(key_id, partner_id)`, last-LSN wins across SSTs.
 ///
-/// Complexity: `O(total_edges · log total_edges)` due to the intermediate
-/// `BTreeMap`. For LDBC scale=0.1 (~50K edges per edge_type) this is
-/// well under 50 ms; for SF1 (~500K per type) under 500 ms. Both are
-/// one-time per `(manifest_version, edge_type, direction)`.
+/// Complexity: `O(total_edges · log total_edges)` (one sort of the decoded
+/// rows). One-time per `(edge SST set, edge_type, direction)`.
 pub async fn build_adjacency(
     snapshot_manifest: &LoadedManifest,
     store: &dyn object_store::ObjectStore,
@@ -479,65 +874,110 @@ pub async fn build_adjacency(
     direction: EdgeDirection,
 ) -> Result<EdgeAdjacency> {
     namidb_core::profile_scope!("adjacency::build_adjacency");
-    use std::collections::BTreeMap;
+    let bodies = fetch_scope_bodies(
+        snapshot_manifest,
+        store,
+        paths,
+        cache,
+        edge_type,
+        direction,
+        &HashSet::new(),
+        true,
+    )
+    .await?;
+    adjacency_from_bodies(
+        edge_type.to_string(),
+        direction,
+        snapshot_manifest.manifest.version,
+        None,
+        bodies,
+    )
+}
 
-    let want_kind = match direction {
-        EdgeDirection::Forward => SstKind::EdgesFwd,
-        EdgeDirection::Inverse => SstKind::EdgesInv,
-    };
-
-    let sst_idxs: Vec<usize> = snapshot_manifest
+/// Bodies of the edge SSTs of `(edge_type, direction)` in `manifest`, in
+/// manifest scope order, leaving out the relative paths in `skip`.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_scope_bodies(
+    manifest: &LoadedManifest,
+    store: &dyn object_store::ObjectStore,
+    paths: &NamespacePaths,
+    cache: Option<&SstCache>,
+    edge_type: &str,
+    direction: EdgeDirection,
+    skip: &HashSet<&str>,
+    admit_bodies: bool,
+) -> Result<Vec<bytes::Bytes>> {
+    let mut bodies = Vec::new();
+    for idx in manifest
         .index
-        .scope_descriptors(want_kind, edge_type)
-        .to_vec();
-
-    let manifest_version = snapshot_manifest.manifest.version;
-
-    if sst_idxs.is_empty() {
-        return Ok(EdgeAdjacency::empty(
-            edge_type.to_string(),
-            direction,
-            manifest_version,
-        ));
-    }
-
-    // (key_id_bytes, partner_id_bytes) → (lsn, tombstone). Last-LSN-wins.
-    // We use raw bytes so the BTreeMap sort order matches the on-disk
-    // partner-sort convention (both fwd and inv SSTs sort partners by
-    // their counterpart bytes ascending).
-    let mut per_partner: BTreeMap<([u8; 16], [u8; 16]), (u64, bool)> = BTreeMap::new();
-
-    for idx in sst_idxs {
-        let desc = &snapshot_manifest.manifest.ssts[idx];
+        .scope_descriptors(sst_kind(direction), edge_type)
+    {
+        let desc = &manifest.manifest.ssts[*idx];
+        if skip.contains(desc.path.as_str()) {
+            continue;
+        }
         let absolute = format!("{}/{}", paths.namespace_prefix().as_ref(), desc.path);
-        let body = fetch_body(store, cache, &absolute).await?;
+        bodies.push(fetch_body(store, cache, &absolute, admit_bodies).await?);
+    }
+    Ok(bodies)
+}
+
+/// (key bytes, partner bytes, lsn, tombstone, source order) of one row
+/// while a CSR is built.
+type BuildRow = ([u8; 16], [u8; 16], u64, bool, u32);
+
+/// Materialise a CSR from `base` (an already merged CSR, or none) plus the
+/// rows of `bodies`. Per `(key, partner)` the highest LSN wins; on equal
+/// LSNs the earlier source (the base, then bodies in order) wins, which is
+/// the rule the per-key SST path applies.
+fn adjacency_from_bodies(
+    edge_type: String,
+    direction: EdgeDirection,
+    manifest_version: u64,
+    base: Option<Arc<EdgeAdjacency>>,
+    bodies: Vec<bytes::Bytes>,
+) -> Result<EdgeAdjacency> {
+    let mut rows: Vec<BuildRow> = Vec::new();
+    for (order, body) in bodies.into_iter().enumerate() {
         let reader = EdgeSstReader::open(body)?;
-        for row in reader.scan_all_edges()? {
-            let entry = per_partner.entry((row.key_id, row.partner_id));
-            entry
-                .and_modify(|(lsn, tomb)| {
-                    if row.lsn > *lsn {
-                        *lsn = row.lsn;
-                        *tomb = row.tombstone;
-                    }
-                })
-                .or_insert((row.lsn, row.tombstone));
+        let scanned = reader.scan_all_edges()?;
+        rows.reserve(scanned.len());
+        for row in scanned {
+            crate::background::pace();
+            rows.push((
+                row.key_id,
+                row.partner_id,
+                row.lsn,
+                row.tombstone,
+                order as u32 + 1,
+            ));
         }
     }
+    if let Some(base) = &base {
+        rows.reserve(base.edge_count());
+        rows.extend(base.rows().map(|(k, p, lsn, tomb)| (k, p, lsn, tomb, 0)));
+    }
+    // Byte order of (key, partner) is the on-disk order and NodeId order.
+    // Within one pair: highest LSN first, then the earliest source.
+    rows.sort_unstable_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    rows.dedup_by(|later, first| later.0 == first.0 && later.1 == first.1);
 
-    // Materialise into parallel arrays. BTreeMap iteration is ascending by
-    // (key_id, partner_id), so we get the CSR layout for free.
-    let cap = per_partner.len();
     let mut keys: Vec<NodeId> = Vec::new();
     let mut offsets: Vec<u32> = vec![0];
-    let mut partners: Vec<NodeId> = Vec::with_capacity(cap);
-    let mut lsns: Vec<u64> = Vec::with_capacity(cap);
-    let mut tombstones: Vec<bool> = Vec::with_capacity(cap);
-
+    let mut partners: Vec<NodeId> = Vec::with_capacity(rows.len());
+    let mut lsns: Vec<u64> = Vec::with_capacity(rows.len());
+    let mut tombstones: Vec<bool> = Vec::with_capacity(rows.len());
+    if rows.len() > u32::MAX as usize {
+        return Err(Error::invariant("adjacency has more than u32::MAX edges"));
+    }
     let mut cur_key_bytes: Option<[u8; 16]> = None;
-    for ((k_bytes, p_bytes), (lsn, tomb)) in per_partner {
-        let is_new_key = cur_key_bytes != Some(k_bytes);
-        if is_new_key {
+    for (k_bytes, p_bytes, lsn, tomb, _) in rows {
+        if cur_key_bytes != Some(k_bytes) {
             if cur_key_bytes.is_some() {
                 offsets.push(partners.len() as u32);
             }
@@ -548,12 +988,16 @@ pub async fn build_adjacency(
         lsns.push(lsn);
         tombstones.push(tomb);
     }
-    // Sentinel.
-    offsets.push(partners.len() as u32);
+    // Sentinel (an empty CSR keeps the single leading zero).
+    if !keys.is_empty() {
+        offsets.push(partners.len() as u32);
+    }
     debug_assert_eq!(offsets.len(), keys.len() + 1);
+    keys.shrink_to_fit();
+    offsets.shrink_to_fit();
 
     Ok(EdgeAdjacency {
-        edge_type: edge_type.to_string(),
+        edge_type,
         direction,
         manifest_version,
         keys,
@@ -570,6 +1014,7 @@ async fn fetch_body(
     store: &dyn object_store::ObjectStore,
     cache: Option<&SstCache>,
     absolute: &str,
+    admit: bool,
 ) -> Result<bytes::Bytes> {
     use object_store::ObjectStoreExt;
     if let Some(c) = cache {
@@ -580,8 +1025,10 @@ async fn fetch_body(
     let path = object_store::path::Path::from(absolute);
     let res = store.get(&path).await.map_err(Error::from)?;
     let body = res.bytes().await.map_err(Error::from)?;
-    if let Some(c) = cache {
-        c.insert(absolute.to_string(), body.clone());
+    if admit {
+        if let Some(c) = cache {
+            c.insert(absolute.to_string(), body.clone());
+        }
     }
     Ok(body)
 }
@@ -804,7 +1251,7 @@ mod tests {
             "expected at least one eviction, got {}",
             cache.evictions()
         );
-        // Highest manifest_version still present (FIFO-by-version).
+        // The most recently inserted entry is still present (LRU).
         let hit = cache.get(&AdjacencyKey::new(
             "tenants/acme",
             10,
@@ -993,8 +1440,8 @@ mod tests {
         }
 
         let inner = cache.inner.lock().unwrap();
-        let recomputed = inner.map.iter().fold(0usize, |total, (key, adjacency)| {
-            total.saturating_add(adjacency_entry_weight(key, adjacency))
+        let recomputed = inner.map.iter().fold(0usize, |total, (key, resident)| {
+            total.saturating_add(adjacency_entry_weight(key, &resident.adjacency))
         });
         assert_eq!(inner.used_bytes, recomputed);
         assert!(inner.used_bytes <= cache.capacity_bytes());
@@ -1063,11 +1510,12 @@ mod tests {
         assert!(adjacency_enabled());
         std::env::set_var("NAMIDB_ADJACENCY", "garbage");
         assert!(!adjacency_enabled());
+        assert_eq!(adjacency_mode(), AdjacencyMode::Off);
+        std::env::set_var("NAMIDB_ADJACENCY", "on");
+        assert_eq!(adjacency_mode(), AdjacencyMode::Forced);
         std::env::remove_var("NAMIDB_ADJACENCY");
-        assert!(
-            !adjacency_enabled(),
-            "object-native paged adjacency is the bounded default"
-        );
+        assert!(adjacency_enabled(), "the CSR route is on by default (3.7)");
+        assert_eq!(adjacency_mode(), AdjacencyMode::Default);
         // Restore.
         match original {
             Some(v) => std::env::set_var("NAMIDB_ADJACENCY", v),

@@ -68,7 +68,8 @@ use uuid::Uuid;
 use namidb_core::{DataType, LabelDef, LabelDictionary, LabelId, NodeId, Value};
 
 use crate::adjacency::{
-    adjacency_enabled, build_adjacency, AdjacencyCache, AdjacencyKey, EdgeAdjacency,
+    adjacency_mode, AdjacencyCache, AdjacencyKey, AdjacencyMode,
+    EdgeAdjacency, ADJACENCY_BUILD_DEMAND_LOOKUPS, ADJACENCY_BUILD_DEMAND_SNAPSHOTS,
 };
 use crate::cache::{
     DecodedNodeRowGroup, EqualityPropertySidecar, NodeRowGroupKey, SstCache, UniquePropertySidecar,
@@ -156,6 +157,22 @@ const SNAPSHOT_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 /// cut; the row cap's guard (cap + 1, a million by default) is far past it,
 /// so a capped scan of a dense label is not mistaken for a LIMIT.
 const BOUNDED_LIMIT: usize = 4096;
+
+/// One `(edge type, direction)` entry of [`Snapshot::adjacency_memo`].
+struct AdjacencyMemo {
+    edge_type: String,
+    direction: EdgeDirection,
+    /// The resolved CSR, or `None` while the paged path serves this type.
+    adjacency: Option<Arc<EdgeAdjacency>>,
+    /// Paged lookups made while `adjacency` is `None`.
+    paged_lookups: u32,
+    /// A background build was requested on behalf of this snapshot.
+    requested: bool,
+}
+
+/// Paged lookups between two re-probes of the shared cache by a snapshot
+/// whose memo says no CSR is resident (a background build may have landed).
+const ADJACENCY_REPROBE_EVERY: u32 = 1024;
 
 /// Small byte- and count-bounded cache owned by one immutable query snapshot.
 ///
@@ -1091,11 +1108,15 @@ pub struct Snapshot<'mt> {
     ranged_threshold_bytes: u64,
     /// Process-wide CSR cache (RFC-018). Populated via
     /// [`Self::with_adjacency_cache`]. Cross-snapshot reuse keyed by
-    /// `(manifest_version, edge_type, direction)`. Consulted by
-    /// `edge_lookup` only when `NAMIDB_ADJACENCY=1` — guards correctness
-    /// for callers that rely on full `EdgeView.properties` for SST-sourced
-    /// edges (the slim CSR returns empty maps; see the RFC §4 caveat).
+    /// `(edge SST set, edge_type, direction)`. Topology reads consult it
+    /// unless `NAMIDB_ADJACENCY` turns it off; `edge_lookup` (full
+    /// `EdgeView.properties`) only when `NAMIDB_ADJACENCY=1` forces it (the
+    /// slim CSR returns empty maps; see the RFC §4 caveat).
     adjacency_cache: Option<Arc<AdjacencyCache>>,
+    /// Per-snapshot memo of the CSR resolution of each `(edge type,
+    /// direction)`, so a traversal resolves the shared cache once per type
+    /// instead of once per node. See [`Self::resolve_adjacency`].
+    adjacency_memo: Mutex<Vec<AdjacencyMemo>>,
     /// Process-wide cross-snapshot NodeView cache (RFC-019).
     /// Populated via [`Self::with_shared_node_cache`]. Promotion path:
     /// L1 (per-snap `node_cache`) → L2 (this Arc) → L3 (SST walk).
@@ -1243,6 +1264,7 @@ impl<'mt> Snapshot<'mt> {
             ranged_mode: RangedMode::Auto,
             ranged_threshold_bytes: DEFAULT_RANGED_THRESHOLD_BYTES,
             adjacency_cache: None,
+            adjacency_memo: Mutex::new(Vec::new()),
             shared_node_cache: None,
             persisted_node_generation: None,
             property_index_cache: None,
@@ -10296,19 +10318,19 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        // CSR if available + enabled, otherwise SST fallback. Both paths
+        // CSR if resident (or forced), otherwise the paged SST path. Both
         // emit (partner, lsn, is_upsert) triples into the same map.
-        if !force_sst && adjacency_enabled() {
-            if let Some(cache) = self.adjacency_cache.clone() {
-                self.merge_sorted_partners_csr(cache, edge_type, key, direction, &mut latest)
-                    .await?;
-            } else {
-                self.merge_sorted_partners_sst(edge_type, key, direction, &mut latest)
-                    .await?;
-            }
+        let csr = if force_sst {
+            None
         } else {
-            self.merge_sorted_partners_sst(edge_type, key, direction, &mut latest)
-                .await?;
+            self.topology_adjacency(edge_type, direction).await?
+        };
+        match csr {
+            Some(adj) => merge_sorted_partners_csr(&adj, key, &mut latest),
+            None => {
+                self.merge_sorted_partners_sst(edge_type, key, direction, &mut latest)
+                    .await?
+            }
         }
 
         // BTreeMap drains ascending by key. Drop tombstones; rehydrate
@@ -10326,55 +10348,128 @@ impl<'mt> Snapshot<'mt> {
         Ok(partners)
     }
 
-    async fn merge_sorted_partners_csr(
+    /// The CSR a topology read of `(edge_type, direction)` uses, if any:
+    /// `None` when adjacency is off, no cache is attached, or (default
+    /// route) no CSR is resident yet. See [`Self::resolve_adjacency`].
+    async fn topology_adjacency(
         &self,
-        cache: Arc<AdjacencyCache>,
         edge_type: &str,
-        key: NodeId,
         direction: EdgeDirection,
-        latest: &mut BTreeMap<[u8; 16], (u64, bool)>,
-    ) -> Result<()> {
-        let manifest_version = self.manifest.manifest.version;
-        let cache_key = AdjacencyKey::new(
-            self.cache_namespace.clone(),
-            manifest_version,
-            edge_type,
-            direction,
-        );
-        let adj: Arc<EdgeAdjacency> = {
-            let manifest = self.manifest.clone();
-            let store = self.store.clone();
-            let paths = self.paths.clone();
-            let sst_cache = self.cache.clone();
-            let edge_type_owned = edge_type.to_string();
-            cache
-                .get_or_build(cache_key, || async move {
-                    build_adjacency(
-                        &manifest,
-                        store.as_ref(),
-                        &paths,
-                        sst_cache.as_ref(),
-                        &edge_type_owned,
-                        direction,
-                    )
-                    .await
-                })
-                .await?
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        let mode = adjacency_mode();
+        if mode == AdjacencyMode::Off {
+            return Ok(None);
+        }
+        let Some(cache) = self.adjacency_cache.as_ref() else {
+            return Ok(None);
         };
-        if let Some(slice) = adj.lookup(key) {
-            for i in 0..slice.partners.len() {
-                let partner_id = *slice.partners[i].as_bytes();
-                let lsn = slice.lsns[i];
-                let is_upsert = !slice.tombstones[i];
-                match latest.get(&partner_id) {
-                    Some((existing_lsn, _)) if *existing_lsn >= lsn => {}
-                    _ => {
-                        latest.insert(partner_id, (lsn, is_upsert));
+        self.resolve_adjacency(cache, edge_type, direction, mode == AdjacencyMode::Forced)
+            .await
+    }
+
+    /// Resolve the CSR of `(edge_type, direction)` for this snapshot's edge
+    /// SST set. With `wait` a missing CSR is built inline (incrementally from
+    /// a resident subset when there is one). Without it a missing CSR is
+    /// `None` (the caller reads the paged path, which returns the same
+    /// topology) and a background build is requested once the shared cache
+    /// has seen [`ADJACENCY_BUILD_DEMAND_SNAPSHOTS`] snapshots miss it, or
+    /// this snapshot has made [`ADJACENCY_BUILD_DEMAND_LOOKUPS`] paged
+    /// lookups of it. The outcome is memoised per snapshot.
+    async fn resolve_adjacency(
+        &self,
+        cache: &Arc<AdjacencyCache>,
+        edge_type: &str,
+        direction: EdgeDirection,
+        wait: bool,
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        let mut reprobe = false;
+        {
+            let mut memo = self.adjacency_memo.lock().unwrap();
+            if let Some(entry) = memo
+                .iter_mut()
+                .find(|entry| entry.direction == direction && entry.edge_type == edge_type)
+            {
+                if let Some(adj) = &entry.adjacency {
+                    return Ok(Some(adj.clone()));
+                }
+                if !wait {
+                    entry.paged_lookups = entry.paged_lookups.saturating_add(1);
+                    let request =
+                        !entry.requested && entry.paged_lookups >= ADJACENCY_BUILD_DEMAND_LOOKUPS;
+                    if request {
+                        entry.requested = true;
+                    }
+                    reprobe = entry.paged_lookups % ADJACENCY_REPROBE_EVERY == 0;
+                    drop(memo);
+                    if request {
+                        let key = self.adjacency_key(edge_type, direction);
+                        self.request_adjacency_build(cache, key);
+                    }
+                    if !reprobe {
+                        return Ok(None);
                     }
                 }
             }
         }
-        Ok(())
+        let key = self.adjacency_key(edge_type, direction);
+        let adjacency = if wait {
+            Some(
+                cache
+                    .get_or_build_for_manifest(
+                        key,
+                        &self.manifest,
+                        self.store.as_ref(),
+                        &self.paths,
+                        self.cache.as_ref(),
+                    )
+                    .await?,
+            )
+        } else if let Some(hit) = cache.get(&key) {
+            Some(hit)
+        } else {
+            if !reprobe && cache.note_demand(&key) >= ADJACENCY_BUILD_DEMAND_SNAPSHOTS {
+                self.request_adjacency_build(cache, key);
+            }
+            None
+        };
+        let mut memo = self.adjacency_memo.lock().unwrap();
+        match memo
+            .iter_mut()
+            .find(|entry| entry.direction == direction && entry.edge_type == edge_type)
+        {
+            Some(entry) => {
+                if adjacency.is_some() {
+                    entry.adjacency = adjacency.clone();
+                }
+            }
+            None => memo.push(AdjacencyMemo {
+                edge_type: edge_type.to_string(),
+                direction,
+                adjacency: adjacency.clone(),
+                paged_lookups: u32::from(adjacency.is_none()),
+                requested: false,
+            }),
+        }
+        Ok(adjacency)
+    }
+
+    fn adjacency_key(&self, edge_type: &str, direction: EdgeDirection) -> AdjacencyKey {
+        AdjacencyKey::for_manifest(
+            self.cache_namespace.clone(),
+            &self.manifest,
+            edge_type,
+            direction,
+        )
+    }
+
+    fn request_adjacency_build(&self, cache: &Arc<AdjacencyCache>, key: AdjacencyKey) {
+        cache.request_background_build(
+            key,
+            self.manifest.clone(),
+            self.store.clone(),
+            self.paths.clone(),
+            self.cache.clone(),
+        );
     }
 
     async fn merge_sorted_partners_sst(
@@ -10435,7 +10530,9 @@ impl<'mt> Snapshot<'mt> {
         // `r.prop` downstream, so the caveat is invisible to query
         // callers; storage-level consumers that need full properties
         // should call `edge_lookup_via_sst` directly.
-        if adjacency_enabled() {
+        // Only a forced route (`NAMIDB_ADJACENCY=1`) trades the property
+        // maps for the CSR here; the default route keeps them.
+        if adjacency_mode() == AdjacencyMode::Forced {
             if let Some(cache) = self.adjacency_cache.clone() {
                 return self
                     .edge_lookup_via_csr(cache, edge_type, key, direction)
@@ -10484,12 +10581,8 @@ impl<'mt> Snapshot<'mt> {
         key: NodeId,
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
-        if adjacency_enabled() {
-            if let Some(cache) = self.adjacency_cache.clone() {
-                return self
-                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
-                    .await;
-            }
+        if let Some(adj) = self.topology_adjacency(edge_type, direction).await? {
+            return self.edge_lookup_via_csr_rows(&adj, edge_type, key, direction);
         }
         let partners = self
             .sorted_partners_via_sst(edge_type, key, direction)
@@ -10685,9 +10778,11 @@ impl<'mt> Snapshot<'mt> {
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: the CSR plus the multiplicity metadata.
             if let Some(tables) = self.parallel_tables_narrow(edge_type).await? {
-                let rows = self
-                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
-                    .await?;
+                let adj = self
+                    .resolve_adjacency(&cache, edge_type, direction, true)
+                    .await?
+                    .ok_or_else(|| Error::invariant("inline adjacency build returned none"))?;
+                let rows = self.edge_lookup_via_csr_rows(&adj, edge_type, key, direction)?;
                 let edges = self
                     .expand_parallel_topology(edge_type, &tables, rows.edges)
                     .await?;
@@ -10700,53 +10795,23 @@ impl<'mt> Snapshot<'mt> {
             let _ = cache;
             return self.edge_lookup_via_sst(edge_type, key, direction).await;
         }
-        self.edge_lookup_via_csr_rows(cache, edge_type, key, direction)
-            .await
+        let adj = self
+            .resolve_adjacency(&cache, edge_type, direction, true)
+            .await?
+            .ok_or_else(|| Error::invariant("inline adjacency build returned none"))?;
+        self.edge_lookup_via_csr_rows(&adj, edge_type, key, direction)
     }
 
-    /// [`Self::edge_lookup_via_csr`], one view per physical row.
-    async fn edge_lookup_via_csr_rows(
+    /// [`Self::edge_lookup_via_csr`], one view per physical row, from the
+    /// resolved CSR `adj` plus the memtable and staged overlay.
+    fn edge_lookup_via_csr_rows(
         &self,
-        cache: Arc<AdjacencyCache>,
+        adj: &EdgeAdjacency,
         edge_type: &str,
         key: NodeId,
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
         let key_bytes = *key.as_bytes();
-
-        // 1. Resolve (build on miss) the CSR for this (manifest_version,
-        // edge_type, direction).
-        let manifest_version = self.manifest.manifest.version;
-        let cache_key = AdjacencyKey::new(
-            self.cache_namespace.clone(),
-            manifest_version,
-            edge_type,
-            direction,
-        );
-        let adj: Arc<EdgeAdjacency> = {
-            namidb_core::profile_scope!("AdjacencyCache::get_or_build");
-            // Capture state needed by the build closure so the future
-            // doesn't borrow `self` (the closure must be `'static`-ish
-            // friendly across the await point).
-            let manifest = self.manifest.clone();
-            let store = self.store.clone();
-            let paths = self.paths.clone();
-            let sst_cache = self.cache.clone();
-            let edge_type_owned = edge_type.to_string();
-            cache
-                .get_or_build(cache_key, || async move {
-                    build_adjacency(
-                        &manifest,
-                        store.as_ref(),
-                        &paths,
-                        sst_cache.as_ref(),
-                        &edge_type_owned,
-                        direction,
-                    )
-                    .await
-                })
-                .await?
-        };
 
         // 2. Per-partner last-write-wins state. Memtable + CSR feed it.
         let mut latest: BTreeMap<[u8; 16], (u64, Option<EdgeView>)> = BTreeMap::new();
@@ -14421,6 +14486,29 @@ fn update_edge_point_winner(
         .is_none_or(|(current_lsn, _)| lsn > *current_lsn);
     if replace {
         winners.insert(pair, Some((lsn, winner)));
+    }
+}
+
+/// Fold the CSR rows of `key` into the identity-only partner map of
+/// [`Snapshot::sorted_partners`]: an LSN strictly above the current winner's
+/// replaces it, the same rule as the paged SST merge.
+fn merge_sorted_partners_csr(
+    adj: &EdgeAdjacency,
+    key: NodeId,
+    latest: &mut BTreeMap<[u8; 16], (u64, bool)>,
+) {
+    if let Some(slice) = adj.lookup(key) {
+        for i in 0..slice.partners.len() {
+            let partner_id = *slice.partners[i].as_bytes();
+            let lsn = slice.lsns[i];
+            let is_upsert = !slice.tombstones[i];
+            match latest.get(&partner_id) {
+                Some((existing_lsn, _)) if *existing_lsn >= lsn => {}
+                _ => {
+                    latest.insert(partner_id, (lsn, is_upsert));
+                }
+            }
+        }
     }
 }
 
