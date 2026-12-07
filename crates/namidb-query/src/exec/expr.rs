@@ -902,10 +902,36 @@ fn compare3(a: &RuntimeValue, b: &RuntimeValue) -> Comparison {
         for (p, q) in x.iter().zip(y) {
             match compare3(p, q) {
                 Comparison::Ordered(Ordering::Equal) => {}
-                decided => return decided,
+                decided => return nested(decided),
             }
         }
         return Comparison::Ordered(x.len().cmp(&y.len()));
+    }
+    if let (RuntimeValue::Map(x), RuntimeValue::Map(y)) = (a, b) {
+        if map_order_legacy() {
+            return Comparison::Null;
+        }
+        // Neo4j 5: the smaller map first; between maps of one size the
+        // sorted key lists decide, then the values in key order, the first
+        // pair that is not equal deciding as in a list.
+        if x.len() != y.len() {
+            return Comparison::Ordered(x.len().cmp(&y.len()));
+        }
+        if let Some(o) = x
+            .keys()
+            .zip(y.keys())
+            .map(|(p, q)| p.cmp(q))
+            .find(|o| o.is_ne())
+        {
+            return Comparison::Ordered(o);
+        }
+        for (p, q) in x.values().zip(y.values()) {
+            match compare3(p, q) {
+                Comparison::Ordered(Ordering::Equal) => {}
+                decided => return nested(decided),
+            }
+        }
+        return Comparison::Ordered(Ordering::Equal);
     }
     match compare(a, b) {
         Some(o) => Comparison::Ordered(o),
@@ -926,11 +952,37 @@ fn compare(a: &RuntimeValue, b: &RuntimeValue) -> Option<Ordering> {
         (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => Some(x.cmp(y)),
         (RuntimeValue::Date(x), RuntimeValue::Date(y)) => Some(x.cmp(y)),
         (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => Some(x.cmp(y)),
-        (RuntimeValue::List(_), RuntimeValue::List(_)) => match compare3(a, b) {
+        (RuntimeValue::List(_), RuntimeValue::List(_))
+        | (RuntimeValue::Map(_), RuntimeValue::Map(_)) => match compare3(a, b) {
             Comparison::Ordered(o) => Some(o),
             _ => None,
         },
         (x, y) => super::temporal::compare(x, y),
+    }
+}
+
+/// `NAMIDB_MAP_ORDER_LEGACY=1` restores the 3.6 rules: `<` between two
+/// maps is null, a NaN against a number inside a list compares false, and
+/// `ORDER BY` / `min` / `max` order maps key-value pair by pair.
+fn map_order_legacy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_MAP_ORDER_LEGACY").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// An element comparison inside a list or a map: a NaN against a number
+/// there makes the whole comparison null, as in Neo4j 5 (`[0.0/0] < [1]`
+/// is null while `0.0/0 < 1` is false).
+fn nested(decided: Comparison) -> Comparison {
+    match decided {
+        Comparison::False if !map_order_legacy() => Comparison::Null,
+        other => other,
     }
 }
 
@@ -994,7 +1046,7 @@ pub(crate) fn orderability(a: &RuntimeValue, b: &RuntimeValue) -> Ordering {
             }
             x.len().cmp(&y.len())
         }
-        (RuntimeValue::Map(x), RuntimeValue::Map(y)) => {
+        (RuntimeValue::Map(x), RuntimeValue::Map(y)) if map_order_legacy() => {
             for ((kx, vx), (ky, vy)) in x.iter().zip(y) {
                 match kx.cmp(ky).then_with(|| orderability(vx, vy)) {
                     Ordering::Equal => {}
@@ -1003,6 +1055,21 @@ pub(crate) fn orderability(a: &RuntimeValue, b: &RuntimeValue) -> Ordering {
             }
             x.len().cmp(&y.len())
         }
+        // As the `<` of maps (Neo4j 5): size, then the sorted key lists,
+        // then the values in key order.
+        (RuntimeValue::Map(x), RuntimeValue::Map(y)) => x
+            .len()
+            .cmp(&y.len())
+            .then_with(|| x.keys().cmp(y.keys()))
+            .then_with(|| {
+                for (vx, vy) in x.values().zip(y.values()) {
+                    match orderability(vx, vy) {
+                        Ordering::Equal => {}
+                        decided => return decided,
+                    }
+                }
+                Ordering::Equal
+            }),
         (RuntimeValue::Path(x), RuntimeValue::Path(y)) => {
             for (p, q) in x.iter().zip(y) {
                 match orderability(p, q) {
@@ -2750,6 +2817,58 @@ mod tests {
         params.insert("x".into(), RuntimeValue::Integer(7));
         let r = eval_str("$x", &Row::new(), &params);
         assert_eq!(r, RuntimeValue::Integer(7));
+    }
+
+    /// 3.7: `<` between maps and NaN inside containers, as Neo4j 5.26
+    /// answers the same expressions.
+    #[test]
+    fn maps_compare_by_size_keys_then_values() {
+        let cases = [
+            ("{a:1} < {a:2}", RuntimeValue::Bool(true)),
+            ("{a:1} < {b:1}", RuntimeValue::Bool(true)),
+            ("{a:1} < {a:1, b:2}", RuntimeValue::Bool(true)),
+            ("{a:1, b:2} < {a:1}", RuntimeValue::Bool(false)),
+            ("{z:1} < {a:1, b:1}", RuntimeValue::Bool(true)),
+            ("{b:1, c:1} < {a:1, z:1}", RuntimeValue::Bool(false)),
+            ("{a:2, b:1} < {a:1, c:1}", RuntimeValue::Bool(true)),
+            ("{a:1, b:'x'} < {a:2, b:1}", RuntimeValue::Bool(true)),
+            ("{a:1, b:0.0/0} < {a:2, b:1}", RuntimeValue::Bool(true)),
+            ("{a:1} <= {a:1.0}", RuntimeValue::Bool(true)),
+            ("{a:1} < {a:1.0}", RuntimeValue::Bool(false)),
+            ("{} <= {}", RuntimeValue::Bool(true)),
+            ("{a:{x:1}} < {a:{x:2}}", RuntimeValue::Bool(true)),
+            ("[{a:1}] < [{a:2}]", RuntimeValue::Bool(true)),
+            ("{a:'x', b:1} < {a:1, b:2}", RuntimeValue::Null),
+            ("{a:null} < {a:1}", RuntimeValue::Null),
+            ("{a:0.0/0} < {a:1}", RuntimeValue::Null),
+            ("{a:1} < 1", RuntimeValue::Null),
+            ("[0.0/0] < [1]", RuntimeValue::Null),
+            ("[1, 0.0/0] < [2, 1]", RuntimeValue::Bool(true)),
+            ("0.0/0 < 1", RuntimeValue::Bool(false)),
+        ];
+        for (src, want) in cases {
+            assert_eq!(eval_str(src, &Row::new(), &Params::new()), want, "{src}");
+        }
+    }
+
+    /// 3.7: `ORDER BY` / `min` / `max` order maps as `<` does.
+    #[test]
+    fn maps_sort_by_size_keys_then_values() {
+        let none = Params::new();
+        let RuntimeValue::List(mut maps) = eval_str(
+            "[{z:1}, {a:1, b:1}, {a:2}, {b:0}, {}, {a:1, c:0}, {a:1, b:null}]",
+            &Row::new(),
+            &none,
+        ) else {
+            panic!("a list")
+        };
+        maps.sort_by(|a, b| order_for_sort(a, b, false));
+        let want = eval_str(
+            "[{}, {a:2}, {b:0}, {z:1}, {a:1, b:1}, {a:1, b:null}, {a:1, c:0}]",
+            &Row::new(),
+            &none,
+        );
+        assert_eq!(RuntimeValue::List(maps), want);
     }
 
     #[test]
