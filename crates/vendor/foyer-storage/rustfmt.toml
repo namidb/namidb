@@ -1,0 +1,3 @@
+# rustfmt settings of the upstream foyer repository (its root rustfmt.toml), so `cargo fmt --all`
+# keeps the vendored sources as upstream formats them. Stable rustfmt reads max_width only.
+max_width = 120
