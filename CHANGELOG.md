@@ -518,6 +518,40 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   recommendations 1.07 to 0.68 s), the short reads are unchanged, and 16
   connections running the whole read set complete about 12% more statements
   per second.
+- **Less fixed work per statement.** A short read (a node by its key, its
+  neighbours, a message and its author) spent about a third of the server's
+  CPU on work that did not depend on the data:
+  - A repeated statement is no longer parsed, lowered and optimized again,
+    over HTTP or Bolt. Each namespace keeps the parse of a statement text
+    and its plan against the namespace's current optimizer statistics; the
+    plan depends only on the text and those statistics, never on parameter
+    values. Every commit gives the namespace new statistics, and the first
+    statement planned against them drops the plans built against the old
+    ones, so a plan is never reused across a change of statistics, indexes
+    or constraints. Bounded to 1024 statements of up to 16 KiB per
+    namespace. `NAMIDB_STATEMENT_CACHE=off` plans every request as before.
+  - The memory admission of a read sampled the resident set from procfs on
+    every statement. It now reuses a sample at most 2 ms old while the
+    process is below the reclaim threshold (or has no memory ceiling); near
+    the threshold every admission samples afresh, and a running query's own
+    memory probe always does. `NAMIDB_MEMORY_SAMPLE_REUSE_MS` sets the window
+    (`0` samples on every admission).
+  - Without a memory ceiling (the default), every read admission queued a
+    reclaim pass that has nothing to do without a ceiling on the blocking
+    pool, and the admissions that found one queued waited for it. They no
+    longer do; with a ceiling nothing changes.
+  - Twelve storage read functions (node lookups by key and by id, edge
+    lookups, label scans) opened an INFO tracing span on every call, which
+    the default log filter then created and dropped. They are DEBUG spans
+    now; `RUST_LOG=namidb_storage=debug` shows them as before.
+
+  On a social-network dataset of some 300,000 nodes, with the server on 8
+  cores, the seven short reads went from 0.3 to 0.9 ms to 0.2 to 0.6 ms
+  (median) with one connection over HTTP and from 0.4 to 0.9 ms to 0.3 to
+  0.8 ms over Bolt, and their mix over HTTP from about 13,100 to 19,600
+  statements per second at 16 connections (median latency 0.7 to 1.6 ms
+  before, 0.5 to 1.2 ms after) and from 14,400 to 19,800 at 64. Answers are
+  unchanged.
 
 ### Fixed
 
