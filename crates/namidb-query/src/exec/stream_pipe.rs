@@ -591,10 +591,18 @@ pub(crate) async fn try_streamed_topn(
         .collect();
     let mut heap: BinaryHeap<Item> = BinaryHeap::with_capacity(bound.min(4_096));
     let mut pos = 0usize;
+    // The heap holds up to `skip + limit` rows: while it grows, it counts
+    // against the row cap and the memory budget like the rows the plain
+    // path would have materialised (a large SKIP keeps every skipped row).
+    let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut push = |row: Row| -> Result<(), ExecError> {
         let mut vals = Vec::with_capacity(keys.len());
         for key in keys {
             vals.push(evaluate(&key.expression, &row, params)?);
+        }
+        if heap.len() < bound {
+            crate::exec::limits::check_row_cap(heap.len() + 1)?;
+            meter.add(crate::exec::memory::estimate_row_bytes(&row))?;
         }
         let item = Item {
             vals,

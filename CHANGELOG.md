@@ -221,7 +221,9 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   (long text included). The rows, their order (ties included, broken by the
   position the materialising path gives them) and the aggregate groups are
   those of the materialising path; streamed rows are not counted against
-  the row cap, while a result larger than the cap is still refused.
+  the row cap, while the rows the heap keeps are (with the query memory
+  budget), so a result or a `SKIP` window larger than the cap is still
+  refused.
   `NAMIDB_STREAM_PIPE=0` restores the materialising path. The fused
   single-hop aggregate keeps its rule of counting the rows its hop produces.
   A 2-hop expansion to more than a million messages with a date filter and a

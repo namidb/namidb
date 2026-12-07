@@ -434,4 +434,22 @@ async fn an_expansion_over_the_row_cap_answers_its_top_k() {
         on.as_ref().err().is_some_and(|e| e.contains("row cap")),
         "a 150-row result over a 100-row cap: {on:?}"
     );
+    // So is a window whose SKIP keeps more rows than the cap in the heap,
+    // as the materialising path refuses it, over one hop and over two.
+    for q in [
+        "MATCH (p:Person {mid: 0})<-[:C]-(m:Msg) RETURN m.mid AS mid ORDER BY m.date SKIP 120 LIMIT 3",
+        "MATCH (p:Person {mid: 0})<-[:C]-(m:Msg)-[:TAGGED]->(t:Tag) \
+         RETURN m.mid AS mid ORDER BY m.date, mid SKIP 120 LIMIT 3",
+    ] {
+        let on = run(&g, q, true, cap).await;
+        assert!(
+            on.as_ref().err().is_some_and(|e| e.contains("row cap")),
+            "a SKIP 120 window over a 100-row cap: `{q}` {on:?}"
+        );
+        assert_eq!(
+            rows_text(&run(&g, q, true, None).await.unwrap()),
+            rows_text(&run(&g, q, false, None).await.unwrap()),
+            "{q}"
+        );
+    }
 }
