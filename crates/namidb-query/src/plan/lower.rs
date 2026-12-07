@@ -753,7 +753,8 @@ fn lower_match(
     // driven by an UNWIND `row`) are lifted ABOVE the join and stay bound.
     // A part whose head re-uses an already-bound alias reuses that binding
     // instead of emitting a new scan (see `lower_node_pattern_head`).
-    let patterns = ctx.name_unique_rels(&m.patterns);
+    let patterns = split_shortest_path_endpoints(&m.patterns, ctx);
+    let patterns = ctx.name_unique_rels(&patterns);
     if m.optional && !optional_per_hop(m, &patterns, ctx) {
         // The pattern matches as a whole or not at all: lower it as a plain
         // MATCH over the outer row and keep the row with NULLs when it
@@ -783,6 +784,74 @@ fn lower_match(
         });
     }
     lower_match_body(m, &patterns, input, m.optional, ctx)
+}
+
+/// `p = shortestPath((a:L {k: 1})-[*]-(b:L {k: 2}))` declares its endpoints
+/// inline; the shortest-path operator needs them bound beforehand. Split
+/// each endpoint that carries labels or properties, is anonymous, or is not
+/// bound yet into its own pattern part ahead of the path, and leave the
+/// path naming the variables: `(a:L {k: 1}), (b:L {k: 2}), p =
+/// shortestPath((a)-[*]-(b))`, which is the same match.
+fn split_shortest_path_endpoints(parts: &[PatternPart], ctx: &mut LowerCtx) -> Vec<PatternPart> {
+    if !parts.iter().any(|p| p.shortest_path.is_some()) {
+        return parts.to_vec();
+    }
+    let mut bound: BTreeSet<String> = ctx.bindings.clone();
+    let mut out = Vec::with_capacity(parts.len() + 2);
+    for part in parts {
+        if part.shortest_path.is_none() || part.element.chain.len() != 1 {
+            bound.extend(crate::optimize::match_clause_aliases(
+                std::slice::from_ref(part),
+                None,
+            ));
+            out.push(part.clone());
+            continue;
+        }
+        let mut part = part.clone();
+        let (_, target) = &mut part.element.chain[0];
+        for node in [&mut part.element.head, target] {
+            let needs_split = node.binding.is_none()
+                || !node.labels.is_empty()
+                || node.properties.is_some()
+                || node
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| !bound.contains(&b.name));
+            if !needs_split {
+                continue;
+            }
+            let binding = match &node.binding {
+                Some(b) => b.clone(),
+                None => ctx.fresh_anon(node.span),
+            };
+            let mut declared = node.clone();
+            declared.binding = Some(binding.clone());
+            bound.insert(binding.name.clone());
+            out.push(PatternPart {
+                binding: None,
+                element: PatternElement {
+                    head: declared,
+                    chain: Vec::new(),
+                    span: node.span,
+                },
+                span: node.span,
+                shortest_path: None,
+            });
+            *node = NodePattern {
+                binding: Some(binding),
+                labels: Vec::new(),
+                label_disjunction: false,
+                properties: None,
+                span: node.span,
+            };
+        }
+        bound.extend(crate::optimize::match_clause_aliases(
+            std::slice::from_ref(&part),
+            None,
+        ));
+        out.push(part);
+    }
+    out
 }
 
 fn lower_match_body(
@@ -1206,15 +1275,26 @@ fn validate_shortest_path_pattern_v0(
         ));
     }
     let (rel, target) = &elem.chain[0];
-    // 3. Finite upper bound — `*..N` or `*min..N` or fixed `*N`. A parameterised
-    //    or open (`*`, `*N..`) upper bound is not statically finite.
+    // 3. A variable-length relationship. An open upper bound (`*`, `*0..`,
+    //    `*1..`) searches breadth-first until the target is reached or the
+    //    reachable graph is exhausted (each node is expanded once), under the
+    //    query's deadline and memory limit; with a lower bound of 2 or more
+    //    it is capped at `UNBOUNDED_VAR_LENGTH_CAP` hops like any open
+    //    variable-length pattern.
     match &rel.length {
-        Some(l) if l.max_param.is_none() && l.max < u32::MAX => {}
-        _ => {
+        Some(l) if l.max_param.is_none() => {}
+        Some(_) => {
             return Err(LowerError::new(
                 LowerErrorKind::UnsupportedFeature,
-                "shortestPath requires a finite upper bound \
-                 (e.g. `*..15` or `*1..5`); unbounded `*` is rejected",
+                "shortestPath does not take a parameter as its upper bound; \
+                 write the bound as a number or leave it open (`*`)",
+                rel.span,
+            ));
+        }
+        None => {
+            return Err(LowerError::new(
+                LowerErrorKind::UnsupportedFeature,
+                "shortestPath needs a variable-length relationship (e.g. `-[*]-` or `-[*..15]-`)",
                 rel.span,
             ));
         }

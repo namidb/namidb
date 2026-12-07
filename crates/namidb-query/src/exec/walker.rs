@@ -2651,7 +2651,15 @@ pub(crate) async fn execute_expand_projected_into(
     namidb_core::profile_scope!("walker::execute_expand");
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
-    let max = clamp_hop_max(length.as_ref().map(|l| l.max).unwrap_or(1));
+    let raw_max = length.as_ref().map(|l| l.max).unwrap_or(1);
+    // A shortest path with an open upper bound and a lower bound of at most
+    // one searches breadth-first with a visited set, so it ends once the
+    // target is reached or the reachable graph is exhausted: no hop cap.
+    let max = if shortest != crate::plan::ShortestMode::None && min <= 1 {
+        raw_max
+    } else {
+        clamp_hop_max(raw_max)
+    };
     // openCypher: an alias on a variable-length pattern (`[r:KNOWS*1..2]`,
     // any starred range — `*1..1` included) binds the LIST of traversed
     // relationships; only the unstarred fixed form binds a scalar.
@@ -3102,6 +3110,9 @@ pub(crate) async fn execute_expand_projected_into(
             frontier.clear();
         }
         for hop in 1..=max {
+            if frontier.is_empty() {
+                break;
+            }
             // A single seed's expansion can dwarf the whole result set (a
             // dense 6-hop enumeration is millions of walks), so the deadline
             // and row cap must fire INSIDE the traversal too — the
@@ -4471,6 +4482,10 @@ fn flip_direction(direction: RelationshipDirection) -> RelationshipDirection {
     }
 }
 
+/// Approximate bytes one reached node costs the bidirectional search: its
+/// visited entry and its parent entry with the edge that reached it.
+const BIDIRECTIONAL_ENTRY_BYTES: usize = 160;
+
 /// Meet-in-the-middle BFS for one `(src, dst)` pair in `First` mode.
 /// Expands, each round, the side whose next level reads fewer adjacency
 /// entries (the reverse side flips the pattern direction), records first-arrival parents per side, and keeps
@@ -4689,7 +4704,15 @@ async fn bidirectional_search(
     let flipped = flip_direction(direction);
     let mut best: Option<(u32, NodeId)> = None;
     loop {
-        let reach = fwd.depth + bwd.depth;
+        // An open upper bound can walk a whole component: keep the search
+        // under the query's deadline and working-memory budget.
+        crate::exec::limits::check_deadline()?;
+        crate::exec::memory::check_transient(
+            (fwd.parents.len() + bwd.parents.len())
+                .saturating_mul(BIDIRECTIONAL_ENTRY_BYTES)
+                .saturating_add((fwd.frontier.len() + bwd.frontier.len()).saturating_mul(16)),
+        )?;
+        let reach = fwd.depth.saturating_add(bwd.depth);
         if let Some((total, _)) = best {
             if reach >= total {
                 break;

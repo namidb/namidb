@@ -158,60 +158,73 @@ async fn all_shortest_paths_alice_to_dave_returns_minimum_length_only() {
 }
 
 #[tokio::test]
-async fn shortest_path_rejects_unbounded_star() {
-    // Open-ended `*` now parses (capped for ordinary expands), but shortestPath
-    // still requires a finite upper bound, so the lower must reject it.
-    let q = parse(
-        "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'}) \
-         MATCH p = shortestPath((a)-[:KNOWS*]-(b)) \
-         RETURN p",
-    )
-    .expect("open-ended `*` now parses");
-    let err = lower(&q).expect_err("shortestPath requires a finite upper bound");
-    assert!(
-        err.message.to_lowercase().contains("finite")
-            || err.message.to_lowercase().contains("bound"),
-        "error should mention the finite-bound requirement, got: {}",
-        err.message
-    );
+async fn shortest_path_with_an_open_upper_bound() {
+    // An open `*` searches breadth-first until the target is reached (it
+    // used to be refused).
+    let mut writer = WriterSession::open(store(), paths("sp-open"))
+        .await
+        .unwrap();
+    let _ = build_graph(&mut writer).await;
+    let snapshot = writer.snapshot();
+    for (q, hops) in [
+        (
+            "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Dave'}) \
+             MATCH p = shortestPath((a)-[:KNOWS*]-(b)) RETURN length(p) AS hops",
+            2,
+        ),
+        (
+            "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Eve'}) \
+             MATCH p = shortestPath((a)-[:KNOWS*1..]->(b)) RETURN length(p) AS hops",
+            3,
+        ),
+    ] {
+        let plan = lower(&parse(q).unwrap()).unwrap();
+        let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+        assert_eq!(rows.len(), 1, "{q}");
+        assert_eq!(
+            rows[0].get("hops"),
+            Some(&RuntimeValue::Integer(hops)),
+            "{q}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn shortest_path_rejects_unbound_endpoint() {
-    // `b` is not bound by a preceding MATCH and has no unique-key
-    // filter, so the lower must reject the shortestPath call.
+async fn shortest_path_to_a_new_endpoint_is_one_row_per_pair() {
+    // `b` is not bound by a preceding MATCH. Until 2.2.0 this lowered
+    // silently and `First` mode returned ONE arbitrary reachable node per
+    // seed instead of one row per (src, dst) pair (NDB-09), and it was then
+    // refused. The endpoint is now matched first, as its own pattern part,
+    // so the answer is one shortest path per pair.
     let mut writer = WriterSession::open(store(), paths("sp-unbound"))
         .await
         .unwrap();
     let _ = build_graph(&mut writer).await;
-
-    let q = parse(
-        "MATCH (a:Person {name: 'Alice'}) \
-         MATCH p = shortestPath((a)-[:KNOWS*..5]-(b:Person)) \
-         RETURN p",
-    )
-    .unwrap();
-    // `b` does have a binding (`b:Person`), but it's NEW — not in scope.
-    // Until 2.2.0 this lowered silently and `First` mode returned ONE
-    // arbitrary reachable node per seed instead of one row per (src, dst)
-    // pair — an openCypher divergence that read as data loss in the field
-    // (NDB-09). The lower now enforces the v0 previously-bound contract.
-    let err = lower(&q).expect_err("unbound shortestPath endpoint must be rejected");
-    assert!(
-        err.message.contains("must be bound by a previous MATCH"),
-        "error should name the previously-bound rule, got: {}",
-        err.message
-    );
-    assert!(
-        err.message.contains("`b`"),
-        "error should name the offending endpoint, got: {}",
-        err.message
+    let snapshot = writer.snapshot();
+    let q = "MATCH (a:Person {name: 'Alice'}) \
+             MATCH p = shortestPath((a)-[:KNOWS*..5]-(b:Person)) WHERE b <> a \
+             RETURN b.name AS name, length(p) AS hops";
+    let plan = lower(&parse(q).unwrap()).unwrap();
+    let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+    let mut got: Vec<(String, i64)> = rows
+        .iter()
+        .map(|r| match (r.get("name"), r.get("hops")) {
+            (Some(RuntimeValue::String(n)), Some(RuntimeValue::Integer(h))) => (n.clone(), *h),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("Bob".to_string(), 1),
+            ("Carol".to_string(), 1),
+            ("Dave".to_string(), 2),
+            ("Eve".to_string(), 1),
+        ]
     );
 }
 
-/// RFC-023 trail correctness: `nodes(p)` must carry the ACTUAL intermediate
-/// nodes. The back-reference emission used to fill every hop with the
-/// pre-bound endpoint value, so a 2-hop path returned ["n0", "n2", "n2"].
 #[tokio::test]
 async fn shortest_path_trail_carries_intermediate_nodes() {
     let mut writer = WriterSession::open(store(), paths("sp-trail"))
