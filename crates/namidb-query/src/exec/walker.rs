@@ -4823,6 +4823,13 @@ async fn execute_expand_shortest_grouped(
     let materialise_trail = path_binding.is_some();
     // One emitted path per hit: its trail and its relationship list.
     type PathHit = (Vec<RuntimeValue>, Vec<RuntimeValue>);
+    // A hit found by the BFS: the nodes it passes after the source and its
+    // relationships. The trail's node values are looked up only for the
+    // paths that are returned: looking up every node the search reaches
+    // (one storage read each, in sequence) made a search with two or more
+    // targets take seconds per level.
+    type PendingHit = (Vec<NodeId>, Vec<RuntimeValue>);
+    let mut node_cache: HashMap<NodeId, RuntimeValue> = HashMap::new();
     let mut out: Vec<Row> = Vec::new();
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut i = 0usize;
@@ -4887,6 +4894,7 @@ async fn execute_expand_shortest_grouped(
 
         // Hits per target: (trail, rel_values) per emitted path.
         let mut hits: HashMap<NodeId, Vec<PathHit>> = HashMap::new();
+        let mut pending: HashMap<NodeId, Vec<PendingHit>> = HashMap::new();
         let initial_trail = if materialise_trail {
             match run[0].get(source) {
                 Some(RuntimeValue::Node(n)) => vec![RuntimeValue::Node(n.clone())],
@@ -4947,8 +4955,11 @@ async fn execute_expand_shortest_grouped(
 
         struct PathState {
             tail: NodeId,
-            trail: Vec<RuntimeValue>,
+            /// The nodes after the source, when the trail is materialised.
+            nodes: Vec<NodeId>,
             rels: Vec<EdgeIdentity>,
+            /// The relationship values, when the trail or the relationship
+            /// list is bound.
             rel_values: Vec<RuntimeValue>,
         }
         let bfs_prune = min <= 1;
@@ -4960,9 +4971,10 @@ async fn execute_expand_shortest_grouped(
         };
         let mut visited_at_hop: HashSet<(NodeId, u32)> = HashSet::new();
         let bind_rels = rel_alias.is_some();
+        let keep_rel_values = bind_rels || materialise_trail;
         let mut frontier: Vec<PathState> = vec![PathState {
             tail: starting,
-            trail: initial_trail,
+            nodes: Vec::new(),
             rels: Vec::new(),
             rel_values: Vec::new(),
         }];
@@ -4975,7 +4987,10 @@ async fn execute_expand_shortest_grouped(
             if meter.active() {
                 let frontier_bytes = frontier
                     .iter()
-                    .map(|state| crate::exec::memory::estimate_values_bytes(&state.trail))
+                    .map(|state| {
+                        crate::exec::memory::estimate_values_bytes(&state.rel_values)
+                            .saturating_add(state.nodes.len() * std::mem::size_of::<NodeId>())
+                    })
                     .fold(0usize, usize::saturating_add);
                 crate::exec::memory::check_transient(meter.bytes().saturating_add(frontier_bytes))?;
             }
@@ -5028,31 +5043,23 @@ async fn execute_expand_shortest_grouped(
                     if hop_keyed_prune && !visited_at_hop.insert((target_id, hop)) {
                         continue;
                     }
-                    let rel_value = RuntimeValue::Rel(Box::new(RelValue::from(edge)));
-                    let mut new_trail = state.trail.clone();
+                    let mut new_nodes = state.nodes.clone();
                     if materialise_trail {
-                        new_trail.push(rel_value.clone());
-                        // The ACTUAL node reached at this hop (a pre-bound
-                        // endpoint value is only correct at the endpoint).
-                        match scan_node_for_id(snapshot, target_id).await? {
-                            Some(v) => {
-                                new_trail.push(RuntimeValue::Node(Box::new(NodeValue::from(v))))
-                            }
-                            None => new_trail.push(RuntimeValue::Null),
-                        }
+                        new_nodes.push(target_id);
                     }
                     let mut new_rel_values = state.rel_values.clone();
-                    if bind_rels {
-                        new_rel_values.push(rel_value);
+                    if keep_rel_values {
+                        new_rel_values.push(RuntimeValue::Rel(Box::new(RelValue::from(edge))));
                     }
                     let mut new_rels = state.rels.clone();
                     if let Some(k) = edge_key {
                         new_rels.push(k);
                     }
                     if hop >= min.max(1) && remaining.contains(&target_id) {
-                        hits.entry(target_id)
+                        pending
+                            .entry(target_id)
                             .or_default()
-                            .push((new_trail.clone(), new_rel_values.clone()));
+                            .push((new_nodes.clone(), new_rel_values.clone()));
                         level_hit.insert(target_id);
                         if shortest == crate::plan::ShortestMode::First {
                             // One path per (src, dst); later arrivals (even
@@ -5062,7 +5069,7 @@ async fn execute_expand_shortest_grouped(
                     }
                     next_frontier.push(PathState {
                         tail: target_id,
-                        trail: new_trail,
+                        nodes: new_nodes,
                         rels: new_rels,
                         rel_values: new_rel_values,
                     });
@@ -5082,6 +5089,36 @@ async fn execute_expand_shortest_grouped(
                 }
             }
             frontier = next_frontier;
+        }
+
+        // Build the returned paths: the ACTUAL node reached at each hop (a
+        // pre-bound endpoint value is only correct at the endpoint).
+        for (target, found) in pending {
+            let list = hits.entry(target).or_default();
+            for (nodes, rel_values) in found {
+                let mut trail = Vec::new();
+                if materialise_trail {
+                    trail.reserve(1 + 2 * nodes.len());
+                    trail.extend(initial_trail.iter().cloned());
+                    for (node, rel) in nodes.iter().zip(&rel_values) {
+                        trail.push(rel.clone());
+                        let value = match node_cache.get(node) {
+                            Some(v) => v.clone(),
+                            None => {
+                                let v = match scan_node_for_id(snapshot, *node).await? {
+                                    Some(v) => RuntimeValue::Node(Box::new(NodeValue::from(v))),
+                                    None => RuntimeValue::Null,
+                                };
+                                node_cache.insert(*node, v.clone());
+                                v
+                            }
+                        };
+                        trail.push(value);
+                    }
+                }
+                let rels = if bind_rels { rel_values } else { Vec::new() };
+                list.push((trail, rels));
+            }
         }
 
         // Emit per seed row in input order.
