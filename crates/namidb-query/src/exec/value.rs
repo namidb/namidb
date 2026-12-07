@@ -11,6 +11,33 @@ use namidb_core::id::NodeId;
 use namidb_core::value::Value as CoreValue;
 use namidb_storage::{EdgeView, NodeView};
 
+/// 3.7: how a JSON transport spells a non-finite float, which JSON numbers
+/// cannot hold: `"NaN"`, `"Infinity"` or `"-Infinity"` (the strings Neo4j's
+/// HTTP API and Jackson write). `None` for a finite float, and for every
+/// float under `NAMIDB_JSON_NONFINITE_NULL=1`, which restores the 3.6 null.
+pub fn json_non_finite(f: f64) -> Option<&'static str> {
+    static NULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if f.is_finite()
+        || *NULL.get_or_init(|| {
+            std::env::var("NAMIDB_JSON_NONFINITE_NULL").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true" | "yes"
+                )
+            })
+        })
+    {
+        return None;
+    }
+    Some(if f.is_nan() {
+        "NaN"
+    } else if f > 0.0 {
+        "Infinity"
+    } else {
+        "-Infinity"
+    })
+}
+
 /// A value produced or consumed by the executor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeValue {

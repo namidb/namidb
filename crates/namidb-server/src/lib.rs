@@ -9237,38 +9237,37 @@ fn row_values(rows: &[namidb_query::Row]) -> Vec<serde_json::Map<String, serde_j
         .collect()
 }
 
+/// A float as JSON: a number, or for NaN and the infinities the string
+/// [`namidb_query::exec::value::json_non_finite`] names (null under
+/// `NAMIDB_JSON_NONFINITE_NULL=1`).
+fn json_float(f: f64) -> serde_json::Value {
+    match serde_json::Number::from_f64(f) {
+        Some(n) => serde_json::Value::Number(n),
+        None => namidb_query::exec::value::json_non_finite(f)
+            .map_or(serde_json::Value::Null, |s| {
+                serde_json::Value::String(s.into())
+            }),
+    }
+}
+
 fn runtime_to_json(v: &RuntimeValue) -> serde_json::Value {
     use serde_json::Value as J;
     match v {
         RuntimeValue::Null => J::Null,
         RuntimeValue::Bool(b) => J::Bool(*b),
         RuntimeValue::Integer(n) => J::Number((*n).into()),
-        RuntimeValue::Float(f) => serde_json::Number::from_f64(*f)
-            .map(J::Number)
-            .unwrap_or(J::Null),
+        RuntimeValue::Float(f) => json_float(*f),
         RuntimeValue::String(s) => J::String(s.clone()),
         RuntimeValue::Bytes(b) => {
             use base64::Engine as _;
             J::String(base64::engine::general_purpose::STANDARD.encode(b))
         }
-        RuntimeValue::Vector(v) => J::Array(
-            v.iter()
-                .map(|x| {
-                    serde_json::Number::from_f64(*x as f64)
-                        .map(J::Number)
-                        .unwrap_or(J::Null)
-                })
-                .collect(),
-        ),
+        RuntimeValue::Vector(v) => J::Array(v.iter().map(|x| json_float(*x as f64)).collect()),
         // Dequantize int8 to floats so HTTP clients see a float vector.
         RuntimeValue::Vector8 { codes, scale } => J::Array(
             codes
                 .iter()
-                .map(|&c| {
-                    serde_json::Number::from_f64(c as f64 * *scale as f64)
-                        .map(J::Number)
-                        .unwrap_or(J::Null)
-                })
+                .map(|&c| json_float(c as f64 * *scale as f64))
                 .collect(),
         ),
         RuntimeValue::List(items) => J::Array(items.iter().map(runtime_to_json).collect()),
@@ -9347,6 +9346,38 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    // 3.7: NaN and the infinities are strings, not null, in JSON rows.
+    #[test]
+    fn non_finite_floats_render_as_strings_in_json() {
+        use serde_json::json;
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Float(f64::NAN)),
+            json!("NaN")
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Float(f64::INFINITY)),
+            json!("Infinity")
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Float(f64::NEG_INFINITY)),
+            json!("-Infinity")
+        );
+        assert_eq!(runtime_to_json(&RuntimeValue::Float(1.5)), json!(1.5));
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::List(vec![
+                RuntimeValue::Float(f64::NAN),
+                RuntimeValue::Map(
+                    [("x".to_string(), RuntimeValue::Float(f64::NEG_INFINITY))].into()
+                ),
+            ])),
+            json!(["NaN", {"x": "-Infinity"}])
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Vector(vec![1.0, f32::INFINITY])),
+            json!([1.0, "Infinity"])
+        );
+    }
 
     // 3.6 ffn (B2): temporal values reach HTTP JSON as ISO-8601.
     #[test]

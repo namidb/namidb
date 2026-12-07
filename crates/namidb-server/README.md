@@ -575,7 +575,7 @@ wire (GQL-aware drivers show the `50N42` polyfill for every failure); the
 | `Null`                | `null` |
 | `Bool`                | `true` / `false` |
 | `Integer`             | number (i64) |
-| `Float`               | number (f64) |
+| `Float`               | number (f64); `NaN`, `Infinity` and `-Infinity` as the strings `"NaN"`, `"Infinity"`, `"-Infinity"` (JSON numbers cannot hold them; `NAMIDB_JSON_NONFINITE_NULL=1` makes them `null`) |
 | `String`              | string |
 | `Bytes`               | base64 string |
 | `Vector(f32)`         | array of numbers |

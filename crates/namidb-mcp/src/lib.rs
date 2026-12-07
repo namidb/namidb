@@ -1586,7 +1586,10 @@ fn rv_to_json(v: &RuntimeValue) -> Value {
         RuntimeValue::Null => Value::Null,
         RuntimeValue::Bool(b) => json!(b),
         RuntimeValue::Integer(i) => json!(i),
-        RuntimeValue::Float(f) => json!(f),
+        RuntimeValue::Float(f) => match namidb_query::exec::value::json_non_finite(*f) {
+            Some(name) => json!(name),
+            None => json!(f),
+        },
         RuntimeValue::String(s) => json!(s),
         RuntimeValue::List(items) | RuntimeValue::Path(items) => {
             Value::Array(items.iter().map(rv_to_json).collect())
