@@ -234,6 +234,37 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   less. Most of what remains of such a query is decoding each endpoint's
   whole record to read its sort key: a node-view cache large enough for the
   working set (`NAMIDB_NODE_CACHE_BUDGET_MIB`) removes most of it when warm.
+- **Projected endpoint reads.** When an expansion's endpoints are bound with
+  only some of their properties (a filter and sort keys under a top-k, the
+  properties a statement returns or aggregates), each endpoint used to be
+  read whole: its record decompressed, every property decoded and the view
+  cached, to keep two values. Such reads (`Snapshot::batch_lookup_nodes_projected`)
+  now come from two in-memory structures built from what a node SST already
+  stores, so nothing on disk changes: the SST's structural columns (ids,
+  versions, tombstones, labels), decoded once into a sorted index, and the
+  SST's node-property pages, decoded one page of one property at a time and
+  then answering every endpoint that page covers. Versions are reconciled
+  across the memtable and every SST exactly as the whole read does, the
+  views carry every label, and an SST without property pages, too large for
+  the budget, or whose pages fail validation, is read whole as before; so
+  are small reads that would decode more pages than records. Applies to
+  single-hop endpoints whose binding is projected (not to path bindings,
+  variable-length hops or back-references), the paged single hop's keys and
+  page, and the survivors of a streamed top-k. The structures share one
+  process-wide cache, `NAMIDB_PROJECTED_READ_CACHE_MIB` (default a quarter of
+  `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, in addition to it; `0` turns the
+  cache and the route off). `NAMIDB_PROJECTED_NODE_READS=0` restores the
+  whole reads. An SST's index is built only once reads have asked it for a
+  sixteenth of its rows, so a few small reads on a cold reader never pay for
+  it, and a single hop the route would read whole takes its own label-proof
+  path instead. On a social graph of 0.33 million nodes (one connection,
+  median of five parameter sets) the five traversals that read most
+  endpoints went from 1.29 s, 2.70 s, 685 ms, 40 ms and 27 ms to 343 ms,
+  653 ms, 495 ms, 36 ms and 18 ms, and the server's memory from about
+  4.5 GiB to 1.1 GiB; on 3.2 million nodes the same traversals went from
+  23.0 s, 19.2 s, 5.09 s, 577 ms and 314 ms to 3.43 s, 5.83 s, 4.47 s,
+  232 ms and 65 ms, and 16 connections over the whole mix from 0.57
+  statements/s with 13 timeouts to 4.52 with none.
 - **In-memory adjacency is on by default.** The CSR adjacency cache
   (`NAMIDB_ADJACENCY`) was opt-in because it was keyed by the manifest
   version: every commit, a WAL group commit included, made it rebuild the
