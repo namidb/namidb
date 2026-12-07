@@ -636,6 +636,12 @@ fn collect_from_aggregate(agg: &AggregateExpr, req: &mut RequiredSet) {
             collect_from_expr(arg, req);
             collect_from_expr(percentile, req);
         }
+        AggregateExpr::FirstBy { arg, keys } => {
+            collect_from_expr(arg, req);
+            for k in keys {
+                collect_from_expr(&k.expression, req);
+            }
+        }
         AggregateExpr::Count { arg: None, .. } => {}
     }
 }

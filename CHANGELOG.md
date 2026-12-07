@@ -857,6 +857,20 @@ format 2). See **Upgrade and rollback**.
   less; the other reads are unchanged, and 16 connections running the
   whole read set on the larger graph completed about 10% more statements
   per second. `NAMIDB_METER_CARRY=0` estimates every row again as before.
+- **The first row of each group in a sort order is kept without the sort.**
+  `WITH ... ORDER BY k WITH g, head(collect(x))` (the latest or earliest `x`
+  of each group) sorted every input row and built a list of every `x` per
+  group, only to keep its first element. The planner now folds the sort into
+  the grouping: each group keeps the `x` of the row whose sort keys come
+  first, and the rows stream through without being held or sorted. It applies
+  when the sort has no SKIP or LIMIT, every collected list is read only
+  through `head()` (or `[0]`), and any other aggregate beside it is a
+  `count`. Answers do
+  not change: ties keep the earliest row, as the stable sort did, nulls are
+  skipped as `collect()` skips them, and the sort keys (and any argument that
+  can fail) are still evaluated for every row, so the same errors are raised.
+  `EXPLAIN` shows the aggregate as `firstBy(x, [keys])`;
+  `NAMIDB_FIRST_BY_AGGREGATE=0` keeps the sort.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a

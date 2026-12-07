@@ -985,6 +985,18 @@ pub enum AggregateExpr {
         percentile: Expression,
         continuous: bool,
     },
+    /// 3.7: `head(collect(arg))` over input sorted by `keys`, folded without
+    /// the sort (a per-group arg-min). The value is a list holding the `arg`
+    /// of the group's first row in key order whose `arg` is not null (ties
+    /// keep the earliest input row, as the stable sort did), or an empty list
+    /// when every `arg` is null, so the `head()` above it reads exactly what
+    /// it read from the sorted `collect()`. Never written by the lowering:
+    /// only `optimize::first_by` produces it, from a pure sort under a
+    /// grouping whose collected list is read through `head()` alone.
+    FirstBy {
+        arg: Expression,
+        keys: Vec<OrderKey>,
+    },
 }
 
 /// One element of a `CREATE` / `MERGE` pattern.
@@ -1096,6 +1108,7 @@ impl AggregateExpr {
             AggregateExpr::Percentile {
                 continuous: false, ..
             } => "percentileDisc",
+            AggregateExpr::FirstBy { .. } => "collect",
         }
     }
 
@@ -1108,7 +1121,8 @@ impl AggregateExpr {
             | AggregateExpr::Collect { distinct, .. } => *distinct,
             AggregateExpr::Min { .. }
             | AggregateExpr::Max { .. }
-            | AggregateExpr::Percentile { .. } => false,
+            | AggregateExpr::Percentile { .. }
+            | AggregateExpr::FirstBy { .. } => false,
         }
     }
 }

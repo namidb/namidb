@@ -17647,6 +17647,13 @@ enum StreamAcc {
         seen: Option<BTreeSet<String>>,
         items: Vec<RuntimeValue>,
     },
+    /// 3.7 `AggregateExpr::FirstBy`: the sort keys and value of the best row
+    /// so far; `pure` when the argument cannot fail, so it is evaluated only
+    /// for a row that beats the kept one.
+    FirstBy {
+        best: Option<(Vec<RuntimeValue>, RuntimeValue)>,
+        pure: bool,
+    },
 }
 
 /// Running state of [`sum_values`]: the same arithmetic, in the same order,
@@ -17750,6 +17757,10 @@ impl StreamAcc {
             AggregateExpr::Collect { distinct, .. } => StreamAcc::Collect {
                 seen: seen(*distinct),
                 items: Vec::new(),
+            },
+            AggregateExpr::FirstBy { arg, .. } => StreamAcc::FirstBy {
+                best: None,
+                pure: crate::optimize::first_by::arg_cannot_fail(arg),
             },
             _ => StreamAcc::Count(0),
         }
@@ -17877,6 +17888,9 @@ impl StreamAcc {
                     items.push(v);
                 }
             }
+            (StreamAcc::FirstBy { best, pure }, AggregateExpr::FirstBy { arg, keys }) => {
+                grown = first_by_step(best, *pure, arg, keys, row, params)?;
+            }
             _ => {
                 return Err(ExecError::Runtime(
                     "streamed aggregate state mismatch".into(),
@@ -17905,6 +17919,9 @@ impl StreamAcc {
             },
             StreamAcc::Min(v) | StreamAcc::Max(v) => v.unwrap_or(RuntimeValue::Null),
             StreamAcc::Collect { items, .. } => RuntimeValue::List(items),
+            StreamAcc::FirstBy { best, .. } => {
+                RuntimeValue::List(best.map(|(_, v)| vec![v]).unwrap_or_default())
+            }
         }
     }
 }
@@ -17989,8 +18006,49 @@ pub(crate) fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> boo
                     | AggregateExpr::Min { .. }
                     | AggregateExpr::Max { .. }
                     | AggregateExpr::Collect { .. }
+                    | AggregateExpr::FirstBy { .. }
             )
         })
+}
+
+/// Fold one row into a `FirstBy` state (see `AggregateExpr::FirstBy`): the
+/// row replaces the kept one when its keys sort strictly before the kept
+/// keys under `compare_keys` (the sort's own comparison, so equal keys keep
+/// the earlier row, as the stable sort did) and its argument is not null.
+/// The keys are evaluated for every row, as the sort did; a `pure` argument
+/// only for a row that beats the kept one, any other for every row, as
+/// `collect()` did. Returns the bytes the state grew by.
+fn first_by_step(
+    best: &mut Option<(Vec<RuntimeValue>, RuntimeValue)>,
+    pure: bool,
+    arg: &Expression,
+    keys: &[OrderKey],
+    row: &Row,
+    params: &Params,
+) -> Result<usize, ExecError> {
+    let mut vals = Vec::with_capacity(keys.len());
+    for k in keys {
+        vals.push(evaluate(&k.expression, row, params)?);
+    }
+    let better = best
+        .as_ref()
+        .is_none_or(|(kept, _)| compare_keys(&vals, kept, keys) == Ordering::Less);
+    if !better && pure {
+        return Ok(0);
+    }
+    let v = evaluate_agg_arg(arg, row, params)?;
+    if !better || v.is_null() {
+        return Ok(0);
+    }
+    let v = v.into_owned();
+    let bytes = crate::exec::memory::estimate_value_bytes(&v)
+        .saturating_add(crate::exec::memory::estimate_values_bytes(&vals));
+    let before = best.as_ref().map_or(0, |(k, v)| {
+        crate::exec::memory::estimate_value_bytes(v)
+            .saturating_add(crate::exec::memory::estimate_values_bytes(k))
+    });
+    *best = Some((vals, v));
+    Ok(bytes.saturating_sub(before))
 }
 
 /// The streamed grouping state of [`execute_aggregate_streaming`]: rows are
@@ -18670,6 +18728,18 @@ fn aggregate_over(
         AggregateExpr::Collect { arg, distinct } => {
             let vals = collect_non_null(rows, arg, *distinct, params)?;
             Ok(RuntimeValue::List(vals))
+        }
+        AggregateExpr::FirstBy { arg, keys } => {
+            let pure = crate::optimize::first_by::arg_cannot_fail(arg);
+            let mut best = None;
+            let mut guard = crate::exec::limits::DeadlineProbe::new();
+            for row in rows {
+                guard.tick()?;
+                first_by_step(&mut best, pure, arg, keys, row, params)?;
+            }
+            Ok(RuntimeValue::List(
+                best.map(|(_, v)| vec![v]).unwrap_or_default(),
+            ))
         }
         AggregateExpr::Stdev {
             arg,
@@ -22046,6 +22116,12 @@ fn collect_plan_references(
                         collect_referenced_variables(arg, out);
                         collect_referenced_variables(percentile, out);
                     }
+                    AggregateExpr::FirstBy { arg, keys } => {
+                        collect_referenced_variables(arg, out);
+                        for key in keys {
+                            collect_referenced_variables(&key.expression, out);
+                        }
+                    }
                     AggregateExpr::Count { arg: None, .. } => {}
                 }
             }
@@ -22300,6 +22376,12 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
             } => {
                 read(arg, live);
                 read(percentile, live);
+            }
+            AggregateExpr::FirstBy { arg, keys } => {
+                read(arg, live);
+                for key in keys {
+                    read(&key.expression, live);
+                }
             }
         }
     }

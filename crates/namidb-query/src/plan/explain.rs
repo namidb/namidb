@@ -1068,6 +1068,16 @@ fn format_aggregate(agg: &AggregateExpr) -> String {
             arg,
             percentile
         ),
+        AggregateExpr::FirstBy { arg, keys } => {
+            let keys: Vec<String> = keys
+                .iter()
+                .map(|k| match k.direction {
+                    OrderDirection::Desc => format!("{} DESC", k.expression),
+                    OrderDirection::Asc => format!("{} ASC", k.expression),
+                })
+                .collect();
+            format!("firstBy({}, [{}])", arg, keys.join(", "))
+        }
     }
 }
 

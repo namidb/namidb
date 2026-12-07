@@ -35,6 +35,7 @@ pub mod bound_chain;
 pub mod correlated_lookup;
 pub mod decorrelation;
 pub mod edge_count_pushdown;
+pub mod first_by;
 pub mod join_conversion;
 pub mod join_reorder;
 pub mod label_scan;
@@ -105,7 +106,11 @@ pub fn optimize(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
     // edge types instead of enumerating paths. Last, on the final shape:
     // it needs the settled scan (pushed predicates, projection) and the
     // final Expand chain, and nothing downstream should reshape it.
-    path_count::apply_path_count(settled, catalog)
+    let counted = path_count::apply_path_count(settled, catalog);
+    // 3.7: a pure sort under a grouping read through `head(collect())`
+    // becomes a per-group arg-min. Last: it removes the sort the passes
+    // above may still reshape, and adds no property reads.
+    first_by::apply_first_by(counted)
 }
 
 fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
