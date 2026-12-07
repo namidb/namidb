@@ -24,6 +24,7 @@ use crate::parser::{
 // 3.6 fcy: COUNT { } / COLLECT { } subquery expressions and the
 // CALL { } IN TRANSACTIONS batch plan.
 mod subquery_expr;
+pub use subquery_expr::set_endpoint_value_hoist_for_tests;
 pub use subquery_expr::{
     in_transactions_imports, lower_in_transactions_batch, InTransactionsImport,
     IN_TRANSACTIONS_ROWS_PARAM,

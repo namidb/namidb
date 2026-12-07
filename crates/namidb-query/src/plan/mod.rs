@@ -22,4 +22,4 @@ pub use logical::{
     output_columns, AggregateExpr, LogicalPlan, OrderKey, ProcNodeProjection, ProcedureLimitHint,
     ProjectionItem, RowCount, ShortestMode,
 };
-pub use lower::{lower, LowerError, LowerErrorKind};
+pub use lower::{lower, set_endpoint_value_hoist_for_tests, LowerError, LowerErrorKind};

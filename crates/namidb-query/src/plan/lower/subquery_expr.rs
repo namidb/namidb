@@ -58,23 +58,166 @@ fn endpoint_call(expr: &Expression) -> Option<bool> {
 /// nodes of a pattern comprehension). The hoisted columns are pushed to
 /// `introduced`: the caller takes them out of scope once the `WHERE` has
 /// read them, so `WITH *` / `RETURN *` do not see them.
+///
+/// 3.7: `startNode(r).key` hoists the property value rather than the node,
+/// so each match row carries a scalar instead of a copy of the node, and
+/// within one `WHERE` the same call on the same variable (`startNode(r)`,
+/// `startNode(r).id`) is looked up once and shared
+/// (`NAMIDB_ENDPOINT_VALUE_HOIST=0` hoists every call as a node, as before).
 pub(super) fn hoist_bound_endpoints(
+    where_: &mut Expression,
+    plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+    introduced: &mut Vec<String>,
+) -> Result<LogicalPlan, LowerError> {
+    let mut shared = Vec::new();
+    hoist_bound_endpoints_shared(where_, plan, ctx, introduced, &mut shared)
+}
+
+thread_local! {
+    static ENDPOINT_VALUE_TEST_SWITCH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override `NAMIDB_ENDPOINT_VALUE_HOIST` on the CURRENT thread (`None`
+/// restores the process setting). For differential tests.
+pub fn set_endpoint_value_hoist_for_tests(on: Option<bool>) {
+    ENDPOINT_VALUE_TEST_SWITCH.with(|cell| cell.set(on));
+}
+
+fn endpoint_value_hoist() -> bool {
+    static PROCESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ENDPOINT_VALUE_TEST_SWITCH
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| {
+            *PROCESS.get_or_init(|| {
+                std::env::var("NAMIDB_ENDPOINT_VALUE_HOIST")
+                    .map(|raw| {
+                        !matches!(
+                            raw.trim().to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        )
+                    })
+                    .unwrap_or(true)
+            })
+        })
+}
+
+/// `startNode(x)` / `endNode(x)` with `x` reading only bound variables:
+/// `Some((start, sharing key))`, the key set when `x` is a plain variable
+/// (the same call then always reads the same value within one `WHERE`).
+fn bound_endpoint_call(expr: &Expression, ctx: &LowerCtx) -> Option<(bool, Option<String>)> {
+    let start = endpoint_call(expr)?;
+    let ExpressionKind::FunctionCall { args, .. } = &expr.kind else {
+        unreachable!("checked")
+    };
+    let bound = !hoistable(&args[0])
+        && crate::optimize::expression_aliases(&args[0])
+            .iter()
+            .all(|a| ctx.bindings.contains(a));
+    if !bound {
+        return None;
+    }
+    let key = match &args[0].kind {
+        ExpressionKind::Variable(v) => {
+            Some(format!("{}({})", if start { "s" } else { "e" }, v.name))
+        }
+        _ => None,
+    };
+    Some((start, key))
+}
+
+fn hoist_bound_endpoints_shared(
     where_: &mut Expression,
     mut plan: LogicalPlan,
     ctx: &mut LowerCtx,
     introduced: &mut Vec<String>,
+    shared: &mut Vec<(String, String)>,
 ) -> Result<LogicalPlan, LowerError> {
-    if endpoint_call(where_).is_some() {
-        let ExpressionKind::FunctionCall { args, .. } = &where_.kind else {
-            unreachable!("checked")
-        };
-        let bound = !hoistable(&args[0])
-            && crate::optimize::expression_aliases(&args[0])
-                .iter()
-                .all(|a| ctx.bindings.contains(a));
-        if bound {
-            return hoist_subqueries(where_, plan, ctx, introduced);
+    let value_hoist = endpoint_value_hoist();
+    if value_hoist {
+        if let ExpressionKind::Property(p) = &where_.kind {
+            if let Some((start, key)) = bound_endpoint_call(&p.target, ctx) {
+                let key = key.map(|k| format!("{k}.{}", p.key.name));
+                if let Some((_, alias)) = shared.iter().find(|(k, _)| Some(k) == key.as_ref()) {
+                    *where_ = var(alias, where_.span);
+                    return Ok(plan);
+                }
+                let span = where_.span;
+                let ExpressionKind::FunctionCall { args, .. } = &p.target.kind else {
+                    unreachable!("checked")
+                };
+                let arg = args[0].clone();
+                let property_key = p.key.clone();
+                let imports: Vec<String> = crate::optimize::expression_aliases(&arg)
+                    .into_iter()
+                    .filter(|a| ctx.bindings.contains(a))
+                    .collect();
+                let node_alias = fresh_name(ctx, "end");
+                let value_alias = fresh_name(ctx, "endv");
+                let id_fn = if start { " startnodeid" } else { " endnodeid" };
+                let lookup = LogicalPlan::NodeById {
+                    input: Box::new(LogicalPlan::Argument { bindings: imports }),
+                    label: None,
+                    alias: node_alias.clone(),
+                    id: Expression {
+                        kind: ExpressionKind::FunctionCall {
+                            name: ast::QualifiedName {
+                                segments: vec![ast::Identifier::new(id_fn, span)],
+                                span,
+                            },
+                            args: vec![arg],
+                            distinct: false,
+                        },
+                        span,
+                    },
+                };
+                // Only the value leaves the subplan: the node is read for it
+                // and dropped. A missing node finds no row and pads null, as
+                // `null.key` is null.
+                let subplan = LogicalPlan::Project {
+                    input: Box::new(lookup),
+                    items: vec![ProjectionItem {
+                        expression: Expression {
+                            kind: ExpressionKind::Property(Box::new(ast::PropertyAccess {
+                                target: var(&node_alias, span),
+                                key: property_key,
+                                span,
+                            })),
+                            span,
+                        },
+                        alias: value_alias.clone(),
+                    }],
+                    distinct: false,
+                    discard_input_bindings: true,
+                };
+                plan = LogicalPlan::Apply {
+                    input: Box::new(plan),
+                    subplan: Box::new(subplan),
+                    optional: Some(vec![value_alias.clone()]),
+                };
+                ctx.bindings.insert(value_alias.clone());
+                introduced.push(value_alias.clone());
+                if let Some(key) = key {
+                    shared.push((key, value_alias.clone()));
+                }
+                *where_ = var(&value_alias, span);
+                return Ok(plan);
+            }
         }
+    }
+    if let Some((_, key)) = bound_endpoint_call(where_, ctx) {
+        if value_hoist {
+            if let Some((_, alias)) = shared.iter().find(|(k, _)| Some(k) == key.as_ref()) {
+                *where_ = var(alias, where_.span);
+                return Ok(plan);
+            }
+        }
+        plan = hoist_subqueries(where_, plan, ctx, introduced)?;
+        if let (true, Some(key), ExpressionKind::Variable(v)) = (value_hoist, key, &where_.kind) {
+            shared.push((key, v.name.clone()));
+        }
+        return Ok(plan);
     }
     use ExpressionKind as K;
     let mut children: Vec<&mut Expression> = Vec::new();
@@ -116,7 +259,7 @@ pub(super) fn hoist_bound_endpoints(
         _ => {}
     }
     for child in children {
-        plan = hoist_bound_endpoints(child, plan, ctx, introduced)?;
+        plan = hoist_bound_endpoints_shared(child, plan, ctx, introduced, shared)?;
     }
     Ok(plan)
 }
