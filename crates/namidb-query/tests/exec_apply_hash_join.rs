@@ -203,6 +203,15 @@ const QUERIES: &[&str] = &[
     // Two optional patterns in a row, the second over the first's rows.
     "MATCH (a:P) WHERE a.id < 10 OPTIONAL MATCH (a)-[:I]->(g)-[:O]->(q) \
      OPTIONAL MATCH (q)-[:C]->(c)-[:K]->(a) RETURN a.id AS a, q.id AS q, c.id AS c",
+    // Hop targets read only by identity in the residual, not above.
+    "MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b)-[:K]->(c) WHERE c = a \
+     RETURN a.id AS a, count(b) AS n ORDER BY a",
+    "MATCH (a:P)-[:K]-(x) WITH a, collect(x) AS xs \
+     OPTIONAL MATCH (a)-[:I]->(g)-[:M]->(c) WHERE NOT c IN xs AND c <> a \
+     RETURN a.id AS a, count(g) AS n ORDER BY a",
+    "MATCH (a:P)-[:K]-(x) WITH a, collect(x) AS xs \
+     OPTIONAL MATCH (a)-[:I]->(g)-[:M]->(c:P) WHERE c IN xs OR c.w = 1 \
+     RETURN a.id AS a, count(g) AS n, collect(labels(c)) AS l ORDER BY a",
     // A correlated CALL subquery over a chain.
     "MATCH (g:G) CALL { WITH g MATCH (g)-[:O]->(q)-[:C]->(f) RETURN count(f) AS n } \
      RETURN g.id AS g, n",

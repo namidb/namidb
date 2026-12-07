@@ -222,6 +222,10 @@ pub(crate) async fn apply_hash_join(
     routing: &PlanRouting,
     keep: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
+    // A hop target only the residual reads, by identity, and nothing above
+    // keeps, binds as an id-only stub instead of a hydrated node.
+    let stubbed = keep.and_then(|keep| stub_routing(shape, keep, routing));
+    let chain_routing = stubbed.as_ref().unwrap_or(routing);
     let mut out = Vec::with_capacity(rows.len());
     let mark = crate::exec::memory::frame_base();
     let mut meter = crate::exec::memory::GrowthMeter::new();
@@ -280,7 +284,7 @@ pub(crate) async fn apply_hash_join(
             batch,
             snapshot,
             params,
-            routing,
+            chain_routing,
         )
         .await
         {
@@ -346,6 +350,92 @@ pub(crate) async fn apply_hash_join(
     }
     meter.finish(&out)?;
     Ok(out)
+}
+
+/// `routing` with the chain's hop targets bound as id-only stubs where
+/// that cannot change an answer: the target is not one of the imported
+/// bindings, nothing above the Apply keeps it (`keep`), no Filter inside
+/// the chain reads it, and the residual reads it only by identity (`x IN
+/// list`, `x = y`, `x <> y`, which compare nodes by id). `None` when no
+/// target qualifies.
+fn stub_routing(
+    shape: &Shape<'_>,
+    keep: &BTreeSet<String>,
+    routing: &PlanRouting,
+) -> Option<PlanRouting> {
+    let mut targets = Vec::new();
+    let mut filtered: BTreeSet<String> = BTreeSet::new();
+    let mut plan = shape.chain;
+    loop {
+        match plan {
+            LogicalPlan::Filter { input, predicate } => {
+                filtered.extend(crate::optimize::expression_aliases(predicate));
+                plan = input;
+            }
+            LogicalPlan::Expand {
+                input,
+                target_alias,
+                back_reference: false,
+                ..
+            } => {
+                targets.push(target_alias);
+                plan = input;
+            }
+            LogicalPlan::Expand { input, .. } => plan = input,
+            _ => break,
+        }
+    }
+    let mut stubbed: Option<PlanRouting> = None;
+    for target in targets {
+        if keep.contains(target)
+            || filtered.contains(target)
+            || shape.keys.contains(target)
+            || shape.lent.contains(target)
+            || !shape
+                .residual
+                .iter()
+                .all(|predicate| reads_only_identity(predicate, target))
+        {
+            continue;
+        }
+        let base = stubbed.as_ref().unwrap_or(routing);
+        if let Some(next) = base.with_stub_target(target) {
+            stubbed = Some(next);
+        }
+    }
+    stubbed
+}
+
+/// Whether every read of `alias` in `expr` reads only its identity: an
+/// `alias IN <list>`, or an `=` / `<>` with `alias` on one side, the other
+/// side not reading it, under AND / OR / XOR / NOT.
+fn reads_only_identity(expr: &Expression, alias: &str) -> bool {
+    use crate::parser::ast::{BinaryOp, UnaryOp};
+    use crate::parser::ExpressionKind;
+    let is_alias =
+        |e: &Expression| matches!(&e.kind, ExpressionKind::Variable(i) if i.name == alias);
+    let mentions = |e: &Expression| crate::optimize::expression_aliases(e).contains(alias);
+    match &expr.kind {
+        ExpressionKind::In { item, list } if is_alias(item) => !mentions(list),
+        ExpressionKind::Binary {
+            op: BinaryOp::Eq | BinaryOp::Ne,
+            left,
+            right,
+        } if is_alias(left) || is_alias(right) => {
+            let other = if is_alias(left) { right } else { left };
+            !mentions(other)
+        }
+        ExpressionKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or | BinaryOp::Xor,
+            left,
+            right,
+        } => reads_only_identity(left, alias) && reads_only_identity(right, alias),
+        ExpressionKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => reads_only_identity(expr, alias),
+        _ => !mentions(expr),
+    }
 }
 
 /// Whether the residual holds for one probed pair. The imported bindings it
