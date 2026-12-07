@@ -460,6 +460,45 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   walk from posts to a list of a person's friends and friends of friends
   (481 people) went from 8.6 s to 165 ms, the time of the same walk written
   without the list, and with one more hop from 72 s to 0.48 s.
+- **allShortestPaths between two nodes meets in the middle.** The search
+  kept one state per partial path, copying each path's nodes and
+  relationships at every level and reading the adjacency of every state's
+  last node, repeats included, up to the level that reaches the target. For
+  one pair it now expands whole levels from both ends over nodes, stops at
+  the first level where they meet (which fixes the shortest length), and
+  enumerates the shortest paths from the relationships that lead there, in
+  the order the old search returned them. The paths and their order are
+  unchanged (compared row for row with the old search over generated graphs
+  with parallel paths, self-loops and deleted nodes). On a social-network
+  dataset of some 300,000 nodes a pair three hops apart went from about
+  110 ms to about 5 ms. `NAMIDB_ALL_SHORTEST_BIDIRECTIONAL=0` keeps the old
+  search.
+- **Endpoint values in a WHERE are read once.** A `WHERE` comparing
+  `startNode(r).id` or `endNode(r).id` of a relationship bound earlier
+  looked each call up separately and carried the whole node on every row of
+  the pattern under it; an OR of endpoint comparisons
+  (`(a.id = startNode(r).id AND b.id = endNode(r).id) OR (...)`) made eight
+  lookups and eight node copies per row. The property value is now hoisted
+  instead of the node, and the same call on the same variable is looked up
+  once per `WHERE`: two lookups, and a number per row. With the shortest
+  path change above, a path weighting that runs two such pattern
+  comprehensions per relationship of every shortest path between two people
+  went from 580 to 310 ms with one connection and from 830 to 400 ms with
+  16 (on the dataset above, eight cores), and from 5.4 to 3.3 s with one
+  connection on a dataset ten times larger. `NAMIDB_ENDPOINT_VALUE_HOIST=0`
+  hoists every call as a node, as before.
+- **Chains toward a bound node with a filtered first node.** The two rules
+  above kept the written plan when the chain's first node had a filter that
+  pushdown folds into its scan (`(p:Person {gender: 'female'})-...`,
+  `WHERE p.age < 30`). The folded filter is now turned back into the exact
+  expression it came from and applied on top of the walk from the bound end,
+  and the cost check starts the walk from the scan on the rows that filter
+  keeps. Answers are unchanged (checked against the written plan and the
+  naive plan over generated graphs). On the dataset above, a two-hop chain
+  from persons of one gender toward a bound person went from 85 to 2.6 ms,
+  one from the comments of one browser from 630 to 5 ms, and one from the
+  long posts of a collected list of friends from 340 to 4 ms.
+  `NAMIDB_ANCHOR_SCAN_PREDICATES=0` keeps the written plan for such chains.
 
 ### Fixed
 
