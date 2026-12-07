@@ -33,9 +33,9 @@
 //! On L2 hit we promote into L1 so the rest of the snapshot bypasses L2
 //! entirely. On L3 hit we insert into both L1 and L2.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use namidb_core::{NodeId, Value};
 
@@ -213,9 +213,241 @@ pub(crate) fn persisted_generation(
     id
 }
 
-/// Compound cache key. Hash by all four fields so two snapshots that share
-/// `namespace` + logical node generation see the same slot for the same
-/// `(label, node_id)`.
+/// Env knob for the eviction policy of every [`NodeViewCache`]: `fifo`
+/// restores the pre-3.7 first-in-first-out order (no probation queue, hits
+/// never extend a view's residency). Anything else, or unset, selects the
+/// scan-resistant S3-FIFO policy described on [`NodeViewCache`].
+pub const NODE_CACHE_EVICTION_ENV: &str = "NAMIDB_NODE_CACHE_EVICTION";
+
+/// Env knob for the number of independently locked shards of the shared
+/// cache (rounded down to a power of two, 1 to 256). Unset derives it from
+/// the capacity: one shard per 4 MiB, at most 64, so a small cache (a
+/// snapshot's L1, a test) stays one exact shard.
+pub const NODE_CACHE_SHARDS_ENV: &str = "NAMIDB_NODE_CACHE_SHARDS";
+
+const MIN_SHARD_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_SHARDS: usize = 64;
+/// Hits a view can bank before main-queue eviction stops granting another
+/// pass (the S3-FIFO frequency cap).
+const MAX_FREQ: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvictionPolicy {
+    /// Small probation FIFO, main FIFO with reinsertion, ghost keys.
+    S3Fifo,
+    /// Insertion order, nothing else (the pre-3.7 behaviour).
+    Fifo,
+}
+
+fn eviction_policy() -> EvictionPolicy {
+    static POLICY: OnceLock<EvictionPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        match std::env::var(NODE_CACHE_EVICTION_ENV)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Ok("fifo") => EvictionPolicy::Fifo,
+            _ => EvictionPolicy::S3Fifo,
+        }
+    })
+}
+
+fn shard_count_for(capacity_bytes: usize) -> usize {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    let wanted = OVERRIDE
+        .get_or_init(|| {
+            std::env::var(NODE_CACHE_SHARDS_ENV)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .map(|shards| shards.clamp(1, 256))
+        })
+        .unwrap_or_else(|| (capacity_bytes / MIN_SHARD_BYTES).clamp(1, DEFAULT_MAX_SHARDS));
+    // Largest power of two not above `wanted`.
+    1usize << (usize::BITS - 1 - wanted.max(1).leading_zeros())
+}
+
+/// Per-process random seed of the key hash: node ids are caller-supplied,
+/// so the bucket a key lands in must not be predictable from outside.
+fn hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        use std::hash::BuildHasher;
+        std::collections::hash_map::RandomState::new().hash_one(0x6e61_6d69_6462_u64)
+    })
+}
+
+#[inline]
+fn folded_multiply(a: u64, b: u64) -> u64 {
+    let full = (a as u128).wrapping_mul(b as u128);
+    (full as u64) ^ ((full >> 64) as u64)
+}
+
+/// A small seeded multiply-fold hasher for the cache's fixed-width slot keys
+/// (and the one-time hash of a key scope). The keys are three integers, so
+/// SipHash's per-byte cost bought nothing here.
+#[derive(Clone, Copy)]
+struct SlotHasher {
+    acc: u64,
+    seed: u64,
+}
+
+impl std::hash::Hasher for SlotHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_le_bytes(*chunk));
+        }
+        let mut tail = [0u8; 8];
+        tail[..rest.len()].copy_from_slice(rest);
+        // The length in the top byte keeps "ab"+"c" and "a"+"bc" apart.
+        self.write_u64(u64::from_le_bytes(tail) ^ ((bytes.len() as u64) << 56));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.acc = folded_multiply(self.acc ^ value, self.seed ^ 0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        folded_multiply(self.acc, 0x2d35_8dcc_aa6c_78a5)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SlotBuildHasher {
+    seed: u64,
+}
+
+impl Default for SlotBuildHasher {
+    fn default() -> Self {
+        Self { seed: hash_seed() }
+    }
+}
+
+impl std::hash::BuildHasher for SlotBuildHasher {
+    type Hasher = SlotHasher;
+    #[inline]
+    fn build_hasher(&self) -> SlotHasher {
+        SlotHasher {
+            acc: self.seed,
+            seed: self.seed,
+        }
+    }
+}
+
+struct ScopeInner {
+    namespace: Arc<str>,
+    label: Box<str>,
+    /// Seeded hash of `(namespace, label)`, computed once.
+    hash: u64,
+}
+
+/// The `(namespace, label)` part of a [`NodeCacheKey`], with its hash
+/// computed once. A snapshot builds one per label it looks up
+/// ([`NodeKeyScopes`]), so a probe hashes three integers instead of two
+/// strings and builds its key without allocating.
+///
+/// Equality is exact: two scopes are equal only when their namespace and
+/// label strings are, so the precomputed hash only ever narrows a search and
+/// never decides a match. That keeps the shared cache's tenant isolation
+/// independent of hash collisions.
+#[derive(Clone)]
+pub struct NodeKeyScope(Arc<ScopeInner>);
+
+impl NodeKeyScope {
+    pub fn new(namespace: impl Into<Arc<str>>, label: &str) -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let namespace = namespace.into();
+        let mut hasher = SlotBuildHasher::default().build_hasher();
+        hasher.write(namespace.as_bytes());
+        hasher.write(label.as_bytes());
+        let hash = hasher.finish();
+        Self(Arc::new(ScopeInner {
+            namespace,
+            label: label.into(),
+            hash,
+        }))
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.0.namespace
+    }
+
+    pub fn label(&self) -> &str {
+        &self.0.label
+    }
+
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.hash == other.0.hash
+                && self.0.label == other.0.label
+                && self.0.namespace == other.0.namespace)
+    }
+}
+
+impl std::fmt::Debug for NodeKeyScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeKeyScope")
+            .field("namespace", &self.namespace())
+            .field("label", &self.label())
+            .finish()
+    }
+}
+
+/// The key scopes of one snapshot: one per label it looks nodes up under,
+/// built on first use. The unlabelled scope (the batch paths' `""`) is built
+/// up front.
+pub struct NodeKeyScopes {
+    namespace: Arc<str>,
+    unlabelled: NodeKeyScope,
+    labelled: std::sync::RwLock<Vec<NodeKeyScope>>,
+}
+
+/// Labels a snapshot remembers scopes for; any further label builds a
+/// one-off scope per key (correct, only slower).
+const SNAPSHOT_SCOPE_LABELS: usize = 64;
+
+impl NodeKeyScopes {
+    pub fn new(namespace: Arc<str>) -> Self {
+        Self {
+            unlabelled: NodeKeyScope::new(namespace.clone(), ""),
+            namespace,
+            labelled: std::sync::RwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn scope(&self, label: &str) -> NodeKeyScope {
+        if label.is_empty() {
+            return self.unlabelled.clone();
+        }
+        let read = |scopes: &[NodeKeyScope]| scopes.iter().find(|s| s.label() == label).cloned();
+        if let Some(found) = read(&self.labelled.read().unwrap_or_else(|p| p.into_inner())) {
+            return found;
+        }
+        let mut labelled = self.labelled.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(found) = read(&labelled) {
+            return found;
+        }
+        let scope = NodeKeyScope::new(self.namespace.clone(), label);
+        if labelled.len() < SNAPSHOT_SCOPE_LABELS {
+            labelled.push(scope.clone());
+        }
+        scope
+    }
+}
+
+impl std::fmt::Debug for NodeKeyScopes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeKeyScopes")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Compound cache key: `(namespace, logical node generation, label,
+/// node_id)`.
 ///
 /// `namespace` is the object-store namespace prefix (`<root>/<ns>`, no
 /// trailing slash — [`crate::paths::NamespacePaths::namespace_prefix`]).
@@ -223,16 +455,16 @@ pub(crate) fn persisted_generation(
 /// tenants can hold the same `(logical_generation, label, node_id)` triple
 /// with different data (generations count per namespace and node
 /// ids are caller-supplied), so omitting it would serve one tenant's rows
-/// to another. `Arc<str>` keeps per-entry clones at pointer cost — every
-/// key of one snapshot shares the same allocation.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// to another. The namespace and label live in a shared [`NodeKeyScope`]
+/// whose hash is computed once, so cloning or hashing a key costs no string
+/// work.
+#[derive(Clone)]
 pub struct NodeCacheKey {
-    pub namespace: Arc<str>,
+    scope: NodeKeyScope,
     /// Logical node-data generation. Edge-only manifest commits and physical
     /// flushes preserve it; a committed node mutation advances it. The public
     /// field name is retained for source compatibility with 2.0.x callers.
     pub manifest_version: u64,
-    pub label: String,
     pub node_id: NodeId,
 }
 
@@ -240,15 +472,89 @@ impl NodeCacheKey {
     pub fn new(
         namespace: impl Into<Arc<str>>,
         manifest_version: u64,
-        label: impl Into<String>,
+        label: impl AsRef<str>,
         node_id: NodeId,
     ) -> Self {
-        Self {
-            namespace: namespace.into(),
+        Self::with_scope(
+            NodeKeyScope::new(namespace, label.as_ref()),
             manifest_version,
-            label: label.into(),
+            node_id,
+        )
+    }
+
+    pub fn with_scope(scope: NodeKeyScope, manifest_version: u64, node_id: NodeId) -> Self {
+        Self {
+            scope,
+            manifest_version,
             node_id,
         }
+    }
+
+    pub fn namespace(&self) -> &str {
+        self.scope.namespace()
+    }
+
+    pub fn label(&self) -> &str {
+        self.scope.label()
+    }
+
+    #[inline]
+    fn slot(&self) -> SlotKey {
+        SlotKey {
+            scope: self.scope.0.hash,
+            generation: self.manifest_version,
+            id: *self.node_id.as_bytes(),
+        }
+    }
+}
+
+impl PartialEq for NodeCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.manifest_version == other.manifest_version
+            && self.node_id == other.node_id
+            && self.scope.same(&other.scope)
+    }
+}
+
+impl Eq for NodeCacheKey {}
+
+impl std::hash::Hash for NodeCacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.slot(), state);
+    }
+}
+
+impl std::fmt::Debug for NodeCacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeCacheKey")
+            .field("namespace", &self.namespace())
+            .field("manifest_version", &self.manifest_version)
+            .field("label", &self.label())
+            .field("node_id", &self.node_id)
+            .finish()
+    }
+}
+
+/// Fixed-width map key: the scope's precomputed hash stands in for its two
+/// strings, which the entry keeps and a probe compares exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotKey {
+    scope: u64,
+    generation: u64,
+    id: [u8; 16],
+}
+
+impl std::hash::Hash for SlotKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.scope);
+        state.write_u64(self.generation);
+        state.write_u64(u64::from_le_bytes(
+            self.id[..8].try_into().expect("8 bytes"),
+        ));
+        state.write_u64(u64::from_le_bytes(
+            self.id[8..].try_into().expect("8 bytes"),
+        ));
     }
 }
 
@@ -256,6 +562,8 @@ impl NodeCacheKey {
 /// ⇔ "materialised NodeView".
 pub type CachedNodeView = Option<NodeView>;
 
+/// Counters of one shard, on its own cache lines so concurrent probes of
+/// different shards never write the same line.
 #[derive(Debug, Default)]
 struct CacheStats {
     hits: AtomicU64,
@@ -264,56 +572,311 @@ struct CacheStats {
     evictions: AtomicU64,
 }
 
-/// Inner cache state, guarded by one mutex so the map, its eviction order, and
-/// the byte accounting stay consistent.
-struct Inner {
-    /// key → (cached view, insertion sequence). The sequence disambiguates the
-    /// eviction-order entry so an overwrite can remove the stale one in O(log n).
-    map: HashMap<NodeCacheKey, (CachedNodeView, u64)>,
-    /// Eviction order: `(node_generation, seq) → key`. `pop_first` yields the
-    /// victim (oldest generation, then oldest insertion) in O(log n) — no
-    /// full-map scan or per-key String clone.
-    order: BTreeMap<(u64, u64), NodeCacheKey>,
+struct Entry {
+    scope: NodeKeyScope,
+    view: CachedNodeView,
+    weight: usize,
+    /// Hits since insertion or since the last eviction pass, capped at
+    /// [`MAX_FREQ`]. Atomic so a hit only needs the shard's read lock.
+    freq: AtomicU8,
+    /// Insertion sequence: tells a live queue slot from a stale one.
+    seq: u64,
+    /// In the main queue (else in the small probation queue).
+    main: bool,
+}
+
+/// One shard: the map, its two eviction queues, the ghost keys and the byte
+/// accounting, under one lock.
+///
+/// Queues hold `(slot, seq)` pairs and are cleaned lazily: an entry removed
+/// or replaced leaves its old pair behind, which eviction skips because the
+/// sequence no longer matches, and which [`ShardState::compact_queues`]
+/// drops once stale pairs outnumber live ones.
+struct ShardState {
+    map: HashMap<SlotKey, Entry, SlotBuildHasher>,
+    small: VecDeque<(SlotKey, u64)>,
+    main: VecDeque<(SlotKey, u64)>,
+    /// Hashes of keys evicted from the probation queue without a hit. A miss
+    /// that finds its key here was evicted too early and goes straight to the
+    /// main queue.
+    ghost: VecDeque<u64>,
+    ghost_set: HashSet<u64, SlotBuildHasher>,
+    small_bytes: usize,
+    main_bytes: usize,
+    capacity_bytes: usize,
     next_seq: u64,
-    used_bytes: usize,
+}
+
+#[repr(align(128))]
+struct Shard {
+    state: RwLock<ShardState>,
+    stats: CacheStats,
+}
+
+impl ShardState {
+    fn new(capacity_bytes: usize) -> Self {
+        Self {
+            map: HashMap::with_hasher(SlotBuildHasher::default()),
+            small: VecDeque::new(),
+            main: VecDeque::new(),
+            ghost: VecDeque::new(),
+            ghost_set: HashSet::with_hasher(SlotBuildHasher::default()),
+            small_bytes: 0,
+            main_bytes: 0,
+            capacity_bytes,
+            next_seq: 0,
+        }
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.small_bytes.saturating_add(self.main_bytes)
+    }
+
+    /// The probation queue's share: a tenth of the shard.
+    fn small_capacity(&self) -> usize {
+        self.capacity_bytes / 10
+    }
+
+    fn remove(&mut self, slot: &SlotKey) -> Option<Entry> {
+        let entry = self.map.remove(slot)?;
+        if entry.main {
+            self.main_bytes = self.main_bytes.saturating_sub(entry.weight);
+        } else {
+            self.small_bytes = self.small_bytes.saturating_sub(entry.weight);
+        }
+        Some(entry)
+    }
+
+    fn push(
+        &mut self,
+        slot: SlotKey,
+        scope: NodeKeyScope,
+        view: CachedNodeView,
+        weight: usize,
+        main: bool,
+    ) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if main {
+            self.main.push_back((slot, seq));
+            self.main_bytes = self.main_bytes.saturating_add(weight);
+        } else {
+            self.small.push_back((slot, seq));
+            self.small_bytes = self.small_bytes.saturating_add(weight);
+        }
+        self.map.insert(
+            slot,
+            Entry {
+                scope,
+                view,
+                weight,
+                freq: AtomicU8::new(0),
+                seq,
+                main,
+            },
+        );
+        self.compact_queues(false);
+    }
+
+    fn remember_ghost(&mut self, slot: &SlotKey) {
+        use std::hash::BuildHasher;
+        let hash = self.map.hasher().hash_one(slot);
+        if self.ghost_set.insert(hash) {
+            self.ghost.push_back(hash);
+        }
+        let limit = self.map.len().max(64);
+        while self.ghost.len() > limit {
+            if let Some(old) = self.ghost.pop_front() {
+                self.ghost_set.remove(&old);
+            }
+        }
+    }
+
+    fn take_ghost(&mut self, slot: &SlotKey) -> bool {
+        use std::hash::BuildHasher;
+        let hash = self.map.hasher().hash_one(slot);
+        self.ghost_set.remove(&hash)
+    }
+
+    /// Evict one entry (S3-FIFO): from the probation queue while it holds
+    /// more than its share, else from the main queue. A probation entry hit
+    /// since it arrived is promoted to the main queue instead of evicted; a
+    /// main entry with banked hits spends one and goes round again. Returns
+    /// `false` when nothing is left to evict.
+    fn evict_one(&mut self, policy: EvictionPolicy, stats: &CacheStats) -> bool {
+        loop {
+            let from_small = self.small_bytes > 0
+                && (self.small_bytes > self.small_capacity() || self.main_bytes == 0);
+            if from_small {
+                let Some((slot, seq)) = self.small.pop_front() else {
+                    return false;
+                };
+                let Some(entry) = self.map.get_mut(&slot) else {
+                    continue;
+                };
+                if entry.seq != seq || entry.main {
+                    continue;
+                }
+                if policy == EvictionPolicy::S3Fifo && *entry.freq.get_mut() > 0 {
+                    *entry.freq.get_mut() = 0;
+                    entry.main = true;
+                    let weight = entry.weight;
+                    self.small_bytes = self.small_bytes.saturating_sub(weight);
+                    self.main_bytes = self.main_bytes.saturating_add(weight);
+                    self.main.push_back((slot, seq));
+                    continue;
+                }
+                self.remove(&slot);
+                if policy == EvictionPolicy::S3Fifo {
+                    self.remember_ghost(&slot);
+                }
+                stats.evictions.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            let Some((slot, seq)) = self.main.pop_front() else {
+                return false;
+            };
+            let Some(entry) = self.map.get_mut(&slot) else {
+                continue;
+            };
+            if entry.seq != seq || !entry.main {
+                continue;
+            }
+            let freq = entry.freq.get_mut();
+            if policy == EvictionPolicy::S3Fifo && *freq > 0 {
+                *freq -= 1;
+                self.main.push_back((slot, seq));
+                continue;
+            }
+            self.remove(&slot);
+            stats.evictions.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+
+    /// Drop stale queue pairs once they outnumber live entries (or always,
+    /// with `force`). Amortised O(1) per insert.
+    fn compact_queues(&mut self, force: bool) {
+        let queued = self.small.len().saturating_add(self.main.len());
+        if !force && queued <= self.map.len().saturating_mul(2).saturating_add(1024) {
+            return;
+        }
+        let map = &self.map;
+        let live = |main: bool| {
+            move |(slot, seq): &(SlotKey, u64)| {
+                map.get(slot)
+                    .is_some_and(|entry| entry.seq == *seq && entry.main == main)
+            }
+        };
+        self.small.retain(live(false));
+        self.main.retain(live(true));
+        if force {
+            self.small.shrink_to_fit();
+            self.main.shrink_to_fit();
+        }
+    }
+
+    fn shrink_if_sparse(&mut self) {
+        if self.map.capacity() > 64 && self.map.len().saturating_mul(2) < self.map.capacity() {
+            self.map.shrink_to_fit();
+        }
+    }
 }
 
 /// Process-wide cross-snapshot NodeView cache.
+///
+/// ## Eviction (S3-FIFO)
+///
+/// A new view enters a small probation queue (a tenth of the bytes). When
+/// the cache is full, probation entries that were not hit again are evicted
+/// first and their keys remembered as ghosts; those that were hit move to
+/// the main queue. A miss whose key is a ghost goes straight to the main
+/// queue. The main queue evicts in insertion order but gives an entry one
+/// more pass per hit it banked (up to three). A query that touches more
+/// views than fit therefore churns the probation queue instead of flushing
+/// the views other queries keep reusing, and a working set larger than the
+/// cache keeps the part that fits instead of missing on every view, as a
+/// plain first-in-first-out order does. `NAMIDB_NODE_CACHE_EVICTION=fifo`
+/// restores that order.
+///
+/// ## Concurrency
+///
+/// The cache is split into independently locked shards (by key hash; one
+/// per 4 MiB of capacity, at most 64, `NAMIDB_NODE_CACHE_SHARDS` to
+/// override). A hit takes its shard's read lock and bumps an atomic
+/// frequency, so concurrent hits never serialise; only inserts take the
+/// write lock. Each shard owns an equal part of the byte capacity, and its
+/// counters sit on their own cache lines.
 pub struct NodeViewCache {
-    inner: Mutex<Inner>,
+    shards: Box<[Shard]>,
+    shard_mask: u64,
     capacity_bytes: usize,
-    stats: Arc<CacheStats>,
+    policy: EvictionPolicy,
+    hasher: SlotBuildHasher,
 }
 
 impl std::fmt::Debug for NodeViewCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.lock().unwrap();
-        let entries = inner.map.len();
-        let used = inner.used_bytes;
         f.debug_struct("NodeViewCache")
-            .field("entries", &entries)
-            .field("used_bytes", &used)
+            .field("entries", &self.entries())
+            .field("used_bytes", &self.used_bytes())
             .field("capacity_bytes", &self.capacity_bytes)
-            .field("hits", &self.stats.hits.load(Ordering::Relaxed))
-            .field("misses", &self.stats.misses.load(Ordering::Relaxed))
-            .field("inserts", &self.stats.inserts.load(Ordering::Relaxed))
-            .field("evictions", &self.stats.evictions.load(Ordering::Relaxed))
+            .field("shards", &self.shards.len())
+            .field("policy", &self.policy)
+            .field("hits", &self.hits())
+            .field("misses", &self.misses())
+            .field("inserts", &self.inserts())
+            .field("evictions", &self.evictions())
             .finish()
     }
 }
 
 impl NodeViewCache {
     pub fn new(capacity_bytes: usize) -> Self {
+        Self::with_policy(capacity_bytes, eviction_policy())
+    }
+
+    fn with_policy(capacity_bytes: usize, policy: EvictionPolicy) -> Self {
+        let count = shard_count_for(capacity_bytes);
+        let base = capacity_bytes / count;
+        let extra = capacity_bytes % count;
+        let shards = (0..count)
+            .map(|index| Shard {
+                state: RwLock::new(ShardState::new(base + usize::from(index < extra))),
+                stats: CacheStats::default(),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            inner: Mutex::new(Inner {
-                map: HashMap::new(),
-                order: BTreeMap::new(),
-                next_seq: 0,
-                used_bytes: 0,
-            }),
+            shards,
+            shard_mask: count as u64 - 1,
             capacity_bytes,
-            stats: Arc::new(CacheStats::default()),
+            policy,
+            hasher: SlotBuildHasher::default(),
         }
+    }
+
+    #[inline]
+    fn shard(&self, slot: &SlotKey) -> &Shard {
+        use std::hash::BuildHasher;
+        // Bits well away from both ends: hashbrown takes its bucket index
+        // from the low bits and its tag from the top seven.
+        let hash = self.hasher.hash_one(slot);
+        &self.shards[((hash >> 40) & self.shard_mask) as usize]
+    }
+
+    fn read(shard: &Shard) -> std::sync::RwLockReadGuard<'_, ShardState> {
+        shard
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(shard: &Shard) -> std::sync::RwLockWriteGuard<'_, ShardState> {
+        shard
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn capacity_bytes(&self) -> usize {
@@ -324,109 +887,108 @@ impl NodeViewCache {
         // Resident/cache-owned bytes only. `get` returns an owned NodeView
         // clone whose request lifetime is deliberately outside cache
         // residency, matching `shared_cache_usage_bytes`.
-        self.inner.lock().unwrap().used_bytes
+        self.shards
+            .iter()
+            .map(|shard| Self::read(shard).used_bytes())
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn entries(&self) -> usize {
-        self.inner.lock().unwrap().map.len()
+        self.shards
+            .iter()
+            .map(|shard| Self::read(shard).map.len())
+            .sum()
+    }
+
+    fn stat(&self, counter: impl Fn(&CacheStats) -> &AtomicU64) -> u64 {
+        self.shards
+            .iter()
+            .map(|shard| counter(&shard.stats).load(Ordering::Relaxed))
+            .fold(0u64, u64::saturating_add)
     }
 
     pub fn hits(&self) -> u64 {
-        self.stats.hits.load(Ordering::Relaxed)
+        self.stat(|stats| &stats.hits)
     }
     pub fn misses(&self) -> u64 {
-        self.stats.misses.load(Ordering::Relaxed)
+        self.stat(|stats| &stats.misses)
     }
     pub fn inserts(&self) -> u64 {
-        self.stats.inserts.load(Ordering::Relaxed)
+        self.stat(|stats| &stats.inserts)
     }
     pub fn evictions(&self) -> u64 {
-        self.stats.evictions.load(Ordering::Relaxed)
+        self.stat(|stats| &stats.evictions)
     }
 
-    /// Probe the cache. Returns `Some(cached)` on hit (positive or
-    /// negative), `None` on miss. Increments hit/miss counters.
-    pub fn get(&self, key: &NodeCacheKey) -> Option<CachedNodeView> {
-        let inner = self.inner.lock().unwrap();
-        match inner.map.get(key) {
-            Some((view, _seq)) => {
-                self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                Some(view.clone())
+    #[inline]
+    fn probe(&self, key: &NodeCacheKey) -> Option<CachedNodeView> {
+        let slot = key.slot();
+        let shard = self.shard(&slot);
+        let state = Self::read(shard);
+        match state.map.get(&slot) {
+            Some(entry) if entry.scope.same(&key.scope) => {
+                if self.policy == EvictionPolicy::S3Fifo {
+                    let freq = entry.freq.load(Ordering::Relaxed);
+                    if freq < MAX_FREQ {
+                        // A lost race only under-counts one hit.
+                        entry.freq.store(freq + 1, Ordering::Relaxed);
+                    }
+                }
+                shard.stats.hits.fetch_add(1, Ordering::Relaxed);
+                Some(entry.view.clone())
             }
-            None => {
-                self.stats.misses.fetch_add(1, Ordering::Relaxed);
+            _ => {
+                shard.stats.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
         }
     }
 
-    /// Probe a batch under one mutex acquisition.
+    /// Probe the cache. Returns `Some(cached)` on hit (positive or
+    /// negative), `None` on miss. Increments hit/miss counters.
+    pub fn get(&self, key: &NodeCacheKey) -> Option<CachedNodeView> {
+        self.probe(key)
+    }
+
+    /// Probe a batch.
     ///
     /// The outer `Option` preserves negative-cache semantics exactly as
     /// [`Self::get`]: `None` is a miss, `Some(None)` is a cached tombstone /
     /// absent result. Output order and duplicates match `keys`.
     pub fn get_many(&self, keys: &[NodeCacheKey]) -> Vec<Option<CachedNodeView>> {
-        let inner = self.inner.lock().unwrap();
-        let mut hits = 0u64;
-        let mut misses = 0u64;
-        let results = keys
-            .iter()
-            .map(|key| match inner.map.get(key) {
-                Some((view, _seq)) => {
-                    hits = hits.saturating_add(1);
-                    Some(view.clone())
-                }
-                None => {
-                    misses = misses.saturating_add(1);
-                    None
-                }
-            })
-            .collect();
-        self.stats.hits.fetch_add(hits, Ordering::Relaxed);
-        self.stats.misses.fetch_add(misses, Ordering::Relaxed);
-        results
+        keys.iter().map(|key| self.probe(key)).collect()
     }
 
-    /// Insert (or overwrite) the entry for `key`. Evicts oldest logical
-    /// generations to fit `capacity_bytes` if necessary.
+    /// Insert (or overwrite) the entry for `key`, evicting by the cache's
+    /// policy (see [`NodeViewCache`]) until it fits its shard.
     pub fn insert(&self, key: NodeCacheKey, view: CachedNodeView) {
         let weight = entry_weight(&key, &view);
-        self.stats.inserts.fetch_add(1, Ordering::Relaxed);
-        if self.capacity_bytes == 0 || weight > self.capacity_bytes {
+        let slot = key.slot();
+        let shard = self.shard(&slot);
+        shard.stats.inserts.fetch_add(1, Ordering::Relaxed);
+        let mut state = Self::write(shard);
+        if state.capacity_bytes == 0 || weight > state.capacity_bytes {
             return;
         }
-        let inner = &mut *self.inner.lock().unwrap();
-
-        // If we're overwriting an existing entry, reclaim its weight and drop
-        // its stale eviction-order entry (keyed by its old seq) first.
-        if let Some((prev, prev_seq)) = inner.map.get(&key) {
-            let prev_weight = entry_weight(&key, prev);
-            let prev_order_key = (key.manifest_version, *prev_seq);
-            inner.used_bytes = inner.used_bytes.saturating_sub(prev_weight);
-            inner.order.remove(&prev_order_key);
-        }
-
-        // Evict oldest (node_generation, seq) entries in O(log n) each until the
-        // new entry fits. The new key is not yet in `order`, so it is never a
-        // victim of its own insert.
-        while inner.used_bytes.saturating_add(weight) > self.capacity_bytes {
-            let Some((&victim_ord, _)) = inner.order.iter().next() else {
-                break; // nothing left to evict
-            };
-            let victim_key = inner.order.remove(&victim_ord).unwrap();
-            if let Some((victim, _)) = inner.map.remove(&victim_key) {
-                let victim_weight = entry_weight(&victim_key, &victim);
-                inner.used_bytes = inner.used_bytes.saturating_sub(victim_weight);
-                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+        // An overwrite keeps the queue the previous view earned. A slot held
+        // by another scope (a scope-hash collision) is simply replaced.
+        let was_main = state.remove(&slot).map(|previous| previous.main);
+        let main = match self.policy {
+            EvictionPolicy::Fifo => true,
+            EvictionPolicy::S3Fifo => was_main.unwrap_or_else(|| state.take_ghost(&slot)),
+        };
+        // The new key is not queued yet, so it is never a victim of its own
+        // insert.
+        while state.used_bytes().saturating_add(weight) > state.capacity_bytes {
+            if !state.evict_one(self.policy, &shard.stats) {
+                break;
             }
         }
-        shrink_map_if_sparse(inner);
-
-        let seq = inner.next_seq;
-        inner.next_seq += 1;
-        inner.order.insert((key.manifest_version, seq), key.clone());
-        inner.map.insert(key, (view, seq));
-        inner.used_bytes = inner.used_bytes.saturating_add(weight);
+        if state.used_bytes().saturating_add(weight) > state.capacity_bytes {
+            return;
+        }
+        state.shrink_if_sparse();
+        state.push(slot, key.scope, view, weight, main);
     }
 
     /// [`Self::insert`] for a cache that must never evict: the entry is kept
@@ -440,26 +1002,21 @@ impl NodeViewCache {
         if self.capacity_bytes == 0 {
             return;
         }
-        let inner = &mut *self.inner.lock().unwrap();
-        let present = inner.map.contains_key(&key);
-        if !present && inner.used_bytes >= self.capacity_bytes {
+        let slot = key.slot();
+        let shard = self.shard(&slot);
+        let mut state = Self::write(shard);
+        let present = state.map.contains_key(&slot);
+        if !present && state.used_bytes() >= state.capacity_bytes {
             return;
         }
         let weight = entry_weight(&key, &view);
-        if let Some((prev, prev_seq)) = inner.map.remove(&key) {
-            let prev_weight = entry_weight(&key, &prev);
-            inner.used_bytes = inner.used_bytes.saturating_sub(prev_weight);
-            inner.order.remove(&(key.manifest_version, prev_seq));
-        }
-        if inner.used_bytes.saturating_add(weight) > self.capacity_bytes {
+        let was_main = state.remove(&slot).is_some_and(|previous| previous.main);
+        if state.used_bytes().saturating_add(weight) > state.capacity_bytes {
             return;
         }
-        self.stats.inserts.fetch_add(1, Ordering::Relaxed);
-        let seq = inner.next_seq;
-        inner.next_seq += 1;
-        inner.order.insert((key.manifest_version, seq), key.clone());
-        inner.map.insert(key, (view, seq));
-        inner.used_bytes = inner.used_bytes.saturating_add(weight);
+        shard.stats.inserts.fetch_add(1, Ordering::Relaxed);
+        let main = was_main || self.policy == EvictionPolicy::Fifo;
+        state.push(slot, key.scope, view, weight, main);
     }
 
     /// Eagerly drop every entry belonging to `namespace` (the namespace
@@ -469,20 +1026,26 @@ impl NodeViewCache {
     /// lineage, so leftover entries would still be CORRECT; this is a
     /// memory-reclaim, not a correctness, operation).
     pub fn prune_namespace(&self, namespace: &str) {
-        let inner = &mut *self.inner.lock().unwrap();
-        let victims: Vec<(NodeCacheKey, u64)> = inner
-            .map
-            .iter()
-            .filter(|(k, _)| k.namespace.as_ref() == namespace)
-            .map(|(k, (_, seq))| (k.clone(), *seq))
-            .collect();
-        for (key, seq) in victims {
-            inner.order.remove(&(key.manifest_version, seq));
-            if let Some((view, _)) = inner.map.remove(&key) {
-                inner.used_bytes = inner.used_bytes.saturating_sub(entry_weight(&key, &view));
-            }
+        for shard in self.shards.iter() {
+            let state = &mut *Self::write(shard);
+            let mut freed_small = 0usize;
+            let mut freed_main = 0usize;
+            state.map.retain(|_, entry| {
+                if entry.scope.namespace() != namespace {
+                    return true;
+                }
+                if entry.main {
+                    freed_main = freed_main.saturating_add(entry.weight);
+                } else {
+                    freed_small = freed_small.saturating_add(entry.weight);
+                }
+                false
+            });
+            state.small_bytes = state.small_bytes.saturating_sub(freed_small);
+            state.main_bytes = state.main_bytes.saturating_sub(freed_main);
+            state.compact_queues(true);
+            state.shrink_if_sparse();
         }
-        shrink_map_if_sparse(inner);
     }
 
     /// Drop every cached node view while preserving counters and capacity.
@@ -490,31 +1053,45 @@ impl NodeViewCache {
     /// Cache contents are never authoritative, so process-level memory
     /// pressure may call this without changing query semantics.
     pub fn clear(&self) {
-        let inner = &mut *self.inner.lock().unwrap();
-        // `HashMap::clear` retains its peak bucket allocation. Memory-pressure
-        // reclamation must return that backing storage too, while the
-        // configured logical byte ceiling remains unchanged.
-        inner.map = HashMap::new();
-        inner.order = BTreeMap::new();
-        inner.used_bytes = 0;
+        for shard in self.shards.iter() {
+            let state = &mut *Self::write(shard);
+            // `HashMap::clear` retains its peak bucket allocation. Memory-
+            // pressure reclamation must return that backing storage too,
+            // while the configured logical byte ceiling remains unchanged.
+            *state = ShardState::new(state.capacity_bytes);
+        }
     }
 
     /// Count of entries whose key belongs to `namespace`. Observability +
     /// test probe for namespace isolation and [`Self::prune_namespace`].
     pub fn namespace_entries(&self, namespace: &str) -> usize {
-        self.inner
-            .lock()
-            .unwrap()
-            .map
-            .keys()
-            .filter(|k| k.namespace.as_ref() == namespace)
-            .count()
+        self.shards
+            .iter()
+            .map(|shard| {
+                Self::read(shard)
+                    .map
+                    .values()
+                    .filter(|entry| entry.scope.namespace() == namespace)
+                    .count()
+            })
+            .sum()
     }
-}
 
-fn shrink_map_if_sparse(inner: &mut Inner) {
-    if inner.map.capacity() > 64 && inner.map.len().saturating_mul(2) < inner.map.capacity() {
-        inner.map.shrink_to_fit();
+    /// Test probe: (summed map bucket capacity, bytes recomputed from the
+    /// entries, accounted bytes, live queue pairs, entries).
+    #[cfg(test)]
+    fn audit(&self) -> (usize, usize, usize, usize, usize) {
+        let mut out = (0, 0, 0, 0, 0);
+        for shard in self.shards.iter() {
+            let state = &mut *Self::write(shard);
+            state.compact_queues(true);
+            out.0 += state.map.capacity();
+            out.1 += state.map.values().map(|entry| entry.weight).sum::<usize>();
+            out.2 += state.used_bytes();
+            out.3 += state.small.len() + state.main.len();
+            out.4 += state.map.len();
+        }
+        out
     }
 }
 
@@ -526,14 +1103,18 @@ fn shrink_map_if_sparse(inner: &mut Inner) {
 fn entry_weight(key: &NodeCacheKey, view: &CachedNodeView) -> usize {
     const INDEX_OVERHEAD_BYTES: usize = 256;
     approx_size(view)
-        // The key is owned once by the HashMap and once by the BTreeMap order
-        // index. String::clone allocates a second label buffer; Arc<str>
-        // namespace clones share their backing allocation, charged once below.
-        .saturating_add(key.label.capacity().saturating_mul(2))
-        .saturating_add(key.namespace.len())
-        .saturating_add(std::mem::size_of::<NodeCacheKey>().saturating_mul(2))
-        // One HashMap bucket plus one BTreeMap node, load-factor slack and
-        // allocator headers. Deliberately higher than payload-only estimates.
+        // The entry keeps the key's scope (namespace, label, hash) alive; a
+        // scope is shared by the keys of one snapshot, charged per entry.
+        .saturating_add(key.label().len().saturating_mul(2))
+        .saturating_add(key.namespace().len())
+        .saturating_add(std::mem::size_of::<ScopeInner>())
+        // The map slot (key + entry), one queue pair and one ghost hash.
+        .saturating_add(std::mem::size_of::<SlotKey>().saturating_mul(2))
+        .saturating_add(std::mem::size_of::<Entry>())
+        .saturating_add(std::mem::size_of::<(SlotKey, u64)>())
+        .saturating_add(std::mem::size_of::<u64>().saturating_mul(3))
+        // Load-factor slack and allocator headers. Deliberately higher than
+        // payload-only estimates.
         .saturating_add(INDEX_OVERHEAD_BYTES)
 }
 
@@ -813,14 +1394,14 @@ mod tests {
         c.insert(key.clone(), Some(make_view("Alice")));
         assert_eq!(c.entries(), 1);
         assert!(c.used_bytes() > 0);
-        assert!(c.inner.lock().unwrap().map.capacity() > 0);
+        assert!(c.audit().0 > 0);
 
         c.clear();
         assert_eq!(c.entries(), 0);
         assert_eq!(c.used_bytes(), 0);
         assert_eq!(c.capacity_bytes(), 1024 * 1024);
         assert_eq!(
-            c.inner.lock().unwrap().map.capacity(),
+            c.audit().0,
             0,
             "clear must release the HashMap bucket allocation"
         );
@@ -855,15 +1436,12 @@ mod tests {
             );
         }
 
-        let inner = c.inner.lock().unwrap();
-        let recomputed = inner.map.iter().fold(0usize, |total, (key, (view, _))| {
-            total.saturating_add(entry_weight(key, view))
-        });
-        assert_eq!(inner.used_bytes, recomputed);
-        assert_eq!(inner.map.len(), inner.order.len());
-        assert!(inner.used_bytes <= c.capacity_bytes());
+        let (_, recomputed, used, queued, entries) = c.audit();
+        assert_eq!(used, recomputed);
+        assert_eq!(entries, queued);
+        assert!(used <= c.capacity_bytes());
         assert!(
-            inner.map.len() <= 3,
+            entries <= 3,
             "unique namespace buffers must not escape the byte ceiling"
         );
     }
@@ -877,7 +1455,7 @@ mod tests {
         for i in 0..128u8 {
             c.insert(NodeCacheKey::new(NS, i as u64, "L", nid(i)), None);
         }
-        assert!(c.inner.lock().unwrap().map.capacity() > 64);
+        assert!(c.audit().0 > 64);
 
         c.insert(
             NodeCacheKey::new(
@@ -889,12 +1467,202 @@ mod tests {
             None,
         );
 
-        let inner = c.inner.lock().unwrap();
-        assert!(inner.used_bytes <= capacity);
+        let (map_capacity, _, used, _, entries) = c.audit();
+        assert!(used <= capacity);
         assert!(
-            inner.map.capacity() <= inner.map.len().saturating_mul(2).max(64),
+            map_capacity <= entries.saturating_mul(2).max(64),
             "eviction must not retain a bucket table sized for the old entry count"
         );
+    }
+
+    /// Room for about `entries` unlabelled negative entries in one shard.
+    fn cache_for_entries(entries: usize, policy: EvictionPolicy) -> NodeViewCache {
+        let weight = entry_weight(&NodeCacheKey::new(NS, 1, "", nid(1)), &None);
+        NodeViewCache::with_policy(weight * entries, policy)
+    }
+
+    fn wide_nid(n: u32) -> NodeId {
+        let mut b = [0u8; 16];
+        b[..4].copy_from_slice(&n.to_le_bytes());
+        b[15] = 0x5a;
+        NodeId::from_uuid(Uuid::from_bytes(b))
+    }
+
+    #[test]
+    fn a_scan_does_not_flush_views_that_are_reused() {
+        for policy in [EvictionPolicy::S3Fifo, EvictionPolicy::Fifo] {
+            let c = cache_for_entries(100, policy);
+            let hot = (0..20).map(|n| NodeCacheKey::new(NS, 1, "", wide_nid(n)));
+            let hot = hot.collect::<Vec<_>>();
+            for key in &hot {
+                c.insert(key.clone(), None);
+            }
+            for key in hot.iter().chain(&hot) {
+                assert!(c.get(key).is_some());
+            }
+            // One query walks a thousand views it never revisits.
+            for n in 1_000..2_000 {
+                c.insert(NodeCacheKey::new(NS, 1, "", wide_nid(n)), None);
+            }
+            let kept = hot.iter().filter(|key| c.get(key).is_some()).count();
+            match policy {
+                EvictionPolicy::S3Fifo => {
+                    assert_eq!(kept, hot.len(), "the scan churns probation only")
+                }
+                EvictionPolicy::Fifo => {
+                    assert_eq!(kept, 0, "first in, first out flushes everything")
+                }
+            }
+            let (_, recomputed, used, queued, entries) = c.audit();
+            assert_eq!(used, recomputed);
+            assert_eq!(queued, entries);
+            assert!(used <= c.capacity_bytes());
+        }
+    }
+
+    #[test]
+    fn a_working_set_larger_than_the_cache_still_hits_on_the_part_that_fits() {
+        let mut hits_by_policy = Vec::new();
+        for policy in [EvictionPolicy::S3Fifo, EvictionPolicy::Fifo] {
+            let c = cache_for_entries(100, policy);
+            let mut late_hits = 0;
+            for round in 0..10 {
+                for n in 0..150 {
+                    let key = NodeCacheKey::new(NS, 1, "", wide_nid(n));
+                    if c.get(&key).is_some() {
+                        late_hits += usize::from(round >= 3);
+                    } else {
+                        c.insert(key, None);
+                    }
+                }
+            }
+            assert!(c.used_bytes() <= c.capacity_bytes());
+            hits_by_policy.push(late_hits);
+        }
+        // Cycling 150 views through room for 100: FIFO always evicts the
+        // view needed next; S3-FIFO keeps most of a stable subset.
+        assert_eq!(hits_by_policy[1], 0);
+        assert!(
+            hits_by_policy[0] >= 7 * 50,
+            "S3-FIFO late hits: {}",
+            hits_by_policy[0]
+        );
+    }
+
+    #[test]
+    fn a_scope_hash_collision_never_serves_another_scope() {
+        let scope = |namespace: &str| {
+            NodeKeyScope(Arc::new(ScopeInner {
+                namespace: Arc::from(namespace),
+                label: "Person".into(),
+                hash: 42,
+            }))
+        };
+        let a = NodeCacheKey::with_scope(scope("tenants/a"), 1, nid(1));
+        let b = NodeCacheKey::with_scope(scope("tenants/b"), 1, nid(1));
+        assert_eq!(a.slot(), b.slot(), "same map slot by construction");
+        assert_ne!(a, b);
+        let c = NodeViewCache::new(1024 * 1024);
+        c.insert(a.clone(), Some(make_view("from-a")));
+        assert!(c.get(&b).is_none(), "b must not see a's view");
+        c.insert(b.clone(), Some(make_view("from-b")));
+        assert!(c.get(&a).is_none(), "b replaced a's slot");
+        let got = c.get(&b).expect("b hit").expect("positive");
+        assert_eq!(
+            got.properties.get("name"),
+            Some(&Value::Str("from-b".into()))
+        );
+        assert_eq!(c.entries(), 1);
+        assert_eq!(c.namespace_entries("tenants/a"), 0);
+    }
+
+    #[test]
+    fn keys_from_separately_built_scopes_share_a_slot() {
+        // Two snapshots of one namespace render the prefix separately.
+        let first = NodeKeyScopes::new(Arc::from(NS.to_string()));
+        let second = NodeKeyScopes::new(Arc::from(NS.to_string()));
+        let c = NodeViewCache::new(1024 * 1024);
+        c.insert(
+            NodeCacheKey::with_scope(first.scope("Person"), 7, nid(3)),
+            Some(make_view("Alice")),
+        );
+        assert!(c
+            .get(&NodeCacheKey::with_scope(second.scope("Person"), 7, nid(3)))
+            .is_some());
+        assert_eq!(
+            NodeCacheKey::with_scope(second.scope("Person"), 7, nid(3)),
+            NodeCacheKey::new(NS, 7, "Person", nid(3))
+        );
+        // Other label, generation or namespace: distinct slots.
+        assert!(c
+            .get(&NodeCacheKey::with_scope(second.scope("Post"), 7, nid(3)))
+            .is_none());
+        assert!(c
+            .get(&NodeCacheKey::with_scope(second.scope(""), 7, nid(3)))
+            .is_none());
+        assert!(c
+            .get(&NodeCacheKey::with_scope(second.scope("Person"), 8, nid(3)))
+            .is_none());
+        assert!(c
+            .get(&NodeCacheKey::new("tenants/other", 7, "Person", nid(3)))
+            .is_none());
+        // A snapshot hands out one scope per label.
+        assert!(Arc::ptr_eq(
+            &first.scope("Person").0,
+            &first.scope("Person").0
+        ));
+        assert!(Arc::ptr_eq(&first.scope("").0, &first.scope("").0));
+    }
+
+    #[test]
+    fn a_sharded_cache_keeps_exact_counters_and_accounting_under_concurrency() {
+        let c = Arc::new(NodeViewCache::with_policy(64 << 20, EvictionPolicy::S3Fifo));
+        assert!(c.shards.len() > 1, "64 MiB is sharded");
+        assert_eq!(
+            c.shards
+                .iter()
+                .map(|shard| NodeViewCache::read(shard).capacity_bytes)
+                .sum::<usize>(),
+            64 << 20
+        );
+        let threads = (0..8u32)
+            .map(|t| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    for n in 0..2_000u32 {
+                        let key =
+                            NodeCacheKey::new(NS, 1, "Person", wide_nid(n % 500 + t * 10_000));
+                        if c.get(&key).is_none() {
+                            c.insert(key, Some(make_view("x")));
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(c.hits() + c.misses(), 8 * 2_000);
+        assert_eq!(c.misses(), 8 * 500, "every key misses once, then hits");
+        assert_eq!(c.inserts(), 8 * 500);
+        assert_eq!(c.entries(), 8 * 500);
+        let (_, recomputed, used, queued, entries) = c.audit();
+        assert_eq!(used, recomputed);
+        assert_eq!(used, c.used_bytes());
+        assert_eq!(queued, entries);
+        c.prune_namespace(NS);
+        assert_eq!(c.entries(), 0);
+        assert_eq!(c.used_bytes(), 0);
+        assert_eq!(c.audit().3, 0, "prune drops the queue slots too");
+    }
+
+    #[test]
+    fn shard_count_follows_capacity() {
+        assert_eq!(shard_count_for(0), 1);
+        assert_eq!(shard_count_for(1 << 20), 1);
+        assert_eq!(shard_count_for(12 << 20), 2);
+        assert_eq!(shard_count_for(64 << 20), 16);
+        assert_eq!(shard_count_for(1 << 30), 64);
     }
 
     #[test]

@@ -191,7 +191,7 @@ pub use manifest::{
 pub use memtable::{FrozenMemtable, MemEntry, MemKey, MemOp, Memtable, MemtableSnapshot};
 pub use node_cache::{
     node_cache_budget_bytes, node_cache_enabled, shared_node_cache, CachedNodeView, NodeCacheKey,
-    NodeViewCache, DEFAULT_NODE_CACHE_BUDGET_MIB,
+    NodeKeyScope, NodeKeyScopes, NodeViewCache, DEFAULT_NODE_CACHE_BUDGET_MIB,
 };
 pub use parquet_loader::{
     load_edges as load_edges_from_parquet, load_nodes as load_nodes_from_parquet, LoadOutcome,

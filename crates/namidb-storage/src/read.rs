@@ -1081,6 +1081,9 @@ pub struct Snapshot<'mt> {
     /// builds, so entries in the process-wide shared caches never collide
     /// across namespaces. `Arc<str>` so per-key clones are pointer-cheap.
     cache_namespace: Arc<str>,
+    /// The `(namespace, label)` scopes of this snapshot's [`NodeCacheKey`]s,
+    /// hashed once per label instead of once per probe.
+    node_key_scopes: crate::node_cache::NodeKeyScopes,
     cache: Option<SstCache>,
     /// Byte-bounded per-snapshot NodeView cache. Many queries access the same node
     /// from multiple sides (e.g., Join probe + reverse Expand, or the
@@ -1266,6 +1269,7 @@ impl<'mt> Snapshot<'mt> {
             memtable,
             store,
             paths,
+            node_key_scopes: crate::node_cache::NodeKeyScopes::new(cache_namespace.clone()),
             cache_namespace,
             cache: None,
             node_cache: NodeViewCache::new(crate::node_cache::snapshot_node_cache_max_bytes()),
@@ -1403,12 +1407,11 @@ impl<'mt> Snapshot<'mt> {
     }
 
     fn node_cache_key(&self, label: &str, node_id: NodeId) -> NodeCacheKey {
-        NodeCacheKey {
-            namespace: self.cache_namespace.clone(),
-            manifest_version: self.node_cache_generation(),
-            label: label.to_string(),
+        NodeCacheKey::with_scope(
+            self.node_key_scopes.scope(label),
+            self.node_cache_generation(),
             node_id,
-        }
+        )
     }
 
     /// Attach the writer-private committed+staged postings index.
