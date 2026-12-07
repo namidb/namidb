@@ -5920,6 +5920,33 @@ impl<'mt> Snapshot<'mt> {
         Ok(views)
     }
 
+    /// The views of `ids` the node caches already hold under the
+    /// unconstrained key [`Self::batch_lookup_nodes`] uses for `label = ""`
+    /// (per-snapshot L1 first, then the shared L2), without reading storage:
+    /// `None` where neither tier holds the id, `Some(None)` for a cached
+    /// absence. Output order and duplicates match `ids`.
+    pub fn cached_node_views(&self, ids: &[NodeId]) -> Vec<Option<Option<NodeView>>> {
+        let keys = ids
+            .iter()
+            .map(|id| self.node_cache_key("", *id))
+            .collect::<Vec<_>>();
+        let mut out = self.node_cache.get_many(&keys);
+        if let Some(shared) = &self.shared_node_cache {
+            let missing = out
+                .iter()
+                .enumerate()
+                .filter_map(|(i, cached)| cached.is_none().then_some(i))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let missing_keys = missing.iter().map(|&i| keys[i].clone()).collect::<Vec<_>>();
+                for (i, cached) in missing.into_iter().zip(shared.get_many(&missing_keys)) {
+                    out[i] = cached;
+                }
+            }
+        }
+        out
+    }
+
     async fn batch_lookup_nodes_chunk(
         &self,
         label: &str,

@@ -15013,19 +15013,52 @@ pub(crate) async fn prepare_expand_targets(
     // them. Multi-hop traverses THROUGH non-members and needs them all.
     let mut rejected = std::collections::HashSet::new();
     let members: Vec<NodeId>;
+    let uncached: Vec<NodeId>;
     let mut candidates = unique_targets;
-    if !multi_hop && !target_labels.is_empty() {
+    // Endpoints whose views the node caches already hold are decided by the
+    // labels of those views: they are exactly what the batched lookup below
+    // would return, so neither the label sidecar nor the lookup is asked
+    // about them again. On a warm expansion this is most of the endpoints.
+    let mut known: HashMap<NodeId, namidb_storage::NodeView> = HashMap::new();
+    if !multi_hop && !target_labels.is_empty() && views_usable {
+        let mut rest = Vec::new();
+        for (id, cached) in unique_targets
+            .iter()
+            .copied()
+            .zip(snapshot.cached_node_views(unique_targets))
+        {
+            match cached {
+                Some(Some(view)) => {
+                    if target_labels.iter().all(|label| view.labels.contains(label)) {
+                        known.insert(id, view);
+                    } else {
+                        rejected.insert(id);
+                    }
+                }
+                Some(None) => {
+                    rejected.insert(id);
+                }
+                None => rest.push(id),
+            }
+        }
+        if !known.is_empty() || !rejected.is_empty() {
+            uncached = rest;
+            candidates = &uncached;
+        }
+    }
+    if !multi_hop && !target_labels.is_empty() && !candidates.is_empty() {
+        let probed = candidates;
         if let Some(matches) = snapshot
-            .try_batch_nodes_have_labels(target_labels, unique_targets)
+            .try_batch_nodes_have_labels(target_labels, probed)
             .await?
         {
-            if matches.len() != unique_targets.len() {
+            if matches.len() != probed.len() {
                 return Err(ExecError::Runtime(
                     "batched endpoint membership returned a misaligned result".into(),
                 ));
             }
             let mut kept = Vec::new();
-            for (id, is_member) in unique_targets.iter().copied().zip(matches) {
+            for (id, is_member) in probed.iter().copied().zip(matches) {
                 if is_member {
                     kept.push(id);
                 } else {
@@ -15036,18 +15069,22 @@ pub(crate) async fn prepare_expand_targets(
             candidates = &members;
         }
     }
-    crate::exec::graph_routes::record_expand_hydration(candidates.len());
-    if !views_usable || candidates.len() > expand_target_view_budget() {
+    // The endpoints decided from cached views are counted as hydrated, as
+    // they were when the batched lookup below served them from the cache.
+    crate::exec::graph_routes::record_expand_hydration(candidates.len() + known.len());
+    if !views_usable || candidates.len() + known.len() > expand_target_view_budget() {
         let _ = snapshot.batch_lookup_nodes(label, candidates).await?;
         return Ok(ExpandTargets::Cold(rejected));
     }
     let fetched = snapshot.batch_lookup_nodes(label, candidates).await?;
-    let views = candidates
-        .iter()
-        .copied()
-        .zip(fetched)
-        .filter_map(|(id, view)| view.map(|view| (id, view)))
-        .collect();
+    let mut views = known;
+    views.extend(
+        candidates
+            .iter()
+            .copied()
+            .zip(fetched)
+            .filter_map(|(id, view)| view.map(|view| (id, view))),
+    );
     Ok(ExpandTargets::Views(views, rejected))
 }
 
