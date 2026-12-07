@@ -5,7 +5,9 @@
 //! about two commit round trips. At 8 writers on a 30 ms store that was
 //! fewer statements per second than 3.5.5.
 //!
-//! This drives 8 closed-loop writers against a store whose PUTs take 40 ms,
+//! This drives 8 closed-loop writers (pausing 2 to 23 ms between an
+//! acknowledgement and the next statement) against a store whose PUTs take
+//! 40 ms,
 //! once with `NAMIDB_GROUP_COMMIT_ADAPTIVE=0` (rc3) and once with the
 //! default, and counts the members of each group commit: gathering puts
 //! (nearly) every writer in every batch. The acknowledged increments must
@@ -26,6 +28,16 @@ use tower::ServiceExt;
 const WRITERS: usize = 8;
 const PUT_DELAY: Duration = Duration::from_millis(40);
 const RUN: Duration = Duration::from_secs(4);
+/// Writer `i` pauses `THINK_BASE + i * THINK_STEP` (2 to 23 ms) between its
+/// acknowledgement and its next statement, as clients with different round
+/// trips would. Without a pause the in-process writers came back within
+/// microseconds, all at once, and on a fast host inside rc3's 5 ms group
+/// window, so rc3 caught them all too (mean batch 8.00 of 8) and the
+/// comparison failed although gathering worked. Spread over more than the
+/// window, the returning writers split rc3's batches, while all of them
+/// return well inside the 50 ms gather bound.
+const THINK_BASE: Duration = Duration::from_millis(2);
+const THINK_STEP: Duration = Duration::from_millis(3);
 
 /// Every PUT (WAL segment, manifest body, pointer) waits `delay`.
 #[derive(Debug)]
@@ -159,6 +171,7 @@ async fn run(app: &axum::Router, tag: &str) -> Run {
         let app = app.clone();
         let acked = Arc::clone(&acked);
         let key = format!("{tag}-{writer}");
+        let think = THINK_BASE + THINK_STEP * writer as u32;
         tasks.push(tokio::spawn(async move {
             let mut mine = 0i64;
             while Instant::now() < stop_at {
@@ -171,6 +184,7 @@ async fn run(app: &axum::Router, tag: &str) -> Run {
                 assert_eq!(status, StatusCode::OK, "{json}");
                 mine += 1;
                 acked.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(think).await;
             }
             (key, mine)
         }));
