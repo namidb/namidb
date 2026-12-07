@@ -163,7 +163,7 @@ async fn projected_reads_match_whole_reads_on_random_graphs() {
             session.commit_batch().await.unwrap();
             session.flush(Schema::empty()).await.unwrap();
         }
-        if seed % 3 == 0 {
+        if seed.is_multiple_of(3) {
             session.compact_l0(&Schema::empty()).await.unwrap();
         }
         {

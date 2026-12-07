@@ -27,10 +27,16 @@
 //! id) and shared by every snapshot. They live in one process-wide cache with
 //! its own byte budget, `NAMIDB_PROJECTED_READ_CACHE_MIB` (default a quarter
 //! of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB; `0` turns the cache off and
-//! with it the route). The budget is in addition to `NAMIDB_CACHE_MAX_BYTES`. Whenever a structure cannot be used (an SST without
-//! property pages, an SST too large for the budget, a sidecar that fails
-//! validation), the call falls back to `batch_lookup_nodes` and projects its
-//! views, so the answer never depends on the route.
+//! with it the route). The budget is in addition to `NAMIDB_CACHE_MAX_BYTES`.
+//! Whenever a structure cannot be used (an SST without property pages, an
+//! SST too large for the budget, a sidecar that fails validation), the call
+//! falls back to `batch_lookup_nodes` and projects its views, so the answer
+//! never depends on the route. An SST's structural index is built only once
+//! the reads that needed it have asked for a sixteenth of its rows; until
+//! then they fall back too, so a few small reads never pay for a whole
+//! structural scan. [`Snapshot::try_batch_lookup_nodes_projected`] returns
+//! nothing instead of falling back, for a caller with a whole-read plan of
+//! its own. Property pages are fetched a few at a time.
 //! `NAMIDB_PROJECTED_NODE_READS=0` takes the fallback always.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -62,14 +68,54 @@ const DEFAULT_BUDGET_CEILING: usize = 1024 * 1024 * 1024;
 
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static RENTED: AtomicU64 = AtomicU64::new(0);
 
-/// `(chunks answered by the projected route, chunks that fell back)` since
-/// process start.
+/// `(chunks answered by the projected route, chunks that fell back because
+/// a structure was unusable)` since process start.
 pub fn projected_read_counts() -> (u64, u64) {
     (
         SERVED.load(Ordering::Relaxed),
         FALLBACKS.load(Ordering::Relaxed),
     )
+}
+
+/// Chunks read whole while an SST's structural index had not yet been
+/// asked for enough ids to be worth building (see [`BUILD_DEMAND_DIVISOR`]).
+pub fn projected_read_rented() -> u64 {
+    RENTED.load(Ordering::Relaxed)
+}
+
+/// An SST's structural index is built once the projected reads that needed
+/// it have asked, in total, for at least `row_count / BUILD_DEMAND_DIVISOR`
+/// ids; until then they read whole records. Building reads the SST's
+/// structural columns for every row, so a few small reads (an anchored hop
+/// on a cold reader) never pay for it, and a stream of large ones pays for
+/// it once, after spending about as much on whole reads.
+const BUILD_DEMAND_DIVISOR: u64 = 16;
+
+/// Add `demand` ids to `key`'s running total; whether it reached the
+/// threshold for an SST of `rows` rows.
+fn demand_reached(key: &Key, rows: u64, demand: usize) -> bool {
+    static DEMAND: OnceLock<Mutex<HashMap<Key, u64>>> = OnceLock::new();
+    let Ok(mut map) = DEMAND.get_or_init(Default::default).lock() else {
+        return false;
+    };
+    let total = map.entry(key.clone()).or_insert(0);
+    *total = total.saturating_add(demand as u64);
+    if total.saturating_mul(BUILD_DEMAND_DIVISOR) >= rows {
+        map.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
+/// Why a chunk did not take the projected route.
+enum Miss {
+    /// A structural index is not worth building yet.
+    Rent,
+    /// A structure is unusable or a sparse read is cheaper whole.
+    Decline,
 }
 
 /// Test override of the switch: 0 = environment, 1 = on, 2 = off.
@@ -356,6 +402,13 @@ fn cache_contains(key: &Key) -> bool {
 /// that reads less than decoding the property pages they need.
 const SPARSE_ROWS: usize = 512;
 
+/// `(page, first, end)`: the run `rows[first..end]` of one chunk's rows a
+/// property page covers.
+type PageRun = (usize, usize, usize);
+
+/// Property pages one chunk fetches and decodes at once.
+const PAGE_FETCH_FAN_OUT: usize = 8;
+
 /// Whether `rows` whole records of `desc` (the fallback) cost less than
 /// decoding `undecoded_bytes` of property pages: a few ids spread over the
 /// pages of a wide property (the k survivors of a top-k reading a text)
@@ -445,15 +498,9 @@ impl<'a> Snapshot<'a> {
         let mut out = Vec::with_capacity(ids.len());
         for slice in ids.chunks(chunk) {
             crate::cancel::check()?;
-            let views = match self.projected_chunk(slice, keep).await? {
-                Some(views) => {
-                    SERVED.fetch_add(1, Ordering::Relaxed);
-                    views
-                }
-                None => {
-                    FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                    self.projected_fallback(slice, keep).await?
-                }
+            let views = match self.projected_chunk_counted(slice, keep).await? {
+                Some(views) => views,
+                None => self.projected_fallback(slice, keep).await?,
             };
             if retained.active() {
                 for view in views.iter().flatten() {
@@ -463,6 +510,61 @@ impl<'a> Snapshot<'a> {
             out.extend(views);
         }
         Ok(out)
+    }
+
+    /// [`Self::batch_lookup_nodes_projected`] that answers only through the
+    /// projected route: `None` (nothing returned) when a chunk would fall
+    /// back, so a caller with a better whole-read plan of its own (label
+    /// proofs, cached views) can run it instead.
+    pub async fn try_batch_lookup_nodes_projected(
+        &self,
+        ids: &[NodeId],
+        keep: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Option<NodeView>>>> {
+        if ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if !projected_node_reads_enabled() {
+            return Ok(None);
+        }
+        let chunk = super::batch_lookup_chunk_size();
+        let mut retained = crate::cancel::RetainMeter::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for slice in ids.chunks(chunk) {
+            crate::cancel::check()?;
+            let Some(views) = self.projected_chunk_counted(slice, keep).await? else {
+                return Ok(None);
+            };
+            if retained.active() {
+                for view in views.iter().flatten() {
+                    retained.add(view.estimated_bytes())?;
+                }
+            }
+            out.extend(views);
+        }
+        Ok(Some(out))
+    }
+
+    /// [`Self::projected_chunk`], counted; `None` when the chunk misses.
+    async fn projected_chunk_counted(
+        &self,
+        ids: &[NodeId],
+        keep: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Option<NodeView>>>> {
+        Ok(match self.projected_chunk(ids, keep).await? {
+            Ok(views) => {
+                SERVED.fetch_add(1, Ordering::Relaxed);
+                Some(views)
+            }
+            Err(Miss::Rent) => {
+                RENTED.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Err(Miss::Decline) => {
+                FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        })
     }
 
     async fn projected_fallback(
@@ -478,13 +580,13 @@ impl<'a> Snapshot<'a> {
             .collect())
     }
 
-    /// One chunk through the projected route, or `None` when some structure
-    /// it needs is unavailable (the caller falls back).
+    /// One chunk through the projected route, or why not (the caller falls
+    /// back).
     async fn projected_chunk(
         &self,
         ids: &[NodeId],
         keep: &BTreeSet<String>,
-    ) -> Result<Option<Vec<Option<NodeView>>>> {
+    ) -> Result<std::result::Result<Vec<Option<NodeView>>, Miss>> {
         let mut unique: Vec<[u8; 16]> = ids.iter().map(|id| *id.as_bytes()).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -511,8 +613,10 @@ impl<'a> Snapshot<'a> {
             }
         }
 
-        // Node SSTs in descriptor order; a strictly newer LSN replaces.
-        let mut indexes: HashMap<usize, Arc<StructuralIndex>> = HashMap::new();
+        // The structural index of every SST the ids overlap (the demand of
+        // each is counted even when another one is missing).
+        let mut overlapping = Vec::new();
+        let mut miss = None;
         for idx in self.manifest.index.node_descriptors() {
             let desc = &self.manifest.manifest.ssts[idx];
             let lo = unique.partition_point(|id| id < &desc.min_key);
@@ -520,9 +624,17 @@ impl<'a> Snapshot<'a> {
             if lo >= hi {
                 continue;
             }
-            let Some(index) = self.structural_index(desc).await? else {
-                return Ok(None);
-            };
+            match self.structural_index(desc, hi - lo).await? {
+                Ok(index) => overlapping.push((idx, lo, hi, index)),
+                Err(reason) => miss = miss.or(Some(reason)),
+            }
+        }
+        if let Some(reason) = miss {
+            return Ok(Err(reason));
+        }
+        // Node SSTs in descriptor order; a strictly newer LSN replaces.
+        let mut indexes: HashMap<usize, Arc<StructuralIndex>> = HashMap::new();
+        for (idx, lo, hi, index) in overlapping {
             for id_bytes in &unique[lo..hi] {
                 let Some(row) = index.row_of(id_bytes) else {
                     continue;
@@ -570,18 +682,18 @@ impl<'a> Snapshot<'a> {
             let desc = &self.manifest.manifest.ssts[idx];
             let index = &indexes[&idx];
             let Some(reader) = self.node_property_reader(desc).await? else {
-                return Ok(None);
+                return Ok(Err(Miss::Decline));
             };
             if reader.node_count() != desc.row_count {
-                return Ok(None);
+                return Ok(Err(Miss::Decline));
             }
             // Which page of each kept property every row needs, and what the
             // pages not decoded yet would cost.
-            let mut plans: Vec<(&String, Vec<(usize, usize, usize)>)> = Vec::new();
+            let mut plans: Vec<(&String, Vec<PageRun>)> = Vec::new();
             let mut undecoded_bytes = 0u64;
             for property in keep {
                 let Some(spans) = self.property_spans(&reader, desc, property).await? else {
-                    return Ok(None);
+                    return Ok(Err(Miss::Decline));
                 };
                 let Some(spans) = spans else {
                     // No row of this SST has the property.
@@ -617,16 +729,39 @@ impl<'a> Snapshot<'a> {
                 plans.push((property, pages));
             }
             if sparse_read_is_cheaper(desc, rows.len(), undecoded_bytes) {
-                return Ok(None);
+                return Ok(Err(Miss::Decline));
             }
+            // Fetch and decode the pages a few at a time: on a cold reader each
+            // is a round trip of its own.
+            let wanted: Vec<(&String, usize)> = plans
+                .iter()
+                .flat_map(|(property, pages)| pages.iter().map(move |page| (*property, page.0)))
+                .collect();
+            let mut decoded: Vec<Option<Arc<DecodedPage>>> = Vec::with_capacity(wanted.len());
+            for wave in wanted.chunks(PAGE_FETCH_FAN_OUT) {
+                let mut fetches = Vec::with_capacity(wave.len());
+                for (property, page) in wave {
+                    fetches.push(self.decoded_page(&reader, desc, property, *page));
+                }
+                for page in futures::future::join_all(fetches).await {
+                    decoded.push(page?);
+                }
+            }
+            if decoded.iter().any(Option::is_none) {
+                return Ok(Err(Miss::Decline));
+            }
+            let mut decoded = decoded.into_iter().flatten();
             let mut properties: Vec<BTreeMap<String, Value>> = vec![BTreeMap::new(); rows.len()];
             for (property, pages) in &plans {
-                if self
-                    .fill_property(&reader, desc, property, &rows, pages, &mut properties)
-                    .await?
-                    .is_none()
-                {
-                    return Ok(None);
+                for &(_, at, end) in pages {
+                    let page = decoded
+                        .next()
+                        .ok_or_else(|| Error::invariant("projected page plan misaligned"))?;
+                    for position in at..end {
+                        if let Some(value) = page.value_at(rows[position].0 as u64) {
+                            properties[position].insert((*property).clone(), value);
+                        }
+                    }
                 }
             }
             let mut label_names: HashMap<u32, BTreeSet<String>> = HashMap::new();
@@ -656,7 +791,7 @@ impl<'a> Snapshot<'a> {
                 place(&id_bytes, view);
             }
         }
-        Ok(Some(out))
+        Ok(Ok(out))
     }
 
     /// The page spans of `property` in `desc` (cached): `Some(None)` when no
@@ -681,31 +816,6 @@ impl<'a> Snapshot<'a> {
             Err(error) if declines(&error) => Ok(None),
             Err(error) => Err(error),
         }
-    }
-
-    /// Fill `property` into `out` (parallel to `rows`, ascending by row)
-    /// from `pages`, the `(page, first, end)` runs of `rows` each page
-    /// covers. `None` when a page is unavailable.
-    async fn fill_property(
-        &self,
-        reader: &NodePropertyPageReader,
-        desc: &SstDescriptor,
-        property: &str,
-        rows: &[(usize, [u8; 16])],
-        pages: &[(usize, usize, usize)],
-        out: &mut [BTreeMap<String, Value>],
-    ) -> Result<Option<()>> {
-        for &(page, at, end) in pages {
-            let Some(decoded) = self.decoded_page(reader, desc, property, page).await? else {
-                return Ok(None);
-            };
-            for position in at..end {
-                if let Some(value) = decoded.value_at(rows[position].0 as u64) {
-                    out[position].insert(property.to_string(), value);
-                }
-            }
-        }
-        Ok(Some(()))
     }
 
     async fn decoded_page(
@@ -739,15 +849,21 @@ impl<'a> Snapshot<'a> {
         Ok(Some(decoded))
     }
 
-    /// The structural index of `desc`, built on first use; `None` when it
-    /// does not fit the budget or the SST has no usable property pages.
-    async fn structural_index(&self, desc: &SstDescriptor) -> Result<Option<Arc<StructuralIndex>>> {
+    /// The structural index of `desc` for a read of `demand` of its ids:
+    /// built once enough ids have asked for it (see
+    /// [`BUILD_DEMAND_DIVISOR`]); `Miss::Decline` when it does not fit the
+    /// budget or the SST has no usable property pages.
+    async fn structural_index(
+        &self,
+        desc: &SstDescriptor,
+        demand: usize,
+    ) -> Result<std::result::Result<Arc<StructuralIndex>, Miss>> {
         let key = Key::Structural(self.sst_cache_path(desc), desc.id);
         if let Some(Entry::Structural(index)) = cache_get(&key) {
-            return Ok(Some(index));
+            return Ok(Ok(index));
         }
         if StructuralIndex::estimate(desc.row_count) > budget_bytes() / 4 * 3 {
-            return Ok(None);
+            return Ok(Err(Miss::Decline));
         }
         // Without property pages the index is of no use: decline before
         // reading anything.
@@ -757,19 +873,22 @@ impl<'a> Snapshot<'a> {
             .and_then(|locator| locator.property_pages.as_ref())
             .is_none()
         {
-            return Ok(None);
+            return Ok(Err(Miss::Decline));
+        }
+        if !demand_reached(&key, desc.row_count, demand) {
+            return Ok(Err(Miss::Rent));
         }
         let flight = single_flight(&key).await;
         let _guard = flight.lock().await;
         if let Some(Entry::Structural(index)) = cache_get(&key) {
-            return Ok(Some(index));
+            return Ok(Ok(index));
         }
         let Some(index) = self.build_structural_index(desc).await? else {
-            return Ok(None);
+            return Ok(Err(Miss::Decline));
         };
         let index = Arc::new(index);
         cache_insert(key, Entry::Structural(index.clone()), index.weight());
-        Ok(Some(index))
+        Ok(Ok(index))
     }
 
     fn sst_cache_path(&self, desc: &SstDescriptor) -> String {
@@ -941,6 +1060,23 @@ mod tests {
         cache.insert(key(99), page(1), budget + 1, budget);
         assert!(cache.get(&key(99)).is_none());
         assert_eq!(cache.map.len(), cache.queue.len());
+    }
+
+    #[test]
+    fn the_structural_index_waits_for_enough_demand() {
+        let key = Key::Structural("demand-test".into(), Uuid::from_u128(7));
+        // 1600 rows: built once 100 ids have asked for it, in any number of
+        // reads.
+        for _ in 0..9 {
+            assert!(!demand_reached(&key, 1600, 11));
+        }
+        assert!(demand_reached(&key, 1600, 1));
+        // The count starts over once reached (the index is then cached).
+        assert!(!demand_reached(&key, 1600, 99));
+        assert!(demand_reached(&key, 1600, 1));
+        // A single large read builds at once.
+        let other = Key::Structural("demand-test".into(), Uuid::from_u128(8));
+        assert!(demand_reached(&other, 1600, 100));
     }
 
     #[test]
