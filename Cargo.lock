@@ -2446,6 +2446,7 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
+ "unicode-normalization",
  "uuid",
  "xxhash-rust",
 ]

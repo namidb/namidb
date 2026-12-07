@@ -1391,6 +1391,9 @@ fn call_scalar_function(
             RuntimeValue::String(s) => RuntimeValue::String(s.to_lowercase()),
             _ => RuntimeValue::Null,
         }),
+        "normalize" if args.len() == 1 || args.len() == 2 => normalize_fn(args, span),
+        "valuetype" => single_arg(name, args, span)
+            .map(|v| RuntimeValue::String(super::value_type::value_type(v))),
         "char_length" | "character_length" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::String(s) => RuntimeValue::Integer(s.chars().count() as i64),
             _ => RuntimeValue::Null,
@@ -2130,6 +2133,49 @@ fn str_split(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, E
 }
 
 /// `range(start, end[, step])`: an inclusive integer list (Neo4j semantics).
+/// `normalize(s [, form])`: the Unicode normal form of `s`, NFC unless the
+/// second argument names `NFD`, `NFKC` or `NFKD` (the parser turns the bare
+/// keyword into a string). Null in, null out.
+fn normalize_fn(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+    use unicode_normalization::UnicodeNormalization as _;
+    let form = match args.get(1) {
+        None => "NFC".to_string(),
+        Some(RuntimeValue::String(form)) => form.to_ascii_uppercase(),
+        Some(RuntimeValue::Null) => return Ok(RuntimeValue::Null),
+        Some(other) => {
+            return Err(EvalError::new(
+                format!(
+                    "normalize() expects a normal form (NFC, NFD, NFKC or NFKD), got {}",
+                    other.type_name()
+                ),
+                span,
+            ))
+        }
+    };
+    let s = match args[0] {
+        RuntimeValue::String(s) => s,
+        RuntimeValue::Null => return Ok(RuntimeValue::Null),
+        other => {
+            return Err(EvalError::new(
+                format!("normalize() expects a string, got {}", other.type_name()),
+                span,
+            ))
+        }
+    };
+    Ok(RuntimeValue::String(match form.as_str() {
+        "NFC" => s.nfc().collect(),
+        "NFD" => s.nfd().collect(),
+        "NFKC" => s.nfkc().collect(),
+        "NFKD" => s.nfkd().collect(),
+        _ => {
+            return Err(EvalError::new(
+                format!("normalize(): unknown normal form `{form}` (NFC, NFD, NFKC or NFKD)"),
+                span,
+            ))
+        }
+    }))
+}
+
 fn range_fn(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
     let (start, end, step) = match args {
         [a, b] => (a, b, None),
@@ -2869,6 +2915,31 @@ mod tests {
             &none,
         );
         assert_eq!(RuntimeValue::List(maps), want);
+    }
+
+    #[test]
+    fn normalize_and_value_type() {
+        let s = |x: &str| RuntimeValue::String(x.into());
+        let cases = [
+            ("normalize('A\u{30A}') = '\u{C5}'", RuntimeValue::Bool(true)),
+            (
+                "normalize('\u{C5}', NFD) = 'A\u{30A}'",
+                RuntimeValue::Bool(true),
+            ),
+            ("normalize('\u{FB01}', nfkc)", s("fi")),
+            ("normalize('\u{FB01}', NFKD)", s("fi")),
+            ("normalize(null)", RuntimeValue::Null),
+            ("valueType(1)", s("INTEGER NOT NULL")),
+            ("valueType(null)", s("NULL")),
+            (
+                "valueType([1, 'a', null])",
+                s("LIST<STRING | INTEGER> NOT NULL"),
+            ),
+        ];
+        for (src, want) in cases {
+            assert_eq!(eval_str(src, &Row::new(), &Params::new()), want, "{src}");
+        }
+        assert!(eval_err("normalize(1)").contains("expects a string"));
     }
 
     #[test]

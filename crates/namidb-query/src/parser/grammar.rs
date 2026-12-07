@@ -3169,6 +3169,23 @@ impl<'src> Parser<'src> {
             }
             let rparen = self.expect_in(&Token::RParen, "function call arguments")?;
             let span = SourceSpan::new(span_start, rparen.span.end);
+            // `normalize(s, NFD)`: the normal form is a keyword, not a
+            // variable.
+            if qname.segments.len() == 1
+                && qname.segments[0].name.eq_ignore_ascii_case("normalize")
+                && args.len() == 2
+            {
+                if let ExpressionKind::Variable(form) = &args[1].kind {
+                    if ["NFC", "NFD", "NFKC", "NFKD"]
+                        .iter()
+                        .any(|f| form.name.eq_ignore_ascii_case(f))
+                    {
+                        args[1].kind = ExpressionKind::Literal(Literal::String(
+                            form.name.to_ascii_uppercase(),
+                        ));
+                    }
+                }
+            }
             return Ok(Expression {
                 kind: ExpressionKind::FunctionCall {
                     name: qname,
