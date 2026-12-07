@@ -863,16 +863,154 @@ fn lower_match_body(
 ) -> Result<LogicalPlan, LowerError> {
     let outer_rels = ctx.clause_rels.replace(Vec::new());
     let mut plan = input;
+    let where_ = m.where_.clone();
     for part in patterns {
-        plan = Some(lower_pattern_part(part, plan, optional, ctx)?);
+        for part in anchor_at_bound_node(part, where_.as_ref(), ctx) {
+            plan = Some(lower_pattern_part(&part, plan, optional, ctx)?);
+        }
     }
     ctx.clause_rels = outer_rels;
     let mut plan = plan.expect("MATCH must have ≥ 1 pattern part");
-    if let Some(pred) = &m.where_ {
+    if let Some(pred) = &where_ {
         check_expression_bindings(pred, ctx)?;
         plan = attach_where(plan, pred, ctx)?;
     }
     Ok(plan)
+}
+
+/// `(a)-[:R]->(b)<-[:S]-(c)` with `a` new and unlabelled and `b` already
+/// bound starts at `a`: lowering scans every node for every input row and
+/// keeps the ones that reach `b`, which is a cross product of the input with
+/// the whole graph. Start at the first bound node
+/// instead: walk back to the head with each hop inverted, then continue
+/// forward from the bound node, as two parts of the same `MATCH`
+/// (`(b)<-[:R]-(a), (b)<-[:S]-(c)`). The matches are the same and each
+/// relationship keeps its stored endpoints, so the rows are the same; only
+/// their order can differ.
+///
+/// Only for a head without labels, which would scan every node (a labelled
+/// head is left to the cost-based `anchor_choice` pass). Also left alone: a
+/// named path or shortest path (the path is built head first), a
+/// variable-length hop on the inverted side (its relationship list is in
+/// pattern order), and a head with inline properties or a `WHERE` pin on
+/// its id, which a point seek serves better than the walk.
+fn anchor_at_bound_node(
+    part: &PatternPart,
+    where_: Option<&ast::Expression>,
+    ctx: &LowerCtx,
+) -> Vec<PatternPart> {
+    let unchanged = || vec![part.clone()];
+    if part.binding.is_some() || part.shortest_path.is_some() {
+        return unchanged();
+    }
+    let elem = &part.element;
+    let head = &elem.head;
+    let head_bound = head
+        .binding
+        .as_ref()
+        .is_some_and(|b| ctx.bindings.contains(&b.name));
+    // A labelled head is a label scan; whether walking from the bound node
+    // reads less depends on degrees, which `anchor_choice` weighs with
+    // statistics for a single hop. An unlabelled head reads every node, and
+    // the walk always wins.
+    if head_bound || head.properties.is_some() || !head.labels.is_empty() {
+        return unchanged();
+    }
+    if let Some(name) = head.binding.as_ref().map(|b| b.name.as_str()) {
+        if where_.is_some_and(|w| where_pins_id_of(w, name)) {
+            return unchanged();
+        }
+    }
+    let Some(k) = elem.chain.iter().position(|(_, node)| {
+        node.binding
+            .as_ref()
+            .is_some_and(|b| ctx.bindings.contains(&b.name))
+    }) else {
+        return unchanged();
+    };
+    // Hops `0..=k` lead from the head to the bound node `chain[k].1`.
+    if elem.chain[..=k].iter().any(|(rel, _)| rel.length.is_some()) {
+        return unchanged();
+    }
+    let anchor = elem.chain[k].1.clone();
+    let mut back = Vec::with_capacity(k + 1);
+    for i in (0..=k).rev() {
+        let mut rel = elem.chain[i].0.clone();
+        rel.direction = match rel.direction {
+            ast::RelationshipDirection::Right => ast::RelationshipDirection::Left,
+            ast::RelationshipDirection::Left => ast::RelationshipDirection::Right,
+            ast::RelationshipDirection::Both => ast::RelationshipDirection::Both,
+        };
+        let node = if i == 0 {
+            head.clone()
+        } else {
+            elem.chain[i - 1].1.clone()
+        };
+        back.push((rel, node));
+    }
+    let mut out = vec![PatternPart {
+        binding: None,
+        element: PatternElement {
+            head: anchor.clone(),
+            chain: back,
+            span: elem.span,
+        },
+        span: part.span,
+        shortest_path: None,
+    }];
+    if k + 1 < elem.chain.len() {
+        out.push(PatternPart {
+            binding: None,
+            element: PatternElement {
+                head: NodePattern {
+                    binding: anchor.binding.clone(),
+                    labels: Vec::new(),
+                    label_disjunction: false,
+                    properties: None,
+                    span: anchor.span,
+                },
+                chain: elem.chain[k + 1..].to_vec(),
+                span: elem.span,
+            },
+            span: part.span,
+            shortest_path: None,
+        });
+    }
+    out
+}
+
+/// Whether a top-level conjunct of `where_` pins the id of `name`
+/// (`id(n) = x`, `elementId(n) IN xs`), which a point seek serves better
+/// than a walk. (A property comparison cannot anchor an unlabelled node.)
+fn where_pins_id_of(where_: &ast::Expression, name: &str) -> bool {
+    use ast::ExpressionKind as K;
+    let reads = |e: &ast::Expression| match &e.kind {
+        K::FunctionCall { name: f, args, .. } => {
+            f.segments.len() == 1
+                && matches!(
+                    f.segments[0].name.to_ascii_lowercase().as_str(),
+                    "id" | "elementid"
+                )
+                && args
+                    .first()
+                    .is_some_and(|a| matches!(&a.kind, K::Variable(v) if v.name == name))
+        }
+        _ => false,
+    };
+    match &where_.kind {
+        K::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => where_pins_id_of(left, name) || where_pins_id_of(right, name),
+        K::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } => reads(left) || reads(right),
+        K::In { item, .. } => reads(item),
+        _ => false,
+    }
 }
 
 /// Whether an `OPTIONAL MATCH` can run as optional Expands, each padding
