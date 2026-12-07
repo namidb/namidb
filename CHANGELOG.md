@@ -199,6 +199,34 @@ is in storage format 2). See **Upgrade and rollback**.
   expansion to some 100,000 messages with a date filter and a top-20 sort
   took 18 to 24% less time, and a 1-hop expansion to a few thousand messages
   40 to 50% less.
+- **Top-k and aggregates stream through expansions.** `MATCH ... WHERE ...
+  RETURN ... ORDER BY ... LIMIT k` and `... WITH x, <expr> AS y RETURN x,
+  sum(y)` over one or more hops used to materialise every row of the
+  expansion before the filter, the sort and the aggregate ran, so an
+  expansion of more rows than the row cap (`NAMIDB_QUERY_ROW_CAP`, 1,000,000
+  by default) was refused with HTTP 413 even when the answer had twenty rows.
+  The chain of `Filter`, `Project` and single-hop `Expand` operators under a
+  `TopN` or a streamed aggregate now runs as a pipeline: the outermost hop
+  hands each row through the operators above it to a heap bounded by
+  `SKIP + LIMIT` or to the running aggregate, and a hop below it runs over
+  its input in chunks, so at most one chunk of the expansion is held at a
+  time. Under a top-k whose filters and sort keys read the endpoint only
+  through its properties, the endpoint is bound with just those properties
+  while the heap is built and only the rows that survive are bound in full
+  (long text included). The rows, their order (ties included, broken by the
+  position the materialising path gives them) and the aggregate groups are
+  those of the materialising path; streamed rows are not counted against
+  the row cap, while a result larger than the cap is still refused.
+  `NAMIDB_STREAM_PIPE=0` restores the materialising path. The fused
+  single-hop aggregate keeps its rule of counting the rows its hop produces.
+  A 2-hop expansion to more than a million messages with a date filter and a
+  top-20 sort, and a 2-hop expansion to messages counted per friend and
+  country, which were refused, now answer; with one connection and warm
+  caches, a 2-hop expansion to some 100,000 messages with a top-20 sort took
+  about 11% less time and a 1-hop expansion to a few thousand messages 18%
+  less. Most of what remains of such a query is decoding each endpoint's
+  whole record to read its sort key: a node-view cache large enough for the
+  working set (`NAMIDB_NODE_CACHE_BUDGET_MIB`) removes most of it when warm.
 
 ### Fixed
 
