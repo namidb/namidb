@@ -1318,11 +1318,11 @@ impl<'mt> Snapshot<'mt> {
         self
     }
 
-    /// Attach a process-wide [`AdjacencyCache`]. When `NAMIDB_ADJACENCY=1`
-    /// is set, `out_edges` / `in_edges` / `edge_lookup` resolve through
-    /// the CSR materialised by that cache (RFC-018). When unset,
-    /// the cache is ignored and the legacy SST-scan path is used —
-    /// preserving full edge-property coverage for tests that need it.
+    /// Attach a process-wide [`AdjacencyCache`] (RFC-018). Topology reads
+    /// (`edge_lookup_topology`, `sorted_partners`) use its CSRs unless
+    /// `NAMIDB_ADJACENCY=0`; `out_edges` / `in_edges` resolve through it only
+    /// when `NAMIDB_ADJACENCY=1` forces the slim route, and otherwise keep
+    /// the SST path and its full edge properties.
     pub fn with_adjacency_cache(mut self, cache: Arc<AdjacencyCache>) -> Self {
         self.adjacency_cache = Some(cache);
         self
@@ -10522,7 +10522,7 @@ impl<'mt> Snapshot<'mt> {
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
         // CSR route (RFC-018): when an `AdjacencyCache` is attached AND
-        // `NAMIDB_ADJACENCY` is not "0", resolve via the in-RAM CSR. Slim
+        // `NAMIDB_ADJACENCY=1`, resolve via the in-RAM CSR. Slim
         // CSR means EdgeView.properties is empty for SST-sourced edges —
         // memtable edges still carry their full property maps.
         // plan-aware routing in `namidb_query::exec::walker` calls

@@ -382,6 +382,9 @@ pub const ADJACENCY_BUILD_DEMAND_LOOKUPS: u32 = 64;
 /// tombstone), used to refuse a background build that cannot fit.
 const ADJACENCY_BYTES_PER_EDGE: usize = 16 + 8 + 1;
 
+/// Background builds one [`AdjacencyCache`] runs at once.
+const ADJACENCY_MAX_BACKGROUND_BUILDS: usize = 1;
+
 /// Bound of the bookkeeping sets (demand counters, rejected keys).
 const ADJACENCY_BOOKKEEPING_MAX: usize = 4096;
 
@@ -688,6 +691,13 @@ impl AdjacencyCache {
                 || inner.building.contains(&key)
                 || inner.rejected.contains(&key)
             {
+                return false;
+            }
+            // One background build at a time per cache: a build holds the
+            // decoded rows of a whole type, and several at once would spike
+            // memory and take the CPU from queries. The paged path answers
+            // until a later snapshot asks again.
+            if inner.building.len() >= ADJACENCY_MAX_BACKGROUND_BUILDS {
                 return false;
             }
             if estimate > self.capacity_bytes {
