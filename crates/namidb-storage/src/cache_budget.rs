@@ -24,6 +24,18 @@ use crate::range_cache::DEFAULT_RAM_PAGE_CACHE_MAX_BYTES;
 /// Default aggregate capacity of all process-wide caches: 1 GiB.
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Without `NAMIDB_NODE_CACHE_BUDGET_MIB`, the node-view tier is reserved
+/// `NAMIDB_CACHE_MAX_BYTES / DEFAULT_NODE_VIEW_SHARE_DIVISOR` before the other
+/// tiers are fitted into the rest.
+///
+/// Decoded node views are the last tier a read reaches before an endpoint's
+/// properties are in hand, and a miss there re-decodes the record even when
+/// every tier below it hits. Fitted proportionally beside the other tiers'
+/// legacy requests (about 4 GiB in all), its 256 MiB request got about
+/// 65 MiB of the 1 GiB default: a two-hop read that touches a few hundred
+/// thousand views then missed on nearly every one, at any eviction policy.
+pub const DEFAULT_NODE_VIEW_SHARE_DIVISOR: usize = 4;
+
 const CACHE_TIER_COUNT: usize = 12;
 
 /// Effective capacities after applying the process-wide maximum.
@@ -186,6 +198,37 @@ impl CacheCapacities {
         }
 
         Self::from_array(max_bytes, scaled)
+    }
+
+    /// [`Self::scaled_with_search_reservation`] with the node-view tier's
+    /// default share reserved as well (`node_reservation`, `None` when
+    /// `NAMIDB_NODE_CACHE_BUDGET_MIB` is set or the tier is off: the tier
+    /// then keeps its proportional legacy request). An explicit search
+    /// reservation comes first; the node-view share is clamped to what it
+    /// leaves; every other tier is fitted into the remainder.
+    fn scaled_with_reservations(
+        mut self,
+        max_bytes: usize,
+        search_reservation: Option<usize>,
+        node_reservation: Option<usize>,
+    ) -> Self {
+        let Some(node_reservation) = node_reservation else {
+            return self.scaled_with_search_reservation(max_bytes, search_reservation);
+        };
+        if max_bytes == 0 {
+            return self.scaled_to(0);
+        }
+        let search_reserved = match search_reservation {
+            Some(search) if self.search_index_bytes > 0 => search.min(max_bytes),
+            _ => 0,
+        };
+        let node_reserved = node_reservation.min(max_bytes - search_reserved);
+        self.node_view_bytes = 0;
+        let mut resolved =
+            self.scaled_with_search_reservation(max_bytes - node_reserved, search_reservation);
+        resolved.max_bytes = max_bytes;
+        resolved.node_view_bytes = node_reserved;
+        resolved
     }
 
     /// Resolve an optional dedicated search-index assignment without ever
@@ -471,8 +514,11 @@ pub fn shared_cache_capacities() -> CacheCapacities {
     static CAPACITIES: OnceLock<CacheCapacities> = OnceLock::new();
     *CAPACITIES.get_or_init(|| {
         let max_bytes = cache_max_bytes();
-        let capacities = CacheCapacities::requested_from_env(max_bytes)
-            .scaled_with_search_reservation(max_bytes, search_index_cache_max_bytes());
+        let capacities = CacheCapacities::requested_from_env(max_bytes).scaled_with_reservations(
+            max_bytes,
+            search_index_cache_max_bytes(),
+            default_node_view_reservation(max_bytes),
+        );
         tracing::info!(
             cache_max_bytes = capacities.max_bytes,
             cache_assigned_bytes = capacities.total_capacity_bytes(),
@@ -520,6 +566,14 @@ pub fn shared_cache_usage_bytes() -> usize {
     sst.saturating_add(nodes)
         .saturating_add(adjacency)
         .saturating_add(range_pages)
+}
+
+/// The node-view tier's default reservation (see
+/// [`DEFAULT_NODE_VIEW_SHARE_DIVISOR`]): `None` when the tier is off or
+/// `NAMIDB_NODE_CACHE_BUDGET_MIB` asks for an explicit proportional request.
+fn default_node_view_reservation(max_bytes: usize) -> Option<usize> {
+    (env_enabled("NAMIDB_NODE_CACHE") && std::env::var_os("NAMIDB_NODE_CACHE_BUDGET_MIB").is_none())
+        .then_some(max_bytes / DEFAULT_NODE_VIEW_SHARE_DIVISOR)
 }
 
 pub(crate) fn legacy_budget_bytes(name: &str, default_mib: usize) -> usize {
@@ -629,6 +683,77 @@ mod tests {
             requested([100; CACHE_TIER_COUNT]).scaled_with_search_reservation(512, Some(4_096));
         assert_eq!(plan.search_index_capacity_bytes(), 512);
         assert_eq!(plan.total_capacity_bytes(), 512);
+    }
+
+    /// The 3.6 default plan's requests (no search features), in MiB, with the
+    /// adjacency tier's `max / 4` at 1 GiB.
+    fn default_requests() -> CacheCapacities {
+        let mib = 1024 * 1024;
+        requested([
+            256 * mib,
+            256 * mib,
+            512 * mib,
+            64 * mib,
+            256 * mib,
+            256 * mib,
+            64 * mib,
+            0,
+            32 * mib,
+            1536 * mib,
+            256 * mib,
+            512 * mib,
+        ])
+    }
+
+    #[test]
+    fn the_node_view_share_is_reserved_before_the_other_tiers_are_fitted() {
+        let max = DEFAULT_CACHE_MAX_BYTES;
+        let legacy = default_requests().scaled_with_reservations(max, None, None);
+        let plan = default_requests().scaled_with_reservations(
+            max,
+            None,
+            Some(max / DEFAULT_NODE_VIEW_SHARE_DIVISOR),
+        );
+        assert!(legacy.node_view_capacity_bytes() < 70 * 1024 * 1024);
+        assert_eq!(plan.node_view_capacity_bytes(), max / 4);
+        assert_eq!(plan.total_capacity_bytes(), max);
+        assert_eq!(plan.max_bytes, max);
+        // Every other tier shrinks in proportion, none grows.
+        for (index, (new, old)) in plan.as_array().iter().zip(legacy.as_array()).enumerate() {
+            if index != 10 {
+                assert!(*new <= old, "tier {index}: {new} > {old}");
+            }
+        }
+        // A large maximum: the share no longer forces the others to scale.
+        let big = 8 * DEFAULT_CACHE_MAX_BYTES;
+        let plan = default_requests().scaled_with_reservations(big, None, Some(big / 4));
+        assert_eq!(plan.node_view_capacity_bytes(), big / 4);
+        assert_eq!(plan.range_page_capacity_bytes(), 1536 * 1024 * 1024);
+        assert!(plan.total_capacity_bytes() <= big);
+    }
+
+    #[test]
+    fn an_explicit_search_reservation_comes_before_the_node_view_share() {
+        let plan = requested([100; CACHE_TIER_COUNT]).scaled_with_reservations(
+            1_000,
+            Some(900),
+            Some(250),
+        );
+        assert_eq!(plan.search_index_capacity_bytes(), 900);
+        assert_eq!(plan.node_view_capacity_bytes(), 100);
+        assert_eq!(plan.total_capacity_bytes(), 1_000);
+
+        let plan = requested([100; CACHE_TIER_COUNT]).scaled_with_reservations(
+            1_000,
+            Some(300),
+            Some(250),
+        );
+        assert_eq!(plan.search_index_capacity_bytes(), 300);
+        assert_eq!(plan.node_view_capacity_bytes(), 250);
+        assert_eq!(plan.total_capacity_bytes(), 1_000);
+
+        let plan = requested([100; CACHE_TIER_COUNT]).scaled_with_reservations(0, None, Some(250));
+        assert_eq!(plan.total_capacity_bytes(), 0);
     }
 
     #[test]
