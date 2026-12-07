@@ -3720,7 +3720,7 @@ impl<'mt> Snapshot<'mt> {
     /// The caller is responsible for the uniqueness invariant, matching
     /// [`Self::lookup_node_by_property`]. Legacy/incomplete sidecar stores fall
     /// back to one label scan, never one scan per requested value.
-    #[instrument(skip(self, values), fields(
+    #[instrument(level = "debug", skip(self, values), fields(
         label = label,
         property = property,
         values_len = values.len()
@@ -5057,7 +5057,7 @@ impl<'mt> Snapshot<'mt> {
 
     /// Look up a single node by `(label, id)`. Returns `None` for both
     /// "never inserted" and "winning record is a tombstone" outcomes.
-    #[instrument(skip(self), fields(label = label, id = %id))]
+    #[instrument(level = "debug", skip(self), fields(label = label, id = %id))]
     pub async fn lookup_node(&self, label: &str, id: NodeId) -> Result<Option<NodeView>> {
         namidb_core::profile_scope!("Snapshot::lookup_node");
         // L1: intra-snapshot cache. Same (label, node_id) hit
@@ -5928,7 +5928,7 @@ impl<'mt> Snapshot<'mt> {
     /// are checked first (L1 intra-snapshot, L2 cross-snapshot when
     /// attached) so already-resolved ids skip the SST scan entirely.
     /// Fresh resolutions populate L1 and L2 on the way out.
-    #[instrument(skip(self, ids), fields(label = label, ids_len = ids.len()))]
+    #[instrument(level = "debug", skip(self, ids), fields(label = label, ids_len = ids.len()))]
     /// Batched point lookups, CHUNKED so peak memory is proportional to the
     /// chunk rather than the whole id list. Every intermediate inside the
     /// inner pass (per-id output map, pending sets, decoded winners, and the
@@ -6837,7 +6837,7 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// Forward edges from `src` along `edge_type` (out-edges).
-    #[instrument(skip(self), fields(edge_type = edge_type, src = %src))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, src = %src))]
     pub async fn out_edges(&self, edge_type: &str, src: NodeId) -> Result<EdgeListView> {
         self.edge_lookup(edge_type, src, EdgeDirection::Forward)
             .await
@@ -6860,7 +6860,7 @@ impl<'mt> Snapshot<'mt> {
     /// high-degree partner block the destination is binary-searched in place.
     /// Overlapping L0/L1 versions are reconciled by LSN, and property streams
     /// are decoded only for the final live winner.
-    #[instrument(skip(self), fields(edge_type = edge_type, src = %src, dst = %dst))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, src = %src, dst = %dst))]
     pub async fn lookup_edge_via_sst(
         &self,
         edge_type: &str,
@@ -7379,7 +7379,7 @@ impl<'mt> Snapshot<'mt> {
     /// Empty `predicates` + `projection.is_none()` falls through to the
     /// legacy full scan path. Bloom probes are still intentionally
     /// skipped.
-    #[instrument(skip(self, predicates, projection), fields(label = label, predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
+    #[instrument(level = "debug", skip(self, predicates, projection), fields(label = label, predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
     pub async fn scan_label_with_predicates_and_projection(
         &self,
         label: &str,
@@ -7723,7 +7723,7 @@ impl<'mt> Snapshot<'mt> {
     /// included. This is the storage primitive for Cypher `MATCH (n)` and
     /// typeless vector-search fallback; callers must not emulate it by
     /// concatenating one `scan_label` per observed label.
-    #[instrument(skip(self, predicates, projection), fields(predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
+    #[instrument(level = "debug", skip(self, predicates, projection), fields(predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
     pub async fn scan_all_nodes_with_predicates_and_projection(
         &self,
         predicates: &[ScanPredicate],
@@ -9865,7 +9865,7 @@ impl<'mt> Snapshot<'mt> {
     /// memtable carries full property maps but SST-sourced edges land with
     /// empty `properties`. The merger consults both sources, so edges
     /// updated in the memtable retain their properties.
-    #[instrument(skip(self), fields(edge_type = edge_type))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type))]
     pub async fn scan_edge_type(&self, edge_type: &str) -> Result<Vec<EdgeView>> {
         let mut latest: BTreeMap<(NodeId, NodeId), (u64, Option<EdgeView>)> = BTreeMap::new();
         let mut retained = crate::cancel::RetainMeter::new();
@@ -9977,7 +9977,7 @@ impl<'mt> Snapshot<'mt> {
     /// property decode and, crucially, no scan over every node. This is the
     /// primitive the query optimizer's edge-type-count pushdown calls in
     /// place of `NodeScan + Expand + Aggregate`.
-    #[instrument(skip(self), fields(edge_type = edge_type))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type))]
     pub async fn count_edge_type(&self, edge_type: &str) -> Result<u64> {
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: rows plus the relationships the multiplicity
@@ -10117,7 +10117,7 @@ impl<'mt> Snapshot<'mt> {
     /// Retained pairs are charged to the query's memory hook (32 bytes each),
     /// so a type larger than the working-memory budget fails the query with
     /// a memory error instead of growing without bound.
-    #[instrument(skip(self), fields(edge_type = edge_type))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type))]
     pub async fn live_edge_pairs(&self, edge_type: &str) -> Result<Vec<(NodeId, NodeId)>> {
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: one pair per relationship from the metadata.
@@ -10233,7 +10233,7 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// Inverse edges into `dst` along `edge_type` (in-edges).
-    #[instrument(skip(self), fields(edge_type = edge_type, dst = %dst))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, dst = %dst))]
     pub async fn in_edges(&self, edge_type: &str, dst: NodeId) -> Result<EdgeListView> {
         self.edge_lookup(edge_type, dst, EdgeDirection::Inverse)
             .await
@@ -10275,7 +10275,7 @@ impl<'mt> Snapshot<'mt> {
     /// flush at a configurable threshold so the second term is
     /// bounded; the first term comes for free from
     /// `EdgeAdjacency::lookup`.
-    #[instrument(skip(self), fields(edge_type = edge_type, key = %key, direction = ?direction))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, key = %key, direction = ?direction))]
     pub async fn sorted_partners(
         &self,
         edge_type: &str,
