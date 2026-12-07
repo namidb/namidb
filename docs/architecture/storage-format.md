@@ -194,8 +194,11 @@ it reads any column.
   `version`, `min_reader_version` and `min_writer_version` 4, in the same
   commit that installs the SST (every commit raises the stamp from its
   contents). 3.6.x supports formats up to 3, so it refuses such a namespace
-  before reading anything (server: `409`, `code: "unsupported_storage_format"`;
-  Rust `Error::NewerStorageFormat`; Python `namidb.StorageFormatError`).
+  before reading anything (a server started on it exits with
+  `namespace was written in storage format 4 ... supports up to format 3`;
+  a namespace opened on request answers `409`,
+  `code: "unsupported_storage_format"`; Rust `Error::NewerStorageFormat`;
+  Python `namidb.StorageFormatError`).
   Nothing in 3.6.x ever opens a format-2 object.
 - **The way back.** When a commit leaves no SST with key columns (every SST
   rewritten with `NAMIDB_NODE_KEY_COLUMNS=0`), an exact `4/4/4` stamp is
@@ -237,7 +240,8 @@ property from its key column when the SST has one: one ranged read and one
 decode per column and SST, cached in the projected-read cache under its byte
 budget (`NAMIDB_PROJECTED_READ_CACHE_MIB`), then a bitmap rank per row.
 `NAMIDB_KEY_COLUMN_READS=0` reads the pages instead (the columns are still
-written).
+written). The metric `namidb_key_column_loads_total` counts the columns
+loaded into the cache.
 
 ## Optional sections inside an index object
 

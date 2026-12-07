@@ -30,9 +30,15 @@ as a hash join, endpoints are read only for the properties a query uses,
 relationships are read a frontier at a time, rows share their node values,
 and the node-view cache survives scans and no longer serialises readers.
 Short reads reuse the plan of a repeated statement and no longer queue
-behind long reads. There is no storage format change: a bucket
-written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
-2). See **Upgrade and rollback**.
+behind long reads. **The node storage layout changes (storage format 4):**
+node SSTs gain typed key columns for small properties, which projected reads
+answer from. A database written by any earlier release opens, reads and
+writes with no conversion step and gains key columns as it compacts (or at
+once with `namidb migrate`); once it holds an SST with key columns, 3.6.x
+refuses it cleanly until `namidb migrate` with `NAMIDB_NODE_KEY_COLUMNS=0`
+rewrites them away. With `NAMIDB_NODE_KEY_COLUMNS=0` from the start, a
+bucket written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage
+format 2). See **Upgrade and rollback**.
 
 ### Added
 
@@ -137,12 +143,64 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   bucket), thinning reclaimed 251 objects and 159 MB (42 %); copying and
   restoring a thinned point moved 52 % fewer bytes and took a third less
   time, and the first queries on the restored copy ran about 9 % slower
-  until it was compacted. There is no storage format change: a thinned
-  bucket opens, reads, compacts, sweeps and backs up on 3.6.0 (and on 3.5.5
-  while it is in storage format 2) with the same answers; their copies of a
+  until it was compacted. Thinning itself changes no storage format: a
+  thinned bucket without key columns opens, reads, compacts, sweeps and
+  backs up on 3.6.0 (and on 3.5.5 while it is in storage format 2) with the
+  same answers; their copies of a
   thinned point log one `edge point accelerator unavailable` warning per
   missing edge point index read until they are compacted. Marks under
   `gc/marks/` are invisible to them.
+
+- **Typed key columns in node SSTs (storage format 4).** A read that keeps
+  one or two small properties of many nodes (the endpoints of a hop that a
+  filter, an order or a projection reads: message dates and lengths, ids,
+  names) used to walk the node's property pages and decode one canonical
+  value per cell. Each node SST's property-page object (`.npp`) now also
+  holds, for every property whose non-null values in that SST are all
+  booleans, integers, floats, dates, datetimes or strings of at most 64
+  bytes, a typed column keyed by the row's position: zstd blocks of 65,536
+  rows with a presence bitmap (an explicit `null` is kept apart from a
+  missing key), a non-null bitmap, the values, and per block a CRC32 and the
+  minimum and maximum. The projected endpoint reads answer such a property
+  from its column (one ranged read and one decode per column and SST, kept
+  in the projected-read cache under its byte budget) and every other
+  property from the pages as before. The columns are copies of cells the
+  same immutable object holds, so the memtable and newer SSTs shadow them
+  exactly as they shadow the pages: versions are reconciled (memtable
+  first, then the newest SST, deletions included) before any column is
+  read. Every field is validated when the object opens and when a column
+  loads; a column that fails is logged and the pages answer. Property pages
+  hold the same bytes as before, so SSTs grow only by the columns: the
+  property-page objects of the two benchmark stores below grew by 12-13 %,
+  the referenced SST files by 0.7 %, and rewriting a node SST of 3.2 million
+  rows took 4 % more CPU with key columns than without (91 against 87 s).
+  On a shared, heavily loaded 96-CPU host (engine pinned to 32 CPUs, client
+  to 8, 8 GiB node cache, file store; LDBC SNB interactive reads, not an
+  audited benchmark result; median latency of 3 to 5 parameters at 1
+  connection, then 16 connections for 90-120 s; two runs each), against the
+  same build and the build before key columns on the store without them: at
+  scale factor 1 IC9 took 2.48-3.05 s against 3.17-3.23 s, and the
+  16-connection mix ran 10.1-11.0 against 10.1 statements per second; at
+  scale factor 0.1 the 16-connection mix ran 86.5-92.2 against 77.1-79.1
+  statements per second, and single queries were within the run to run
+  spread. Every answer was identical with and without key columns, and on a
+  store without key columns no query ran slower than on the build before
+  them beyond that spread.
+  `NAMIDB_NODE_KEY_COLUMNS=0` writes the 3.6 layout and
+  `NAMIDB_KEY_COLUMN_READS=0` reads the pages;
+  `namidb_key_column_loads_total` counts the columns loaded;
+  `namidb migrate` rewrites a
+  database into (or, with key columns off, out of) the new layout; see
+  **Upgrade and rollback** and `docs/architecture/storage-format.md`.
+  Tested by a randomized differential over stores mixing SSTs with and
+  without key columns (properties that change type, explicit nulls, long
+  strings, deletions, unflushed writes, compactions, restarts, rewrites in
+  both directions), 65 `SIGKILL` cycles under concurrent writers with
+  flushes and compactions every few seconds (no acknowledged write lost, no
+  projected read differing from the whole-node read), a store written by
+  3.6.1 written to, rewritten into key columns and read back equal, then
+  refused by the 3.6.1 image with nothing changed, rewritten back and read
+  equal by 3.6.1, and backup, restore and a replica of a mixed store.
 
 ### Changed
 
@@ -188,9 +246,9 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   3,705 ranges) to 58,229 bytes (64 ranges), a ratio of 0.40, as the offline
   estimate predicted; the first flush of 3.7 on the 3.6.0 namespace brought
   its body to 57,500 bytes. Commits and flushes make the same requests in
-  the same rounds. There is no storage format change: 3.6.0 reads, searches,
+  the same rounds. This changes no storage format: 3.6.0 reads, searches,
   writes, compacts and copies point-in-time restores of namespaces written by
-  this release, and 3.5.5 reads, searches, writes and compacts them while
+  this release without key columns, and 3.5.5 reads, searches, writes and compacts them while
   they are in storage format 2, with identical answers; an older writer
   appends to merged lists, and this release reads bodies written by both.
 - **Restore point headers read 4 KiB.** Listing restore points, resolving a
@@ -777,17 +835,56 @@ under **Known differences**.
 
 ### Upgrade and rollback
 
-- **No storage format change.** 3.7.0 writes the manifest, WAL, SST and
-  pointer formats of 3.6.x. A database in storage format 2 still rolls back
-  to 3.5.5, and one in format 3 to 3.6.0 or 3.6.1. A parallel flush writes
+- **Storage format 4: node key columns.** By default every node SST 3.7.0
+  writes (flush, compaction, `namidb migrate`) carries key columns in its
+  property-page object (property-page format 2), and the manifest commit
+  that installs the first such SST stamps the namespace storage format 4
+  (`version`, `min_reader_version` and `min_writer_version` 4). Nothing else
+  changes: the manifest, WAL, pointer and every other SST and sidecar
+  format are those of 3.6.x. With key columns on, every new node SST takes
+  the new layout (even one with no property eligible for a column), and
+  with `NAMIDB_NODE_KEY_COLUMNS=0` it is written in the 3.6 layout.
+  - **Upgrading** needs no step. Databases written by 3.6.x, 3.5.x and
+    earlier releases open, read and write as before; SSTs with and without
+    key columns coexist in one database (flush, compaction, backup,
+    restore, replicas and the sweep handle both), and each SST gains key
+    columns when a compaction rewrites it. `namidb migrate --store <uri>`
+    (or `client.migrate()` in Python) rewrites every remaining node SST now,
+    one manifest commit per SST, each read back and compared row by row
+    first; `--dry-run` (and `client.storage_format()`) reports how many SSTs
+    carry key columns and how many would be rewritten. Take a backup first
+    if you may roll back without rewriting.
+  - **3.6.x refuses a format-4 database** before reading or writing
+    anything, as it refuses any newer format: a 3.6.1 server started on one
+    exits with `namespace was written in storage format 4 by namidb 3.7.0
+    and needs format 4 to read; this build of NamiDB supports up to format
+    3`, a namespace it opens on request answers `409` with
+    `"code": "unsupported_storage_format"`, Rust returns
+    `Error::NewerStorageFormat` and Python raises
+    `namidb.StorageFormatError`. The bucket is not touched.
+  - **Rolling back to 3.6.x**: stop the 3.7.0 writers, run
+    `NAMIDB_NODE_KEY_COLUMNS=0 namidb migrate --store <uri>` with the 3.7.0
+    CLI, which rewrites every SST that has key columns without them; the
+    commit that leaves none lowers the stamp to what the rest needs
+    (format 2, or 3 when a 3.6 feature is in use; `NAMIDB_STORAGE_FORMAT_RELAX=0`
+    keeps the raise), and 3.6.x opens the database again with the same
+    answers. A restore point (or a backup) from before the first SST with
+    key columns stays readable by 3.6.x as it is. Running 3.7.0 with
+    `NAMIDB_NODE_KEY_COLUMNS=0` from the start never raises the format.
+- **Everything else keeps the 3.6 formats.** Without key columns, 3.7.0
+  writes the manifest, WAL, SST and pointer formats of 3.6.x. A database in
+  storage format 2 still rolls back to 3.5.5, and one in format 3 to 3.6.0
+  or 3.6.1. A parallel flush writes
   the objects a serial flush writes; merged proven-empty search ranges and
   capped string bounds are values 3.6.0 already reads; thinning marks live
   under `<namespace>/gc/marks/`, which older releases neither list nor
-  delete. 3.6.0 opens, recovers and claims every state this release can
-  leave, including one interrupted in the middle of a flush.
-- **Rolling back to 3.6.x** loses only what 3.7.0 adds: flushes build
-  serially again and start only at `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest
-  bodies grow again as 3.6 writes them, and thinning stops (marks already
+  delete. With key columns off, 3.6.0 opens, recovers and claims every
+  state this release can leave, including one interrupted in the middle of
+  a flush.
+- **Rolling back to 3.6.x** (after the key columns are rewritten away, see
+  above) loses only what 3.7.0 adds: projected reads and key columns are
+  gone, flushes build serially again and start only at
+  `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest bodies grow again as 3.6 writes them, and thinning stops (marks already
   written are ignored; accelerators already thinned stay absent from old
   restore points, whose copies answer the same and log one
   `edge point accelerator unavailable` warning per missing edge point index
@@ -806,6 +903,8 @@ under **Known differences**.
   | `NAMIDB_JSON_NONFINITE_NULL` | off | `1` returns `NaN` and the infinities as `null` in HTTP JSON again. |
   | `NAMIDB_MAP_ORDER_LEGACY` | off | `1` restores the 3.6 map comparison and ordering. |
   | `NAMIDB_AGGREGATE_HELD_ROW_CAP` | on | `0` counts the rows a streamed single-hop aggregate reads against the row cap, as 3.6 did. |
+  | `NAMIDB_NODE_KEY_COLUMNS` | on | New node SSTs carry key columns (storage format 4); `0` writes the 3.6 property-page layout, and `namidb migrate` run with it rewrites key columns away. |
+  | `NAMIDB_KEY_COLUMN_READS` | on | Projected reads answer from key columns; `0` reads the property pages instead (the columns are still written). |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

@@ -2860,6 +2860,17 @@ fn render_graph_routes(out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "# HELP namidb_key_column_loads_total Node key columns (property-page format 2) \
+         loaded into the projected-read cache."
+    );
+    let _ = writeln!(out, "# TYPE namidb_key_column_loads_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_key_column_loads_total {}",
+        namidb_storage::read::key_column_loads()
+    );
+    let _ = writeln!(
+        out,
         "# HELP namidb_existence_proof_total Node existence proofs over more than 8 labels \
          (wide) and ids settled by point read past the label budget (point_id)."
     );
