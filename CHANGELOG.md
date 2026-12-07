@@ -141,33 +141,21 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
 
 ### Changed
 
-- **Point reads no longer queue behind long reads.** When every read slot
-  (`NAMIDB_MAX_CONCURRENT_QUERIES`, two per CPU) was taken by long reads, a
-  lookup by id or key waited in the same queue as they did: at 64
-  connections running a mix of long and short reads, the short reads'
-  median rose from about 1 ms to over a second. A bounded point read
-  (every start a lookup by id or by an indexed property, at most three
-  single-hop expansions, then only filters, projections, top-k, `DISTINCT`
-  and aggregates, with no list loops or subqueries) now takes a slot of a
-  separate point-read lane while the read slots are full, so it runs
-  alongside the long reads instead of after them. The lane has one slot per
-  CPU (at least four; `NAMIDB_POINT_READ_SLOTS`, `0` turns it off) and is
-  used only when the read slots are full; every other read queues exactly
-  as before, and answers do not change. `namidb_point_reads_on_lane_total`
-  counts the reads it admitted.
-- **Local-file stores read cached pages on the calling thread.** Every
-  range-cache miss on a `file://` store went to a separate I/O thread and
-  back: two thread wake-ups per read. With every CPU busy each wake-up
-  waited for a time slice, and at 16 concurrent statements those I/O
-  threads spent more time waiting to run than the reads took (about 140 s
-  of run-queue wait in a 92 s run). On Linux a ranged read whose file and
-  pages are already in the page cache is now served where it is asked
-  (`openat2` with `RESOLVE_CACHED`, `preadv2` with `RWF_NOWAIT`, neither of
-  which waits for the disk); any read that would block, or a kernel, file
-  system or seccomp filter without those calls, goes to the I/O threads as
-  before. The bytes, metadata and ETags are the same either way.
-  `namidb_local_file_reads_total{path}` counts both;
-  `NAMIDB_LOCAL_PAGE_CACHE_READS=0` sends every read to the I/O threads.
+- **A streamed single-hop aggregate counts what it holds against the row
+  cap.** `MATCH (a)-[:R]->(b) RETURN a.k, count(*)` (any aggregate with a
+  streamed fold, over one hop and its filters) folds each expanded row as the
+  hop produces it and holds only its groups, yet it was refused with the row
+  cap (`NAMIDB_QUERY_ROW_CAP`, default 1,000,000) once more rows than the cap
+  had streamed through it. The cap now counts the groups the fold holds and
+  the rows it returns; the per-query memory limit still bounds the fold.
+  Such a statement now answers; one that holds more groups than the cap is
+  still refused. On a social-network dataset of 3.2 million messages,
+  `MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message) RETURN p.id, count(m),
+  max(m.length)` was refused after 20 to 24 s on 4 cores; it now answers
+  (the same rows as another graph database) in 111 s with a 3.5 GB peak, so
+  it needs a query timeout above the 30 s default.
+  `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` counts the streamed rows as 3.6 did.
+
 - **Flushes start earlier.** A committed write starts a flush once the
   memtable reaches `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB, unchanged)
   and now at the latest at half of the memtable hard bound (twice
@@ -631,6 +619,39 @@ under **Known differences**.
   rounds up (`round(-2.5)` is `-2.0`); `toInteger('4.7')` is `4`;
   `toString()` of a float always shows a fraction or an exponent (`1.0`,
   `1.0E20`, `NaN`, `Infinity`), as does a float concatenated to a string.
+- **NaN and Infinity in HTTP results.** A float `NaN`, `Infinity` or
+  `-Infinity` (`0.0/0`, `1.0/0`, `log(0)`, `sqrt(-1)`, `1e308 * 10`) came
+  back as `null` in HTTP JSON responses, indistinguishable from a missing
+  value. JSON numbers cannot hold them, so they are now the strings `"NaN"`,
+  `"Infinity"` and `"-Infinity"` (the spelling the reference engine's HTTP
+  API uses), wherever a float appears: columns, lists, maps, properties and
+  vectors, on `/v0/cypher`, its streaming form and the MCP tools. Bolt
+  returns the float, as before. A client that reads such a column as a
+  float maps the three strings back; `NAMIDB_JSON_NONFINITE_NULL=1`
+  restores the null.
+- **Ordering comparison of maps.** `{a:1} < {a:2}` was null. Maps now
+  compare as in the reference engine: the map with fewer keys first, then
+  the sorted key lists, then the values in key order, the first pair that is
+  not equal deciding (null when that pair is null or of incomparable types).
+  `ORDER BY`, `min()` and `max()` order maps the same way; they compared key
+  and value pair by pair, so `{a:1, b:1}` sorted before `{a:2}`. A `NaN`
+  against a number inside a list or a map makes the comparison null
+  (`[0.0/0] < [1]` was false); at the top level `0.0/0 < 1` stays false.
+  `NAMIDB_MAP_ORDER_LEGACY=1` restores the 3.6 rules.
+- **`normalize()` and `valueType()`.** `normalize(s)` and
+  `normalize(s, NFD | NFKC | NFKD)` return the Unicode normal form (NFC by
+  default; a non-string is an error). `valueType(x)` returns the type name
+  the reference engine returns (`INTEGER NOT NULL`, `NULL`,
+  `LIST<STRING | INTEGER> NOT NULL`, `LIST<NOTHING> NOT NULL`, ...), with the
+  members of a list's element type ordered and merged the same way.
+- **A write that unwinds a long list stops at its timeout.** The write path
+  expanded every element of an `UNWIND` into a row before it checked the
+  statement's deadline. On a host fast enough to build the list itself
+  within the limit (`UNWIND range(1, 50000000) AS i CREATE (:Doc {i: i})`
+  with a 1.5 s write timeout, over Bolt or HTTP) the statement ran on for 19
+  to 92 s and grew to 27 GB before it answered the timeout. The expansion
+  now checks the deadline as it goes and answers within the limit. A server
+  test that failed on a 96-core build host found this.
 - **New functions.** `startNode`, `endNode`, `lower`, `upper`,
   `char_length`, `character_length`, `isEmpty`, `btrim`, `toStringList`,
   `toIntegerList`, `toFloatList`, `toBooleanList`. `startNode(r)` and
@@ -694,13 +715,28 @@ under **Known differences**.
 
 ### Known differences
 
-- A float `Infinity` or `NaN` is returned as `null` in HTTP JSON responses
-  (Bolt returns the float).
-- `toString()` of a list, `normalize()` and `valueType()` are not supported.
+- `toString()` of a list is not supported.
 - `toStringList([null])` is `[null]`.
-- Maps are not ordered by `<` (the comparison is null).
-- `shortestPath` with a lower bound of 2 or more finds no path when the two
-  endpoints are adjacent; the reference engine refuses that form.
+- An integer and a float compare exactly: `9007199254740993 =
+  9007199254740992.0` is false. The reference engine answers true when both
+  sides are literals (it folds them to floats first) and false through
+  variables.
+- Integer overflow is an error (`abs(-9223372036854775808)`,
+  `-9223372036854775808 / -1`, the negation of the smallest integer, `+`,
+  `-`, `*`); the reference engine returns the wrapped value.
+- `valueType()` of a `localdatetime()` value is `ZONED DATETIME NOT NULL`
+  (it is held as a UTC datetime), of a stored vector
+  `LIST<FLOAT NOT NULL> NOT NULL` and of a byte array
+  `LIST<INTEGER NOT NULL> NOT NULL`.
+- `shortestPath` with a lower bound of 2 or more (`-[*2..6]-`) can return a
+  longer path than the shortest, or no path, when the shortest one needs a
+  relationship that the search's walk to an intermediate node had already
+  used: it keeps one walk per node and length. On small generated graphs
+  85 of 7,328 such searches differed from an exact search, among them
+  endpoints that are adjacent. `allShortestPaths` with such a lower bound
+  and no upper bound can run into the query timeout even on small graphs. A
+  lower bound of 0 or 1 is exact. The reference engine refuses a lower
+  bound other than 0 or 1 in both functions.
 - A `WHERE` on the path of a `shortestPath` (`WHERE all(r IN
   relationships(p) WHERE r.w > 2)`) filters the shortest path the search
   found: when that path fails the predicate there is no row. The reference
@@ -734,6 +770,9 @@ under **Known differences**.
   | `NAMIDB_SWEEP_MAX_THIN_DELETES` (`--sweep-max-thin-deletes`) | `50000` | Thinning deletions per pass (also the mark chunk size). |
   | `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES` | on (read on every use) | Merge adjacent proven-empty search ranges; `0` writes the lists as 3.6 did. |
   | `NAMIDB_MANIFEST_STAT_STRING_CAP` | `64` bytes | Prefix kept for per-SST text and binary min/max; `0` keeps whole values. |
+  | `NAMIDB_JSON_NONFINITE_NULL` | off | `1` returns `NaN` and the infinities as `null` in HTTP JSON again. |
+  | `NAMIDB_MAP_ORDER_LEGACY` | off | `1` restores the 3.6 map comparison and ordering. |
+  | `NAMIDB_AGGREGATE_HELD_ROW_CAP` | on | `0` counts the rows a streamed single-hop aggregate reads against the row cap, as 3.6 did. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
