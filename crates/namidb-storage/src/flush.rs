@@ -280,6 +280,28 @@ pub(crate) fn encode_exact_node_record(
 }
 
 /// Decode one exact record: its LSN and the record, `None` for a tombstone.
+/// One zstd frame of an exact node record, decoded with this thread's
+/// reusable decompression context. `zstd::bulk::decompress` creates and
+/// frees a context per call, and a batched endpoint lookup decodes one
+/// record per node: the context set-up was a visible share of a warm
+/// expansion's time. The output is the same bytes.
+fn decompress_node_record(body: &[u8], raw_len: usize) -> std::io::Result<Vec<u8>> {
+    thread_local! {
+        static NODE_RECORD_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    NODE_RECORD_DECOMPRESSOR.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return zstd::bulk::decompress(body, raw_len);
+        };
+        if slot.is_none() {
+            *slot = Some(zstd::bulk::Decompressor::new()?);
+        }
+        let decompressor = slot.as_mut().expect("initialised above");
+        decompressor.decompress(body, raw_len)
+    })
+}
+
 pub(crate) fn decode_exact_node_record(bytes: &[u8]) -> Result<(u64, Option<NodeWriteRecord>)> {
     if bytes.len() < NODE_RECORD_HEADER_BYTES {
         return Err(Error::invariant("truncated exact node record"));
@@ -311,7 +333,7 @@ pub(crate) fn decode_exact_node_record(bytes: &[u8]) -> Result<(u64, Option<Node
             ));
         }
         NODE_RECORD_ZSTD | NODE_RECORD_BINARY_ZSTD => {
-            decompressed = zstd::bulk::decompress(body, raw_len)
+            decompressed = decompress_node_record(body, raw_len)
                 .map_err(|e| Error::invariant(format!("exact node record zstd decode: {e}")))?;
             if decompressed.len() != raw_len {
                 return Err(Error::invariant(
