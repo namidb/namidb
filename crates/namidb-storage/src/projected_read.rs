@@ -1,0 +1,965 @@
+//! Projected node point reads (3.7).
+//!
+//! [`Snapshot::batch_lookup_nodes`] answers a batch of ids with whole views:
+//! for every id it probes the exact-record tree of each overlapping node SST,
+//! decompresses the node's zstd record, decodes every property and inserts
+//! the view into the node caches. A caller that reads two small properties
+//! of each node (a filter and a sort key over the endpoints of a large
+//! expansion) paid all of that per endpoint and kept only the two values.
+//!
+//! [`Snapshot::batch_lookup_nodes_projected`] returns the same views with
+//! their properties restricted to a named set, from two in-memory structures
+//! built from what an SST already stores (no new on-disk structure):
+//!
+//! * a **structural index** per node SST: the SST's `node_id`, `lsn`,
+//!   `tombstone`, `__schema_version` and `__labels` Parquet columns (never a
+//!   property column), decoded once. A binary search on it gives an id's
+//!   physical row, its version and its labels;
+//! * **decoded property pages**: the SST's node-property pages (`.npp`)
+//!   already hold every row's properties, property by property, in pages
+//!   keyed by physical row. A page of one property is decompressed and
+//!   decoded once and then answers every id it covers by binary search.
+//!
+//! Versions are reconciled exactly as `batch_lookup_nodes` does: the
+//! memtable first, then the node SSTs in descriptor order, a later source
+//! replacing a winner only with a strictly higher LSN; a tombstone wins like
+//! any version. The structures are immutable per SST (keyed by its path and
+//! id) and shared by every snapshot. They live in one process-wide cache with
+//! its own byte budget, `NAMIDB_PROJECTED_READ_CACHE_MIB` (default a quarter
+//! of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB; `0` turns the cache off and
+//! with it the route). The budget is in addition to `NAMIDB_CACHE_MAX_BYTES`. Whenever a structure cannot be used (an SST without
+//! property pages, an SST too large for the budget, a sidecar that fails
+//! validation), the call falls back to `batch_lookup_nodes` and projects its
+//! views, so the answer never depends on the route.
+//! `NAMIDB_PROJECTED_NODE_READS=0` takes the fallback always.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use arrow_array::{Array, BooleanArray, FixedSizeBinaryArray, ListArray, UInt32Array, UInt64Array};
+use object_store::path::Path;
+use uuid::Uuid;
+
+use namidb_core::{NodeId, Value};
+
+use super::{
+    labels_from_ids, node_scan_limited_async, node_view_from_payload,
+    optional_accelerator_fallback, NodeView, Snapshot,
+};
+use crate::error::{Error, Result};
+use crate::manifest::SstDescriptor;
+use crate::memtable::MemOp;
+use crate::sst::nodes::property_pages::{NodePropertyPageReader, PropertyCell, PropertyPageSpan};
+use crate::sst::nodes::{COL_LABELS, COL_LSN, COL_NODE_ID, COL_TOMBSTONE, SCHEMA_VERSION};
+
+/// Environment switch; `0` / `off` / `false` always takes the fallback.
+pub const PROJECTED_NODE_READS_ENV: &str = "NAMIDB_PROJECTED_NODE_READS";
+/// Byte budget of the projected-read cache, in MiB.
+pub const PROJECTED_READ_CACHE_MIB_ENV: &str = "NAMIDB_PROJECTED_READ_CACHE_MIB";
+/// Ceiling of the default budget.
+const DEFAULT_BUDGET_CEILING: usize = 1024 * 1024 * 1024;
+
+static SERVED: AtomicU64 = AtomicU64::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// `(chunks answered by the projected route, chunks that fell back)` since
+/// process start.
+pub fn projected_read_counts() -> (u64, u64) {
+    (
+        SERVED.load(Ordering::Relaxed),
+        FALLBACKS.load(Ordering::Relaxed),
+    )
+}
+
+/// Test override of the switch: 0 = environment, 1 = on, 2 = off.
+static SWITCH_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Force the route on or off for the whole process (`None` = environment).
+/// For tests and benchmarks.
+pub fn set_projected_node_reads_for_tests(enabled: Option<bool>) {
+    SWITCH_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether the projected route is on.
+pub fn projected_node_reads_enabled() -> bool {
+    match SWITCH_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(PROJECTED_NODE_READS_ENV))
+        && budget_bytes() > 0
+}
+
+fn budget_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        match std::env::var(PROJECTED_READ_CACHE_MIB_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+        {
+            Some(mib) => mib.saturating_mul(1024 * 1024),
+            None => (crate::cache_budget::cache_max_bytes() / 4).min(DEFAULT_BUDGET_CEILING),
+        }
+    })
+}
+
+// ── Structural index ─────────────────────────────────────────────────
+
+#[derive(Debug)]
+enum SchemaVersions {
+    Constant(u64),
+    PerRow(Vec<u64>),
+}
+
+/// The structural columns of one node SST, in physical row order (row
+/// index = physical ordinal).
+#[derive(Debug)]
+pub(crate) struct StructuralIndex {
+    ids: Vec<[u8; 16]>,
+    lsns: Vec<u64>,
+    /// Bit per row; empty when the SST holds no tombstone.
+    tombstones: Vec<u64>,
+    row_label_set: Vec<u32>,
+    /// Distinct raw `__labels` lists (empty = none stored: the SST scope).
+    label_sets: Vec<Vec<u32>>,
+    schema_versions: SchemaVersions,
+}
+
+impl StructuralIndex {
+    fn row_of(&self, id: &[u8; 16]) -> Option<usize> {
+        self.ids.binary_search(id).ok()
+    }
+
+    fn is_tombstone(&self, row: usize) -> bool {
+        self.tombstones
+            .get(row / 64)
+            .is_some_and(|word| word & (1u64 << (row % 64)) != 0)
+    }
+
+    fn schema_version(&self, row: usize) -> u64 {
+        match &self.schema_versions {
+            SchemaVersions::Constant(version) => *version,
+            SchemaVersions::PerRow(versions) => versions[row],
+        }
+    }
+
+    fn weight(&self) -> usize {
+        self.ids.capacity() * 16
+            + self.lsns.capacity() * 8
+            + self.tombstones.capacity() * 8
+            + self.row_label_set.capacity() * 4
+            + self
+                .label_sets
+                .iter()
+                .map(|set| 24 + set.capacity() * 4)
+                .sum::<usize>()
+            + match &self.schema_versions {
+                SchemaVersions::Constant(_) => 0,
+                SchemaVersions::PerRow(versions) => versions.capacity() * 8,
+            }
+    }
+
+    /// Bytes a structural index of `rows` rows takes when its schema version
+    /// is one for the whole SST (the usual case).
+    fn estimate(rows: u64) -> usize {
+        usize::try_from(rows)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(16 + 8 + 4 + 1)
+    }
+}
+
+// ── Decoded property pages ───────────────────────────────────────────
+
+#[derive(Debug)]
+enum PageCells {
+    /// Every row holds an integer (the common case of ids, dates, counts).
+    I64(Vec<i64>),
+    Any(Vec<PropertyCell>),
+}
+
+/// One page of one property, decoded: rows ascending by ordinal.
+#[derive(Debug)]
+pub(crate) struct DecodedPage {
+    ordinals: Vec<u64>,
+    cells: PageCells,
+    weight: usize,
+}
+
+impl DecodedPage {
+    fn from_rows(rows: Vec<(u64, PropertyCell)>) -> Self {
+        let mut ordinals = Vec::with_capacity(rows.len());
+        let all_int = rows
+            .iter()
+            .all(|(_, cell)| matches!(cell, PropertyCell::Value(Value::I64(_))));
+        let cells = if all_int {
+            let mut ints = Vec::with_capacity(rows.len());
+            for (ordinal, cell) in rows {
+                ordinals.push(ordinal);
+                if let PropertyCell::Value(Value::I64(value)) = cell {
+                    ints.push(value);
+                }
+            }
+            PageCells::I64(ints)
+        } else {
+            let mut cells = Vec::with_capacity(rows.len());
+            for (ordinal, cell) in rows {
+                ordinals.push(ordinal);
+                cells.push(cell);
+            }
+            PageCells::Any(cells)
+        };
+        let weight = ordinals.capacity() * 8
+            + match &cells {
+                PageCells::I64(ints) => ints.capacity() * 8,
+                PageCells::Any(cells) => cells
+                    .iter()
+                    .map(|cell| {
+                        std::mem::size_of::<PropertyCell>()
+                            + match cell {
+                                PropertyCell::Value(value) => {
+                                    crate::mem_estimate::value_heap_bytes(value)
+                                }
+                                _ => 0,
+                            }
+                    })
+                    .sum(),
+            };
+        Self {
+            ordinals,
+            cells,
+            weight,
+        }
+    }
+
+    /// The cell of `ordinal`: `None` when the row lacks the property,
+    /// `Some(Value::Null)` for an explicit null.
+    fn value_at(&self, ordinal: u64) -> Option<Value> {
+        let at = self.ordinals.binary_search(&ordinal).ok()?;
+        match &self.cells {
+            PageCells::I64(ints) => Some(Value::I64(ints[at])),
+            PageCells::Any(cells) => match &cells[at] {
+                PropertyCell::Absent => None,
+                PropertyCell::Null => Some(Value::Null),
+                PropertyCell::Value(value) => Some(value.clone()),
+            },
+        }
+    }
+}
+
+// ── Process-wide cache ───────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Structural(String, Uuid),
+    Spans(String, Uuid, String),
+    Page(String, Uuid, String, u32),
+}
+
+#[derive(Debug, Clone)]
+enum Entry {
+    Structural(Arc<StructuralIndex>),
+    Spans(Option<Arc<Vec<PropertyPageSpan>>>),
+    Page(Arc<DecodedPage>),
+}
+
+#[derive(Debug)]
+struct Slot {
+    entry: Entry,
+    weight: usize,
+    referenced: AtomicBool,
+}
+
+/// A second-chance (clock) cache: entries are queued in insertion order and
+/// an entry read since its last pass gets one more round before eviction.
+#[derive(Debug, Default)]
+struct Cache {
+    map: HashMap<Key, Slot>,
+    queue: VecDeque<Key>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn get(&self, key: &Key) -> Option<Entry> {
+        let slot = self.map.get(key)?;
+        slot.referenced.store(true, Ordering::Relaxed);
+        Some(slot.entry.clone())
+    }
+
+    fn insert(&mut self, key: Key, entry: Entry, weight: usize, budget: usize) {
+        let weight = weight.saturating_add(128);
+        if weight > budget {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.weight);
+            self.queue.retain(|queued| queued != &key);
+        }
+        let mut passes = self.queue.len().saturating_mul(2);
+        while self.bytes.saturating_add(weight) > budget && passes > 0 {
+            passes -= 1;
+            let Some(victim) = self.queue.pop_front() else {
+                break;
+            };
+            let Some(slot) = self.map.get(&victim) else {
+                continue;
+            };
+            if slot.referenced.swap(false, Ordering::Relaxed) {
+                self.queue.push_back(victim);
+                continue;
+            }
+            if let Some(slot) = self.map.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(slot.weight);
+            }
+        }
+        if self.bytes.saturating_add(weight) > budget {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(weight);
+        self.queue.push_back(key.clone());
+        self.map.insert(
+            key,
+            Slot {
+                entry,
+                weight,
+                referenced: AtomicBool::new(false),
+            },
+        );
+    }
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Cache::default()))
+}
+
+fn cache_get(key: &Key) -> Option<Entry> {
+    cache().lock().ok()?.get(key)
+}
+
+fn cache_contains(key: &Key) -> bool {
+    cache()
+        .lock()
+        .is_ok_and(|cache| cache.map.contains_key(key))
+}
+
+/// Requests of fewer rows than this may be answered by whole records when
+/// that reads less than decoding the property pages they need.
+const SPARSE_ROWS: usize = 512;
+
+/// Whether `rows` whole records of `desc` (the fallback) cost less than
+/// decoding `undecoded_bytes` of property pages: a few ids spread over the
+/// pages of a wide property (the k survivors of a top-k reading a text)
+/// would decode a page each for one value. Large requests always take the
+/// pages, which the next requests then reuse.
+fn sparse_read_is_cheaper(desc: &SstDescriptor, rows: usize, undecoded_bytes: u64) -> bool {
+    if rows >= SPARSE_ROWS || undecoded_bytes == 0 {
+        return false;
+    }
+    let record_bytes = desc
+        .node_locator
+        .as_ref()
+        .map_or(1024, |locator| locator.size_bytes / desc.row_count.max(1))
+        .max(64);
+    // A record's raw size is a few times its compressed share of the sidecar.
+    let whole_records = (rows as u64).saturating_mul(record_bytes.saturating_mul(3));
+    undecoded_bytes > whole_records.saturating_mul(2).saturating_add(256 * 1024)
+}
+
+fn cache_insert(key: Key, entry: Entry, weight: usize) {
+    if let Ok(mut cache) = cache().lock() {
+        cache.insert(key, entry, weight, budget_bytes());
+    }
+}
+
+/// Bytes the projected-read cache holds now.
+pub fn projected_read_cache_bytes() -> usize {
+    cache().lock().map(|cache| cache.bytes).unwrap_or(0)
+}
+
+/// One builder per key at a time: concurrent statements that miss the same
+/// structure wait for the first builder instead of each building it.
+async fn single_flight(key: &Key) -> Arc<tokio::sync::Mutex<()>> {
+    static INFLIGHT: OnceLock<Mutex<HashMap<Key, std::sync::Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = INFLIGHT.get_or_init(Default::default);
+    let mut map = map.lock().expect("projected-read in-flight map poisoned");
+    if let Some(lock) = map.get(key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+// ── The read ─────────────────────────────────────────────────────────
+
+/// The winning version of one id while sources are reconciled.
+enum Winner {
+    Memtable(Option<NodeView>),
+    Sst { desc: usize, row: usize },
+}
+
+/// A page-sidecar error the route answers by falling back: the sidecar is
+/// missing, fails validation, or refuses the request (a property name past
+/// its limits), never a failed read the whole lookup would also hit.
+fn declines(error: &Error) -> bool {
+    optional_accelerator_fallback(error) || matches!(error, Error::Precondition(_))
+}
+
+fn project_view(mut view: NodeView, keep: &BTreeSet<String>) -> NodeView {
+    view.properties.retain(|name, _| keep.contains(name));
+    view
+}
+
+impl<'a> Snapshot<'a> {
+    /// [`Self::batch_lookup_nodes`] with `label = ""` and every view's
+    /// properties restricted to `keep`: the same nodes, labels, LSNs and
+    /// schema versions, and exactly the properties of `keep` the node has.
+    /// See the module documentation for how it avoids decoding whole
+    /// records. Output order and duplicates match `ids`.
+    pub async fn batch_lookup_nodes_projected(
+        &self,
+        ids: &[NodeId],
+        keep: &BTreeSet<String>,
+    ) -> Result<Vec<Option<NodeView>>> {
+        namidb_core::profile_scope!("Snapshot::batch_lookup_nodes_projected");
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !projected_node_reads_enabled() {
+            return self.projected_fallback(ids, keep).await;
+        }
+        let chunk = super::batch_lookup_chunk_size();
+        let mut retained = crate::cancel::RetainMeter::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for slice in ids.chunks(chunk) {
+            crate::cancel::check()?;
+            let views = match self.projected_chunk(slice, keep).await? {
+                Some(views) => {
+                    SERVED.fetch_add(1, Ordering::Relaxed);
+                    views
+                }
+                None => {
+                    FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    self.projected_fallback(slice, keep).await?
+                }
+            };
+            if retained.active() {
+                for view in views.iter().flatten() {
+                    retained.add(view.estimated_bytes())?;
+                }
+            }
+            out.extend(views);
+        }
+        Ok(out)
+    }
+
+    async fn projected_fallback(
+        &self,
+        ids: &[NodeId],
+        keep: &BTreeSet<String>,
+    ) -> Result<Vec<Option<NodeView>>> {
+        Ok(self
+            .batch_lookup_nodes("", ids)
+            .await?
+            .into_iter()
+            .map(|view| view.map(|view| project_view(view, keep)))
+            .collect())
+    }
+
+    /// One chunk through the projected route, or `None` when some structure
+    /// it needs is unavailable (the caller falls back).
+    async fn projected_chunk(
+        &self,
+        ids: &[NodeId],
+        keep: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Option<NodeView>>>> {
+        let mut unique: Vec<[u8; 16]> = ids.iter().map(|id| *id.as_bytes()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let dict = &self.manifest.manifest.label_dict;
+
+        // Memtable first, as in `batch_lookup_nodes_chunk`.
+        let mut winners: HashMap<[u8; 16], (u64, Winner)> = HashMap::new();
+        for id_bytes in &unique {
+            let id = NodeId::from_uuid(Uuid::from_bytes(*id_bytes));
+            if let Some(entry) = self.node_mem_entry(id) {
+                let view = match &entry.op {
+                    MemOp::Tombstone => None,
+                    MemOp::Upsert(payload) => Some(project_view(
+                        node_view_from_payload(id, entry.lsn, payload, dict, "")?,
+                        keep,
+                    )),
+                };
+                match winners.get(id_bytes) {
+                    Some((existing, _)) if *existing >= entry.lsn => {}
+                    _ => {
+                        winners.insert(*id_bytes, (entry.lsn, Winner::Memtable(view)));
+                    }
+                }
+            }
+        }
+
+        // Node SSTs in descriptor order; a strictly newer LSN replaces.
+        let mut indexes: HashMap<usize, Arc<StructuralIndex>> = HashMap::new();
+        for idx in self.manifest.index.node_descriptors() {
+            let desc = &self.manifest.manifest.ssts[idx];
+            let lo = unique.partition_point(|id| id < &desc.min_key);
+            let hi = unique.partition_point(|id| id <= &desc.max_key);
+            if lo >= hi {
+                continue;
+            }
+            let Some(index) = self.structural_index(desc).await? else {
+                return Ok(None);
+            };
+            for id_bytes in &unique[lo..hi] {
+                let Some(row) = index.row_of(id_bytes) else {
+                    continue;
+                };
+                let lsn = index.lsns[row];
+                match winners.get(id_bytes) {
+                    Some((existing, _)) if *existing >= lsn => {}
+                    _ => {
+                        winners.insert(*id_bytes, (lsn, Winner::Sst { desc: idx, row }));
+                    }
+                }
+            }
+            indexes.insert(idx, index);
+        }
+
+        // Live SST winners, grouped by SST, in row order.
+        let mut by_sst: BTreeMap<usize, Vec<(usize, [u8; 16])>> = BTreeMap::new();
+        for (id_bytes, (_, winner)) in &winners {
+            if let Winner::Sst { desc, row } = winner {
+                if !indexes[desc].is_tombstone(*row) {
+                    by_sst.entry(*desc).or_default().push((*row, *id_bytes));
+                }
+            }
+        }
+        // Output slots by id: a resolved view is moved into its last slot
+        // and cloned only into the others (duplicates are rare).
+        let mut slots: HashMap<[u8; 16], Vec<usize>> = HashMap::with_capacity(unique.len());
+        for (position, id) in ids.iter().enumerate() {
+            slots.entry(*id.as_bytes()).or_default().push(position);
+        }
+        let mut out: Vec<Option<NodeView>> = vec![None; ids.len()];
+        let mut place = |id_bytes: &[u8; 16], view: Option<NodeView>| {
+            if let Some(positions) = slots.get(id_bytes) {
+                if let Some((last, rest)) = positions.split_last() {
+                    for &position in rest {
+                        out[position] = view.clone();
+                    }
+                    out[*last] = view;
+                }
+            }
+        };
+        for (idx, mut rows) in by_sst {
+            crate::cancel::check()?;
+            rows.sort_unstable();
+            let desc = &self.manifest.manifest.ssts[idx];
+            let index = &indexes[&idx];
+            let Some(reader) = self.node_property_reader(desc).await? else {
+                return Ok(None);
+            };
+            if reader.node_count() != desc.row_count {
+                return Ok(None);
+            }
+            // Which page of each kept property every row needs, and what the
+            // pages not decoded yet would cost.
+            let mut plans: Vec<(&String, Vec<(usize, usize, usize)>)> = Vec::new();
+            let mut undecoded_bytes = 0u64;
+            for property in keep {
+                let Some(spans) = self.property_spans(&reader, desc, property).await? else {
+                    return Ok(None);
+                };
+                let Some(spans) = spans else {
+                    // No row of this SST has the property.
+                    continue;
+                };
+                let mut pages = Vec::new();
+                let mut at = 0;
+                while at < rows.len() {
+                    let ordinal = rows[at].0 as u64;
+                    let page = spans.partition_point(|span| span.last_ordinal < ordinal);
+                    let Some(span) = spans.get(page) else {
+                        break;
+                    };
+                    if span.first_ordinal > ordinal {
+                        // Between two pages: the row lacks the property.
+                        at += 1;
+                        continue;
+                    }
+                    let end = at
+                        + rows[at..].partition_point(|(row, _)| (*row as u64) <= span.last_ordinal);
+                    let cached = cache_contains(&Key::Page(
+                        self.sst_cache_path(desc),
+                        desc.id,
+                        property.clone(),
+                        page as u32,
+                    ));
+                    if !cached {
+                        undecoded_bytes = undecoded_bytes.saturating_add(span.decoded_len);
+                    }
+                    pages.push((page, at, end));
+                    at = end;
+                }
+                plans.push((property, pages));
+            }
+            if sparse_read_is_cheaper(desc, rows.len(), undecoded_bytes) {
+                return Ok(None);
+            }
+            let mut properties: Vec<BTreeMap<String, Value>> = vec![BTreeMap::new(); rows.len()];
+            for (property, pages) in &plans {
+                if self
+                    .fill_property(&reader, desc, property, &rows, pages, &mut properties)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+            }
+            let mut label_names: HashMap<u32, BTreeSet<String>> = HashMap::new();
+            for ((row, id_bytes), properties) in rows.into_iter().zip(properties) {
+                let set = index.row_label_set[row];
+                let labels = label_names
+                    .entry(set)
+                    .or_insert_with(|| {
+                        labels_from_ids(&index.label_sets[set as usize], dict, &desc.scope)
+                    })
+                    .clone();
+                place(
+                    &id_bytes,
+                    Some(NodeView {
+                        id: NodeId::from_uuid(Uuid::from_bytes(id_bytes)),
+                        labels,
+                        properties,
+                        lsn: index.lsns[row],
+                        schema_version: index.schema_version(row),
+                    }),
+                );
+            }
+        }
+        // Memtable winners (SST tombstones and absent ids stay `None`).
+        for (id_bytes, (_, winner)) in winners {
+            if let Winner::Memtable(view) = winner {
+                place(&id_bytes, view);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The page spans of `property` in `desc` (cached): `Some(None)` when no
+    /// row of the SST has it, `None` when the sidecar declines.
+    async fn property_spans(
+        &self,
+        reader: &NodePropertyPageReader,
+        desc: &SstDescriptor,
+        property: &str,
+    ) -> Result<Option<Option<Arc<Vec<PropertyPageSpan>>>>> {
+        let key = Key::Spans(self.sst_cache_path(desc), desc.id, property.to_string());
+        if let Some(Entry::Spans(spans)) = cache_get(&key) {
+            return Ok(Some(spans));
+        }
+        match reader.property_page_spans(property).await {
+            Ok(spans) => {
+                let spans = spans.map(Arc::new);
+                let weight = spans.as_ref().map_or(0, |spans| spans.len() * 32);
+                cache_insert(key, Entry::Spans(spans.clone()), weight);
+                Ok(Some(spans))
+            }
+            Err(error) if declines(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fill `property` into `out` (parallel to `rows`, ascending by row)
+    /// from `pages`, the `(page, first, end)` runs of `rows` each page
+    /// covers. `None` when a page is unavailable.
+    async fn fill_property(
+        &self,
+        reader: &NodePropertyPageReader,
+        desc: &SstDescriptor,
+        property: &str,
+        rows: &[(usize, [u8; 16])],
+        pages: &[(usize, usize, usize)],
+        out: &mut [BTreeMap<String, Value>],
+    ) -> Result<Option<()>> {
+        for &(page, at, end) in pages {
+            let Some(decoded) = self.decoded_page(reader, desc, property, page).await? else {
+                return Ok(None);
+            };
+            for position in at..end {
+                if let Some(value) = decoded.value_at(rows[position].0 as u64) {
+                    out[position].insert(property.to_string(), value);
+                }
+            }
+        }
+        Ok(Some(()))
+    }
+
+    async fn decoded_page(
+        &self,
+        reader: &NodePropertyPageReader,
+        desc: &SstDescriptor,
+        property: &str,
+        page: usize,
+    ) -> Result<Option<Arc<DecodedPage>>> {
+        let key = Key::Page(
+            self.sst_cache_path(desc),
+            desc.id,
+            property.to_string(),
+            u32::try_from(page).map_err(|_| Error::invariant("node property page exceeds u32"))?,
+        );
+        if let Some(Entry::Page(decoded)) = cache_get(&key) {
+            return Ok(Some(decoded));
+        }
+        let flight = single_flight(&key).await;
+        let _guard = flight.lock().await;
+        if let Some(Entry::Page(decoded)) = cache_get(&key) {
+            return Ok(Some(decoded));
+        }
+        let rows = match reader.decode_property_page(property, page).await {
+            Ok(rows) => rows,
+            Err(error) if declines(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let decoded = Arc::new(DecodedPage::from_rows(rows));
+        cache_insert(key, Entry::Page(decoded.clone()), decoded.weight);
+        Ok(Some(decoded))
+    }
+
+    /// The structural index of `desc`, built on first use; `None` when it
+    /// does not fit the budget or the SST has no usable property pages.
+    async fn structural_index(&self, desc: &SstDescriptor) -> Result<Option<Arc<StructuralIndex>>> {
+        let key = Key::Structural(self.sst_cache_path(desc), desc.id);
+        if let Some(Entry::Structural(index)) = cache_get(&key) {
+            return Ok(Some(index));
+        }
+        if StructuralIndex::estimate(desc.row_count) > budget_bytes() / 4 * 3 {
+            return Ok(None);
+        }
+        // Without property pages the index is of no use: decline before
+        // reading anything.
+        if desc
+            .node_locator
+            .as_ref()
+            .and_then(|locator| locator.property_pages.as_ref())
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let flight = single_flight(&key).await;
+        let _guard = flight.lock().await;
+        if let Some(Entry::Structural(index)) = cache_get(&key) {
+            return Ok(Some(index));
+        }
+        let Some(index) = self.build_structural_index(desc).await? else {
+            return Ok(None);
+        };
+        let index = Arc::new(index);
+        cache_insert(key, Entry::Structural(index.clone()), index.weight());
+        Ok(Some(index))
+    }
+
+    fn sst_cache_path(&self, desc: &SstDescriptor) -> String {
+        format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path)
+    }
+
+    async fn build_structural_index(
+        &self,
+        desc: &SstDescriptor,
+    ) -> Result<Option<StructuralIndex>> {
+        let absolute = self.sst_cache_path(desc);
+        let label_def = self.label_def_for_node_sst(desc);
+        let cached_metadata = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.get_metadata(&absolute));
+        let metadata_was_cached = cached_metadata.is_some();
+        let (mut stream, metadata) = node_scan_limited_async(
+            self.store.clone(),
+            Path::from(absolute.clone()),
+            desc.size_bytes,
+            &label_def,
+            &[],
+            Some(&[]),
+            cached_metadata,
+        )
+        .await?;
+        if !metadata_was_cached {
+            if let Some(cache) = &self.cache {
+                cache.insert_metadata(absolute, metadata);
+            }
+        }
+        let rows = usize::try_from(desc.row_count).unwrap_or(usize::MAX);
+        let mut ids: Vec<[u8; 16]> = Vec::with_capacity(rows);
+        let mut lsns: Vec<u64> = Vec::with_capacity(rows);
+        let mut tombstones: Vec<u64> = Vec::new();
+        let mut row_label_set: Vec<u32> = Vec::with_capacity(rows);
+        let mut label_sets: Vec<Vec<u32>> = Vec::new();
+        let mut set_ids: HashMap<Vec<u32>, u32> = HashMap::new();
+        let mut versions: Vec<u64> = Vec::with_capacity(rows);
+        let mut labels: Vec<u32> = Vec::new();
+        while let Some(batches) = stream.next_row_group().await? {
+            for batch in batches {
+                let batch = batch.map_err(|error| {
+                    Error::invariant(format!("structural node index read: {error}"))
+                })?;
+                crate::cancel::check()?;
+                let id_col = batch
+                    .column_by_name(COL_NODE_ID)
+                    .and_then(|column| column.as_any().downcast_ref::<FixedSizeBinaryArray>())
+                    .ok_or_else(|| Error::invariant("node_id column missing"))?;
+                let tomb_col = batch
+                    .column_by_name(COL_TOMBSTONE)
+                    .and_then(|column| column.as_any().downcast_ref::<BooleanArray>())
+                    .ok_or_else(|| Error::invariant("tombstone column missing"))?;
+                let lsn_col = batch
+                    .column_by_name(COL_LSN)
+                    .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                    .ok_or_else(|| Error::invariant("lsn column missing"))?;
+                let version_col = batch
+                    .column_by_name(SCHEMA_VERSION)
+                    .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                    .ok_or_else(|| Error::invariant("__schema_version column missing"))?;
+                let label_col = batch
+                    .column_by_name(COL_LABELS)
+                    .and_then(|column| column.as_any().downcast_ref::<ListArray>());
+                for row in 0..batch.num_rows() {
+                    let id: [u8; 16] = id_col
+                        .value(row)
+                        .try_into()
+                        .map_err(|_| Error::invariant("node_id row length != 16"))?;
+                    if ids.last().is_some_and(|previous| *previous >= id) {
+                        // Not strictly ascending: binary search would lie.
+                        return Ok(None);
+                    }
+                    let position = ids.len();
+                    ids.push(id);
+                    lsns.push(lsn_col.value(row));
+                    versions.push(version_col.value(row));
+                    if tomb_col.value(row) {
+                        let word = position / 64;
+                        if tombstones.len() <= word {
+                            tombstones.resize(word + 1, 0);
+                        }
+                        tombstones[word] |= 1u64 << (position % 64);
+                    }
+                    labels.clear();
+                    if let Some(list) = label_col.filter(|list| !list.is_null(row)) {
+                        let values = list.value(row);
+                        if let Some(values) = values.as_any().downcast_ref::<UInt32Array>() {
+                            labels.extend(
+                                (0..values.len())
+                                    .filter(|&i| !values.is_null(i))
+                                    .map(|i| values.value(i)),
+                            );
+                        }
+                    }
+                    let set = match set_ids.get(labels.as_slice()) {
+                        Some(set) => *set,
+                        None => {
+                            let set = u32::try_from(label_sets.len())
+                                .map_err(|_| Error::invariant("label sets exceed u32"))?;
+                            label_sets.push(labels.clone());
+                            set_ids.insert(labels.clone(), set);
+                            set
+                        }
+                    };
+                    row_label_set.push(set);
+                }
+            }
+        }
+        if ids.len() as u64 != desc.row_count {
+            return Ok(None);
+        }
+        let schema_versions = match versions.first() {
+            Some(first) if versions.iter().all(|version| version == first) => {
+                SchemaVersions::Constant(*first)
+            }
+            None => SchemaVersions::Constant(0),
+            Some(_) => SchemaVersions::PerRow(versions),
+        };
+        Ok(Some(StructuralIndex {
+            ids,
+            lsns,
+            tombstones,
+            row_label_set,
+            label_sets,
+            schema_versions,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(rows: usize) -> Entry {
+        Entry::Page(Arc::new(DecodedPage::from_rows(
+            (0..rows as u64)
+                .map(|ordinal| (ordinal, PropertyCell::Value(Value::I64(ordinal as i64))))
+                .collect(),
+        )))
+    }
+
+    fn key(n: u32) -> Key {
+        Key::Page("p".into(), Uuid::nil(), "x".into(), n)
+    }
+
+    #[test]
+    fn the_cache_stays_within_its_budget_and_keeps_what_is_read() {
+        let mut cache = Cache::default();
+        let budget = 10 * (16 * 100 + 128 + 64);
+        for n in 0..10 {
+            cache.insert(key(n), page(100), 16 * 100, budget);
+        }
+        assert!(cache.bytes <= budget);
+        // Read the first entry: it survives the next insertions.
+        assert!(cache.get(&key(0)).is_some());
+        for n in 10..15 {
+            cache.insert(key(n), page(100), 16 * 100, budget);
+        }
+        assert!(cache.bytes <= budget);
+        assert!(cache.get(&key(0)).is_some(), "a referenced entry is kept");
+        assert!(
+            cache.get(&key(1)).is_none(),
+            "an unreferenced old entry is evicted"
+        );
+        // An entry larger than the budget is never admitted.
+        cache.insert(key(99), page(1), budget + 1, budget);
+        assert!(cache.get(&key(99)).is_none());
+        assert_eq!(cache.map.len(), cache.queue.len());
+    }
+
+    #[test]
+    fn a_decoded_page_answers_by_ordinal() {
+        let decoded = DecodedPage::from_rows(vec![
+            (3, PropertyCell::Value(Value::Str("a".into()))),
+            (7, PropertyCell::Null),
+            (9, PropertyCell::Value(Value::I64(4))),
+        ]);
+        assert_eq!(decoded.value_at(3), Some(Value::Str("a".into())));
+        assert_eq!(decoded.value_at(7), Some(Value::Null));
+        assert_eq!(decoded.value_at(9), Some(Value::I64(4)));
+        assert_eq!(decoded.value_at(4), None);
+        let ints = DecodedPage::from_rows(vec![
+            (1, PropertyCell::Value(Value::I64(-1))),
+            (2, PropertyCell::Value(Value::I64(5))),
+        ]);
+        assert!(matches!(ints.cells, PageCells::I64(_)));
+        assert_eq!(ints.value_at(2), Some(Value::I64(5)));
+        assert_eq!(ints.value_at(3), None);
+    }
+}

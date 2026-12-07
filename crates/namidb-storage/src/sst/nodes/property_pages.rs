@@ -280,6 +280,16 @@ pub enum PropertyCell {
     Value(Value),
 }
 
+/// Physical-ordinal span of one page of one property
+/// ([`NodePropertyPageReader::property_page_spans`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertyPageSpan {
+    pub first_ordinal: u64,
+    pub last_ordinal: u64,
+    pub row_count: u32,
+    pub decoded_len: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodePropertyProjection {
     pub node_id: [u8; 16],
@@ -2534,6 +2544,68 @@ impl NodePropertyPageReader {
             ranges.push(start..end);
         }
         self.source.read_ranges(&ranges).await
+    }
+
+    /// The physical-ordinal span of every page of `property`, in page order,
+    /// or `None` when no row of this SST has the property (3.7 projected
+    /// point reads). Reads and validates the property's page index only.
+    pub async fn property_page_spans(
+        &self,
+        property: &str,
+    ) -> Result<Option<Vec<PropertyPageSpan>>> {
+        validate_projection_names(&[property.to_string()], &self.config)?;
+        let Some(catalog) = self.catalog_entry(property) else {
+            return Ok(None);
+        };
+        let pages = self.load_property_index(catalog).await?;
+        Ok(Some(
+            pages
+                .iter()
+                .map(|page| PropertyPageSpan {
+                    first_ordinal: page.first_ordinal,
+                    last_ordinal: page.last_ordinal,
+                    row_count: page.row_count,
+                    decoded_len: page.decoded_len,
+                })
+                .collect(),
+        ))
+    }
+
+    /// Every row of page `page` of `property` as `(ordinal, cell)`, ordinals
+    /// ascending; the page is checksummed and its row order validated as in
+    /// [`Self::project_node_ids`]. Errors when the page does not exist.
+    pub async fn decode_property_page(
+        &self,
+        property: &str,
+        page: usize,
+    ) -> Result<Vec<(u64, PropertyCell)>> {
+        validate_projection_names(&[property.to_string()], &self.config)?;
+        let catalog = self
+            .catalog_entry(property)
+            .ok_or_else(|| Error::invariant("node property page of an absent property"))?;
+        let pages = self.load_property_index(catalog).await?;
+        let entry = pages
+            .get(page)
+            .ok_or_else(|| Error::invariant("node property page index out of range"))?;
+        let encoded = self.read_payload_page(entry).await?;
+        crate::cancel::check()?;
+        let mut rows = Vec::with_capacity(entry.row_count as usize);
+        walk_page_rows(
+            &encoded,
+            entry,
+            self.header.sst_id,
+            &self.config,
+            |_, ordinal, present, value| {
+                let cell = if present {
+                    PropertyCell::Value(decode_top_level_value(value, &self.config)?)
+                } else {
+                    PropertyCell::Null
+                };
+                rows.push((ordinal, cell));
+                Ok(())
+            },
+        )?;
+        Ok(rows)
     }
 
     fn catalog_entry(&self, property: &str) -> Option<&CatalogEntry> {

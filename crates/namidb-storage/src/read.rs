@@ -119,8 +119,15 @@ pub use edge_scan_cursor::EdgeScanCursor;
 // 3.6 fd: batched identity-only incident-edge discovery for DELETE.
 #[path = "incident_batch_read.rs"]
 mod incident_batch_read;
+// 3.7: projected node point reads.
+#[path = "projected_read.rs"]
+mod projected_read;
 pub use incident_batch_read::{incident_batch_stats, IncidentBatchStats};
 pub use overlap_prefix_read::NodeScanCursor;
+pub use projected_read::{
+    projected_node_reads_enabled, projected_read_cache_bytes, projected_read_counts,
+    set_projected_node_reads_for_tests, PROJECTED_NODE_READS_ENV, PROJECTED_READ_CACHE_MIB_ENV,
+};
 // 3.6 fddl: live-count schema name listings (field item B4).
 #[path = "schema_listing.rs"]
 mod schema_listing;
