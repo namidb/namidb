@@ -3922,7 +3922,7 @@ fn render_concurrent_writes(out: &mut String) {
 // ([`crate::statement`]).
 fn render_statement_lifecycle(out: &mut String) {
     use std::fmt::Write as _;
-    let counters: [(&str, &str, u64); 5] = [
+    let counters: [(&str, &str, u64); 6] = [
         (
             "namidb_writes_cancelled_on_disconnect_total",
             "HTTP writes cancelled because their client left before they finished; none of \
@@ -3945,6 +3945,12 @@ fn render_statement_lifecycle(out: &mut String) {
             "namidb_trivial_reads_bypassed_total",
             "Storage-free reads (RETURN 1, RETURN $x) admitted without a read slot.",
             crate::statement::trivial_reads_bypassed(),
+        ),
+        (
+            "namidb_point_reads_on_lane_total",
+            "Bounded point reads admitted on the point-read lane because every read slot was \
+             taken (NAMIDB_POINT_READ_SLOTS).",
+            crate::statement::point_reads_on_lane(),
         ),
         (
             "namidb_packed_vector_params_total",

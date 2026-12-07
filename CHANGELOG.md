@@ -141,6 +141,20 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
 
 ### Changed
 
+- **Point reads no longer queue behind long reads.** When every read slot
+  (`NAMIDB_MAX_CONCURRENT_QUERIES`, two per CPU) was taken by long reads, a
+  lookup by id or key waited in the same queue as they did: at 64
+  connections running a mix of long and short reads, the short reads'
+  median rose from about 1 ms to over a second. A bounded point read
+  (every start a lookup by id or by an indexed property, at most three
+  single-hop expansions, then only filters, projections, top-k, `DISTINCT`
+  and aggregates, with no list loops or subqueries) now takes a slot of a
+  separate point-read lane while the read slots are full, so it runs
+  alongside the long reads instead of after them. The lane has one slot per
+  CPU (at least four; `NAMIDB_POINT_READ_SLOTS`, `0` turns it off) and is
+  used only when the read slots are full; every other read queues exactly
+  as before, and answers do not change. `namidb_point_reads_on_lane_total`
+  counts the reads it admitted.
 - **Local-file stores read cached pages on the calling thread.** Every
   range-cache miss on a `file://` store went to a separate I/O thread and
   back: two thread wake-ups per read. With every CPU busy each wake-up

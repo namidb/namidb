@@ -3205,13 +3205,42 @@ async fn acquire_read_slots(
         None => None,
         Some(gate) => match gate.try_acquire() {
             Ok(permit) => Some(permit),
-            Err(_) => {
-                let _queued = namidb_storage::load::QueuedRead::enter();
-                match tokio::time::timeout_at(deadline, gate.acquire()).await {
-                    Ok(permit) => Some(permit.expect("read admission gate is never closed")),
-                    Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+            // Every read slot is taken: a bounded point read takes a slot
+            // of the point-read lane instead, now or as soon as either a
+            // read slot or a lane slot frees up.
+            Err(_) => match statement::point_read_lane(plan) {
+                Some(lane) => match lane.try_acquire() {
+                    Ok(permit) => {
+                        statement::count_point_read_on_lane();
+                        Some(permit)
+                    }
+                    Err(_) => {
+                        let _queued = namidb_storage::load::QueuedRead::enter();
+                        let either = async {
+                            tokio::select! {
+                                permit = gate.acquire() => permit,
+                                permit = lane.acquire() => {
+                                    statement::count_point_read_on_lane();
+                                    permit
+                                }
+                            }
+                        };
+                        match tokio::time::timeout_at(deadline, either).await {
+                            Ok(permit) => {
+                                Some(permit.expect("read admission gates are never closed"))
+                            }
+                            Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                        }
+                    }
+                },
+                None => {
+                    let _queued = namidb_storage::load::QueuedRead::enter();
+                    match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                        Ok(permit) => Some(permit.expect("read admission gate is never closed")),
+                        Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                    }
                 }
-            }
+            },
         },
     };
     let scan = acquire_scan_permit(plan).await;
