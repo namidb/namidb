@@ -188,6 +188,17 @@ is in storage format 2). See **Upgrade and rollback**.
   version and commit time with one ranged read of the body's first 4 KiB
   instead of the whole body, falling back to the whole body when the header
   is not there or the store refuses the range.
+- **Warm graph expansions do less per endpoint.** A hop with a target label
+  (`-[:R]->(m:Message)`) now decides the endpoints whose views the node
+  caches already hold from those views' labels, and sends only the others to
+  the label sidecar and the batched lookup. A snapshot's small per-query node
+  cache keeps its first entries instead of evicting one per endpoint once a
+  large hop has filled it, node records are decompressed with a reused zstd
+  context per thread, and a cached range read hashes its key once instead of
+  twice. Answers are unchanged; with one connection and warm caches, a 2-hop
+  expansion to some 100,000 messages with a date filter and a top-20 sort
+  took 18 to 24% less time, and a 1-hop expansion to a few thousand messages
+  40 to 50% less.
 
 ### Fixed
 
