@@ -1192,6 +1192,17 @@ fn call_scalar_function(
         // node/edge fetch and expand) round-trips. Nodes: the UUID;
         // relationships: the synthetic `<type>-<src>-><dst>` form. These
         // mirror `uuid_to_bolt_ids` / `synthetic_edge_id` in namidb-bolt.
+        // Internal (the leading space never appears in a user query): the
+        // id of a relationship's start or end node, which lowering hands to
+        // a `NodeById` lookup to answer `startNode(r)` / `endNode(r)`.
+        " startnodeid" => single_arg(name, args, span).map(|v| match v {
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.src.to_string()),
+            _ => RuntimeValue::Null,
+        }),
+        " endnodeid" => single_arg(name, args, span).map(|v| match v {
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.dst.to_string()),
+            _ => RuntimeValue::Null,
+        }),
         "elementid" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Node(n) => RuntimeValue::String(n.id.to_string()),
             RuntimeValue::Rel(r) => RuntimeValue::String(r.element_id()),

@@ -26,7 +26,97 @@ fn is_graph_expression(expr: &Expression) -> bool {
             | ExpressionKind::Exists(_)
             | ExpressionKind::ExistsSubquery(_)
             | ExpressionKind::PatternComprehension(_)
-    )
+    ) || endpoint_call(expr).is_some()
+}
+
+/// `startNode(r)` (`Some(true)`) or `endNode(r)` (`Some(false)`). A
+/// relationship value holds its endpoints' ids only, so the node is read
+/// from the graph, by a `NodeById` lookup the call is hoisted into.
+fn endpoint_call(expr: &Expression) -> Option<bool> {
+    let ExpressionKind::FunctionCall {
+        name,
+        args,
+        distinct: false,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if args.len() != 1 || name.segments.len() != 1 {
+        return None;
+    }
+    match name.segments[0].name.to_ascii_lowercase().as_str() {
+        "startnode" => Some(true),
+        "endnode" => Some(false),
+        _ => None,
+    }
+}
+
+/// Hoist every `startNode(x)` / `endNode(x)` in `where_` whose argument
+/// reads only variables bound before the `MATCH` onto `plan`, the `MATCH`'s
+/// input, so each is looked up once per input row instead of once per
+/// pattern match (IC14 compares the ends of a path relationship with the
+/// nodes of a pattern comprehension).
+pub(super) fn hoist_bound_endpoints(
+    where_: &mut Expression,
+    mut plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
+    if endpoint_call(where_).is_some() {
+        let ExpressionKind::FunctionCall { args, .. } = &where_.kind else {
+            unreachable!("checked")
+        };
+        let bound = !hoistable(&args[0])
+            && crate::optimize::expression_aliases(&args[0])
+                .iter()
+                .all(|a| ctx.bindings.contains(a));
+        if bound {
+            let mut introduced = Vec::new();
+            return hoist_subqueries(where_, plan, ctx, &mut introduced);
+        }
+    }
+    use ExpressionKind as K;
+    let mut children: Vec<&mut Expression> = Vec::new();
+    match &mut where_.kind {
+        K::Property(p) => children.push(&mut p.target),
+        K::Unary { expr, .. } | K::IsNull { expr, .. } => children.push(expr),
+        K::Binary { left, right, .. } => {
+            children.push(left);
+            children.push(right);
+        }
+        K::In { item, list } => {
+            children.push(item);
+            children.push(list);
+        }
+        K::StringTest {
+            target, pattern, ..
+        } => {
+            children.push(target);
+            children.push(pattern);
+        }
+        K::FunctionCall { args, .. } => children.extend(args.iter_mut()),
+        K::List(items) => children.extend(items.iter_mut()),
+        K::Case {
+            scrutinee,
+            branches,
+            otherwise,
+        } => {
+            if let Some(s) = scrutinee {
+                children.push(s);
+            }
+            for b in branches.iter_mut() {
+                children.push(&mut b.when);
+                children.push(&mut b.then);
+            }
+            if let Some(o) = otherwise {
+                children.push(o);
+            }
+        }
+        _ => {}
+    }
+    for child in children {
+        plan = hoist_bound_endpoints(child, plan, ctx)?;
+    }
+    Ok(plan)
 }
 
 /// `true` when a graph form occurs anywhere in `expr`, loop bodies
@@ -96,7 +186,7 @@ fn hoistable(expr: &Expression) -> bool {
         K::StringTest {
             target, pattern, ..
         } => hoistable(target) || hoistable(pattern),
-        K::FunctionCall { args, .. } => args.iter().any(hoistable),
+        K::FunctionCall { args, .. } => endpoint_call(expr).is_some() || args.iter().any(hoistable),
         K::Case {
             scrutinee,
             branches,
@@ -220,6 +310,49 @@ pub(super) fn hoist_subqueries(
         K::PatternComprehension(pc) => Some(pattern_comprehension_as_collect(pc, ctx)),
         _ => None,
     };
+    if let Some(start) = endpoint_call(expr) {
+        // `startNode(r)`: a `NodeById` of `r`'s start node, correlated on
+        // the variables `r` reads; a null or non-relationship argument
+        // finds nothing and pads null.
+        let K::FunctionCall { args, .. } = &mut expr.kind else {
+            unreachable!("checked")
+        };
+        if hoistable(&args[0]) {
+            plan = hoist_subqueries(&mut args[0], plan, ctx, introduced)?;
+        }
+        let arg = args[0].clone();
+        let imports: Vec<String> = crate::optimize::expression_aliases(&arg)
+            .into_iter()
+            .filter(|a| ctx.bindings.contains(a))
+            .collect();
+        let alias = fresh_name(ctx, "end");
+        let id_fn = if start { " startnodeid" } else { " endnodeid" };
+        let subplan = LogicalPlan::NodeById {
+            input: Box::new(LogicalPlan::Argument { bindings: imports }),
+            label: None,
+            alias: alias.clone(),
+            id: Expression {
+                kind: K::FunctionCall {
+                    name: ast::QualifiedName {
+                        segments: vec![ast::Identifier::new(id_fn, span)],
+                        span,
+                    },
+                    args: vec![arg],
+                    distinct: false,
+                },
+                span,
+            },
+        };
+        plan = LogicalPlan::Apply {
+            input: Box::new(plan),
+            subplan: Box::new(subplan),
+            optional: Some(vec![alias.clone()]),
+        };
+        ctx.bindings.insert(alias.clone());
+        introduced.push(alias.clone());
+        *expr = var(&alias, span);
+        return Ok(plan);
+    }
     if let Some(sq) = as_subquery {
         let is_exists = matches!(expr.kind, K::Exists(_) | K::ExistsSubquery(_));
         let (subplan, alias, replacement) = lower_subquery_expression(&sq, ctx)?;

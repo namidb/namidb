@@ -863,7 +863,12 @@ fn lower_match_body(
 ) -> Result<LogicalPlan, LowerError> {
     let outer_rels = ctx.clause_rels.replace(Vec::new());
     let mut plan = input;
-    let where_ = m.where_.clone();
+    let mut where_ = m.where_.clone();
+    if let Some(w) = where_.as_mut() {
+        if let Some(p) = plan.take() {
+            plan = Some(subquery_expr::hoist_bound_endpoints(w, p, ctx)?);
+        }
+    }
     for part in patterns {
         for part in anchor_at_bound_node(part, where_.as_ref(), ctx) {
             plan = Some(lower_pattern_part(&part, plan, optional, ctx)?);
