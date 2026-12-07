@@ -2168,7 +2168,9 @@ impl ImmutableRangeCache {
         if self.is_hybrid() && !self.memory_only(len) {
             return true;
         }
-        self.storage_key(key).len().saturating_add(len) <= self.memory_capacity_bytes()
+        // Every storage key has the same length (`storage_key`), so the
+        // fit is decided without hashing the key a second time per lookup.
+        STORAGE_KEY_BYTES.saturating_add(len) <= self.memory_capacity_bytes()
     }
 
     /// Whether an entry of `len` bytes stays in memory. The persistent index
@@ -2203,6 +2205,12 @@ impl ImmutableRangeCache {
     }
 
     fn storage_key(&self, key: &ImmutableRangeKey) -> String {
+        let storage_key = self.storage_key_unchecked(key);
+        debug_assert_eq!(storage_key.len(), STORAGE_KEY_BYTES);
+        storage_key
+    }
+
+    fn storage_key_unchecked(&self, key: &ImmutableRangeKey) -> String {
         let mut hasher = blake3::Hasher::new();
         hash_part(&mut hasher, CACHE_KEY_FORMAT);
         hash_part(&mut hasher, self.config.key_namespace.as_bytes());
