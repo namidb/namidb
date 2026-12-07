@@ -5393,7 +5393,7 @@ async fn execute_expand_shortest_grouped(
 
         struct PathState {
             tail: NodeId,
-            /// The nodes after the source, when the trail is materialised.
+            /// The nodes after the source.
             nodes: Vec<NodeId>,
             rels: Vec<EdgeIdentity>,
             /// The relationship values, when the trail or the relationship
@@ -5402,131 +5402,285 @@ async fn execute_expand_shortest_grouped(
         }
         let bfs_prune = min <= 1;
         let hop_keyed_prune = shortest == crate::plan::ShortestMode::First && min >= 2;
-        let mut visited: HashSet<NodeId> = if bfs_prune {
-            HashSet::from([starting])
-        } else {
-            HashSet::new()
-        };
-        let mut visited_at_hop: HashSet<(NodeId, u32)> = HashSet::new();
         let bind_rels = rel_alias.is_some();
         let keep_rel_values = bind_rels || materialise_trail;
-        let mut frontier: Vec<PathState> = vec![PathState {
-            tail: starting,
-            nodes: Vec::new(),
-            rels: Vec::new(),
-            rel_values: Vec::new(),
-        }];
-        for hop in 1..=max {
-            if remaining.is_empty() || frontier.is_empty() {
+        // A path only runs through nodes that exist: an edge whose far end
+        // was deleted (a dangling edge left by older data or the embedded
+        // `tombstone_node` API) is not a step. As in the bidirectional
+        // search, the interior of the returned paths is proved (in one
+        // batch, read anyway when the trail is materialised); a dead
+        // interior node is excluded and the run's search repeated, so every
+        // answer is a shortest path over live nodes. Each repeat excludes at
+        // least one more node, and the common case runs once.
+        let mut dead: HashSet<NodeId> = HashSet::new();
+        let run_targets = remaining.clone();
+        loop {
+            remaining.clone_from(&run_targets);
+            pending.clear();
+            let mut visited: HashSet<NodeId> = if bfs_prune {
+                HashSet::from([starting])
+            } else {
+                HashSet::new()
+            };
+            let mut visited_at_hop: HashSet<(NodeId, u32)> = HashSet::new();
+            let mut frontier: Vec<PathState> = vec![PathState {
+                tail: starting,
+                nodes: Vec::new(),
+                rels: Vec::new(),
+                rel_values: Vec::new(),
+            }];
+            for hop in 1..=max {
+                if remaining.is_empty() || frontier.is_empty() {
+                    break;
+                }
+                crate::exec::limits::check_deadline()?;
+                crate::exec::limits::check_row_cap(out.len() + frontier.len())?;
+                if meter.active() {
+                    let frontier_bytes = frontier
+                        .iter()
+                        .map(|state| {
+                            crate::exec::memory::estimate_values_bytes(&state.rel_values)
+                                .saturating_add(state.nodes.len() * std::mem::size_of::<NodeId>())
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    crate::exec::memory::check_transient(
+                        meter.bytes().saturating_add(frontier_bytes),
+                    )?;
+                }
+                let mut guard_tick: u32 = 0;
+                let mut next_frontier: Vec<PathState> = Vec::new();
+                let mut level_seen: HashSet<NodeId> = HashSet::new();
+                let mut level_hit: HashSet<NodeId> = HashSet::new();
+                // The last level of a bounded search only has to find the
+                // remaining targets among the frontier's partners. With fewer
+                // targets than frontier nodes, read the targets' adjacency (the
+                // pattern reversed) and match it against the frontier: the same
+                // arrivals, taken in the order the frontier's own reads would
+                // have produced them (frontier position, then relationship type,
+                // then the frontier node's outgoing half before its incoming
+                // one, then stored order), so the same paths are returned. A
+                // remaining target is never visited (it would have been hit),
+                // so no relationship of its own can already be on a path.
+                if bfs_prune && hop == max && hop > 1 && remaining.len() < frontier.len() {
+                    let flipped = flip_direction(direction);
+                    let mut targets: Vec<NodeId> = remaining.iter().copied().collect();
+                    targets.sort_unstable();
+                    let mut by_tail: HashMap<NodeId, Vec<usize>> = HashMap::new();
+                    for (index, state) in frontier.iter().enumerate() {
+                        by_tail.entry(state.tail).or_default().push(index);
+                    }
+                    type Arrival = ((usize, usize, bool, usize), NodeId, EdgeView);
+                    let mut arrivals: Vec<Arrival> = Vec::new();
+                    for (type_index, edge_type) in edge_types.iter().enumerate() {
+                        let lists = read_level_neighbours(
+                            snapshot,
+                            std::slice::from_ref(edge_type),
+                            flipped,
+                            &targets,
+                            edge_read_mode,
+                        )
+                        .await?;
+                        for (target, list) in targets.iter().copied().zip(lists) {
+                            for (position, edge) in list.into_iter().enumerate() {
+                                let tail = partner_id(&edge, flipped, target);
+                                let Some(indices) = by_tail.get(&tail) else {
+                                    continue;
+                                };
+                                let incoming_half = edge.src != tail;
+                                for &index in indices {
+                                    arrivals.push((
+                                        (index, type_index, incoming_half, position),
+                                        target,
+                                        edge.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    arrivals.sort_by_key(|(rank, _, _)| *rank);
+                    for ((index, ..), target, edge) in arrivals {
+                        if !remaining.contains(&target) {
+                            continue;
+                        }
+                        let state = &frontier[index];
+                        let mut new_nodes = state.nodes.clone();
+                        new_nodes.push(target);
+                        let mut new_rel_values = state.rel_values.clone();
+                        if keep_rel_values {
+                            new_rel_values.push(RuntimeValue::Rel(Box::new(RelValue::from(edge))));
+                        }
+                        pending
+                            .entry(target)
+                            .or_default()
+                            .push((new_nodes, new_rel_values));
+                        if shortest == crate::plan::ShortestMode::First {
+                            remaining.remove(&target);
+                        } else {
+                            level_hit.insert(target);
+                        }
+                    }
+                    for target in level_hit {
+                        remaining.remove(&target);
+                    }
+                    break;
+                }
+                let mut step_neighbours: Vec<(PathState, Vec<EdgeView>)> =
+                    Vec::with_capacity(frontier.len());
+                {
+                    // Read the level's adjacency with several reads in flight;
+                    // `buffered` keeps frontier order, so emission order is
+                    // unchanged.
+                    let tails: Vec<NodeId> = frontier.iter().map(|state| state.tail).collect();
+                    let lists = read_level_neighbours(
+                        snapshot,
+                        edge_types,
+                        direction,
+                        &tails,
+                        edge_read_mode,
+                    )
+                    .await?;
+                    step_neighbours.extend(frontier.drain(..).zip(lists));
+                }
+                for (state, neighbours) in step_neighbours {
+                    for edge in neighbours {
+                        guard_tick = guard_tick.wrapping_add(1);
+                        if guard_tick.is_multiple_of(4096) {
+                            crate::exec::limits::check_deadline()?;
+                            crate::exec::limits::check_row_cap(out.len() + next_frontier.len())?;
+                        }
+                        let target_id = partner_id(&edge, direction, state.tail);
+                        if dead.contains(&target_id) {
+                            continue;
+                        }
+                        // Trail semantics first, then the frontier dedups (same
+                        // ordering rationale as the per-seed loop).
+                        let edge_key = if max > 1 {
+                            Some((edge.edge_type.clone(), edge.src, edge.dst, edge.ordinal))
+                        } else {
+                            None
+                        };
+                        if let Some(k) = &edge_key {
+                            if state.rels.contains(k) {
+                                continue;
+                            }
+                        }
+                        if bfs_prune {
+                            if visited.contains(&target_id) {
+                                continue;
+                            }
+                            if shortest == crate::plan::ShortestMode::First
+                                && !level_seen.insert(target_id)
+                            {
+                                continue;
+                            }
+                        }
+                        if hop_keyed_prune && !visited_at_hop.insert((target_id, hop)) {
+                            continue;
+                        }
+                        let mut new_nodes = state.nodes.clone();
+                        new_nodes.push(target_id);
+                        let mut new_rel_values = state.rel_values.clone();
+                        if keep_rel_values {
+                            new_rel_values.push(RuntimeValue::Rel(Box::new(RelValue::from(edge))));
+                        }
+                        let mut new_rels = state.rels.clone();
+                        if let Some(k) = edge_key {
+                            new_rels.push(k);
+                        }
+                        if hop >= min.max(1) && remaining.contains(&target_id) {
+                            pending
+                                .entry(target_id)
+                                .or_default()
+                                .push((new_nodes.clone(), new_rel_values.clone()));
+                            level_hit.insert(target_id);
+                            if shortest == crate::plan::ShortestMode::First {
+                                // One path per (src, dst); later arrivals (even
+                                // same-level) are surplus.
+                                remaining.remove(&target_id);
+                            }
+                        }
+                        next_frontier.push(PathState {
+                            tail: target_id,
+                            nodes: new_nodes,
+                            rels: new_rels,
+                            rel_values: new_rel_values,
+                        });
+                    }
+                }
+                if shortest == crate::plan::ShortestMode::All {
+                    // Seal this level's finds: every arrival at the target's
+                    // first-reached level was emitted; longer paths are not
+                    // shortest.
+                    for t in level_hit {
+                        remaining.remove(&t);
+                    }
+                }
+                if bfs_prune {
+                    for state in &next_frontier {
+                        visited.insert(state.tail);
+                    }
+                }
+                frontier = next_frontier;
+            }
+
+            // The nodes of every returned path of the run are read in one batch
+            // through the shared node tier, as the bidirectional search reads
+            // its path: one point read per node, in sequence, cost a source
+            // with a few dozen targets most of a second. Without a trail only
+            // the interior's existence is read.
+            let mut seen: HashSet<NodeId> = HashSet::new();
+            let interior: Vec<NodeId> = pending
+                .values()
+                .flat_map(|found| {
+                    found.iter().flat_map(|(nodes, _)| {
+                        nodes[..nodes.len().saturating_sub(1)].iter().copied()
+                    })
+                })
+                .filter(|id| seen.insert(*id))
+                .collect();
+            let mut newly_dead: Vec<NodeId> = Vec::new();
+            if materialise_trail {
+                let wanted: Vec<NodeId> = pending
+                    .values()
+                    .flat_map(|found| found.iter().flat_map(|(nodes, _)| nodes.last().copied()))
+                    .chain(interior.iter().copied())
+                    .filter(|id| !node_cache.contains_key(id))
+                    .collect::<std::collections::BTreeSet<NodeId>>()
+                    .into_iter()
+                    .collect();
+                let views = snapshot.batch_lookup_nodes("", &wanted).await?;
+                for (id, view) in wanted.into_iter().zip(views) {
+                    let value = match view {
+                        Some(view) => RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                        None => RuntimeValue::Null,
+                    };
+                    node_cache.insert(id, value);
+                }
+                newly_dead.extend(
+                    interior
+                        .iter()
+                        .copied()
+                        .filter(|id| matches!(node_cache.get(id), Some(RuntimeValue::Null))),
+                );
+            } else if !interior.is_empty() {
+                match prepare_expand_targets(snapshot, &[], &interior, true, false, false).await? {
+                    ExpandTargets::Membership(live) => newly_dead.extend(
+                        interior
+                            .iter()
+                            .copied()
+                            .filter(|id| !live.get(id).copied().unwrap_or(false)),
+                    ),
+                    _ => {
+                        return Err(ExecError::Runtime(
+                            "shortest path existence proof returned materialised views".into(),
+                        ))
+                    }
+                }
+            }
+            if newly_dead.is_empty() {
                 break;
             }
-            crate::exec::limits::check_deadline()?;
-            crate::exec::limits::check_row_cap(out.len() + frontier.len())?;
-            if meter.active() {
-                let frontier_bytes = frontier
-                    .iter()
-                    .map(|state| {
-                        crate::exec::memory::estimate_values_bytes(&state.rel_values)
-                            .saturating_add(state.nodes.len() * std::mem::size_of::<NodeId>())
-                    })
-                    .fold(0usize, usize::saturating_add);
-                crate::exec::memory::check_transient(meter.bytes().saturating_add(frontier_bytes))?;
-            }
-            let mut guard_tick: u32 = 0;
-            let mut next_frontier: Vec<PathState> = Vec::new();
-            let mut level_seen: HashSet<NodeId> = HashSet::new();
-            let mut level_hit: HashSet<NodeId> = HashSet::new();
-            let mut step_neighbours: Vec<(PathState, Vec<EdgeView>)> =
-                Vec::with_capacity(frontier.len());
-            {
-                // Read the level's adjacency with several reads in flight;
-                // `buffered` keeps frontier order, so emission order is
-                // unchanged.
-                let tails: Vec<NodeId> = frontier.iter().map(|state| state.tail).collect();
-                let lists =
-                    read_level_neighbours(snapshot, edge_types, direction, &tails, edge_read_mode)
-                        .await?;
-                step_neighbours.extend(frontier.drain(..).zip(lists));
-            }
-            for (state, neighbours) in step_neighbours {
-                for edge in neighbours {
-                    guard_tick = guard_tick.wrapping_add(1);
-                    if guard_tick.is_multiple_of(4096) {
-                        crate::exec::limits::check_deadline()?;
-                        crate::exec::limits::check_row_cap(out.len() + next_frontier.len())?;
-                    }
-                    let target_id = partner_id(&edge, direction, state.tail);
-                    // Trail semantics first, then the frontier dedups (same
-                    // ordering rationale as the per-seed loop).
-                    let edge_key = if max > 1 {
-                        Some((edge.edge_type.clone(), edge.src, edge.dst, edge.ordinal))
-                    } else {
-                        None
-                    };
-                    if let Some(k) = &edge_key {
-                        if state.rels.contains(k) {
-                            continue;
-                        }
-                    }
-                    if bfs_prune {
-                        if visited.contains(&target_id) {
-                            continue;
-                        }
-                        if shortest == crate::plan::ShortestMode::First
-                            && !level_seen.insert(target_id)
-                        {
-                            continue;
-                        }
-                    }
-                    if hop_keyed_prune && !visited_at_hop.insert((target_id, hop)) {
-                        continue;
-                    }
-                    let mut new_nodes = state.nodes.clone();
-                    if materialise_trail {
-                        new_nodes.push(target_id);
-                    }
-                    let mut new_rel_values = state.rel_values.clone();
-                    if keep_rel_values {
-                        new_rel_values.push(RuntimeValue::Rel(Box::new(RelValue::from(edge))));
-                    }
-                    let mut new_rels = state.rels.clone();
-                    if let Some(k) = edge_key {
-                        new_rels.push(k);
-                    }
-                    if hop >= min.max(1) && remaining.contains(&target_id) {
-                        pending
-                            .entry(target_id)
-                            .or_default()
-                            .push((new_nodes.clone(), new_rel_values.clone()));
-                        level_hit.insert(target_id);
-                        if shortest == crate::plan::ShortestMode::First {
-                            // One path per (src, dst); later arrivals (even
-                            // same-level) are surplus.
-                            remaining.remove(&target_id);
-                        }
-                    }
-                    next_frontier.push(PathState {
-                        tail: target_id,
-                        nodes: new_nodes,
-                        rels: new_rels,
-                        rel_values: new_rel_values,
-                    });
-                }
-            }
-            if shortest == crate::plan::ShortestMode::All {
-                // Seal this level's finds: every arrival at the target's
-                // first-reached level was emitted; longer paths are not
-                // shortest.
-                for t in level_hit {
-                    remaining.remove(&t);
-                }
-            }
-            if bfs_prune {
-                for state in &next_frontier {
-                    visited.insert(state.tail);
-                }
-            }
-            frontier = next_frontier;
+            dead.extend(newly_dead);
         }
 
         // Build the returned paths: the ACTUAL node reached at each hop (a

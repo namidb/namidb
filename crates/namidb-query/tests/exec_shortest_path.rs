@@ -612,3 +612,118 @@ async fn a_bound_target_ends_the_path_with_all_its_properties() {
         }
     }
 }
+
+/// A source with many bound targets runs one grouped search, and every
+/// returned path carries the nodes it actually passes with all their
+/// properties, before and after a flush. The graph is a tree below the
+/// source (`s -> m{i} -> t{i}{j}`), so each target has exactly one shortest
+/// path and its node sequence is known.
+#[tokio::test]
+async fn many_targets_of_one_source_return_their_paths_whole() {
+    use namidb_core::schema::{DataType, LabelDef, PropertyDef, SchemaBuilder};
+    use namidb_query::{optimize, StatsCatalog};
+
+    let schema = SchemaBuilder::new()
+        .label(LabelDef {
+            name: "Person".into(),
+            properties: vec![
+                PropertyDef::new("name", DataType::Utf8, true).unwrap(),
+                PropertyDef::new("age", DataType::Int64, true).unwrap(),
+            ],
+        })
+        .unwrap()
+        .build();
+    let mut writer = WriterSession::open(store(), paths("sp-many-targets"))
+        .await
+        .unwrap();
+    let with_age = |name: String, age: i64| {
+        let mut record = person(&name);
+        record.properties.insert("age".into(), CoreValue::I64(age));
+        record
+    };
+    const MID: usize = 6;
+    const LEAVES: usize = 5;
+    let s = NodeId::new();
+    writer
+        .upsert_node("Person", s, &with_age("s".into(), 0))
+        .unwrap();
+    let mut expected: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for i in 0..MID {
+        let m = NodeId::new();
+        let m_age = 100 + i as i64;
+        writer
+            .upsert_node("Person", m, &with_age(format!("m{i}"), m_age))
+            .unwrap();
+        writer.upsert_edge("KNOWS", s, m, &edge()).unwrap();
+        expected.insert(format!("m{i}"), vec![0, m_age]);
+        for j in 0..LEAVES {
+            let t = NodeId::new();
+            let t_age = 1000 + (i * LEAVES + j) as i64;
+            writer
+                .upsert_node("Person", t, &with_age(format!("t{i}_{j}"), t_age))
+                .unwrap();
+            // Undirected pattern below: the leaf points back at its parent.
+            writer.upsert_edge("KNOWS", t, m, &edge()).unwrap();
+            expected.insert(format!("t{i}_{j}"), vec![0, m_age, t_age]);
+        }
+    }
+    // An unreachable target answers no row.
+    let lone = NodeId::new();
+    writer
+        .upsert_node("Person", lone, &with_age("t_lone".into(), -1))
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            writer.flush(schema.clone()).await.unwrap();
+        }
+        let snapshot = writer.snapshot();
+        for (filter, mode) in [
+            ("b.name <> 's'", "shortestPath"),
+            ("b.name STARTS WITH 't'", "shortestPath"),
+            ("b.name STARTS WITH 't'", "allShortestPaths"),
+        ] {
+            let q = parse(&format!(
+                "MATCH (a:Person {{name: 's'}}), (b:Person) WHERE {filter} \
+                 MATCH p = {mode}((a)-[:KNOWS*1..3]-(b)) \
+                 RETURN b.name AS name, [n IN nodes(p) | n.age] AS ages, length(p) AS hops"
+            ))
+            .unwrap();
+            let plan = optimize(lower(&q).unwrap(), &StatsCatalog::empty());
+            let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+            let mut got: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+            for row in &rows {
+                let name = match row.get("name") {
+                    Some(RuntimeValue::String(name)) => name.clone(),
+                    other => panic!("name {other:?}"),
+                };
+                let ages: Vec<i64> = match row.get("ages") {
+                    Some(RuntimeValue::List(items)) => items
+                        .iter()
+                        .map(|v| match v {
+                            RuntimeValue::Integer(age) => *age,
+                            other => panic!("flushed={flushed} {name}: age {other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("ages not a list: {other:?}"),
+                };
+                assert_eq!(
+                    row.get("hops"),
+                    Some(&RuntimeValue::Integer(ages.len() as i64 - 1)),
+                    "flushed={flushed} {mode} {name}"
+                );
+                assert!(
+                    got.insert(name.clone(), ages).is_none(),
+                    "flushed={flushed} {mode}: one path per target, {name} twice"
+                );
+            }
+            let want: BTreeMap<String, Vec<i64>> = expected
+                .iter()
+                .filter(|(name, _)| !filter.contains("'t'") || name.starts_with('t'))
+                .map(|(name, ages)| (name.clone(), ages.clone()))
+                .collect();
+            assert_eq!(got, want, "flushed={flushed} {mode} where {filter}");
+        }
+    }
+}
