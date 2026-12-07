@@ -346,7 +346,10 @@ impl KeyColumnBuilder {
             return Ok(());
         };
         let mut raw = Vec::with_capacity(
-            2 * BITMAP_BYTES + self.fixed.len() * 8 + self.str_lens.len() * 4 + self.str_bytes.len(),
+            2 * BITMAP_BYTES
+                + self.fixed.len() * 8
+                + self.str_lens.len() * 4
+                + self.str_bytes.len(),
         );
         for word in self.present.iter().chain(self.non_null.iter()) {
             raw.extend_from_slice(&word.to_le_bytes());
@@ -482,7 +485,11 @@ impl KeyColumnSectionWriter {
                 out.extend_from_slice(&(base + block.offset).to_le_bytes());
                 out.extend_from_slice(&block.present.to_le_bytes());
                 out.extend_from_slice(&block.non_null.to_le_bytes());
-                out.push(if block.min_max.is_some() { FLAG_MIN_MAX } else { 0 });
+                out.push(if block.min_max.is_some() {
+                    FLAG_MIN_MAX
+                } else {
+                    0
+                });
                 out.extend_from_slice(&[0; 3]);
                 let (min, max) = block.min_max.unwrap_or((0, 0));
                 out.extend_from_slice(&min.to_le_bytes());
@@ -583,7 +590,9 @@ pub(crate) fn decode_directory(
         let non_null_count = u64_at(bytes, at + 20);
         at += COLUMN_ENTRY_LEN;
         if property_id >= property_count
-            || columns.last().is_some_and(|prev| prev.property_id >= property_id)
+            || columns
+                .last()
+                .is_some_and(|prev| prev.property_id >= property_id)
             || block_count == 0
             || non_null_count == 0
             || non_null_count > present_count
@@ -621,7 +630,9 @@ pub(crate) fn decode_directory(
                     4 * u64::from(block.non_null)
                 };
             if u64::from(block.window) >= windows
-                || blocks.last().is_some_and(|prev| prev.window >= block.window)
+                || blocks
+                    .last()
+                    .is_some_and(|prev| prev.window >= block.window)
                 || block.offset != next_offset
                 || block.compressed_len == 0
                 || block.present == 0
@@ -770,7 +781,9 @@ impl KeyColumn {
                     return Err(corrupted("key-column boolean out of range"));
                 }
                 if meta.kind == KeyColumnKind::Date
-                    && fixed.iter().any(|bits| i32::try_from(*bits as i64).is_err())
+                    && fixed
+                        .iter()
+                        .any(|bits| i32::try_from(*bits as i64).is_err())
                 {
                     return Err(corrupted("key-column date out of range"));
                 }
@@ -859,7 +872,8 @@ impl KeyColumn {
         if block.non_null[word] & bit == 0 {
             return KeyCell::Null;
         }
-        let index = block.rank[word] as usize + (block.non_null[word] & (bit - 1)).count_ones() as usize;
+        let index =
+            block.rank[word] as usize + (block.non_null[word] & (bit - 1)).count_ones() as usize;
         match &block.values {
             BlockValues::Fixed(values) => {
                 let bits = values[index];
@@ -874,7 +888,11 @@ impl KeyColumn {
             }
             BlockValues::Str { ends, bytes } => {
                 let end = ends[index] as usize;
-                let start = if index == 0 { 0 } else { ends[index - 1] as usize };
+                let start = if index == 0 {
+                    0
+                } else {
+                    ends[index - 1] as usize
+                };
                 KeyCell::Str(&bytes[start..end])
             }
         }
@@ -912,9 +930,23 @@ mod tests {
     fn every_kind_round_trips_with_nulls_and_absences() {
         let samples: Vec<Vec<Value>> = vec![
             vec![Value::Bool(true), Value::Bool(false)],
-            vec![Value::I64(i64::MIN), Value::I64(-1), Value::I64(0), Value::I64(i64::MAX)],
-            vec![Value::F64(-0.0), Value::F64(f64::INFINITY), Value::F64(1.5), Value::F64(f64::NAN)],
-            vec![Value::Str(String::new()), Value::Str("ñandú".into()), Value::Str("x".repeat(64))],
+            vec![
+                Value::I64(i64::MIN),
+                Value::I64(-1),
+                Value::I64(0),
+                Value::I64(i64::MAX),
+            ],
+            vec![
+                Value::F64(-0.0),
+                Value::F64(f64::INFINITY),
+                Value::F64(1.5),
+                Value::F64(f64::NAN),
+            ],
+            vec![
+                Value::Str(String::new()),
+                Value::Str("ñandú".into()),
+                Value::Str("x".repeat(64)),
+            ],
             vec![Value::Date(i32::MIN), Value::Date(0), Value::Date(19_000)],
             vec![Value::DateTime(-5), Value::DateTime(1_700_000_000_000_000)],
         ];
@@ -955,14 +987,18 @@ mod tests {
         assert!(build(&[(0, None), (1, None)]).is_none());
         assert!(build(&[(0, Some(Value::List(vec![Value::I64(1)])))]).is_none());
         // An ineligible value late in the column drops it too.
-        let mut cells: Vec<_> = (0..100_000).map(|i| (i, Some(Value::I64(i as i64)))).collect();
+        let mut cells: Vec<_> = (0..100_000)
+            .map(|i| (i, Some(Value::I64(i as i64))))
+            .collect();
         cells.push((100_001, Some(Value::Str("late".into()))));
         assert!(build(&cells).is_none());
     }
 
     #[test]
     fn corrupt_blocks_and_directories_are_refused() {
-        let cells: Vec<_> = (0..1000).map(|i| (i * 3, Some(Value::I64(i as i64)))).collect();
+        let cells: Vec<_> = (0..1000)
+            .map(|i| (i * 3, Some(Value::I64(i as i64))))
+            .collect();
         let column = build(&cells).unwrap();
         let mut writer = KeyColumnSectionWriter::default();
         let mut area = Vec::new();
@@ -1164,7 +1200,16 @@ mod object_tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            vec!["at", "creationDate", "day", "flag", "id", "late", "name", "score"]
+            vec![
+                "at",
+                "creationDate",
+                "day",
+                "flag",
+                "id",
+                "late",
+                "name",
+                "score"
+            ]
         );
         for property in ["long", "mixed", "vec"] {
             assert!(v2.load_key_column(property).await.unwrap().is_none());

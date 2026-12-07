@@ -847,7 +847,9 @@ impl<'a> Snapshot<'a> {
             for (property, source) in columns {
                 let column = match source {
                     KeyColumnSource::Cached(column) => Some(column),
-                    KeyColumnSource::Unloaded(_) => self.key_column(&reader, desc, property).await?,
+                    KeyColumnSource::Unloaded(_) => {
+                        self.key_column(&reader, desc, property).await?
+                    }
                 };
                 match column {
                     Some(column) => {

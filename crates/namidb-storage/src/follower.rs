@@ -2449,8 +2449,17 @@ mod tests {
         let mut writer = WriterSession::open(store.clone(), paths.clone())
             .await
             .unwrap();
+        // The first node flush with key columns on raises the storage format
+        // (a step that drops the caches); take it before they are warmed.
+        let seed = NodeId::from_uuid(Uuid::now_v7());
+        writer
+            .upsert_node("Person", seed, &person("seed", 100))
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.flush(schema).await.unwrap();
         let mut ids = Vec::new();
-        let mut names = Vec::new();
+        let mut names = vec!["seed".to_string()];
         for i in 0..4 {
             let id = NodeId::from_uuid(Uuid::now_v7());
             let name = format!("p{i}");

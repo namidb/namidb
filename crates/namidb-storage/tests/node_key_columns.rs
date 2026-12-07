@@ -20,8 +20,8 @@ use uuid::Uuid;
 use namidb_core::{NamespaceId, NodeId, Schema, Value};
 use namidb_storage::format::{ensure_readable_by, ensure_writable_by, NODE_KEY_COLUMNS_FORMAT};
 use namidb_storage::read::{
-    key_column_loads, set_key_column_reads_for_tests, set_projected_node_reads_for_tests,
-    NodeView, Snapshot,
+    key_column_loads, set_key_column_reads_for_tests, set_projected_node_reads_for_tests, NodeView,
+    Snapshot,
 };
 use namidb_storage::sst::nodes::property_pages::set_node_key_columns_for_tests;
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
@@ -42,7 +42,15 @@ impl Rng {
 }
 
 const PROPS: [&str; 9] = [
-    "id", "creationDate", "day", "at", "score", "flag", "name", "content", "late",
+    "id",
+    "creationDate",
+    "day",
+    "at",
+    "score",
+    "flag",
+    "name",
+    "content",
+    "late",
 ];
 
 fn nid(i: u64) -> NodeId {
@@ -158,7 +166,10 @@ async fn check(snap: &Snapshot<'_>, model: &Model, rng: &mut Rng, nodes: u64, ro
         }
         for reads in [true, false] {
             set_key_column_reads_for_tests(Some(reads));
-            let projected = snap.batch_lookup_nodes_projected(&ids, &keep).await.unwrap();
+            let projected = snap
+                .batch_lookup_nodes_projected(&ids, &keep)
+                .await
+                .unwrap();
             assert!(
                 same_views(&whole, &projected),
                 "projected read (key columns {reads}) differs for {keep:?}"
@@ -184,13 +195,20 @@ fn check_stamp(session: &WriterSession) {
         assert!(ensure_readable_by(&manifest, 3).is_err());
         assert!(ensure_writable_by(&manifest, 3).is_err());
     } else {
-        assert!(stamp.min_reader_version < NODE_KEY_COLUMNS_FORMAT, "{stamp:?}");
+        assert!(
+            stamp.min_reader_version < NODE_KEY_COLUMNS_FORMAT,
+            "{stamp:?}"
+        );
         ensure_writable_by(&manifest, 3).unwrap();
     }
 }
 
 async fn rewrite_all(session: &mut WriterSession) -> usize {
-    let todo = session.compaction_basis().rewrite_node_ssts().await.unwrap();
+    let todo = session
+        .compaction_basis()
+        .rewrite_node_ssts()
+        .await
+        .unwrap();
     for sst in &todo {
         let basis = session.compaction_basis();
         let (prepared, _) = basis.prepare_node_layout_migration(sst.id).await.unwrap();
@@ -212,10 +230,7 @@ async fn key_columns_mixed_with_format1_pages_answer_like_the_model() {
     for seed in 1..=10u64 {
         let mut rng = Rng(0xa076_1d64_78bd_642f ^ seed.wrapping_mul(0x9e37_79b9));
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let paths = NamespacePaths::new(
-            "tenants",
-            NamespaceId::new(format!("kc-{seed}")).unwrap(),
-        );
+        let paths = NamespacePaths::new("tenants", NamespaceId::new(format!("kc-{seed}")).unwrap());
         let mut session = WriterSession::open(store.clone(), paths.clone())
             .await
             .unwrap();
@@ -294,12 +309,16 @@ async fn key_columns_mixed_with_format1_pages_answer_like_the_model() {
         set_node_key_columns_for_tests(Some(true));
         rewrite_all(&mut session).await;
         check_stamp(&session);
-        assert!(namidb_storage::format::has_node_key_columns(&manifest_of(&session)));
+        assert!(namidb_storage::format::has_node_key_columns(&manifest_of(
+            &session
+        )));
         check(&session.snapshot(), &model, &mut rng, nodes, 4).await;
 
         set_node_key_columns_for_tests(Some(false));
         rewrite_all(&mut session).await;
-        assert!(!namidb_storage::format::has_node_key_columns(&manifest_of(&session)));
+        assert!(!namidb_storage::format::has_node_key_columns(&manifest_of(
+            &session
+        )));
         check_stamp(&session);
         check(&session.snapshot(), &model, &mut rng, nodes, 4).await;
 

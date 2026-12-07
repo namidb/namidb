@@ -203,6 +203,12 @@ enum Cmd {
     /// 2.x left in its old layout (embeddings inside the overflow JSON) into
     /// the current one.
     ///
+    /// It also rewrites every node SST whose property pages are not in the
+    /// layout this process writes: with key columns on (the default since
+    /// 3.7) every SST without them, which makes the namespace storage format
+    /// 4 (3.6.x then refuses it); with `NAMIDB_NODE_KEY_COLUMNS=0` every SST
+    /// with them, which lowers the format again so 3.6.x opens it.
+    ///
     /// Each SST is rewritten with exactly the same rows, read back and
     /// compared row by row, then swapped in by its own manifest commit. A
     /// crash or Ctrl-C keeps every SST already swapped; run it again to

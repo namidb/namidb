@@ -26,6 +26,9 @@ fn parallel_edges_on() {
 
 async fn open(name: &str) -> WriterSession {
     parallel_edges_on();
+    // Node key columns (format 4) have their own gate; the stamps checked
+    // here are the relationship features'.
+    namidb_storage::sst::nodes::property_pages::set_node_key_columns_for_tests(Some(false));
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     WriterSession::open(store, paths).await.unwrap()
