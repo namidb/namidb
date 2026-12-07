@@ -204,16 +204,17 @@ is in storage format 2). See **Upgrade and rollback**.
   replay, and writes (and reads that wait for the claim) waited behind it.
   Segment keys are fixed-width hex, so key order is seq order: the claim
   now finds the highest segment with a few rounds of concurrent one-page
-  LISTs that start after a seq (S3 `start-after`, GCS `startOffset`),
-  narrowing until one reaches the end of the listing. The cost grows with
+  LISTs that start after a seq (`start-after` on S3 and GCS), narrowing
+  until one reaches the end of the listing. The cost grows with
   the logarithm of the seq instead of with the number of segments, and the
   answer is the one a full listing gives, so the next seq, recovery (which
   replays exactly the segments the manifest references, as before), orphan
   segments, retried creates and a fenced writer's collisions behave as
   before. A store that ignores the offset is detected and listed in full;
-  Azure and local file stores, whose offset listing reads from the start,
-  keep the full listing. A commit whose segment create collides with an
-  orphan lists only above the collided seq. The open log gains
+  Azure, local file and HTTP stores and S3 Express directory buckets, whose
+  offset listing reads from the start, keep the full listing. A commit whose
+  segment create collides with an orphan lists only above the collided seq.
+  The open log gains
   `wal_list_route` (`floor`, `seek`, `seek_fallback`, `history`, `full`)
   and `wal_list_probes`. `NAMIDB_WAL_TAIL_SEEK=off` restores the 3.6 claim
   (older manifest versions, then the whole family).
@@ -272,7 +273,7 @@ is in storage format 2). See **Upgrade and rollback**.
   | `NAMIDB_SWEEP_MAX_THIN_DELETES` (`--sweep-max-thin-deletes`) | `50000` | Thinning deletions per pass (also the mark chunk size). |
   | `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES` | on (read on every use) | Merge adjacent proven-empty search ranges; `0` writes the lists as 3.6 did. |
   | `NAMIDB_MANIFEST_STAT_STRING_CAP` | `64` bytes | Prefix kept for per-SST text and binary min/max; `0` keeps whole values. |
-  | `NAMIDB_WAL_TAIL_SEEK` | `auto` | A claim over a manifest that references no WAL segment finds the highest one with one-page probes; `auto` on every store but Azure and local files, `on` on every store, `off` restores the 3.6 claim (older manifest versions, then the whole `wal/` family). |
+  | `NAMIDB_WAL_TAIL_SEEK` | `auto` | A claim over a manifest that references no WAL segment finds the highest one with one-page probes; `auto` on every store but Azure, local file and HTTP stores and S3 Express directory buckets, `on` on every store, `off` restores the 3.6 claim (older manifest versions, then the whole `wal/` family). |
   | `NAMIDB_POINTER_RESOLVE_LOOKAHEAD` | on | The first load of an open reads the pointer after the advisory and probes the one after it; `0` restores the 3.6 forward walk. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that

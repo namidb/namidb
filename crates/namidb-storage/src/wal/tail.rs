@@ -13,8 +13,8 @@
 //! Segment keys are `wal/<16 lowercase hex digits>.wal` (every release has
 //! written them through [`NamespacePaths::wal_segment`], a retried create
 //! included), so key order is seq order and "is there a segment above `p`"
-//! is one LIST that starts after `wal/<p>.wal` (S3 `start-after`, GCS
-//! `startOffset`) and reads at most one page. That predicate is monotone in
+//! is one LIST that starts after `wal/<p>.wal` (`start-after`, which
+//! object_store sends to S3 and GCS) and reads at most one page. That predicate is monotone in
 //! `p`, so the highest segment is found by narrowing an interval with a few
 //! such probes at a time: a probe that reaches the end of the listing within
 //! its page has seen every key above its offset and gives the answer. The
@@ -26,8 +26,9 @@
 //! the next seq does not change. A store that ignores the offset (it pages
 //! from the start) is detected, a probe that cannot converge is bounded, and
 //! both fall back to the full listing. Stores whose `list_with_offset` lists
-//! from the start and filters (object_store's Azure and local file stores)
-//! keep the full listing: every probe would cost one.
+//! from the start and filters (object_store's Azure, local file and HTTP
+//! stores, and S3 Express directory buckets) keep the full listing: every
+//! probe would cost one.
 //!
 //! `NAMIDB_WAL_TAIL_SEEK`: `auto` (default: every store but those), `on`,
 //! `off` (the claim reads up to `NAMIDB_CLAIM_WAL_FLOOR_HISTORY` older
@@ -93,17 +94,23 @@ pub fn tail_seek_mode() -> TailSeekMode {
 
 /// Whether `store` answers `list_with_offset` from the offset instead of
 /// listing from the start and filtering (object_store's default, which its
-/// Azure, local file and HTTP stores keep). Judged by the store's `Display`;
-/// this crate's store wrappers show the store they wrap.
+/// Azure, local file and HTTP stores keep, and which its S3 store uses for
+/// S3 Express directory buckets, whose names end in `--x-s3`, because they
+/// take no `start-after`). Judged by the store's `Display`, which this
+/// crate's store wrappers either pass through or print around the store they
+/// wrap (`ReplicaStore(LocalFileSystem(..))`), so the name is looked for
+/// anywhere in it. A wrong guess costs time only: a filtering store still
+/// answers every probe correctly, one full listing each.
 pub fn offset_listing_is_native(store: &dyn ObjectStore) -> bool {
     let name = store.to_string();
-    const FILTERING: [&str; 4] = [
+    const FILTERING: [&str; 5] = [
         "MicrosoftAzure",
         "LocalFileSystem",
         "LocalFileObjectStore",
         "HttpStore",
+        "--x-s3",
     ];
-    !FILTERING.iter().any(|prefix| name.starts_with(prefix))
+    !FILTERING.iter().any(|filtering| name.contains(filtering))
 }
 
 /// One probe: the segments above `after` within one page.
@@ -599,5 +606,20 @@ mod tests {
         assert!(!offset_listing_is_native(&local));
         let ours = crate::local::LocalFileObjectStore::new(dir.path()).unwrap();
         assert!(!offset_listing_is_native(&ours));
+        // A wrapper that prints the store it wraps.
+        let wrapped = crate::replica_store::ReplicaStore::wrap(Arc::new(local));
+        assert!(!offset_listing_is_native(wrapped.as_ref()));
+        // S3 lists from the offset, except a directory bucket (S3 Express).
+        let s3 = |bucket: &str| {
+            object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name(bucket)
+                .with_region("us-east-1")
+                .with_access_key_id("k")
+                .with_secret_access_key("s")
+                .build()
+                .unwrap()
+        };
+        assert!(offset_listing_is_native(&s3("general-purpose")));
+        assert!(!offset_listing_is_native(&s3("dir--use1-az4--x-s3")));
     }
 }

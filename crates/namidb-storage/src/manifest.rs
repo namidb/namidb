@@ -1430,8 +1430,9 @@ impl ManifestStore {
     /// reload after a lost CAS, keeps the LIST route.
     ///
     /// 1. GET the advisory `current.json`, which names a pointer version `v`.
-    /// 2. In parallel: HEAD `p<v+1>`, GET `p<v>` and GET the manifest body the
-    ///    advisory names.
+    /// 2. In parallel: GET `p<v+1>` and HEAD `p<v+2>` (3.7; with
+    ///    `NAMIDB_POINTER_RESOLVE_LOOKAHEAD=0` only a HEAD of `p<v+1>`), GET
+    ///    `p<v>` and GET the manifest body the advisory names.
     ///
     /// When `p<v+1>` does not exist and `p<v>` names the same body, `v` is
     /// current: the janitor keeps every pointer at or above the version the
