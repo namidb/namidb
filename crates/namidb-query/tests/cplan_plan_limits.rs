@@ -415,19 +415,52 @@ async fn a_streamed_expand_aggregate_returns_the_same_rows_and_errors() {
         assert_eq!(sorted(&on_rows), sorted(&off_rows), "{shape}");
     }
     assert!(plan_limits::counters().expand_aggregate_streamed > streamed);
-    // The row cap counts the rows the Expand produces, as before.
+}
+
+/// 3.7: the streamed aggregate counts the groups it holds against the row
+/// cap, not the 5000 rows streaming through it; the materialised path (and
+/// `NAMIDB_AGGREGATE_HELD_ROW_CAP=0`) still counts the expanded rows, more
+/// groups than the cap are still refused, and so is a fold over the memory
+/// budget.
+#[tokio::test]
+async fn a_streamed_expand_aggregate_counts_the_groups_it_holds_against_the_row_cap() {
+    let _serial = serial();
+    let writer = hub_corpus("cplan-stream-held-cap").await;
+    let uncapped = run(&writer, COLLECT, &Params::new(), &[], 256 * MIB, None)
+        .await
+        .result
+        .unwrap();
     let on = run(&writer, COLLECT, &Params::new(), &[], 256 * MIB, Some(1000)).await;
-    let off = run(
-        &writer,
-        COLLECT,
-        &Params::new(),
-        &[Switch::ExpandAggregateStream],
-        256 * MIB,
-        Some(1000),
-    )
-    .await;
-    assert!(on.result.is_err(), "{:?}", on.result);
-    assert_eq!(on.result, off.result);
+    assert_eq!(sorted(on.result.as_ref().unwrap()), sorted(&uncapped));
+    for legacy in [
+        vec![Switch::ExpandAggregateStream],
+        vec![Switch::AggregateHeldRowCap],
+    ] {
+        let off = run(
+            &writer,
+            COLLECT,
+            &Params::new(),
+            &legacy,
+            256 * MIB,
+            Some(1000),
+        )
+        .await;
+        let text = off.result.unwrap_err();
+        assert!(text.contains("row cap"), "{legacy:?}: {text}");
+    }
+    // 5000 groups over a 1000-row cap.
+    let groups = "MATCH (h:Hub)-[:HAS]->(d:Doc) RETURN d.id AS id, count(*) AS c";
+    let text = run(&writer, groups, &Params::new(), &[], 256 * MIB, Some(1000))
+        .await
+        .result
+        .unwrap_err();
+    assert!(text.contains("row cap"), "{text}");
+    let fits = run(&writer, groups, &Params::new(), &[], 256 * MIB, Some(5000)).await;
+    assert_eq!(fits.result.unwrap().len(), HUB_DOCS);
+    // The memory budget still stops the fold.
+    let tight = streamed(&writer, 2 * MIB, Some(1000)).await;
+    let text = tight.result.unwrap_err();
+    assert!(text.contains("NAMIDB_QUERY_MEMORY_MAX_BYTES"), "{text}");
 }
 
 /// [`COLLECT`] streamed in waves of 256 edges.

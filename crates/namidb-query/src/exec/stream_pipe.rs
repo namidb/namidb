@@ -704,8 +704,8 @@ pub(crate) async fn try_streamed_aggregate(
     let Some(pipe) = pipe_of(input) else {
         return Ok(None);
     };
-    // A single hop under Filters only is the fused aggregate's shape (whose
-    // row cap counts the rows the Expand produces): leave it to that route.
+    // A single hop under Filters only is the fused aggregate's shape: leave
+    // it to that route.
     let fused_shape = pipe.last_expand == 0
         && pipe.stages[1..]
             .iter()

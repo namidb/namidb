@@ -17606,6 +17606,11 @@ impl<'a> StreamFold<'a> {
         }
     }
 
+    /// Groups held so far.
+    pub(crate) fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
     pub(crate) fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
         self.guard.tick()?;
         let params = self.params;
@@ -17746,9 +17751,11 @@ async fn try_fused_unwind_aggregate(
 /// wave's views before the next, so a `collect()` over a hub's neighbours
 /// holds what it gathers plus one wave, not every expanded row (each a copy
 /// of the seed row plus the endpoint) on top of it. Rows are folded in the
-/// order the Expand emits them, the Filters run in plan order on each row,
-/// and the row cap counts the rows the Expand would have produced, so the
-/// result and the errors are those of the two-step path.
+/// order the Expand emits them and the Filters run in plan order on each
+/// row, so the result is that of the two-step path. The row cap counts the
+/// groups the fold holds (3.7; 3.6 counted the rows the Expand produced and
+/// refused an aggregate over more rows than the cap although none was held:
+/// `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` restores that).
 /// `None` when the shape does not fuse (`NAMIDB_AGGREGATE_EXPAND_STREAM=0`,
 /// or `NAMIDB_AGGREGATE_ACCOUNTING=0`).
 async fn try_fused_expand_aggregate(
@@ -17806,9 +17813,18 @@ async fn try_fused_expand_aggregate(
     // The fold's state moved into the charged total as it grows, so the
     // Expand's own meters and the storage reads see it too.
     let mut charged = 0usize;
+    // 3.7: the row cap counts what the fold holds (its groups), not the
+    // rows streaming through it; the memory budget bounds the rest.
+    // `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` counts the streamed rows as 3.6 did.
+    let held_cap =
+        crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::AggregateHeldRowCap);
     let mut process = |row: Row| -> Result<(), ExecError> {
         if produced.is_multiple_of(namidb_storage::cancel::CHECK_STRIDE) {
-            crate::exec::limits::check_row_cap(produced)?;
+            crate::exec::limits::check_row_cap(if held_cap {
+                fold.group_count()
+            } else {
+                produced
+            })?;
         }
         produced += 1;
         for predicate in &filters {
@@ -17860,9 +17876,10 @@ async fn try_fused_expand_aggregate(
     });
     let read = produced;
     outcome
-        .and_then(|()| crate::exec::limits::check_row_cap(read))
+        .and_then(|()| crate::exec::limits::check_row_cap(if held_cap { 0 } else { read }))
         .map_err(|e| crate::exec::memory::attribute(e, "Aggregate", Some(read)))?;
-    // `finish` accounts the groups once, as output.
+    // `finish` accounts the groups once, as output (and the operator
+    // boundary checks them against the row cap).
     crate::exec::memory::exchange(charged, 0)?;
     fold.finish().map(Some)
 }

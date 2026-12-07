@@ -29,6 +29,9 @@
 //! * [`Switch::InParamSets`]: `x IN $list` over a long list probes a hash
 //!   set built once per statement instead of comparing every element
 //!   (`NAMIDB_IN_PARAM_SETS`, see [`super::in_sets`]).
+//! * [`Switch::AggregateHeldRowCap`] (3.7): the streamed single-hop
+//!   aggregate counts the groups it holds against the row cap, not the rows
+//!   that stream through it (`NAMIDB_AGGREGATE_HELD_ROW_CAP`).
 //!
 //! Each switch is on by default; `0`, `false`, `off`, `no` or `legacy`
 //! restores the previous behaviour. Tests flip them per thread with
@@ -54,16 +57,19 @@ pub enum Switch {
     ExpandScanTargets = 4,
     /// `NAMIDB_IN_PARAM_SETS`.
     InParamSets = 5,
+    /// `NAMIDB_AGGREGATE_HELD_ROW_CAP`.
+    AggregateHeldRowCap = 6,
 }
 
 impl Switch {
-    const ALL: [Switch; 6] = [
+    const ALL: [Switch; 7] = [
         Switch::SubqueryLimit,
         Switch::ExpandAggregateStream,
         Switch::EarlyRowCap,
         Switch::UnwindThroughLookups,
         Switch::ExpandScanTargets,
         Switch::InParamSets,
+        Switch::AggregateHeldRowCap,
     ];
 
     fn env_name(self) -> &'static str {
@@ -74,6 +80,7 @@ impl Switch {
             Switch::UnwindThroughLookups => "NAMIDB_UNWIND_KEEP_LOOKUPS",
             Switch::ExpandScanTargets => "NAMIDB_EXPAND_SCAN_TARGETS",
             Switch::InParamSets => "NAMIDB_IN_PARAM_SETS",
+            Switch::AggregateHeldRowCap => "NAMIDB_AGGREGATE_HELD_ROW_CAP",
         }
     }
 
