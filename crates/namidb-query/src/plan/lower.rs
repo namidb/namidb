@@ -1038,10 +1038,10 @@ fn lower_pattern_comprehension_subplan(
 
 /// Hoist top-level `PatternComprehension` items into a chain of
 /// `PatternList` operators wrapping `input`. Each hoisted comprehension
-/// is replaced in the projection by a synthetic `__pcN` variable. Nested
-/// `PatternComprehension` (e.g. as an operand inside a binary expression)
-/// is rejected with `UnsupportedFeature` — RFC-008 hoisting only covers
-/// top-level projection items in v0.
+/// is replaced in the projection by a synthetic `__pcN` variable. A nested
+/// `PatternComprehension` (an operand, a function argument) is left to
+/// `subquery_expr::hoist_in_projection`, which plans it as a correlated
+/// `COLLECT { … }`.
 fn hoist_pattern_comprehensions(
     items: Vec<AstProjectionItem>,
     mut plan: LogicalPlan,
@@ -1075,113 +1075,12 @@ fn hoist_pattern_comprehensions(
                 span: item.span,
             });
         } else {
-            reject_nested_pattern_comprehension(&item.expression)?;
+            // A nested one is hoisted with the subquery expressions
+            // (`subquery_expr::hoist_in_projection`).
             new_items.push(item);
         }
     }
     Ok((new_items, plan))
-}
-
-fn reject_nested_pattern_comprehension(expr: &Expression) -> Result<(), LowerError> {
-    match &expr.kind {
-        ExpressionKind::PatternComprehension(_) => Err(LowerError::new(
-            LowerErrorKind::UnsupportedFeature,
-            "pattern comprehensions are only supported as top-level projection items in v0",
-            expr.span,
-        )),
-        ExpressionKind::Property(p) => reject_nested_pattern_comprehension(&p.target),
-        ExpressionKind::Index { target, index } => {
-            reject_nested_pattern_comprehension(target)?;
-            reject_nested_pattern_comprehension(index)
-        }
-        ExpressionKind::Range { target, from, to } => {
-            reject_nested_pattern_comprehension(target)?;
-            if let Some(e) = from {
-                reject_nested_pattern_comprehension(e)?;
-            }
-            if let Some(e) = to {
-                reject_nested_pattern_comprehension(e)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Unary { expr, .. } => reject_nested_pattern_comprehension(expr),
-        ExpressionKind::Binary { left, right, .. } => {
-            reject_nested_pattern_comprehension(left)?;
-            reject_nested_pattern_comprehension(right)
-        }
-        ExpressionKind::In { item, list } => {
-            reject_nested_pattern_comprehension(item)?;
-            reject_nested_pattern_comprehension(list)
-        }
-        ExpressionKind::StringTest {
-            target, pattern, ..
-        } => {
-            reject_nested_pattern_comprehension(target)?;
-            reject_nested_pattern_comprehension(pattern)
-        }
-        ExpressionKind::IsNull { expr, .. } => reject_nested_pattern_comprehension(expr),
-        ExpressionKind::FunctionCall { args, .. } => {
-            for a in args {
-                reject_nested_pattern_comprehension(a)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Case {
-            scrutinee,
-            branches,
-            otherwise,
-        } => {
-            if let Some(s) = scrutinee {
-                reject_nested_pattern_comprehension(s)?;
-            }
-            for b in branches {
-                reject_nested_pattern_comprehension(&b.when)?;
-                reject_nested_pattern_comprehension(&b.then)?;
-            }
-            if let Some(e) = otherwise {
-                reject_nested_pattern_comprehension(e)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::List(items) => {
-            for it in items {
-                reject_nested_pattern_comprehension(it)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Map(m) => {
-            for (_, v) in &m.entries {
-                reject_nested_pattern_comprehension(v)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::ListComprehension(lc) => {
-            reject_nested_pattern_comprehension(&lc.list)?;
-            if let Some(p) = &lc.predicate {
-                reject_nested_pattern_comprehension(p)?;
-            }
-            if let Some(p) = &lc.projection {
-                reject_nested_pattern_comprehension(p)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Quantifier(q) => {
-            reject_nested_pattern_comprehension(&q.list)?;
-            reject_nested_pattern_comprehension(&q.predicate)
-        }
-        ExpressionKind::Reduce(r) => {
-            reject_nested_pattern_comprehension(&r.init)?;
-            reject_nested_pattern_comprehension(&r.list)?;
-            reject_nested_pattern_comprehension(&r.expression)
-        }
-        ExpressionKind::Exists(_)
-        | ExpressionKind::ExistsSubquery(_)
-        | ExpressionKind::Subquery(_)
-        | ExpressionKind::Star
-        | ExpressionKind::Variable(_)
-        | ExpressionKind::Parameter(_)
-        | ExpressionKind::Literal(_) => Ok(()),
-    }
 }
 
 fn lower_pattern_part(
@@ -2361,6 +2260,31 @@ fn walk_extract_agg(expr: &Expression, aggs: &mut Aggregations) -> Result<Expres
                 .map(|it| walk_extract_agg(it, aggs))
                 .collect::<Result<_, _>>()?,
         ),
+        Map(m) => Map(ast::MapLiteral {
+            entries: m
+                .entries
+                .iter()
+                .map(|(k, v)| Ok::<_, LowerError>((k.clone(), walk_extract_agg(v, aggs)?)))
+                .collect::<Result<_, _>>()?,
+            ..m.clone()
+        }),
+        // The list of a comprehension, quantifier or reduce is evaluated in
+        // the projection's scope, so an aggregate there (`[x IN collect(v)
+        // WHERE x > 0]`) is the projection's own; the bodies bind their own
+        // variable and are left alone.
+        ListComprehension(lc) => ListComprehension(Box::new(ast::ListComprehension {
+            list: walk_extract_agg(&lc.list, aggs)?,
+            ..(**lc).clone()
+        })),
+        Quantifier(q) => Quantifier(Box::new(ast::Quantifier {
+            list: walk_extract_agg(&q.list, aggs)?,
+            ..(**q).clone()
+        })),
+        Reduce(r) => Reduce(Box::new(ast::Reduce {
+            init: walk_extract_agg(&r.init, aggs)?,
+            list: walk_extract_agg(&r.list, aggs)?,
+            ..(**r).clone()
+        })),
         _ => return Ok(expr.clone()),
     };
     Ok(Expression {
@@ -2406,6 +2330,11 @@ fn contains_agg_variable(expr: &Expression) -> bool {
         }
         ExpressionKind::List(items) => items.iter().any(contains_agg_variable),
         ExpressionKind::Map(m) => m.entries.iter().any(|(_, v)| contains_agg_variable(v)),
+        ExpressionKind::ListComprehension(lc) => contains_agg_variable(&lc.list),
+        ExpressionKind::Quantifier(q) => contains_agg_variable(&q.list),
+        ExpressionKind::Reduce(r) => {
+            contains_agg_variable(&r.init) || contains_agg_variable(&r.list)
+        }
         _ => false,
     }
 }
@@ -3722,10 +3651,15 @@ mod tests {
     }
 
     #[test]
-    fn nested_pattern_comprehension_errors() {
-        let kind = err("MATCH (a:Person) \
+    fn nested_pattern_comprehension_lowers_to_apply() {
+        // A pattern comprehension inside another expression is hoisted into
+        // a correlated Apply like a top-level one (it used to be refused).
+        let p = lp("MATCH (a:Person) \
  RETURN size([(a)-[:KNOWS]->(b:Person) | b.name]) AS friend_count");
-        assert_eq!(kind, LowerErrorKind::UnsupportedFeature);
+        let LogicalPlan::Project { input, .. } = p else {
+            panic!("expected Project, got {p:?}");
+        };
+        assert!(matches!(*input, LogicalPlan::Apply { .. }), "{input:?}");
     }
 
     #[test]
