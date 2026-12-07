@@ -871,9 +871,16 @@ fn lower_match_body(
             .collect();
         add_implied_in_lists(w, &introduced);
     }
+    // Columns the endpoint hoist adds for this `WHERE` only.
+    let mut hoisted_endpoints = Vec::new();
     if let Some(w) = where_.as_mut() {
         if let Some(p) = plan.take() {
-            plan = Some(subquery_expr::hoist_bound_endpoints(w, p, ctx)?);
+            plan = Some(subquery_expr::hoist_bound_endpoints(
+                w,
+                p,
+                ctx,
+                &mut hoisted_endpoints,
+            )?);
         }
     }
     for part in patterns {
@@ -886,6 +893,9 @@ fn lower_match_body(
     if let Some(pred) = &where_ {
         check_expression_bindings(pred, ctx)?;
         plan = attach_where(plan, pred, ctx)?;
+    }
+    for name in hoisted_endpoints {
+        ctx.bindings.remove(&name);
     }
     Ok(plan)
 }

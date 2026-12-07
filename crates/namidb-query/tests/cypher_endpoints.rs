@@ -44,3 +44,28 @@ async fn start_and_end_nodes_of_a_relationship() {
     .await;
     assert_eq!(v, NULL);
 }
+
+/// The node a `WHERE` reads through `startNode(r)` of a relationship bound
+/// before the `MATCH` is looked up once per input row, in a column of its
+/// own that `WITH *` / `RETURN *` must not show.
+#[tokio::test]
+async fn a_hoisted_endpoint_is_not_a_visible_column() {
+    let writer = graph("endpoints_star").await;
+    let out = rows(
+        &writer,
+        "MATCH (:T {id: 1})-[r:R]->(:T {id: 2}) MATCH (x:T) WHERE x = startNode(r) \
+         WITH * RETURN *",
+    )
+    .await;
+    assert_eq!(out.len(), 1);
+    let mut columns: Vec<&str> = out[0].bindings.keys().map(String::as_str).collect();
+    columns.sort_unstable();
+    assert_eq!(columns, vec!["r", "x"]);
+    let v = value(
+        &writer,
+        "MATCH (:T {id: 1})-[r:R]->(:T {id: 2}) MATCH (x:T) WHERE x = startNode(r) \
+         RETURN x.id AS v",
+    )
+    .await;
+    assert_eq!(v, i(1));
+}

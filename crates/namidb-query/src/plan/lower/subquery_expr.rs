@@ -55,11 +55,14 @@ fn endpoint_call(expr: &Expression) -> Option<bool> {
 /// reads only variables bound before the `MATCH` onto `plan`, the `MATCH`'s
 /// input, so each is looked up once per input row instead of once per
 /// pattern match (IC14 compares the ends of a path relationship with the
-/// nodes of a pattern comprehension).
+/// nodes of a pattern comprehension). The hoisted columns are pushed to
+/// `introduced`: the caller takes them out of scope once the `WHERE` has
+/// read them, so `WITH *` / `RETURN *` do not see them.
 pub(super) fn hoist_bound_endpoints(
     where_: &mut Expression,
     mut plan: LogicalPlan,
     ctx: &mut LowerCtx,
+    introduced: &mut Vec<String>,
 ) -> Result<LogicalPlan, LowerError> {
     if endpoint_call(where_).is_some() {
         let ExpressionKind::FunctionCall { args, .. } = &where_.kind else {
@@ -70,8 +73,7 @@ pub(super) fn hoist_bound_endpoints(
                 .iter()
                 .all(|a| ctx.bindings.contains(a));
         if bound {
-            let mut introduced = Vec::new();
-            return hoist_subqueries(where_, plan, ctx, &mut introduced);
+            return hoist_subqueries(where_, plan, ctx, introduced);
         }
     }
     use ExpressionKind as K;
@@ -114,7 +116,7 @@ pub(super) fn hoist_bound_endpoints(
         _ => {}
     }
     for child in children {
-        plan = hoist_bound_endpoints(child, plan, ctx)?;
+        plan = hoist_bound_endpoints(child, plan, ctx, introduced)?;
     }
     Ok(plan)
 }
