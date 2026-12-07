@@ -349,7 +349,7 @@ fn operator_output_kind(plan: &LogicalPlan) -> crate::exec::memory::OutputKind {
 }
 
 /// 3.6 fpl: [`crate::exec::plan_routes::Route::AggregateAccounting`].
-fn aggregate_accounting_enabled() -> bool {
+pub(crate) fn aggregate_accounting_enabled() -> bool {
     crate::exec::plan_routes::enabled(crate::exec::plan_routes::Route::AggregateAccounting)
 }
 
@@ -964,6 +964,26 @@ fn execute_operator<'a>(
                         return Ok(rows);
                     }
                 }
+                // 3.7: a chain of expansions streams through its Filters
+                // and Projects into a bounded heap (single hops are left to
+                // the paged route below first).
+                if limit != u64::MAX {
+                    if let Some(rows) = super::stream_pipe::try_streamed_topn(
+                        input,
+                        keys,
+                        row_count_as_usize(skip),
+                        row_count_as_usize(limit),
+                        snapshot,
+                        params,
+                        outer,
+                        routing,
+                        true,
+                    )
+                    .await?
+                    {
+                        return Ok(rows);
+                    }
+                }
                 // 3.6 ftrav: a paged single hop hydrates only its page.
                 if let Some(rows) = super::rel_page::try_late_page(
                     input, keys, skip, limit, snapshot, params, outer, routing,
@@ -971,6 +991,25 @@ fn execute_operator<'a>(
                 .await?
                 {
                     return Ok(rows);
+                }
+                // 3.7: stream an expansion through its Filters into a bounded
+                // heap, binding the endpoints of the window only.
+                if limit != u64::MAX {
+                    if let Some(rows) = super::stream_pipe::try_streamed_topn(
+                        input,
+                        keys,
+                        row_count_as_usize(skip),
+                        row_count_as_usize(limit),
+                        snapshot,
+                        params,
+                        outer,
+                        routing,
+                        false,
+                    )
+                    .await?
+                    {
+                        return Ok(rows);
+                    }
                 }
                 let mut rows = if keys.is_empty() && limit != u64::MAX {
                     let cap = row_window_bound(skip, limit);
@@ -1401,6 +1440,18 @@ fn execute_operator<'a>(
                 {
                     Ok(rows)
                 } else if let Some(rows) = try_fused_expand_aggregate(
+                    input,
+                    group_by,
+                    aggregations,
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    Ok(rows)
+                } else if let Some(rows) = super::stream_pipe::try_streamed_aggregate(
                     input,
                     group_by,
                     aggregations,
@@ -15099,7 +15150,7 @@ pub(crate) async fn prepare_expand_targets(
 /// against the label-membership sidecar when there is a label, against the
 /// existence sidecar when there is not, and against the authoritative point
 /// reader whenever either declines.
-fn should_skip_target_materialize(
+pub(crate) fn should_skip_target_materialize(
     routing: &PlanRouting,
     target_alias: &str,
     path_binding: Option<&str>,
@@ -16559,7 +16610,7 @@ fn execute_aggregate_streaming(
 
 /// Whether every aggregation folds one row at a time (non-distinct `count`
 /// and `sum`), i.e. [`StreamFold`] can serve the aggregate.
-fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
+pub(crate) fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
     !aggregations.is_empty()
         && aggregations.iter().all(|(_, a)| {
             matches!(
@@ -16578,7 +16629,7 @@ fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
 /// Whether every aggregation has an exact streamed fold (3.6): `count`,
 /// `sum`, `avg`, `min`, `max` and `collect`, DISTINCT or not. Only with the
 /// row pipeline on; `stdev` and `percentile` keep the row-retaining path.
-fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
+pub(crate) fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
     crate::exec::pipeline::row_pipeline_enabled()
         && !aggregations.is_empty()
         && aggregations.iter().all(|(_, a)| {
@@ -16597,17 +16648,17 @@ fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
 /// The streamed grouping state of [`execute_aggregate_streaming`]: rows are
 /// folded one at a time by reference, so a caller can fold rows it never
 /// materialises (the fused UNWIND below).
-struct StreamFold<'a> {
+pub(crate) struct StreamFold<'a> {
     group_by: &'a [(Expression, String)],
     aggregations: &'a [(String, AggregateExpr)],
     params: &'a Params,
     groups: std::collections::BTreeMap<String, (Vec<RuntimeValue>, Vec<StreamAcc>)>,
-    meter: crate::exec::memory::GrowthMeter,
+    pub(crate) meter: crate::exec::memory::GrowthMeter,
     guard: crate::exec::limits::DeadlineProbe,
 }
 
 impl<'a> StreamFold<'a> {
-    fn new(
+    pub(crate) fn new(
         group_by: &'a [(Expression, String)],
         aggregations: &'a [(String, AggregateExpr)],
         params: &'a Params,
@@ -16622,7 +16673,7 @@ impl<'a> StreamFold<'a> {
         }
     }
 
-    fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
+    pub(crate) fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
         self.guard.tick()?;
         let params = self.params;
         let mut key_vals = Vec::with_capacity(self.group_by.len());
@@ -16663,7 +16714,7 @@ impl<'a> StreamFold<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<Row>, ExecError> {
+    pub(crate) fn finish(mut self) -> Result<Vec<Row>, ExecError> {
         if self.groups.is_empty() && self.group_by.is_empty() {
             let mut row = Row::new();
             for (alias, agg) in self.aggregations {
@@ -20176,6 +20227,12 @@ impl PlanRouting {
         Some(routing)
     }
 
+    /// Whether a later operator reads `alias`'s labels off the row (see
+    /// `row_label_aliases`).
+    pub(crate) fn reads_row_labels(&self, alias: &str) -> bool {
+        self.row_label_aliases.contains(alias)
+    }
+
     /// The bindings the UNWIND node `plan` must keep (see `unwind_keep`).
     fn unwind_keep(&self, plan: &LogicalPlan) -> Option<&BTreeSet<String>> {
         if self.unwind_keep.is_empty() {
@@ -20208,7 +20265,11 @@ impl PlanRouting {
         self.transactional_property_reads
     }
 
-    fn edge_read_mode(&self, rel_alias: Option<&str>, path_binding: Option<&str>) -> EdgeReadMode {
+    pub(crate) fn edge_read_mode(
+        &self,
+        rel_alias: Option<&str>,
+        path_binding: Option<&str>,
+    ) -> EdgeReadMode {
         // A path value owns its relationship values. Even when the explicit
         // relationship alias is not returned, `RETURN p` must observe the
         // persisted property maps rather than a slim CSR projection.

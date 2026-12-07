@@ -16,6 +16,7 @@ pub mod factor;
 pub mod fusion;
 pub mod graph_routes;
 pub mod late_topn;
+pub mod stream_pipe;
 pub mod leapfrog;
 pub mod limits;
 pub mod math_fns;
