@@ -211,6 +211,21 @@ pub(crate) struct KeyColumnBuilder {
     spilled: u64,
 }
 
+impl KeyColumnBuilder {
+    /// Bytes this builder holds in memory: its window buffers (kept at their
+    /// high-water capacity), compressed frames not yet spilled and the block
+    /// list.
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.present.capacity() * 8
+            + self.non_null.capacity() * 8
+            + self.fixed.capacity() * 8
+            + self.str_lens.capacity() * 4
+            + self.str_bytes.capacity()
+            + self.frames.capacity()
+            + self.blocks.capacity() * std::mem::size_of::<BlockEntry>()
+    }
+}
+
 /// Compressed bytes a column keeps in memory before spilling them.
 const FRAME_SPILL_BYTES: usize = 4 * 1024 * 1024;
 
@@ -515,6 +530,21 @@ pub struct KeyColumnMeta {
     pub blocks: Vec<KeyBlockMeta>,
 }
 
+impl KeyColumnMeta {
+    /// Heap and inline bytes this directory entry holds while its reader is
+    /// open (counted in the reader's resident metadata).
+    pub fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            // The `Arc` counters and the reader's pointer to it.
+            .saturating_add(3 * std::mem::size_of::<usize>())
+            .saturating_add(
+                self.blocks
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<KeyBlockMeta>()),
+            )
+    }
+}
+
 /// Directory entry of one block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyBlockMeta {
@@ -722,8 +752,10 @@ impl KeyColumn {
             }
             let words = |range: std::ops::Range<usize>| -> Box<[u64]> {
                 raw[range]
-                    .chunks_exact(8)
-                    .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|chunk| u64::from_le_bytes(*chunk))
                     .collect()
             };
             let present = words(0..BITMAP_BYTES);
@@ -756,8 +788,10 @@ impl KeyColumn {
             let tail = &raw[2 * BITMAP_BYTES..];
             let values = if meta.kind.numeric() {
                 let fixed: Box<[u64]> = tail
-                    .chunks_exact(8)
-                    .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|chunk| u64::from_le_bytes(*chunk))
                     .collect();
                 if let Some((min, max)) = block.min_max {
                     let mut seen: Option<(u64, u64)> = None;
@@ -793,8 +827,8 @@ impl KeyColumn {
                 let lens_len = 4 * non_null_count as usize;
                 let mut ends = Vec::with_capacity(non_null_count as usize);
                 let mut end = 0u32;
-                for chunk in tail[..lens_len].chunks_exact(4) {
-                    let len = u32::from_le_bytes(chunk.try_into().unwrap());
+                for chunk in tail[..lens_len].as_chunks::<4>().0 {
+                    let len = u32::from_le_bytes(*chunk);
                     if len as usize > KEY_COLUMN_MAX_STR_BYTES {
                         return Err(corrupted("key-column string too long"));
                     }
@@ -1037,7 +1071,7 @@ mod object_tests {
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use uuid::Uuid;
 
-    use super::KeyCell;
+    use super::{KeyCell, FRAME_SPILL_BYTES, KEY_COLUMN_BLOCK_ROWS};
     use crate::range_cache::PinnedObjectRangeSource;
     use crate::sst::nodes::property_pages::{
         NodePropertyPageBuilder, NodePropertyPageConfig, NodePropertyPageReader, PropertyCell,
@@ -1151,6 +1185,16 @@ mod object_tests {
                 .unwrap();
         }
         let upload = builder.finish().unwrap();
+        // One builder at a time, bounded by a window of values plus the
+        // frames below the spill threshold (strings: up to 68 bytes a row).
+        let peak = upload.stats().peak_key_column_memory_bytes;
+        assert!(
+            peak <= FRAME_SPILL_BYTES * 2 + KEY_COLUMN_BLOCK_ROWS as usize * 96,
+            "key-column builder held {peak} bytes"
+        );
+        if !key_columns {
+            assert_eq!(peak, 0);
+        }
         assert_eq!(
             upload.format_version(),
             if key_columns {

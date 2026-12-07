@@ -311,7 +311,7 @@ enum Key {
     Spans(String, Uuid, String),
     Page(String, Uuid, String, u32),
     /// 3.7 key column of one property of one SST (`.npp` format 2).
-    KeyColumn(String, Uuid, String),
+    Column(String, Uuid, String),
 }
 
 #[derive(Debug, Clone)]
@@ -960,7 +960,7 @@ impl<'a> Snapshot<'a> {
             return None;
         }
         let meta = reader.key_column_meta(property)?;
-        let key = Key::KeyColumn(self.sst_cache_path(desc), desc.id, property.to_string());
+        let key = Key::Column(self.sst_cache_path(desc), desc.id, property.to_string());
         if let Some(Entry::KeyColumn(column)) = cache_get(&key) {
             return Some(KeyColumnSource::Cached(column));
         }
@@ -986,7 +986,7 @@ impl<'a> Snapshot<'a> {
         desc: &SstDescriptor,
         property: &str,
     ) -> Result<Option<Arc<KeyColumn>>> {
-        let key = Key::KeyColumn(self.sst_cache_path(desc), desc.id, property.to_string());
+        let key = Key::Column(self.sst_cache_path(desc), desc.id, property.to_string());
         if let Some(Entry::KeyColumn(column)) = cache_get(&key) {
             return Ok(Some(column));
         }

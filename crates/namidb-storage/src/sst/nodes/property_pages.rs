@@ -1414,6 +1414,10 @@ pub struct NodePropertyBuildStats {
     pub value_spool_bytes: u64,
     pub peak_sort_memory_bytes: usize,
     pub peak_page_memory_bytes: usize,
+    /// Largest in-memory footprint of one key-column builder (one window of
+    /// values and bitmaps plus compressed frames below the spill threshold);
+    /// properties are built one at a time.
+    pub peak_key_column_memory_bytes: usize,
     pub size_bytes: u64,
 }
 
@@ -1583,6 +1587,7 @@ impl NodePropertyPageBuilder {
         };
         let mut keycol_blocks = DiskSpool::default();
         let mut keycols = super::key_columns::KeyColumnSectionWriter::default();
+        let mut peak_key_column_memory_bytes = 0usize;
 
         while let Some(cell) = cells.next_cell()? {
             let changed = current
@@ -1590,6 +1595,10 @@ impl NodePropertyPageBuilder {
                 .is_some_and(|property| property.name.as_bytes() != cell.property);
             if changed {
                 let mut finished = current.take().expect("property exists when changed");
+                if let Some(key) = finished.key.as_ref() {
+                    peak_key_column_memory_bytes =
+                        peak_key_column_memory_bytes.max(key.buffered_bytes());
+                }
                 if let Some(Some(column)) =
                     finished.key.take().map(|key| key.finish()).transpose()?
                 {
@@ -1643,6 +1652,10 @@ impl NodePropertyPageBuilder {
             )?;
         }
         if let Some(mut finished) = current {
+            if let Some(key) = finished.key.as_ref() {
+                peak_key_column_memory_bytes =
+                    peak_key_column_memory_bytes.max(key.buffered_bytes());
+            }
             if let Some(Some(column)) = finished.key.take().map(|key| key.finish()).transpose()? {
                 keycols.add(column, &mut keycol_blocks)?;
             }
@@ -1772,6 +1785,7 @@ impl NodePropertyPageBuilder {
             value_spool_bytes,
             peak_sort_memory_bytes,
             peak_page_memory_bytes,
+            peak_key_column_memory_bytes,
             size_bytes: object_len,
         };
         Ok(NodePropertyPageUpload {
@@ -2196,17 +2210,24 @@ impl NodePropertyPageReader {
     }
 
     pub fn resident_metadata_bytes(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(
-            self.catalog
-                .iter()
-                .map(|entry| {
-                    entry
-                        .name
-                        .capacity()
-                        .saturating_add(std::mem::size_of::<CatalogEntry>())
-                })
-                .sum::<usize>(),
-        )
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.catalog
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .name
+                            .capacity()
+                            .saturating_add(std::mem::size_of::<CatalogEntry>())
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                self.key_columns
+                    .iter()
+                    .map(|meta| meta.resident_bytes())
+                    .sum::<usize>(),
+            )
     }
 
     /// Cumulative logical range-I/O issued by this reader. Exposed for
