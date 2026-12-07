@@ -207,6 +207,7 @@ pub use range_cache::{
     DEFAULT_RAM_PAGE_CACHE_MAX_BYTES, DEFAULT_RANGE_CACHE_MAX_ENTRY_BYTES,
     DEFAULT_RANGE_CACHE_PAGE_BYTES,
 };
+pub use read::edge_batch_enabled;
 pub use read::EqualitySidecarProbeStats;
 #[cfg(feature = "vector-index")]
 pub use read::VectorFilterSearch;

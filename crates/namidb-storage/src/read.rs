@@ -93,7 +93,7 @@ use crate::search_lsm::{
 use crate::sst::bloom::BloomFilter;
 use crate::sst::edges::format::OVERFLOW_JSON_NAME;
 use crate::sst::edges::paged_reader::PagedEdgeReader;
-use crate::sst::edges::reader::EdgeSstReader;
+use crate::sst::edges::reader::{EdgeLookup, EdgeSstReader};
 use crate::sst::edges::EdgeDirection;
 use crate::sst::nodes::property_pages::{
     NodePropertyPageConfig, NodePropertyPageReader, NodePropertyProjection, PropertyCell,
@@ -181,6 +181,24 @@ struct AdjacencyMemo {
 /// Paged lookups between two re-probes of the shared cache by a snapshot
 /// whose memo says no CSR is resident (a background build may have landed).
 const ADJACENCY_REPROBE_EVERY: u32 = 1024;
+
+/// Edge SSTs one batched adjacency read probes at once.
+const EDGE_BATCH_SST_READS: usize = 4;
+
+/// Whether adjacency reads of many keys go through the batched paged
+/// lookup ([`Snapshot::batch_sorted_partners_via_sst`]). On by default;
+/// `NAMIDB_EDGE_BATCH=0` (read once per process) reads key by key.
+pub fn edge_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_EDGE_BATCH")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "no" | "off")
+        )
+    })
+}
 
 /// Small byte- and count-bounded cache owned by one immutable query snapshot.
 ///
@@ -10393,6 +10411,21 @@ impl<'mt> Snapshot<'mt> {
         direction: EdgeDirection,
         wait: bool,
     ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        self.resolve_adjacency_counted(cache, edge_type, direction, wait, 1)
+            .await
+    }
+
+    /// [`Self::resolve_adjacency`] on behalf of `lookups` key lookups (a
+    /// batched read counts every key it serves toward the build demand).
+    async fn resolve_adjacency_counted(
+        &self,
+        cache: &Arc<AdjacencyCache>,
+        edge_type: &str,
+        direction: EdgeDirection,
+        wait: bool,
+        lookups: u32,
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        let lookups = lookups.max(1);
         let mut reprobe = false;
         {
             let mut memo = self.adjacency_memo.lock().unwrap();
@@ -10404,13 +10437,15 @@ impl<'mt> Snapshot<'mt> {
                     return Ok(Some(adj.clone()));
                 }
                 if !wait {
-                    entry.paged_lookups = entry.paged_lookups.saturating_add(1);
+                    let before = entry.paged_lookups;
+                    entry.paged_lookups = entry.paged_lookups.saturating_add(lookups);
                     let request =
                         !entry.requested && entry.paged_lookups >= ADJACENCY_BUILD_DEMAND_LOOKUPS;
                     if request {
                         entry.requested = true;
                     }
-                    reprobe = entry.paged_lookups % ADJACENCY_REPROBE_EVERY == 0;
+                    reprobe = before / ADJACENCY_REPROBE_EVERY
+                        != entry.paged_lookups / ADJACENCY_REPROBE_EVERY;
                     drop(memo);
                     if request {
                         let key = self.adjacency_key(edge_type, direction);
@@ -10457,7 +10492,7 @@ impl<'mt> Snapshot<'mt> {
                 edge_type: edge_type.to_string(),
                 direction,
                 adjacency: adjacency.clone(),
-                paged_lookups: u32::from(adjacency.is_none()),
+                paged_lookups: if adjacency.is_none() { lookups } else { 0 },
                 requested: false,
             }),
         }
@@ -10616,6 +10651,213 @@ impl<'mt> Snapshot<'mt> {
             })
             .collect();
         Ok(EdgeListView { edges })
+    }
+
+    /// [`Self::edge_lookup_topology`] of every key in `keys`, in the same
+    /// order and with the same results. A resident CSR answers each key; the
+    /// paged route reads every key through one
+    /// [`Self::batch_sorted_partners_via_sst`] (each edge SST page read once
+    /// for the batch instead of once per key). Types with parallel rows, and
+    /// `NAMIDB_EDGE_BATCH=0`, read key by key.
+    pub async fn batch_edge_lookup_topology(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<Vec<EdgeListView>> {
+        namidb_core::profile_scope!("Snapshot::batch_edge_lookup_topology");
+        if keys.len() < 2 || !edge_batch_enabled() || self.edge_type_has_parallel_rows(edge_type) {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(
+                    self.edge_lookup_topology(edge_type, *key, direction)
+                        .await?,
+                );
+            }
+            return Ok(out);
+        }
+        let csr = match (adjacency_mode(), self.adjacency_cache.as_ref()) {
+            (AdjacencyMode::Off, _) | (_, None) => None,
+            (mode, Some(cache)) => {
+                self.resolve_adjacency_counted(
+                    cache,
+                    edge_type,
+                    direction,
+                    mode == AdjacencyMode::Forced,
+                    u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                )
+                .await?
+            }
+        };
+        if let Some(adj) = csr {
+            return keys
+                .iter()
+                .map(|key| self.edge_lookup_via_csr_rows(&adj, edge_type, *key, direction))
+                .collect();
+        }
+        let partners = self
+            .batch_sorted_partners_via_sst(edge_type, keys, direction)
+            .await?;
+        Ok(keys
+            .iter()
+            .zip(partners)
+            .map(|(key, partners)| EdgeListView {
+                edges: partners
+                    .into_iter()
+                    .map(|partner| {
+                        let (src, dst) = match direction {
+                            EdgeDirection::Forward => (*key, partner),
+                            EdgeDirection::Inverse => (partner, *key),
+                        };
+                        EdgeView {
+                            edge_type: edge_type.to_string(),
+                            src,
+                            dst,
+                            properties: BTreeMap::new(),
+                            lsn: 0,
+                            ordinal: 0,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// [`Self::sorted_partners_via_sst`] of every key in `keys`, in the same
+    /// order and with the same results: the memtable and staged overlay
+    /// first, then each key's candidate SSTs in the per-key order, highest
+    /// LSN winning and the first source winning a tie. The keys each SST
+    /// admits are looked up together, in key order, by
+    /// [`PagedEdgeReader::lookup_many`].
+    pub async fn batch_sorted_partners_via_sst(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<Vec<Vec<NodeId>>> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        namidb_core::profile_scope!("Snapshot::batch_sorted_partners_via_sst");
+        let want_kind = match direction {
+            EdgeDirection::Forward => SstKind::EdgesFwd,
+            EdgeDirection::Inverse => SstKind::EdgesInv,
+        };
+        // Partner bytes -> (lsn, is_upsert), per key; memtable first.
+        let mut latest: Vec<BTreeMap<[u8; 16], (u64, bool)>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let key_bytes = *key.as_bytes();
+            let mut map: BTreeMap<[u8; 16], (u64, bool)> = BTreeMap::new();
+            for (mk, entry) in self.edge_mem_entries_for_key(edge_type, *key, direction) {
+                let MemKey::Edge {
+                    edge_type: et,
+                    src: s,
+                    dst: d,
+                } = mk
+                else {
+                    continue;
+                };
+                if et != edge_type {
+                    continue;
+                }
+                let (my_key_id, partner_id) = match direction {
+                    EdgeDirection::Forward => (*s.as_bytes(), *d.as_bytes()),
+                    EdgeDirection::Inverse => (*d.as_bytes(), *s.as_bytes()),
+                };
+                if my_key_id != key_bytes {
+                    continue;
+                }
+                let is_upsert = matches!(entry.op, MemOp::Upsert(_));
+                match map.get(&partner_id) {
+                    Some((existing_lsn, _)) if *existing_lsn >= entry.lsn => {}
+                    _ => {
+                        map.insert(partner_id, (entry.lsn, is_upsert));
+                    }
+                }
+            }
+            latest.push(map);
+        }
+
+        // Each key's candidate SSTs (per-key visiting order), and the keys
+        // every SST's bloom filter admits.
+        let candidates: Vec<Vec<usize>> = keys
+            .iter()
+            .map(|key| {
+                self.manifest.index.lookup_candidates(
+                    &self.manifest.manifest.ssts,
+                    want_kind,
+                    edge_type,
+                    key.as_bytes(),
+                )
+            })
+            .collect();
+        let mut admitted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (key_index, ssts) in candidates.iter().enumerate() {
+            for idx in ssts {
+                admitted.entry(*idx).or_default().push(key_index);
+            }
+        }
+        let mut probes: Vec<(usize, Vec<usize>)> = Vec::with_capacity(admitted.len());
+        for (idx, mut key_indices) in admitted {
+            let desc = &self.manifest.manifest.ssts[idx];
+            if let Some(filter) = self.bloom_filter(desc).await? {
+                key_indices.retain(|key_index| filter.contains(keys[*key_index].as_bytes()));
+            }
+            if key_indices.is_empty() {
+                continue;
+            }
+            // Key order shares the most edge SST pages.
+            key_indices.sort_by_key(|key_index| *keys[*key_index].as_bytes());
+            probes.push((idx, key_indices));
+        }
+        let looked_up: Vec<(usize, Vec<usize>, Vec<Option<EdgeLookup>>)> = stream::iter(probes)
+            .map(|(idx, key_indices)| async move {
+                let desc = &self.manifest.manifest.ssts[idx];
+                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
+                let reader = self.fetch_paged_edge_reader(&absolute).await?;
+                let wanted: Vec<[u8; 16]> = key_indices
+                    .iter()
+                    .map(|key_index| *keys[*key_index].as_bytes())
+                    .collect();
+                let lookups = reader.lookup_many(&wanted).await?;
+                Ok::<_, Error>((idx, key_indices, lookups))
+            })
+            .buffered(EDGE_BATCH_SST_READS)
+            .try_collect()
+            .await?;
+        let mut found: HashMap<(usize, usize), EdgeLookup> = HashMap::new();
+        for (idx, key_indices, lookups) in looked_up {
+            for (key_index, lookup) in key_indices.into_iter().zip(lookups) {
+                if let Some(lookup) = lookup {
+                    found.insert((idx, key_index), lookup);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(keys.len());
+        for (key_index, (ssts, mut map)) in candidates.iter().zip(latest).enumerate() {
+            for idx in ssts {
+                let Some(lookup) = found.remove(&(*idx, key_index)) else {
+                    continue;
+                };
+                for i in 0..lookup.partners.len() {
+                    let partner_id = lookup.partners[i];
+                    let lsn = lookup.lsns[i];
+                    let is_upsert = !lookup.tombstones[i];
+                    match map.get(&partner_id) {
+                        Some((existing_lsn, _)) if *existing_lsn >= lsn => {}
+                        _ => {
+                            map.insert(partner_id, (lsn, is_upsert));
+                        }
+                    }
+                }
+            }
+            out.push(
+                map.into_iter()
+                    .filter(|(_, (_lsn, is_upsert))| *is_upsert)
+                    .map(|(partner_bytes, _)| NodeId::from_uuid(Uuid::from_bytes(partner_bytes)))
+                    .collect(),
+            );
+        }
+        Ok(out)
     }
 
     async fn edge_lookup_via_sst(

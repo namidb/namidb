@@ -104,6 +104,42 @@ async fn check_snapshot(snap: &Snapshot<'_>, model: &Model, nodes: &[NodeId], st
             }
         }
     }
+    // The batched reads answer every key exactly like the per-key reads,
+    // in any key order and with repeated keys.
+    let mut batch_keys: Vec<NodeId> = nodes.iter().rev().copied().collect();
+    batch_keys.extend(nodes.iter().step_by(3).copied());
+    for et in EDGE_TYPES {
+        for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
+            let partners = snap
+                .batch_sorted_partners_via_sst(et, &batch_keys, direction)
+                .await
+                .unwrap();
+            let views = snap
+                .batch_edge_lookup_topology(et, &batch_keys, direction)
+                .await
+                .unwrap();
+            assert_eq!(partners.len(), batch_keys.len());
+            assert_eq!(views.len(), batch_keys.len());
+            for ((key, partners), view) in batch_keys.iter().zip(partners).zip(views) {
+                let one = snap
+                    .sorted_partners_via_sst(et, *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    partners, one,
+                    "batched paged route, step {step} {et} {direction:?}"
+                );
+                let one = snap
+                    .edge_lookup_topology(et, *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    view.edges, one.edges,
+                    "batched topology route, step {step} {et} {direction:?}"
+                );
+            }
+        }
+    }
     // The full-view API keeps its property maps on the default route: it
     // must agree with the paged route view for view.
     for et in EDGE_TYPES {
