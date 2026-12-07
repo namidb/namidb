@@ -291,3 +291,48 @@ async fn known_answers_on_the_ring() {
     );
     assert!(!scans_alias(&plan, "x"), "{}", explain(&plan));
 }
+
+/// A filter on the chain's first node that pushdown folded into its scan
+/// (`(x:P {k: ...})`, a range, an IN list of literals, IS NOT NULL) no
+/// longer keeps the written plan: the walk from the bound end applies it as
+/// a filter. Rows equal the left-to-right plan's; with
+/// NAMIDB_ANCHOR_SCAN_PREDICATES off the scan stays.
+#[tokio::test]
+async fn a_filtered_first_node_still_walks_from_the_bound_end() {
+    use namidb_query::optimize::bound_chain::set_scan_predicates_for_tests;
+    let writer = corpus("bound-chain-filtered").await;
+    let cases = [
+        "MATCH (a:P {k: 3}) WITH a MATCH (x:P)-[:R]-(y:P)-[:R]-(a) WHERE x.k < 50 RETURN x.k, y.k",
+        "MATCH (a:P {k: 3}) WITH a MATCH (x:P)-[:R]->(y:P)-[:R]->(a) \
+         WHERE x.k IS NOT NULL AND x.k >= 1 RETURN x.k, y.k",
+        "MATCH (a:P {k: 8}) WITH a MATCH (x:P)-[:R]-(y:P)-[:R]-(a) \
+         WHERE x.k IN [1, 2, 7, 14, 15, 9, 0, 58, 3] RETURN x.k, y.k",
+        "MATCH (a:P {k: 5}) WITH a MATCH (m:M)-[:S]->(y:P)-[:R]-(a) WHERE m.k > 20 \
+         RETURN m.k, y.k",
+        "MATCH (a:P {k: 3})-[:R]-(f:P) WITH collect(f) AS fs \
+         MATCH (x:P)-[:R]->(z) WHERE z IN fs AND x.k <= 40 RETURN x.k, z.k",
+        "MATCH (a:P) WHERE a.k < 10 MATCH (a)-[:R]->(f:P) WITH collect(f) AS fs \
+         MATCH (m:M)-[:S]->(z:P) WHERE z IN fs AND m.k <> 3 AND m.k > 0 RETURN m.k, z.k",
+    ];
+    for query in cases {
+        let (want, _) = rows(&writer, query, &[Route::AnchorSelectivity]).await;
+        let (got, plan) = rows(&writer, query, &[]).await;
+        assert_eq!(got, want, "{query}\n{}", explain(&plan));
+        assert!(!want.is_empty(), "{query}");
+        let first = if query.contains("(m:M)") { "m" } else { "x" };
+        assert!(
+            !scans_alias(&plan, first),
+            "{query} still scans `{first}`:\n{}",
+            explain(&plan)
+        );
+        set_scan_predicates_for_tests(Some(false));
+        let (off, off_plan) = rows(&writer, query, &[]).await;
+        set_scan_predicates_for_tests(None);
+        assert_eq!(off, want, "{query}");
+        assert!(
+            scans_alias(&off_plan, first),
+            "{query}\n{}",
+            explain(&off_plan)
+        );
+    }
+}

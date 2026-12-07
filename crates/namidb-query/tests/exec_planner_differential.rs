@@ -737,3 +737,30 @@ async fn all_shortest_paths_match_path_state_search() {
         "the meet-in-the-middle search never ran"
     );
 }
+
+/// Chains toward a bound node, and back from a collected list, whose first
+/// node carries a filter pushdown folds into its scan (literal equality,
+/// range, IN list, IS NOT NULL) return the naive rows.
+#[tokio::test]
+async fn chains_from_a_filtered_first_node_match_naive() {
+    let cases: &[&str] = &[
+        "MATCH (d) WHERE elementId(d) = $hub WITH d \
+         MATCH (x:A {k: 1})-[:R]-(y)-[:S]-(d) RETURN x.name AS x, y.name AS y",
+        "MATCH (d) WHERE elementId(d) = $hub WITH d \
+         MATCH (x:B)-[:R]->(y:A)-[:R]->(d) WHERE x.k >= 2 AND x.name IN ['ley', 'acción'] \
+         RETURN x.k AS xk, y.k AS yk",
+        "MATCH (d) WHERE elementId(d) = $hub WITH d \
+         MATCH (x)-[:T]-(y)-[:R]->(d) WHERE x.name IS NOT NULL AND x.k < 3 \
+         RETURN x.name AS x, y.k AS yk",
+        "MATCH (d) WHERE elementId(d) = $hub MATCH (d)-[:T]-(f) WITH collect(f) AS fs \
+         MATCH (x:C)-[:S]->(z) WHERE z IN fs AND x.k < 3 RETURN x.name AS x, z.name AS z",
+    ];
+    for seed in 0..SEEDS {
+        let g = graph(seed).await;
+        let mut params = Params::new();
+        params.insert("hub".into(), RuntimeValue::String(g.hub.to_string()));
+        for q in cases {
+            check(&g, seed, q, &params, Order::Any).await;
+        }
+    }
+}

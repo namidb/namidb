@@ -28,8 +28,11 @@
 //! Taken only when statistics price the walk from the bound end (per bound
 //! row) no higher than the walk from the scan. Out of scope: OPTIONAL,
 //! variable-length, shortest-path and path-bound hops, a back-reference
-//! anywhere but on the last hop, a scan with storage-level predicates, and
-//! an unnamed hop whose uniqueness partner would come after it.
+//! anywhere but on the last hop, and an unnamed hop whose uniqueness partner
+//! would come after it. A first node whose filter pushdown folded into its
+//! scan (`(p:Person {gender: 'x'})`) keeps that filter as the exact
+//! expression it was folded from, on top of the walk
+//! (`NAMIDB_ANCHOR_SCAN_PREDICATES=0` keeps the written plan for it).
 //! `NAMIDB_ANCHOR_SELECTIVITY=0` turns the pass off.
 
 use std::collections::BTreeSet;
@@ -144,11 +147,16 @@ fn walk_cost<'h>(
 }
 
 /// The scanned side of the cross product: a bare `NodeScan` of `root`, or a
-/// filter on that alias alone over one.
+/// filter on that alias alone over one. Returns the scan's label, the
+/// filter the walk from the bound end must apply to `root` (the written
+/// filter and, as exact expressions, the storage predicates pushdown folded
+/// into the scan), and the fraction of the label those storage predicates
+/// keep.
 fn scan_side<'p>(
     side: &'p LogicalPlan,
     root: &str,
-) -> Option<(&'p Option<String>, Option<&'p Expression>)> {
+    catalog: &StatsCatalog,
+) -> Option<(&'p Option<String>, Option<Expression>, f64)> {
     let (scan, filter) = match side {
         LogicalPlan::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
         other => (other, None),
@@ -162,13 +170,130 @@ fn scan_side<'p>(
     else {
         return None;
     };
-    if alias != root || !predicates.is_empty() {
+    if alias != root {
         return None;
     }
     if filter.is_some_and(|f| super::expression_aliases(f).iter().any(|a| a != root)) {
         return None;
     }
-    Some((label, filter))
+    if predicates.is_empty() {
+        return Some((label, filter.cloned(), 1.0));
+    }
+    if !scan_predicates_enabled() {
+        return None;
+    }
+    let span = filter
+        .map(|f| f.span)
+        .unwrap_or_else(|| crate::parser::SourceSpan::point(0));
+    let mut terms = predicates
+        .iter()
+        .map(|p| scan_predicate_expression(p, root, span))
+        .collect::<Option<Vec<Expression>>>()?;
+    terms.extend(filter.cloned());
+    let scanned = match label {
+        Some(label) => catalog.label(label).map(|stats| stats.node_count as f64)?,
+        None => catalog.total_nodes() as f64,
+    };
+    let kept = crate::cost::estimate(scan, catalog).rows;
+    let fraction = if scanned > 0.0 {
+        (kept / scanned).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Some((label, and_chain(terms), fraction))
+}
+
+thread_local! {
+    static SCAN_PREDICATES_TEST_SWITCH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override `NAMIDB_ANCHOR_SCAN_PREDICATES` on the CURRENT thread (`None`
+/// restores the process setting). For tests.
+pub fn set_scan_predicates_for_tests(on: Option<bool>) {
+    SCAN_PREDICATES_TEST_SWITCH.with(|cell| cell.set(on));
+}
+
+/// Whether a scanned first node with storage predicates may still start the
+/// walk from the bound end (`NAMIDB_ANCHOR_SCAN_PREDICATES`, on by default).
+fn scan_predicates_enabled() -> bool {
+    static PROCESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    SCAN_PREDICATES_TEST_SWITCH
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| {
+            *PROCESS.get_or_init(|| {
+                std::env::var("NAMIDB_ANCHOR_SCAN_PREDICATES")
+                    .map(|raw| {
+                        !matches!(
+                            raw.trim().to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        )
+                    })
+                    .unwrap_or(true)
+            })
+        })
+}
+
+/// The expression a storage predicate was folded from
+/// ([`super::parquet_pushdown::try_into_scan_predicate`] takes
+/// `alias.column <op> literal`, `IS [NOT] NULL` and `IN [literals]` with
+/// integer, float, string and boolean literals), so the filter reads the
+/// same rows the scan kept. `None` for any value that fold never produces.
+fn scan_predicate_expression(
+    predicate: &namidb_storage::sst::predicates::ScanPredicate,
+    alias: &str,
+    span: crate::parser::SourceSpan,
+) -> Option<Expression> {
+    use crate::parser::ast::{BinaryOp, ExpressionKind, Identifier, Literal, PropertyAccess};
+    use namidb_storage::sst::predicates::ScanPredicate as P;
+    use namidb_storage::sst::stats::StatScalar as S;
+    let expression = |kind| Expression { kind, span };
+    let property = |column: &str| {
+        expression(ExpressionKind::Property(Box::new(PropertyAccess {
+            target: expression(ExpressionKind::Variable(Identifier::new(
+                alias.to_string(),
+                span,
+            ))),
+            key: Identifier::new(column.to_string(), span),
+            span,
+        })))
+    };
+    let literal = |value: &S| -> Option<Expression> {
+        let literal = match value {
+            S::Int64(n) => Literal::Integer(*n),
+            S::Float64(f) => Literal::Float(*f),
+            S::Utf8(text) => Literal::String(text.clone()),
+            S::Bool(b) => Literal::Boolean(*b),
+            _ => return None,
+        };
+        Some(expression(ExpressionKind::Literal(literal)))
+    };
+    let compare = |op, column: &str, value: &S| -> Option<Expression> {
+        Some(expression(ExpressionKind::Binary {
+            op,
+            left: Box::new(property(column)),
+            right: Box::new(literal(value)?),
+        }))
+    };
+    match predicate {
+        P::Eq { column, value } => compare(BinaryOp::Eq, column, value),
+        P::Lt { column, value } => compare(BinaryOp::Lt, column, value),
+        P::LtEq { column, value } => compare(BinaryOp::Le, column, value),
+        P::Gt { column, value } => compare(BinaryOp::Gt, column, value),
+        P::GtEq { column, value } => compare(BinaryOp::Ge, column, value),
+        P::IsNull { column } | P::IsNotNull { column } => {
+            Some(expression(ExpressionKind::IsNull {
+                expr: Box::new(property(column)),
+                negated: matches!(predicate, P::IsNotNull { .. }),
+            }))
+        }
+        P::In { column, values } => Some(expression(ExpressionKind::In {
+            item: Box::new(property(column)),
+            list: Box::new(expression(ExpressionKind::List(
+                values.iter().map(literal).collect::<Option<Vec<_>>>()?,
+            ))),
+        })),
+    }
 }
 
 fn start_chain_from_bound_end(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<LogicalPlan> {
@@ -206,7 +331,10 @@ fn start_chain_from_bound_end(plan: &LogicalPlan, catalog: &StatsCatalog) -> Opt
     let root = hops[0].source;
     let closing = &hops[hops.len() - 1];
     let bound_alias = closing.target_alias;
-    let (bound, (scan_label, scan_filter)) = match (scan_side(right, root), scan_side(left, root)) {
+    let (bound, (scan_label, scan_filter, scan_kept)) = match (
+        scan_side(right, root, catalog),
+        scan_side(left, root, catalog),
+    ) {
         (Some(scan), _) => (left, scan),
         (None, Some(scan)) => (right, scan),
         (None, None) => return None,
@@ -260,11 +388,14 @@ fn start_chain_from_bound_end(plan: &LogicalPlan, catalog: &StatsCatalog) -> Opt
             total => total as f64,
         },
     };
-    let forward = walk_cost(
-        catalog,
-        scan_rows,
-        hops.iter().map(|h| (h.edge_type.as_deref(), h.direction)),
-    )?;
+    // The scan reads the whole label; the walk from it starts on the rows
+    // its storage predicates keep.
+    let forward = scan_rows * (1.0 - scan_kept)
+        + walk_cost(
+            catalog,
+            scan_rows * scan_kept,
+            hops.iter().map(|h| (h.edge_type.as_deref(), h.direction)),
+        )?;
     let reversed = walk_cost(
         catalog,
         1.0,
@@ -463,12 +594,14 @@ fn start_chain_from_in_list(plan: &LogicalPlan, catalog: &StatsCatalog) -> Optio
     // Every walk now ends on an element of the list, so `end IN list` holds
     // on every row: dropped (it re-read the whole list per row).
     terms.remove(position);
-    let (bound, (scan_label, scan_filter)) =
-        match (scan_side(chain.right, root), scan_side(chain.left, root)) {
-            (Some(scan), _) => (chain.left, scan),
-            (None, Some(scan)) => (chain.right, scan),
-            (None, None) => return None,
-        };
+    let (bound, (scan_label, scan_filter, scan_kept)) = match (
+        scan_side(chain.right, root, catalog),
+        scan_side(chain.left, root, catalog),
+    ) {
+        (Some(scan), _) => (chain.left, scan),
+        (None, Some(scan)) => (chain.right, scan),
+        (None, None) => return None,
+    };
     let produced = super::produced_aliases(bound);
     if !produced.contains(&list_name) || produced.contains(root) {
         return None;
@@ -509,11 +642,14 @@ fn start_chain_from_in_list(plan: &LogicalPlan, catalog: &StatsCatalog) -> Optio
             total => total as f64,
         },
     };
-    let forward = walk_cost(
-        catalog,
-        scan_rows,
-        hops.iter().map(|h| (h.edge_type.as_deref(), h.direction)),
-    )?;
+    // The scan reads the whole label; the walk from it starts on the rows
+    // its storage predicates keep.
+    let forward = scan_rows * (1.0 - scan_kept)
+        + walk_cost(
+            catalog,
+            scan_rows * scan_kept,
+            hops.iter().map(|h| (h.edge_type.as_deref(), h.direction)),
+        )?;
     let reversed = walk_cost(
         catalog,
         list_len,
@@ -639,6 +775,7 @@ fn start_chain_from_in_list(plan: &LogicalPlan, catalog: &StatsCatalog) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use super::set_scan_predicates_for_tests;
     use crate::cost::{EdgeTypeStats, LabelStats, StatsCatalog};
     use crate::plan::explain;
 
@@ -760,8 +897,6 @@ mod tests {
             "MATCH (a:Person {id: $x}) OPTIONAL MATCH (p:Person)-[:KNOWS]-(q:Person)-[:KNOWS]-(a) RETURN p",
             // Variable length.
             "MATCH (a:Person {id: $x}) WITH a MATCH (p:Person)-[:KNOWS*1..2]-(q:Person)-[:KNOWS]-(a) RETURN p",
-            // A scan with storage-level predicates.
-            "MATCH (a:Person {id: $x}) WITH a MATCH (p:Person {age: 3})-[:KNOWS]-(q:Person)-[:KNOWS]-(a) RETURN p",
         ] {
             let p = plan_of(q);
             assert!(
@@ -769,6 +904,27 @@ mod tests {
                 "{q}\n{p}"
             );
         }
+    }
+
+    #[test]
+    fn a_scan_with_storage_predicates_walks_back_and_filters() {
+        let q = "MATCH (a:Person {id: $x}) WITH a \
+                 MATCH (p:Person {age: 3})-[:KNOWS]-(q:Person)-[:KNOWS]-(a) \
+                 WHERE p.name IN ['x', 'y'] AND p.score >= -2.5 AND p.nick IS NULL RETURN p";
+        let p = plan_of(q);
+        assert!(!p.contains("NodeScan label=Person alias=p"), "{p}");
+        for term in [
+            "(p.age = 3)",
+            "p.name IN ['x', 'y']",
+            "(p.score >= -2.5)",
+            "p.nick IS NULL",
+        ] {
+            assert!(p.contains(term), "{term}\n{p}");
+        }
+        set_scan_predicates_for_tests(Some(false));
+        let off = plan_of(q);
+        set_scan_predicates_for_tests(None);
+        assert!(off.contains("NodeScan label=Person alias=p"), "{off}");
     }
 
     #[test]
