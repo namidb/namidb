@@ -51,8 +51,10 @@
 //! Nothing here runs unless a budget is scoped: tests, embedded callers and
 //! the CLI keep their existing cost.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1021,10 +1023,7 @@ impl GrowthMeter {
             // The caller drained or replaced the vector; start over.
             self.upto = 0;
         }
-        let fresh: usize = rows[self.upto..]
-            .iter()
-            .map(estimate_row_bytes)
-            .fold(0usize, usize::saturating_add);
+        let fresh = estimate_rows_heap(&rows[self.upto..]);
         self.upto = rows.len();
         // A doubling `Vec` holds up to twice its length in slots.
         let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
@@ -1068,10 +1067,7 @@ impl GrowthMeter {
         if rows.len() < self.upto {
             self.upto = 0;
         }
-        let fresh: usize = rows[self.upto..]
-            .iter()
-            .map(estimate_row_bytes)
-            .fold(0usize, usize::saturating_add);
+        let fresh = estimate_rows_heap(&rows[self.upto..]);
         self.upto = rows.len();
         let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
         self.bytes = self.bytes.saturating_sub(self.buffer);
@@ -1367,12 +1363,72 @@ fn string_heap(s: &str, capacity: usize) -> usize {
 }
 
 fn map_heap(map: &std::collections::BTreeMap<String, RuntimeValue>) -> usize {
+    map_heap_in(map, &mut SharedNodeHeaps::default())
+}
+
+fn map_heap_in(
+    map: &std::collections::BTreeMap<String, RuntimeValue>,
+    memo: &mut SharedNodeHeaps,
+) -> usize {
     map.iter()
-        .map(|(k, v)| string_heap(k, k.capacity()).saturating_add(estimate_value_bytes(v)))
+        .map(|(k, v)| string_heap(k, k.capacity()).saturating_add(value_heap_in(v, memo)))
         .fold(
             btree_nodes(map.len(), STRING_SIZE + VALUE_SIZE),
             usize::saturating_add,
         )
+}
+
+/// The [`node_heap`] of the nodes one estimate meets more than once (3.7).
+///
+/// A node value is shared by every row that holds it (an expansion's input
+/// node is held by each of its output rows), and each holder is still
+/// charged the whole node, as when every row owned a copy. Within one
+/// estimate over borrowed rows nothing can change or free a node, so a node
+/// met again (same allocation) has the size computed the first time: the
+/// estimate is the same number, computed once per shared node instead of
+/// once per holder. A node with a single holder is never looked up. Lives
+/// for one estimate call only, so an address can never be reused under it.
+#[derive(Default)]
+struct SharedNodeHeaps {
+    seen: HashMap<usize, usize, BuildHasherDefault<AddressHasher>>,
+}
+
+impl SharedNodeHeaps {
+    fn node(&mut self, node: &Arc<NodeValue>) -> usize {
+        if Arc::strong_count(node) == 1 || !shared_heap_memo_enabled() {
+            return node_heap(node);
+        }
+        *self
+            .seen
+            .entry(Arc::as_ptr(node) as usize)
+            .or_insert_with(|| node_heap(node))
+    }
+}
+
+/// Multiplicative hash of an allocation address (the low bits are
+/// alignment, so they are shifted out first).
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_usize(&mut self, address: usize) {
+        self.0 = ((address as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// `NAMIDB_SHARED_HEAP_MEMO=0` sizes every holder of a shared node from
+/// scratch, as before 3.7 (same numbers, slower).
+fn shared_heap_memo_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_SHARED_HEAP_MEMO"))
 }
 
 pub(crate) fn node_heap(node: &NodeValue) -> usize {
@@ -1395,8 +1451,8 @@ fn rel_heap(rel: &RelValue) -> usize {
         .saturating_add(map_heap(&rel.properties))
 }
 
-fn list_heap(items: &Vec<RuntimeValue>) -> usize {
-    items.iter().map(estimate_value_bytes).fold(
+fn list_heap_in(items: &Vec<RuntimeValue>, memo: &mut SharedNodeHeaps) -> usize {
+    items.iter().map(|item| value_heap_in(item, memo)).fold(
         alloc(items.capacity().saturating_mul(VALUE_SIZE)),
         usize::saturating_add,
     )
@@ -1404,6 +1460,10 @@ fn list_heap(items: &Vec<RuntimeValue>) -> usize {
 
 /// Heap bytes owned by one value, not counting the value's own inline slot.
 pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
+    value_heap_in(value, &mut SharedNodeHeaps::default())
+}
+
+fn value_heap_in(value: &RuntimeValue, memo: &mut SharedNodeHeaps) -> usize {
     match value {
         RuntimeValue::Null
         | RuntimeValue::Bool(_)
@@ -1418,9 +1478,9 @@ pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
         RuntimeValue::Bytes(b) => alloc(b.capacity()),
         RuntimeValue::Vector(v) => alloc(v.capacity().saturating_mul(4)),
         RuntimeValue::Vector8 { codes, .. } => alloc(codes.capacity()),
-        RuntimeValue::List(items) | RuntimeValue::Path(items) => list_heap(items),
-        RuntimeValue::Map(map) => map_heap(map),
-        RuntimeValue::Node(node) => node_heap(node),
+        RuntimeValue::List(items) | RuntimeValue::Path(items) => list_heap_in(items, memo),
+        RuntimeValue::Map(map) => map_heap_in(map, memo),
+        RuntimeValue::Node(node) => memo.node(node),
         RuntimeValue::Rel(rel) => rel_heap(rel),
     }
 }
@@ -1428,7 +1488,7 @@ pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
 /// Heap bytes of a value vector: its buffer (by capacity) plus every
 /// value's heap.
 pub fn estimate_values_bytes(values: &Vec<RuntimeValue>) -> usize {
-    list_heap(values)
+    list_heap_in(values, &mut SharedNodeHeaps::default())
 }
 
 /// Heap bytes owned by one row, not counting the row's own inline slot.
@@ -1436,13 +1496,19 @@ pub fn estimate_row_bytes(row: &Row) -> usize {
     map_heap(&row.bindings)
 }
 
+/// [`estimate_row_bytes`] summed over `rows`, sizing each shared node once.
+fn estimate_rows_heap(rows: &[Row]) -> usize {
+    let mut memo = SharedNodeHeaps::default();
+    rows.iter()
+        .map(|row| map_heap_in(&row.bindings, &mut memo))
+        .fold(0usize, usize::saturating_add)
+}
+
 /// Heap bytes of a whole row vector: its buffer (by capacity) plus every
 /// row's heap.
 pub fn estimate_row_vec_bytes(rows: &Vec<Row>) -> usize {
-    rows.iter().map(estimate_row_bytes).fold(
-        alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>())),
-        usize::saturating_add,
-    )
+    alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()))
+        .saturating_add(estimate_rows_heap(rows))
 }
 
 /// Heap bytes of a shared binding name. Factor nodes usually share one
@@ -1615,6 +1681,79 @@ mod tests {
         Row::new()
             .with("i", RuntimeValue::Integer(i))
             .with("s", RuntimeValue::String(i.to_string()))
+    }
+
+    /// 3.7: rows that share node values are sized exactly as if each held
+    /// its own copy, with the memo on or off and whatever the nesting.
+    #[test]
+    fn shared_nodes_are_charged_to_every_holder() {
+        let node = |name: &str| {
+            Arc::new(NodeValue {
+                id: namidb_core::id::NodeId::new(),
+                labels: ["Person".to_string()].into_iter().collect(),
+                properties: [
+                    ("name".to_string(), RuntimeValue::String(name.repeat(40))),
+                    ("n".to_string(), RuntimeValue::Integer(1)),
+                ]
+                .into_iter()
+                .collect(),
+            })
+        };
+        let (a, b) = (node("a"), node("b"));
+        let shared: Vec<Row> = (0..50)
+            .map(|i| {
+                Row::new()
+                    .with("a", RuntimeValue::Node(a.clone()))
+                    .with(
+                        "xs",
+                        RuntimeValue::List(vec![
+                            RuntimeValue::Node(a.clone()),
+                            RuntimeValue::Node(b.clone()),
+                        ]),
+                    )
+                    .with("i", RuntimeValue::Integer(i))
+            })
+            .collect();
+        // The same rows with every node a private copy.
+        let copied: Vec<Row> = shared
+            .iter()
+            .map(|row| {
+                let mut out = Row::new();
+                for (k, v) in &row.bindings {
+                    let deep = match v {
+                        RuntimeValue::Node(n) => RuntimeValue::Node(Arc::new((**n).clone())),
+                        RuntimeValue::List(items) => RuntimeValue::List(
+                            items
+                                .iter()
+                                .map(|item| match item {
+                                    RuntimeValue::Node(n) => {
+                                        RuntimeValue::Node(Arc::new((**n).clone()))
+                                    }
+                                    other => other.clone(),
+                                })
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    };
+                    out.set(k.clone(), deep);
+                }
+                out
+            })
+            .collect();
+        let expected = estimate_row_vec_bytes(&copied);
+        assert_eq!(estimate_row_vec_bytes(&shared), expected);
+        let per_row: usize = shared.iter().map(estimate_row_bytes).sum();
+        assert_eq!(
+            alloc(shared.capacity() * std::mem::size_of::<Row>()) + per_row,
+            expected
+        );
+        let mut meter = GrowthMeter::new();
+        meter.active = true;
+        meter.observe(&shared).unwrap();
+        let mut copied_meter = GrowthMeter::new();
+        copied_meter.active = true;
+        copied_meter.observe(&copied).unwrap();
+        assert_eq!(meter.bytes, copied_meter.bytes);
     }
 
     #[test]
