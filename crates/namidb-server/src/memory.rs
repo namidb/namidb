@@ -340,6 +340,31 @@ pub struct MemoryGovernor {
     /// How resident memory is sampled; a fixed value in tests, where other
     /// tests sharing the process move the real resident set at random.
     resident_sampler: fn() -> Option<usize>,
+    /// 3.7: how long an admission may reuse the previous admission's
+    /// resident-memory sample instead of reading procfs again (zero: sample
+    /// on every admission). Only a sample below the reclaim threshold is
+    /// reused; see [`Self::recent_admission_sample`].
+    sample_reuse: Duration,
+    /// When an admission last sampled, in nanoseconds since `created_at`
+    /// plus one (zero: never).
+    last_admission_sample_nanos: AtomicU64,
+}
+
+/// Default for [`MemoryGovernor`]'s admission sample reuse window, and the
+/// variable that overrides it (milliseconds; `0` samples every admission).
+const SAMPLE_REUSE_DEFAULT: Duration = Duration::from_millis(2);
+pub const SAMPLE_REUSE_ENV: &str = "NAMIDB_MEMORY_SAMPLE_REUSE_MS";
+
+fn sample_reuse_from_env() -> Duration {
+    static REUSE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *REUSE.get_or_init(|| match std::env::var(SAMPLE_REUSE_ENV) {
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .map(Duration::from_millis)
+            .unwrap_or(SAMPLE_REUSE_DEFAULT),
+        Err(_) => SAMPLE_REUSE_DEFAULT,
+    })
 }
 
 /// RAII reservation against [`MemoryGovernor`]'s total-memory ceiling.
@@ -393,6 +418,8 @@ impl MemoryGovernor {
             query_memory_process_stops: AtomicU64::new(0),
             admission_wait: Duration::ZERO,
             resident_sampler: sample_resident_bytes,
+            sample_reuse: sample_reuse_from_env(),
+            last_admission_sample_nanos: AtomicU64::new(0),
         }
         .with_query_memory_max_bytes(percent(max_bytes, AUTO_QUERY_MEMORY_PERCENT))
     }
@@ -428,6 +455,16 @@ impl MemoryGovernor {
     #[doc(hidden)]
     pub fn with_resident_sampler(mut self, sampler: fn() -> Option<usize>) -> Self {
         self.resident_sampler = sampler;
+        // A test's sampler answers what the test needs at each step.
+        self.sample_reuse = Duration::ZERO;
+        self
+    }
+
+    /// Reuse admission samples for up to `reuse` (builder style; zero
+    /// samples on every admission).
+    #[doc(hidden)]
+    pub fn with_sample_reuse(mut self, reuse: Duration) -> Self {
+        self.sample_reuse = reuse;
         self
     }
 
@@ -468,7 +505,7 @@ impl MemoryGovernor {
         // wait on; a read with headroom at the first check never counts.
         let mut queued: Option<namidb_storage::load::QueuedRead> = None;
         loop {
-            let resident = match self.observe_resident() {
+            let resident = match self.observe_admission_resident() {
                 Some(initial) => self.reclaim_off_worker(initial).await,
                 None => 0,
             };
@@ -591,7 +628,7 @@ impl MemoryGovernor {
         }
         let deadline = self.effective_deadline(deadline);
         loop {
-            let Some(initial) = self.observe_resident() else {
+            let Some(initial) = self.observe_admission_resident() else {
                 return Ok(());
             };
             let resident = self.reclaim_off_worker(initial).await;
@@ -784,7 +821,7 @@ impl MemoryGovernor {
         }
         let deadline = self.effective_deadline(deadline);
         loop {
-            let Some(initial) = self.observe_resident() else {
+            let Some(initial) = self.observe_admission_resident() else {
                 return Ok(MemoryHeadroomReservation {
                     governor: Arc::clone(self),
                     bytes: 0,
@@ -872,6 +909,42 @@ impl MemoryGovernor {
                 requested_headroom_bytes,
                 max_bytes,
             })
+    }
+
+    /// The previous admission's sample when it is younger than
+    /// `sample_reuse` and below the reclaim threshold (or the governor has no
+    /// ceiling). Reading `/proc/self/status` on every admission cost a short
+    /// read about a twelfth of its CPU; a sample a few milliseconds old says
+    /// as much about a process far from its ceiling. Near the threshold every
+    /// admission samples afresh, and a running query's own probe
+    /// ([`Self::query_budget`]) always samples.
+    fn recent_admission_sample(&self) -> Option<usize> {
+        if self.sample_reuse.is_zero() {
+            return None;
+        }
+        let last = self.last_admission_sample_nanos.load(Ordering::Acquire);
+        if last == 0 {
+            return None;
+        }
+        let now = self.created_at.elapsed().as_nanos() as u64 + 1;
+        if now.saturating_sub(last) > self.sample_reuse.as_nanos() as u64 {
+            return None;
+        }
+        let resident = self.resident_bytes.load(Ordering::Relaxed);
+        (self.max_bytes == 0 || resident < self.reclaim_bytes).then_some(resident)
+    }
+
+    fn observe_admission_resident(&self) -> Option<usize> {
+        if let Some(resident) = self.recent_admission_sample() {
+            return Some(resident);
+        }
+        let resident = self.observe_resident()?;
+        if !self.sample_reuse.is_zero() {
+            let now = self.created_at.elapsed().as_nanos() as u64 + 1;
+            self.last_admission_sample_nanos
+                .store(now, Ordering::Release);
+        }
+        Some(resident)
     }
 
     fn observe_resident(&self) -> Option<usize> {
@@ -2006,5 +2079,48 @@ mod tests {
         SAMPLED.store(100, Ordering::Relaxed);
         watchdog.observe_resident();
         assert_eq!(memory_pressure(), MemoryPressure::Normal);
+    }
+
+    static REUSE_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static REUSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counted() -> Option<usize> {
+        REUSE_CALLS.fetch_add(1, Ordering::SeqCst);
+        Some(REUSE_VALUE.load(Ordering::SeqCst))
+    }
+
+    /// 3.7: admissions far from the ceiling reuse a recent sample; near the
+    /// reclaim threshold every admission samples afresh.
+    #[test]
+    fn admissions_reuse_a_recent_sample_only_far_from_the_ceiling() {
+        let reuse = Duration::from_secs(3600);
+        REUSE_VALUE.store(100, Ordering::SeqCst);
+        let far = MemoryGovernor::new(1000)
+            .with_resident_sampler(counted)
+            .with_sample_reuse(reuse);
+        let before = REUSE_CALLS.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(far.observe_admission_resident(), Some(100));
+        }
+        assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 1);
+
+        REUSE_VALUE.store(950, Ordering::SeqCst);
+        let near = MemoryGovernor::new(1000)
+            .with_resident_sampler(counted)
+            .with_sample_reuse(reuse);
+        let before = REUSE_CALLS.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(near.observe_admission_resident(), Some(950));
+        }
+        assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 3);
+
+        // No reuse window (a test sampler's default): every admission samples.
+        REUSE_VALUE.store(100, Ordering::SeqCst);
+        let every = MemoryGovernor::new(1000).with_resident_sampler(counted);
+        let before = REUSE_CALLS.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            every.observe_admission_resident();
+        }
+        assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 3);
     }
 }
