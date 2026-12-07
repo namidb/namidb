@@ -953,6 +953,30 @@ fn lower_exists_subplan(
     lower_unique_element(elem, &mut sub)
 }
 
+/// Make the correlation `Argument` of a subplan carry every outer variable
+/// the subplan names, not only the one it starts from. A pattern predicate
+/// lowers to `Argument[a] -> Expand(a -> b)`, and when `b` is bound outside
+/// too the Expand checks the edge against the row's `b` (a back-reference);
+/// an Argument that copied only `a` left `b` unbound, so `WHERE NOT
+/// (a)--(b)` with both ends bound failed with an internal error. The names
+/// are added after lowering, so the Argument's first binding stays the
+/// pattern's source.
+fn widen_argument(plan: &mut LogicalPlan, outer: &BTreeSet<String>, named: &BTreeSet<String>) {
+    if let LogicalPlan::Argument { bindings } = plan {
+        if !bindings.is_empty() {
+            for name in named.iter().filter(|n| outer.contains(*n)) {
+                if !bindings.contains(name) {
+                    bindings.push(name.clone());
+                }
+            }
+        }
+        return;
+    }
+    for child in plan.children_mut() {
+        widen_argument(child, outer, named);
+    }
+}
+
 /// Lower a lone pattern element (a WHERE pattern predicate, `EXISTS(...)`,
 /// a pattern comprehension) with relationship uniqueness across its hops,
 /// as `lower_match` gives a MATCH clause.
@@ -968,9 +992,13 @@ fn lower_unique_element(
     };
     let part = ctx.name_unique_rels(&[part]).remove(0);
     let outer_rels = ctx.clause_rels.replace(Vec::new());
+    let outer = ctx.bindings.clone();
     let plan = lower_pattern_element(&part.element, None, false, ShortestMode::None, ctx);
     ctx.clause_rels = outer_rels;
-    plan
+    let mut plan = plan?;
+    let named = crate::optimize::match_clause_aliases(std::slice::from_ref(&part), None);
+    widen_argument(&mut plan, &outer, &named);
+    Ok(plan)
 }
 
 /// Lower an `EXISTS { MATCH … }` subquery block. Outer bindings are seeded so
@@ -983,7 +1011,10 @@ fn lower_exists_subquery_block(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
-    lower_match(mc, None, &mut sub)
+    let mut plan = lower_match(mc, None, &mut sub)?;
+    let named = crate::optimize::match_clause_aliases(&mc.patterns, mc.where_.as_ref());
+    widen_argument(&mut plan, &outer_ctx.bindings, &named);
+    Ok(plan)
 }
 
 /// Lower the subplan of a pattern comprehension. Like `lower_exists_subplan`
