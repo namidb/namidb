@@ -427,6 +427,39 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   a weighted shortest path between two people took 4.8 s before and 5.7 to
   6.6 s after, and a reply count over friends 0.90 s before and 1.06 to
   1.18 s after.
+- **Whole-pattern OPTIONAL MATCH runs as a hash join.** An `OPTIONAL MATCH`
+  over a chain of hops that has to match as a whole (several hops, a
+  `WHERE`, `WHERE x IN <collected list>` included), and a correlated
+  subquery over such a chain, ran its pattern once per input row: many
+  small walks, each reading its relationships alone and copying every
+  variable it imported onto each row it walked. The input rows are now
+  answered a window at a time: the chain runs once over the window's
+  distinct values of the variables it reads, and each row probes the result
+  by hash, with the pattern's `WHERE` as the join condition; a row that
+  matches nothing keeps its one row of NULLs (a group with no match still
+  counts 0). A node the `WHERE` compares only by identity (`x IN list`,
+  `x = y`) and nothing later reads is not loaded. Rows, their order and
+  errors are the per-row path's: a differential over random graphs with
+  parallel relationships, self-loops, nulls and duplicates in the lists, part
+  flushed and part in memory, found no difference, and a window whose chain
+  fails falls back to the per-row runs. Memory is metered as before.
+  `NAMIDB_APPLY_HASH_JOIN=0` restores the per-row runs. On a social-network
+  dataset of some 300,000 nodes, with one connection, counting each forum's
+  posts by the friends and friends of friends who joined it took 10 to 30%
+  less time, and its median at 16 connections went from 2.4 to 1.0 s.
+- **Walks no longer copy what nothing reads.** A hop copied every variable
+  of its input row onto each row it produced, so a list collected earlier
+  and no longer needed was copied once per walked row. The liveness pass
+  that already trims `UNWIND` rows now also passes through hops and
+  correlated subqueries: a hop drops from its input rows, and a subquery
+  from its output rows, every variable no later clause reads. It stays
+  conservative: under `DISTINCT`, joins, unions, write clauses, `RETURN *`
+  and any operator it does not model, nothing is dropped. Answers are
+  unchanged (the same differential, and every existing suite).
+  `NAMIDB_CARRY_LIVENESS=0` keeps every variable. On the same dataset, a
+  walk from posts to a list of a person's friends and friends of friends
+  (481 people) went from 8.6 s to 165 ms, the time of the same walk written
+  without the list, and with one more hop from 72 s to 0.48 s.
 
 ### Fixed
 
