@@ -197,11 +197,16 @@ pub async fn execute(
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute");
-    if factorize_enabled() {
-        execute_factor_path(plan, snapshot, params).await
-    } else {
-        execute_flat_path(plan, snapshot, params).await
-    }
+    // 3.7: correlated subquery answers and bound-end edge sets are reused
+    // within this one read statement (see `subquery_memo`).
+    crate::exec::subquery_memo::scope(snapshot, async {
+        if factorize_enabled() {
+            execute_factor_path(plan, snapshot, params).await
+        } else {
+            execute_flat_path(plan, snapshot, params).await
+        }
+    })
+    .await
 }
 
 /// Like [`execute`], but bounded by an optional wall-clock `deadline` and
@@ -388,6 +393,13 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                if rows.len() > 1
+                    && crate::exec::subquery_memo::batch_enabled()
+                    && semi_batchable(subplan)
+                {
+                    return semi_apply_batched(rows, subplan, *negated, snapshot, params, routing)
+                        .await;
+                }
                 if crate::exec::graph_routes::enabled(
                     crate::exec::graph_routes::Switch::SemiApplyCapped,
                 ) {
@@ -397,12 +409,42 @@ fn execute_operator<'a>(
                 let mut out = Vec::with_capacity(rows.len());
                 let mark = crate::exec::memory::frame_base();
                 for row in rows {
-                    let sub_rows =
-                        execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
+                    let key = crate::exec::subquery_memo::key_for(
+                        snapshot,
+                        subplan,
+                        crate::exec::subquery_memo::MemoKind::Exists,
+                        &row,
+                        None,
+                    );
+                    let memoised = key
+                        .as_ref()
+                        .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+                    let matched =
+                        if let Some(crate::exec::subquery_memo::Memoised::Exists(matched)) =
+                            memoised
+                        {
+                            matched
+                        } else {
+                            let sub_rows = execute_inner_with_routing(
+                                subplan,
+                                snapshot,
+                                params,
+                                Some(&row),
+                                routing,
+                            )
                             .await?;
-                    let matched = !sub_rows.is_empty();
-                    // The per-row subquery output is dropped right here.
-                    drop(sub_rows);
+                            let matched = !sub_rows.is_empty();
+                            // The per-row subquery output is dropped right here.
+                            drop(sub_rows);
+                            if let Some(key) = key {
+                                crate::exec::subquery_memo::store(
+                                    snapshot,
+                                    key,
+                                    crate::exec::subquery_memo::Memoised::Exists(matched),
+                                );
+                            }
+                            matched
+                        };
                     crate::exec::memory::restore(mark);
                     let keep = if *negated { !matched } else { matched };
                     if keep {
@@ -519,14 +561,44 @@ fn execute_operator<'a>(
                 let mut meter = crate::exec::memory::GrowthMeter::new();
                 let mut guard = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
-                    let inner_rows =
-                        execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
-                            .await?;
-                    let mut list = Vec::with_capacity(inner_rows.len());
-                    for inner in inner_rows {
+                    let key = crate::exec::subquery_memo::key_for(
+                        snapshot,
+                        subplan,
+                        crate::exec::subquery_memo::MemoKind::List,
+                        &row,
+                        Some(projection),
+                    );
+                    let memoised = key
+                        .as_ref()
+                        .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+                    let list = if let Some(crate::exec::subquery_memo::Memoised::List(list)) =
+                        memoised
+                    {
                         guard.tick()?;
-                        list.push(evaluate(projection, &inner, params)?);
-                    }
+                        list.as_ref().clone()
+                    } else {
+                        let inner_rows = execute_inner_with_routing(
+                            subplan,
+                            snapshot,
+                            params,
+                            Some(&row),
+                            routing,
+                        )
+                        .await?;
+                        let mut list = Vec::with_capacity(inner_rows.len());
+                        for inner in inner_rows {
+                            guard.tick()?;
+                            list.push(evaluate(projection, &inner, params)?);
+                        }
+                        if let Some(key) = key {
+                            crate::exec::subquery_memo::store(
+                                snapshot,
+                                key,
+                                crate::exec::subquery_memo::Memoised::List(Arc::new(list.clone())),
+                            );
+                        }
+                        list
+                    };
                     // The inner rows are gone; the list they produced is
                     // metered as part of this operator's output instead.
                     crate::exec::memory::restore(mark);
@@ -1845,10 +1917,34 @@ pub(crate) async fn apply_rows(
         if correlated {
             crate::exec::memory::restore(mark);
         }
-        let fresh;
+        let fresh: Arc<Vec<Row>>;
         let sub_rows: &[Row] = if correlated {
-            fresh =
-                execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing).await?;
+            let key = crate::exec::subquery_memo::key_for(
+                snapshot,
+                subplan,
+                crate::exec::subquery_memo::MemoKind::Rows,
+                &row,
+                None,
+            );
+            let memoised = key
+                .as_ref()
+                .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+            fresh = if let Some(crate::exec::subquery_memo::Memoised::Rows(rows)) = memoised {
+                rows
+            } else {
+                let rows = Arc::new(
+                    execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
+                        .await?,
+                );
+                if let Some(key) = key {
+                    crate::exec::subquery_memo::store(
+                        snapshot,
+                        key,
+                        crate::exec::subquery_memo::Memoised::Rows(Arc::clone(&rows)),
+                    );
+                }
+                rows
+            };
             &fresh
         } else {
             if shared.is_none() {
@@ -2036,7 +2132,7 @@ async fn semi_apply_capped(
         let mut consumed = next;
         while consumed < end {
             while started < end && started - consumed < concurrency {
-                window.push_back(exists_probe(
+                window.push_back(memo_exists_probe(
                     subplan,
                     snapshot,
                     params,
@@ -2059,6 +2155,297 @@ async fn semi_apply_capped(
         .zip(keep)
         .filter_map(|(row, keep)| keep.then_some(row))
         .collect())
+}
+
+/// Hidden binding that carries an outer row's position through a batched
+/// `SemiApply` subplan ([`semi_apply_batched`]).
+const SEMI_BATCH_ROW: &str = " semi_batch_row";
+/// Outer rows per batched `SemiApply` run.
+const SEMI_BATCH_WINDOW: usize = 1024;
+
+/// Outer rows of one batched `SemiApply` window that import equal values:
+/// their memo key, those values, and the rows' positions.
+type SemiBatchGroup = (
+    Option<crate::exec::subquery_memo::MemoKey>,
+    Vec<Option<RuntimeValue>>,
+    Vec<usize>,
+);
+
+/// The `Argument` bindings of a `SemiApply` subplan that can run for many
+/// outer rows at once: single-hop, non-optional Expands (one to three) and
+/// Filters over one `Argument`, whose top Expand joins two bound nodes
+/// (Expand-Into). Every operator of such a chain maps each input row to
+/// rows that keep its bindings, so one run over a batch of argument rows,
+/// each tagged with its outer row, yields exactly the union of the per-row
+/// runs; and since the top hop only checks bound pairs, the batch's
+/// intermediate rows stay within the per-row fan-out of the lower hops.
+fn semi_batchable(subplan: &LogicalPlan) -> bool {
+    fn chain(plan: &LogicalPlan) -> Option<usize> {
+        match plan {
+            LogicalPlan::Argument { bindings } if !bindings.is_empty() => Some(0),
+            LogicalPlan::Filter { input, .. } => chain(input),
+            LogicalPlan::Expand {
+                input,
+                length,
+                optional: false,
+                shortest: crate::plan::ShortestMode::None,
+                path_binding: None,
+                ..
+            } if length.as_ref().is_none_or(|l| {
+                l.min == 1 && l.max == 1 && l.min_param.is_none() && l.max_param.is_none()
+            }) =>
+            {
+                chain(input).map(|n| n + 1)
+            }
+            _ => None,
+        }
+    }
+    let mut top = subplan;
+    while let LogicalPlan::Filter { input, .. } = top {
+        top = input;
+    }
+    matches!(
+        top,
+        LogicalPlan::Expand {
+            back_reference: true,
+            ..
+        }
+    ) && chain(subplan).is_some_and(|n| (1..=3).contains(&n))
+}
+
+/// The `Argument` bindings at the leaf of a [`semi_batchable`] chain.
+fn semi_batch_bindings(plan: &LogicalPlan) -> &[String] {
+    match plan {
+        LogicalPlan::Argument { bindings } => bindings,
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Expand { input, .. } => {
+            semi_batch_bindings(input)
+        }
+        _ => &[],
+    }
+}
+
+/// Run a [`semi_batchable`] chain over `batch` (its argument rows), with the
+/// same operator calls the per-row run makes.
+fn run_semi_chain<'a>(
+    plan: &'a LogicalPlan,
+    batch: Vec<Row>,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        match plan {
+            LogicalPlan::Argument { .. } => Ok(batch),
+            LogicalPlan::Filter { input, predicate } => {
+                let rows = run_semi_chain(input, batch, snapshot, params, routing).await?;
+                let mut out = Vec::with_capacity(rows.len());
+                let mut guard = crate::exec::limits::DeadlineProbe::new();
+                for row in rows {
+                    guard.tick()?;
+                    if evaluate(predicate, &row, params)?.as_bool() == Some(true) {
+                        out.push(row);
+                    }
+                }
+                Ok(out)
+            }
+            LogicalPlan::Expand {
+                input,
+                source,
+                edge_type,
+                direction,
+                rel_alias,
+                target_alias,
+                target_labels,
+                length,
+                optional,
+                back_reference,
+                shortest,
+                path_binding,
+                unique_rels,
+            } => {
+                let rows = run_semi_chain(input, batch, snapshot, params, routing).await?;
+                crate::exec::limits::check_row_cap(rows.len())?;
+                let length = resolve_length(length, params)?;
+                execute_expand_projected(
+                    rows,
+                    source,
+                    edge_type.as_deref(),
+                    *direction,
+                    rel_alias.as_deref(),
+                    target_alias,
+                    target_labels,
+                    length.clone(),
+                    *optional,
+                    *back_reference,
+                    *shortest,
+                    path_binding.as_deref(),
+                    unique_rels,
+                    snapshot,
+                    routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref()),
+                    should_skip_target_materialize(
+                        routing,
+                        target_alias,
+                        path_binding.as_deref(),
+                        length,
+                        *back_reference,
+                    ),
+                    None,
+                    false,
+                    routing.target_projection(target_alias, path_binding.as_deref()),
+                    None,
+                )
+                .await
+            }
+            other => Err(ExecError::Runtime(format!(
+                "batched SemiApply cannot run {}",
+                other.operator_name()
+            ))),
+        }
+    }
+    .boxed()
+}
+
+/// Correlated `[NOT] EXISTS` over a [`semi_batchable`] subplan: the outer
+/// rows are answered a window at a time by ONE run of the subplan over all
+/// of the window's distinct argument rows, instead of one probe per row, so
+/// the hops read their edges for the whole window together (and the
+/// Expand-Into hop probes pairs in bulk). Rows whose imported bindings the
+/// statement already answered take the memoised answer. A window whose
+/// batched run fails (a predicate that errors on a row the per-row probe
+/// would not have reached) is answered by the per-row probes instead, so
+/// errors are exactly the per-row path's. Output keeps the input order.
+async fn semi_apply_batched(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    negated: bool,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+) -> Result<Vec<Row>, ExecError> {
+    use crate::exec::subquery_memo::{key_for, lookup, store, MemoKind, Memoised};
+    let bindings = semi_batch_bindings(subplan);
+    let mut matched = vec![false; rows.len()];
+    let mark = crate::exec::memory::frame_base();
+    let mut start = 0usize;
+    while start < rows.len() {
+        crate::exec::limits::check_deadline()?;
+        crate::exec::memory::restore(mark);
+        let end = start.saturating_add(SEMI_BATCH_WINDOW).min(rows.len());
+        // Per distinct imported values: the rows that share them.
+        let mut groups: Vec<SemiBatchGroup> = Vec::new();
+        let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (index, row) in rows.iter().enumerate().take(end).skip(start) {
+            let key = key_for(snapshot, subplan, MemoKind::Exists, row, None);
+            if let Some(Memoised::Exists(answer)) =
+                key.as_ref().and_then(|key| lookup(snapshot, key))
+            {
+                matched[index] = answer;
+                continue;
+            }
+            let values: Vec<Option<RuntimeValue>> =
+                bindings.iter().map(|name| row.get(name).cloned()).collect();
+            let bucket = by_hash
+                .entry(crate::exec::subquery_memo::values_hash(&values))
+                .or_default();
+            if let Some(&group) = bucket.iter().find(|&&group| groups[group].1 == values) {
+                groups[group].2.push(index);
+                continue;
+            }
+            bucket.push(groups.len());
+            groups.push((key, values, vec![index]));
+        }
+        drop(by_hash);
+        if groups.is_empty() {
+            start = end;
+            continue;
+        }
+        let batch: Vec<Row> = groups
+            .iter()
+            .enumerate()
+            .map(|(group, (_, _, members))| {
+                let outer = &rows[members[0]];
+                let mut row = Row::new();
+                for name in bindings {
+                    if let Some(v) = outer.get(name) {
+                        row.set(name.clone(), v.clone());
+                    }
+                }
+                row.set(
+                    SEMI_BATCH_ROW.to_string(),
+                    RuntimeValue::Integer(group as i64),
+                );
+                row
+            })
+            .collect();
+        let answers: Vec<bool> = match run_semi_chain(subplan, batch, snapshot, params, routing)
+            .await
+        {
+            Ok(out) => {
+                let mut hit = vec![false; groups.len()];
+                for row in &out {
+                    if let Some(RuntimeValue::Integer(group)) = row.get(SEMI_BATCH_ROW) {
+                        if let Some(slot) = hit.get_mut(*group as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+                hit
+            }
+            Err(ExecError::Timeout) => return Err(ExecError::Timeout),
+            Err(_) => {
+                crate::exec::memory::restore(mark);
+                let mut per_row = Vec::with_capacity(groups.len());
+                for (_, _, members) in &groups {
+                    per_row.push(
+                        exists_probe(subplan, snapshot, params, &rows[members[0]], routing).await?,
+                    );
+                }
+                per_row
+            }
+        };
+        let answered: usize = groups.iter().map(|(_, _, members)| members.len()).sum();
+        crate::exec::subquery_memo::record_batched(answered);
+        for ((key, _, members), answer) in groups.into_iter().zip(answers) {
+            for index in members {
+                matched[index] = answer;
+            }
+            if let Some(key) = key {
+                store(snapshot, key, Memoised::Exists(answer));
+            }
+        }
+        start = end;
+    }
+    crate::exec::memory::restore(mark);
+    Ok(rows
+        .into_iter()
+        .zip(matched)
+        .filter_map(|(row, matched)| (matched != negated).then_some(row))
+        .collect())
+}
+
+/// [`exists_probe`] through the statement's subquery memo: rows whose
+/// imported bindings were already probed reuse that answer.
+fn memo_exists_probe<'a>(
+    subplan: &'a LogicalPlan,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    row: &'a Row,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<bool, ExecError>> {
+    use crate::exec::subquery_memo::{key_for, lookup, store, MemoKind, Memoised};
+    async move {
+        let key = key_for(snapshot, subplan, MemoKind::Exists, row, None);
+        if let Some(Memoised::Exists(matched)) = key.as_ref().and_then(|key| lookup(snapshot, key))
+        {
+            return Ok(matched);
+        }
+        let matched = exists_probe(subplan, snapshot, params, row, routing).await?;
+        if let Some(key) = key {
+            store(snapshot, key, Memoised::Exists(matched));
+        }
+        Ok(matched)
+    }
+    .boxed()
 }
 
 /// Whether `subplan`, correlated on `row`, yields at least one row.
@@ -14562,6 +14949,11 @@ async fn exact_edges_between_any(
 ) -> Result<Vec<EdgeView>, ExecError> {
     let mut out = Vec::with_capacity(edge_types.len());
     for edge_type in edge_types {
+        // 3.7: when many rows probe against the same endpoint, its partner
+        // set (read once per statement) rules out the pairs it lacks.
+        if bound_end_rules_out(snapshot, edge_type, direction, from, to).await? {
+            continue;
+        }
         match direction {
             RelationshipDirection::Right => {
                 out.extend(exact_edge(snapshot, edge_type, from, to, mode).await?);
@@ -14580,6 +14972,56 @@ async fn exact_edges_between_any(
         }
     }
     Ok(out)
+}
+
+/// Whether a statement-scoped bound-end set proves that no `edge_type`
+/// relationship joins `from` and `to` in `direction` (seen from `from`).
+/// Either endpoint's set may answer; see [`crate::exec::subquery_memo`].
+async fn bound_end_rules_out(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    from: NodeId,
+    to: NodeId,
+) -> Result<bool, ExecError> {
+    fn code(direction: RelationshipDirection) -> u8 {
+        match direction {
+            RelationshipDirection::Right => 0,
+            RelationshipDirection::Left => 1,
+            RelationshipDirection::Both => 2,
+        }
+    }
+    let reversed = match direction {
+        RelationshipDirection::Right => RelationshipDirection::Left,
+        RelationshipDirection::Left => RelationshipDirection::Right,
+        RelationshipDirection::Both => RelationshipDirection::Both,
+    };
+    // The back-referenced end (`to`) first: it is the one a pattern
+    // predicate keeps fixed while the other end varies per row.
+    for (end, partner, seen_from_end) in [(to, from, reversed), (from, to, direction)] {
+        let ruled_out = crate::exec::subquery_memo::proves_no_edge(
+            snapshot,
+            edge_type,
+            code(seen_from_end),
+            end,
+            partner,
+            || {
+                neighbours_of(
+                    snapshot,
+                    edge_type,
+                    seen_from_end,
+                    end,
+                    EdgeReadMode::Topology,
+                )
+                .boxed()
+            },
+        )
+        .await?;
+        if ruled_out {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn exact_edge(
