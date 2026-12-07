@@ -339,6 +339,246 @@ enum RangedRead {
     Fallback(Path, GetOptions),
 }
 
+/// Ranged reads served from the page cache on the calling thread, without
+/// blocking (Linux): the file is opened with `openat2(RESOLVE_CACHED)`, which
+/// fails instead of reading directory or inode blocks from disk, and read with
+/// `preadv2(RWF_NOWAIT)`, which fails instead of waiting for the disk. Only a
+/// read that completes in full this way is answered here; anything else
+/// (pages not cached, an old kernel, a filter that refuses the calls, a
+/// missing file, a short read) goes to the I/O threads exactly as before,
+/// which give every answer that is not a plain page-cache hit.
+/// `NAMIDB_LOCAL_PAGE_CACHE_READS=0` sends every read to the I/O threads.
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+pub mod page_cache {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+    use object_store::path::Path;
+    use object_store::{GetOptions, GetResult, Result as OsResult};
+
+    use super::{generic_err, meta_for, read_range_of};
+
+    static READS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    /// 0 = not read yet, 1 = on, 2 = off, 3 = forced on by a test.
+    static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+    /// The calls are not available here: off for the rest of the process
+    /// (unless a test forced the path on).
+    fn give_up() {
+        let _ = ENABLED.compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub(crate) enum Cached {
+        Done(GetResult),
+        /// Not a page-cache hit that this path answers: the options go on
+        /// to the I/O threads unchanged.
+        NotCached(GetOptions),
+    }
+
+    pub(crate) fn enabled() -> bool {
+        match ENABLED.load(Ordering::Relaxed) {
+            1 | 3 => true,
+            2 => false,
+            _ => {
+                let on = !matches!(
+                    std::env::var("NAMIDB_LOCAL_PAGE_CACHE_READS")
+                        .map(|raw| raw.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Ok("0" | "false" | "off" | "no")
+                );
+                ENABLED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+                on
+            }
+        }
+    }
+
+    /// Test hook: force the switch (`None` re-reads the environment).
+    #[doc(hidden)]
+    pub fn set_enabled_for_tests(on: Option<bool>) {
+        ENABLED.store(
+            match on {
+                None => 0,
+                Some(true) => 3,
+                Some(false) => 2,
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn count(inline: bool) {
+        READS[usize::from(!inline)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Ranged local reads so far: (answered from the page cache on the
+    /// calling thread, sent to the I/O threads).
+    pub fn read_counts() -> (u64, u64) {
+        (
+            READS[0].load(Ordering::Relaxed),
+            READS[1].load(Ordering::Relaxed),
+        )
+    }
+
+    /// `openat2(path, O_RDONLY | O_CLOEXEC, RESOLVE_CACHED)`: `None` when the
+    /// lookup would need the disk or the call is unavailable.
+    fn open_cached(path: &std::path::Path) -> Option<std::fs::File> {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `open_how` is a plain C struct; all-zero is its documented
+        // "no options" value before the fields set below.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_RDONLY | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_CACHED;
+        // SAFETY: valid NUL-terminated path, a live `open_how` and its size.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            // No `openat2` here (an old kernel, a seccomp filter): stop
+            // trying for the rest of the process.
+            if matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM)
+            ) {
+                give_up();
+            }
+            return None;
+        }
+        // SAFETY: the syscall returned a fresh descriptor this File now owns.
+        Some(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+    }
+
+    /// `len` bytes at `offset` with `preadv2(RWF_NOWAIT)`: `None` unless
+    /// every byte came from the page cache.
+    fn read_cached(file: &std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let mut buffer = Vec::<u8>::with_capacity(len);
+        let mut done = 0usize;
+        while done < len {
+            let iov = libc::iovec {
+                // SAFETY: within the allocation's capacity.
+                iov_base: unsafe { buffer.as_mut_ptr().add(done) }.cast(),
+                iov_len: len - done,
+            };
+            // SAFETY: one iovec over the spare capacity, a live descriptor.
+            let n = unsafe {
+                libc::preadv2(
+                    file.as_raw_fd(),
+                    &iov,
+                    1,
+                    (offset + done as u64) as libc::off_t,
+                    libc::RWF_NOWAIT,
+                )
+            };
+            // An error (EAGAIN: not cached; EOPNOTSUPP: no NOWAIT support),
+            // the end of the file, or a partial read (the rest is not
+            // cached): the I/O threads read the whole range.
+            if n <= 0 || n as usize != len - done {
+                // A file system without `RWF_NOWAIT` (tmpfs, some network
+                // file systems) never answers here: stop trying.
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP)
+                {
+                    give_up();
+                }
+                return None;
+            }
+            done += n as usize;
+        }
+        // SAFETY: the loop wrote all `len` bytes.
+        unsafe { buffer.set_len(len) };
+        Some(buffer)
+    }
+
+    pub(crate) fn ranged_read_cached(
+        path: &std::path::Path,
+        location: &Path,
+        options: GetOptions,
+    ) -> OsResult<Cached> {
+        let Some(file) = open_cached(path) else {
+            return Ok(Cached::NotCached(options));
+        };
+        let Some(meta) = file.metadata().ok().and_then(|m| meta_for(location, &m)) else {
+            return Ok(Cached::NotCached(options));
+        };
+        let Some(range) = read_range_of(&options, meta.size) else {
+            return Ok(Cached::NotCached(options));
+        };
+        // The precondition is judged on the same metadata the I/O threads
+        // would derive, so its answer (and error) is theirs.
+        options.check_preconditions(&meta)?;
+        let len = usize::try_from(range.end - range.start).map_err(generic_err)?;
+        let Some(buffer) = read_cached(&file, range.start, len) else {
+            return Ok(Cached::NotCached(options));
+        };
+        let bytes = bytes::Bytes::from(buffer);
+        Ok(Cached::Done(GetResult {
+            payload: object_store::GetResultPayload::Stream(
+                futures::stream::once(async move { Ok(bytes) }).boxed(),
+            ),
+            meta,
+            range,
+            attributes: Default::default(),
+        }))
+    }
+
+    use futures::StreamExt;
+}
+
+/// Ranged local-file reads so far: (answered from the page cache on the
+/// calling thread, sent to the I/O threads). Counted on Linux only, where
+/// the page-cache path exists; `(0, 0)` elsewhere.
+pub fn ranged_read_counts() -> (u64, u64) {
+    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+    {
+        page_cache::read_counts()
+    }
+    #[cfg(not(all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))))]
+    {
+        (0, 0)
+    }
+}
+
+/// The [`ObjectMeta`] `LocalFileSystem` derives for a regular file (`None`
+/// for a directory or a file without a modification time), ETag included:
+/// the range cache pins pages with `If-Match` on it.
+#[cfg(unix)]
+fn meta_for(location: &Path, metadata: &std::fs::Metadata) -> Option<ObjectMeta> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.is_dir() {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
+    let mtime_micros = modified
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let size = metadata.len();
+    Some(ObjectMeta {
+        location: location.clone(),
+        last_modified: modified.into(),
+        size,
+        e_tag: Some(format!("{:x}-{mtime_micros:x}-{size:x}", metadata.ino())),
+        version: None,
+    })
+}
+
+/// The byte range a fast-path read serves: only a non-empty range inside
+/// the file; an empty or out-of-range request gets `LocalFileSystem`'s own
+/// answer.
+#[cfg(unix)]
+fn read_range_of(options: &GetOptions, size: u64) -> Option<std::ops::Range<u64>> {
+    match options.range.as_ref().map(|r| r.as_range(size)) {
+        Some(Ok(range)) if range.start < size && range.start < range.end => {
+            Some(range.start..range.end.min(size))
+        }
+        _ => None,
+    }
+}
+
 /// Open, stat, check preconditions and read one byte range, all on the
 /// calling (blocking) thread. Metadata and the ETag are derived exactly as
 /// `object_store::local::LocalFileSystem` derives them, so `If-Match`
@@ -346,7 +586,6 @@ enum RangedRead {
 /// read.
 #[cfg(unix)]
 fn ranged_read(path: PathBuf, location: Path, options: GetOptions) -> OsResult<RangedRead> {
-    use std::os::unix::fs::MetadataExt;
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -357,35 +596,18 @@ fn ranged_read(path: PathBuf, location: Path, options: GetOptions) -> OsResult<R
         }
         Err(_) => return Ok(RangedRead::Fallback(location, options)),
     };
-    let Ok(metadata) = file.metadata() else {
+    let Some(meta) = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| meta_for(&location, &metadata))
+    else {
         return Ok(RangedRead::Fallback(location, options));
-    };
-    if metadata.is_dir() {
-        return Ok(RangedRead::Fallback(location, options));
-    }
-    let Ok(modified) = metadata.modified() else {
-        return Ok(RangedRead::Fallback(location, options));
-    };
-    let mtime_micros = modified
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros();
-    let size = metadata.len();
-    let meta = ObjectMeta {
-        location: location.clone(),
-        last_modified: modified.into(),
-        size,
-        e_tag: Some(format!("{:x}-{mtime_micros:x}-{size:x}", metadata.ino())),
-        version: None,
     };
     options.check_preconditions(&meta)?;
-    // Only a non-empty range inside the file takes the fast path; an empty
-    // or out-of-range request gets `LocalFileSystem`'s own answer.
-    let range = match options.range.as_ref().map(|r| r.as_range(size)) {
-        Some(Ok(range)) if range.start < size && range.start < range.end => range,
-        _ => return Ok(RangedRead::Fallback(location, options)),
+    let Some(range) = read_range_of(&options, meta.size) else {
+        return Ok(RangedRead::Fallback(location, options));
     };
-    let end = range.end.min(size);
+    let end = range.end;
     let len = usize::try_from(end - range.start).map_err(generic_err)?;
     let Some(buffer) = read_exact_at_or_short(&file, range.start, len).map_err(generic_err)? else {
         // The file shrank between the stat and the read (replaced or
@@ -584,6 +806,25 @@ impl LocalFileObjectStore {
             return self.inner.get_opts(location, options).await;
         }
         let path = self.inner.path_to_filesystem(location)?;
+        // A range already in the page cache is read right here: handing it
+        // to an I/O thread costs two wake-ups (the I/O thread's and the
+        // caller's), and on a server whose CPUs are all busy each wake-up
+        // waits for a time slice, so that wait, not the copy, was what
+        // such a read cost under concurrent load.
+        #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+        let options = if page_cache::enabled() {
+            match page_cache::ranged_read_cached(&path, location, options)? {
+                page_cache::Cached::Done(result) => {
+                    page_cache::count(true);
+                    return Ok(result);
+                }
+                page_cache::Cached::NotCached(options) => options,
+            }
+        } else {
+            options
+        };
+        #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+        page_cache::count(false);
         let owned = location.clone();
         let read = run_file_io(move || ranged_read(path, owned, options)).await??;
         match read {
@@ -624,6 +865,149 @@ mod tests {
     /// `LocalFileSystem`'s: same bytes, same metadata and ETag (the range
     /// cache pins pages with `If-Match` on it), same precondition outcomes,
     /// and the cases it does not handle still answered by `LocalFileSystem`.
+    /// The page-cache path answers exactly what `LocalFileSystem` answers for
+    /// every range it takes, hands every other request on unchanged, and is
+    /// what serves a file that was just written (it is in the page cache).
+    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_cache_reads_match_local_file_system() {
+        use super::page_cache::{ranged_read_cached, Cached};
+        use object_store::{GetRange, ObjectStoreExt};
+        use std::os::fd::AsRawFd;
+        // Not the system temporary directory: on a tmpfs `/tmp` reads do
+        // not offer `RWF_NOWAIT`, and every read would take the I/O threads.
+        let dir = tempfile::Builder::new()
+            .prefix(".page-cache-test")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let ours = LocalFileObjectStore::new(dir.path()).unwrap();
+        let reference = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let p = Path::from("sst/level0/page.bin");
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        ours.put_opts(&p, PutPayload::from(body.clone()), PutOptions::default())
+            .await
+            .unwrap();
+        let fs_path = ours.inner.path_to_filesystem(&p).unwrap();
+        let etag = reference.head(&p).await.unwrap().e_tag.unwrap();
+        // Whether this kernel, file system and any seccomp filter offer both
+        // calls for this file.
+        let supported = {
+            // SAFETY: all-zero `open_how` plus the fields set; "/" is valid.
+            let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+            how.flags = (libc::O_RDONLY | libc::O_CLOEXEC) as u64;
+            how.resolve = libc::RESOLVE_CACHED;
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    libc::AT_FDCWD,
+                    c"/".as_ptr(),
+                    &how as *const libc::open_how,
+                    std::mem::size_of::<libc::open_how>(),
+                )
+            };
+            if fd >= 0 {
+                unsafe { libc::close(fd as i32) };
+            }
+            let file = std::fs::File::open(&fs_path).unwrap();
+            let mut byte = [0u8; 1];
+            let iov = libc::iovec {
+                iov_base: byte.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            // SAFETY: one iovec over a live one-byte buffer, a live descriptor.
+            let read = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
+            fd >= 0 && read == 1
+        };
+        let ranges = [
+            GetRange::Bounded(0..1),
+            GetRange::Bounded(10..4096),
+            GetRange::Bounded(4095..200_001),
+            GetRange::Bounded(299_000..300_000),
+            GetRange::Bounded(299_990..400_000),
+            GetRange::Suffix(10),
+            GetRange::Offset(123_457),
+        ];
+        let mut answered = 0;
+        for range in ranges {
+            let options = || GetOptions {
+                range: Some(range.clone()),
+                ..Default::default()
+            };
+            match ranged_read_cached(&fs_path, &p, options()).unwrap() {
+                Cached::Done(a) => {
+                    answered += 1;
+                    let b = reference.get_opts(&p, options()).await.unwrap();
+                    assert_eq!(a.meta, b.meta, "{range:?}");
+                    assert_eq!(a.range, b.range, "{range:?}");
+                    assert_eq!(a.bytes().await.unwrap(), b.bytes().await.unwrap());
+                }
+                Cached::NotCached(back) => assert_eq!(back.range, Some(range)),
+            }
+        }
+        if supported {
+            assert_eq!(answered, 7, "a freshly written file is in the page cache");
+        }
+        // Requests it does not answer are handed on unchanged.
+        for range in [GetRange::Bounded(5..5), GetRange::Bounded(300_000..300_010)] {
+            let options = GetOptions {
+                range: Some(range.clone()),
+                ..Default::default()
+            };
+            assert!(matches!(
+                ranged_read_cached(&fs_path, &p, options).unwrap(),
+                Cached::NotCached(o) if o.range == Some(range)
+            ));
+        }
+        let missing = ours
+            .inner
+            .path_to_filesystem(&Path::from("sst/level0/missing.bin"))
+            .unwrap();
+        assert!(matches!(
+            ranged_read_cached(&missing, &p, GetOptions::default()).unwrap(),
+            Cached::NotCached(_)
+        ));
+        // If-Match: the right tag reads; a stale one is the same
+        // precondition failure the I/O threads give.
+        let pinned = |tag: &str| GetOptions {
+            range: Some(GetRange::Bounded(0..8)),
+            if_match: Some(tag.to_string()),
+            ..Default::default()
+        };
+        if supported {
+            assert!(matches!(
+                ranged_read_cached(&fs_path, &p, pinned(&etag)).unwrap(),
+                Cached::Done(_)
+            ));
+            let stale = ranged_read_cached(&fs_path, &p, pinned("0-0-0"))
+                .err()
+                .expect("a stale tag is refused");
+            assert!(
+                matches!(stale, object_store::Error::Precondition { .. }),
+                "{stale}"
+            );
+        }
+
+        // Through the store, with the switch on: the same answers, counted
+        // as page-cache reads; with it off, the I/O threads answer.
+        super::page_cache::set_enabled_for_tests(Some(true));
+        let (before, _) = super::ranged_read_counts();
+        let options = || GetOptions {
+            range: Some(GetRange::Bounded(1000..9000)),
+            ..Default::default()
+        };
+        let a = ours.get_opts(&p, options()).await.unwrap().bytes().await;
+        assert_eq!(a.unwrap(), Bytes::from(body[1000..9000].to_vec()));
+        if supported {
+            assert!(super::ranged_read_counts().0 > before);
+        }
+        super::page_cache::set_enabled_for_tests(Some(false));
+        let (_, pool_before) = super::ranged_read_counts();
+        let b = ours.get_opts(&p, options()).await.unwrap().bytes().await;
+        assert_eq!(b.unwrap(), Bytes::from(body[1000..9000].to_vec()));
+        assert!(super::ranged_read_counts().1 > pool_before);
+        super::page_cache::set_enabled_for_tests(None);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ranged_reads_match_local_file_system() {
         use object_store::{GetRange, ObjectStoreExt};

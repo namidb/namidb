@@ -141,6 +141,19 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
 
 ### Changed
 
+- **Local-file stores read cached pages on the calling thread.** Every
+  range-cache miss on a `file://` store went to a separate I/O thread and
+  back: two thread wake-ups per read. With every CPU busy each wake-up
+  waited for a time slice, and at 16 concurrent statements those I/O
+  threads spent more time waiting to run than the reads took (about 140 s
+  of run-queue wait in a 92 s run). On Linux a ranged read whose file and
+  pages are already in the page cache is now served where it is asked
+  (`openat2` with `RESOLVE_CACHED`, `preadv2` with `RWF_NOWAIT`, neither of
+  which waits for the disk); any read that would block, or a kernel, file
+  system or seccomp filter without those calls, goes to the I/O threads as
+  before. The bytes, metadata and ETags are the same either way.
+  `namidb_local_file_reads_total{path}` counts both;
+  `NAMIDB_LOCAL_PAGE_CACHE_READS=0` sends every read to the I/O threads.
 - **Flushes start earlier.** A committed write starts a flush once the
   memtable reaches `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB, unchanged)
   and now at the latest at half of the memtable hard bound (twice

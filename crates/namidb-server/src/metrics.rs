@@ -2461,6 +2461,21 @@ fn render_storage_tier(out: &mut String) {
             "namidb_object_store_reads_total{{path=\"{path}\"}} {requests}"
         );
     }
+    let (page_cache_reads, io_thread_reads) = namidb_storage::local::ranged_read_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_local_file_reads_total Ranged reads of a local-file store by where they ran: \
+         answered from the page cache on the reading thread, or sent to the I/O threads (Linux)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_local_file_reads_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_local_file_reads_total{{path=\"page_cache\"}} {page_cache_reads}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_local_file_reads_total{{path=\"io_thread\"}} {io_thread_reads}"
+    );
     use namidb_storage::store_limit::{store_class_stats, StoreClass};
     let classes = StoreClass::ALL.map(|class| (class.as_str(), store_class_stats(class)));
     type Family = (
