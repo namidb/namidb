@@ -227,6 +227,34 @@ is in storage format 2). See **Upgrade and rollback**.
   less. Most of what remains of such a query is decoding each endpoint's
   whole record to read its sort key: a node-view cache large enough for the
   working set (`NAMIDB_NODE_CACHE_BUDGET_MIB`) removes most of it when warm.
+- **In-memory adjacency is on by default.** The CSR adjacency cache
+  (`NAMIDB_ADJACENCY`) was opt-in because it was keyed by the manifest
+  version: every commit, a WAL group commit included, made it rebuild the
+  whole relationship type. It is now keyed by the immutable edge SSTs of the
+  type and direction, so a commit that does not flush or compact that type
+  keeps it, and memtable relationships and deletions are overlaid at read
+  time as before. A missing CSR is built in the background once a type is
+  expanded repeatedly (after a flush, by merging the resident CSR with the new
+  SSTs only), and the paged SST path answers meanwhile. Only expansions that
+  do not read relationship properties use it. Its share of
+  `NAMIDB_CACHE_MAX_BYTES` is the larger of 512 MiB and a quarter of that
+  maximum (or `NAMIDB_ADJACENCY_BUDGET_MIB`), fitted with the other tiers; a
+  type whose CSR does not fit stays on the paged path. `NAMIDB_ADJACENCY=0`
+  restores the paged path everywhere. Answers are unchanged: a differential
+  over random histories of relationship writes, deletes, flushes and
+  compactions matched the paged path and a model at every step, and an
+  interactive read workload on a generated social graph returned
+  byte-identical answers. On that workload (one connection, 8 CPUs, warm
+  caches, alternated with the previous build) expansions over a few
+  relationship types took 0.26 to 0.6 times as long (for example a 3-hop
+  tag-hierarchy expansion from every tag 943 to 332 ms, a forum and post
+  join over friends 1803 to 662 ms, a weighted path search 2247 to 933 ms),
+  others were unchanged, and 16-connection throughput rose about 30%. On a
+  graph ten times larger (about 17 million relationships,
+  8 GiB cache) the same expansions took 0.13 to 0.6 times as long from the
+  first pass on, and the short reads were unchanged. One background build
+  runs at a time, so a fresh process does not decode several relationship
+  types at once.
 
 ### Fixed
 
