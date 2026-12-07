@@ -14709,6 +14709,18 @@ async fn read_level_neighbours(
     let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); nodes.len()];
     let concurrency = crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY);
     for edge_type in edge_types {
+        if batched_neighbours(snapshot, edge_type, nodes.len(), mode) {
+            let mut offset = 0;
+            for chunk in nodes.chunks(EDGE_BATCH_KEYS) {
+                crate::exec::limits::check_deadline()?;
+                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                for (index, edges) in read.into_iter().enumerate() {
+                    lists[offset + index].extend(edges);
+                }
+                offset += chunk.len();
+            }
+            continue;
+        }
         let mut reads = stream::iter(nodes.iter().copied().enumerate())
             .map(|(index, node)| async move {
                 neighbours_of(snapshot, edge_type, direction, node, mode)
@@ -14723,6 +14735,101 @@ async fn read_level_neighbours(
         }
     }
     Ok(lists)
+}
+
+/// Keys one batched adjacency read ([`neighbours_of_many`]) asks for at once.
+const EDGE_BATCH_KEYS: usize = 256;
+
+/// Whether `count` nodes' adjacency along `edge_type` in `mode` is read with
+/// one batched storage call ([`neighbours_of_many`]) instead of one read per
+/// node. Reads that hydrate edge properties, and identity reads of types
+/// with parallel rows, stay per node; `NAMIDB_EDGE_BATCH=0` turns it off.
+fn batched_neighbours(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    count: usize,
+    mode: EdgeReadMode,
+) -> bool {
+    count > 1
+        && namidb_storage::edge_batch_enabled()
+        && match mode {
+            EdgeReadMode::Topology => true,
+            EdgeReadMode::SparseIdentity => !snapshot.edge_type_has_parallel_rows(edge_type),
+            EdgeReadMode::Properties => false,
+        }
+}
+
+/// [`neighbours_of`] of every node in `nodes` (same order, same results),
+/// read with one batched storage call per direction: a resident CSR answers
+/// every node, otherwise each edge SST page is read once for the batch. Only
+/// for the modes [`batched_neighbours`] admits.
+async fn neighbours_of_many(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+) -> Result<Vec<Vec<EdgeView>>, ExecError> {
+    let read = |dir: EdgeDirection| async move {
+        let lists: Vec<Vec<EdgeView>> = if mode == EdgeReadMode::SparseIdentity {
+            snapshot
+                .batch_sorted_partners_via_sst(edge_type, nodes, dir)
+                .await?
+                .into_iter()
+                .zip(nodes)
+                .map(|(partners, node)| {
+                    partners
+                        .into_iter()
+                        .map(|partner| {
+                            let (src, dst) = match dir {
+                                EdgeDirection::Forward => (*node, partner),
+                                EdgeDirection::Inverse => (partner, *node),
+                            };
+                            EdgeView {
+                                edge_type: edge_type.to_string(),
+                                src,
+                                dst,
+                                properties: Default::default(),
+                                lsn: 0,
+                                ordinal: 0,
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        } else {
+            snapshot
+                .batch_edge_lookup_topology(edge_type, nodes, dir)
+                .await?
+                .into_iter()
+                .map(|view| view.edges)
+                .collect()
+        };
+        Ok::<_, ExecError>(lists)
+    };
+    match direction {
+        RelationshipDirection::Right => read(EdgeDirection::Forward).await,
+        RelationshipDirection::Left => read(EdgeDirection::Inverse).await,
+        // Self-loops are dropped from the in half, as in `both_halves`.
+        RelationshipDirection::Both => {
+            let (outgoing, incoming) = if crate::exec::traversal_work::enabled(
+                crate::exec::traversal_work::Switch::TraversalBatch,
+            ) {
+                futures::try_join!(read(EdgeDirection::Forward), read(EdgeDirection::Inverse))?
+            } else {
+                let outgoing = read(EdgeDirection::Forward).await?;
+                (outgoing, read(EdgeDirection::Inverse).await?)
+            };
+            Ok(outgoing
+                .into_iter()
+                .zip(incoming)
+                .map(|(mut out, incoming)| {
+                    out.extend(incoming.into_iter().filter(|edge| edge.src != edge.dst));
+                    out
+                })
+                .collect())
+        }
+    }
 }
 
 async fn neighbours_of_any(
@@ -14852,6 +14959,35 @@ async fn prefetch_seed_neighbours(
         .filter(|id| !memo.contains_key(id) && seen.insert(*id))
         .collect();
     if seeds.len() < 2 {
+        return Ok(true);
+    }
+    if !hubs
+        && edge_types
+            .iter()
+            .all(|edge_type| batched_neighbours(snapshot, edge_type, seeds.len(), mode))
+    {
+        // One batched read per edge type and chunk of seeds; the lists are
+        // taken in seed order under the same budgets as the per-seed reads.
+        for chunk in seeds.chunks(EDGE_BATCH_KEYS) {
+            crate::exec::limits::check_deadline()?;
+            let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
+            for edge_type in edge_types {
+                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                for (list, edges) in lists.iter_mut().zip(read) {
+                    list.extend(edges);
+                }
+            }
+            for (id, edges) in chunk.iter().copied().zip(lists) {
+                if memo_edges.saturating_add(edges.len()) > max_memo_edges {
+                    return Ok(false);
+                }
+                if meter.active() {
+                    meter.add(estimate_edges_bytes(&edges))?;
+                }
+                *memo_edges += edges.len();
+                memo.insert(id, Arc::new(edges));
+            }
+        }
         return Ok(true);
     }
     let mut reads = stream::iter(seeds)
