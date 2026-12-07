@@ -461,7 +461,7 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                apply_rows(
+                apply_rows_keep(
                     rows,
                     subplan,
                     optional.as_deref(),
@@ -469,6 +469,7 @@ fn execute_operator<'a>(
                     params,
                     routing,
                     None,
+                    routing.carry_keep(plan),
                 )
                 .await
             }
@@ -1451,8 +1452,15 @@ fn execute_operator<'a>(
                 path_binding,
                 unique_rels,
             } => {
-                let rows =
+                let mut rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                // 3.7: bindings nothing above reads are not copied onto
+                // every expanded row (a collected list, above all).
+                if let Some(keep) = routing.carry_keep(plan) {
+                    for row in &mut rows {
+                        carry_retain(row, Some(keep));
+                    }
+                }
                 let length = resolve_length(length, params)?;
                 execute_expand_projected(
                     rows,
@@ -1845,7 +1853,7 @@ pub(crate) fn execute_capped<'a>(
                 optional: Some(pad),
             } => {
                 let rows = execute_capped(input, snapshot, params, outer, routing, cap).await?;
-                apply_rows(
+                apply_rows_keep(
                     rows,
                     subplan,
                     Some(pad),
@@ -1853,6 +1861,7 @@ pub(crate) fn execute_capped<'a>(
                     params,
                     routing,
                     Some(cap),
+                    routing.carry_keep(plan),
                 )
                 .await
             }
@@ -1879,6 +1888,25 @@ pub(crate) async fn apply_rows(
     routing: &PlanRouting,
     cap: Option<usize>,
 ) -> Result<Vec<Row>, ExecError> {
+    apply_rows_keep(
+        rows, subplan, optional, snapshot, params, routing, cap, None,
+    )
+    .await
+}
+
+/// [`apply_rows`] whose output rows carry only `keep` (the bindings read
+/// above the Apply, see `PlanRouting::carry_keep`; `None` = every binding).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_rows_keep(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    optional: Option<&[String]>,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+    cap: Option<usize>,
+    keep: Option<&BTreeSet<String>>,
+) -> Result<Vec<Row>, ExecError> {
     // 3.6 fpl: rows with equal procedure arguments share one invocation.
     if optional.is_none() && crate::exec::procedure_apply::is_row_procedure(subplan) {
         return crate::exec::procedure_apply::apply_procedure_rows(
@@ -1890,7 +1918,7 @@ pub(crate) async fn apply_rows(
     if cap.is_none() && rows.len() > 1 && crate::exec::apply_join::enabled() {
         if let Some(shape) = crate::exec::apply_join::shape(subplan) {
             return crate::exec::apply_join::apply_hash_join(
-                rows, subplan, &shape, optional, snapshot, params, routing,
+                rows, subplan, &shape, optional, snapshot, params, routing, keep,
             )
             .await;
         }
@@ -1907,6 +1935,7 @@ pub(crate) async fn apply_rows(
             routing,
             cap,
             concurrency,
+            keep,
         )
         .await;
     }
@@ -1973,6 +2002,7 @@ pub(crate) async fn apply_rows(
         if sub_rows.is_empty() {
             if let Some(pad) = optional {
                 let mut padded = row;
+                carry_retain(&mut padded, keep);
                 for name in pad {
                     padded.set(name.clone(), RuntimeValue::Null);
                 }
@@ -1984,11 +2014,7 @@ pub(crate) async fn apply_rows(
         // which makes this loop a cross product: probe inside it.
         for s in sub_rows {
             guard.tick()?;
-            let mut merged = row.clone();
-            for (k, v) in &s.bindings {
-                merged.set(k.clone(), v.clone());
-            }
-            out.push(merged);
+            out.push(carry_merge(&row, s, keep));
         }
     }
     Ok(out)
@@ -1997,6 +2023,7 @@ pub(crate) async fn apply_rows(
 /// [`apply_rows`] with one subplan run per row (never the 3.7 hash join):
 /// the answer for a window the join hands back. A cap no output reaches
 /// keeps the join out.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_rows_per_row<'a>(
     rows: Vec<Row>,
     subplan: &'a LogicalPlan,
@@ -2004,8 +2031,9 @@ pub(crate) fn apply_rows_per_row<'a>(
     snapshot: &'a Snapshot<'_>,
     params: &'a Params,
     routing: &'a PlanRouting,
+    keep: Option<&'a BTreeSet<String>>,
 ) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
-    apply_rows(
+    apply_rows_keep(
         rows,
         subplan,
         optional,
@@ -2013,8 +2041,49 @@ pub(crate) fn apply_rows_per_row<'a>(
         params,
         routing,
         Some(usize::MAX),
+        keep,
     )
     .boxed()
+}
+
+/// Whether an Apply or Expand output keeps binding `name`: everything
+/// without a liveness set, else what is read above plus the executor's own
+/// hidden bindings (a leading space).
+fn carries(keep: Option<&BTreeSet<String>>, name: &str) -> bool {
+    keep.is_none_or(|keep| name.starts_with(' ') || keep.contains(name))
+}
+
+/// Drop from `row` the bindings nothing above reads (see [`carries`]).
+pub(crate) fn carry_retain(row: &mut Row, keep: Option<&BTreeSet<String>>) {
+    if keep.is_some() {
+        row.bindings.retain(|name, _| carries(keep, name));
+    }
+}
+
+/// A copy of `row` with only the bindings read above (see [`carries`]).
+fn carry_clone(row: &Row, keep: Option<&BTreeSet<String>>) -> Row {
+    if keep.is_none() {
+        return row.clone();
+    }
+    let mut out = Row::new();
+    for (k, v) in &row.bindings {
+        if carries(keep, k) {
+            out.bindings.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// An Apply output row: `row` with `sub`'s bindings set on it, both cut to
+/// what is read above (see [`carries`]).
+pub(crate) fn carry_merge(row: &Row, sub: &Row, keep: Option<&BTreeSet<String>>) -> Row {
+    let mut merged = carry_clone(row, keep);
+    for (k, v) in &sub.bindings {
+        if carries(keep, k) {
+            merged.set(k.clone(), v.clone());
+        }
+    }
+    merged
 }
 
 /// The build side of a `HashSemiJoin` in semi mode, when its shape allows.
@@ -2603,6 +2672,7 @@ async fn apply_rows_concurrent(
     routing: &PlanRouting,
     cap: Option<usize>,
     concurrency: usize,
+    keep: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
     use futures::stream::{FuturesOrdered, StreamExt};
 
@@ -2657,7 +2727,7 @@ async fn apply_rows_concurrent(
             let sub_rows = sub_rows?;
             if sub_rows.is_empty() {
                 if let Some(pad) = optional {
-                    let mut padded = row.clone();
+                    let mut padded = carry_clone(row, keep);
                     for name in pad {
                         padded.set(name.clone(), RuntimeValue::Null);
                     }
@@ -2667,11 +2737,7 @@ async fn apply_rows_concurrent(
             }
             for s in &sub_rows {
                 guard.tick()?;
-                let mut merged = row.clone();
-                for (k, v) in &s.bindings {
-                    merged.set(k.clone(), v.clone());
-                }
-                out.push(merged);
+                out.push(carry_merge(row, s, keep));
             }
         }
         next = end;
@@ -21070,6 +21136,21 @@ impl PlanRouting {
         self.row_label_aliases.contains(alias)
     }
 
+    /// 3.7: the bindings the rows of the Expand or Apply node `plan` must
+    /// keep: what the operators above read (same liveness pass as
+    /// `unwind_keep`; `NAMIDB_CARRY_LIVENESS=0` turns it off).
+    pub(crate) fn carry_keep(&self, plan: &LogicalPlan) -> Option<&BTreeSet<String>> {
+        if self.unwind_keep.is_empty() {
+            return None;
+        }
+        match plan {
+            LogicalPlan::Expand { .. } | LogicalPlan::Apply { .. } => {
+                self.unwind_keep.get(&(plan as *const LogicalPlan as usize))
+            }
+            _ => None,
+        }
+    }
+
     /// The bindings the UNWIND node `plan` must keep (see `unwind_keep`).
     fn unwind_keep(&self, plan: &LogicalPlan) -> Option<&BTreeSet<String>> {
         if self.unwind_keep.is_empty() {
@@ -21753,6 +21834,54 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
             // 3.7: `[NOT] EXISTS` keeps or drops its input rows whole; the
             // input must also keep what the subplan imports from each row.
             LogicalPlan::SemiApply { input, subplan, .. } => {
+                let imports = crate::exec::subquery_memo::imported_bindings(subplan);
+                let child = match (live, imports) {
+                    (Some(mut set), Some(imports)) => {
+                        set.extend(imports);
+                        Some(set)
+                    }
+                    _ => None,
+                };
+                walk(input, child, out);
+                walk(subplan, None, out);
+            }
+            // 3.7: a hop adds its target (and relationship) to each row and
+            // passes every other binding through; it reads its source, a
+            // bound target, a re-used relationship and the relationships it
+            // must differ from. Its rows keep what is live above plus those.
+            LogicalPlan::Expand {
+                input,
+                source,
+                rel_alias,
+                target_alias,
+                shortest: crate::plan::ShortestMode::None,
+                path_binding: None,
+                unique_rels,
+                ..
+            } if crate::exec::apply_join::carry_enabled() => {
+                let child = live.map(|mut set| {
+                    set.insert(source.clone());
+                    set.insert(target_alias.clone());
+                    if let Some(rel) = rel_alias {
+                        set.insert(rel.clone());
+                    }
+                    set.extend(unique_rels.iter().cloned());
+                    set
+                });
+                if let Some(keep) = &child {
+                    out.insert(plan as *const LogicalPlan as usize, keep.clone());
+                }
+                walk(input, child, out);
+            }
+            // 3.7: a correlated subquery adds its subplan's bindings to each
+            // input row; the input must also keep what the subplan imports.
+            // Its output rows keep what is live above.
+            LogicalPlan::Apply { input, subplan, .. }
+                if crate::exec::apply_join::carry_enabled() =>
+            {
+                if let Some(keep) = &live {
+                    out.insert(plan as *const LogicalPlan as usize, keep.clone());
+                }
                 let imports = crate::exec::subquery_memo::imported_bindings(subplan);
                 let child = match (live, imports) {
                     (Some(mut set), Some(imports)) => {

@@ -79,6 +79,26 @@ pub fn joined_rows() -> u64 {
     JOINED_ROWS.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    static CARRY_TEST_SWITCH: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Override [`carry_enabled`] on the CURRENT thread (`None` restores the
+/// process setting). For differential tests.
+pub fn set_carry_for_tests(on: Option<bool>) {
+    CARRY_TEST_SWITCH.with(|cell| cell.set(on));
+}
+
+/// Whether Expand and Apply rows drop the bindings nothing above reads
+/// (`NAMIDB_CARRY_LIVENESS`, default on): a collected list carried into a
+/// walk is otherwise copied onto every row the walk produces.
+pub(crate) fn carry_enabled() -> bool {
+    static PROCESS: OnceLock<bool> = OnceLock::new();
+    CARRY_TEST_SWITCH
+        .with(Cell::get)
+        .unwrap_or_else(|| *PROCESS.get_or_init(|| env_on("NAMIDB_CARRY_LIVENESS")))
+}
+
 fn env_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |raw| {
         !matches!(
@@ -200,6 +220,7 @@ pub(crate) async fn apply_hash_join(
     snapshot: &Snapshot<'_>,
     params: &Params,
     routing: &PlanRouting,
+    keep: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
     let mut out = Vec::with_capacity(rows.len());
     let mark = crate::exec::memory::frame_base();
@@ -269,7 +290,7 @@ pub(crate) async fn apply_hash_join(
                 crate::exec::memory::restore(mark);
                 let window: Vec<Row> = rows[start..end].iter_mut().map(std::mem::take).collect();
                 let answered = super::walker::apply_rows_per_row(
-                    window, subplan, optional, snapshot, params, routing,
+                    window, subplan, optional, snapshot, params, routing, keep,
                 )
                 .await?;
                 out.extend(answered);
@@ -305,16 +326,13 @@ pub(crate) async fn apply_hash_join(
                 if !residual_holds(shape, candidate, &mut rows[index], params)? {
                     continue;
                 }
-                let mut merged = rows[index].clone();
-                for (k, v) in &candidate.bindings {
-                    merged.set(k.clone(), v.clone());
-                }
-                out.push(merged);
+                out.push(super::walker::carry_merge(&rows[index], candidate, keep));
                 matched = true;
             }
             if !matched {
                 if let Some(pad) = optional {
                     let mut padded = std::mem::take(&mut rows[index]);
+                    super::walker::carry_retain(&mut padded, keep);
                     for name in pad {
                         padded.set(name.clone(), RuntimeValue::Null);
                     }

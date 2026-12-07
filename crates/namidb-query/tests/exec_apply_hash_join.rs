@@ -211,6 +211,43 @@ const QUERIES: &[&str] = &[
      WHERE toInteger(q.id) / (q.w - q.w + a.w) > 0 RETURN a.id AS a, q.id AS q",
 ];
 
+/// Statements whose walks carry bindings that nothing above reads (a
+/// collected list above all), and statements that do read them later.
+const CARRIED: &[&str] = &[
+    "MATCH (me:P {id: 0})-[:K*1..2]-(f) WHERE NOT me = f WITH me, collect(DISTINCT f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs RETURN count(q) AS n",
+    "MATCH (me:P {id: 2})-[:K*1..2]-(f) WHERE NOT me = f WITH me, collect(DISTINCT f) AS fs \
+     MATCH (g:G)-[:O]->(q:Q)-[:C]->(z) WHERE z IN fs RETURN g.id AS g, count(q) AS n ORDER BY g",
+    // The list is read after the walk.
+    "MATCH (me:P {id: 3})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs RETURN q.id AS q, size(fs) AS s, me.id AS me",
+    "MATCH (me:P {id: 3})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs RETURN *",
+    "MATCH (me:P {id: 3})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs WITH * RETURN q.id AS q, size(fs) AS s",
+    "MATCH (me:P {id: 4})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs WITH DISTINCT me, fs, z RETURN me.id AS me, z.id AS z",
+    "MATCH (me:P {id: 4})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs \
+     RETURN q.id AS q, [x IN fs WHERE x.w = z.w | x.id] AS same, EXISTS { MATCH (z)-[:K]->(y) WHERE y IN fs } AS e",
+    "MATCH (me:P {id: 5})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs \
+     CALL { WITH fs, z RETURN size([x IN fs WHERE x = z]) AS k } RETURN q.id AS q, k",
+    "MATCH (me:P {id: 5})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs RETURN q.id AS q UNION \
+     MATCH (me:P {id: 6})-[:K]-(f) WITH me, collect(f) AS fs \
+     MATCH (q:Q)-[:C]->(z) WHERE z IN fs RETURN q.id AS q",
+    // Optional patterns and correlated lists, carried and read.
+    "MATCH (g:G) OPTIONAL MATCH (g)-[:M]->(x) WITH g, collect(x) AS xs \
+     OPTIONAL MATCH (g)-[:O]->(q)-[:C]->(f) WHERE f IN xs RETURN g.id AS g, q.id AS q",
+    "MATCH (g:G) OPTIONAL MATCH (g)-[:M]->(x) WITH g, collect(x) AS xs \
+     OPTIONAL MATCH (g)-[:O]->(q)-[:C]->(f) WHERE f IN xs RETURN g.id AS g, q.id AS q, xs",
+    "MATCH (g:G) WITH g, [(g)-[:M]->(x) | x.id] AS ids \
+     UNWIND ids AS i MATCH (p:P {id: i})-[:I]->(h) RETURN g.id AS g, i, h.id AS h, size(ids) AS s",
+    "MATCH (a:P)-[r:K]->(b) WITH a, collect(r) AS rs, count(*) AS c \
+     MATCH (a)-[s:K]->(d) WHERE s IN rs RETURN a.id AS a, d.id AS d, c",
+];
+
 async fn run(writer: &WriterSession, query: &str) -> Result<Vec<String>, String> {
     let snapshot = writer.snapshot();
     let catalog = StatsCatalog::from_manifest(&snapshot.manifest().manifest);
@@ -239,6 +276,26 @@ async fn the_hash_join_answers_as_the_per_row_apply_does() {
         apply_join::joined_rows() > before,
         "no row was answered through the join"
     );
+}
+
+#[tokio::test]
+async fn bindings_nothing_reads_are_not_carried_and_answers_stay() {
+    for seed in 1..=6u64 {
+        let writer = random_graph(&format!("apply-join-carry-{seed}"), seed).await;
+        for query in CARRIED.iter().chain(QUERIES) {
+            apply_join::set_carry_for_tests(Some(false));
+            apply_join::set_for_tests(Some(false));
+            let off = run(&writer, query).await;
+            apply_join::set_carry_for_tests(Some(true));
+            let carry = run(&writer, query).await;
+            apply_join::set_for_tests(Some(true));
+            let both = run(&writer, query).await;
+            apply_join::set_carry_for_tests(None);
+            apply_join::set_for_tests(None);
+            assert_eq!(off, carry, "seed {seed}, liveness: `{query}`");
+            assert_eq!(off, both, "seed {seed}, liveness and join: `{query}`");
+        }
+    }
 }
 
 /// OPTIONAL semantics: a group with no match keeps count 0, a NULL in the
