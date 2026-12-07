@@ -58,6 +58,8 @@ fn visit(plan: &mut LogicalPlan, catalog: &StatsCatalog) {
     }
     if let Some(rewritten) = start_chain_from_bound_end(plan, catalog) {
         *plan = rewritten;
+    } else if let Some(rewritten) = start_chain_from_in_list(plan, catalog) {
+        *plan = rewritten;
     }
 }
 
@@ -344,6 +346,290 @@ fn start_chain_from_bound_end(plan: &LogicalPlan, catalog: &StatsCatalog) -> Opt
     })
 }
 
+/// The chain below a closing point: plain hops and filters down to a cross
+/// product, bottom-up. `None` when anything else is in the way.
+struct Chain<'p> {
+    hops: Vec<Hop<'p>>,
+    filters: Vec<&'p Expression>,
+    left: &'p LogicalPlan,
+    right: &'p LogicalPlan,
+}
+
+fn chain_below(mut below: &LogicalPlan) -> Option<Chain<'_>> {
+    let mut hops: Vec<Hop<'_>> = Vec::new();
+    let mut filters: Vec<&Expression> = Vec::new();
+    let (left, right) = loop {
+        match below {
+            LogicalPlan::Filter { input, predicate } => {
+                filters.push(predicate);
+                below = input.as_ref();
+            }
+            LogicalPlan::CrossProduct { left, right } => break (left.as_ref(), right.as_ref()),
+            other => {
+                let (hop, input) = plain_hop(other, false)?;
+                hops.push(hop);
+                below = input;
+            }
+        }
+    };
+    hops.reverse();
+    filters.reverse();
+    Some(Chain {
+        hops,
+        filters,
+        left,
+        right,
+    })
+}
+
+/// Average length of the list `name` holds, when the bound side builds it
+/// with `collect()`: the rows the aggregate reads over the groups it makes.
+fn collected_list_len(plan: &LogicalPlan, name: &str, catalog: &StatsCatalog) -> Option<f64> {
+    use crate::parser::ast::ExpressionKind;
+    use crate::plan::logical::AggregateExpr;
+    if let LogicalPlan::Project { input, items, .. } = plan {
+        if let Some(item) = items.iter().find(|item| item.alias == name) {
+            let ExpressionKind::Variable(inner) = &item.expression.kind else {
+                return None;
+            };
+            if let LogicalPlan::Aggregate {
+                input: agg_input,
+                aggregations,
+                ..
+            } = input.as_ref()
+            {
+                let collects = aggregations.iter().any(|(alias, agg)| {
+                    alias == &inner.name && matches!(agg, AggregateExpr::Collect { .. })
+                });
+                if !collects {
+                    return None;
+                }
+                let read = crate::cost::estimate(agg_input, catalog).rows;
+                let groups = crate::cost::estimate(input, catalog).rows.max(1.0);
+                return Some((read / groups).max(1.0));
+            }
+            return collected_list_len(input, &inner.name, catalog);
+        }
+    }
+    plan.children()
+        .into_iter()
+        .find_map(|child| collected_list_len(child, name, catalog))
+}
+
+/// `MATCH ... WITH collect(f) AS fs MATCH (q:L)-[:R]-(z) WHERE z IN fs`
+/// crosses every bound row with a scan of `L` and walks every scanned node,
+/// keeping the walks that end on an element of the list. Walking back from
+/// each distinct node of the list reads the same rows: unwind the list's
+/// distinct elements as the chain's last node (nulls, non-nodes and nodes
+/// without its labels dropped), walk the chain reversed to the scanned
+/// node, and keep the filter's other conjuncts on top. Rows are those of the
+/// left-to-right plan: each matching walk ends on one list element, met
+/// once whatever the element's multiplicity in the list. Taken only when
+/// the list is a `collect()` of the bound side and statistics price the
+/// walk from its average length no higher than the walk from the scan.
+fn start_chain_from_in_list(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<LogicalPlan> {
+    use crate::parser::ast::{ExpressionKind, Identifier, QualifiedName};
+    let LogicalPlan::Filter { input, predicate } = plan else {
+        return None;
+    };
+    let chain = chain_below(input)?;
+    let hops = &chain.hops;
+    let last = hops.last()?;
+    for pair in hops.windows(2) {
+        if pair[1].source != pair[0].target_alias {
+            return None;
+        }
+    }
+    let end = last.target_alias;
+    let root = hops[0].source;
+    // `end IN <list variable>` among the filter's conjuncts.
+    let mut terms = super::split_and_terms(predicate);
+    let (position, list_name) = terms.iter().enumerate().find_map(|(position, term)| {
+        let ExpressionKind::In { item, list } = &term.kind else {
+            return None;
+        };
+        match (&item.kind, &list.kind) {
+            (ExpressionKind::Variable(i), ExpressionKind::Variable(l)) if &i.name == end => {
+                Some((position, l.name.clone()))
+            }
+            _ => None,
+        }
+    })?;
+    // Every walk now ends on an element of the list, so `end IN list` holds
+    // on every row: dropped (it re-read the whole list per row).
+    terms.remove(position);
+    let (bound, (scan_label, scan_filter)) =
+        match (scan_side(chain.right, root), scan_side(chain.left, root)) {
+            (Some(scan), _) => (chain.left, scan),
+            (None, Some(scan)) => (chain.right, scan),
+            (None, None) => return None,
+        };
+    let produced = super::produced_aliases(bound);
+    if !produced.contains(&list_name) || produced.contains(root) {
+        return None;
+    }
+    let mut chain_nodes: BTreeSet<&String> = BTreeSet::new();
+    chain_nodes.insert(root);
+    for hop in hops.iter() {
+        if produced.contains(hop.target_alias) || !chain_nodes.insert(hop.target_alias) {
+            return None;
+        }
+    }
+    let chain_rels: BTreeSet<&String> = hops.iter().filter_map(|h| h.rel_alias.as_ref()).collect();
+    if chain_rels.iter().any(|r| produced.contains(*r) || chain_nodes.contains(*r))
+        || chain_rels.len() != hops.iter().filter(|h| h.rel_alias.is_some()).count()
+        || chain_nodes.contains(&list_name)
+        || chain_rels.contains(&list_name)
+    {
+        return None;
+    }
+    if hops.iter().any(|h| {
+        h.unique_rels
+            .iter()
+            .any(|r| !chain_rels.contains(r) && !produced.contains(r))
+    }) || hops
+        .iter()
+        .any(|h| h.rel_alias.is_none() && h.unique_rels.iter().any(|r| chain_rels.contains(r)))
+    {
+        return None;
+    }
+    // Cost per bound row.
+    let list_len = collected_list_len(bound, &list_name, catalog)?;
+    let scan_rows = match scan_label {
+        Some(label) => catalog.label(label).map(|stats| stats.node_count as f64)?,
+        None => match catalog.total_nodes() {
+            0 => return None,
+            total => total as f64,
+        },
+    };
+    let forward = walk_cost(
+        catalog,
+        scan_rows,
+        hops.iter().map(|h| (h.edge_type.as_deref(), h.direction)),
+    )?;
+    let reversed = walk_cost(
+        catalog,
+        list_len,
+        hops.iter()
+            .rev()
+            .map(|h| (h.edge_type.as_deref(), invert(h.direction))),
+    )?;
+    if reversed > forward {
+        return None;
+    }
+
+    let span = predicate.span;
+    let variable = |name: &str| Expression {
+        span,
+        kind: ExpressionKind::Variable(Identifier::new(name.to_string(), span)),
+    };
+    // The list's distinct elements, per bound row: a correlated
+    // `UNWIND list AS end` deduplicated by a DISTINCT projection (hashed,
+    // so a long list with repeats costs its length, not length x distinct).
+    let unwound = LogicalPlan::Apply {
+        input: Box::new(bound.clone()),
+        subplan: Box::new(LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Unwind {
+                input: Box::new(LogicalPlan::Argument {
+                    bindings: vec![list_name.clone()],
+                }),
+                list: variable(&list_name),
+                alias: end.clone(),
+            }),
+            items: vec![crate::plan::logical::ProjectionItem {
+                expression: variable(end),
+                alias: end.clone(),
+            }],
+            distinct: true,
+            discard_input_bindings: true,
+        }),
+        optional: None,
+    };
+    // Only nodes walk: `labels(end) IS NOT NULL`, then the last hop's
+    // label check on them.
+    let mut checks = vec![Expression {
+        span,
+        kind: ExpressionKind::IsNull {
+            expr: Box::new(Expression {
+                span,
+                kind: ExpressionKind::FunctionCall {
+                    name: QualifiedName::single(Identifier::new("labels", span)),
+                    args: vec![Expression {
+                        span,
+                        kind: ExpressionKind::Variable(Identifier::new(end.clone(), span)),
+                    }],
+                    distinct: false,
+                },
+            }),
+            negated: true,
+        },
+    }];
+    checks.extend(
+        last.target_labels
+            .iter()
+            .map(|l| crate::plan::lower::build_label_eq(end, l, span)),
+    );
+    let mut rebuilt = LogicalPlan::Filter {
+        input: Box::new(unwound),
+        predicate: and_chain(checks)?,
+    };
+    let labels_of_source = |i: usize| -> Vec<String> {
+        if i == 0 {
+            scan_label.iter().cloned().collect()
+        } else {
+            hops[i - 1].target_labels.clone()
+        }
+    };
+    let new_order: Vec<usize> = (0..hops.len()).rev().collect();
+    for (position, &i) in new_order.iter().enumerate() {
+        let hop = &hops[i];
+        let mut unique_rels: Vec<String> = hop
+            .unique_rels
+            .iter()
+            .filter(|r| produced.contains(*r))
+            .cloned()
+            .collect();
+        unique_rels.extend(new_order[..position].iter().filter_map(|&earlier| {
+            let earlier = &hops[earlier];
+            let name = earlier.rel_alias.as_ref()?;
+            let paired = hop.unique_rels.contains(name)
+                || hop
+                    .rel_alias
+                    .as_ref()
+                    .is_some_and(|mine| earlier.unique_rels.contains(mine));
+            paired.then(|| name.clone())
+        }));
+        rebuilt = LogicalPlan::Expand {
+            input: Box::new(rebuilt),
+            source: hop.target_alias.clone(),
+            edge_type: hop.edge_type.clone(),
+            direction: invert(hop.direction),
+            rel_alias: hop.rel_alias.clone(),
+            target_alias: hop.source.clone(),
+            target_labels: labels_of_source(i),
+            length: None,
+            optional: false,
+            back_reference: false,
+            shortest: ShortestMode::None,
+            path_binding: None,
+            unique_rels,
+        };
+    }
+    let mut on_top: Vec<Expression> = Vec::new();
+    if let Some(predicate) = scan_filter {
+        on_top.push(predicate.clone());
+    }
+    on_top.extend(chain.filters.iter().map(|f| (*f).clone()));
+    on_top.extend(terms);
+    Some(match and_chain(on_top) {
+        Some(predicate) => LogicalPlan::Filter {
+            input: Box::new(rebuilt),
+            predicate,
+        },
+        None => rebuilt,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::cost::{EdgeTypeStats, LabelStats, StatsCatalog};
@@ -501,5 +787,36 @@ mod tests {
              MATCH (m:Post)-[:HAS_CREATOR]->(q:Person)-[:KNOWS]->(a) RETURN m",
         );
         assert!(!p.contains("NodeScan label=Post"), "{p}");
+    }
+
+    #[test]
+    fn a_chain_ending_in_a_collected_list_walks_back_from_its_nodes() {
+        let p = plan_of(
+            "MATCH (a:Person)-[:KNOWS]-(f:Person) WHERE id(a) = $x WITH collect(f) AS fs \
+             MATCH (m:Post)-[:HAS_CREATOR]->(z) WHERE z IN fs RETURN m",
+        );
+        assert!(!p.contains("NodeScan label=Post"), "{p}");
+        assert!(!p.contains("CrossProduct"), "{p}");
+        assert!(p.contains("Unwind list=fs alias=z"), "{p}");
+        assert!(p.contains("ProjectDistinct [z=z]"), "{p}");
+        assert!(p.contains("labels(z) IS NOT NULL"), "{p}");
+        assert!(p.contains("Expand source=z edge_type=HAS_CREATOR dir=<-"), "{p}");
+        assert!(p.contains("target=m:Post"), "{p}");
+        // Every row's `z` comes from `fs`: the membership test is gone.
+        assert!(!p.contains("z IN fs"), "{p}");
+    }
+
+    #[test]
+    fn an_in_list_that_is_not_a_collect_keeps_the_scan() {
+        for q in [
+            "MATCH (m:Post)-[:HAS_CREATOR]->(z) WHERE z IN $people RETURN m",
+            "MATCH (a:Person)-[:KNOWS]-(f:Person) WHERE id(a) = $x WITH collect(f) + [a] AS fs \
+             MATCH (m:Post)-[:HAS_CREATOR]->(z) WHERE z IN fs RETURN m",
+            "MATCH (a:Person)-[:KNOWS]-(f:Person) WHERE id(a) = $x WITH collect(f) AS fs \
+             OPTIONAL MATCH (m:Post)-[:HAS_CREATOR]->(z) WHERE z IN fs RETURN m",
+        ] {
+            let p = plan_of(q);
+            assert!(!p.contains("Unwind list=fs"), "{q}\n{p}");
+        }
     }
 }

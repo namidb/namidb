@@ -142,7 +142,7 @@ fn scans_alias(plan: &LogicalPlan, wanted: &str) -> bool {
 }
 
 /// (statement, the chain's first node: no longer scanned, expected rows > 0)
-const CASES: [(&str, &str, bool); 10] = [
+const CASES: [(&str, &str, bool); 16] = [
     (
         "MATCH (a:P {k: 3}) WITH a MATCH (x:P)-[:R]-(y:P)-[:R]-(a) RETURN x.k, y.k",
         "x",
@@ -196,6 +196,47 @@ const CASES: [(&str, &str, bool); 10] = [
     (
         "MATCH (a:P {k: 9}) WITH a MATCH (x:P)<-[:R]-(y:P)<-[:S]-(m:M), (y)-[:R]-(a) \
          RETURN x.k, y.k, m.k",
+        "",
+        true,
+    ),
+    // `WHERE z IN <collected list>`: walk back from the list's nodes.
+    (
+        "MATCH (a:P {k: 3})-[:R]-(f:P) WITH collect(f) AS fs \
+         MATCH (x:P)-[:R]->(z) WHERE z IN fs RETURN x.k, z.k",
+        "x",
+        true,
+    ),
+    // Duplicates in the list (1 is a neighbour of both 0 and 2).
+    (
+        "MATCH (a:P) WHERE a.k < 3 MATCH (a)-[:R]-(f:P) WITH collect(f) AS fs \
+         MATCH (x:P)-[r:R]-(z:P) WHERE z IN fs AND x.k > z.k RETURN x.k, z.k, startNode(r).k",
+        "x",
+        true,
+    ),
+    // One list per group, a two-hop chain.
+    (
+        "MATCH (a:P) WHERE a.k < 4 MATCH (a)-[:R]->(f:P) WITH a, collect(f) AS fs \
+         MATCH (x:P)-[:R]->(y:P)-[:R]->(z:P) WHERE z IN fs RETURN a.k, x.k, y.k, z.k",
+        "x",
+        true,
+    ),
+    (
+        "MATCH (a:P) WHERE a.k < 10 MATCH (a)-[:R]->(f:P) WITH collect(f) AS fs \
+         MATCH (m:M)-[:S]->(z:P) WHERE z IN fs RETURN m.k, z.k",
+        "m",
+        true,
+    ),
+    // A list of messages: no `R` hop ends on one.
+    (
+        "MATCH (a:P {k: 3})<-[:S]-(m:M) WITH collect(m) AS ms \
+         MATCH (x:P)-[:R]->(z) WHERE z IN ms RETURN x.k",
+        "",
+        false,
+    ),
+    // The last node's label must still hold.
+    (
+        "MATCH (a:P {k: 3})<-[:S]-(m:M) WITH collect(m) + collect(a) AS ms, a \
+         MATCH (x:P)-[:R]->(z:P) WHERE z IN ms RETURN x.k",
         "",
         true,
     ),
