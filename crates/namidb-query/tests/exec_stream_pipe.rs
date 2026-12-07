@@ -138,7 +138,10 @@ async fn graph(seed: u64, people: usize, msgs: usize) -> Graph {
         w.upsert_node_with_labels(
             ["Tag".to_string()],
             id,
-            &record(vec![("name", CoreValue::Str(["a", "b", "c", "d"][i].into()))]),
+            &record(vec![(
+                "name",
+                CoreValue::Str(["a", "b", "c", "d"][i].into()),
+            )]),
         )
         .unwrap();
         tags.push(id);
@@ -343,7 +346,12 @@ async fn compare(g: &Graph, seed: u64, queries: &[&str]) {
 async fn streamed_topn_matches_materialised() {
     let _guard = serial();
     for seed in 0..30u64 {
-        let g = graph(seed, 12 + (seed as usize % 20), 60 + (seed as usize * 7) % 120).await;
+        let g = graph(
+            seed,
+            12 + (seed as usize % 20),
+            60 + (seed as usize * 7) % 120,
+        )
+        .await;
         compare(&g, seed, TOPN).await;
     }
 }
@@ -352,7 +360,12 @@ async fn streamed_topn_matches_materialised() {
 async fn streamed_aggregate_matches_materialised() {
     let _guard = serial();
     for seed in 0..30u64 {
-        let g = graph(seed, 12 + (seed as usize % 20), 60 + (seed as usize * 7) % 120).await;
+        let g = graph(
+            seed,
+            12 + (seed as usize % 20),
+            60 + (seed as usize * 7) % 120,
+        )
+        .await;
         compare(&g, seed, AGGREGATES).await;
     }
 }
@@ -375,11 +388,7 @@ async fn the_streamed_routes_are_taken() {
         run(&g, q, true, None).await.unwrap();
         let after = stream_pipe_counts();
         assert_eq!(
-            (
-                after.0 - before.0,
-                after.1 - before.1,
-                after.2 - before.2
-            ),
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2),
             (*topn, *late, *agg),
             "{q}\nplan:\n{}",
             namidb_query::explain(&plan_of(q))

@@ -76,24 +76,32 @@ async fn corpus(name: &str) -> WriterSession {
     let mut writer = WriterSession::open(store, paths).await.unwrap();
     let people: Vec<NodeId> = (0..PEOPLE).map(|_| NodeId::new()).collect();
     let messages: Vec<NodeId> = (0..MESSAGES).map(|_| NodeId::new()).collect();
-    let write = |writer: &mut WriterSession, persons: std::ops::Range<usize>, msgs: std::ops::Range<usize>| {
+    let write = |writer: &mut WriterSession,
+                 persons: std::ops::Range<usize>,
+                 msgs: std::ops::Range<usize>| {
         for p in persons.clone() {
             writer.upsert_node("P", people[p], &node(p as i64)).unwrap();
         }
         for p in persons {
             for step in [1, 7] {
                 let q = (p + step) % PEOPLE;
-                writer.upsert_edge("R", people[p], people[q], &edge()).unwrap();
+                writer
+                    .upsert_edge("R", people[p], people[q], &edge())
+                    .unwrap();
             }
             if p % 5 == 0 {
                 let q = (p * 13 + 3) % PEOPLE;
                 if q != p && q != (p + 1) % PEOPLE && q != (p + 7) % PEOPLE {
-                    writer.upsert_edge("R", people[p], people[q], &edge()).unwrap();
+                    writer
+                        .upsert_edge("R", people[p], people[q], &edge())
+                        .unwrap();
                 }
             }
         }
         for m in msgs {
-            writer.upsert_node("M", messages[m], &node(m as i64)).unwrap();
+            writer
+                .upsert_node("M", messages[m], &node(m as i64))
+                .unwrap();
             writer
                 .upsert_edge("S", messages[m], people[(m * 7) % PEOPLE], &edge())
                 .unwrap();
@@ -275,6 +283,11 @@ async fn known_answers_on_the_ring() {
     // Into 2: from 1 (2 - 1) and 55 (2 - 7 mod 60); chord sources p % 5 == 0
     // with (13p + 3) % 60 == 2 do not exist (13p == 59 mod 60 has none
     // with p a multiple of 5).
-    assert_eq!(got, vec!["x.k=Integer(1)", "x.k=Integer(55)"], "{}", explain(&plan));
+    assert_eq!(
+        got,
+        vec!["x.k=Integer(1)", "x.k=Integer(55)"],
+        "{}",
+        explain(&plan)
+    );
     assert!(!scans_alias(&plan, "x"), "{}", explain(&plan));
 }

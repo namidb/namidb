@@ -16,13 +16,13 @@ pub mod factor;
 pub mod fusion;
 pub mod graph_routes;
 pub mod late_topn;
-pub mod stream_pipe;
 pub mod leapfrog;
 pub mod limits;
 pub mod math_fns;
 pub mod memory;
 pub mod path_count;
 pub mod pipeline;
+pub mod stream_pipe;
 // 3.6 c-plan
 pub(crate) mod early_refusal;
 pub(crate) mod expand_scan;
@@ -35,7 +35,7 @@ pub(crate) mod correlated_probe;
 pub mod plan_routes;
 pub(crate) mod procedure_apply;
 pub mod subquery_memo; // 3.7
-// 3.6 c-call: procedures inside write statements.
+                       // 3.6 c-call: procedures inside write statements.
 pub mod procedure_writes;
 pub mod rel_index;
 pub(crate) mod rel_page;

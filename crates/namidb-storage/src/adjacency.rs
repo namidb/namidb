@@ -650,9 +650,7 @@ impl AdjacencyCache {
                 };
                 (other.same_scope(key)
                     && paths.len() < wanted.len()
-                    && paths
-                        .iter()
-                        .all(|path| wanted.binary_search(path).is_ok()))
+                    && paths.iter().all(|path| wanted.binary_search(path).is_ok()))
                 .then(|| (paths.clone(), resident.adjacency.clone()))
             })
             .max_by_key(|(paths, _)| paths.len())
@@ -719,7 +717,14 @@ impl AdjacencyCache {
             let edge_type = key.edge_type.clone();
             let direction = key.direction;
             match cache
-                .build_for_key(&key, &manifest, store.as_ref(), &paths, sst_cache.as_ref(), true)
+                .build_for_key(
+                    &key,
+                    &manifest,
+                    store.as_ref(),
+                    &paths,
+                    sst_cache.as_ref(),
+                    true,
+                )
                 .await
             {
                 Ok(adjacency) => {
@@ -788,7 +793,9 @@ impl AdjacencyCache {
         )
         .await?;
         if base.is_some() {
-            self.stats.incremental_builds.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .incremental_builds
+                .fetch_add(1, Ordering::Relaxed);
         }
         let base = base.map(|(_, adjacency)| adjacency);
         let edge_type = key.edge_type.clone();
@@ -824,7 +831,9 @@ impl AdjacencyCache {
                     .saturating_sub(adjacency_entry_weight(&key, &victim.adjacency));
             }
         }
-        inner.demand.retain(|k, _| k.namespace.as_ref() != namespace);
+        inner
+            .demand
+            .retain(|k, _| k.namespace.as_ref() != namespace);
         inner.rejected.retain(|k| k.namespace.as_ref() != namespace);
         shrink_map_if_sparse(&mut inner.map);
     }

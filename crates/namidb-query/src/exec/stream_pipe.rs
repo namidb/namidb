@@ -48,10 +48,9 @@ use super::expr::{evaluate, order_for_sort, Params};
 use super::row::Row;
 use super::value::RuntimeValue;
 use super::walker::{
-    aggregate_accounting_enabled, aggregations_fold, aggregations_stream,
-    execute_expand_projected, execute_expand_projected_into, execute_inner_with_routing,
-    project_rows, projected_node, should_skip_target_materialize, ExecError, ExpandSink,
-    PlanRouting, StreamFold,
+    aggregate_accounting_enabled, aggregations_fold, aggregations_stream, execute_expand_projected,
+    execute_expand_projected_into, execute_inner_with_routing, project_rows, projected_node,
+    should_skip_target_materialize, ExecError, ExpandSink, PlanRouting, StreamFold,
 };
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection};
 use crate::plan::logical::{AggregateExpr, LogicalPlan, OrderKey, ProjectionItem};
@@ -614,7 +613,17 @@ pub(crate) async fn try_streamed_topn(
     };
     {
         let sink: &mut ExpandSink<'_> = &mut push;
-        run_stages(&pipe, 0, base, snapshot, params, routing, last_binding, sink).await?;
+        run_stages(
+            &pipe,
+            0,
+            base,
+            snapshot,
+            params,
+            routing,
+            last_binding,
+            sink,
+        )
+        .await?;
     }
     let mut items = heap.into_vec();
     items.sort();
@@ -727,7 +736,17 @@ pub(crate) async fn try_streamed_aggregate(
             Ok(())
         };
         let sink: &mut ExpandSink<'_> = &mut process;
-        run_stages(&pipe, 0, base, snapshot, params, routing, last_binding, sink).await
+        run_stages(
+            &pipe,
+            0,
+            base,
+            snapshot,
+            params,
+            routing,
+            last_binding,
+            sink,
+        )
+        .await
     };
     outcome.map_err(|e| crate::exec::memory::attribute(e, "Aggregate", Some(read)))?;
     // `finish` accounts the groups once, as output.

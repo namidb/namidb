@@ -76,7 +76,10 @@ async fn check_snapshot(snap: &Snapshot<'_>, model: &Model, nodes: &[NodeId], st
         for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
             for &key in nodes {
                 let want = expected(model, et_idx, key, direction);
-                let paged = snap.sorted_partners_via_sst(et, key, direction).await.unwrap();
+                let paged = snap
+                    .sorted_partners_via_sst(et, key, direction)
+                    .await
+                    .unwrap();
                 let routed = snap.sorted_partners(et, key, direction).await.unwrap();
                 let topology: Vec<NodeId> = snap
                     .edge_lookup_topology(et, key, direction)
@@ -90,8 +93,14 @@ async fn check_snapshot(snap: &Snapshot<'_>, model: &Model, nodes: &[NodeId], st
                     })
                     .collect();
                 assert_eq!(paged, want, "paged route, step {step} {et} {direction:?}");
-                assert_eq!(routed, want, "default route, step {step} {et} {direction:?}");
-                assert_eq!(topology, want, "topology route, step {step} {et} {direction:?}");
+                assert_eq!(
+                    routed, want,
+                    "default route, step {step} {et} {direction:?}"
+                );
+                assert_eq!(
+                    topology, want,
+                    "topology route, step {step} {et} {direction:?}"
+                );
             }
         }
     }
@@ -140,7 +149,9 @@ async fn run_random_history(seed: u64) {
         let src = nodes[rng.gen_range(0..nodes.len())];
         let dst = nodes[rng.gen_range(0..nodes.len())];
         if rng.gen_bool(0.7) {
-            writer.upsert_edge(EDGE_TYPES[et], src, dst, &record).unwrap();
+            writer
+                .upsert_edge(EDGE_TYPES[et], src, dst, &record)
+                .unwrap();
             model.insert((et, src, dst));
         } else {
             // Delete an existing edge when there is one, else a missing one.
@@ -223,8 +234,15 @@ async fn commit_without_flush_keeps_the_csr_and_overlays_the_memtable() {
         .sorted_partners("LINKS", b, EdgeDirection::Inverse)
         .await
         .unwrap();
-    assert!(inverse.is_empty(), "a memtable tombstone hides the CSR edge");
-    assert_eq!(cache.builds(), builds, "a commit without flush reuses the CSR");
+    assert!(
+        inverse.is_empty(),
+        "a memtable tombstone hides the CSR edge"
+    );
+    assert_eq!(
+        cache.builds(),
+        builds,
+        "a commit without flush reuses the CSR"
+    );
     assert!(cache.hits() > 0);
     drop(snap);
 
@@ -299,5 +317,9 @@ async fn default_route_builds_in_the_background_and_serves_paged_meanwhile() {
             expected(&model, 0, key, EdgeDirection::Forward)
         );
     }
-    assert_eq!(cache.hits(), hits + 1, "one shared-cache probe per snapshot and type");
+    assert_eq!(
+        cache.hits(),
+        hits + 1,
+        "one shared-cache probe per snapshot and type"
+    );
 }

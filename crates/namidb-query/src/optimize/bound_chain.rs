@@ -145,7 +145,10 @@ fn walk_cost<'h>(
 
 /// The scanned side of the cross product: a bare `NodeScan` of `root`, or a
 /// filter on that alias alone over one.
-fn scan_side<'p>(side: &'p LogicalPlan, root: &str) -> Option<(&'p Option<String>, Option<&'p Expression>)> {
+fn scan_side<'p>(
+    side: &'p LogicalPlan,
+    root: &str,
+) -> Option<(&'p Option<String>, Option<&'p Expression>)> {
     let (scan, filter) = match side {
         LogicalPlan::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
         other => (other, None),
@@ -225,7 +228,9 @@ fn start_chain_from_bound_end(plan: &LogicalPlan, catalog: &StatsCatalog) -> Opt
         return None;
     }
     let chain_rels: BTreeSet<&String> = hops.iter().filter_map(|h| h.rel_alias.as_ref()).collect();
-    if chain_rels.iter().any(|r| produced.contains(*r) || chain_nodes.contains(*r))
+    if chain_rels
+        .iter()
+        .any(|r| produced.contains(*r) || chain_nodes.contains(*r))
         || chain_rels.len() != hops.iter().filter(|h| h.rel_alias.is_some()).count()
     {
         return None;
@@ -476,7 +481,9 @@ fn start_chain_from_in_list(plan: &LogicalPlan, catalog: &StatsCatalog) -> Optio
         }
     }
     let chain_rels: BTreeSet<&String> = hops.iter().filter_map(|h| h.rel_alias.as_ref()).collect();
-    if chain_rels.iter().any(|r| produced.contains(*r) || chain_nodes.contains(*r))
+    if chain_rels
+        .iter()
+        .any(|r| produced.contains(*r) || chain_nodes.contains(*r))
         || chain_rels.len() != hops.iter().filter(|h| h.rel_alias.is_some()).count()
         || chain_nodes.contains(&list_name)
         || chain_rels.contains(&list_name)
@@ -677,9 +684,15 @@ mod tests {
         );
         assert!(!p.contains("NodeScan label=Person alias=p"), "{p}");
         assert!(!p.contains("CrossProduct"), "{p}");
-        assert!(p.contains("Expand source=a edge_type=KNOWS dir=-- rel="), "{p}");
+        assert!(
+            p.contains("Expand source=a edge_type=KNOWS dir=-- rel="),
+            "{p}"
+        );
         assert!(p.contains("target=q:Person"), "{p}");
-        assert!(p.contains("Expand source=q edge_type=KNOWS dir=-- rel="), "{p}");
+        assert!(
+            p.contains("Expand source=q edge_type=KNOWS dir=-- rel="),
+            "{p}"
+        );
         assert!(p.contains("target=p:Person"), "{p}");
         assert!(!p.contains("back"), "{p}");
     }
@@ -694,7 +707,10 @@ mod tests {
         assert!(!p.contains("NodeScan label=Post"), "{p}");
         // a -> q inverted from q -[:KNOWS]-> a, q -> m from m -[:HAS_CREATOR]-> q.
         assert!(p.contains("Expand source=a edge_type=KNOWS dir=<-"), "{p}");
-        assert!(p.contains("Expand source=q edge_type=HAS_CREATOR dir=<-"), "{p}");
+        assert!(
+            p.contains("Expand source=q edge_type=HAS_CREATOR dir=<-"),
+            "{p}"
+        );
         assert!(p.contains("target=m:Post"), "{p}");
         assert!(p.contains("m.len"), "{p}");
         assert!(p.contains("q.age"), "{p}");
@@ -800,7 +816,10 @@ mod tests {
         assert!(p.contains("Unwind list=fs alias=z"), "{p}");
         assert!(p.contains("ProjectDistinct [z=z]"), "{p}");
         assert!(p.contains("labels(z) IS NOT NULL"), "{p}");
-        assert!(p.contains("Expand source=z edge_type=HAS_CREATOR dir=<-"), "{p}");
+        assert!(
+            p.contains("Expand source=z edge_type=HAS_CREATOR dir=<-"),
+            "{p}"
+        );
         assert!(p.contains("target=m:Post"), "{p}");
         // Every row's `z` comes from `fs`: the membership test is gone.
         assert!(!p.contains("z IN fs"), "{p}");

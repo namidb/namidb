@@ -136,10 +136,7 @@ impl CacheCapacities {
             },
             adjacency_bytes: if adjacency_enabled {
                 if std::env::var_os("NAMIDB_ADJACENCY_BUDGET_MIB").is_some() {
-                    legacy_budget_bytes(
-                        "NAMIDB_ADJACENCY_BUDGET_MIB",
-                        DEFAULT_ADJACENCY_BUDGET_MIB,
-                    )
+                    legacy_budget_bytes("NAMIDB_ADJACENCY_BUDGET_MIB", DEFAULT_ADJACENCY_BUDGET_MIB)
                 } else {
                     (DEFAULT_ADJACENCY_BUDGET_MIB * 1024 * 1024).max(max_bytes / 4)
                 }

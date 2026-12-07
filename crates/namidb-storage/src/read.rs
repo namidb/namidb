@@ -68,8 +68,8 @@ use uuid::Uuid;
 use namidb_core::{DataType, LabelDef, LabelDictionary, LabelId, NodeId, Value};
 
 use crate::adjacency::{
-    adjacency_mode, AdjacencyCache, AdjacencyKey, AdjacencyMode,
-    EdgeAdjacency, ADJACENCY_BUILD_DEMAND_LOOKUPS, ADJACENCY_BUILD_DEMAND_SNAPSHOTS,
+    adjacency_mode, AdjacencyCache, AdjacencyKey, AdjacencyMode, EdgeAdjacency,
+    ADJACENCY_BUILD_DEMAND_LOOKUPS, ADJACENCY_BUILD_DEMAND_SNAPSHOTS,
 };
 use crate::cache::{
     DecodedNodeRowGroup, EqualityPropertySidecar, NodeRowGroupKey, SstCache, UniquePropertySidecar,
