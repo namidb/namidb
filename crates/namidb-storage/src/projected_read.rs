@@ -56,6 +56,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::manifest::SstDescriptor;
 use crate::memtable::MemOp;
+use crate::sst::nodes::key_columns::KeyColumn;
 use crate::sst::nodes::property_pages::{NodePropertyPageReader, PropertyCell, PropertyPageSpan};
 use crate::sst::nodes::{COL_LABELS, COL_LSN, COL_NODE_ID, COL_TOMBSTONE, SCHEMA_VERSION};
 
@@ -309,6 +310,8 @@ enum Key {
     Structural(String, Uuid),
     Spans(String, Uuid, String),
     Page(String, Uuid, String, u32),
+    /// 3.7 key column of one property of one SST (`.npp` format 2).
+    KeyColumn(String, Uuid, String),
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +319,7 @@ enum Entry {
     Structural(Arc<StructuralIndex>),
     Spans(Option<Arc<Vec<PropertyPageSpan>>>),
     Page(Arc<DecodedPage>),
+    KeyColumn(Arc<KeyColumn>),
 }
 
 #[derive(Debug)]
@@ -464,6 +468,73 @@ async fn single_flight(key: &Key) -> Arc<tokio::sync::Mutex<()>> {
     let lock = Arc::new(tokio::sync::Mutex::new(()));
     map.insert(key.clone(), Arc::downgrade(&lock));
     lock
+}
+
+// ── Key columns (3.7, `.npp` format 2) ───────────────────────────────
+
+/// Environment switch; `0` / `off` / `false` reads properties from their
+/// pages even where a key column exists (the columns are still written;
+/// see `NAMIDB_NODE_KEY_COLUMNS` for that).
+pub const KEY_COLUMN_READS_ENV: &str = "NAMIDB_KEY_COLUMN_READS";
+
+static KEY_COLUMN_READS_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static KEY_COLUMN_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Force key-column reads on or off for the whole process (`None` =
+/// environment). For tests and benchmarks.
+pub fn set_key_column_reads_for_tests(enabled: Option<bool>) {
+    KEY_COLUMN_READS_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Key columns loaded into the projected-read cache since process start.
+pub fn key_column_loads() -> u64 {
+    KEY_COLUMN_LOADS.load(Ordering::Relaxed)
+}
+
+fn key_column_reads_enabled() -> bool {
+    match KEY_COLUMN_READS_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(KEY_COLUMN_READS_ENV))
+}
+
+/// Where a property's key column comes from for one chunk.
+enum KeyColumnSource {
+    Cached(Arc<KeyColumn>),
+    /// Not loaded yet: loading decodes this many bytes.
+    Unloaded(u64),
+}
+
+/// The `(page, first, end)` runs of `rows` (ascending by row) each page of
+/// `spans` covers; rows between pages lack the property.
+fn page_runs(spans: &[PropertyPageSpan], rows: &[(usize, [u8; 16])]) -> Vec<PageRun> {
+    let mut pages = Vec::new();
+    let mut at = 0;
+    while at < rows.len() {
+        let ordinal = rows[at].0 as u64;
+        let page = spans.partition_point(|span| span.last_ordinal < ordinal);
+        let Some(span) = spans.get(page) else {
+            break;
+        };
+        if span.first_ordinal > ordinal {
+            at += 1;
+            continue;
+        }
+        let end = at + rows[at..].partition_point(|(row, _)| (*row as u64) <= span.last_ordinal);
+        pages.push((page, at, end));
+        at = end;
+    }
+    pages
 }
 
 // ── The read ─────────────────────────────────────────────────────────
@@ -702,7 +773,17 @@ impl<'a> Snapshot<'a> {
             // pages not decoded yet would cost.
             let mut plans: Vec<(&String, Vec<PageRun>)> = Vec::new();
             let mut undecoded_bytes = 0u64;
+            // 3.7: a property with a key column (`.npp` format 2) is read
+            // from it, one typed array per SST, instead of its pages.
+            let mut columns: Vec<(&String, KeyColumnSource)> = Vec::new();
             for property in keep {
+                if let Some(source) = self.key_column_source(&reader, desc, property) {
+                    if let KeyColumnSource::Unloaded(bytes) = &source {
+                        undecoded_bytes = undecoded_bytes.saturating_add(*bytes);
+                    }
+                    columns.push((property, source));
+                    continue;
+                }
                 let Some(spans) = self.property_spans(&reader, desc, property).await? else {
                     return Ok(Err(Miss::Decline));
                 };
@@ -763,6 +844,42 @@ impl<'a> Snapshot<'a> {
             }
             let mut decoded = decoded.into_iter().flatten();
             let mut properties: Vec<BTreeMap<String, Value>> = vec![BTreeMap::new(); rows.len()];
+            for (property, source) in columns {
+                let column = match source {
+                    KeyColumnSource::Cached(column) => Some(column),
+                    KeyColumnSource::Unloaded(_) => self.key_column(&reader, desc, property).await?,
+                };
+                match column {
+                    Some(column) => {
+                        for (position, (row, _)) in rows.iter().enumerate() {
+                            if let Some(value) = column.get(*row as u64).to_value() {
+                                properties[position].insert(property.clone(), value);
+                            }
+                        }
+                    }
+                    // The column did not load: its pages answer.
+                    None => {
+                        let Some(spans) = self.property_spans(&reader, desc, property).await?
+                        else {
+                            return Ok(Err(Miss::Decline));
+                        };
+                        // A key column exists only where some row has the
+                        // property, so its pages exist too; without them the
+                        // property is absent from every row.
+                        let Some(spans) = spans else {
+                            continue;
+                        };
+                        let pages = page_runs(&spans, &rows);
+                        if self
+                            .fill_property(&reader, desc, property, &rows, &pages, &mut properties)
+                            .await?
+                            .is_none()
+                        {
+                            return Ok(Err(Miss::Decline));
+                        }
+                    }
+                }
+            }
             for (property, pages) in &plans {
                 for &(_, at, end) in pages {
                     let page = decoded
@@ -827,6 +944,101 @@ impl<'a> Snapshot<'a> {
             Err(error) if declines(&error) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether `property` has a key column in `reader`'s object: the cached
+    /// column, or the decoded bytes loading it would cost. No I/O.
+    fn key_column_source(
+        &self,
+        reader: &NodePropertyPageReader,
+        desc: &SstDescriptor,
+        property: &str,
+    ) -> Option<KeyColumnSource> {
+        if !key_column_reads_enabled() {
+            return None;
+        }
+        let meta = reader.key_column_meta(property)?;
+        let key = Key::KeyColumn(self.sst_cache_path(desc), desc.id, property.to_string());
+        if let Some(Entry::KeyColumn(column)) = cache_get(&key) {
+            return Some(KeyColumnSource::Cached(column));
+        }
+        let decoded: u64 = meta
+            .blocks
+            .iter()
+            .map(|block| u64::from(block.decoded_len))
+            .sum();
+        // A column that cannot be cached (see `key_column`) would be decoded
+        // and dropped on every read: its pages answer instead.
+        if decoded > (budget_bytes() / 2) as u64 {
+            return None;
+        }
+        Some(KeyColumnSource::Unloaded(decoded))
+    }
+
+    /// `property`'s key column of `desc`, loaded once and cached; `None`
+    /// when it fails validation (the pages then answer) or does not fit the
+    /// cache budget.
+    async fn key_column(
+        &self,
+        reader: &NodePropertyPageReader,
+        desc: &SstDescriptor,
+        property: &str,
+    ) -> Result<Option<Arc<KeyColumn>>> {
+        let key = Key::KeyColumn(self.sst_cache_path(desc), desc.id, property.to_string());
+        if let Some(Entry::KeyColumn(column)) = cache_get(&key) {
+            return Ok(Some(column));
+        }
+        let flight = single_flight(&key).await;
+        let _guard = flight.lock().await;
+        if let Some(Entry::KeyColumn(column)) = cache_get(&key) {
+            return Ok(Some(column));
+        }
+        let column = match reader.load_key_column(property).await {
+            Ok(Some(column)) => Arc::new(column),
+            Ok(None) => return Ok(None),
+            Err(error) if declines(&error) || matches!(error, Error::Corrupted { .. }) => {
+                tracing::warn!(
+                    path = %desc.path,
+                    property,
+                    error = %error,
+                    "node key column unavailable; reading its property pages"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let weight = column.estimated_bytes();
+        if weight > budget_bytes() / 2 {
+            return Ok(None);
+        }
+        KEY_COLUMN_LOADS.fetch_add(1, Ordering::Relaxed);
+        cache_insert(key, Entry::KeyColumn(column.clone()), weight);
+        Ok(Some(column))
+    }
+
+    /// Fill `property` into `out` (parallel to `rows`, ascending by row)
+    /// from `pages`, the `(page, first, end)` runs of `rows` each page
+    /// covers. `None` when a page is unavailable.
+    async fn fill_property(
+        &self,
+        reader: &NodePropertyPageReader,
+        desc: &SstDescriptor,
+        property: &str,
+        rows: &[(usize, [u8; 16])],
+        pages: &[PageRun],
+        out: &mut [BTreeMap<String, Value>],
+    ) -> Result<Option<()>> {
+        for &(page, at, end) in pages {
+            let Some(decoded) = self.decoded_page(reader, desc, property, page).await? else {
+                return Ok(None);
+            };
+            for position in at..end {
+                if let Some(value) = decoded.value_at(rows[position].0 as u64) {
+                    out[position].insert(property.to_string(), value);
+                }
+            }
+        }
+        Ok(Some(()))
     }
 
     async fn decoded_page(
