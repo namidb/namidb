@@ -23,9 +23,14 @@ memtable bound and the engine holds less memory; restore points can be thinned
 (opt-in); and manifest bodies are smaller. Cypher answers that differed from
 openCypher (comparison chains, value semantics, pattern forms in expressions,
 unbounded `shortestPath`) are fixed, and graph reads do less work: in-memory
-adjacency is on by default, top-k and aggregates stream through expansions,
-correlated subqueries reuse their answers within a statement, and chains
-toward a bound node walk from it. There is no storage format change: a bucket
+adjacency is on by default and smaller, top-k and aggregates stream through
+expansions, correlated subqueries reuse their answers within a statement,
+chains toward a bound node walk from it, whole-pattern `OPTIONAL MATCH` runs
+as a hash join, endpoints are read only for the properties a query uses,
+relationships are read a frontier at a time, rows share their node values,
+and the node-view cache survives scans and no longer serialises readers.
+Short reads reuse the plan of a repeated statement and no longer queue
+behind long reads. There is no storage format change: a bucket
 written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
 2). See **Upgrade and rollback**.
 
@@ -141,21 +146,6 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
 
 ### Changed
 
-- **A streamed single-hop aggregate counts what it holds against the row
-  cap.** `MATCH (a)-[:R]->(b) RETURN a.k, count(*)` (any aggregate with a
-  streamed fold, over one hop and its filters) folds each expanded row as the
-  hop produces it and holds only its groups, yet it was refused with the row
-  cap (`NAMIDB_QUERY_ROW_CAP`, default 1,000,000) once more rows than the cap
-  had streamed through it. The cap now counts the groups the fold holds and
-  the rows it returns; the per-query memory limit still bounds the fold.
-  Such a statement now answers; one that holds more groups than the cap is
-  still refused. On a social-network dataset of 3.2 million messages,
-  `MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message) RETURN p.id, count(m),
-  max(m.length)` was refused after 20 to 24 s on 4 cores; it now answers
-  (the same rows as another graph database) in 111 s with a 3.5 GB peak, so
-  it needs a query timeout above the 30 s default.
-  `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` counts the streamed rows as 3.6 did.
-
 - **Flushes start earlier.** A committed write starts a flush once the
   memtable reaches `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB, unchanged)
   and now at the latest at half of the memtable hard bound (twice
@@ -249,6 +239,21 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   less. Most of what remains of such a query is decoding each endpoint's
   whole record to read its sort key: a node-view cache large enough for the
   working set (`NAMIDB_NODE_CACHE_BUDGET_MIB`) removes most of it when warm.
+- **A streamed single-hop aggregate counts what it holds against the row
+  cap.** `MATCH (a)-[:R]->(b) RETURN a.k, count(*)` (any aggregate with a
+  streamed fold, over one hop and its filters) folds each expanded row as the
+  hop produces it and holds only its groups, yet it was refused with the row
+  cap (`NAMIDB_QUERY_ROW_CAP`, default 1,000,000) once more rows than the cap
+  had streamed through it. The cap now counts the groups the fold holds and
+  the rows it returns; the per-query memory limit still bounds the fold.
+  Such a statement now answers; one that holds more groups than the cap is
+  still refused. On a social-network dataset of 3.2 million messages,
+  `MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message) RETURN p.id, count(m),
+  max(m.length)` was refused after 20 to 24 s on 4 cores; it now answers
+  (the same rows as another graph database) in 111 s with a 3.5 GB peak, so
+  it needs a query timeout above the 30 s default.
+  `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` counts the streamed rows as 3.6 did.
+
 - **Projected endpoint reads.** When an expansion's endpoints are bound with
   only some of their properties (a filter and sort keys under a top-k, the
   properties a statement returns or aggregates), each endpoint used to be
@@ -396,6 +401,18 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   person's friends from 150 and 580 ms to 3 ms; the same over friends and
   friends of friends, refused before by the per-query memory limit, now
   answers. `NAMIDB_ANCHOR_SELECTIVITY=0` keeps the written order.
+- **Chains toward a bound node with a filtered first node.** The two rules
+  above kept the written plan when the chain's first node had a filter that
+  pushdown folds into its scan (`(p:Person {gender: 'female'})-...`,
+  `WHERE p.age < 30`). The folded filter is now turned back into the exact
+  expression it came from and applied on top of the walk from the bound end,
+  and the cost check starts the walk from the scan on the rows that filter
+  keeps. Answers are unchanged (checked against the written plan and the
+  naive plan over generated graphs). On the dataset above, a two-hop chain
+  from persons of one gender toward a bound person went from 85 to 2.6 ms,
+  one from the comments of one browser from 630 to 5 ms, and one from the
+  long posts of a collected list of friends from 340 to 4 ms.
+  `NAMIDB_ANCHOR_SCAN_PREDICATES=0` keeps the written plan for such chains.
 - **The node-view cache keeps what is reused, gets a real share of the
   cache maximum, and no longer serialises readers.** The cache of decoded
   node records shared across queries evicted first in, first out, so a read
@@ -502,18 +519,6 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   16 (on the dataset above, eight cores), and from 5.4 to 3.3 s with one
   connection on a dataset ten times larger. `NAMIDB_ENDPOINT_VALUE_HOIST=0`
   hoists every call as a node, as before.
-- **Chains toward a bound node with a filtered first node.** The two rules
-  above kept the written plan when the chain's first node had a filter that
-  pushdown folds into its scan (`(p:Person {gender: 'female'})-...`,
-  `WHERE p.age < 30`). The folded filter is now turned back into the exact
-  expression it came from and applied on top of the walk from the bound end,
-  and the cost check starts the walk from the scan on the rows that filter
-  keeps. Answers are unchanged (checked against the written plan and the
-  naive plan over generated graphs). On the dataset above, a two-hop chain
-  from persons of one gender toward a bound person went from 85 to 2.6 ms,
-  one from the comments of one browser from 630 to 5 ms, and one from the
-  long posts of a collected list of friends from 340 to 4 ms.
-  `NAMIDB_ANCHOR_SCAN_PREDICATES=0` keeps the written plan for such chains.
 - **Rows share their node values.** Every row an expansion produces is a
   copy of its input row, and that copy duplicated each node the row held,
   label set and property map included; every filter or projection that
@@ -568,6 +573,33 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   before, 0.5 to 1.2 ms after) and from 14,400 to 19,800 at 64. Answers are
   unchanged.
 
+- **Point reads no longer queue behind long reads.** When every read slot
+  (`NAMIDB_MAX_CONCURRENT_QUERIES`, two per CPU) was taken by long reads, a
+  lookup by id or key waited in the same queue as they did: at 64
+  connections running a mix of long and short reads, the short reads'
+  median rose from about 1 ms to over a second. A bounded point read
+  (every start a lookup by id or by an indexed property, at most three
+  single-hop expansions, then only filters, projections, top-k, `DISTINCT`
+  and aggregates, with no list loops or subqueries) now takes a slot of a
+  separate point-read lane while the read slots are full, so it runs
+  alongside the long reads instead of after them. The lane has one slot per
+  CPU (at least four; `NAMIDB_POINT_READ_SLOTS`, `0` turns it off) and is
+  used only when the read slots are full; every other read queues exactly
+  as before, and answers do not change. `namidb_point_reads_on_lane_total`
+  counts the reads it admitted.
+- **Local-file stores read cached pages on the calling thread.** Every
+  range-cache miss on a `file://` store went to a separate I/O thread and
+  back: two thread wake-ups per read. With every CPU busy each wake-up
+  waited for a time slice, and at 16 concurrent statements those I/O
+  threads spent more time waiting to run than the reads took (about 140 s
+  of run-queue wait in a 92 s run). On Linux a ranged read whose file and
+  pages are already in the page cache is now served where it is asked
+  (`openat2` with `RESOLVE_CACHED`, `preadv2` with `RWF_NOWAIT`, neither of
+  which waits for the disk); any read that would block, or a kernel, file
+  system or seccomp filter without those calls, goes to the I/O threads as
+  before. The bytes, metadata and ETags are the same either way.
+  `namidb_local_file_reads_total{path}` counts both;
+  `NAMIDB_LOCAL_PAGE_CACHE_READS=0` sends every read to the I/O threads.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
