@@ -19,10 +19,15 @@ crates.io release will establish and document that API explicitly.
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take
 seconds instead of minutes, so sustained batch ingest no longer runs into the
-memtable bound and the engine holds less memory; restore points
-can be thinned (opt-in); and manifest bodies are smaller. There is no storage
-format change: a bucket written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it
-is in storage format 2). See **Upgrade and rollback**.
+memtable bound and the engine holds less memory; restore points can be thinned
+(opt-in); and manifest bodies are smaller. Cypher answers that differed from
+openCypher (comparison chains, value semantics, pattern forms in expressions,
+unbounded `shortestPath`) are fixed, and graph reads do less work: in-memory
+adjacency is on by default, top-k and aggregates stream through expansions,
+correlated subqueries reuse their answers within a statement, and chains
+toward a bound node walk from it. There is no storage format change: a bucket
+written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
+2). See **Upgrade and rollback**.
 
 ### Added
 
@@ -284,10 +289,10 @@ is in storage format 2). See **Upgrade and rollback**.
   the last level of a bounded search (`*1..3`), when fewer targets remain
   than nodes on the frontier, reads the remaining targets' relationships
   with the pattern reversed instead of every frontier node's. The paths
-  returned are the same. IC1 (one person to the persons of a first name, at
-  most 3 hops), with one connection and warm caches, took 860 ms on a graph
-  of 330,000 nodes and now takes about 20 ms, and 7.4 s on a graph ten times
-  larger and now about 100 ms.
+  returned are the same. A search from one person to every person of a
+  given first name within 3 hops, with one connection and warm caches, took
+  860 ms on a graph of 330,000 nodes and now takes about 20 ms, and 7.4 s on
+  a graph ten times larger and now about 100 ms.
 - **Chains toward a bound node walk from it.** A pattern written from a new
   labelled node toward a node an earlier clause bound
   (`MATCH (a:Person {id: $x}) WITH a MATCH (m:Comment)-[:HAS_CREATOR]->(q)-[:KNOWS]-(a)`)
