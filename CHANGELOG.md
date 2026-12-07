@@ -315,6 +315,10 @@ under **Known differences**.
 - Maps are not ordered by `<` (the comparison is null).
 - `shortestPath` with a lower bound of 2 or more finds no path when the two
   endpoints are adjacent; the reference engine refuses that form.
+- A `WHERE` on the path of a `shortestPath` (`WHERE all(r IN
+  relationships(p) WHERE r.w > 2)`) filters the shortest path the search
+  found: when that path fails the predicate there is no row. The reference
+  engine instead searches for the shortest path that satisfies it.
 
 ### Upgrade and rollback
 
