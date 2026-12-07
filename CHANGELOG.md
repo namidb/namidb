@@ -278,6 +278,16 @@ is in storage format 2). See **Upgrade and rollback**.
   the person's interests took 75 to 80% less time, and a path weighting that
   runs two 3-hop pattern comprehensions per relationship of every shortest
   path 20 to 25% less.
+- **shortestPath from one start node to many targets.** The search that
+  serves every target of one start node now reads the nodes of the paths it
+  returns in one batch instead of one storage read after the other, and on
+  the last level of a bounded search (`*1..3`), when fewer targets remain
+  than nodes on the frontier, reads the remaining targets' relationships
+  with the pattern reversed instead of every frontier node's. The paths
+  returned are the same. IC1 (one person to the persons of a first name, at
+  most 3 hops), with one connection and warm caches, took 860 ms on a graph
+  of 330,000 nodes and now takes about 20 ms, and 7.4 s on a graph ten times
+  larger and now about 100 ms.
 
 ### Fixed
 
@@ -363,6 +373,12 @@ under **Known differences**.
   name, at most 3 hops) timed out at 30 s on a graph of 330,000 nodes, and
   IC14 with it. The search now keeps node ids and reads the nodes of the
   paths it returns only.
+- **shortestPath to several targets over a deleted node.** The search from
+  one start node to two or more targets could step through a node deleted
+  without its relationships (left by older data or the embedded
+  `tombstone_node` API), and return a path through it with a null node.
+  Like the single-pair search, it now checks the nodes of the paths it
+  returns and searches again without the deleted ones.
 - **A pattern that starts at a new unlabelled node and reaches a bound
   one** (the `OPTIONAL MATCH
   (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum)` of IC5, with
