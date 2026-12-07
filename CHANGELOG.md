@@ -499,6 +499,25 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   one from the comments of one browser from 630 to 5 ms, and one from the
   long posts of a collected list of friends from 340 to 4 ms.
   `NAMIDB_ANCHOR_SCAN_PREDICATES=0` keeps the written plan for such chains.
+- **Rows share their node values.** Every row an expansion produces is a
+  copy of its input row, and that copy duplicated each node the row held,
+  label set and property map included; every filter or projection that
+  dropped a row then freed those copies one by one. Node values are now
+  shared by the rows that hold them and copied only when a write changes one
+  (what each row sees after a `SET` or `REMOVE` is unchanged). The
+  working-memory estimate still charges every holder the whole node, so
+  every memory decision is unchanged; it now sizes each shared node once per
+  estimate instead of once per holder (`NAMIDB_SHARED_HEAP_MEMO=0` sizes
+  every holder from scratch). Answers are unchanged (checked against the
+  previous build and another graph database on randomized queries and
+  writes, and on a social-network dataset of some 300,000 nodes). On that
+  dataset, with one connection and warm caches, the multi-hop reads that
+  carry several nodes per row take 10 to 45% less time (for example friend
+  recommendations 131 to 75 ms, friends of friends seen in two countries 819
+  to 575 ms), on a graph ten times larger 6 to 37% less (friend
+  recommendations 1.07 to 0.68 s), the short reads are unchanged, and 16
+  connections running the whole read set complete about 12% more statements
+  per second.
 
 ### Fixed
 
