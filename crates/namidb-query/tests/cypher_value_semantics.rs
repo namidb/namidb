@@ -44,7 +44,7 @@ async fn value_semantics_match_the_reference() {
             ("[1, 2, 3][..null]", NULL),
             ("round(-2.5)", f(-2.0)),
             ("round(2.5)", f(3.0)),
-            ("round(-0.5)", f(-0.0)),
+            ("round(-0.5)", f(0.0)),
             ("round(-1.4)", f(-1.0)),
             ("toInteger('4.7')", i(4)),
             ("toInteger('-4.7')", i(-4)),

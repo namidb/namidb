@@ -1462,15 +1462,14 @@ fn call_scalar_function(
         // `round`/`floor`/`ceil`/`sqrt` always return a Float, matching
         // Neo4j; an integer argument is promoted first.
         // One-argument `round` rounds a half towards positive infinity, as
-        // Neo4j does: `round(-2.5)` is -2.0, `round(2.5)` is 3.0.
+        // Neo4j does: `round(-2.5)` is -2.0, `round(2.5)` is 3.0. A zero
+        // result is a positive zero (`round(-0.4)` is 0.0, not -0.0), as the
+        // integer Neo4j rounds to is.
         "round" if args.len() <= 1 => single_arg(name, args, span).map(|v| {
             num_to_float(v, |x| {
                 let r = x.round();
-                if (r - x).abs() == 0.5 {
-                    x.ceil()
-                } else {
-                    r
-                }
+                let r = if (r - x).abs() == 0.5 { x.ceil() } else { r };
+                r + 0.0
             })
         }),
         "floor" => single_arg(name, args, span).map(|v| num_to_float(v, f64::floor)),
@@ -3434,6 +3433,23 @@ mod tests {
         assert_eq!(
             s("euclidean_distance([0, 0], [3, 4])"),
             RuntimeValue::Float(5.0)
+        );
+    }
+
+    #[test]
+    fn one_argument_round_never_returns_negative_zero() {
+        for src in ["round(-0.5)", "round(-0.4)", "round(-0.0)", "round(0.4)"] {
+            match eval_str(src, &Row::new(), &Params::new()) {
+                RuntimeValue::Float(f) => {
+                    assert_eq!(f, 0.0, "{src}");
+                    assert!(f.is_sign_positive(), "{src} gave -0.0");
+                }
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            eval_str("round(-2.5)", &Row::new(), &Params::new()),
+            RuntimeValue::Float(-2.0)
         );
     }
 
