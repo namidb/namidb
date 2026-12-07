@@ -865,6 +865,13 @@ fn lower_match_body(
     let mut plan = input;
     let mut where_ = m.where_.clone();
     if let Some(w) = where_.as_mut() {
+        let introduced: BTreeSet<String> = crate::optimize::match_clause_aliases(patterns, None)
+            .into_iter()
+            .filter(|a| !ctx.bindings.contains(a))
+            .collect();
+        add_implied_in_lists(w, &introduced);
+    }
+    if let Some(w) = where_.as_mut() {
         if let Some(p) = plan.take() {
             plan = Some(subquery_expr::hoist_bound_endpoints(w, p, ctx)?);
         }
@@ -1097,6 +1104,142 @@ fn attach_where(
         plan = subquery_expr::filter_with_subqueries(plan, with_subqueries, ctx)?;
     }
     Ok(plan)
+}
+
+/// `WHERE (a.id = $x AND b.id = $y) OR (a.id = $y AND b.id = $x)` keeps
+/// only rows whose `a.id` is `$x` or `$y`, but no single conjunct says so, so
+/// nothing anchors `a` and the whole pattern is enumerated before the `OR`
+/// filters it (the pattern comprehensions of IC14). For every property of a
+/// variable this `MATCH` introduces that each disjunct of a top-level `OR`
+/// pins with an equality, add the implied `a.id IN [$x, $y]` as one more
+/// conjunct, which the lookup rules can anchor on. The `OR` stays: the new
+/// conjunct holds whenever it does, so the rows kept are the same. Only
+/// equalities with a stable right side (literals, parameters, variables,
+/// property reads, `id`, `elementId`, `startNode`, `endNode`) are used.
+fn add_implied_in_lists(where_: &mut Expression, introduced: &BTreeSet<String>) {
+    fn or_terms(expr: &Expression, out: &mut Vec<Expression>) {
+        match &expr.kind {
+            ExpressionKind::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+            } => {
+                or_terms(left, out);
+                or_terms(right, out);
+            }
+            _ => out.push(expr.clone()),
+        }
+    }
+    fn stable(expr: &Expression) -> bool {
+        match &expr.kind {
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Parameter(_)
+            | ExpressionKind::Variable(_) => true,
+            ExpressionKind::Property(p) => stable(&p.target),
+            ExpressionKind::FunctionCall {
+                name,
+                args,
+                distinct: false,
+            } => {
+                name.segments.len() == 1
+                    && matches!(
+                        name.segments[0].name.to_ascii_lowercase().as_str(),
+                        "id" | "elementid" | "startnode" | "endnode"
+                    )
+                    && args.iter().all(stable)
+            }
+            _ => false,
+        }
+    }
+    // `(variable, key) -> value` for each `v.k = value` conjunct.
+    fn pins(
+        disjunct: &Expression,
+        introduced: &BTreeSet<String>,
+    ) -> BTreeMap<(String, String), Expression> {
+        let mut out = BTreeMap::new();
+        for term in collect_and_terms(disjunct) {
+            let ExpressionKind::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } = &term.kind
+            else {
+                continue;
+            };
+            for (side, value) in [(left, right), (right, left)] {
+                let ExpressionKind::Property(p) = &side.kind else {
+                    continue;
+                };
+                let ExpressionKind::Variable(v) = &p.target.kind else {
+                    continue;
+                };
+                if !introduced.contains(&v.name)
+                    || !stable(value)
+                    || crate::optimize::expression_aliases(value).contains(&v.name)
+                {
+                    continue;
+                }
+                out.entry((v.name.clone(), p.key.name.clone()))
+                    .or_insert_with(|| (**value).clone());
+            }
+        }
+        out
+    }
+    const MAX_DISJUNCTS: usize = 16;
+    let mut implied = Vec::new();
+    for term in collect_and_terms(where_) {
+        let mut disjuncts = Vec::new();
+        or_terms(&term, &mut disjuncts);
+        if disjuncts.len() < 2 || disjuncts.len() > MAX_DISJUNCTS {
+            continue;
+        }
+        let per: Vec<_> = disjuncts.iter().map(|d| pins(d, introduced)).collect();
+        for ((var, key), first) in &per[0] {
+            let k = (var.clone(), key.clone());
+            let mut values = vec![first.clone()];
+            if !per[1..].iter().all(|m| match m.get(&k) {
+                Some(v) => {
+                    values.push(v.clone());
+                    true
+                }
+                None => false,
+            }) {
+                continue;
+            }
+            let span = term.span;
+            implied.push(Expression {
+                kind: ExpressionKind::In {
+                    item: Box::new(Expression {
+                        kind: ExpressionKind::Property(Box::new(ast::PropertyAccess {
+                            target: Expression {
+                                kind: ExpressionKind::Variable(ast::Identifier::new(
+                                    var.clone(),
+                                    span,
+                                )),
+                                span,
+                            },
+                            key: ast::Identifier::new(key.clone(), span),
+                            span,
+                        })),
+                        span,
+                    }),
+                    list: Box::new(Expression {
+                        kind: ExpressionKind::List(values),
+                        span,
+                    }),
+                },
+                span,
+            });
+        }
+    }
+    if implied.is_empty() {
+        return;
+    }
+    let mut terms = implied;
+    terms.extend(collect_and_terms(where_));
+    if let Some(rebuilt) = rebuild_and_chain(terms) {
+        *where_ = rebuilt;
+    }
 }
 
 fn collect_and_terms(expr: &Expression) -> Vec<Expression> {
