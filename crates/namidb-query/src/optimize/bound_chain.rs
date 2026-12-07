@@ -1,0 +1,505 @@
+//! Start a multi-hop chain at the end an earlier clause bound (3.7).
+//!
+//! `MATCH (a:Person {id: $x}) WITH a MATCH (p:Person)-[:KNOWS]-(q)-[:KNOWS]-(a)`
+//! lowers to a cross product of the bound `a` with a scan of every `Person`,
+//! then walks `p -> q` from every scanned node and keeps the walks whose last
+//! hop closes on `a` (a back-reference). The written pattern only names `a`
+//! at its far end; the walk from `a` back to `p` reads the same rows from a
+//! few adjacency lists instead of the whole label's.
+//!
+//! [`super::anchor_choice::apply_bound_endpoint_start`] does this for a
+//! single hop. This pass takes a straight chain of two or more single hops:
+//!
+//! ```text
+//! Expand(q -> a, back-reference)        Filter (chain filters)
+//!   [Filter]                              Expand(q -> p, p's labels)
+//!   Expand(p -> q)               ==>        Expand(a -> q, q's labels)
+//!     CrossProduct(bound, scan p)             [Filter a's labels]
+//!                                               bound
+//! ```
+//!
+//! The rows are those of the left-to-right plan: every node keeps its label
+//! check on the hop that now reaches it (the bound node's own, from the old
+//! back-reference, moves into a filter on the bound side), a relationship
+//! value carries its stored endpoints whatever the traversal direction, the
+//! filters ride on top where pushdown sinks them again, and relationship
+//! uniqueness is re-linked to the new hop order.
+//!
+//! Taken only when statistics price the walk from the bound end (per bound
+//! row) no higher than the walk from the scan. Out of scope: OPTIONAL,
+//! variable-length, shortest-path and path-bound hops, a back-reference
+//! anywhere but on the last hop, a scan with storage-level predicates, and
+//! an unnamed hop whose uniqueness partner would come after it.
+//! `NAMIDB_ANCHOR_SELECTIVITY=0` turns the pass off.
+
+use std::collections::BTreeSet;
+
+use crate::cost::cardinality::branch_factor;
+use crate::cost::StatsCatalog;
+use crate::parser::ast::Expression;
+use crate::parser::RelationshipDirection;
+use crate::parser::RelationshipLength;
+use crate::plan::{LogicalPlan, ShortestMode};
+
+use super::anchor_choice::invert;
+use super::and_chain;
+
+pub fn apply_bound_chain_start(mut plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
+    if !crate::exec::plan_routes::enabled(crate::exec::plan_routes::Route::AnchorSelectivity) {
+        return plan;
+    }
+    visit(&mut plan, catalog);
+    plan
+}
+
+fn visit(plan: &mut LogicalPlan, catalog: &StatsCatalog) {
+    for child in plan.children_mut() {
+        visit(child, catalog);
+    }
+    if let Some(rewritten) = start_chain_from_bound_end(plan, catalog) {
+        *plan = rewritten;
+    }
+}
+
+/// One single hop of the chain, borrowed from the plan.
+struct Hop<'p> {
+    source: &'p String,
+    edge_type: &'p Option<Vec<String>>,
+    direction: RelationshipDirection,
+    rel_alias: &'p Option<String>,
+    target_alias: &'p String,
+    target_labels: &'p Vec<String>,
+    unique_rels: &'p Vec<String>,
+}
+
+/// A plain hop: single, required, no path or shortest-path binding.
+fn plain_hop(plan: &LogicalPlan, back_reference_wanted: bool) -> Option<(Hop<'_>, &LogicalPlan)> {
+    let LogicalPlan::Expand {
+        input,
+        source,
+        edge_type,
+        direction,
+        rel_alias,
+        target_alias,
+        target_labels,
+        length,
+        optional: false,
+        back_reference,
+        shortest: ShortestMode::None,
+        path_binding: None,
+        unique_rels,
+    } = plan
+    else {
+        return None;
+    };
+    if *back_reference != back_reference_wanted || !single_hop(length) || source == target_alias {
+        return None;
+    }
+    Some((
+        Hop {
+            source,
+            edge_type,
+            direction: *direction,
+            rel_alias,
+            target_alias,
+            target_labels,
+            unique_rels,
+        },
+        input.as_ref(),
+    ))
+}
+
+fn single_hop(length: &Option<RelationshipLength>) -> bool {
+    length.is_none()
+}
+
+/// Average degree of a typed hop whose every type the catalog measured.
+fn known_degree(
+    catalog: &StatsCatalog,
+    edge_type: Option<&[String]>,
+    direction: RelationshipDirection,
+) -> Option<f64> {
+    let types = edge_type.filter(|types| !types.is_empty())?;
+    if types.iter().any(|t| catalog.edge_type(t).is_none()) {
+        return None;
+    }
+    Some(branch_factor(catalog, Some(types), direction))
+}
+
+/// Rows read by a walk: `start` rows, then each hop multiplies by its degree.
+fn walk_cost<'h>(
+    catalog: &StatsCatalog,
+    start: f64,
+    hops: impl Iterator<Item = (Option<&'h [String]>, RelationshipDirection)>,
+) -> Option<f64> {
+    let mut rows = start;
+    let mut cost = start;
+    for (edge_type, direction) in hops {
+        rows *= known_degree(catalog, edge_type, direction)?;
+        cost += rows;
+    }
+    Some(cost)
+}
+
+/// The scanned side of the cross product: a bare `NodeScan` of `root`, or a
+/// filter on that alias alone over one.
+fn scan_side<'p>(side: &'p LogicalPlan, root: &str) -> Option<(&'p Option<String>, Option<&'p Expression>)> {
+    let (scan, filter) = match side {
+        LogicalPlan::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
+        other => (other, None),
+    };
+    let LogicalPlan::NodeScan {
+        label,
+        alias,
+        predicates,
+        ..
+    } = scan
+    else {
+        return None;
+    };
+    if alias != root || !predicates.is_empty() {
+        return None;
+    }
+    if filter.is_some_and(|f| super::expression_aliases(f).iter().any(|a| a != root)) {
+        return None;
+    }
+    Some((label, filter))
+}
+
+fn start_chain_from_bound_end(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<LogicalPlan> {
+    // The closing hop, then the chain below it down to the cross product.
+    let (last, mut below) = plain_hop(plan, true)?;
+    let mut hops: Vec<Hop<'_>> = vec![last];
+    let mut filters: Vec<&Expression> = Vec::new();
+    let (left, right) = loop {
+        match below {
+            LogicalPlan::Filter { input, predicate } => {
+                filters.push(predicate);
+                below = input.as_ref();
+            }
+            LogicalPlan::CrossProduct { left, right } => break (left.as_ref(), right.as_ref()),
+            other => {
+                let (hop, input) = plain_hop(other, false)?;
+                hops.push(hop);
+                below = input;
+            }
+        }
+    };
+    // Two hops at least: one is `apply_bound_endpoint_start`'s.
+    if hops.len() < 2 {
+        return None;
+    }
+    // Bottom-up order from here: hops[0] leaves the scanned root.
+    hops.reverse();
+    filters.reverse();
+    // A straight chain: each hop leaves the node the previous one reached.
+    for pair in hops.windows(2) {
+        if pair[1].source != pair[0].target_alias {
+            return None;
+        }
+    }
+    let root = hops[0].source;
+    let closing = &hops[hops.len() - 1];
+    let bound_alias = closing.target_alias;
+    let (bound, (scan_label, scan_filter)) = match (scan_side(right, root), scan_side(left, root)) {
+        (Some(scan), _) => (left, scan),
+        (None, Some(scan)) => (right, scan),
+        (None, None) => return None,
+    };
+    let produced = super::produced_aliases(bound);
+    if !produced.contains(bound_alias) || produced.contains(root) {
+        return None;
+    }
+    // Every node and relationship the chain binds is new to the bound side
+    // (the closing hop's target is the one exception: it is the bound node).
+    let mut chain_nodes: BTreeSet<&String> = BTreeSet::new();
+    chain_nodes.insert(root);
+    for hop in &hops[..hops.len() - 1] {
+        if produced.contains(hop.target_alias) || !chain_nodes.insert(hop.target_alias) {
+            return None;
+        }
+    }
+    if chain_nodes.contains(bound_alias) {
+        return None;
+    }
+    let chain_rels: BTreeSet<&String> = hops.iter().filter_map(|h| h.rel_alias.as_ref()).collect();
+    if chain_rels.iter().any(|r| produced.contains(*r) || chain_nodes.contains(*r))
+        || chain_rels.len() != hops.iter().filter(|h| h.rel_alias.is_some()).count()
+    {
+        return None;
+    }
+    // Uniqueness partners are chain relationships or the bound side's.
+    if hops.iter().any(|h| {
+        h.unique_rels
+            .iter()
+            .any(|r| !chain_rels.contains(r) && !produced.contains(r))
+    }) {
+        return None;
+    }
+    // Reversed, every hop comes after the ones that followed it: an unnamed
+    // hop that listed an earlier chain relationship cannot be checked then.
+    if hops
+        .iter()
+        .any(|h| h.rel_alias.is_none() && h.unique_rels.iter().any(|r| chain_rels.contains(r)))
+    {
+        return None;
+    }
+    // Cost, per bound row: the walk from the scan reads the label and every
+    // hop forward; the walk from the bound node reads the hops reversed.
+    let scan_rows = match scan_label {
+        Some(label) => catalog.label(label).map(|stats| stats.node_count as f64)?,
+        None => match catalog.total_nodes() {
+            0 => return None,
+            total => total as f64,
+        },
+    };
+    let forward = walk_cost(
+        catalog,
+        scan_rows,
+        hops.iter().map(|h| (h.edge_type.as_deref(), h.direction)),
+    )?;
+    let reversed = walk_cost(
+        catalog,
+        1.0,
+        hops.iter()
+            .rev()
+            .map(|h| (h.edge_type.as_deref(), invert(h.direction))),
+    )?;
+    if reversed > forward {
+        return None;
+    }
+
+    // The bound node's labels were the closing hop's target check.
+    let span = filters
+        .first()
+        .map(|f| f.span)
+        .unwrap_or_else(|| crate::parser::SourceSpan::point(0));
+    let bound_labels: Vec<Expression> = closing
+        .target_labels
+        .iter()
+        .map(|l| crate::plan::lower::build_label_eq(bound_alias, l, span))
+        .collect();
+    let mut rebuilt = match and_chain(bound_labels) {
+        Some(predicate) => LogicalPlan::Filter {
+            input: Box::new(bound.clone()),
+            predicate,
+        },
+        None => bound.clone(),
+    };
+    // Walk back: hop i now reaches its own source, whose labels the hop
+    // before it (or the scan) checked.
+    let labels_of_source = |i: usize| -> Vec<String> {
+        if i == 0 {
+            scan_label.iter().cloned().collect()
+        } else {
+            hops[i - 1].target_labels.clone()
+        }
+    };
+    let new_order: Vec<usize> = (0..hops.len()).rev().collect();
+    for (position, &i) in new_order.iter().enumerate() {
+        let hop = &hops[i];
+        let mut unique_rels: Vec<String> = hop
+            .unique_rels
+            .iter()
+            .filter(|r| produced.contains(*r))
+            .cloned()
+            .collect();
+        unique_rels.extend(new_order[..position].iter().filter_map(|&earlier| {
+            let earlier = &hops[earlier];
+            let name = earlier.rel_alias.as_ref()?;
+            let paired = hop.unique_rels.contains(name)
+                || hop
+                    .rel_alias
+                    .as_ref()
+                    .is_some_and(|mine| earlier.unique_rels.contains(mine));
+            paired.then(|| name.clone())
+        }));
+        rebuilt = LogicalPlan::Expand {
+            input: Box::new(rebuilt),
+            source: hop.target_alias.clone(),
+            edge_type: hop.edge_type.clone(),
+            direction: invert(hop.direction),
+            rel_alias: hop.rel_alias.clone(),
+            target_alias: hop.source.clone(),
+            target_labels: labels_of_source(i),
+            length: None,
+            optional: false,
+            back_reference: false,
+            shortest: ShortestMode::None,
+            path_binding: None,
+            unique_rels,
+        };
+    }
+    let mut on_top: Vec<Expression> = Vec::new();
+    if let Some(predicate) = scan_filter {
+        on_top.push(predicate.clone());
+    }
+    on_top.extend(filters.into_iter().cloned());
+    Some(match and_chain(on_top) {
+        Some(predicate) => LogicalPlan::Filter {
+            input: Box::new(rebuilt),
+            predicate,
+        },
+        None => rebuilt,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cost::{EdgeTypeStats, LabelStats, StatsCatalog};
+    use crate::plan::explain;
+
+    /// 10,000 persons, ~40 KNOWS each way, 100,000 posts with one creator.
+    fn catalog() -> StatsCatalog {
+        let mut cat = StatsCatalog::empty();
+        for (name, count) in [("Person", 10_000), ("Post", 100_000), ("City", 50)] {
+            cat.__test_insert_label(LabelStats {
+                name: name.into(),
+                node_count: count,
+                properties: Default::default(),
+            });
+        }
+        for (name, count, out, inn) in [
+            ("KNOWS", 400_000, 40.0, 40.0),
+            ("HAS_CREATOR", 100_000, 1.0, 10.0),
+            ("LOCATED", 10_000, 1.0, 200.0),
+        ] {
+            cat.__test_insert_edge_type(EdgeTypeStats {
+                name: name.into(),
+                edge_count: count,
+                avg_out_degree: out,
+                max_out_degree: 1_000,
+                avg_in_degree: inn,
+                max_in_degree: 1_000,
+                src_label: None,
+                dst_label: None,
+            });
+        }
+        cat
+    }
+
+    fn plan_of(q: &str) -> String {
+        let parsed = crate::parse(q).unwrap();
+        explain(&crate::plan(&parsed, &catalog()).unwrap())
+    }
+
+    #[test]
+    fn a_two_hop_chain_into_a_bound_node_walks_from_it() {
+        let p = plan_of(
+            "MATCH (a:Person {id: $x}) WITH a \
+             MATCH (p:Person)-[:KNOWS]-(q:Person)-[:KNOWS]-(a) RETURN p, q",
+        );
+        assert!(!p.contains("NodeScan label=Person alias=p"), "{p}");
+        assert!(!p.contains("CrossProduct"), "{p}");
+        assert!(p.contains("Expand source=a edge_type=KNOWS dir=-- rel="), "{p}");
+        assert!(p.contains("target=q:Person"), "{p}");
+        assert!(p.contains("Expand source=q edge_type=KNOWS dir=-- rel="), "{p}");
+        assert!(p.contains("target=p:Person"), "{p}");
+        assert!(!p.contains("back"), "{p}");
+    }
+
+    #[test]
+    fn directions_labels_and_filters_survive_the_walk_back() {
+        let p = plan_of(
+            "MATCH (a:Person {id: $x}) WITH a \
+             MATCH (m:Post)-[:HAS_CREATOR]->(q:Person)-[:KNOWS]->(a:Person) \
+             WHERE m.len > q.age AND q.age < a.age RETURN m",
+        );
+        assert!(!p.contains("NodeScan label=Post"), "{p}");
+        // a -> q inverted from q -[:KNOWS]-> a, q -> m from m -[:HAS_CREATOR]-> q.
+        assert!(p.contains("Expand source=a edge_type=KNOWS dir=<-"), "{p}");
+        assert!(p.contains("Expand source=q edge_type=HAS_CREATOR dir=<-"), "{p}");
+        assert!(p.contains("target=m:Post"), "{p}");
+        assert!(p.contains("m.len"), "{p}");
+        assert!(p.contains("q.age"), "{p}");
+        // The bound node's label check stays.
+        assert!(p.contains("__label_eq(a") || p.contains("a:Person"), "{p}");
+    }
+
+    #[test]
+    fn relationship_uniqueness_is_relinked_to_the_new_order() {
+        let parsed = crate::parse(
+            "MATCH (a:Person {id: $x}) WITH a \
+             MATCH (p:Person)-[r1:KNOWS]-(q:Person)-[r2:KNOWS]-(a) RETURN r1, r2",
+        )
+        .unwrap();
+        let plan = crate::plan(&parsed, &catalog()).unwrap();
+        // Walk the plan: the hop now binding r1 lists r2, which comes first.
+        fn find(plan: &crate::plan::LogicalPlan, out: &mut Vec<(String, Vec<String>)>) {
+            if let crate::plan::LogicalPlan::Expand {
+                rel_alias: Some(r),
+                unique_rels,
+                ..
+            } = plan
+            {
+                out.push((r.clone(), unique_rels.clone()));
+            }
+            for c in plan.children() {
+                find(c, out);
+            }
+        }
+        let mut hops = Vec::new();
+        find(&plan, &mut hops);
+        assert_eq!(
+            hops,
+            vec![
+                ("r1".to_string(), vec!["r2".to_string()]),
+                ("r2".to_string(), vec![]),
+            ],
+            "{}",
+            explain(&plan)
+        );
+    }
+
+    #[test]
+    fn shapes_out_of_scope_keep_the_written_plan() {
+        for q in [
+            // OPTIONAL: padding belongs to the written side.
+            "MATCH (a:Person {id: $x}) OPTIONAL MATCH (p:Person)-[:KNOWS]-(q:Person)-[:KNOWS]-(a) RETURN p",
+            // Variable length.
+            "MATCH (a:Person {id: $x}) WITH a MATCH (p:Person)-[:KNOWS*1..2]-(q:Person)-[:KNOWS]-(a) RETURN p",
+            // A scan with storage-level predicates.
+            "MATCH (a:Person {id: $x}) WITH a MATCH (p:Person {age: 3})-[:KNOWS]-(q:Person)-[:KNOWS]-(a) RETURN p",
+        ] {
+            let p = plan_of(q);
+            assert!(
+                p.contains("NodeScan label=Person alias=p") || p.contains("Argument"),
+                "{q}\n{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_walk_dearer_than_the_scan_keeps_the_scan() {
+        // One `:City`, one `LOCATED` edge out of each node: the walk from the
+        // scan reads three rows. The bound person is a hub (a million
+        // incoming `LIVES` edges): the walk back from it reads two million.
+        let mut cat = catalog();
+        cat.__test_insert_label(LabelStats {
+            name: "City".into(),
+            node_count: 1,
+            properties: Default::default(),
+        });
+        cat.__test_insert_edge_type(EdgeTypeStats {
+            name: "LIVES".into(),
+            edge_count: 1_000_000,
+            avg_out_degree: 1.0,
+            max_out_degree: 1,
+            avg_in_degree: 1_000_000.0,
+            max_in_degree: 1_000_000,
+            src_label: None,
+            dst_label: None,
+        });
+        let q = "MATCH (a:Person {id: $x}) WITH a \
+                 MATCH (c:City)-[:LOCATED]->(q:Person)-[:LIVES]->(a) RETURN c";
+        let parsed = crate::parse(q).unwrap();
+        let p = explain(&crate::plan(&parsed, &cat).unwrap());
+        assert!(p.contains("NodeScan label=City alias=c"), "{p}");
+        // A large scanned label with ordinary degrees walks from `a`.
+        let p = plan_of(
+            "MATCH (a:Person {id: $x}) WITH a \
+             MATCH (m:Post)-[:HAS_CREATOR]->(q:Person)-[:KNOWS]->(a) RETURN m",
+        );
+        assert!(!p.contains("NodeScan label=Post"), "{p}");
+    }
+}

@@ -1,0 +1,239 @@
+//! 3.7: a chain of hops from a new labelled node to a node an earlier clause
+//! bound walks from the bound node.
+//!
+//! Every check is differential: the same statement planned and executed
+//! with the anchor routes switched off (the left-to-right plan) is the
+//! oracle, on a flushed store with an unflushed delta on top. The new plan
+//! must also have dropped the scan of the chain's first node.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use namidb_core::id::{NamespaceId, NodeId};
+use namidb_core::schema::{DataType, EdgeTypeDef, LabelDef, PropertyDef, Schema, SchemaBuilder};
+use namidb_core::value::Value as CoreValue;
+use namidb_query::exec::plan_routes::{self, Route};
+use namidb_query::{execute, explain, lower, optimize, parse, LogicalPlan, Params, StatsCatalog};
+use namidb_storage::{EdgeWriteRecord, NamespacePaths, NodeWriteRecord, WriterSession};
+use object_store::memory::InMemory;
+use object_store::ObjectStore;
+
+const PEOPLE: usize = 60;
+const MESSAGES: usize = 240;
+
+fn schema() -> Schema {
+    SchemaBuilder::new()
+        .label(LabelDef {
+            name: "P".into(),
+            properties: vec![PropertyDef::new("k", DataType::Int64, false).unwrap()],
+        })
+        .unwrap()
+        .label(LabelDef {
+            name: "M".into(),
+            properties: vec![PropertyDef::new("k", DataType::Int64, false).unwrap()],
+        })
+        .unwrap()
+        .edge_type(EdgeTypeDef {
+            name: "R".into(),
+            src_label: "P".into(),
+            dst_label: "P".into(),
+            properties: vec![],
+        })
+        .unwrap()
+        .edge_type(EdgeTypeDef {
+            name: "S".into(),
+            src_label: "M".into(),
+            dst_label: "P".into(),
+            properties: vec![],
+        })
+        .unwrap()
+        .build()
+}
+
+fn node(k: i64) -> NodeWriteRecord {
+    let mut properties = BTreeMap::new();
+    properties.insert("k".to_string(), CoreValue::I64(k));
+    NodeWriteRecord {
+        properties,
+        schema_version: 1,
+        ..Default::default()
+    }
+}
+
+fn edge() -> EdgeWriteRecord {
+    EdgeWriteRecord {
+        properties: BTreeMap::new(),
+        schema_version: 1,
+    }
+}
+
+/// People in a ring with chords (`R`, directed, no parallel edges), and
+/// messages each created by one person (`S`). The last people, their edges
+/// and the last messages stay in the memtable.
+async fn corpus(name: &str) -> WriterSession {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
+    let mut writer = WriterSession::open(store, paths).await.unwrap();
+    let people: Vec<NodeId> = (0..PEOPLE).map(|_| NodeId::new()).collect();
+    let messages: Vec<NodeId> = (0..MESSAGES).map(|_| NodeId::new()).collect();
+    let write = |writer: &mut WriterSession, persons: std::ops::Range<usize>, msgs: std::ops::Range<usize>| {
+        for p in persons.clone() {
+            writer.upsert_node("P", people[p], &node(p as i64)).unwrap();
+        }
+        for p in persons {
+            for step in [1, 7] {
+                let q = (p + step) % PEOPLE;
+                writer.upsert_edge("R", people[p], people[q], &edge()).unwrap();
+            }
+            if p % 5 == 0 {
+                let q = (p * 13 + 3) % PEOPLE;
+                if q != p && q != (p + 1) % PEOPLE && q != (p + 7) % PEOPLE {
+                    writer.upsert_edge("R", people[p], people[q], &edge()).unwrap();
+                }
+            }
+        }
+        for m in msgs {
+            writer.upsert_node("M", messages[m], &node(m as i64)).unwrap();
+            writer
+                .upsert_edge("S", messages[m], people[(m * 7) % PEOPLE], &edge())
+                .unwrap();
+        }
+    };
+    write(&mut writer, 0..PEOPLE - 4, 0..MESSAGES - 10);
+    writer.commit_batch().await.unwrap();
+    writer.flush(schema()).await.unwrap();
+    writer.compact_l0(&schema()).await.unwrap();
+    write(&mut writer, PEOPLE - 4..PEOPLE, MESSAGES - 10..MESSAGES);
+    writer.commit_batch().await.unwrap();
+    writer
+}
+
+fn plan_of(writer: &WriterSession, query: &str) -> LogicalPlan {
+    let snapshot = writer.snapshot();
+    let catalog = StatsCatalog::from_manifest(&snapshot.manifest().manifest);
+    optimize(lower(&parse(query).unwrap()).unwrap(), &catalog)
+}
+
+/// Rows of `query` with the listed routes off (`None`: all on), sorted.
+async fn rows(writer: &WriterSession, query: &str, off: &[Route]) -> (Vec<String>, LogicalPlan) {
+    plan_routes::set_for_tests(Some(off));
+    let plan = plan_of(writer, query);
+    let snapshot = writer.snapshot();
+    let result = execute(&plan, &snapshot, &Params::new()).await;
+    plan_routes::set_for_tests(None);
+    let mut out: Vec<String> = result
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+        .iter()
+        .map(|row| {
+            row.bindings
+                .iter()
+                .map(|(column, value)| format!("{column}={value:?}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect();
+    out.sort();
+    (out, plan)
+}
+
+fn scans_alias(plan: &LogicalPlan, wanted: &str) -> bool {
+    matches!(plan, LogicalPlan::NodeScan { alias, .. } if alias == wanted)
+        || plan.children().into_iter().any(|c| scans_alias(c, wanted))
+}
+
+/// (statement, the chain's first node: no longer scanned, expected rows > 0)
+const CASES: [(&str, &str, bool); 10] = [
+    (
+        "MATCH (a:P {k: 3}) WITH a MATCH (x:P)-[:R]-(y:P)-[:R]-(a) RETURN x.k, y.k",
+        "x",
+        true,
+    ),
+    (
+        "MATCH (a:P) WHERE a.k < 4 WITH a MATCH (x:P)-[:R]->(y:P)-[:R]->(a) RETURN a.k, x.k, y.k",
+        "x",
+        true,
+    ),
+    (
+        "MATCH (a:P {k: 5}) WITH a MATCH (m:M)-[:S]->(y:P)-[:R]-(a) WHERE m.k % 3 = y.k % 3 \
+         RETURN m.k, y.k",
+        "m",
+        true,
+    ),
+    (
+        "MATCH (a:P {k: 7}) WITH a MATCH (x:P)-[r1:R]-(y:P)-[r2:R]-(z:P)-[r3:R]-(a) \
+         RETURN x.k, y.k, z.k, startNode(r1).k, endNode(r3).k",
+        "x",
+        true,
+    ),
+    (
+        "MATCH (a:P {k: 2}) WITH a MATCH p = (x:P)-[:R]-(y:P)-[:R]-(a) \
+         RETURN [n IN nodes(p) | n.k] AS ns, [r IN relationships(p) | startNode(r).k] AS rs",
+        "x",
+        true,
+    ),
+    (
+        "UNWIND [1, 1, 58] AS u MATCH (a:P {k: u}) WITH a, u \
+         MATCH (x:P)-[:R]->(y)-[:R]->(a) RETURN u, x.k, y.k",
+        "x",
+        true,
+    ),
+    (
+        "MATCH (a:P {k: 4}), (b:P {k: 57}) WITH a, b \
+         MATCH (x:P)-[:R]-(y:P)-[:R]-(a) WHERE x <> b AND y.k <> b.k RETURN x.k, y.k",
+        "x",
+        true,
+    ),
+    (
+        "MATCH (a {k: 3}) WITH a MATCH (x:P)-[:R]-(y:P)-[:R]-(a:M) RETURN x.k",
+        "x",
+        false,
+    ),
+    (
+        "MATCH (a:P {k: 1}) WITH a MATCH (x:P)-[:R]-(:P)-[:R]-(a) RETURN x.k, count(*) AS c",
+        "x",
+        true,
+    ),
+    (
+        "MATCH (a:P {k: 9}) WITH a MATCH (x:P)<-[:R]-(y:P)<-[:S]-(m:M), (y)-[:R]-(a) \
+         RETURN x.k, y.k, m.k",
+        "",
+        true,
+    ),
+];
+
+#[tokio::test]
+async fn a_chain_into_a_bound_node_keeps_its_rows_and_drops_the_scan() {
+    let writer = corpus("bound-chain").await;
+    for (query, first, nonempty) in CASES {
+        let (want, _) = rows(&writer, query, &[Route::AnchorSelectivity]).await;
+        let (got, plan) = rows(&writer, query, &[]).await;
+        assert_eq!(got, want, "{query}\n{}", explain(&plan));
+        assert_eq!(!want.is_empty(), nonempty, "{query}: {want:?}");
+        if !first.is_empty() {
+            assert!(
+                !scans_alias(&plan, first),
+                "{query} still scans `{first}`:\n{}",
+                explain(&plan)
+            );
+        }
+    }
+}
+
+/// Answers checked by hand on the ring: `a` = 3 has in-neighbours 2 and
+/// 59 (3 - 1, 3 - 7 mod 60) and out-neighbours 4 and 10.
+#[tokio::test]
+async fn known_answers_on_the_ring() {
+    let writer = corpus("bound-chain-known").await;
+    let (got, plan) = rows(
+        &writer,
+        "MATCH (a:P {k: 3}) WITH a MATCH (x:P)-[:R]->(y:P)-[:R]->(a) \
+         WHERE y.k = 2 RETURN x.k",
+        &[],
+    )
+    .await;
+    // Into 2: from 1 (2 - 1) and 55 (2 - 7 mod 60); chord sources p % 5 == 0
+    // with (13p + 3) % 60 == 2 do not exist (13p == 59 mod 60 has none
+    // with p a multiple of 5).
+    assert_eq!(got, vec!["x.k=Integer(1)", "x.k=Integer(55)"], "{}", explain(&plan));
+    assert!(!scans_alias(&plan, "x"), "{}", explain(&plan));
+}

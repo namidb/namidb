@@ -30,6 +30,8 @@ pub mod anchor_choice;
 pub mod anchor_inversion;
 // 3.6 fpl
 pub mod anchor_reselect;
+// 3.7
+pub mod bound_chain;
 pub mod correlated_lookup;
 pub mod decorrelation;
 pub mod edge_count_pushdown;
@@ -92,6 +94,8 @@ pub fn optimize(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
     // fixpoint has settled: a scan the lookups turned into an id seek or an
     // index probe (`WHERE id(d) = $x`) is cheaper still and must keep it.
     let split = anchor_choice::apply_bound_endpoint_start(split, catalog);
+    // 3.7: the same for a chain of two or more hops whose far end is bound.
+    let split = bound_chain::apply_bound_chain_start(split, catalog);
     let settled = if split == settled {
         settled
     } else {
