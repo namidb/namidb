@@ -17,8 +17,8 @@ use namidb_bolt::{
     Value, DEFAULT_MESSAGE_MEMORY_BUDGET_BYTES, MESSAGE_MEMORY_BYTES_PER_WIRE_BYTE,
 };
 use namidb_query::{
-    execute_with_limits, execute_write_staged_reporting, parse as cypher_parse, plan as build_plan,
-    ExecError, LowerError, Params, ParseError, Row, WriteOutcome,
+    execute_with_limits, execute_write_staged_reporting, ExecError, LowerError, Params, ParseError,
+    Row, WriteOutcome,
 };
 use namidb_storage::{PinnedSnapshot, WriterSession};
 use tokio::net::TcpListener;
@@ -923,7 +923,7 @@ impl ServerBackend {
             return disconnected_observation(started, None);
         }
 
-        let parsed = match cypher_parse(cypher) {
+        let parsed = match self.state.statement_cache.parse(cypher) {
             Ok(p) => p,
             Err(errs) => {
                 let first = &errs[0];
@@ -1052,7 +1052,12 @@ impl ServerBackend {
         // Plan against the latest published snapshot — no writer lock.
         let owned = self.state.snapshot.load();
         let catalog = self.state.catalog_for(&owned.manifest().manifest);
-        let plan = match build_plan(&parsed, &catalog).map_err(map_lower_err) {
+        let plan = match self
+            .state
+            .statement_cache
+            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
+            .map_err(map_lower_err)
+        {
             Ok(p) => p,
             Err(e) => {
                 return RunObservation {
@@ -1163,7 +1168,7 @@ impl ServerBackend {
                     Arc::clone(&flag),
                     crate::concurrent_write::prepare(
                         writer,
-                        plan.clone(),
+                        (*plan).clone(),
                         params,
                         timeouts.write_deadline(),
                         &self.state.snapshot,
@@ -1727,7 +1732,7 @@ impl ServerBackend {
             return disconnected_observation(started, None);
         }
 
-        let parsed = match cypher_parse(cypher) {
+        let parsed = match self.state.statement_cache.parse(cypher) {
             Ok(p) => p,
             Err(errs) => {
                 let first = &errs[0];
@@ -1816,7 +1821,12 @@ impl ServerBackend {
         }
         let owned = self.state.snapshot.load();
         let catalog = self.state.catalog_for(&owned.manifest().manifest);
-        let plan = match build_plan(&parsed, &catalog).map_err(map_lower_err) {
+        let plan = match self
+            .state
+            .statement_cache
+            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
+            .map_err(map_lower_err)
+        {
             Ok(p) => p,
             Err(e) => {
                 return RunObservation {

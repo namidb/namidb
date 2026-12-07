@@ -614,6 +614,7 @@ impl NamespaceRegistry {
             compaction_scheduler: Arc::new(CompactionScheduler::new()),
             last_access: std::sync::atomic::AtomicU64::new(now),
             catalog_cache: Arc::new(std::sync::Mutex::new(None)),
+            statement_cache: Arc::default(),
             cancel_tx: watch::channel(false).0,
             maintenance_tasks: std::sync::Mutex::new(Vec::new()),
             retired: std::sync::atomic::AtomicBool::new(false),
@@ -720,6 +721,7 @@ impl NamespaceRegistry {
             compaction_scheduler: Arc::new(CompactionScheduler::new()),
             last_access: std::sync::atomic::AtomicU64::new(now),
             catalog_cache: Arc::new(std::sync::Mutex::new(None)),
+            statement_cache: Arc::default(),
             cancel_tx: watch::channel(false).0,
             maintenance_tasks: std::sync::Mutex::new(Vec::new()),
             retired: std::sync::atomic::AtomicBool::new(false),
@@ -1277,6 +1279,8 @@ pub struct NamespaceState {
     /// catalog is `O(ssts)`; without this every multi-tenant read query
     /// rebuilt it from scratch.
     pub catalog_cache: CatalogCache,
+    /// Parsed statements and their plans (3.7), shared by HTTP and Bolt.
+    pub statement_cache: Arc<crate::statement_cache::StatementCache>,
     /// Flipped to `true` when the registry evicts this namespace. The
     /// maintenance loops `select!` over it so they exit promptly (even
     /// mid-sleep) and drop their `Arc<Self>` clones — without it an evicted

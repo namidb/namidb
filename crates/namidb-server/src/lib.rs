@@ -54,6 +54,7 @@ mod rv_commit_tests;
 mod s1_outcome_tests; // 3.6 S1
 pub mod shared;
 mod single_tenant_warm;
+pub mod statement_cache;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
 // on disconnect, per-request timeouts, inline group commit, trivial reads,
 // packed vector parameters).
@@ -88,10 +89,9 @@ use tracing::{error, info, warn};
 
 #[cfg(test)]
 use namidb_query::execute_write_staged_with_deadline;
-use namidb_query::{
-    execute_with_limits, parse as cypher_parse, plan as build_plan, Params, RuntimeValue,
-    StatsCatalog, WriteOutcome,
-};
+use namidb_query::{execute_with_limits, Params, RuntimeValue, StatsCatalog, WriteOutcome};
+#[cfg(test)]
+use namidb_query::{parse as cypher_parse, plan as build_plan};
 use namidb_storage::{Manifest, ManifestStore, SnapshotCell, SweepOptions, WriterSession};
 
 use crate::auth::{AuthConfig, Principal};
@@ -354,6 +354,9 @@ pub struct AppState {
     /// scratch. Shared across cloned `AppState`s (the router clones it per
     /// request) via the inner `Arc`, so all handlers hit one cache.
     catalog_cache: CatalogCache,
+    /// Parsed statements and their plans (3.7), per namespace like
+    /// `catalog_cache`.
+    statement_cache: Arc<statement_cache::StatementCache>,
     /// Accepted bearer tokens and their roles. Empty = open (no auth). Shared
     /// with the Bolt serving path so a read-only token cannot write over
     /// either protocol.
@@ -481,6 +484,7 @@ impl AppState {
             snapshot,
             compaction_scheduler: Arc::new(CompactionScheduler::new()),
             catalog_cache: Arc::new(std::sync::Mutex::new(None)),
+            statement_cache: Arc::default(),
             auth: Arc::new(auth),
             namespace,
             query_timeout: Duration::ZERO,
@@ -560,6 +564,7 @@ impl AppState {
             snapshot: ns.snapshot.clone(),
             compaction_scheduler: ns.compaction_scheduler.clone(),
             catalog_cache: ns.catalog_cache.clone(),
+            statement_cache: ns.statement_cache.clone(),
             auth: shared.auth.clone(),
             namespace: ns.namespace.clone(),
             query_timeout: shared.query_timeout,
@@ -5949,7 +5954,7 @@ async fn run_write_section(
 async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal) -> ObservedQuery {
     let started = std::time::Instant::now();
 
-    let parsed = match cypher_parse(&req.query) {
+    let parsed = match state.statement_cache.parse(&req.query) {
         Ok(p) => p,
         Err(errs) => {
             let first = &errs[0];
@@ -6157,7 +6162,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     // Plan against the latest published snapshot — no writer lock yet.
     let owned = state.snapshot.load();
     let catalog = state.catalog_for(&owned.manifest().manifest);
-    let plan = match build_plan(&parsed, &catalog) {
+    let plan = match state.statement_cache.plan(
+        &req.query,
+        &parsed,
+        owned.manifest().manifest.version,
+        &catalog,
+    ) {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
@@ -6263,7 +6273,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let disconnect = statement::DisconnectCancel::arm(&cancel_flag);
         let section = {
             let state = state.clone();
-            let plan = plan.clone();
+            let plan = (*plan).clone();
             tokio::spawn(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section(state, plan, params, writer, write_timeout),
@@ -6359,7 +6369,6 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let budget = state.memory.query_budget();
         // On a thread of its own: a client that disconnects (or the request
         // timeout) drops this future, which cancels the query.
-        let plan = Arc::new(plan);
         let hints = namidb_query::AutoIndexHints::new();
         let result = isolate::run_read_isolated({
             let plan = Arc::clone(&plan);
@@ -8464,7 +8473,7 @@ async fn run_cypher_multi(
 ) -> ObservedQuery {
     let started = std::time::Instant::now();
 
-    let parsed = match cypher_parse(&req.query) {
+    let parsed = match ns_state.statement_cache.parse(&req.query) {
         Ok(p) => p,
         Err(errs) => {
             let first = &errs[0];
@@ -8681,7 +8690,12 @@ async fn run_cypher_multi(
     // O(ssts)), so a read-heavy namespace does not rebuild it every query.
     let owned = ns_state.snapshot.load();
     let catalog = ns_state.catalog_for(&owned.manifest().manifest);
-    let plan = match build_plan(&parsed, &catalog) {
+    let plan = match ns_state.statement_cache.plan(
+        &req.query,
+        &parsed,
+        owned.manifest().manifest.version,
+        &catalog,
+    ) {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
@@ -8779,7 +8793,7 @@ async fn run_cypher_multi(
         let section = {
             let ns_state = Arc::clone(ns_state);
             let shared = shared.clone();
-            let plan = plan.clone();
+            let plan = (*plan).clone();
             tokio::spawn(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section_multi(ns_state, shared, plan, params, writer, write_timeout),
@@ -8871,7 +8885,6 @@ async fn run_cypher_multi(
         let budget = shared.memory.query_budget();
         // On a thread of its own: a client that disconnects (or the request
         // timeout) drops this future, which cancels the query.
-        let plan = Arc::new(plan);
         let hints = namidb_query::AutoIndexHints::new();
         let result = isolate::run_read_isolated({
             let plan = Arc::clone(&plan);
@@ -9366,6 +9379,57 @@ mod tests {
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// 3.7: a repeated statement reuses its plan, sees every commit, and is
+    /// planned again once a commit changes the statistics (here: an index).
+    #[tokio::test]
+    async fn a_repeated_statement_is_replanned_after_a_commit() {
+        let app = fixture(None).await;
+        let q = "MATCH (n:CacheP) WHERE n.k = $k RETURN n.k AS k";
+        let explain = format!("EXPLAIN {q}");
+        let run = |k: i64| serde_json::json!({"query": q, "params": {"k": k}});
+        let (s, _) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "CREATE (:CacheP {k: 1})"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, before) =
+            post_json(&app, "/v0/cypher", serde_json::json!({"query": explain})).await;
+        assert!(!before.contains("NodeByPropertyValue"), "{before}");
+        let (_, a) = post_json(&app, "/v0/cypher", run(1)).await;
+        let hits = statement_cache::statement_plan_hits();
+        let (_, b) = post_json(&app, "/v0/cypher", run(1)).await;
+        assert_eq!(a, b);
+        assert!(a.contains("\"k\":1"), "{a}");
+        assert!(
+            statement_cache::statement_plan_hits() > hits,
+            "the second run reused the plan"
+        );
+        // A commit: the same text sees the new row.
+        let (s, _) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "CREATE (:CacheP {k: 2})"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, c) = post_json(&app, "/v0/cypher", run(2)).await;
+        assert!(c.contains("\"k\":2"), "{c}");
+        // An index: the same text is planned against the new statistics.
+        let (s, body) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "CREATE INDEX cachep_k FOR (n:CacheP) ON (n.k)"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (_, after) = post_json(&app, "/v0/cypher", serde_json::json!({"query": explain})).await;
+        assert!(after.contains("NodeByPropertyValue"), "{after}");
+        let (_, d) = post_json(&app, "/v0/cypher", run(2)).await;
+        assert_eq!(c, d);
     }
 
     async fn get_json(app: &Router, uri: &str) -> (StatusCode, String) {
