@@ -429,6 +429,39 @@ impl NodeViewCache {
         inner.used_bytes = inner.used_bytes.saturating_add(weight);
     }
 
+    /// [`Self::insert`] for a cache that must never evict: the entry is kept
+    /// only when it fits in the room left (an existing entry for `key` is
+    /// replaced, as by `insert`). A snapshot's small L1 uses this: once a
+    /// large expansion has filled it, every further view would only push
+    /// out an earlier one of the same query (first in, first out), so the
+    /// churn costs a weight computation, two map updates and an eviction
+    /// per node and serves no hit the shared L2 would not serve as well.
+    pub fn insert_without_eviction(&self, key: NodeCacheKey, view: CachedNodeView) {
+        if self.capacity_bytes == 0 {
+            return;
+        }
+        let inner = &mut *self.inner.lock().unwrap();
+        let present = inner.map.contains_key(&key);
+        if !present && inner.used_bytes >= self.capacity_bytes {
+            return;
+        }
+        let weight = entry_weight(&key, &view);
+        if let Some((prev, prev_seq)) = inner.map.remove(&key) {
+            let prev_weight = entry_weight(&key, &prev);
+            inner.used_bytes = inner.used_bytes.saturating_sub(prev_weight);
+            inner.order.remove(&(key.manifest_version, prev_seq));
+        }
+        if inner.used_bytes.saturating_add(weight) > self.capacity_bytes {
+            return;
+        }
+        self.stats.inserts.fetch_add(1, Ordering::Relaxed);
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        inner.order.insert((key.manifest_version, seq), key.clone());
+        inner.map.insert(key, (view, seq));
+        inner.used_bytes = inner.used_bytes.saturating_add(weight);
+    }
+
     /// Eagerly drop every entry belonging to `namespace` (the namespace
     /// prefix embedded in [`NodeCacheKey::namespace`]). Called when a
     /// multi-tenant host evicts a namespace — its entries in the shared
@@ -603,6 +636,30 @@ mod tests {
         assert_eq!(got.as_ref().map(|v| v.properties.len()), Some(1));
         assert_eq!(c.hits(), 1);
         assert_eq!(c.inserts(), 1);
+    }
+
+    #[test]
+    fn insert_without_eviction_keeps_the_first_entries_once_full() {
+        let one = NodeCacheKey::new(NS, 1, "Person", nid(1));
+        let weight = entry_weight(&one, &Some(make_view("Alice")));
+        // Room for two entries, not three.
+        let c = NodeViewCache::new(weight * 2 + weight / 2);
+        for byte in 1..=3 {
+            c.insert_without_eviction(
+                NodeCacheKey::new(NS, 1, "Person", nid(byte)),
+                Some(make_view("Alice")),
+            );
+        }
+        assert_eq!(c.entries(), 2);
+        assert_eq!(c.evictions(), 0);
+        assert!(c.get(&one).is_some(), "the first entry stays");
+        assert!(c
+            .get(&NodeCacheKey::new(NS, 1, "Person", nid(3)))
+            .is_none());
+        // Replacing an entry that is already there still works when full.
+        c.insert_without_eviction(one.clone(), None);
+        assert!(matches!(c.get(&one), Some(None)));
+        assert!(c.used_bytes() <= c.capacity_bytes());
     }
 
     #[test]
