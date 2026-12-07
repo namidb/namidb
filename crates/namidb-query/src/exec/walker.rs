@@ -1886,6 +1886,15 @@ pub(crate) async fn apply_rows(
         )
         .await;
     }
+    // 3.7: a chain of hops answers many rows as one hash join.
+    if cap.is_none() && rows.len() > 1 && crate::exec::apply_join::enabled() {
+        if let Some(shape) = crate::exec::apply_join::shape(subplan) {
+            return crate::exec::apply_join::apply_hash_join(
+                rows, subplan, &shape, optional, snapshot, params, routing,
+            )
+            .await;
+        }
+    }
     let correlated = reads_outer_row(subplan);
     let concurrency = apply_concurrency();
     if correlated && concurrency > 1 && rows.len() > 1 && bounded_per_row(subplan) {
@@ -1983,6 +1992,29 @@ pub(crate) async fn apply_rows(
         }
     }
     Ok(out)
+}
+
+/// [`apply_rows`] with one subplan run per row (never the 3.7 hash join):
+/// the answer for a window the join hands back. A cap no output reaches
+/// keeps the join out.
+pub(crate) fn apply_rows_per_row<'a>(
+    rows: Vec<Row>,
+    subplan: &'a LogicalPlan,
+    optional: Option<&'a [String]>,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    apply_rows(
+        rows,
+        subplan,
+        optional,
+        snapshot,
+        params,
+        routing,
+        Some(usize::MAX),
+    )
+    .boxed()
 }
 
 /// The build side of a `HashSemiJoin` in semi mode, when its shape allows.
@@ -2226,7 +2258,7 @@ fn semi_batch_bindings(plan: &LogicalPlan) -> &[String] {
 
 /// Run a [`semi_batchable`] chain over `batch` (its argument rows), with the
 /// same operator calls the per-row run makes.
-fn run_semi_chain<'a>(
+pub(crate) fn run_semi_chain<'a>(
     plan: &'a LogicalPlan,
     batch: Vec<Row>,
     snapshot: &'a Snapshot<'_>,

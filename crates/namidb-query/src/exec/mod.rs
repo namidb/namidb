@@ -6,6 +6,7 @@
 //! See [`docs/rfc/008-logical-plan-ir.md`](../../../../docs/rfc/008-logical-plan-ir.md)
 //! §"API del executor".
 
+pub mod apply_join; // 3.7
 pub mod auto_index;
 // 3.6 fmw: concurrent write statements.
 pub mod concurrent;

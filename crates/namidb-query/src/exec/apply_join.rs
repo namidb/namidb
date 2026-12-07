@@ -1,0 +1,372 @@
+//! 3.7: a correlated `Apply` over a chain of hops, answered as a left-outer
+//! (or inner) hash join instead of one subplan run per input row.
+//!
+//! An `OPTIONAL MATCH` whose pattern must match as a whole lowers to
+//! `Apply { optional: Some(..) }`: for every input row the subplan (Filters
+//! over single-hop Expands over an `Argument`) runs once, and an input row
+//! the subplan rejects is kept once with the pattern's new aliases set to
+//! NULL. With many input rows that is many small walks, each re-reading its
+//! edges alone and copying every imported binding (a collected list
+//! included) into every row it expands.
+//!
+//! Here the input rows are taken a window at a time:
+//!
+//! * the chain below the subplan's top Filters runs ONCE over the window's
+//!   distinct values of the bindings the chain itself reads (the join key),
+//!   each argument row tagged with its key group, so the hops read their
+//!   edges for the whole window together and the chain's rows carry only
+//!   the key bindings;
+//! * the chain's rows are hashed by key group (the build side) and every
+//!   input row of the window probes its group;
+//! * the subplan's top Filters are the join's residual, evaluated on each
+//!   probed pair exactly as the subplan would have (the chain row plus the
+//!   imported bindings the residual reads, in the same order);
+//! * a probe that keeps no pair emits the input row once with the
+//!   pattern's aliases NULL (left-outer), or nothing (inner join).
+//!
+//! Every operator of such a chain maps each argument row to rows that keep
+//! its bindings, so one run over the window's argument rows yields exactly
+//! the union of the per-row runs. Output order is the per-row order: input
+//! rows in order, each followed by its group's rows in the chain's order.
+//! A window whose chain run fails with an evaluation error (a predicate that
+//! errors on a row a per-row run would not have reached) or meets the row
+//! cap is answered by the per-row runs instead, so errors stay the per-row
+//! path's. `NAMIDB_APPLY_HASH_JOIN=0` turns the join off.
+
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use namidb_storage::Snapshot;
+
+use super::expr::{evaluate, Params};
+use super::row::Row;
+use super::value::RuntimeValue;
+use super::walker::{ExecError, PlanRouting};
+use crate::parser::Expression;
+use crate::plan::logical::LogicalPlan;
+use crate::plan::ShortestMode;
+
+/// Hidden binding that carries an argument row's key group through the
+/// chain (a leading space: no Cypher identifier can name it).
+const GROUP: &str = " apply_join_group";
+
+/// Distinct key groups of the first chain run. Later windows double while
+/// a run stays under [`SMALL_RUN_ROWS`] chain rows (up to
+/// [`MAX_WINDOW_GROUPS`]) and halve once one passes [`LARGE_RUN_ROWS`], so a
+/// window of high-degree keys holds a bounded build side.
+const FIRST_WINDOW_GROUPS: usize = 16;
+const MAX_WINDOW_GROUPS: usize = 1024;
+const SMALL_RUN_ROWS: usize = 16 * 1024;
+const LARGE_RUN_ROWS: usize = 64 * 1024;
+
+/// Input rows answered through the join (for tests and metrics).
+static JOINED_ROWS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static TEST_SWITCH: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Override the switch on the CURRENT thread (`None` restores the process
+/// setting). For differential tests.
+pub fn set_for_tests(on: Option<bool>) {
+    TEST_SWITCH.with(|cell| cell.set(on));
+}
+
+/// Input rows answered through the join since the process started.
+pub fn joined_rows() -> u64 {
+    JOINED_ROWS.load(Ordering::Relaxed)
+}
+
+fn env_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |raw| {
+        !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+/// Whether a correlated `Apply` over a chain may run as a hash join
+/// (`NAMIDB_APPLY_HASH_JOIN`, default on).
+pub(crate) fn enabled() -> bool {
+    static PROCESS: OnceLock<bool> = OnceLock::new();
+    TEST_SWITCH
+        .with(Cell::get)
+        .unwrap_or_else(|| *PROCESS.get_or_init(|| env_on("NAMIDB_APPLY_HASH_JOIN")))
+}
+
+/// A subplan the join can answer.
+pub(crate) struct Shape<'a> {
+    /// The subplan below its top Filters: Filters and single-hop Expands
+    /// over one `Argument`.
+    chain: &'a LogicalPlan,
+    /// The top Filters' predicates, innermost first (the order a per-row
+    /// run evaluates them in).
+    residual: Vec<&'a Expression>,
+    /// The `Argument` bindings the chain reads: the join key.
+    keys: Vec<String>,
+    /// The other `Argument` bindings the residual reads, lent to each
+    /// probed pair from its input row.
+    lent: Vec<String>,
+}
+
+/// The [`Shape`] of `subplan`, or `None` when it is not a chain the join
+/// answers exactly.
+pub(crate) fn shape(subplan: &LogicalPlan) -> Option<Shape<'_>> {
+    let mut residual = Vec::new();
+    let mut chain = subplan;
+    while let LogicalPlan::Filter { input, predicate } = chain {
+        residual.push(predicate);
+        chain = input;
+    }
+    residual.reverse();
+    let mut read: BTreeSet<String> = BTreeSet::new();
+    let (bindings, hops) = walk_chain(chain, &mut read)?;
+    if hops == 0 {
+        return None;
+    }
+    let keys: Vec<String> = bindings
+        .iter()
+        .filter(|b| read.contains(*b))
+        .cloned()
+        .collect();
+    let mut residual_reads: BTreeSet<String> = BTreeSet::new();
+    for predicate in &residual {
+        residual_reads.extend(crate::optimize::expression_aliases(predicate));
+    }
+    let lent: Vec<String> = bindings
+        .iter()
+        .filter(|b| !read.contains(*b) && residual_reads.contains(*b))
+        .cloned()
+        .collect();
+    Some(Shape {
+        chain,
+        residual,
+        keys,
+        lent,
+    })
+}
+
+/// The leaf `Argument`'s bindings and the number of hops of a chain, with
+/// every alias the chain's operators read collected into `read`; `None` for
+/// any other operator.
+fn walk_chain<'a>(
+    plan: &'a LogicalPlan,
+    read: &mut BTreeSet<String>,
+) -> Option<(&'a [String], usize)> {
+    match plan {
+        LogicalPlan::Argument { bindings } => Some((bindings, 0)),
+        LogicalPlan::Filter { input, predicate } => {
+            read.extend(crate::optimize::expression_aliases(predicate));
+            walk_chain(input, read)
+        }
+        LogicalPlan::Expand {
+            input,
+            source,
+            rel_alias,
+            target_alias,
+            length,
+            optional: false,
+            shortest: ShortestMode::None,
+            path_binding: None,
+            unique_rels,
+            ..
+        } if length.as_ref().is_none_or(|l| {
+            l.min == 1 && l.max == 1 && l.min_param.is_none() && l.max_param.is_none()
+        }) =>
+        {
+            read.insert(source.clone());
+            read.insert(target_alias.clone());
+            if let Some(rel) = rel_alias {
+                read.insert(rel.clone());
+            }
+            read.extend(unique_rels.iter().cloned());
+            walk_chain(input, read).map(|(bindings, hops)| (bindings, hops + 1))
+        }
+        _ => None,
+    }
+}
+
+/// Answer `rows` through the join: `optional` pads an input row the
+/// subplan rejects (left-outer), `None` drops it (inner).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_hash_join(
+    mut rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    shape: &Shape<'_>,
+    optional: Option<&[String]>,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+) -> Result<Vec<Row>, ExecError> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mark = crate::exec::memory::frame_base();
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    let mut start = 0usize;
+    let mut window_groups = FIRST_WINDOW_GROUPS;
+    while start < rows.len() {
+        crate::exec::limits::check_deadline()?;
+        meter.observe(&out)?;
+        // The window: input rows from `start` until `window_groups` distinct
+        // keys are seen. `member_group[i - start]` is row i's group.
+        let mut groups: Vec<Vec<Option<RuntimeValue>>> = Vec::new();
+        let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut member_group: Vec<usize> = Vec::new();
+        let mut end = start;
+        while end < rows.len() {
+            let values: Vec<Option<RuntimeValue>> = shape
+                .keys
+                .iter()
+                .map(|name| rows[end].get(name).cloned())
+                .collect();
+            let bucket = by_hash
+                .entry(crate::exec::subquery_memo::values_hash(&values))
+                .or_default();
+            if let Some(&group) = bucket.iter().find(|&&group| groups[group] == values) {
+                member_group.push(group);
+                end += 1;
+                continue;
+            }
+            if groups.len() == window_groups {
+                break;
+            }
+            bucket.push(groups.len());
+            member_group.push(groups.len());
+            groups.push(values);
+            end += 1;
+        }
+        drop(by_hash);
+        let batch: Vec<Row> = groups
+            .iter()
+            .enumerate()
+            .map(|(group, values)| {
+                let mut row = Row::new();
+                for (name, value) in shape.keys.iter().zip(values) {
+                    if let Some(v) = value {
+                        row.set(name.clone(), v.clone());
+                    }
+                }
+                row.set(GROUP.to_string(), RuntimeValue::Integer(group as i64));
+                row
+            })
+            .collect();
+        drop(groups);
+        let chain_rows = match super::walker::run_semi_chain(
+            shape.chain,
+            batch,
+            snapshot,
+            params,
+            routing,
+        )
+        .await
+        {
+            Ok(chain_rows) => chain_rows,
+            Err(ExecError::Eval(_)) | Err(ExecError::RowCap(_)) => {
+                // Per-row runs answer this window, with their own errors.
+                crate::exec::memory::restore(mark);
+                let window: Vec<Row> = rows[start..end].iter_mut().map(std::mem::take).collect();
+                let answered = super::walker::apply_rows_per_row(
+                    window, subplan, optional, snapshot, params, routing,
+                )
+                .await?;
+                out.extend(answered);
+                start = end;
+                continue;
+            }
+            Err(other) => return Err(other),
+        };
+        let mut chain_meter = crate::exec::memory::GrowthMeter::new();
+        chain_meter.finish(&chain_rows)?;
+        if chain_rows.len() > LARGE_RUN_ROWS {
+            window_groups = (window_groups / 2).max(1);
+        } else if chain_rows.len() < SMALL_RUN_ROWS {
+            window_groups = (window_groups * 2).min(MAX_WINDOW_GROUPS);
+        }
+        // Build side: the chain's rows by key group, in the chain's order.
+        let mut built: Vec<Vec<Row>> =
+            vec![Vec::new(); member_group.iter().max().map_or(0, |m| m + 1)];
+        for mut row in chain_rows {
+            if let Some(RuntimeValue::Integer(group)) = row.bindings.remove(GROUP) {
+                if let Some(slot) = built.get_mut(group as usize) {
+                    slot.push(row);
+                }
+            }
+        }
+        // Probe: every input row of the window, in order.
+        for (offset, &group) in member_group.iter().enumerate() {
+            let index = start + offset;
+            meter.observe(&out)?;
+            let mut matched = false;
+            for candidate in built[group].iter_mut() {
+                guard.tick()?;
+                if !residual_holds(shape, candidate, &mut rows[index], params)? {
+                    continue;
+                }
+                let mut merged = rows[index].clone();
+                for (k, v) in &candidate.bindings {
+                    merged.set(k.clone(), v.clone());
+                }
+                out.push(merged);
+                matched = true;
+            }
+            if !matched {
+                if let Some(pad) = optional {
+                    let mut padded = std::mem::take(&mut rows[index]);
+                    for name in pad {
+                        padded.set(name.clone(), RuntimeValue::Null);
+                    }
+                    out.push(padded);
+                }
+            }
+        }
+        JOINED_ROWS.fetch_add((end - start) as u64, Ordering::Relaxed);
+        crate::exec::memory::restore(mark);
+        start = end;
+    }
+    meter.finish(&out)?;
+    Ok(out)
+}
+
+/// Whether the residual holds for one probed pair. The imported bindings it
+/// reads are moved from the input row into the chain row for the check and
+/// back after it, so a collected list is never copied per pair.
+fn residual_holds(
+    shape: &Shape<'_>,
+    candidate: &mut Row,
+    input: &mut Row,
+    params: &Params,
+) -> Result<bool, ExecError> {
+    if shape.residual.is_empty() {
+        return Ok(true);
+    }
+    let mut present: Vec<&str> = Vec::with_capacity(shape.lent.len());
+    for name in &shape.lent {
+        if let Some((key, value)) = input.bindings.remove_entry(name.as_str()) {
+            candidate.bindings.insert(key, value);
+            present.push(name);
+        }
+    }
+    let mut verdict = Ok(true);
+    for predicate in &shape.residual {
+        match evaluate(predicate, candidate, params) {
+            Ok(RuntimeValue::Bool(true)) => {}
+            Ok(_) => {
+                verdict = Ok(false);
+                break;
+            }
+            Err(e) => {
+                verdict = Err(e.into());
+                break;
+            }
+        }
+    }
+    for name in present {
+        if let Some((key, value)) = candidate.bindings.remove_entry(name) {
+            input.bindings.insert(key, value);
+        }
+    }
+    verdict
+}
