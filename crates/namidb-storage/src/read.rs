@@ -576,6 +576,12 @@ fn snapshot_local_cache_max_bytes(name: &str) -> usize {
 /// [`Snapshot::indexed_node_ids_by_property_value_capped_where`].
 pub type IndexedNodeFilter<'a> = dyn Fn(&NodeView) -> bool + Send + Sync + 'a;
 
+/// A node's label set, shared by reference count: cloning a view, a cache
+/// hit or a query value built from a view copies a pointer, not the names.
+/// Read it like a `BTreeSet<String>` (it dereferences to one); change it
+/// with `Arc::make_mut`.
+pub type LabelSet = Arc<BTreeSet<String>>;
+
 /// Projection of a node row materialised by the read path.
 ///
 /// A node carries a *set* of labels. Today the set always has exactly one
@@ -585,7 +591,9 @@ pub type IndexedNodeFilter<'a> = dyn Fn(&NodeView) -> bool + Send + Sync + 'a;
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeView {
     pub id: NodeId,
-    pub labels: BTreeSet<String>,
+    /// Shared: the views of one SST's rows with the same labels, the node
+    /// caches and the query values bound from them all point at one set.
+    pub labels: LabelSet,
     pub properties: BTreeMap<String, Value>,
     pub lsn: u64,
     pub schema_version: u64,
@@ -8240,7 +8248,7 @@ impl<'mt> Snapshot<'mt> {
                 .await?;
             let mut by_label: HashMap<String, u64> = HashMap::new();
             for row in &rows {
-                for row_label in &row.labels {
+                for row_label in row.labels.iter() {
                     *by_label.entry(row_label.clone()).or_insert(0) += 1;
                 }
             }
@@ -14755,7 +14763,7 @@ struct PendingProjectedRow {
     ordinal: u64,
     lsn: u64,
     schema_version: u64,
-    labels: BTreeSet<String>,
+    labels: LabelSet,
 }
 
 /// Phase-1 winner of a two-phase label scan: the structural view, plus the
@@ -15797,15 +15805,128 @@ fn node_sst_can_contain_label(manifest: &Manifest, idx: usize, label: &str) -> b
 /// Resolve interned `LabelId`s to label names via `dict`. Falls back to a
 /// singleton `{scope_fallback}` when there are no ids (a legacy single-label
 /// record/SST), or to an empty set when the fallback is empty.
-fn labels_from_ids(ids: &[u32], dict: &LabelDictionary, scope_fallback: &str) -> BTreeSet<String> {
-    let mut set: BTreeSet<String> = ids
-        .iter()
-        .filter_map(|&lid| dict.name(LabelId::new(lid)).map(String::from))
-        .collect();
-    if set.is_empty() && !scope_fallback.is_empty() {
-        set.insert(scope_fallback.to_string());
+///
+/// Consecutive rows mostly carry the same labels, so the set is shared: the
+/// last set this thread built is handed out again (a pointer copy) when its
+/// names are exactly the ones these ids resolve to, checked string by
+/// string, so a different dictionary or scope can never be answered from it.
+fn labels_from_ids(ids: &[u32], dict: &LabelDictionary, scope_fallback: &str) -> LabelSet {
+    let names = || ids.iter().filter_map(|&lid| dict.name(LabelId::new(lid)));
+    let fallback = names().next().is_none();
+    let matches = |set: &BTreeSet<String>| {
+        if fallback {
+            if scope_fallback.is_empty() {
+                set.is_empty()
+            } else {
+                set.len() == 1 && set.contains(scope_fallback)
+            }
+        } else {
+            names().all(|name| set.contains(name))
+                && set.iter().all(|label| names().any(|name| name == label))
+        }
+    };
+    shared_label_set(ids.len() <= SHARED_LABEL_SET_MAX_IDS, matches, || {
+        let mut set: BTreeSet<String> = names().map(String::from).collect();
+        if set.is_empty() && !scope_fallback.is_empty() {
+            set.insert(scope_fallback.to_string());
+        }
+        set
+    })
+}
+
+/// Label sets with more ids than this are built afresh (the exact check is
+/// quadratic in the ids).
+const SHARED_LABEL_SET_MAX_IDS: usize = 8;
+
+thread_local! {
+    static LAST_LABEL_SET: std::cell::RefCell<Option<LabelSet>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The last label set this thread built when `matches` it exactly, else a
+/// new one from `build` (remembered for the next row). `NAMIDB_SHARED_LABEL_SETS=0`
+/// builds every set afresh.
+fn shared_label_set(
+    eligible: bool,
+    matches: impl Fn(&BTreeSet<String>) -> bool,
+    build: impl FnOnce() -> BTreeSet<String>,
+) -> LabelSet {
+    if !eligible || !shared_label_sets_enabled() {
+        return Arc::new(build());
     }
-    set
+    LAST_LABEL_SET.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some(set) = last.as_ref() {
+            if matches(set) {
+                return Arc::clone(set);
+            }
+        }
+        let set = Arc::new(build());
+        *last = Some(Arc::clone(&set));
+        set
+    })
+}
+
+/// Environment switch for [`shared_label_set`]; `0` / `off` / `false`
+/// gives every decoded node its own label set, as before 3.7.
+pub const SHARED_LABEL_SETS_ENV: &str = "NAMIDB_SHARED_LABEL_SETS";
+
+fn shared_label_sets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(SHARED_LABEL_SETS_ENV))
+}
+
+#[cfg(test)]
+mod shared_label_set_tests {
+    use super::*;
+
+    fn dict(names: &[&str]) -> LabelDictionary {
+        let mut dict = LabelDictionary::new();
+        for name in names {
+            dict.intern(name);
+        }
+        dict
+    }
+
+    fn names(set: &LabelSet) -> Vec<&str> {
+        set.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn equal_label_sets_are_shared_and_different_ones_are_exact() {
+        let a = dict(&["Person", "Post", "Comment"]);
+        let first = labels_from_ids(&[0], &a, "scope");
+        let second = labels_from_ids(&[0], &a, "scope");
+        assert_eq!(names(&first), ["Person"]);
+        assert!(Arc::ptr_eq(&first, &second), "the same names share one set");
+        // Same ids, another dictionary: the names decide, never the ids.
+        let b = dict(&["Forum", "Person"]);
+        assert_eq!(names(&labels_from_ids(&[0], &b, "scope")), ["Forum"]);
+        // A subset, a superset, duplicates and order.
+        assert_eq!(names(&labels_from_ids(&[0, 1], &a, "")), ["Person", "Post"]);
+        assert_eq!(names(&labels_from_ids(&[1], &a, "")), ["Post"]);
+        assert_eq!(
+            names(&labels_from_ids(&[1, 0, 1], &a, "")),
+            ["Person", "Post"]
+        );
+        assert_eq!(names(&labels_from_ids(&[0, 1], &a, "")), ["Person", "Post"]);
+        // No ids: the scope, or nothing; unknown ids count as none.
+        assert_eq!(names(&labels_from_ids(&[], &a, "Tag")), ["Tag"]);
+        assert_eq!(names(&labels_from_ids(&[], &a, "Place")), ["Place"]);
+        assert!(labels_from_ids(&[], &a, "").is_empty());
+        assert_eq!(names(&labels_from_ids(&[9], &a, "Tag")), ["Tag"]);
+        assert_eq!(names(&labels_from_ids(&[2], &a, "Tag")), ["Comment"]);
+        // Past the sharing bound every set is its own, and still exact.
+        let wide: Vec<String> = (0..12).map(|i| format!("L{i}")).collect();
+        let wide_refs: Vec<&str> = wide.iter().map(String::as_str).collect();
+        let w = dict(&wide_refs);
+        let ids: Vec<u32> = (0..12).collect();
+        let x = labels_from_ids(&ids, &w, "");
+        let y = labels_from_ids(&ids, &w, "");
+        assert_eq!(x.len(), 12);
+        assert_eq!(x, y);
+        assert!(!Arc::ptr_eq(&x, &y));
+    }
 }
 
 /// Decode a node SST row's label set from the `__labels` column, resolving
@@ -15816,7 +15937,7 @@ fn decode_node_labels(
     row: usize,
     dict: &LabelDictionary,
     scope_fallback: &str,
-) -> BTreeSet<String> {
+) -> LabelSet {
     let Some(list) = batch
         .column_by_name(COL_LABELS)
         .and_then(|c| c.as_any().downcast_ref::<ListArray>())
@@ -15827,14 +15948,14 @@ fn decode_node_labels(
         return labels_from_ids(&[], dict, scope_fallback);
     }
     let values = list.value(row);
-    let ids: Vec<u32> = match values.as_any().downcast_ref::<UInt32Array>() {
-        Some(a) => (0..a.len())
-            .filter(|&i| !a.is_null(i))
-            .map(|i| a.value(i))
-            .collect(),
-        None => Vec::new(),
-    };
-    labels_from_ids(&ids, dict, scope_fallback)
+    match values.as_any().downcast_ref::<UInt32Array>() {
+        Some(a) if a.null_count() == 0 => labels_from_ids(a.values(), dict, scope_fallback),
+        Some(a) => {
+            let ids: Vec<u32> = a.iter().flatten().collect();
+            labels_from_ids(&ids, dict, scope_fallback)
+        }
+        None => labels_from_ids(&[], dict, scope_fallback),
+    }
 }
 
 /// Decode the properties of node SST row `row`: the declared columns plus the

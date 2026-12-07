@@ -112,7 +112,7 @@ mod tests {
         );
         let view = NodeView {
             id: namidb_core::NodeId::from_uuid(uuid::Uuid::nil()),
-            labels: BTreeSet::from(["Item".to_string()]),
+            labels: BTreeSet::from(["Item".to_string()]).into(),
             properties,
             lsn: 1,
             schema_version: 0,

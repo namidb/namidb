@@ -1690,7 +1690,10 @@ mod tests {
         let node = |name: &str| {
             Arc::new(NodeValue {
                 id: namidb_core::id::NodeId::new(),
-                labels: ["Person".to_string()].into_iter().collect(),
+                labels: ["Person".to_string()]
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into(),
                 properties: [
                     ("name".to_string(), RuntimeValue::String(name.repeat(40))),
                     ("n".to_string(), RuntimeValue::Integer(1)),

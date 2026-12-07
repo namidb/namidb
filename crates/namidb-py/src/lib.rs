@@ -1607,7 +1607,12 @@ impl Client {
                             Some(&i) => i,
                             None => {
                                 let (labels, base) = match stored.remove(&id) {
-                                    Some(n) => (n.labels.into_iter().collect(), n.properties),
+                                    Some(n) => (
+                                        std::sync::Arc::unwrap_or_clone(n.labels)
+                                            .into_iter()
+                                            .collect(),
+                                        n.properties,
+                                    ),
                                     None => (Vec::new(), BTreeMap::new()),
                                 };
                                 slot.insert(id, nodes.len());
@@ -2916,7 +2921,7 @@ fn build_node_views_table(
     let label_lists = PyList::empty_bound(py);
     for v in views {
         let inner = PyList::empty_bound(py);
-        for l in &v.labels {
+        for l in v.labels.iter() {
             inner.append(l.as_str())?;
         }
         label_lists.append(inner)?;

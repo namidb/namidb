@@ -1788,7 +1788,7 @@ impl WriterSession {
                 }
                 let candidate = NodeView {
                     id: *id,
-                    labels,
+                    labels: labels.into(),
                     properties: record.properties,
                     lsn: entry.lsn,
                     schema_version: record.schema_version,
@@ -2376,7 +2376,7 @@ impl WriterSession {
                 }
                 Ok(StagedValue::Upsert(NodeView {
                     id,
-                    labels,
+                    labels: labels.into(),
                     properties: record.properties,
                     lsn: entry.lsn,
                     schema_version: record.schema_version,

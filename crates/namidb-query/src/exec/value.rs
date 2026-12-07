@@ -134,7 +134,9 @@ pub struct NodeValue {
     /// `MATCH (n:A:B)` requires all listed labels to be present, `labels(n)`
     /// returns the whole set, and the writer round-trips it via
     /// `upsert_node_with_labels`.
-    pub labels: BTreeSet<String>,
+    /// Shared with the storage view it was read from (see
+    /// [`namidb_storage::LabelSet`]).
+    pub labels: namidb_storage::LabelSet,
     pub properties: BTreeMap<String, RuntimeValue>,
 }
 
@@ -344,7 +346,10 @@ mod tests {
     fn sample_node() -> NodeValue {
         NodeValue {
             id: NodeId::new(),
-            labels: ["Person".to_string()].into_iter().collect(),
+            labels: ["Person".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: [
                 ("name".to_string(), RuntimeValue::String("Ann".into())),
                 ("age".to_string(), RuntimeValue::Integer(41)),

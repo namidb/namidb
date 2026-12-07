@@ -4651,7 +4651,9 @@ mod tests {
         // server-side integration test.
         let _ = NodeValue {
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("X".to_string()).collect(),
+            labels: std::iter::once("X".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: BTreeMap::new(),
         };
     }

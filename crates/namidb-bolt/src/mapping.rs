@@ -231,7 +231,9 @@ fn node_to_bolt_owned(n: NodeValue, mode: ElementIdMode) -> Value {
         .collect();
     Node {
         id: legacy_id,
-        labels: n.labels.into_iter().collect(),
+        labels: std::sync::Arc::unwrap_or_clone(n.labels)
+            .into_iter()
+            .collect(),
         properties,
         element_id: Some(element_id),
     }
@@ -719,7 +721,9 @@ mod tests {
         let u = Uuid::now_v7();
         let node = NodeValue {
             id: NodeId::from_uuid(u),
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: {
                 let mut m = BTreeMap::new();
                 m.insert("name".into(), RuntimeValue::String("Alice".into()));
@@ -742,7 +746,9 @@ mod tests {
         let u = Uuid::now_v7();
         let node = NodeValue {
             id: NodeId::from_uuid(u),
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: BTreeMap::new(),
         };
         let rt = RuntimeValue::Node(Arc::new(node));
@@ -909,7 +915,10 @@ mod tests {
     fn owned_runtime_conversion_matches_graph_and_nested_semantics() {
         let a = NodeValue {
             id: NodeId::from_uuid(Uuid::from_u128(1)),
-            labels: ["Articulo".to_string()].into_iter().collect(),
+            labels: ["Articulo".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: [(
                 "embedding".to_string(),
                 RuntimeValue::Vector(vec![0.25, 0.5]),
@@ -919,7 +928,10 @@ mod tests {
         };
         let b = NodeValue {
             id: NodeId::from_uuid(Uuid::from_u128(2)),
-            labels: ["Norma".to_string()].into_iter().collect(),
+            labels: ["Norma".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: [(
                 "title".to_string(),
                 RuntimeValue::String("owned".to_string()),

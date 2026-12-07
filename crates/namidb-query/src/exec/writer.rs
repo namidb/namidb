@@ -3087,7 +3087,11 @@ async fn apply_create(
                 row_created.push(id);
                 let node_value = NodeValue {
                     id,
-                    labels: labels.iter().cloned().collect(),
+                    labels: labels
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into(),
                     properties: runtime_props,
                 };
                 row.set(alias.clone(), RuntimeValue::Node(Arc::new(node_value)));
@@ -3498,7 +3502,7 @@ async fn apply_set(
                 // (keyed by id) so the row carries the full set.
                 let added_labels: Vec<String> = labels
                     .iter()
-                    .filter(|l| n.labels.insert((*l).clone()))
+                    .filter(|l| Arc::make_mut(&mut n.labels).insert((*l).clone()))
                     .cloned()
                     .collect();
                 let mut core_props = node_runtime_props_to_core(&n.properties)?;
@@ -3766,7 +3770,10 @@ async fn apply_remove(
                 let mut n = Arc::unwrap_or_clone(n);
                 // Set difference, then re-upsert (keyed by id). A node may end
                 // up with zero labels — Cypher permits unlabelled nodes.
-                let removed = labels.iter().filter(|l| n.labels.remove(*l)).count();
+                let removed = labels
+                    .iter()
+                    .filter(|l| Arc::make_mut(&mut n.labels).remove(*l))
+                    .count();
                 let record = NodeWriteRecord {
                     properties: node_runtime_props_to_core(&n.properties)?,
                     schema_version: 1,

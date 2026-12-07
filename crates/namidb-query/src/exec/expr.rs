@@ -2847,7 +2847,9 @@ mod tests {
         props.insert("name".into(), RuntimeValue::String("Ada".into()));
         let node = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: props,
         }));
         let row = row_with(&[("a", node)]);
@@ -3452,7 +3454,9 @@ mod tests {
         let id = namidb_core::id::NodeId::new();
         let node = RuntimeValue::Node(Arc::new(NodeValue {
             id,
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: BTreeMap::new(),
         }));
         let row = row_with(&[("a", node)]);
@@ -3470,7 +3474,9 @@ mod tests {
         props.insert("id".into(), RuntimeValue::String("external-42".into()));
         let node = RuntimeValue::Node(Arc::new(NodeValue {
             id,
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: props,
         }));
         let row = row_with(&[("a", node)]);
@@ -3484,7 +3490,9 @@ mod tests {
         // fall back to the internal NodeId.
         let node = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: BTreeMap::new(),
         }));
         let row = row_with(&[("a", node)]);
@@ -3496,7 +3504,9 @@ mod tests {
     fn label_eq_internal_function() {
         let node = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: BTreeMap::new(),
         }));
         let row = row_with(&[("a", node)]);

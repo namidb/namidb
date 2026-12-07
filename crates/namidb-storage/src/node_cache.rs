@@ -1190,7 +1190,7 @@ mod tests {
         props.insert("name".to_string(), Value::Str(name.into()));
         NodeView {
             id: nid(1),
-            labels: BTreeSet::from(["Person".to_string()]),
+            labels: BTreeSet::from(["Person".to_string()]).into(),
             properties: props,
             lsn: 10,
             schema_version: 1,

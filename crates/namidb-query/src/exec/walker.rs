@@ -3186,6 +3186,9 @@ pub(crate) async fn execute_expand_projected_into(
     mut sink: Option<&mut ExpandSink<'_>>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
+    // The label set every id-only endpoint stub of this hop carries,
+    // built once and shared.
+    let stub_labels: namidb_storage::LabelSet = Arc::new(target_labels.iter().cloned().collect());
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
     let raw_max = length.as_ref().map(|l| l.max).unwrap_or(1);
@@ -4131,7 +4134,7 @@ pub(crate) async fn execute_expand_projected_into(
                             } else if skip_target_materialize {
                                 Some(NodeValue {
                                     id: target_id,
-                                    labels: target_labels.iter().map(|l| l.to_string()).collect(),
+                                    labels: stub_labels.clone(),
                                     properties: std::collections::BTreeMap::new(),
                                 })
                             } else {
@@ -4443,6 +4446,9 @@ async fn execute_expand_level_window(
     projection: Option<&BTreeSet<String>>,
     semi: Option<&SemiProbe<'_>>,
 ) -> Result<Vec<Row>, ExecError> {
+    // The label set every id-only endpoint stub of this hop carries,
+    // built once and shared.
+    let stub_labels: namidb_storage::LabelSet = Arc::new(target_labels.iter().cloned().collect());
     const NEIGHBOUR_MEMO_MAX_EDGES: usize = 1_000_000;
     let materialise_trail = path_binding.is_some();
     let type_index: HashMap<&str, u16> = edge_types
@@ -4818,7 +4824,7 @@ async fn execute_expand_level_window(
                             }
                             let stub = || NodeValue {
                                 id: target_id,
-                                labels: target_labels.iter().map(|l| l.to_string()).collect(),
+                                labels: stub_labels.clone(),
                                 properties: std::collections::BTreeMap::new(),
                             };
                             let mut trail = Vec::new();
@@ -6405,7 +6411,7 @@ async fn db_schema_procedure(
                     properties.insert("constraints".to_string(), RuntimeValue::List(constraints));
                     RuntimeValue::Node(Arc::new(NodeValue {
                         id: virtual_schema_node_id(&label),
-                        labels: BTreeSet::from([label]),
+                        labels: BTreeSet::from([label]).into(),
                         properties,
                     }))
                 })
@@ -6947,7 +6953,7 @@ async fn hydrate_ranked(
                         for (id, exists) in chunk.iter().zip(exists) {
                             out.push(exists.then(|| NodeValue {
                                 id: *id,
-                                labels: BTreeSet::from([label.to_string()]),
+                                labels: BTreeSet::from([label.to_string()]).into(),
                                 properties: std::collections::BTreeMap::new(),
                             }));
                         }
@@ -8363,7 +8369,7 @@ mod bm25_document_streaming_tests {
     fn document(body: &str, title: &str) -> namidb_storage::NodeView {
         namidb_storage::NodeView {
             id: NodeId::new(),
-            labels: BTreeSet::from(["Note".to_string()]),
+            labels: BTreeSet::from(["Note".to_string()]).into(),
             properties: BTreeMap::from([
                 (
                     "body".to_string(),
@@ -9932,7 +9938,7 @@ async fn hybrid_search_procedure(
 fn node_runtime(id: NodeId) -> RuntimeValue {
     RuntimeValue::Node(Arc::new(NodeValue {
         id,
-        labels: BTreeSet::new(),
+        labels: BTreeSet::new().into(),
         properties: std::collections::BTreeMap::new(),
     }))
 }
@@ -16590,7 +16596,7 @@ async fn try_indexed_ordered_node_prefix(
                     alias.clone(),
                     RuntimeValue::Node(Arc::new(NodeValue {
                         id: *id,
-                        labels: BTreeSet::from([label.clone()]),
+                        labels: BTreeSet::from([label.clone()]).into(),
                         properties,
                     })),
                 )
@@ -19854,6 +19860,9 @@ async fn execute_expand_factor(
     skip_target_materialize: bool,
     projection: Option<&BTreeSet<String>>,
 ) -> Result<FactorRowSet, ExecError> {
+    // The label set every id-only endpoint stub of this hop carries,
+    // built once and shared.
+    let stub_labels: namidb_storage::LabelSet = Arc::new(target_labels.iter().cloned().collect());
     namidb_core::profile_scope!("walker::execute_expand_factor");
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
@@ -20183,7 +20192,7 @@ async fn execute_expand_factor(
                             name: target_arc.clone(),
                             value: RuntimeValue::Node(Arc::new(NodeValue {
                                 id: target_id,
-                                labels: target_labels.iter().map(|l| l.to_string()).collect(),
+                                labels: stub_labels.clone(),
                                 properties: std::collections::BTreeMap::new(),
                             })),
                         });
@@ -22119,7 +22128,7 @@ mod tests {
         let id = namidb_core::id::NodeId::new();
         let slim = RuntimeValue::Node(Arc::new(NodeValue {
             id,
-            labels: std::collections::BTreeSet::from(["A".to_string()]),
+            labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
             properties: BTreeMap::new(),
         }));
         let mut fat_props = BTreeMap::new();
@@ -22129,13 +22138,13 @@ mod tests {
         );
         let fat = RuntimeValue::Node(Arc::new(NodeValue {
             id,
-            labels: std::collections::BTreeSet::from(["A".to_string()]),
+            labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
             properties: fat_props,
         }));
         assert_eq!(fingerprint_value(&slim), fingerprint_value(&fat));
         let other = RuntimeValue::Node(Arc::new(NodeValue {
             id: namidb_core::id::NodeId::new(),
-            labels: std::collections::BTreeSet::new(),
+            labels: std::collections::BTreeSet::new().into(),
             properties: BTreeMap::new(),
         }));
         assert_ne!(fingerprint_value(&slim), fingerprint_value(&other));

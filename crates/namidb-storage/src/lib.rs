@@ -213,9 +213,9 @@ pub use read::EqualitySidecarProbeStats;
 pub use read::VectorFilterSearch;
 pub use read::{
     equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,
-    EdgeView, IndexedNodeFilter, NodeDataIdentity, NodeDataLineage, NodeScanCursor, NodeSstSpan,
-    NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell, VersionPin,
-    PREFETCH_NODE_SST_LIMIT,
+    EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage, NodeScanCursor,
+    NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell,
+    VersionPin, PREFETCH_NODE_SST_LIMIT,
 };
 // 3.6 l
 pub use read::{

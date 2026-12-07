@@ -903,7 +903,7 @@ impl<'a> Snapshot<'a> {
                     }
                 }
             }
-            let mut label_names: HashMap<u32, BTreeSet<String>> = HashMap::new();
+            let mut label_names: HashMap<u32, crate::read::LabelSet> = HashMap::new();
             for ((row, id_bytes), properties) in rows.into_iter().zip(properties) {
                 let set = index.row_label_set[row];
                 let labels = label_names

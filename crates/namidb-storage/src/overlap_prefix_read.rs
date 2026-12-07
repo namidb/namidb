@@ -264,7 +264,7 @@ impl Snapshot<'_> {
                                         && (predicates.is_empty() || {
                                             let view = NodeView {
                                                 id,
-                                                labels: BTreeSet::new(),
+                                                labels: Default::default(),
                                                 properties: decode_node_row_properties(
                                                     &batch,
                                                     row,
