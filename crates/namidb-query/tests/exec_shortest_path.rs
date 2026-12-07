@@ -727,3 +727,60 @@ async fn many_targets_of_one_source_return_their_paths_whole() {
         }
     }
 }
+
+/// A source that is also one of its own row targets (a cross product of a
+/// node with a set that holds it) has no shortest path of length 1 or more:
+/// the search never steps back onto the source. The last level of a bounded
+/// search, read from the targets' side when they are fewer than the
+/// frontier, keeps that rule: no `s -> m -> s` path comes back.
+#[tokio::test]
+async fn the_source_among_its_own_targets_gets_no_path_back_to_itself() {
+    use namidb_query::{optimize, StatsCatalog};
+
+    let mut writer = WriterSession::open(store(), paths("sp-self-target"))
+        .await
+        .unwrap();
+    let s = NodeId::new();
+    writer.upsert_node("Person", s, &person("s")).unwrap();
+    let far = NodeId::new();
+    writer.upsert_node("Person", far, &person("far")).unwrap();
+    for i in 0..5 {
+        let m = NodeId::new();
+        writer
+            .upsert_node("Person", m, &person(&format!("m{i}")))
+            .unwrap();
+        writer.upsert_edge("KNOWS", s, m, &edge()).unwrap();
+        if i == 0 {
+            writer.upsert_edge("KNOWS", m, far, &edge()).unwrap();
+        }
+    }
+    writer.commit_batch().await.unwrap();
+    let snapshot = writer.snapshot();
+    for (mode, range) in [
+        ("shortestPath", "*1..2"),
+        ("shortestPath", "*..2"),
+        ("allShortestPaths", "*..2"),
+        ("allShortestPaths", "*1..2"),
+    ] {
+        let q = parse(&format!(
+            "MATCH (a:Person {{name: 's'}}), (b:Person) WHERE b.name IN ['s', 'far'] \
+             MATCH p = {mode}((a)-[:KNOWS{range}]-(b)) \
+             RETURN b.name AS name, length(p) AS hops"
+        ))
+        .unwrap();
+        let plan = optimize(lower(&q).unwrap(), &StatsCatalog::empty());
+        let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+        let got: Vec<(Option<RuntimeValue>, Option<RuntimeValue>)> = rows
+            .iter()
+            .map(|row| (row.get("name").cloned(), row.get("hops").cloned()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(
+                Some(RuntimeValue::String("far".into())),
+                Some(RuntimeValue::Integer(2))
+            )],
+            "{mode} {range}"
+        );
+    }
+}

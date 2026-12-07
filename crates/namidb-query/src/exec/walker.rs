@@ -5459,11 +5459,18 @@ async fn execute_expand_shortest_grouped(
                 // have produced them (frontier position, then relationship type,
                 // then the frontier node's outgoing half before its incoming
                 // one, then stored order), so the same paths are returned. A
-                // remaining target is never visited (it would have been hit),
+                // target the forward step would skip is left out the same way:
+                // a visited one (the source itself, which stays among the
+                // targets of its own row when the lower bound is 1) and one
+                // proven dead. Any other remaining target was never reached,
                 // so no relationship of its own can already be on a path.
                 if bfs_prune && hop == max && hop > 1 && remaining.len() < frontier.len() {
                     let flipped = flip_direction(direction);
-                    let mut targets: Vec<NodeId> = remaining.iter().copied().collect();
+                    let mut targets: Vec<NodeId> = remaining
+                        .iter()
+                        .copied()
+                        .filter(|target| !visited.contains(target) && !dead.contains(target))
+                        .collect();
                     targets.sort_unstable();
                     let mut by_tail: HashMap<NodeId, Vec<usize>> = HashMap::new();
                     for (index, state) in frontier.iter().enumerate() {
