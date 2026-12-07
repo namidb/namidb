@@ -678,8 +678,12 @@ fn hoist_comprehension(
         query: single_query(clauses, span),
         span,
     };
-    let (subplan, column, replacement) =
+    let (mut subplan, column, replacement) =
         lower_subquery_expression_excluding(&sq, ctx, std::slice::from_ref(&element.name))?;
+    // 3.7: only the UNWIND reads the list column inside the subquery; the
+    // `WITH *` above it must not carry the whole list on every element's
+    // row (quadratic in the list's length), so the UNWIND can take it out.
+    drop_list_column_copy(&mut subplan, &list_column);
     plan = LogicalPlan::Apply {
         input: Box::new(plan),
         subplan: Box::new(subplan),
@@ -709,6 +713,28 @@ fn hoist_comprehension(
         span,
     };
     Ok(plan)
+}
+
+/// Remove the `list_column = list_column` item of every row-replacing
+/// projection in `plan`: the hoisted comprehension's `WITH *` copies its
+/// fresh list column, which nothing but the UNWIND below it reads.
+fn drop_list_column_copy(plan: &mut LogicalPlan, list_column: &str) {
+    if let LogicalPlan::Project {
+        items,
+        discard_input_bindings: true,
+        distinct: false,
+        ..
+    } = plan
+    {
+        items.retain(|item| {
+            !(item.alias == list_column
+                && matches!(&item.expression.kind,
+                    ExpressionKind::Variable(ident) if ident.name == list_column))
+        });
+    }
+    for child in plan.children_mut() {
+        drop_list_column_copy(child, list_column);
+    }
 }
 
 /// Lower one subquery expression to `(subplan, column, replacement)`: the

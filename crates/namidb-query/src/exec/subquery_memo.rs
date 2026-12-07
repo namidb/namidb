@@ -405,6 +405,13 @@ fn analyse(
     Some(names.into())
 }
 
+/// The bindings a correlated subplan reads from the row it runs for, or
+/// `None` when it may read the row some other way (a procedure call).
+pub(crate) fn imported_bindings(subplan: &LogicalPlan) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    outer_bindings(subplan, true, &mut names).then_some(names)
+}
+
 /// Collect the `Argument` bindings of `plan` that read the row it runs for
 /// (`reads` = this subtree sees that row; a nested apply's subplan gets its
 /// own). `false` when the plan holds an operator that rules a memo out.

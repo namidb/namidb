@@ -21355,6 +21355,20 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                 walk(left, live.clone(), out);
                 walk(right, live, out);
             }
+            // 3.7: `[NOT] EXISTS` keeps or drops its input rows whole; the
+            // input must also keep what the subplan imports from each row.
+            LogicalPlan::SemiApply { input, subplan, .. } => {
+                let imports = crate::exec::subquery_memo::imported_bindings(subplan);
+                let child = match (live, imports) {
+                    (Some(mut set), Some(imports)) => {
+                        set.extend(imports);
+                        Some(set)
+                    }
+                    _ => None,
+                };
+                walk(input, child, out);
+                walk(subplan, None, out);
+            }
             // 3.6 c-plan: a per-row node lookup (`UNWIND ... MATCH (b:L {k:
             // x})`) reads its key expressions and adds its alias to each
             // row; every other binding passes through untouched. Its alias
