@@ -661,3 +661,79 @@ async fn shortest_paths_match_oracle() {
         }
     }
 }
+
+/// allShortestPaths for one pair: the node-level meet-in-the-middle search
+/// returns exactly the rows of the path-state search, in the same order,
+/// returning whole paths, only the relationship list, or only a count, under
+/// both directions, several types, open and closed bounds and a zero lower
+/// bound, over graphs with parallel paths, self-loops, deleted relationships
+/// and deleted nodes whose relationships dangle.
+#[tokio::test]
+async fn all_shortest_paths_match_path_state_search() {
+    use namidb_query::exec::walker::all_shortest;
+    let patterns = [
+        "-[*]-",
+        "-[:R*..6]->",
+        "<-[:R|S*1..4]-",
+        "-[:T*0..]-",
+        "-[:S|T*..2]-",
+        "-[*1..]->",
+    ];
+    let before = all_shortest::searches();
+    let mut compared = 0usize;
+    for seed in 0..SEEDS {
+        let g = graph(seed).await;
+        let mut rng = Rng(seed + 4242);
+        for _ in 0..5 {
+            let a = g.ids[rng.below(g.ids.len() as u64) as usize].to_string();
+            let b = if rng.chance(30) {
+                g.hub.to_string()
+            } else {
+                g.ids[rng.below(g.ids.len() as u64) as usize].to_string()
+            };
+            for pat in patterns {
+                let rel_pat = pat.replacen('[', "[rs", 1);
+                for q in [
+                    format!(
+                        "MATCH (a), (b) WHERE elementId(a) = $a AND elementId(b) = $b \
+                         MATCH p = allShortestPaths((a){pat}(b)) \
+                         RETURN [n IN nodes(p) | elementId(n)] AS ns, relationships(p) AS rs, \
+                         nodes(p) AS nodes"
+                    ),
+                    format!(
+                        "MATCH (a), (b) WHERE elementId(a) = $a AND elementId(b) = $b \
+                         MATCH p = allShortestPaths((a){rel_pat}(b)) RETURN rs"
+                    ),
+                    format!(
+                        "MATCH (a), (b) WHERE elementId(a) = $a AND elementId(b) = $b \
+                         MATCH p = allShortestPaths((a){pat}(b)) RETURN count(*) AS c"
+                    ),
+                ] {
+                    let mut params = Params::new();
+                    params.insert("a".into(), RuntimeValue::String(a.clone()));
+                    params.insert("b".into(), RuntimeValue::String(b.clone()));
+                    let snapshot = g.writer.snapshot();
+                    let plan =
+                        optimize(lower(&parse(&q).unwrap()).unwrap(), &StatsCatalog::empty());
+                    all_shortest::set_switch_for_tests(Some(false));
+                    let old = execute(&plan, &snapshot, &params).await;
+                    all_shortest::set_switch_for_tests(Some(true));
+                    let new = execute(&plan, &snapshot, &params).await;
+                    all_shortest::set_switch_for_tests(None);
+                    let (old, new) = (old.unwrap(), new.unwrap());
+                    assert_eq!(
+                        rows_text(&new),
+                        rows_text(&old),
+                        "seed {seed}: {q} from {a} to {b}"
+                    );
+                    compared += old.len();
+                }
+            }
+        }
+    }
+    assert!(compared > 500, "only {compared} rows compared");
+    assert!(
+        all_shortest::searches() > before,
+        "the meet-in-the-middle search never ran"
+    );
+}

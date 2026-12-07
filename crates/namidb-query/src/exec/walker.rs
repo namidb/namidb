@@ -25,6 +25,7 @@ use super::leapfrog::{LeapfrogIntersect, SortedSliceIter};
 use super::row::Row;
 use super::value::{NodeValue, RelValue, RuntimeValue};
 
+pub mod all_shortest;
 pub mod node_similarity;
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection, SourceSpan};
 use crate::plan::logical::{
@@ -5542,6 +5543,35 @@ async fn execute_expand_shortest_grouped(
                 rels: Vec::new(),
                 rel_values: Vec::new(),
             }];
+            // `All` for one pair: a node-level meet-in-the-middle search and
+            // an enumeration of the shortest-path graph, emitting the same
+            // paths in the same order without one state per partial path.
+            if shortest == crate::plan::ShortestMode::All
+                && bfs_prune
+                && remaining.len() == 1
+                && !remaining.contains(&starting)
+                && all_shortest::enabled()
+            {
+                let target = *remaining.iter().next().expect("len checked");
+                let found = all_shortest::all_shortest_paths(
+                    snapshot,
+                    edge_types,
+                    direction,
+                    starting,
+                    target,
+                    max,
+                    edge_read_mode,
+                    &dead,
+                    keep_rel_values,
+                    out.len(),
+                )
+                .await?;
+                if !found.is_empty() {
+                    pending.insert(target, found);
+                }
+                remaining.clear();
+                frontier.clear();
+            }
             for hop in 1..=max {
                 if remaining.is_empty() || frontier.is_empty() {
                     break;
