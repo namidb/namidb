@@ -79,6 +79,17 @@ pub(crate) fn inspection_to_py(
     )?;
     d.set_item("legacy_wal_segments", inspection.legacy_wal_segments)?;
     d.set_item("needs_migration", !legacy.is_empty())?;
+    // 3.7: node SSTs with key columns (property pages format 2), and those
+    // `migrate` would rewrite for the layout this process writes.
+    d.set_item(
+        "key_column_node_ssts",
+        inspection
+            .node_ssts
+            .iter()
+            .filter(|sst| sst.property_pages_version == Some(2))
+            .count(),
+    )?;
+    d.set_item("rewrite_node_ssts", inspection.rewrite_node_ssts().count())?;
     Ok(d.unbind())
 }
 
@@ -177,19 +188,25 @@ pub(crate) fn migrate(
     let started = Instant::now();
     let basis =
         py.allow_threads(|| runtime.block_on(async { writer.lock().await.compaction_basis() }));
-    let legacy = py
+    let all_legacy = py
         .allow_threads(|| runtime.block_on(basis.legacy_node_ssts()))
+        .map_err(crate::map_storage_err)?;
+    // 3.7: also every SST whose property pages are not in the layout this
+    // process writes (key columns, `NAMIDB_NODE_KEY_COLUMNS`).
+    let legacy = py
+        .allow_threads(|| runtime.block_on(basis.rewrite_node_ssts()))
         .map_err(crate::map_storage_err)?;
     let total = legacy.len();
     let report = PyDict::new_bound(py);
-    report.set_item("legacy_node_ssts", total)?;
+    report.set_item("legacy_node_ssts", all_legacy.len())?;
+    report.set_item("rewrite_node_ssts", total)?;
     report.set_item(
         "legacy_node_rows",
-        legacy.iter().map(|sst| sst.row_count).sum::<u64>(),
+        all_legacy.iter().map(|sst| sst.row_count).sum::<u64>(),
     )?;
     report.set_item(
         "legacy_node_bytes",
-        legacy.iter().map(|sst| sst.size_bytes).sum::<u64>(),
+        all_legacy.iter().map(|sst| sst.size_bytes).sum::<u64>(),
     )?;
     report.set_item("dry_run", dry_run)?;
     let steps = PyList::empty_bound(py);
@@ -227,7 +244,7 @@ pub(crate) fn migrate(
     let remaining = if dry_run {
         total
     } else {
-        py.allow_threads(|| runtime.block_on(basis.legacy_node_ssts()))
+        py.allow_threads(|| runtime.block_on(basis.rewrite_node_ssts()))
             .map_err(crate::map_storage_err)?
             .len()
     };

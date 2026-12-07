@@ -2024,7 +2024,7 @@ pub(crate) fn prepare_node_property_pages_upload_sidecar(
         parent_sst_id: *parent_sst_id,
         path: relative_sst_path(level, &file_name),
         size_bytes: upload.size_bytes(),
-        format_version: crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_FORMAT_VERSION,
+        format_version: upload.format_version(),
         node_count: stats.node_count,
         cell_count: stats.cell_count,
         property_count: stats.property_count,

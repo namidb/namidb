@@ -1267,6 +1267,21 @@ impl CompactionBasis {
         Ok(inspection.legacy_node_ssts().cloned().collect())
     }
 
+    /// Node SSTs an explicit migration rewrites: the 2.x layout, or property
+    /// pages not in the format this process writes (see
+    /// [`crate::format::NodeSstLayout::needs_rewrite`]). With key columns on
+    /// (the default) that is every SST without them; with
+    /// `NAMIDB_NODE_KEY_COLUMNS=0`, every SST with them.
+    pub async fn rewrite_node_ssts(&self) -> Result<Vec<crate::format::NodeSstLayout>> {
+        let inspection = crate::format::inspect_storage_format(
+            self.manifest_store.store(),
+            self.manifest_store.paths(),
+            &self.base.manifest,
+        )
+        .await?;
+        Ok(inspection.rewrite_node_ssts().cloned().collect())
+    }
+
     /// Rewrite node SST `sst_id` into the current layout, off the writer
     /// lock: the same rows (every id, LSN and tombstone, nothing merged or
     /// collected) at the same level, with current sidecars. The output is
@@ -1963,9 +1978,12 @@ fn node_descriptor_needs_migration(
 
 fn node_descriptor_has_property_pages(desc: &SstDescriptor) -> bool {
     crate::manifest::node_property_pages_sidecar(desc).is_some_and(|properties| {
-        properties.format_version
-            == crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_FORMAT_VERSION
-            && properties.is_bound_to(desc)
+        // Format 1 and 2 objects are both current: a format-1 object is not
+        // rewritten on its own (3.7 key columns reach it through ordinary
+        // merges or an explicit `namidb migrate`).
+        crate::sst::nodes::property_pages::node_property_pages_version_supported(
+            properties.format_version,
+        ) && properties.is_bound_to(desc)
     })
 }
 

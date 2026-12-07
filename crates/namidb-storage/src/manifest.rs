@@ -1959,8 +1959,13 @@ impl ManifestStore {
         &self,
         fence: &WriterFence,
         base: &LoadedManifest,
-        new_manifest: Manifest,
+        mut new_manifest: Manifest,
     ) -> Result<LoadedManifest> {
+        // 3.7: SSTs installed after `next_version` (flush, compaction,
+        // migration) may need a feature format; raise or relax the stamp here,
+        // where every such commit passes.
+        crate::format::stamp_feature_formats(&mut new_manifest);
+        crate::format::relax_after_key_columns_gone(&mut new_manifest);
         let pointer = self.put_body(fence, base, &new_manifest).await?;
         self.cas_pointer(fence, base, new_manifest, pointer).await
     }

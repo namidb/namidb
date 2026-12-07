@@ -40,6 +40,8 @@ before routing a namespace to a server.
 |--------|----------|-----------------|
 | 1 | 2.x | every ad-hoc property, embeddings included, in the `__overflow_json` text column; JSON exact records in `.nloc2` |
 | 2 | 3.x | numeric arrays and byte strings in a binary `__binary_props` column; binary exact records |
+| 3 | 3.6 | feature format, only once used: a full-text index with a language analyzer, parallel relationship rows or relationship-property index sidecars |
+| 4 | 3.7 | feature format, only while present: a node SST whose property pages (`.npp`) carry typed key columns (property-page format 2, below) |
 
 Manifests committed by 3.3.1 and older carry no stamp. For those the engine
 infers the format from the data: format 2 when any WAL segment or node SST
@@ -121,6 +123,121 @@ The migration is explicit only. A compaction does not rewrite a lone,
 fully compacted 2.x SST on its own: for a vector corpus of many gigabytes
 that is an unplanned full rewrite, and it would also make the namespace
 unreadable to 2.x as a side effect of a maintenance tick.
+
+## Key columns in node property pages (format 4, 3.7)
+
+Every node SST has a node-property page object (`<id>-nodes.npp`) that
+holds each property of the SST's rows, property by property, as canonical
+values in zstd pages keyed by the row's physical ordinal (property-page
+format 1). Reading one small property of many nodes through it still walks a
+32-byte row record and decodes a canonical value per cell. Property-page
+format 2 adds a **key-column section** to the same object: for every
+property whose non-null values in the SST are all of one small type, a typed
+column addressed by physical ordinal.
+
+### Layout
+
+```text
+header (192 B) | catalog | page index | payload pages | key-column section | footer (80 B)
+key-column section = block 0 | block 1 | ... | directory
+```
+
+- **Kinds.** `Bool`, `I64`, `F64`, `Date`, `DateTime` (one little-endian
+  u64 per value: 0/1, two's complement, IEEE-754 bits, days sign-extended,
+  microseconds) and `Str` (UTF-8, at most 64 bytes per value). The kind
+  numbers are the canonical value tags (1, 2, 3, 8, 9 and 4). A property
+  with values of two kinds, a longer string, a list, map, vector or byte
+  string anywhere in the SST gets no column; it keeps its pages, which every
+  property keeps in any case.
+- **Blocks.** One zstd frame per window of 65,536 physical ordinals that
+  holds at least one cell of the property: a *present* bitmap (the node's
+  property map has the key, an explicit `null` included), a *non-null*
+  bitmap, then the non-null values in ordinal order (fixed kinds: 8 bytes
+  each; strings: one u32 length each, then the bytes).
+- **Directory.** Magic `NPPKCD01`, column count, block rows, then per column
+  (ascending catalog property id) its kind, block count, present and
+  non-null counts, and per block its window, offset, compressed and decoded
+  lengths, the CRC32 of the frame, its present and non-null counts and, for
+  numeric kinds, the minimum and maximum of its non-null values.
+- **Header.** Format 2 sets the header's format to 2 and uses 28 bytes that
+  are reserved (zero) in format 1: the section's offset and length, the
+  directory's length and CRC32, and the column count. The header CRC covers
+  them and the footer binds the header CRC and the object length, so a
+  format-1 reader of this build and every later one validates the whole
+  object as before.
+- **Validation.** Opening a format-2 object reads and checks the directory
+  (CRC, geometry, every count, kind and offset) and requires each column's
+  present count to equal its property's cell count in the catalog. Loading a
+  column checks each block's CRC, decoded length, bitmap counts (non-null
+  rows are a subset of present rows; no cell past the SST's last row),
+  string lengths and UTF-8, booleans, dates and the block min/max. A failure
+  is an error, never a guess: the projected read then reads that property's
+  pages instead.
+
+A column is a copy of cells the property pages of the same object hold, and
+the object is immutable with its SST, so a column can never be newer or
+older than its SST's rows. Newer SSTs and the memtable shadow it exactly as
+they shadow the SST's pages: the projected read reconciles versions (memtable
+first, then the strictly highest LSN across SSTs, tombstones included) before
+it reads any column.
+
+### Versioning and compatibility
+
+- **Reading.** This build reads property-page formats 1 and 2 and storage
+  formats 1 to 4. A database written by any earlier release opens with no
+  conversion step, and its format-1 objects are read as before.
+- **Writing.** New node SSTs (flush, compaction, `migrate`) get format-2
+  property pages by default. `NAMIDB_NODE_KEY_COLUMNS=0` writes format 1,
+  byte for byte the layout 3.6 writes.
+- **The stamp.** Format 4 is a feature format, like format 3: a manifest
+  that references any node SST with format-2 property pages is stamped
+  `version`, `min_reader_version` and `min_writer_version` 4, in the same
+  commit that installs the SST (every commit raises the stamp from its
+  contents). 3.6.x supports formats up to 3, so it refuses such a namespace
+  before reading anything (server: `409`, `code: "unsupported_storage_format"`;
+  Rust `Error::NewerStorageFormat`; Python `namidb.StorageFormatError`).
+  Nothing in 3.6.x ever opens a format-2 object.
+- **The way back.** When a commit leaves no SST with key columns (every SST
+  rewritten with `NAMIDB_NODE_KEY_COLUMNS=0`), an exact `4/4/4` stamp is
+  lowered to what the remaining contents need (format 2, or 3 if a format-3
+  feature is in use), so 3.6.x opens the namespace again.
+  `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps the raise. Older manifest versions
+  keep their own stamps: a restore point taken before the first key-column
+  SST stays readable by 3.6.x.
+- **Mixed states** are normal: SSTs with and without key columns coexist in
+  one namespace, across flush, compaction, backup, restore, replicas and the
+  orphan sweep, because the columns live inside the property-page object
+  that each of those already handles as a unit. The compaction planner treats
+  format 1 and 2 objects alike and never rewrites an SST only to change its
+  format.
+
+### Getting key columns into an existing database
+
+Existing SSTs gain key columns when an ordinary compaction merges them. To
+rewrite a whole namespace now (each SST read back and compared row by row
+before its own commit, as described under **The migration**):
+
+```bash
+namidb migrate --store "file:///var/lib/namidb?ns=prod" --dry-run
+namidb migrate --store "file:///var/lib/namidb?ns=prod"
+```
+
+or `client.migrate()` in Python. `migrate` rewrites every node SST whose
+property pages are not in the format this process writes, so the same
+command run with `NAMIDB_NODE_KEY_COLUMNS=0` rewrites the key columns away
+(the way back to 3.6.x). `namidb migrate --dry-run` and
+`client.storage_format()` (`key_column_node_ssts`, `rewrite_node_ssts`)
+report how many SSTs carry key columns and how many would be rewritten.
+
+### Reads
+
+The projected point read (`NAMIDB_PROJECTED_NODE_READS`, used for the
+endpoints of a hop whose consumer keeps only some properties) answers a
+property from its key column when the SST has one: one ranged read and one
+decode per column and SST, cached in the projected-read cache under its byte
+budget (`NAMIDB_PROJECTED_READ_CACHE_MIB`), then a bitmap rank per row.
+`NAMIDB_KEY_COLUMN_READS=0` reads the pages instead (the columns are still
+written).
 
 ## Optional sections inside an index object
 

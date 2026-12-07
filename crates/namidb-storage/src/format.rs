@@ -14,6 +14,7 @@
 //! | 1 | NamiDB 2.x | node SSTs keep every ad-hoc property, embeddings included, in the `__overflow_json` text column |
 //! | 2 | NamiDB 3.x | node SSTs carry numeric arrays and byte strings in `__binary_props`; exact node records are binary |
 //! | 3 | NamiDB 3.6 | only once used: a full-text index with a language (stemming) analyzer, parallel relationship rows ([`crate::parallel_edges`]) or relationship-property index sidecars ([`crate::rel_index`]) |
+//! | 4 | NamiDB 3.7 | only once present: a node SST whose property pages carry typed key columns (`.npp` format 2, [`crate::sst::nodes::key_columns`]) |
 //!
 //! Format 3 is a **feature** format: this build still stamps every manifest
 //! with format 2 ([`STORAGE_FORMAT_VERSION`]) and raises a manifest to 3 only
@@ -66,7 +67,12 @@ use crate::paths::NamespacePaths;
 pub const STORAGE_FORMAT_VERSION: u32 = 2;
 
 /// The newest storage format this build reads and writes.
-pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 3;
+pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 4;
+
+/// Format required by a namespace with a node SST whose property pages carry
+/// key columns (`.npp` format 2). 3.6.x reads format 1 pages only, so it must
+/// refuse such a namespace instead of opening it.
+pub const NODE_KEY_COLUMNS_FORMAT: u32 = 4;
 
 /// Format required by a namespace with a full-text index whose analyzer
 /// stems ([`crate::text::TextAnalyzer::is_language`]).
@@ -204,7 +210,48 @@ pub fn required_feature_format(manifest: &Manifest) -> u32 {
     if !manifest.relationship_indexes.is_empty() {
         required = required.max(crate::rel_index::REL_INDEX_MIN_FORMAT);
     }
+    if has_node_key_columns(manifest) {
+        required = required.max(NODE_KEY_COLUMNS_FORMAT);
+    }
     required
+}
+
+/// Whether any node SST of `manifest` has property pages with key columns.
+pub fn has_node_key_columns(manifest: &Manifest) -> bool {
+    manifest.ssts.iter().any(|sst| {
+        crate::manifest::node_property_pages_sidecar(sst).is_some_and(|pages| {
+            pages.format_version
+                >= crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION
+        })
+    })
+}
+
+/// Every manifest commit: lower a format-4 stamp when no node SST has key
+/// columns any more (every SST rewritten with `NAMIDB_NODE_KEY_COLUMNS=0`,
+/// e.g. by `namidb migrate`), so a rollback to 3.6.x can open the namespace
+/// again. Only an exact `4/4/4` stamp is lowered, to what the remaining
+/// contents need ([`required_feature_format`]); format 4 means nothing but key
+/// columns, so nothing an older release would mis-serve is left.
+/// `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps the raise.
+pub fn relax_after_key_columns_gone(next: &mut Manifest) {
+    if !relax_enabled() {
+        return;
+    }
+    let Some(stamp) = next.storage_format.as_ref() else {
+        return;
+    };
+    if stamp.min_reader_version != NODE_KEY_COLUMNS_FORMAT
+        || stamp.min_writer_version != NODE_KEY_COLUMNS_FORMAT
+        || stamp.version != NODE_KEY_COLUMNS_FORMAT
+    {
+        return;
+    }
+    let required = required_feature_format(next);
+    if required >= NODE_KEY_COLUMNS_FORMAT {
+        return;
+    }
+    next.storage_format = Some(StorageFormat::current());
+    stamp_feature_formats(next);
 }
 
 /// Raise `manifest`'s stamp to the feature format its contents need, so a
@@ -316,6 +363,21 @@ pub struct NodeSstLayout {
     pub size_bytes: u64,
     /// `true` for the 2.x layout (no `__binary_props` column).
     pub legacy: bool,
+    /// Format of the SST's node-property pages (`None`: it has none): 1, or
+    /// 2 with key columns (3.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_pages_version: Option<u16>,
+}
+
+impl NodeSstLayout {
+    /// Whether `namidb migrate` rewrites this SST: the 2.x layout, no
+    /// property pages, or property pages in a format other than the one this
+    /// process writes (`NAMIDB_NODE_KEY_COLUMNS`), in either direction.
+    pub fn needs_rewrite(&self) -> bool {
+        self.legacy
+            || self.property_pages_version
+                != Some(crate::sst::nodes::property_pages::node_property_pages_write_version())
+    }
 }
 
 /// What [`inspect_storage_format`] found in one manifest version.
@@ -336,6 +398,11 @@ impl FormatInspection {
     /// Node SSTs still in the 2.x layout.
     pub fn legacy_node_ssts(&self) -> impl Iterator<Item = &NodeSstLayout> {
         self.node_ssts.iter().filter(|sst| sst.legacy)
+    }
+
+    /// Node SSTs `namidb migrate` rewrites ([`NodeSstLayout::needs_rewrite`]).
+    pub fn rewrite_node_ssts(&self) -> impl Iterator<Item = &NodeSstLayout> {
+        self.node_ssts.iter().filter(|sst| sst.needs_rewrite())
     }
 
     /// The oldest format that can read the data: the stamp's
@@ -417,6 +484,9 @@ pub async fn inspect_storage_format(
             row_count: desc.row_count,
             size_bytes: desc.size_bytes,
             legacy: node_sst_is_legacy(store, paths, desc).await?,
+            property_pages_version: crate::manifest::node_property_pages_sidecar(desc)
+                .filter(|pages| pages.is_bound_to(desc))
+                .map(|pages| pages.format_version),
         });
     }
     let mut legacy_wal_segments = 0;
@@ -619,6 +689,8 @@ mod tests {
             .await
             .unwrap();
         for b in 0..batches {
+            // An older release wrote these: no key columns either way.
+            let _pages = crate::sst::nodes::Format1Pages::on();
             let _layout = legacy.then(LegacyNodeLayout::on);
             for i in 0..per {
                 let id = NodeId::new();
@@ -939,7 +1011,9 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(inspection.legacy_node_ssts().count(), 0);
-        assert_eq!(inspection.effective_format(), MIN_READER_FOR_WRITES);
+        // 3.7: the rewritten SSTs carry key columns, which need format 4.
+        assert_eq!(inspection.rewrite_node_ssts().count(), 0);
+        assert_eq!(inspection.effective_format(), NODE_KEY_COLUMNS_FORMAT);
     }
 
     /// A 2.x tombstone SST above older live rows keeps shadowing them after

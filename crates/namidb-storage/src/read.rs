@@ -96,8 +96,8 @@ use crate::sst::edges::paged_reader::PagedEdgeReader;
 use crate::sst::edges::reader::{EdgeLookup, EdgeSstReader};
 use crate::sst::edges::EdgeDirection;
 use crate::sst::nodes::property_pages::{
-    NodePropertyPageConfig, NodePropertyPageReader, NodePropertyProjection, PropertyCell,
-    NODE_PROPERTY_PAGES_FORMAT_VERSION,
+    node_property_pages_version_supported, NodePropertyPageConfig, NodePropertyPageReader,
+    NodePropertyProjection, PropertyCell,
 };
 use crate::sst::nodes::{
     decode_node_extra_properties, load_node_sst_metadata_async, parse_node_sst_metadata,
@@ -14158,7 +14158,7 @@ impl<'mt> Snapshot<'mt> {
         let Some(properties) = crate::manifest::node_property_pages_sidecar(desc) else {
             return Ok(None);
         };
-        if properties.format_version != NODE_PROPERTY_PAGES_FORMAT_VERSION
+        if !node_property_pages_version_supported(properties.format_version)
             || !properties.is_bound_to(desc)
         {
             return Ok(None);
