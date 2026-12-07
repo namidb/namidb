@@ -64,6 +64,7 @@ use crate::cache_budget::{legacy_budget_bytes, shared_cache_capacities};
 use crate::error::{Error, Result};
 use crate::manifest::{LoadedManifest, SstKind};
 use crate::paths::NamespacePaths;
+use crate::sst::edges::format::SECTION_KEY_IDS;
 use crate::sst::edges::reader::EdgeSstReader;
 use crate::sst::edges::EdgeDirection;
 
@@ -131,22 +132,206 @@ pub fn shared_adjacency_cache() -> Option<Arc<AdjacencyCache>> {
         .clone()
 }
 
+/// Whether new CSRs use the compact layout (32-bit partner indexes into a
+/// table of distinct partners where that is smaller, tombstone bit inside the
+/// LSN word, 32-bit LSN offsets where the LSN span allows). On by default;
+/// `NAMIDB_ADJACENCY_COMPACT=0` (read once per process) keeps the full
+/// layout: 16-byte partners, 8-byte LSNs and a separate tombstone byte.
+pub fn adjacency_compact_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_ADJACENCY_COMPACT")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "no" | "off")
+        )
+    })
+}
+
 /// Per-key projection of an [`EdgeAdjacency`]. Lifetime-bound to the
 /// adjacency it came from — callers copy out the partner / lsn / tombstone
 /// they care about while still holding the `Arc<EdgeAdjacency>`.
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeSlice<'a> {
-    pub partners: &'a [NodeId],
-    pub lsns: &'a [u64],
-    pub tombstones: &'a [bool],
+    adjacency: &'a EdgeAdjacency,
+    lo: usize,
+    hi: usize,
 }
 
 impl<'a> EdgeSlice<'a> {
     pub fn len(&self) -> usize {
-        self.partners.len()
+        self.hi - self.lo
     }
     pub fn is_empty(&self) -> bool {
-        self.partners.is_empty()
+        self.hi == self.lo
+    }
+    /// Partner of the `i`-th edge (dst for forward, src for inverse).
+    pub fn partner(&self, i: usize) -> NodeId {
+        self.adjacency.partners.get(self.lo + i)
+    }
+    /// LSN of the `i`-th edge.
+    pub fn lsn(&self, i: usize) -> u64 {
+        self.adjacency.versions.lsn(self.lo + i)
+    }
+    /// Whether the `i`-th edge is a deletion.
+    pub fn tombstone(&self, i: usize) -> bool {
+        self.adjacency.versions.tombstone(self.lo + i)
+    }
+    /// Every partner, in stored (ascending) order.
+    pub fn partners(&self) -> Vec<NodeId> {
+        (0..self.len()).map(|i| self.partner(i)).collect()
+    }
+    /// Every LSN, in stored order.
+    pub fn lsns(&self) -> Vec<u64> {
+        (0..self.len()).map(|i| self.lsn(i)).collect()
+    }
+    /// Every tombstone bit, in stored order.
+    pub fn tombstones(&self) -> Vec<bool> {
+        (0..self.len()).map(|i| self.tombstone(i)).collect()
+    }
+}
+
+/// Partner column of a CSR.
+#[derive(Debug)]
+enum PartnerColumn {
+    /// Every partner id in full (16 bytes per edge).
+    Full(Vec<NodeId>),
+    /// The sorted distinct partner ids, and per edge the 32-bit index of its
+    /// partner in them: chosen when it is smaller than the full column.
+    Dictionary { ids: Vec<NodeId>, index: Vec<u32> },
+}
+
+impl PartnerColumn {
+    fn len(&self) -> usize {
+        match self {
+            PartnerColumn::Full(partners) => partners.len(),
+            PartnerColumn::Dictionary { index, .. } => index.len(),
+        }
+    }
+
+    fn get(&self, i: usize) -> NodeId {
+        match self {
+            PartnerColumn::Full(partners) => partners[i],
+            PartnerColumn::Dictionary { ids, index } => ids[index[i] as usize],
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            PartnerColumn::Full(partners) => partners.capacity().saturating_mul(16),
+            PartnerColumn::Dictionary { ids, index } => ids
+                .capacity()
+                .saturating_mul(16)
+                .saturating_add(index.capacity().saturating_mul(4)),
+        }
+    }
+
+    /// The smaller exact column for `partners`: a dictionary when the
+    /// distinct ids plus 4 bytes per edge take less than 16 bytes per edge.
+    fn compact(partners: Vec<NodeId>) -> Self {
+        // Big-endian u128 keeps NodeId (byte) order and compares in one step.
+        let wide = |id: &NodeId| u128::from_be_bytes(*id.as_bytes());
+        let mut ids: Vec<u128> = partners.iter().map(wide).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let dictionary_bytes = ids
+            .len()
+            .saturating_mul(16)
+            .saturating_add(partners.len().saturating_mul(4));
+        if ids.len() > u32::MAX as usize || dictionary_bytes >= partners.len().saturating_mul(16) {
+            drop(ids);
+            let mut partners = partners;
+            partners.shrink_to_fit();
+            return PartnerColumn::Full(partners);
+        }
+        let index = partners
+            .iter()
+            .map(|partner| {
+                ids.binary_search(&wide(partner))
+                    .expect("every partner is in the dictionary") as u32
+            })
+            .collect();
+        drop(partners);
+        let ids = ids
+            .into_iter()
+            .map(|id| NodeId::from_uuid(Uuid::from_bytes(id.to_be_bytes())))
+            .collect();
+        PartnerColumn::Dictionary { ids, index }
+    }
+}
+
+/// LSN and tombstone column of a CSR.
+#[derive(Debug)]
+enum VersionColumn {
+    /// `(lsn - base) << 1 | tombstone` in 32 bits (the LSN span is below 2^31).
+    Narrow { base: u64, words: Vec<u32> },
+    /// `lsn << 1 | tombstone` in 64 bits (every LSN is below 2^63).
+    Wide(Vec<u64>),
+    /// LSNs and tombstone bytes apart: the full layout, and the exact
+    /// fallback for an LSN at or above 2^63.
+    Split {
+        lsns: Vec<u64>,
+        tombstones: Vec<bool>,
+    },
+}
+
+impl VersionColumn {
+    fn lsn(&self, i: usize) -> u64 {
+        match self {
+            VersionColumn::Narrow { base, words } => base + u64::from(words[i] >> 1),
+            VersionColumn::Wide(words) => words[i] >> 1,
+            VersionColumn::Split { lsns, .. } => lsns[i],
+        }
+    }
+
+    fn tombstone(&self, i: usize) -> bool {
+        match self {
+            VersionColumn::Narrow { words, .. } => words[i] & 1 == 1,
+            VersionColumn::Wide(words) => words[i] & 1 == 1,
+            VersionColumn::Split { tombstones, .. } => tombstones[i],
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            VersionColumn::Narrow { words, .. } => words.capacity().saturating_mul(4),
+            VersionColumn::Wide(words) => words.capacity().saturating_mul(8),
+            VersionColumn::Split { lsns, tombstones } => lsns
+                .capacity()
+                .saturating_mul(8)
+                .saturating_add(tombstones.capacity()),
+        }
+    }
+
+    /// The smallest exact column for `lsns` and `tombstones`.
+    fn compact(lsns: Vec<u64>, tombstones: Vec<bool>) -> Self {
+        let (Some(min), Some(max)) = (lsns.iter().min().copied(), lsns.iter().max().copied())
+        else {
+            return VersionColumn::Narrow {
+                base: 0,
+                words: Vec::new(),
+            };
+        };
+        if max - min < 1 << 31 {
+            return VersionColumn::Narrow {
+                base: min,
+                words: lsns
+                    .iter()
+                    .zip(&tombstones)
+                    .map(|(lsn, tomb)| (((lsn - min) as u32) << 1) | u32::from(*tomb))
+                    .collect(),
+            };
+        }
+        if max < 1 << 63 {
+            return VersionColumn::Wide(
+                lsns.iter()
+                    .zip(&tombstones)
+                    .map(|(lsn, tomb)| (lsn << 1) | u64::from(*tomb))
+                    .collect(),
+            );
+        }
+        VersionColumn::Split { lsns, tombstones }
     }
 }
 
@@ -161,24 +346,60 @@ pub struct EdgeAdjacency {
     pub manifest_version: u64,
     keys: Vec<NodeId>,
     offsets: Vec<u32>,
-    partners: Vec<NodeId>,
-    lsns: Vec<u64>,
-    tombstones: Vec<bool>,
+    partners: PartnerColumn,
+    versions: VersionColumn,
 }
 
 impl EdgeAdjacency {
     /// Empty adjacency for a `(scope, direction)` group with no SSTs in
     /// the manifest. Memtable overlay still works against it.
     pub fn empty(edge_type: String, direction: EdgeDirection, manifest_version: u64) -> Self {
+        Self::from_columns(
+            edge_type,
+            direction,
+            manifest_version,
+            Vec::new(),
+            vec![0],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// Assemble a CSR from its full columns, in the compact layout when
+    /// [`adjacency_compact_enabled`] (every read returns the same values).
+    #[allow(clippy::too_many_arguments)]
+    fn from_columns(
+        edge_type: String,
+        direction: EdgeDirection,
+        manifest_version: u64,
+        mut keys: Vec<NodeId>,
+        mut offsets: Vec<u32>,
+        partners: Vec<NodeId>,
+        lsns: Vec<u64>,
+        tombstones: Vec<bool>,
+    ) -> Self {
+        keys.shrink_to_fit();
+        offsets.shrink_to_fit();
+        let (partners, versions) = if adjacency_compact_enabled() {
+            (
+                PartnerColumn::compact(partners),
+                VersionColumn::compact(lsns, tombstones),
+            )
+        } else {
+            (
+                PartnerColumn::Full(partners),
+                VersionColumn::Split { lsns, tombstones },
+            )
+        };
         Self {
             edge_type,
             direction,
             manifest_version,
-            keys: Vec::new(),
-            offsets: vec![0],
-            partners: Vec::new(),
-            lsns: Vec::new(),
-            tombstones: Vec::new(),
+            keys,
+            offsets,
+            partners,
+            versions,
         }
     }
 
@@ -192,33 +413,20 @@ impl EdgeAdjacency {
         self.partners.len()
     }
 
-    /// Look up `key` and return the parallel slices of its edges.
+    /// Look up `key` and return its edges.
     /// Returns `None` when the key has zero rows in the SSTs.
     pub fn lookup(&self, key: NodeId) -> Option<EdgeSlice<'_>> {
         let idx = self.keys.binary_search(&key).ok()?;
-        let lo = self.offsets[idx] as usize;
-        let hi = self.offsets[idx + 1] as usize;
         Some(EdgeSlice {
-            partners: &self.partners[lo..hi],
-            lsns: &self.lsns[lo..hi],
-            tombstones: &self.tombstones[lo..hi],
+            adjacency: self,
+            lo: self.offsets[idx] as usize,
+            hi: self.offsets[idx + 1] as usize,
         })
     }
 
-    /// Every `(key, partner, lsn, tombstone)` row in `(key, partner)` order.
-    fn rows(&self) -> impl Iterator<Item = ([u8; 16], [u8; 16], u64, bool)> + '_ {
-        self.keys.iter().enumerate().flat_map(move |(idx, key)| {
-            let lo = self.offsets[idx] as usize;
-            let hi = self.offsets[idx + 1] as usize;
-            (lo..hi).map(move |i| {
-                (
-                    *key.as_bytes(),
-                    *self.partners[i].as_bytes(),
-                    self.lsns[i],
-                    self.tombstones[i],
-                )
-            })
-        })
+    /// Whether this CSR stores partners as indexes into a dictionary.
+    pub fn uses_partner_dictionary(&self) -> bool {
+        matches!(self.partners, PartnerColumn::Dictionary { .. })
     }
 
     /// Approximate memory footprint used by [`AdjacencyCache`] for budget
@@ -229,9 +437,8 @@ impl EdgeAdjacency {
             .capacity()
             .saturating_mul(16)
             .saturating_add(self.offsets.capacity().saturating_mul(4))
-            .saturating_add(self.partners.capacity().saturating_mul(16))
-            .saturating_add(self.lsns.capacity().saturating_mul(8))
-            .saturating_add(self.tombstones.capacity())
+            .saturating_add(self.partners.heap_bytes())
+            .saturating_add(self.versions.heap_bytes())
             .saturating_add(self.edge_type.capacity())
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(64)
@@ -379,8 +586,16 @@ pub const ADJACENCY_BUILD_DEMAND_SNAPSHOTS: u32 = 4;
 pub const ADJACENCY_BUILD_DEMAND_LOOKUPS: u32 = 64;
 
 /// Lower bound of the resident bytes of one CSR edge (partner, LSN and
-/// tombstone), used to refuse a background build that cannot fit.
-const ADJACENCY_BYTES_PER_EDGE: usize = 16 + 8 + 1;
+/// tombstone), used to refuse a background build that cannot fit: a 32-bit
+/// partner index and a 32-bit LSN word in the compact layout, else a full
+/// partner id, LSN and tombstone byte.
+fn adjacency_bytes_per_edge() -> usize {
+    if adjacency_compact_enabled() {
+        4 + 4
+    } else {
+        16 + 8 + 1
+    }
+}
 
 /// Background builds one [`AdjacencyCache`] runs at once.
 const ADJACENCY_MAX_BACKGROUND_BUILDS: usize = 1;
@@ -682,7 +897,7 @@ impl AdjacencyCache {
             .sum();
         let estimate = usize::try_from(rows)
             .unwrap_or(usize::MAX)
-            .saturating_mul(ADJACENCY_BYTES_PER_EDGE);
+            .saturating_mul(adjacency_bytes_per_edge());
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.map.contains_key(&key)
@@ -941,14 +1156,80 @@ async fn fetch_scope_bodies(
     Ok(bodies)
 }
 
-/// (key bytes, partner bytes, lsn, tombstone, source order) of one row
-/// while a CSR is built.
-type BuildRow = ([u8; 16], [u8; 16], u64, bool, u32);
+/// One sorted input of a CSR build: a resident CSR (the base of an
+/// incremental build) or an edge SST body, read one key at a time.
+enum BuildSource {
+    Base {
+        adjacency: Arc<EdgeAdjacency>,
+        next_key: usize,
+    },
+    Sst {
+        reader: Box<EdgeSstReader>,
+        next_key: usize,
+    },
+}
+
+impl BuildSource {
+    /// The next key of this source, without consuming it.
+    fn peek_key(&self) -> Result<Option<[u8; 16]>> {
+        match self {
+            BuildSource::Base {
+                adjacency,
+                next_key,
+            } => Ok(adjacency.keys.get(*next_key).map(|key| *key.as_bytes())),
+            BuildSource::Sst { reader, next_key } => {
+                if (*next_key as u64) >= reader.key_count() {
+                    return Ok(None);
+                }
+                let key_ids = reader.section(SECTION_KEY_IDS, "")?;
+                key_ids
+                    .get(*next_key * 16..(*next_key + 1) * 16)
+                    .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                    .map(Some)
+                    .ok_or_else(|| Error::invariant("key_ids row length != 16"))
+            }
+        }
+    }
+
+    /// Append the next key's `(partner, lsn, tombstone, source order)` rows
+    /// to `rows` and move past it.
+    fn take_key(&mut self, order: u32, rows: &mut Vec<([u8; 16], u64, bool, u32)>) -> Result<()> {
+        match self {
+            BuildSource::Base {
+                adjacency,
+                next_key,
+            } => {
+                let lo = adjacency.offsets[*next_key] as usize;
+                let hi = adjacency.offsets[*next_key + 1] as usize;
+                for i in lo..hi {
+                    rows.push((
+                        *adjacency.partners.get(i).as_bytes(),
+                        adjacency.versions.lsn(i),
+                        adjacency.versions.tombstone(i),
+                        order,
+                    ));
+                }
+                *next_key += 1;
+            }
+            BuildSource::Sst { reader, next_key } => {
+                for row in reader.key_edges(*next_key)? {
+                    rows.push((row.partner_id, row.lsn, row.tombstone, order));
+                }
+                *next_key += 1;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Materialise a CSR from `base` (an already merged CSR, or none) plus the
 /// rows of `bodies`. Per `(key, partner)` the highest LSN wins; on equal
 /// LSNs the earlier source (the base, then bodies in order) wins, which is
 /// the rule the per-key SST path applies.
+///
+/// Every source is sorted by key, so the build merges them one key at a
+/// time: it holds the bodies, one key's rows and the output columns, not a
+/// decoded copy of every row.
 fn adjacency_from_bodies(
     edge_type: String,
     direction: EdgeDirection,
@@ -956,66 +1237,72 @@ fn adjacency_from_bodies(
     base: Option<Arc<EdgeAdjacency>>,
     bodies: Vec<bytes::Bytes>,
 ) -> Result<EdgeAdjacency> {
-    let mut rows: Vec<BuildRow> = Vec::new();
-    for (order, body) in bodies.into_iter().enumerate() {
+    let mut sources: Vec<BuildSource> = Vec::with_capacity(bodies.len() + 1);
+    let mut capacity = 0usize;
+    if let Some(base) = base {
+        capacity = capacity.saturating_add(base.edge_count());
+        sources.push(BuildSource::Base {
+            adjacency: base,
+            next_key: 0,
+        });
+    }
+    for body in bodies {
         let reader = EdgeSstReader::open(body)?;
-        let scanned = reader.scan_all_edges()?;
-        rows.reserve(scanned.len());
-        for row in scanned {
-            crate::background::pace();
-            rows.push((
-                row.key_id,
-                row.partner_id,
-                row.lsn,
-                row.tombstone,
-                order as u32 + 1,
-            ));
-        }
+        capacity = capacity.saturating_add(usize::try_from(reader.edge_count()).unwrap_or(0));
+        sources.push(BuildSource::Sst {
+            reader: Box::new(reader),
+            next_key: 0,
+        });
     }
-    if let Some(base) = &base {
-        rows.reserve(base.edge_count());
-        rows.extend(base.rows().map(|(k, p, lsn, tomb)| (k, p, lsn, tomb, 0)));
-    }
-    // Byte order of (key, partner) is the on-disk order and NodeId order.
-    // Within one pair: highest LSN first, then the earliest source.
-    rows.sort_unstable_by(|a, b| {
-        (a.0, a.1)
-            .cmp(&(b.0, b.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.4.cmp(&b.4))
-    });
-    rows.dedup_by(|later, first| later.0 == first.0 && later.1 == first.1);
+    // Source order: the base first (0), then the bodies in manifest order.
+    let orders: Vec<u32> = if matches!(sources.first(), Some(BuildSource::Base { .. })) {
+        (0..sources.len() as u32).collect()
+    } else {
+        (1..=sources.len() as u32).collect()
+    };
+    let mut heads: Vec<Option<[u8; 16]>> = sources
+        .iter()
+        .map(BuildSource::peek_key)
+        .collect::<Result<_>>()?;
 
     let mut keys: Vec<NodeId> = Vec::new();
     let mut offsets: Vec<u32> = vec![0];
-    let mut partners: Vec<NodeId> = Vec::with_capacity(rows.len());
-    let mut lsns: Vec<u64> = Vec::with_capacity(rows.len());
-    let mut tombstones: Vec<bool> = Vec::with_capacity(rows.len());
-    if rows.len() > u32::MAX as usize {
-        return Err(Error::invariant("adjacency has more than u32::MAX edges"));
-    }
-    let mut cur_key_bytes: Option<[u8; 16]> = None;
-    for (k_bytes, p_bytes, lsn, tomb, _) in rows {
-        if cur_key_bytes != Some(k_bytes) {
-            if cur_key_bytes.is_some() {
-                offsets.push(partners.len() as u32);
+    let mut partners: Vec<NodeId> = Vec::with_capacity(capacity);
+    let mut lsns: Vec<u64> = Vec::with_capacity(capacity);
+    let mut tombstones: Vec<bool> = Vec::with_capacity(capacity);
+    let mut key_rows: Vec<([u8; 16], u64, bool, u32)> = Vec::new();
+    while let Some(key) = heads.iter().flatten().min().copied() {
+        key_rows.clear();
+        for (index, source) in sources.iter_mut().enumerate() {
+            if heads[index] == Some(key) {
+                source.take_key(orders[index], &mut key_rows)?;
+                heads[index] = source.peek_key()?;
             }
-            keys.push(NodeId::from_uuid(Uuid::from_bytes(k_bytes)));
-            cur_key_bytes = Some(k_bytes);
         }
-        partners.push(NodeId::from_uuid(Uuid::from_bytes(p_bytes)));
-        lsns.push(lsn);
-        tombstones.push(tomb);
-    }
-    // Sentinel (an empty CSR keeps the single leading zero).
-    if !keys.is_empty() {
+        // Byte order of the partner is the on-disk order and NodeId order.
+        // Within one partner: highest LSN first, then the earliest source,
+        // then the stored position (the sort is stable).
+        key_rows.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        key_rows.dedup_by(|later, first| later.0 == first.0);
+        keys.push(NodeId::from_uuid(Uuid::from_bytes(key)));
+        for (partner, lsn, tomb, _) in &key_rows {
+            crate::background::pace();
+            partners.push(NodeId::from_uuid(Uuid::from_bytes(*partner)));
+            lsns.push(*lsn);
+            tombstones.push(*tomb);
+        }
+        if partners.len() > u32::MAX as usize {
+            return Err(Error::invariant("adjacency has more than u32::MAX edges"));
+        }
         offsets.push(partners.len() as u32);
     }
+    drop(sources);
     debug_assert_eq!(offsets.len(), keys.len() + 1);
-    keys.shrink_to_fit();
-    offsets.shrink_to_fit();
-
-    Ok(EdgeAdjacency {
+    Ok(EdgeAdjacency::from_columns(
         edge_type,
         direction,
         manifest_version,
@@ -1024,7 +1311,7 @@ fn adjacency_from_bodies(
         partners,
         lsns,
         tombstones,
-    })
+    ))
 }
 
 /// Cache-aware byte fetch. Mirrors `Snapshot::fetch_bytes` but takes the
@@ -1104,15 +1391,171 @@ mod tests {
             tombs.push(tomb);
         }
         offsets.push(partners.len() as u32);
-        EdgeAdjacency {
-            edge_type: edge_type.to_string(),
+        EdgeAdjacency::from_columns(
+            edge_type.to_string(),
             direction,
             manifest_version,
             keys,
             offsets,
             partners,
             lsns,
-            tombstones: tombs,
+            tombs,
+        )
+    }
+
+    #[test]
+    fn compact_columns_read_back_exactly() {
+        // Partners: few distinct (dictionary), all distinct (full ids).
+        let few: Vec<NodeId> = (0..1_000u32).map(|i| nid((i % 7) as u8)).collect();
+        let column = PartnerColumn::compact(few.clone());
+        assert!(matches!(column, PartnerColumn::Dictionary { .. }));
+        assert!(column.heap_bytes() < few.len() * 16);
+        assert!((0..few.len()).all(|i| column.get(i) == few[i]));
+        let distinct: Vec<NodeId> = (0..1_000u64)
+            .map(|i| NodeId::from_uuid(Uuid::from_u128(u128::from(i) * 977)))
+            .collect();
+        let column = PartnerColumn::compact(distinct.clone());
+        assert!(matches!(column, PartnerColumn::Full(_)));
+        assert!((0..distinct.len()).all(|i| column.get(i) == distinct[i]));
+        // LSNs: a narrow span, a span of 2^31 and more, an LSN at 2^63.
+        let tombs: Vec<bool> = (0..64).map(|i| i % 3 == 0).collect();
+        for (lsns, narrow, wide) in [
+            (
+                (0..64u64).map(|i| 5_000 + i * 11).collect::<Vec<_>>(),
+                true,
+                false,
+            ),
+            ((0..64u64).map(|i| 7 + i * (1 << 26)).collect(), false, true),
+            // A narrow span high up still packs; a wide one past 2^63 splits.
+            ((0..64u64).map(|i| (1 << 63) + i).collect(), true, false),
+            (
+                (0..64u64)
+                    .map(|i| if i == 0 { 3 } else { (1 << 63) + i })
+                    .collect(),
+                false,
+                false,
+            ),
+            (vec![(1 << 31) - 1 + 9; 64], true, false),
+        ] {
+            let column = VersionColumn::compact(lsns.clone(), tombs.clone());
+            assert_eq!(matches!(column, VersionColumn::Narrow { .. }), narrow);
+            assert_eq!(matches!(column, VersionColumn::Wide(_)), wide);
+            for i in 0..lsns.len() {
+                assert_eq!(column.lsn(i), lsns[i]);
+                assert_eq!(column.tombstone(i), tombs[i]);
+            }
+        }
+    }
+
+    /// The merge build against the per-pair rule (highest LSN, then the
+    /// earliest source), over random overlapping SSTs, from scratch and
+    /// incrementally from a resident base.
+    #[test]
+    fn merge_build_matches_the_highest_lsn_earliest_source_rule() {
+        use crate::sst::edges::writer::{EdgeRecord, EdgeSstWriter, EdgeSstWriterOptions};
+        use bytes::Bytes;
+        use std::collections::BTreeMap;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for round in 0..6 {
+            let sst_count = 1 + round % 4;
+            let mut ssts: Vec<Vec<(NodeId, NodeId, u64, bool)>> = Vec::new();
+            for _ in 0..sst_count {
+                let mut rows: BTreeMap<(NodeId, NodeId), (u64, bool)> = BTreeMap::new();
+                for _ in 0..200 {
+                    let key = nid(next(40) as u8);
+                    let partner = nid(next(if round % 2 == 0 { 6 } else { 250 }) as u8);
+                    // Equal LSNs across SSTs are common, to exercise the tie.
+                    rows.insert((key, partner), (next(5) * (1 << (round * 6)), next(4) == 0));
+                }
+                ssts.push(
+                    rows.into_iter()
+                        .map(|((k, p), (l, t))| (k, p, l, t))
+                        .collect(),
+                );
+            }
+            let body = |rows: &[(NodeId, NodeId, u64, bool)]| {
+                let mut options = EdgeSstWriterOptions::new(EdgeDirection::Forward, "T", "A", "A");
+                options.fence_threshold = 4;
+                options.fence_stride = 4;
+                let mut writer = EdgeSstWriter::new(options);
+                for (k, p, l, t) in rows {
+                    writer
+                        .append(EdgeRecord {
+                            key_id: *k.as_bytes(),
+                            partner_id: *p.as_bytes(),
+                            lsn: *l,
+                            tombstone: *t,
+                            declared_properties: vec![],
+                            overflow_json: None,
+                        })
+                        .unwrap();
+                }
+                writer.finish().unwrap().body
+            };
+            let expected = |ssts: &[Vec<(NodeId, NodeId, u64, bool)>]| {
+                let mut winners: BTreeMap<(NodeId, NodeId), (u64, bool)> = BTreeMap::new();
+                for rows in ssts {
+                    for (k, p, l, t) in rows {
+                        match winners.get(&(*k, *p)) {
+                            Some((lsn, _)) if *lsn >= *l => {}
+                            _ => {
+                                winners.insert((*k, *p), (*l, *t));
+                            }
+                        }
+                    }
+                }
+                winners
+            };
+            let check = |adj: &EdgeAdjacency, winners: &BTreeMap<(NodeId, NodeId), (u64, bool)>| {
+                assert_eq!(adj.edge_count(), winners.len());
+                for byte in 0..40u8 {
+                    let want: Vec<(NodeId, u64, bool)> = winners
+                        .iter()
+                        .filter(|((k, _), _)| *k == nid(byte))
+                        .map(|((_, p), (l, t))| (*p, *l, *t))
+                        .collect();
+                    let got: Vec<(NodeId, u64, bool)> = adj
+                        .lookup(nid(byte))
+                        .map(|slice| {
+                            (0..slice.len())
+                                .map(|i| (slice.partner(i), slice.lsn(i), slice.tombstone(i)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    assert_eq!(got, want, "round {round} key {byte}");
+                }
+            };
+            let bodies: Vec<Bytes> = ssts.iter().map(|rows| body(rows)).collect();
+            let full =
+                adjacency_from_bodies("T".into(), EdgeDirection::Forward, 1, None, bodies.clone())
+                    .unwrap();
+            check(&full, &expected(&ssts));
+            if sst_count > 1 {
+                let half = sst_count / 2;
+                let base = adjacency_from_bodies(
+                    "T".into(),
+                    EdgeDirection::Forward,
+                    1,
+                    None,
+                    bodies[..half].to_vec(),
+                )
+                .unwrap();
+                let merged = adjacency_from_bodies(
+                    "T".into(),
+                    EdgeDirection::Forward,
+                    2,
+                    Some(Arc::new(base)),
+                    bodies[half..].to_vec(),
+                )
+                .unwrap();
+                check(&merged, &expected(&ssts));
+            }
         }
     }
 
@@ -1141,13 +1584,13 @@ mod tests {
         assert_eq!(adj.edge_count(), 3);
 
         let slice1 = adj.lookup(nid(1)).expect("src=1 present");
-        assert_eq!(slice1.partners, &[nid(2), nid(3)]);
-        assert_eq!(slice1.lsns, &[10, 11]);
-        assert_eq!(slice1.tombstones, &[false, false]);
+        assert_eq!(slice1.partners(), vec![nid(2), nid(3)]);
+        assert_eq!(slice1.lsns(), vec![10, 11]);
+        assert_eq!(slice1.tombstones(), vec![false, false]);
 
         let slice2 = adj.lookup(nid(2)).expect("src=2 present");
-        assert_eq!(slice2.partners, &[nid(3)]);
-        assert_eq!(slice2.lsns, &[12]);
+        assert_eq!(slice2.partners(), vec![nid(3)]);
+        assert_eq!(slice2.lsns(), vec![12]);
 
         assert!(adj.lookup(nid(99)).is_none());
     }
@@ -1163,9 +1606,9 @@ mod tests {
             &[(nid(1), nid(2), 10, false), (nid(1), nid(2), 20, true)],
         );
         let slice = adj.lookup(nid(1)).unwrap();
-        assert_eq!(slice.partners, &[nid(2)]);
-        assert_eq!(slice.lsns, &[20]);
-        assert_eq!(slice.tombstones, &[true]);
+        assert_eq!(slice.partners(), vec![nid(2)]);
+        assert_eq!(slice.lsns(), vec![20]);
+        assert_eq!(slice.tombstones(), vec![true]);
     }
 
     #[tokio::test]
@@ -1207,9 +1650,11 @@ mod tests {
         let built = cache
             .get_or_build(key.clone(), || async {
                 let mut adjacency = EdgeAdjacency::empty("KNOWS".into(), EdgeDirection::Forward, 1);
-                adjacency.partners = vec![nid(2); 1024];
-                adjacency.lsns = vec![1; 1024];
-                adjacency.tombstones = vec![false; 1024];
+                adjacency.partners = PartnerColumn::Full(vec![nid(2); 1024]);
+                adjacency.versions = VersionColumn::Split {
+                    lsns: vec![1; 1024],
+                    tombstones: vec![false; 1024],
+                };
                 Ok(adjacency)
             })
             .await
@@ -1247,7 +1692,10 @@ mod tests {
         // admission.
         let sample_key = AdjacencyKey::new("tenants/acme", 1, "KNOWS", EdgeDirection::Forward);
         let mut sample = EdgeAdjacency::empty("KNOWS".to_string(), EdgeDirection::Forward, 1);
-        sample.tombstones = vec![false; 64];
+        sample.versions = VersionColumn::Split {
+            lsns: Vec::new(),
+            tombstones: vec![false; 64],
+        };
         let cache =
             AdjacencyCache::new(adjacency_entry_weight(&sample_key, &sample).saturating_mul(2));
         for v in 1..=10u64 {
@@ -1258,7 +1706,10 @@ mod tests {
                         let mut adj =
                             EdgeAdjacency::empty("KNOWS".to_string(), EdgeDirection::Forward, v);
                         // Inflate beyond 64 B overhead so the budget bites.
-                        adj.tombstones = vec![false; 64];
+                        adj.versions = VersionColumn::Split {
+                            lsns: Vec::new(),
+                            tombstones: vec![false; 64],
+                        };
                         Ok(adj)
                     },
                 )
@@ -1309,8 +1760,8 @@ mod tests {
 
         let got_a = cache.get(&ka).expect("a hit");
         let got_b = cache.get(&kb).expect("b hit");
-        assert_eq!(got_a.lookup(nid(1)).unwrap().partners, &[nid(2)]);
-        assert_eq!(got_b.lookup(nid(1)).unwrap().partners, &[nid(3)]);
+        assert_eq!(got_a.lookup(nid(1)).unwrap().partners(), vec![nid(2)]);
+        assert_eq!(got_b.lookup(nid(1)).unwrap().partners(), vec![nid(3)]);
     }
 
     #[tokio::test]

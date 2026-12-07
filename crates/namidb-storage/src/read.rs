@@ -11112,14 +11112,14 @@ impl<'mt> Snapshot<'mt> {
         // candidate edge. Properties are NOT decoded; callers wishing
         // full property maps must use the SST path (flag off).
         if let Some(slice) = adj.lookup(key) {
-            for i in 0..slice.partners.len() {
-                let partner_id = *slice.partners[i].as_bytes();
-                let lsn = slice.lsns[i];
-                let tomb = slice.tombstones[i];
+            for i in 0..slice.len() {
+                let partner_id = *slice.partner(i).as_bytes();
+                let lsn = slice.lsn(i);
+                let tomb = slice.tombstone(i);
                 let view = if tomb {
                     None
                 } else {
-                    let partner_node = slice.partners[i];
+                    let partner_node = slice.partner(i);
                     let (src_id, dst_id) = match direction {
                         EdgeDirection::Forward => (key, partner_node),
                         EdgeDirection::Inverse => (partner_node, key),
@@ -14751,10 +14751,10 @@ fn merge_sorted_partners_csr(
     latest: &mut BTreeMap<[u8; 16], (u64, bool)>,
 ) {
     if let Some(slice) = adj.lookup(key) {
-        for i in 0..slice.partners.len() {
-            let partner_id = *slice.partners[i].as_bytes();
-            let lsn = slice.lsns[i];
-            let is_upsert = !slice.tombstones[i];
+        for i in 0..slice.len() {
+            let partner_id = *slice.partner(i).as_bytes();
+            let lsn = slice.lsn(i);
+            let is_upsert = !slice.tombstone(i);
             match latest.get(&partner_id) {
                 Some((existing_lsn, _)) if *existing_lsn >= lsn => {}
                 _ => {
