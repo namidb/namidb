@@ -148,13 +148,37 @@ fn reserve_addr() -> std::net::SocketAddr {
     const FIRST: u32 = 20_000;
     const SPAN: u32 = 12_000;
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    // Concurrent test processes start at different offsets.
+    // The servers bind their ports themselves, after this check, so two
+    // test processes could both find a port free and boot onto it: nextest
+    // runs every test in its own process, and processes started one after
+    // the other have consecutive ids, so their scans started one port apart
+    // and overlapped at once. A test then reached another test's server (a
+    // failure within milliseconds, a different test each run). A port is
+    // now also claimed with an exclusive lock on a file named after it,
+    // held until this process exits, so no other test process takes it.
+    static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+    let dir = std::env::temp_dir().join("namidb-test-ports");
+    let _ = std::fs::create_dir_all(&dir);
     let offset = std::process::id() % SPAN;
     for _ in 0..SPAN {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let port = (FIRST + (offset + n) % SPAN) as u16;
+        let Ok(claim) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(port.to_string()))
+        else {
+            continue;
+        };
+        if claim.try_lock().is_err() {
+            continue;
+        }
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         if std::net::TcpListener::bind(addr).is_ok() {
+            HELD.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(claim);
             return addr;
         }
     }
