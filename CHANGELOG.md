@@ -288,6 +288,24 @@ is in storage format 2). See **Upgrade and rollback**.
   most 3 hops), with one connection and warm caches, took 860 ms on a graph
   of 330,000 nodes and now takes about 20 ms, and 7.4 s on a graph ten times
   larger and now about 100 ms.
+- **Chains toward a bound node walk from it.** A pattern written from a new
+  labelled node toward a node an earlier clause bound
+  (`MATCH (a:Person {id: $x}) WITH a MATCH (m:Comment)-[:HAS_CREATOR]->(q)-[:KNOWS]-(a)`)
+  crossed every bound row with a scan of the first node's label and walked
+  every scanned node. The single-hop case already started at the bound node;
+  a chain of two or more hops now does too, and so does a chain that ends on
+  an element of a list the earlier clause collected
+  (`WITH collect(f) AS fs MATCH (m:Post)-[:HAS_CREATOR]->(z) WHERE z IN fs`):
+  it walks back from each distinct node of the list. Each is taken when
+  statistics price the walk from the bound end no higher than the scan.
+  Answers are unchanged (checked against the left-to-right plan on a flushed
+  store with an unflushed delta, and against another graph database on a
+  social-network dataset of some 300,000 nodes). On that dataset, with one
+  connection, three chains toward a bound person went from 0.4 s, 4.3 s and
+  7.0 s to 2.4, 34 and 11 ms, and two chains ending on a collected list of a
+  person's friends from 150 and 580 ms to 3 ms; the same over friends and
+  friends of friends, refused before by the per-query memory limit, now
+  answers. `NAMIDB_ANCHOR_SELECTIVITY=0` keeps the written order.
 
 ### Fixed
 
