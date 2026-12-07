@@ -5082,4 +5082,56 @@ mod tests {
         assert_eq!(SstKind::EdgesFwd.path_tag(), "edges-fwd");
         assert_eq!(SstKind::EdgesInv.path_tag(), "edges-inv");
     }
+
+    /// 3.7: the batched forward walk stops where the one-at-a-time walk
+    /// stops, on every shape of pointer family: contiguous runs of any
+    /// length (batch edges included), holes right after the start, holes in
+    /// the middle of a batch, and pointers present beyond a hole (which the
+    /// walk must never jump to). Only HEADs are made, so the pointers are
+    /// empty objects.
+    #[tokio::test]
+    async fn the_batched_pointer_walk_stops_where_the_linear_walk_stops() {
+        let mut state = 0x7e57_ba7c_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        for case in 0..300u64 {
+            let (store, paths) = store();
+            let ms = ManifestStore::new(Arc::clone(&store), paths.clone());
+            let start = 1 + next() % 50;
+            let run = match case % 5 {
+                0 => next() % 3,
+                1 => 15 + next() % 3,
+                2 => 31 + next() % 3,
+                3 => 1 + next() % 200,
+                _ => next() % 40,
+            };
+            let mut present: Vec<u64> = (start..=start + run).collect();
+            // Pointers past the first hole: a reclaimed one in the middle,
+            // or a stray far ahead.
+            let hole = start + run + 1;
+            for _ in 0..next() % 4 {
+                present.push(hole + 1 + next() % 40);
+            }
+            for version in &present {
+                store
+                    .put(
+                        &paths.pointer_version(*version),
+                        PutPayload::from_static(b"{}"),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let linear = ms.probe_pointer_forward(start).await.unwrap();
+            let batched = ms.probe_pointer_forward_batched(start).await.unwrap();
+            assert_eq!(linear, start + run, "case {case}");
+            assert_eq!(
+                batched, linear,
+                "case {case}: start {start} run {run} {present:?}"
+            );
+        }
+    }
 }
