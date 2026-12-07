@@ -344,6 +344,52 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   person's friends from 150 and 580 ms to 3 ms; the same over friends and
   friends of friends, refused before by the per-query memory limit, now
   answers. `NAMIDB_ANCHOR_SELECTIVITY=0` keeps the written order.
+- **The node-view cache keeps what is reused, gets a real share of the
+  cache maximum, and no longer serialises readers.** The cache of decoded
+  node records shared across queries evicted first in, first out, so a read
+  that touched more endpoints than fit missed on every one of them and
+  pushed out the records other reads kept reusing. It now evicts with
+  S3-FIFO: a new record waits in a probation queue holding a tenth of the
+  cache, only a record hit again moves to the main queue, the main queue
+  gives a record one more pass per hit (up to three), and a record evicted
+  from probation too early is admitted straight to the main queue when it
+  is read again. `NAMIDB_NODE_CACHE_EVICTION=fifo` restores the old order.
+  A probe no longer hashes and compares the namespace and label strings,
+  nor allocates the label: the pair is hashed once per query and label,
+  and a hit still compares the strings exactly, so namespaces stay
+  isolated whatever the hash. The one lock over the whole cache is now up
+  to 64 independently locked shards (one per 4 MiB), and a hit takes only
+  a read lock (`NAMIDB_NODE_CACHE_SHARDS` overrides the count). The default
+  size was the larger problem: the cache's 256 MiB request was fitted
+  proportionally beside the other tiers' requests and got about 65 MiB of
+  the 1 GiB default `NAMIDB_CACHE_MAX_BYTES`, and never more than 256 MiB
+  at any maximum. Unless `NAMIDB_NODE_CACHE_BUDGET_MIB` is set (which
+  restores the 3.6 split), a quarter of the maximum is now reserved for it
+  before the other tiers are fitted into the rest; the total stays within
+  the maximum. Answers are unchanged: byte-identical to the previous build
+  on every recorded query of the measurements below, and identical in a
+  randomized differential against it and another graph database (2,000
+  generated reads and a write phase), run once with the default cache and
+  once with a 4 MiB node-view cache split into four shards. Measured on a
+  social-network dataset of some 300,000 nodes on a shared, heavily loaded
+  host (8 CPUs for the engine; ranges are separate runs): with the 1 GiB
+  default, a two-hop expansion to some 100,000 messages sorted for the top
+  20 went from 1.45-1.6 s to 0.93-1.28 s with one connection and from
+  4.7-5.9 s to 1.5-3.0 s with 16, a one-hop expansion to recent messages
+  from 41-48 to 20-24 ms, and 16 connections running the whole mixed read
+  set from 12-14 to 15-28 statements per second (21 with the new cache at
+  the old 65 MiB size, about 26 at the new size with first-in-first-out
+  eviction). With `NAMIDB_CACHE_MAX_BYTES` at 8 GiB the same
+  two-hop read went from 1.0 s to 0.36 s (2.3 s to 0.44 s with 16
+  connections), a two-hop read filtered by two countries from 1.24 to
+  0.79 s, and the mixed set from 21 to 42 statements per second. On a
+  dataset ten times larger, 16 connections went from 0.33 to 0.86
+  statements per second at 1 GiB (6 timeouts instead of 14) and from 1.2 to
+  2.3-2.5 at 8 GiB (no timeouts instead of 2); at 8 GiB with one connection
+  the two-hop read went from 19.5 to 13.9 s in the quieter of two runs, but
+  a weighted shortest path between two people took 4.8 s before and 5.7 to
+  6.6 s after, and a reply count over friends 0.90 s before and 1.06 to
+  1.18 s after.
 
 ### Fixed
 
