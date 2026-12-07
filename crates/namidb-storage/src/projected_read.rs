@@ -439,6 +439,17 @@ pub fn projected_read_cache_bytes() -> usize {
     cache().lock().map(|cache| cache.bytes).unwrap_or(0)
 }
 
+/// Drop every cached structural index and decoded page. The memory guard's
+/// reclaim calls this with the other shared caches
+/// ([`crate::clear_shared_caches`]): the cache's budget is in addition to
+/// `NAMIDB_CACHE_MAX_BYTES`, so under memory pressure it has to be released
+/// like them. Everything it holds is rebuilt from the SSTs on demand.
+pub fn clear_projected_read_cache() {
+    if let Ok(mut cache) = cache().lock() {
+        *cache = Cache::default();
+    }
+}
+
 /// One builder per key at a time: concurrent statements that miss the same
 /// structure wait for the first builder instead of each building it.
 async fn single_flight(key: &Key) -> Arc<tokio::sync::Mutex<()>> {

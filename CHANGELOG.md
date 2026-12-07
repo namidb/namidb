@@ -273,7 +273,8 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   page, and the survivors of a streamed top-k. The structures share one
   process-wide cache, `NAMIDB_PROJECTED_READ_CACHE_MIB` (default a quarter of
   `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, in addition to it; `0` turns the
-  cache and the route off). `NAMIDB_PROJECTED_NODE_READS=0` restores the
+  cache and the route off), which the memory guard's reclaim releases with
+  the other shared caches. `NAMIDB_PROJECTED_NODE_READS=0` restores the
   whole reads. An SST's index is built only once reads have asked it for a
   sixteenth of its rows, so a few small reads on a cold reader never pay for
   it, and a single hop the route would read whole takes its own label-proof

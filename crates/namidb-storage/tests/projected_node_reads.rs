@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use namidb_core::{NamespaceId, NodeId, Schema, Value};
 use namidb_storage::read::{
-    projected_read_counts, set_projected_node_reads_for_tests, NodeView, Snapshot,
+    projected_read_cache_bytes, projected_read_counts, set_projected_node_reads_for_tests,
+    NodeView, Snapshot,
 };
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
 
@@ -200,5 +201,10 @@ async fn projected_reads_match_whole_reads_on_random_graphs() {
     );
     // Every SST written here has property pages: nothing falls back.
     assert_eq!(fallbacks_after, fallbacks_before);
+    // The memory guard's reclaim releases the projected-read cache with the
+    // other shared caches (its budget is outside NAMIDB_CACHE_MAX_BYTES).
+    assert!(projected_read_cache_bytes() > 0, "nothing was cached");
+    namidb_storage::clear_shared_caches();
+    assert_eq!(projected_read_cache_bytes(), 0);
     set_projected_node_reads_for_tests(None);
 }

@@ -5220,6 +5220,8 @@ pub fn clear_shared_caches() {
     crate::follower::request_cache_shed();
     // 3.6 gate r4 (v4-guard-mem): parsed parallel-relationship sidecars.
     crate::parallel_meta::clear_cache_for_reclaim();
+    // 3.7: projected node reads' structural indexes and decoded pages.
+    crate::read::clear_projected_read_cache();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value
