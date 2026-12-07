@@ -293,6 +293,43 @@ written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage format
   first pass on, and the short reads were unchanged. One background build
   runs at a time, so a fresh process does not decode several relationship
   types at once.
+- **Expansions read many nodes' relationships in one batched edge read.**
+  Where no in-memory adjacency serves a type (a type whose CSR does not fit
+  its budget, expansions that read relationship properties, and the first
+  queries of a process before the background build lands), each node's
+  relationships were a separate paged lookup that read and checksummed its
+  own key-index window, offsets, partner block, LSNs and tombstone bits, and
+  decoded its own property pages. The frontier of a variable-length or
+  shortest-path expansion and the read-ahead of an expansion's first hop now
+  ask for up to 256 nodes at once: the keys each edge SST admits are resolved
+  level by level, every checksum page read and verified once per level for
+  the batch, and every property page decoded once. Answers and their order
+  are unchanged (per-key differentials over random histories and over SSTs
+  with properties, updates and deletions, and byte-identical answers on an
+  interactive read workload). With the paged route forced
+  (`NAMIDB_ADJACENCY=0`, one connection, 8 CPUs, warm caches, alternated
+  with the previous build) expansion-heavy reads took 0.26 to 0.82 times as
+  long (for example a forum and post join over friends 1096 to 394 ms, a
+  weighted path search 1712 to 644 ms, forum memberships of friends of friends
+  filtered on the join date 2234 to 1108 ms); with the default route, where property
+  reads and the paged path still serve, 0.49 to 0.93 times as long (for
+  example friends' workplaces filtered on the relationship's start year 40
+  to 20 ms), and the rest unchanged. On a graph ten times larger (about 17
+  million relationships, 8 GiB cache) the default route took 0.33 to 0.95
+  times as long for those reads (friends' recent messages 268 to 89 ms) and
+  the paged route 0.35 to 0.69 times (a weighted path search 16.4 to 6.5 s).
+  `NAMIDB_EDGE_BATCH=0` reads node by node.
+- **Smaller in-memory adjacency.** A CSR edge took 25 bytes per direction. A
+  partner is now a 32-bit index into the type's distinct partners when that
+  is smaller (otherwise the full id), and the deletion bit is folded into the
+  LSN, kept as a 32-bit offset when the LSN span allows (with exact 64-bit and
+  separate-column fallbacks). On a generated social graph of 17 million
+  relationships, the CSRs of every type and direction went from 1.09 GB to
+  0.65 GB (31.6 to 18.7 bytes per relationship and direction, keys
+  included), so about 1.7 times as many relationships fit the default
+  budget. Building a CSR no longer holds a decoded and sorted copy of every
+  row: the sorted edge SSTs are merged one key at a time, with the same
+  last-LSN rule. `NAMIDB_ADJACENCY_COMPACT=0` keeps the previous layout.
 - **Correlated pattern checks and subqueries reuse their work within a
   statement.** A read statement now keeps, per correlated `[NOT] EXISTS`,
   pattern comprehension and `CALL { WITH … }` subquery, the answer for each
