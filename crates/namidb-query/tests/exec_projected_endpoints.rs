@@ -555,3 +555,38 @@ async fn endpoint_filters_on_pages_and_projected_levels_match_whole_reads() {
         "no endpoint was ever dropped on the pages"
     );
 }
+
+/// The levels of a variable-length expansion read their endpoints through
+/// the projected route as views, also with shared endpoint values on: a
+/// level walks through endpoints of any label, so the single hop's shared
+/// row values (which reject other labels) must not answer it. When they
+/// did, every traversed endpoint fell back to a point read of its own.
+#[tokio::test]
+async fn projected_levels_take_views_with_shared_endpoint_values_on() {
+    let _guard = serial();
+    let queries = [
+        "MATCH (r:Person {k: $k})-[:KNOWS*1..2]-(f:Person) RETURN f.name AS n ORDER BY n",
+        "MATCH (r:Person {k: $k})-[:KNOWS*0..3]-(f) RETURN f.mid AS m, count(*) AS c ORDER BY m",
+        "MATCH (m:Msg)-[:C*1..2]->(p:Person) RETURN p.name AS n, count(*) AS c ORDER BY n",
+    ];
+    for seed in 0..6u64 {
+        let g = graph(seed, 14 + seed as usize, 80 + seed as usize * 13).await;
+        for q in queries {
+            let mut runs = Vec::new();
+            for shared in [false, true] {
+                let _shared = Shared::set(shared);
+                let _pushdown = Pushdown::set(true);
+                let before = namidb_query::exec::graph_routes::thread_expand_hydrated_ids();
+                let rows = run(&g, q, true).await.expect(q);
+                let hydrated =
+                    namidb_query::exec::graph_routes::thread_expand_hydrated_ids() - before;
+                runs.push((rows_text(&rows), hydrated));
+            }
+            assert_eq!(runs[0].0, runs[1].0, "seed {seed}: rows differ for {q}");
+            assert_eq!(
+                runs[0].1, runs[1].1,
+                "seed {seed}: shared endpoint values changed the endpoint reads of {q}"
+            );
+        }
+    }
+}

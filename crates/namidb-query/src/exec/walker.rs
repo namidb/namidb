@@ -16440,7 +16440,10 @@ pub(crate) async fn prepare_expand_targets_filtered(
             {
                 crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
                 let mut rejected = std::collections::HashSet::new();
-                if shared_endpoint_values_enabled() {
+                // One shared row value per endpoint is for a single hop: the
+                // levels of a variable-length expansion walk through every
+                // endpoint, whatever its labels, and take views.
+                if shared_endpoint_values_enabled() && !multi_hop {
                     let mut values = crate::exec::id_hash::id_map(unique_targets.len());
                     for (id, view) in unique_targets.iter().copied().zip(fetched) {
                         match view {
