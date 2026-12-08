@@ -41,6 +41,13 @@ interned keys, label sets are interned, aggregates over single hops and
 correlated chains that need only identities run over node ids, a top-k
 prunes its last hop's reads with its cut, single-pair shortest paths walk
 partner ids, and very short HTTP reads run on the connection's worker.
+Operations: every cache tier reports its capacity and residency,
+`/v0/version` and `/v0/health` report the namespace's own storage format,
+unique-key postings are read and warmed by the value page, small reads
+come back from the NVMe tier after a restart, read replicas no longer refuse
+current reads as stale under a read flood, full-text search keeps decoded
+blocks and scores with less work, and vector search over fresh deltas
+re-scores from resident rows.
 **The node storage layout changes (storage format 4):**
 node SSTs gain typed key columns for small properties, which projected reads
 answer from. A database written by any earlier release opens, reads and
