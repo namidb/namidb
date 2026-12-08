@@ -215,29 +215,28 @@ pub fn eval_row_group(predicate: &ScanPredicate, stats: &PropertyColumnStats) ->
 
 /// Compare two `StatScalar` values of the same variant. Returns `None`
 /// when the variants don't match (cross-type comparison — defensive
-/// MaybePresent at the caller). NaN floats compare as `Equal` for
-/// determinism (the writer canonicalises NaN before hashing; pruning
-/// is conservative regardless).
+/// MaybePresent at the caller), and when a float side is NaN (no order
+/// holds; the caller keeps the row group).
 fn scalar_cmp(a: &StatScalar, b: &StatScalar) -> Option<Ordering> {
     use StatScalar::*;
     match (a, b) {
         (Bool(x), Bool(y)) => Some(x.cmp(y)),
         (Int32(x), Int32(y)) => Some(x.cmp(y)),
         (Int64(x), Int64(y)) => Some(x.cmp(y)),
-        (Float32(x), Float32(y)) => Some(float_cmp_f32(*x, *y)),
-        (Float64(x), Float64(y)) => Some(float_cmp_f64(*x, *y)),
+        (Float32(x), Float32(y)) => float_cmp_f32(*x, *y),
+        (Float64(x), Float64(y)) => float_cmp_f64(*x, *y),
         // Mixed Int/Float, matching `value_cmp` above and the executor. A
         // missing arm here is SAFE (the caller resolves `None` to
         // `MaybePresent`, so it never prunes wrongly) but it means a mixed
         // predicate skips no row groups at all.
-        (Int32(x), Float32(y)) => Some(float_cmp_f64(*x as f64, *y as f64)),
-        (Int32(x), Float64(y)) => Some(float_cmp_f64(*x as f64, *y)),
-        (Int64(x), Float32(y)) => Some(float_cmp_f64(*x as f64, *y as f64)),
-        (Int64(x), Float64(y)) => Some(float_cmp_f64(*x as f64, *y)),
-        (Float32(x), Int32(y)) => Some(float_cmp_f64(*x as f64, *y as f64)),
-        (Float32(x), Int64(y)) => Some(float_cmp_f64(*x as f64, *y as f64)),
-        (Float64(x), Int32(y)) => Some(float_cmp_f64(*x, *y as f64)),
-        (Float64(x), Int64(y)) => Some(float_cmp_f64(*x, *y as f64)),
+        (Int32(x), Float32(y)) => float_cmp_f64(*x as f64, *y as f64),
+        (Int32(x), Float64(y)) => float_cmp_f64(*x as f64, *y),
+        (Int64(x), Float32(y)) => float_cmp_f64(*x as f64, *y as f64),
+        (Int64(x), Float64(y)) => float_cmp_f64(*x as f64, *y),
+        (Float32(x), Int32(y)) => float_cmp_f64(*x as f64, *y as f64),
+        (Float32(x), Int64(y)) => float_cmp_f64(*x as f64, *y as f64),
+        (Float64(x), Int32(y)) => float_cmp_f64(*x, *y as f64),
+        (Float64(x), Int64(y)) => float_cmp_f64(*x, *y as f64),
         (Utf8(x), Utf8(y)) => Some(x.cmp(y)),
         (LargeUtf8(x), LargeUtf8(y)) => Some(x.cmp(y)),
         (Binary(x), Binary(y)) => Some(x.cmp(y)),
@@ -247,12 +246,19 @@ fn scalar_cmp(a: &StatScalar, b: &StatScalar) -> Option<Ordering> {
     }
 }
 
-fn float_cmp_f32(a: f32, b: f32) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+/// `None` when either side is NaN. openCypher compares NaN with nothing (no
+/// `=`, `<` or `>` holds), and the executor's own comparison agrees, so a
+/// stored NaN never satisfies a pushed-down predicate; for row-group pruning
+/// `None` is the conservative "may be present". (These used to answer
+/// `Equal`, so a stored NaN matched `x = 1.0`, `x <= 1.0` and `x >= 1.0`
+/// when the predicate ran in the scan, but not when the same comparison ran
+/// as a filter: the answer depended on the plan.)
+fn float_cmp_f32(a: f32, b: f32) -> Option<Ordering> {
+    a.partial_cmp(&b)
 }
 
-fn float_cmp_f64(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+fn float_cmp_f64(a: f64, b: f64) -> Option<Ordering> {
+    a.partial_cmp(&b)
 }
 
 /// Evaluate `predicate` against a single property value loaded into
@@ -321,10 +327,10 @@ fn value_cmp(v: &Value, s: &StatScalar) -> Option<Ordering> {
         (V::I64(a), S::Int64(b)) => Some(a.cmp(b)),
         (V::I64(a), S::Date32(b)) => Some(a.cmp(&(*b as i64))),
         (V::I64(a), S::TimestampMicrosUtc(b)) => Some(a.cmp(b)),
-        // Value::F64 ↔ Float32/Float64. NaN compares as Equal for
-        // determinism (writer canonicalises NaN during HLL hashing).
-        (V::F64(a), S::Float32(b)) => Some(float_cmp_f64(*a, *b as f64)),
-        (V::F64(a), S::Float64(b)) => Some(float_cmp_f64(*a, *b)),
+        // Value::F64 ↔ Float32/Float64. A NaN side compares as `None`,
+        // so no predicate holds for it (see `float_cmp_f64`).
+        (V::F64(a), S::Float32(b)) => float_cmp_f64(*a, *b as f64),
+        (V::F64(a), S::Float64(b)) => float_cmp_f64(*a, *b),
         // Cypher compares numbers ACROSS Int and Float: `5 = 5.0` is true,
         // and the executor does exactly this — `is_equal` uses
         // `(x as f64) == y` and `compare` uses `(x as f64).partial_cmp(y)`
@@ -334,10 +340,10 @@ fn value_cmp(v: &Value, s: &StatScalar) -> Option<Ordering> {
         // `RETURN n.price > 0` returned true — the same comparison
         // disagreeing with itself depending on whether it was a filter or
         // an expression.
-        (V::I64(a), S::Float32(b)) => Some(float_cmp_f64(*a as f64, *b as f64)),
-        (V::I64(a), S::Float64(b)) => Some(float_cmp_f64(*a as f64, *b)),
-        (V::F64(a), S::Int32(b)) => Some(float_cmp_f64(*a, *b as f64)),
-        (V::F64(a), S::Int64(b)) => Some(float_cmp_f64(*a, *b as f64)),
+        (V::I64(a), S::Float32(b)) => float_cmp_f64(*a as f64, *b as f64),
+        (V::I64(a), S::Float64(b)) => float_cmp_f64(*a as f64, *b),
+        (V::F64(a), S::Int32(b)) => float_cmp_f64(*a, *b as f64),
+        (V::F64(a), S::Int64(b)) => float_cmp_f64(*a, *b as f64),
         (V::Str(a), S::Utf8(b)) => Some(a.as_str().cmp(b.as_str())),
         (V::Str(a), S::LargeUtf8(b)) => Some(a.as_str().cmp(b.as_str())),
         (V::Bytes(a), S::Binary(b)) => Some(a.as_slice().cmp(b.as_slice())),
@@ -797,6 +803,79 @@ mod tests {
         };
         // Value::I64 vs StatScalar::Utf8 → cross-type → false (3VL drop).
         assert!(!eval_against_value(&p, Some(&Value::I64(30))));
+    }
+
+    /// openCypher: NaN compares with nothing, so no folded comparison holds
+    /// for a stored NaN (it used to compare as equal to every number), and a
+    /// NaN bound or probe never proves a row group absent.
+    #[test]
+    fn a_nan_satisfies_no_predicate_and_prunes_nothing() {
+        let column = || "x".to_string();
+        let probes = [
+            StatScalar::Float64(1.0),
+            StatScalar::Float32(1.0),
+            StatScalar::Int64(1),
+            StatScalar::Int32(1),
+        ];
+        for value in probes {
+            let predicates = [
+                ScanPredicate::Eq {
+                    column: column(),
+                    value: value.clone(),
+                },
+                ScanPredicate::Lt {
+                    column: column(),
+                    value: value.clone(),
+                },
+                ScanPredicate::LtEq {
+                    column: column(),
+                    value: value.clone(),
+                },
+                ScanPredicate::Gt {
+                    column: column(),
+                    value: value.clone(),
+                },
+                ScanPredicate::GtEq {
+                    column: column(),
+                    value: value.clone(),
+                },
+                ScanPredicate::In {
+                    column: column(),
+                    values: vec![value.clone()],
+                },
+            ];
+            for p in &predicates {
+                assert!(!eval_against_value(p, Some(&Value::F64(f64::NAN))), "{p:?}");
+                assert!(
+                    eval_against_value(p, Some(&Value::F64(1.0)))
+                        == matches!(
+                            p,
+                            ScanPredicate::Eq { .. }
+                                | ScanPredicate::LtEq { .. }
+                                | ScanPredicate::GtEq { .. }
+                                | ScanPredicate::In { .. }
+                        ),
+                    "{p:?}"
+                );
+                let nan_bounds = stats(
+                    "x",
+                    Some(StatScalar::Float64(f64::NAN)),
+                    Some(StatScalar::Float64(f64::NAN)),
+                    0,
+                );
+                assert_eq!(
+                    eval_row_group(p, &nan_bounds),
+                    RowGroupVerdict::MaybePresent,
+                    "{p:?}"
+                );
+            }
+        }
+        let nan_probe = ScanPredicate::Eq {
+            column: column(),
+            value: StatScalar::Float64(f64::NAN),
+        };
+        assert!(!eval_against_value(&nan_probe, Some(&Value::F64(f64::NAN))));
+        assert!(!eval_against_value(&nan_probe, Some(&Value::I64(1))));
     }
 
     #[test]
