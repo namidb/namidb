@@ -16,8 +16,9 @@ use uuid::Uuid;
 
 use namidb_core::{NamespaceId, NodeId, Schema, Value};
 use namidb_storage::read::{
-    projected_read_range_refused, set_key_column_ranges_for_tests, set_key_column_reads_for_tests,
-    set_projected_node_reads_for_tests, NodeView, ProjectedNodeFilter,
+    projected_read_counts, projected_read_range_refused, set_key_column_ranges_for_tests,
+    set_key_column_reads_for_tests, set_projected_node_reads_for_tests, NodeView,
+    ProjectedNodeFilter,
 };
 use namidb_storage::sst::nodes::property_pages::set_node_key_columns_for_tests;
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
@@ -131,11 +132,11 @@ async fn a_refused_block_range_skips_the_filter_and_answers_the_same() {
             properties: vec!["k".to_string()],
             accepts: AtomicU64::new(0),
         };
-        let refused_before = projected_read_range_refused();
+        // The first reads start the SST's structural index in the
+        // background (each chunk asks for less than a sixteenth of the
+        // rows); ask until the projected route answers.
         let mut got = None;
-        // The first reads may build the structural index; ask until the
-        // projected route answers.
-        for _ in 0..4 {
+        for _ in 0..400 {
             got = snap
                 .try_batch_lookup_nodes_projected_filtered(&ids, &keep, Some(&filter))
                 .await
@@ -143,8 +144,23 @@ async fn a_refused_block_range_skips_the_filter_and_answers_the_same() {
             if got.is_some() {
                 break;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        let got = got.expect("the projected route answers");
+        let got = got.unwrap_or_else(|| {
+            panic!(
+                "the projected route answers (served, fell back): {:?}",
+                projected_read_counts()
+            )
+        });
+        // Count one complete read only.
+        filter.accepts.store(0, Ordering::Relaxed);
+        let refused_before = projected_read_range_refused();
+        let again = snap
+            .try_batch_lookup_nodes_projected_filtered(&ids, &keep, Some(&filter))
+            .await
+            .unwrap()
+            .expect("the projected route answers again");
+        assert_eq!(summary(&again), summary(&got));
         assert_eq!(
             summary(&got),
             reference,
