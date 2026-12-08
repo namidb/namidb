@@ -438,6 +438,37 @@ format 2). See **Upgrade and rollback**.
   answers; IC5 and IC6 stayed within noise. With 16 connections on a shared
   machine the whole mix went from 12.9 to 23.6 statements/s and from 3.6 to
   4.4.
+- **Projected reads find rows through an in-memory node directory and
+  filter on typed values.** Reading one or two properties of many endpoints
+  (a date range over the messages of a set of people) spent most of its time
+  finding each id's row: a binary search over every id of the SST, which
+  misses the processor cache at nearly every step on a large SST, then a
+  hash map per batch to reconcile versions across SSTs, a sort, and a whole
+  expression evaluation on a scratch row per candidate. Each SST's
+  structural index now also holds an id hash table (four bytes per slot,
+  built in memory from the ids it already decoded, weighed in the
+  projected-read cache and released with it); a batch looks its ids up in
+  two passes so the cache misses overlap, reconciles versions by input
+  position (memtable and staged writes first, then the newest stored
+  version, exactly as before), sorts rows only when a property is read from
+  its pages, and reads each key column once per row. A pushed endpoint
+  filter made only of comparisons, `IN` and `IS [NOT] NULL` tests of the
+  endpoint's properties against literals and parameters (and a top-k cut
+  over plain properties) is compiled once and decided on the stored typed
+  value with the same comparison functions the executor uses, before any
+  value or view is built; anything else, or a comparison that would raise
+  an error, is decided by the expression as before. Nothing written
+  changes. The table takes 32 MiB for an SST of 3.2 million nodes.
+  `NAMIDB_NODE_DIRECTORY=0` restores the previous read. On a generated
+  social graph (LDBC SNB interactive reads, one connection, old and new
+  binaries alternated request by request on the same four cores, key-column
+  stores), the medians of IC3 went from 153 ms to 103 ms at scale factor
+  0.1 and from 1.42 s to 0.79 s at scale factor 1, of IC9 from 259 ms to
+  197 ms and from 1.55 s to 0.89 s, and of IC2 from 34 ms to 25 ms at scale
+  factor 1, with byte-identical answers; the other reads stayed within
+  noise. With 16 connections on those four cores the mix went from 61-63
+  to 66-69 statements/s at scale factor 0.1 and from 4.9-7.0 to 7.5-8.0 at
+  scale factor 1, without errors.
 - **Small reads no longer wait for a structural index.** An SST's
   structural index for the projected reads is built once the reads that
   needed it asked for a sixteenth of its rows in total. When many small
@@ -1316,6 +1347,7 @@ under **Known differences**.
   | `NAMIDB_PROJECTED_VAR_LENGTH` | on | Variable-length levels without a path binding read their endpoints through the projected route; `0` reads them whole. |
   | `NAMIDB_ENDPOINT_PREFILTER` | on | Endpoint filters and a streamed top-k's cut run on the decoded property pages; `0` turns both off. |
   | `NAMIDB_KEY_COLUMN_RANGES` | on | A key-column block whose minimum and maximum a pushed endpoint filter refuses skips the filter; `0` evaluates every row. |
+  | `NAMIDB_NODE_DIRECTORY` | on | Projected reads find rows through an in-memory id table per node SST and decide pushed endpoint filters on typed values; `0` uses binary search and evaluates every filter as an expression. |
   | `NAMIDB_SHARED_LABEL_SETS` | on | Decoded nodes share label sets; `0` gives every node its own. |
   | `NAMIDB_SHARED_ENDPOINT_VALUES` | on | A projected single hop shares one row value per endpoint; `0` builds one per row. |
   | `NAMIDB_EXPAND_ID_HASH` | on | An expansion's endpoint maps hash node ids with a folded multiply; `0` uses SipHash. |
