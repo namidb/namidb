@@ -2424,6 +2424,26 @@ fn render_storage_tier(out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "# HELP namidb_range_cache_nvme_small_read_spans_total Small reads (below the NVMe tier's \
+         smallest entry) backed by a device span: served from the device (hit) or by one GET of \
+         the span (fetch); NAMIDB_NVME_CACHE_SMALL_READ_SPANS."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_nvme_small_read_spans_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_small_read_spans_total{{outcome=\"hit\"}} {}",
+        device.small_read_span_hits
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_small_read_spans_total{{outcome=\"fetch\"}} {}",
+        device.small_read_span_fetches
+    );
+    let _ = writeln!(
+        out,
         "# HELP namidb_range_cache_nvme_direct_io Whether the NVMe tier's device bypasses the page \
          cache (NAMIDB_NVME_CACHE_DIRECT_IO); 0 without a device."
     );
@@ -3650,6 +3670,10 @@ mod tests {
         assert!(with_memory.contains("namidb_range_cache_lookups_total{outcome=\"memory_hit\"} "));
         assert!(with_memory.contains("namidb_range_cache_remote_fetches_total "));
         assert!(with_memory.contains("namidb_range_cache_nvme_io_bytes_total{operation=\"read\"} "));
+        assert!(with_memory
+            .contains("namidb_range_cache_nvme_small_read_spans_total{outcome=\"hit\"} "));
+        assert!(with_memory
+            .contains("namidb_range_cache_nvme_small_read_spans_total{outcome=\"fetch\"} "));
         assert!(with_memory.contains("namidb_search_workspace_enabled "));
         assert!(with_memory.contains("namidb_search_workspace_bytes{kind=\"reserved\"} "));
         assert!(with_memory
