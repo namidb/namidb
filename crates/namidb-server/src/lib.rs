@@ -2356,6 +2356,20 @@ async fn serve_http(
     tls_config: Option<Arc<rustls::ServerConfig>>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    serve_http_with_grace(app, config, tls_config, shutdown_rx, HTTP_DRAIN_GRACE).await
+}
+
+/// How long the HTTP drain waits for requests still running after a
+/// shutdown signal, over TLS or not.
+const HTTP_DRAIN_GRACE: Duration = Duration::from_secs(10);
+
+async fn serve_http_with_grace(
+    app: Router,
+    config: Config,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_grace: Duration,
+) -> anyhow::Result<()> {
     let mut http_shutdown = shutdown_rx;
     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -2369,7 +2383,7 @@ async fn serve_http(
                     drain_signalled.store(true, std::sync::atomic::Ordering::Release);
                 }
                 info!("shutdown signalled, draining HTTPS requests…");
-                drain.graceful_shutdown(Some(Duration::from_secs(10)));
+                drain.graceful_shutdown(Some(drain_grace));
             });
             let rustls = axum_server::tls_rustls::RustlsConfig::from_config(server_config);
             info!(addr = %config.listen, "namidb-server listening (TLS)");
@@ -2382,14 +2396,32 @@ async fn serve_http(
             let listener = TcpListener::bind(config.listen).await?;
             info!(addr = %config.listen, "namidb-server listening");
             let drain_signalled = Arc::clone(&signalled);
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    if http_shutdown.wait_for(|stop| *stop).await.is_ok() {
-                        drain_signalled.store(true, std::sync::atomic::Ordering::Release);
+            let mut drain_deadline = http_shutdown.clone();
+            let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+                if http_shutdown.wait_for(|stop| *stop).await.is_ok() {
+                    drain_signalled.store(true, std::sync::atomic::Ordering::Release);
+                }
+                info!("shutdown signalled, draining HTTP requests…");
+            });
+            // The graceful drain alone waits for every open request, and an
+            // admin compaction, backup or long read can run for minutes: a
+            // SIGTERM then ended only with the supervisor's SIGKILL. Bound it
+            // as the TLS listener always has; what is still running is left to
+            // the runtime shutdown in `main`.
+            tokio::select! {
+                served = std::future::IntoFuture::into_future(serve) => served?,
+                () = async move {
+                    if drain_deadline.wait_for(|stop| *stop).await.is_err() {
+                        std::future::pending::<()>().await;
                     }
-                    info!("shutdown signalled, draining HTTP requests…");
-                })
-                .await?;
+                    tokio::time::sleep(drain_grace).await;
+                } => {
+                    warn!(
+                        grace_secs = drain_grace.as_secs_f64(),
+                        "HTTP requests still running after the drain grace; stopping without them"
+                    );
+                }
+            }
         }
     }
     if !signalled.load(std::sync::atomic::Ordering::Acquire) {
@@ -9925,6 +9957,52 @@ mod tests {
         )
         .await
         .expect("a signal-driven drain must keep exit code 0");
+    }
+
+    /// A request that never finishes must not hold the plain-HTTP drain
+    /// open: after the grace the server stops anyway, with exit code 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_http_bounds_the_drain_of_a_request_that_never_finishes() {
+        use tokio::io::AsyncWriteExt as _;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut config = shutdown_test_config("serve-http-drain-grace");
+        config.listen = format!("127.0.0.1:{port}").parse().unwrap();
+        let app = Router::new().route("/hang", get(std::future::pending::<&'static str>));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_http_with_grace(
+            app,
+            config,
+            None,
+            shutdown_rx,
+            Duration::from_millis(300),
+        ));
+        let mut stream = None;
+        for _ in 0..250 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let mut stream = stream.expect("the server never listened");
+        stream
+            .write_all(b"GET /hang HTTP/1.1\r\nhost: test\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the drain must give up after its grace")
+            .unwrap()
+            .expect("a signal-driven drain must keep exit code 0");
+        drop(stream);
     }
 
     /// Item 56 end-to-end: a runaway write is listed with its statement and

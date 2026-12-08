@@ -1983,6 +1983,14 @@ under **Known differences**.
   server now waits at most five seconds for the remaining tasks, logs a
   warning if it had to stop waiting, and exits; what was still running is
   abandoned as a crash would leave it. Also in 3.6.1.
+- **SIGTERM waited for every open HTTP request.** Without TLS the HTTP
+  drain had no bound, so a request still running at the signal (an admin
+  compaction, backup or sweep, or a long read) kept the server up until it
+  finished: more than 150 s in a test with an admin compaction in flight,
+  where a supervisor's grace then ended it with SIGKILL. The drain now gives
+  up after 10 s, as the TLS listener always has, logs a warning, and the
+  server exits; an abandoned compaction or backup is left as a crash would
+  leave it. Also in 3.6.1.
 
 ### Known differences
 
