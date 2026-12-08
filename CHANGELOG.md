@@ -47,7 +47,11 @@ unique-key postings are read and warmed by the value page, small reads
 come back from the NVMe tier after a restart, read replicas no longer refuse
 current reads as stale under a read flood, full-text search keeps decoded
 blocks and scores with less work, and vector search over fresh deltas
-re-scores from resident rows.
+re-scores from resident rows. Concurrent writes no longer run a small
+container out of memory: the write-lookup maps of buffered rows are built
+once and caught up instead of copied per statement, unique checks on a large
+label probe the on-disk index instead of loading the label, and concurrent
+writes fork only within what the memory limit still allows.
 **The node storage layout changes (storage format 4):**
 node SSTs gain typed key columns for small properties, which projected reads
 answer from. A database written by any earlier release opens, reads and
