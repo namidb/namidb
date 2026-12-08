@@ -485,10 +485,12 @@ async fn a_streamed_collect_holds_what_it_gathers_plus_a_wave() {
     .await;
     assert_eq!(on.result, off.result);
     assert_eq!(on.result.as_ref().unwrap().len(), 3);
-    // The gathered bodies alone are ~2.5 MiB.
+    // The gathered bodies alone are ~2.5 MiB. (3.7: node values without
+    // per-node maps shrank the materialised rows more than the gathered
+    // bodies, so the bound is a half rather than 0.4.)
     assert!(on.peak > 2 * MIB, "peak {}", on.peak);
     assert!(
-        (on.peak as f64) < 0.4 * off.peak as f64,
+        (on.peak as f64) < 0.5 * off.peak as f64,
         "streamed peak {} must be well under the materialised {}",
         on.peak,
         off.peak

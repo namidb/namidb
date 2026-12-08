@@ -20,7 +20,7 @@
 //! map is still one sorted vector); answers are the same either way.
 
 use std::borrow::Borrow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
@@ -130,19 +130,51 @@ pub fn interning_enabled() -> bool {
     *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_PROPERTY_KEY_INTERNING"))
 }
 
+/// Slots of the per-thread table of recently interned names.
+const RECENT_SLOTS: usize = 128;
+
 thread_local! {
     /// The names this thread already took from the global interner, so a
     /// repeated name costs a hash lookup and no shared lock.
     static LOCAL: RefCell<HashSet<&'static str, BuildHasherDefault<KeyHasher>>> =
         RefCell::new(HashSet::default());
+    /// A direct-mapped table in front of `LOCAL`, indexed by a name's length
+    /// and end bytes: a statement's nodes repeat the same few keys, so most
+    /// lookups end in one comparison of the name.
+    static RECENT: [Cell<Option<&'static str>>; RECENT_SLOTS] =
+        const { [const { Cell::new(None) }; RECENT_SLOTS] };
+}
+
+#[inline]
+fn recent_slot(name: &str) -> usize {
+    let bytes = name.as_bytes();
+    let first = bytes.first().copied().unwrap_or(0) as usize;
+    let last = bytes.last().copied().unwrap_or(0) as usize;
+    let mid = bytes.get(bytes.len() / 2).copied().unwrap_or(0) as usize;
+    (bytes.len().wrapping_mul(31) ^ first.wrapping_mul(7) ^ last.wrapping_mul(13) ^ mid)
+        % RECENT_SLOTS
 }
 
 /// The interned copy of `name` from the process-wide interner (through the
-/// calling thread's memo), or `None`.
+/// calling thread's memos), or `None`.
 fn intern_global(name: &str) -> Option<&'static str> {
     if !interning_enabled() || name.len() > INTERNED_NAME_BYTES_MAX {
         return None;
     }
+    let slot = recent_slot(name);
+    let recent = RECENT.try_with(|recent| recent[slot].get()).ok().flatten();
+    if let Some(hit) = recent {
+        if hit == name {
+            return Some(hit);
+        }
+    }
+    let found = intern_local(name)?;
+    let _ = RECENT.try_with(|recent| recent[slot].set(Some(found)));
+    Some(found)
+}
+
+/// [`intern_global`] past the direct-mapped table.
+fn intern_local(name: &str) -> Option<&'static str> {
     let local = LOCAL
         .try_with(|local| local.borrow().get(name).copied())
         .ok()
@@ -175,12 +207,11 @@ impl Hasher for KeyHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0xf135_7aea_2e62_a9c5;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
             self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
         }
-        let rest = chunks.remainder();
         if !rest.is_empty() {
             let mut word = [0u8; 8];
             word[..rest.len()].copy_from_slice(rest);
@@ -385,9 +416,18 @@ impl<V> PropLookup<V> for BTreeMap<String, V> {
 /// A map from property name to value: one vector of entries sorted by key
 /// string, keys unique. The API is the subset of `BTreeMap<String, V>` that
 /// node values use, with the same results.
-#[derive(Clone)]
 pub struct PropMap<V> {
     entries: Vec<(PropKey, V)>,
+}
+
+impl<V: Clone> Clone for PropMap<V> {
+    /// A copy with the same room as the original, so the memory accounting
+    /// (which weighs the vector by capacity) sizes a copy as its original.
+    fn clone(&self) -> Self {
+        let mut entries = Vec::with_capacity(self.entries.capacity());
+        entries.extend(self.entries.iter().cloned());
+        PropMap { entries }
+    }
 }
 
 /// The property map of a node value.
@@ -1101,6 +1141,9 @@ mod tests {
         map.push_sorted(PropKey::new("b"), 2);
         map.push_sorted(PropKey::new("c"), 3);
         assert_eq!(map.capacity(), 3);
+        map.insert("d".to_string(), 4);
+        assert_eq!(map.clone().capacity(), map.capacity());
+        assert_eq!(map.remove("d"), Some(4));
         assert_eq!(map.remove("b"), Some(2));
         assert_eq!(map.remove("b"), None);
         assert_eq!(map.remove_entry("c"), Some(("c".to_string(), 3)));
