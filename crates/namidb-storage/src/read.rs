@@ -20807,6 +20807,220 @@ pub(crate) mod tests {
         );
     }
 
+    /// 3.7: a random relationship property value; `kind` picks one family
+    /// so a stream can be kept to one kind per SST (typed columns) or mixed.
+    fn random_edge_value(rng: &mut rand_chacha::ChaCha8Rng, kind: u32) -> Value {
+        use rand::Rng;
+        match kind {
+            0 => Value::Null,
+            1 => Value::Bool(rng.gen()),
+            2 => Value::I64(match rng.gen_range(0..4) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                _ => rng.gen_range(-1_000_000..1_000_000),
+            }),
+            3 => Value::F64(match rng.gen_range(0..8) {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                3 => -0.0,
+                4 => 1e300,
+                _ => rng.gen_range(-1e6..1e6),
+            }),
+            4 => Value::Str(match rng.gen_range(0..5) {
+                0 => String::new(),
+                1 => "ñandú — 東京".repeat(rng.gen_range(1..4)),
+                2 => "x".repeat(rng.gen_range(70..5_000)),
+                _ => format!("s{}", rng.gen_range(0..1_000)),
+            }),
+            5 => Value::Date(rng.gen_range(-100_000..100_000)),
+            6 => Value::DateTime(rng.gen_range(-1_000_000_000_000..4_000_000_000_000_000)),
+            7 => Value::List(vec![Value::I64(rng.gen()), Value::Str("l".into())]),
+            8 => {
+                let mut map = BTreeMap::new();
+                map.insert("k".to_string(), Value::I64(rng.gen_range(0..9)));
+                Value::Map(map)
+            }
+            _ => Value::Bytes(vec![rng.gen(), 7, 0]),
+        }
+    }
+
+    fn edge_lists_debug(lists: &[EdgeListView]) -> Vec<String> {
+        lists
+            .iter()
+            .map(|list| format!("{:?}", list.edges))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn typed_edge_property_pages_answer_what_the_string_path_answers() {
+        // 3.7: typed decoded pages (columns per declared stream, overflow
+        // maps split by name) give exactly the maps the string path parses:
+        // every kind, explicit nulls against absent values, mixed kinds in
+        // one stream, long strings, NaN and ±Infinity, wide overflow pages,
+        // several pages per SST, overlapping SSTs and an unflushed memtable.
+        // A tiny budget makes the cache evict constantly; no read may see a
+        // stale or wrong row.
+        use crate::edge_property_pages as epp;
+        use rand::{Rng, SeedableRng};
+        for seed in 0..4u64 {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+            let store = make_store();
+            let paths = make_paths(&format!("edge-typed-pages-{seed}"));
+            let ms = ManifestStore::new(store.clone(), paths.clone());
+            let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+            let fence = WriterFence::new(base.manifest.epoch);
+            let schema = SchemaBuilder::new()
+                .label(person_label())
+                .unwrap()
+                .edge_type(knows_edge_with_declared())
+                .unwrap()
+                .build();
+            let node = |i: u64| {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&i.to_be_bytes());
+                bytes[15] = 2;
+                NodeId::from_uuid(Uuid::from_bytes(bytes))
+            };
+            let edge = |src: u64, dst: u64| MemKey::Edge {
+                edge_type: "KNOWS".into(),
+                src: node(src),
+                dst: node(dst),
+            };
+            let mut lsn = 10u64;
+            let mut committed = base;
+            for sst in 0..3u32 {
+                // Per SST, each property is one kind (a typed column) or mixed.
+                let kinds: Vec<Option<u32>> = (0..6)
+                    .map(|_| (rng.gen_range(0..3) > 0).then(|| rng.gen_range(1..10)))
+                    .collect();
+                let wide = sst == 2 && seed % 2 == 0;
+                let mut mt = Memtable::new();
+                for _ in 0..(1_500 + sst * 700) {
+                    let src = rng.gen_range(1..400u64);
+                    let dst = rng.gen_range(1..400u64);
+                    lsn += 1;
+                    if rng.gen_range(0..20) == 0 {
+                        mt.apply(edge(src, dst), lsn, MemOp::Tombstone);
+                        continue;
+                    }
+                    let mut props: BTreeMap<String, Value> = BTreeMap::new();
+                    for (p, name) in ["since", "weight", "a", "b", "c", "d"].iter().enumerate() {
+                        match rng.gen_range(0..5) {
+                            0 => {}
+                            1 => {
+                                props.insert((*name).into(), Value::Null);
+                            }
+                            _ => {
+                                let kind = kinds[p].unwrap_or_else(|| rng.gen_range(1..10));
+                                props.insert((*name).into(), random_edge_value(&mut rng, kind));
+                            }
+                        }
+                    }
+                    if wide {
+                        // More names than one page splits into.
+                        props.insert(format!("w{}", rng.gen_range(0..200)), Value::I64(1));
+                    } else if rng.gen_range(0..50) == 0 {
+                        props.insert(format!("r{}", rng.gen_range(0..5)), Value::Bool(true));
+                    }
+                    mt.apply(
+                        edge(src, dst),
+                        lsn,
+                        MemOp::Upsert(
+                            EdgeWriteRecord {
+                                properties: props,
+                                schema_version: 1,
+                            }
+                            .encode()
+                            .unwrap(),
+                        ),
+                    );
+                }
+                committed = flush(&ms, &fence, &committed, &mt.freeze(), schema.clone())
+                    .await
+                    .unwrap()
+                    .committed;
+            }
+            let mut live = Memtable::new();
+            for src in 1..30u64 {
+                lsn += 1;
+                let mut props = BTreeMap::new();
+                props.insert("since".to_string(), Value::I64(-1));
+                live.apply(
+                    edge(src, src + 1),
+                    lsn,
+                    MemOp::Upsert(
+                        EdgeWriteRecord {
+                            properties: props,
+                            schema_version: 1,
+                        }
+                        .encode()
+                        .unwrap(),
+                    ),
+                );
+            }
+            let view = live.snapshot_view();
+            let snap = Snapshot::new(committed, &view, store.clone(), paths.clone());
+            let keys: Vec<NodeId> = (0..402u64).map(node).collect();
+            for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
+                epp::set_edge_property_page_cache_for_tests(Some(false));
+                let strings = snap
+                    .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                    .await
+                    .unwrap();
+                let mut one_strings = Vec::new();
+                for key in keys.iter().step_by(7) {
+                    one_strings.push(
+                        snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                epp::set_edge_property_page_cache_for_tests(None);
+                let expected = edge_lists_debug(&strings);
+                let expected_one = edge_lists_debug(&one_strings);
+                assert!(
+                    strings
+                        .iter()
+                        .any(|list| list.edges.iter().any(|e| e.properties.len() > 2)),
+                    "the store must hold properties"
+                );
+                for (typed, budget) in [
+                    (true, None),
+                    (false, None),
+                    (true, Some(24 * 1024)),
+                    (false, Some(24 * 1024)),
+                ] {
+                    epp::set_edge_property_typed_pages_for_tests(Some(typed));
+                    epp::set_edge_property_page_budget_for_tests(budget);
+                    for round in 0..2 {
+                        let got = snap
+                            .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            edge_lists_debug(&got),
+                            expected,
+                            "seed {seed} {direction:?} typed {typed} budget {budget:?} round \
+                             {round}"
+                        );
+                        let mut one = Vec::new();
+                        for key in keys.iter().step_by(7) {
+                            one.push(
+                                snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                                    .await
+                                    .unwrap(),
+                            );
+                        }
+                        assert_eq!(edge_lists_debug(&one), expected_one);
+                    }
+                    epp::set_edge_property_typed_pages_for_tests(None);
+                    epp::set_edge_property_page_budget_for_tests(None);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn declared_edge_properties_round_trip_through_named_streams() {
         // RFC-002 §3.2.7: when the schema declares edge-type properties,
