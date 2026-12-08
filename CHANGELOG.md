@@ -544,8 +544,9 @@ format 2). See **Upgrade and rollback**.
   that already trims `UNWIND` rows now also passes through hops and
   correlated subqueries: a hop drops from its input rows, and a subquery
   from its output rows, every variable no later clause reads. It stays
-  conservative: under `DISTINCT`, joins, unions, write clauses, `RETURN *`
-  and any operator it does not model, nothing is dropped. Answers are
+  conservative: under `DISTINCT`, joins, `UNION` without `ALL`, write
+  clauses, `RETURN *` and any operator it does not model, nothing is
+  dropped. Answers are
   unchanged (the same differential, and every existing suite).
   `NAMIDB_CARRY_LIVENESS=0` keeps every variable. On the same dataset, a
   walk from posts to a list of a person's friends and friends of friends
@@ -914,6 +915,27 @@ under **Known differences**.
   | `NAMIDB_AGGREGATE_HELD_ROW_CAP` | on | `0` counts the rows a streamed single-hop aggregate reads against the row cap, as 3.6 did. |
   | `NAMIDB_NODE_KEY_COLUMNS` | on | New node SSTs carry key columns (storage format 4); `0` writes the 3.6 property-page layout, and `namidb migrate` run with it rewrites key columns away. |
   | `NAMIDB_KEY_COLUMN_READS` | on | Projected reads answer from key columns; `0` reads the property pages instead (the columns are still written). |
+  | `NAMIDB_STORAGE_FORMAT_RELAX` | on | A commit that leaves no SST with key columns lowers the format stamp to what the rest needs; `0` keeps the raise. |
+  | `NAMIDB_ADJACENCY` | on (was off) | In-memory CSR adjacency; `0` restores the paged path everywhere. |
+  | `NAMIDB_ADJACENCY_COMPACT` | on | Compact CSR entries; `0` keeps the previous layout. |
+  | `NAMIDB_EDGE_BATCH` | on | A hop reads the relationships of all its input nodes together; `0` reads node by node. |
+  | `NAMIDB_NODE_CACHE_EVICTION` | S3-FIFO | `fifo` restores first-in, first-out eviction of the node-view cache. |
+  | `NAMIDB_NODE_CACHE_SHARDS` | one per 4 MiB, at most 64 | Shards of the node-view cache. |
+  | `NAMIDB_PROJECTED_NODE_READS` | on | Projected endpoint reads; `0` reads endpoints whole. |
+  | `NAMIDB_PROJECTED_READ_CACHE_MIB` | a quarter of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, in addition to it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
+  | `NAMIDB_LOCAL_PAGE_CACHE_READS` | on (Linux) | Page-cache hits of `file://` range reads on the calling thread; `0` sends every read to the I/O threads. |
+  | `NAMIDB_STREAM_PIPE` | on | Top-k and aggregates stream through expansions; `0` restores the materialising path. |
+  | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
+  | `NAMIDB_EXPAND_INTO_SET`, `NAMIDB_SEMI_APPLY_BATCH` | on | Bound-end sets and batched `[NOT] EXISTS`; `0` restores the per-row paths. |
+  | `NAMIDB_ANCHOR_SELECTIVITY` / `NAMIDB_ANCHOR_SCAN_PREDICATES` | on / on | Chains toward a bound node walk from it (also with a filtered first node); `0` keeps the written plan. |
+  | `NAMIDB_APPLY_HASH_JOIN` | on | Whole-pattern `OPTIONAL MATCH` and correlated chains as a hash join; `0` runs them per row. |
+  | `NAMIDB_CARRY_LIVENESS` | on | Hops and subqueries drop variables no later clause reads; `0` keeps every variable. |
+  | `NAMIDB_ALL_SHORTEST_BIDIRECTIONAL` | on | `allShortestPaths` for one pair meets in the middle; `0` keeps the path-state search. |
+  | `NAMIDB_ENDPOINT_VALUE_HOIST` | on | `startNode(r).key` in a `WHERE` hoists the value; `0` hoists the node. |
+  | `NAMIDB_SHARED_HEAP_MEMO` | on | A memory estimate sizes each shared node once; `0` sizes every holder. |
+  | `NAMIDB_STATEMENT_CACHE` | on | Parse and plan reuse per namespace; `off` plans every request. |
+  | `NAMIDB_MEMORY_SAMPLE_REUSE_MS` | `2` | Age of a resident-set sample a read admission may reuse; `0` samples every time. |
+  | `NAMIDB_POINT_READ_SLOTS` | one per CPU, at least 4 | Point-read lane; `0` turns it off. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
