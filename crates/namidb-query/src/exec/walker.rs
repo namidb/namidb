@@ -3145,6 +3145,7 @@ pub(crate) async fn execute_expand_projected(
         projection,
         semi,
         None,
+        None,
     )
     .await
 }
@@ -3184,6 +3185,7 @@ pub(crate) async fn execute_expand_projected_into(
     projection: Option<&BTreeSet<String>>,
     semi: Option<&SemiProbe<'_>>,
     mut sink: Option<&mut ExpandSink<'_>>,
+    prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
     // The label set every id-only endpoint stub of this hop carries,
@@ -3360,6 +3362,9 @@ pub(crate) async fn execute_expand_projected_into(
             && shortest == crate::plan::ShortestMode::None
             && !skip_target_materialize
     });
+    // 3.7: endpoint filters pushed into the projected read, for a hop that
+    // drops the rows of a refused endpoint (not OPTIONAL).
+    let prefilter = prefilter.filter(|_| endpoint_projection.is_some() && !optional);
     let mut window_targets: Option<WindowTargets> = None;
     // 3.6 c-plan: once the hop has resolved a large share of its target
     // label batch by batch, read the label's projected columns once and
@@ -3452,6 +3457,7 @@ pub(crate) async fn execute_expand_projected_into(
                         skip_target_materialize,
                         cap.is_some().then_some(capped_target_budget),
                         endpoint_projection,
+                        prefilter,
                     )
                     .await?;
                     if let (Some(plan), Some(window)) = (scan_plan.as_mut(), targets.as_ref()) {
@@ -3896,7 +3902,7 @@ pub(crate) async fn execute_expand_projected_into(
                                 crate::exec::expand_scan::targets_from_scan(map, &unique_targets)
                             }
                             None => {
-                                let resolved = prepare_expand_targets(
+                                let resolved = prepare_expand_targets_filtered(
                                     snapshot,
                                     target_labels,
                                     &unique_targets,
@@ -3904,6 +3910,7 @@ pub(crate) async fn execute_expand_projected_into(
                                     true,
                                     max > 1,
                                     endpoint_projection,
+                                    prefilter,
                                 )
                                 .await?;
                                 if let Some(plan) = scan_plan.as_mut() {
@@ -15359,6 +15366,7 @@ async fn window_expand_targets(
     skip_target_materialize: bool,
     target_budget: Option<usize>,
     endpoint_projection: Option<&BTreeSet<String>>,
+    prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
 ) -> Result<(Option<WindowTargets>, Option<usize>), ExecError> {
     let sub_windows =
         crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
@@ -15445,7 +15453,7 @@ async fn window_expand_targets(
             continue;
         }
         crate::exec::limits::check_deadline()?;
-        let resolved = prepare_expand_targets(
+        let resolved = prepare_expand_targets_filtered(
             snapshot,
             target_labels,
             &targets,
@@ -15453,6 +15461,7 @@ async fn window_expand_targets(
             true,
             false,
             endpoint_projection,
+            prefilter,
         )
         .await?;
         if sub_windows {
@@ -16049,6 +16058,35 @@ pub(crate) async fn prepare_expand_targets(
     multi_hop: bool,
     endpoint_projection: Option<&BTreeSet<String>>,
 ) -> Result<ExpandTargets, ExecError> {
+    prepare_expand_targets_filtered(
+        snapshot,
+        target_labels,
+        unique_targets,
+        skip_target_materialize,
+        views_usable,
+        multi_hop,
+        endpoint_projection,
+        None,
+    )
+    .await
+}
+
+/// [`prepare_expand_targets`] whose projected route also evaluates
+/// `prefilter` on the decoded property pages (see
+/// `exec::endpoint_prefilter`): an endpoint it refuses is rejected like one
+/// that lacks the target labels. Only for a hop whose consumer applies the
+/// same predicates to what passes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_expand_targets_filtered(
+    snapshot: &Snapshot<'_>,
+    target_labels: &[String],
+    unique_targets: &[NodeId],
+    skip_target_materialize: bool,
+    views_usable: bool,
+    multi_hop: bool,
+    endpoint_projection: Option<&BTreeSet<String>>,
+    prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
+) -> Result<ExpandTargets, ExecError> {
     if unique_targets.is_empty() {
         return Ok(if skip_target_materialize {
             ExpandTargets::Membership(HashMap::new())
@@ -16134,7 +16172,7 @@ pub(crate) async fn prepare_expand_targets(
             // `None`: the route would read whole records; the path below
             // does that better (label proof first, cached views).
             if let Some(fetched) = snapshot
-                .try_batch_lookup_nodes_projected(unique_targets, keep)
+                .try_batch_lookup_nodes_projected_filtered(unique_targets, keep, prefilter)
                 .await?
             {
                 crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
@@ -18049,6 +18087,20 @@ async fn try_fused_expand_aggregate(
         }
         Ok(())
     };
+    let projection = routing.target_projection(target_alias, None);
+    let skip_materialize = should_skip_target_materialize(routing, target_alias, None, None, false);
+    // 3.7: the leading Filters over the endpoint's own properties also run
+    // on the decoded property pages (`exec::endpoint_prefilter`).
+    let prefilter = if skip_materialize {
+        None
+    } else {
+        crate::exec::endpoint_prefilter::EndpointPrefilter::build(
+            &filters,
+            target_alias,
+            projection,
+            params,
+        )
+    };
     let streamed = {
         let sink: &mut ExpandSink<'_> = &mut process;
         execute_expand_projected_into(
@@ -18067,12 +18119,15 @@ async fn try_fused_expand_aggregate(
             unique_rels,
             snapshot,
             routing.edge_read_mode(rel_alias.as_deref(), None),
-            should_skip_target_materialize(routing, target_alias, None, None, false),
+            skip_materialize,
             None,
             false,
-            routing.target_projection(target_alias, None),
+            projection,
             None,
             Some(sink),
+            prefilter
+                .as_ref()
+                .map(|filter| filter as &dyn namidb_storage::read::ProjectedNodeFilter),
         )
         .await
     };

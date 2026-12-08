@@ -42,13 +42,15 @@ use std::sync::OnceLock;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use namidb_core::id::NodeId;
+use namidb_storage::read::ProjectedNodeFilter;
 use namidb_storage::Snapshot;
 
+use super::endpoint_prefilter::{EndpointPrefilter, TopKCut};
 use super::expr::{evaluate, order_for_sort, Params};
 use super::row::Row;
 use super::value::RuntimeValue;
 use super::walker::{
-    aggregate_accounting_enabled, aggregations_fold, aggregations_stream, execute_expand_projected,
+    aggregate_accounting_enabled, aggregations_fold, aggregations_stream,
     execute_expand_projected_into, execute_inner_with_routing, project_rows, projected_node,
     should_skip_target_materialize, ExecError, ExpandSink, PlanRouting, StreamFold,
 };
@@ -211,6 +213,8 @@ fn pipe_of(plan: &LogicalPlan) -> Option<Pipe<'_>> {
 struct LastBinding<'r> {
     skip_materialize: bool,
     projection: Option<&'r BTreeSet<String>>,
+    /// 3.7: a streamed top-k's running cut over the endpoint.
+    cut: Option<&'r TopKCut<'r>>,
 }
 
 /// Apply the per-row stages `stages` to `row`; `None` when a Filter drops it.
@@ -280,8 +284,30 @@ fn run_stages<'a>(
         let Stage::Expand(expand) = &pipe.stages[at] else {
             unreachable!("the loop above stops at an Expand");
         };
+        // 3.7: the Filters right after this Expand that read only the
+        // endpoint's properties also run on its decoded property pages.
+        let leading_filters = |from: usize| -> Vec<&Expression> {
+            pipe.stages[from..]
+                .iter()
+                .map_while(|stage| match stage {
+                    Stage::Filter(predicate) => Some(*predicate),
+                    _ => None,
+                })
+                .collect()
+        };
         if at == pipe.last_expand {
             let after = &pipe.stages[at + 1..];
+            let prefilter = if last.skip_materialize {
+                None
+            } else {
+                EndpointPrefilter::build_with_cut(
+                    &leading_filters(at + 1),
+                    expand.target_alias,
+                    last.projection,
+                    params,
+                    last.cut,
+                )
+            };
             let mut forward = |row: Row| -> Result<(), ExecError> {
                 if let Some(row) = apply_row_stages(after, row, params)? {
                     sink(row)?;
@@ -312,6 +338,9 @@ fn run_stages<'a>(
                     last.projection,
                     None,
                     Some(forward),
+                    prefilter
+                        .as_ref()
+                        .map(|filter| filter as &dyn ProjectedNodeFilter),
                 );
                 expanded.await?
             };
@@ -329,13 +358,23 @@ fn run_stages<'a>(
             expand.back_reference,
         );
         let projection = routing.target_projection(expand.target_alias, None);
+        let prefilter = if skip_materialize {
+            None
+        } else {
+            EndpointPrefilter::build(
+                &leading_filters(at + 1),
+                expand.target_alias,
+                projection,
+                params,
+            )
+        };
         let mut chunk = FIRST_CHUNK_ROWS;
         let mut rest = rows.into_iter().peekable();
         while rest.peek().is_some() {
             crate::exec::limits::check_deadline()?;
             let input: Vec<Row> = rest.by_ref().take(chunk).collect();
             let seeds = input.len();
-            let produced = execute_expand_projected(
+            let produced = execute_expand_projected_into(
                 input,
                 expand.source,
                 expand.edge_type,
@@ -356,6 +395,10 @@ fn run_stages<'a>(
                 false,
                 projection,
                 None,
+                None,
+                prefilter
+                    .as_ref()
+                    .map(|filter| filter as &dyn ProjectedNodeFilter),
             )
             .await?;
             let out = produced.len();
@@ -568,18 +611,38 @@ pub(crate) async fn try_streamed_topn(
             slim = Some(props);
         }
     }
+    // 3.7: keys that read only the endpoint's properties give the read a
+    // running cut (`exec::endpoint_prefilter::TopKCut`).
+    let cut = match &slim {
+        Some(props) if !props.is_empty() => {
+            let keyed: Vec<(&Expression, bool)> = keys
+                .iter()
+                .map(|k| {
+                    (
+                        &k.expression,
+                        matches!(k.direction, crate::parser::OrderDirection::Desc),
+                    )
+                })
+                .collect();
+            TopKCut::new(&keyed, target)
+        }
+        _ => None,
+    };
     let last_binding = match &slim {
         Some(props) if props.is_empty() => LastBinding {
             skip_materialize: true,
             projection: None,
+            cut: None,
         },
         Some(props) => LastBinding {
             skip_materialize: false,
             projection: Some(props),
+            cut: cut.as_ref(),
         },
         None => LastBinding {
             skip_materialize: plain_skip,
             projection: plain_projection,
+            cut: None,
         },
     };
 
@@ -611,11 +674,20 @@ pub(crate) async fn try_streamed_topn(
             descs: descs.clone(),
         };
         pos += 1;
-        if heap.len() < bound {
+        let changed = if heap.len() < bound {
             heap.push(item);
+            true
         } else if &item < heap.peek().expect("a positive bound keeps a heap item") {
             heap.pop();
             heap.push(item);
+            true
+        } else {
+            false
+        };
+        if changed && heap.len() == bound {
+            if let (Some(cut), Some(worst)) = (cut.as_ref(), heap.peek()) {
+                cut.tighten(&worst.vals);
+            }
         }
         Ok(())
     };
@@ -717,6 +789,7 @@ pub(crate) async fn try_streamed_aggregate(
         unreachable!("last_expand indexes an Expand");
     };
     let last_binding = LastBinding {
+        cut: None,
         skip_materialize: should_skip_target_materialize(
             routing,
             last.target_alias,

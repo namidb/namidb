@@ -15,11 +15,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use namidb_core::id::{NamespaceId, NodeId};
 use namidb_core::schema::{DataType, LabelDef, PropertyDef, Schema, SchemaBuilder};
 use namidb_core::value::Value as CoreValue;
+use namidb_query::exec::endpoint_prefilter::set_endpoint_prefilter_for_tests;
 use namidb_query::{
     execute_with_limits, lower, optimize, parse, LogicalPlan, Params, Row, RuntimeValue,
     StatsCatalog,
 };
-use namidb_storage::read::{projected_read_counts, set_projected_node_reads_for_tests};
+use namidb_storage::read::{
+    projected_read_counts, projected_read_filtered, set_projected_node_reads_for_tests,
+};
 use namidb_storage::{EdgeWriteRecord, NamespacePaths, NodeWriteRecord, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
@@ -446,4 +449,105 @@ async fn the_route_is_taken_only_for_projected_endpoints() {
             "switched off: {q}"
         );
     }
+}
+
+/// Shapes the endpoint-filter pushdown and the variable-length projected
+/// route reach (3.7): a filter on the endpoint's own properties right after
+/// a streamed hop, between two hops, in a fused aggregate, with nulls and
+/// missing values, beside filters that read other bindings (not pushed), an
+/// OPTIONAL hop (not pushed), a filter that raises an error, and
+/// variable-length hops binding projected endpoints.
+const PREFILTER_QUERIES: &[&str] = &[
+    "MATCH (a:Person {k: $k})-[:KNOWS]-(f:Person) WITH DISTINCT f \
+     MATCH (f)<-[:C]-(m), (m)-[:TAGGED]->(t:Tag) WHERE $max > m.date >= $lo \
+     WITH f, CASE WHEN t.name = 'a' THEN 1 ELSE 0 END AS x \
+     WITH f, sum(x) AS sx RETURN f.mid AS fm, sx ORDER BY sx DESC, fm LIMIT 10",
+    "MATCH (f:Person)<-[:C]-(m:Msg)-[:TAGGED]->(t:Tag) WHERE m.date IN [1, 3, 5] \
+     RETURN f.mid AS fm, collect(m.mid) AS ms, count(*) AS c ORDER BY fm",
+    "MATCH (f:Person)<-[:C]-(m:Msg) WHERE m.date >= $lo AND m.score < 2.0 \
+     RETURN f.mid AS fm, count(m) AS c, sum(m.date) AS s ORDER BY fm",
+    "MATCH (f:Person)<-[:C]-(m:Msg) WHERE m.date IS NULL OR m.text STARTS WITH 't1' \
+     RETURN f.mid AS fm, count(*) AS c ORDER BY fm",
+    "MATCH (f:Person)<-[:C]-(m:Msg) WHERE m.mid > f.mid + 1000 \
+     RETURN f.mid AS fm, count(*) AS c ORDER BY fm",
+    "MATCH (f:Person)<-[:C]-(m:Msg) WHERE m.date < $max WITH f, m WHERE m.mid % 2 = 0 \
+     RETURN f.mid AS fm, collect(m.mid) AS ms ORDER BY fm",
+    "MATCH (f:Person) OPTIONAL MATCH (f)<-[:C]-(m:Msg) WHERE m.date > $lo \
+     RETURN f.mid AS fm, count(m) AS c ORDER BY fm",
+    "MATCH (p:Person)<-[:C]-(m:Msg) WHERE toInteger(m.date) * 2 >= $lo \
+     RETURN m.mid AS mid, m.date AS d ORDER BY d DESC, mid LIMIT 9",
+    "MATCH (p:Person)<-[:C]-(m:Msg) WHERE m.mid / (m.date - m.date) > 1 RETURN count(*) AS c",
+    "MATCH (r:Person {k: $k})-[:KNOWS*1..2]-(f:Person) WHERE NOT f = r \
+     RETURN f.mid AS fm, f.name AS n ORDER BY fm, n",
+    "MATCH (r:Person {k: $k})-[:KNOWS*1..3]->(f) RETURN f.mid AS fm, count(*) AS c ORDER BY fm",
+    "MATCH (r:Person {k: $k})-[:KNOWS*1..2]-(f:Person)<-[:C]-(m:Msg) WHERE m.date < $max \
+     RETURN f.mid AS fm, count(m) AS c ORDER BY fm",
+    "MATCH p = (r:Person {k: $k})-[:KNOWS*1..2]-(f:Person) RETURN f.mid AS fm, length(p) AS l \
+     ORDER BY fm, l",
+    // A streamed top-k whose keys read only the endpoint: its running cut
+    // goes to the read (ties on the date, NaN and missing scores).
+    "MATCH (r:Person {k: $k})-[:KNOWS]-(f:Person) WITH DISTINCT f \
+     MATCH (f)<-[:C]-(m:Msg) RETURN f.mid AS fm, m.mid AS mid \
+     ORDER BY m.date DESC, m.score ASC LIMIT 7",
+    "MATCH (r:Person {k: $k})-[:KNOWS*1..2]-(f:Person) WITH collect(DISTINCT f) AS fs \
+     UNWIND fs AS f MATCH (f)<-[:C]-(m:Msg) WHERE m.date < $max \
+     RETURN f.mid AS fm, m.mid AS mid, m.text AS t \
+     ORDER BY m.date DESC, m.mid ASC SKIP 3 LIMIT 4",
+    "MATCH (p:Person)<-[:C]-(m:Msg) RETURN p.mid AS pm, m.mid AS mid \
+     ORDER BY m.score DESC, m.date LIMIT 5",
+];
+
+/// Restores the pushdown switch when dropped.
+struct Pushdown;
+
+impl Pushdown {
+    fn set(on: bool) -> Self {
+        set_endpoint_prefilter_for_tests(Some(on));
+        Pushdown
+    }
+}
+
+impl Drop for Pushdown {
+    fn drop(&mut self) {
+        set_endpoint_prefilter_for_tests(None);
+    }
+}
+
+#[tokio::test]
+async fn endpoint_filters_on_pages_and_projected_levels_match_whole_reads() {
+    let _guard = serial();
+    let filtered_before = projected_read_filtered();
+    for seed in 0..16u64 {
+        let g = graph(
+            seed,
+            12 + (seed as usize % 20),
+            60 + (seed as usize * 7) % 120,
+        )
+        .await;
+        for q in PREFILTER_QUERIES.iter().chain(QUERIES) {
+            let base = {
+                let _pushdown = Pushdown::set(false);
+                run(&g, q, false).await
+            };
+            for pushdown in [false, true] {
+                let _pushdown = Pushdown::set(pushdown);
+                let on = run(&g, q, true).await;
+                match (&base, &on) {
+                    (Ok(base), Ok(on)) => assert_eq!(
+                        rows_text(on),
+                        rows_text(base),
+                        "seed {seed} pushdown {pushdown}: rows differ for\n  {q}\nplan:\n{}",
+                        namidb_query::explain(&plan_of(q))
+                    ),
+                    // The same error either way.
+                    (Err(base), Err(on)) => assert_eq!(base, on, "{q}"),
+                    _ => panic!("seed {seed}: `{q}`: whole {base:?} pushdown {on:?}"),
+                }
+            }
+        }
+    }
+    assert!(
+        projected_read_filtered() > filtered_before,
+        "no endpoint was ever dropped on the pages"
+    );
 }

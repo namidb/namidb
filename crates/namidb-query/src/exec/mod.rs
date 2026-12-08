@@ -12,6 +12,7 @@ pub mod auto_index;
 pub mod concurrent;
 pub mod delete_batch;
 pub(crate) mod edge_row_batch; // 3.6 c-edges
+pub mod endpoint_prefilter; // 3.7
 pub mod expr;
 pub mod factor;
 pub mod fusion;
