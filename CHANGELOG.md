@@ -404,8 +404,8 @@ format 2). See **Upgrade and rollback**.
   through the projected route too (every existing endpoint is returned,
   whatever its labels, and no filter is pushed there);
   `NAMIDB_PROJECTED_VAR_LENGTH=0` reads them whole as before. On a
-  generated social graph (LDBC SNB interactive reads, scale factors 0.1 and
-  1, one connection, old and new binaries alternated on the same cores) the
+  generated social graph (LDBC SNB interactive reads, not an audited
+  benchmark result; scale factors 0.1 and 1, one connection, old and new binaries alternated on the same cores) the
   medians of IC3 went from 461 ms to 194 ms and from 4.47 s to 2.01 s, and
   of IC9 from 364 ms to 321 ms and from 3.35 s to 2.11 s, with the same
   answers; IC5 and IC6 stayed within noise. With 16 connections on a shared
@@ -901,8 +901,11 @@ format 2). See **Upgrade and rollback**.
   the grouping: each group keeps the `x` of the row whose sort keys come
   first, and the rows stream through without being held or sorted. It applies
   when the sort has no SKIP or LIMIT, every collected list is read only
-  through `head()` (or `[0]`), and any other aggregate beside it is a
-  `count`. Answers do
+  through `head()` (or `[0]`), any other aggregate beside it is a
+  `count`, and a `WHERE` between the sort and the grouping is only allowed
+  when no sort key can fail (variables, literals, parameters and property
+  reads): the sort evaluated its keys on the rows that `WHERE` drops too.
+  Answers do
   not change: ties keep the earliest row, as the stable sort did, nulls are
   skipped as `collect()` skips them, and the sort keys (and any argument that
   can fail) are still evaluated for every row, so the same errors are raised.
