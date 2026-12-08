@@ -2869,6 +2869,38 @@ fn render_graph_routes(out: &mut String) {
         "namidb_key_column_loads_total {}",
         namidb_storage::read::key_column_loads()
     );
+    // 3.7: the projected-read cache's budget is in addition to
+    // NAMIDB_CACHE_MAX_BYTES, so its residency is reported on its own.
+    let _ = writeln!(
+        out,
+        "# HELP namidb_projected_read_cache_bytes Bytes held by the projected node-read cache \
+         (structural indexes, decoded property pages and key columns; budget \
+         NAMIDB_PROJECTED_READ_CACHE_MIB, in addition to NAMIDB_CACHE_MAX_BYTES)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_projected_read_cache_bytes gauge");
+    let _ = writeln!(
+        out,
+        "namidb_projected_read_cache_bytes {}",
+        namidb_storage::read::projected_read_cache_bytes()
+    );
+    let (projected_served, projected_fallbacks) = namidb_storage::read::projected_read_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_projected_read_chunks_total Projected node-read chunks by route: answered \
+         from the projected structures, read whole because a structure was unusable, or read \
+         whole while an SST's structural index was not yet worth building."
+    );
+    let _ = writeln!(out, "# TYPE namidb_projected_read_chunks_total counter");
+    for (route, value) in [
+        ("projected", projected_served),
+        ("fallback", projected_fallbacks),
+        ("rented", namidb_storage::read::projected_read_rented()),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_projected_read_chunks_total{{route=\"{route}\"}} {value}"
+        );
+    }
     let _ = writeln!(
         out,
         "# HELP namidb_existence_proof_total Node existence proofs over more than 8 labels \
