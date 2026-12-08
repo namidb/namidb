@@ -507,7 +507,11 @@ mod coarse_deadline {
             let soon = Instant::now() + Duration::from_millis(30);
             let at_ns = of(soon);
             while Instant::now() < soon {
-                assert!(!passed(soon, at_ns), "fired before the deadline");
+                // The deadline may pass while the probe runs; a probe that
+                // fires must have seen it pass.
+                if passed(soon, at_ns) {
+                    assert!(Instant::now() >= soon, "fired before the deadline");
+                }
             }
             assert!(passed(soon, at_ns));
             // A deadline already behind us has no coarse value and fires.
