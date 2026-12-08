@@ -524,6 +524,41 @@ format 2). See **Upgrade and rollback**.
   a weighted shortest path between two people took 4.8 s before and 5.7 to
   6.6 s after, and a reply count over friends 0.90 s before and 1.06 to
   1.18 s after.
+- **Node values are shared from storage to the row instead of copied.** A
+  decoded node's label set and property map are now reference-counted
+  (`LabelSet`, `NodeProperties` in the storage crate): a node-view cache hit,
+  a batched lookup answered from the cache and every copy of a view copy two
+  pointers instead of the whole map under the shard's read lock, rows of
+  one SST with the same labels share one label set, and turning a view into
+  a query value moves its values when nothing else holds them and clones
+  only the kept properties when a cache does. A single hop whose consumer
+  keeps only some of the endpoint's properties now builds each endpoint's
+  row value once, by moving the projected values, and every row that
+  reaches the endpoint binds that shared value; the endpoint maps of an
+  expansion hash node ids with a seeded folded multiply instead of SipHash;
+  and an expansion builds a relationship's row value only when the pattern
+  binds the relationship or a path. Answers are unchanged: byte-identical
+  to the previous build on every recorded query below, and identical in the
+  randomized three-way differential (2,000 generated reads and a write
+  phase, label-change sequences and edge probes) and in a randomized
+  differential of the projected endpoint queries with each setting.
+  `NAMIDB_SHARED_ENDPOINT_VALUES=0` keeps the per-row values,
+  `NAMIDB_EXPAND_ID_HASH=0` SipHash and `NAMIDB_SHARED_LABEL_SETS=0` one
+  label set per decoded node. Measured on the social-network dataset above
+  with one connection, the server pinned to 4 CPUs of a shared, loaded host,
+  each statement alternated between the previous build and this one: at
+  some 300,000 nodes the two-hop read filtered by two countries went from
+  412 to 341 ms, the two-hop expansion to messages sorted for the top 20
+  from 650 to 576 ms, a tag co-occurrence read from 772 to 688 ms, the
+  forums joined by friends of friends from 732 to 576 ms and a friend
+  recommendation from 124 to 102 ms; at ten times the
+  size the same reads went from 6.1 to 4.7 s, 3.3 to 2.8 s, 4.0 to 3.4 s,
+  3.6 to 2.9 s and 769 to 642 ms. The slower weighted shortest path and
+  reply count noted in the previous entry do not reproduce in this release:
+  neither read uses the node-view cache any more (their time is in label
+  proofs and range reads), and with each of `NAMIDB_NODE_CACHE_EVICTION=fifo`,
+  `NAMIDB_NODE_CACHE_BUDGET_MIB=256` and `NAMIDB_NODE_CACHE_SHARDS=1` both
+  stay within 1% of the default at the larger size.
 - **Whole-pattern OPTIONAL MATCH runs as a hash join.** An `OPTIONAL MATCH`
   over a chain of hops that has to match as a whole (several hops, a
   `WHERE`, `WHERE x IN <collected list>` included), and a correlated
