@@ -300,18 +300,25 @@ async fn run(writer: &WriterSession, query: &str) -> String {
 #[tokio::test]
 async fn id_chains_answer_as_the_row_paths_on_random_graphs() {
     let before = id_chain::counters();
-    for seed in 1..=8u64 {
-        let writer = corpus(seed).await;
-        for query in QUERIES {
-            id_chain::set_for_tests(Some(false));
-            let off = run(&writer, query).await;
-            id_chain::set_for_tests(Some(true));
-            let on = run(&writer, query).await;
-            id_chain::set_for_tests(None);
-            assert!(!off.starts_with("error"), "seed {seed}: `{query}`: {off}");
-            assert_eq!(off, on, "seed {seed}: `{query}`");
+    // The columnar aggregate (`exec::col_agg`) answers some of the streamed
+    // comprehension shapes before the stream pipe sees them, so each seed
+    // runs with it off (the id-chain tail is taken) and on (as shipped).
+    for columnar in [false, true] {
+        namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(Some(columnar));
+        for seed in 1..=8u64 {
+            let writer = corpus(seed).await;
+            for query in QUERIES {
+                id_chain::set_for_tests(Some(false));
+                let off = run(&writer, query).await;
+                id_chain::set_for_tests(Some(true));
+                let on = run(&writer, query).await;
+                id_chain::set_for_tests(None);
+                assert!(!off.starts_with("error"), "seed {seed}: `{query}`: {off}");
+                assert_eq!(off, on, "seed {seed} columnar {columnar}: `{query}`");
+            }
         }
     }
+    namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(None);
     let after = id_chain::counters();
     assert!(after.0 > before.0, "no start node was walked by id");
     assert!(after.1 > before.1, "no walk was reused from the memo");
