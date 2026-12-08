@@ -1350,6 +1350,17 @@ fn lower_unique_element(
     elem: &PatternElement,
     ctx: &mut LowerCtx,
 ) -> Result<LogicalPlan, LowerError> {
+    lower_unique_element_reading(elem, &BTreeSet::new(), ctx)
+}
+
+/// [`lower_unique_element`] for a subplan whose rows must also carry the
+/// outer variables in `reads` (a pattern comprehension's `WHERE` and
+/// projection read them from the subplan's rows).
+fn lower_unique_element_reading(
+    elem: &PatternElement,
+    reads: &BTreeSet<String>,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
     let part = PatternPart {
         binding: None,
         element: elem.clone(),
@@ -1359,12 +1370,43 @@ fn lower_unique_element(
     let part = ctx.name_unique_rels(&[part]).remove(0);
     let outer_rels = ctx.clause_rels.replace(Vec::new());
     let outer = ctx.bindings.clone();
-    let plan = lower_pattern_element(&part.element, None, false, ShortestMode::None, ctx);
+    let mut named = crate::optimize::match_clause_aliases(std::slice::from_ref(&part), None);
+    named.extend(reads.iter().cloned());
+    let input = outer_seed(&part.element.head, &outer, &named);
+    let plan = lower_pattern_element(&part.element, input, false, ShortestMode::None, ctx);
     ctx.clause_rels = outer_rels;
     let mut plan = plan?;
-    let named = crate::optimize::match_clause_aliases(std::slice::from_ref(&part), None);
     widen_argument(&mut plan, &outer, &named);
     Ok(plan)
+}
+
+/// 3.7: the correlation `Argument` for a subplan whose first node is new
+/// but which names outer variables further on (`exists((:A)-->(b))`,
+/// `[(m)-->(b) | m]`, `EXISTS { MATCH (m)-->(x) WHERE m.k = b.k }`). Such a
+/// subplan started from a bare scan whose rows held only its own
+/// variables, so the walk's back-reference to `b`, or a `WHERE` reading
+/// it, failed with an internal error. It now starts from the outer row
+/// crossed with the scan, as a whole-pattern `OPTIONAL MATCH` does. `None`
+/// when the first node is bound (its `Argument` is widened instead) or
+/// nothing outer is named.
+fn outer_seed(
+    head: &NodePattern,
+    outer: &BTreeSet<String>,
+    named: &BTreeSet<String>,
+) -> Option<LogicalPlan> {
+    if head
+        .binding
+        .as_ref()
+        .is_some_and(|b| outer.contains(&b.name))
+    {
+        return None;
+    }
+    let bindings: Vec<String> = outer
+        .iter()
+        .filter(|b| named.contains(*b))
+        .cloned()
+        .collect();
+    (!bindings.is_empty()).then_some(LogicalPlan::Argument { bindings })
 }
 
 /// Lower an `EXISTS { MATCH … }` subquery block. Outer bindings are seeded so
@@ -1377,8 +1419,12 @@ fn lower_exists_subquery_block(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
-    let mut plan = lower_match(mc, None, &mut sub)?;
     let named = crate::optimize::match_clause_aliases(&mc.patterns, mc.where_.as_ref());
+    let input = mc
+        .patterns
+        .first()
+        .and_then(|part| outer_seed(&part.element.head, &outer_ctx.bindings, &named));
+    let mut plan = lower_match(mc, input, &mut sub)?;
     widen_argument(&mut plan, &outer_ctx.bindings, &named);
     Ok(plan)
 }
@@ -1392,7 +1438,13 @@ fn lower_pattern_comprehension_subplan(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
-    let mut plan = lower_unique_element(&pc.pattern, &mut sub)?;
+    // The WHERE and the projection run on the subplan's rows: the outer
+    // variables they read travel in its Argument.
+    let mut reads = crate::optimize::expression_aliases(&pc.projection);
+    if let Some(pred) = &pc.predicate {
+        reads.extend(crate::optimize::expression_aliases(pred));
+    }
+    let mut plan = lower_unique_element_reading(&pc.pattern, &reads, &mut sub)?;
     if let Some(pred) = &pc.predicate {
         plan = LogicalPlan::Filter {
             input: Box::new(plan),

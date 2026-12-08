@@ -110,3 +110,55 @@ async fn aggregates_in_a_comprehension_list() {
         RuntimeValue::Map(BTreeMap::from([("c".to_string(), i(6))]))
     );
 }
+
+/// A pattern form whose first node is new but which names an outer variable
+/// further on, or whose `WHERE` / projection reads one, starts from the
+/// outer row; these failed with an internal error ("back-reference target
+/// is not a Node", "binding not bound").
+#[tokio::test]
+async fn pattern_forms_that_start_at_a_new_node_read_the_outer_row() {
+    let writer = graph("forms-new-head").await;
+    // R: 1->2, 2->3, 3->4, 1->5, 5->3
+    let v = value(
+        &writer,
+        "MATCH (b:T {id: 3}) RETURN [(m)-->(b) | m.id] AS v",
+    )
+    .await;
+    assert_eq!(ids(&v), vec![2, 5]);
+    let v = value(
+        &writer,
+        "MATCH (b:T {id: 3}) RETURN [(m:T)-[:R]->(b) WHERE m.id > 2 | m.id * 10] AS v",
+    )
+    .await;
+    assert_eq!(v, list(vec![i(50)]));
+    let out = rows(
+        &writer,
+        "MATCH (b:T) RETURN b.id AS id, exists((:T)-->(b)) AS e ORDER BY id",
+    )
+    .await;
+    let got: Vec<RuntimeValue> = out.iter().map(|r| r.bindings["e"].clone()).collect();
+    assert_eq!(
+        got,
+        vec![b(false), b(true), b(true), b(true), b(true), b(false)]
+    );
+    let v = value(
+        &writer,
+        "MATCH (b:T), (c:T {id: 2}) WHERE b.id = 1 \
+         RETURN [(c)-->(x) WHERE x.id > b.id | x.id + b.id] AS v",
+    )
+    .await;
+    assert_eq!(v, list(vec![i(4)]));
+    let v = value(
+        &writer,
+        "MATCH (b:T) WHERE EXISTS { MATCH (m)-->(x) WHERE m.id = b.id } \
+         RETURN collect(b.id) AS v",
+    )
+    .await;
+    assert_eq!(ids(&v), vec![1, 2, 3, 5]);
+    let v = value(
+        &writer,
+        "MATCH (b:T) WHERE NOT EXISTS { MATCH (m:T)-[:R]->(b) } RETURN collect(b.id) AS v",
+    )
+    .await;
+    assert_eq!(ids(&v), vec![1, 6]);
+}

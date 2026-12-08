@@ -757,6 +757,15 @@ under **Known differences**.
   IC10), and nested in one another (IC14). An aggregate inside a list or
   comprehension (`[x IN collect(n.v) WHERE x > 0]`, `{c: count(*)}`) is
   extracted like any other aggregate.
+- **Pattern forms that start at a new node.** A pattern predicate,
+  `exists()`, `EXISTS { MATCH … }` or pattern comprehension whose first node
+  is new and which names a variable bound outside it further on
+  (`exists((:A)-->(b))`, `[(m)-->(b) | m.id]`), or whose `WHERE` or
+  projection reads one (`[(c)-->(x) WHERE x.k = b.k | x.id]`,
+  `EXISTS { MATCH (m)-->() WHERE m.id = b.id }`), failed with an internal
+  error (`Expand back-reference target ... is not a Node`, `binding ... not
+  bound`). Such a subplan now starts from the outer row, crossed with the
+  scan of its first node.
 - **shortestPath without an upper bound.** `shortestPath((a)-[*]-(b))`,
   `-[*1..]-` and `allShortestPaths((a)-[*0..]-(b))` (IC13, IC14) used to be
   refused. A lower bound of 0 or 1 now searches breadth-first until the
