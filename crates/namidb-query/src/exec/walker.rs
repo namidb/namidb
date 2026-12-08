@@ -3853,8 +3853,7 @@ pub(crate) async fn execute_expand_projected_into(
                     sink_waves.then(crate::exec::memory::storage_retained_bytes);
                 // Collect the endpoints of THIS window only.
                 let mut unique_targets: Vec<NodeId> = Vec::new();
-                let mut seen_targets: std::collections::HashSet<NodeId> =
-                    std::collections::HashSet::new();
+                let mut seen_targets = crate::exec::id_hash::id_set(0);
                 if !back_reference {
                     let mut edge_index = 0usize;
                     for (step, ns) in step_neighbours.iter() {
@@ -15223,9 +15222,9 @@ const SUBWINDOW_VIEW_TARGETS: usize = SEED_WINDOW_TARGETS_MAX;
 /// The endpoint batches of one seed window: consecutive groups of seeds
 /// (sub-windows) whose endpoints were resolved with one call each.
 pub(crate) struct WindowTargets {
-    subs: Vec<(std::collections::HashSet<NodeId>, ExpandTargets)>,
+    subs: Vec<(crate::exec::id_hash::IdSet, ExpandTargets)>,
     /// Seed id -> the sub-window that resolved its endpoints.
-    seed_sub: HashMap<NodeId, usize>,
+    seed_sub: crate::exec::id_hash::IdMap<usize>,
 }
 
 impl WindowTargets {
@@ -15280,9 +15279,9 @@ async fn window_expand_targets(
     } else {
         SUBWINDOW_VIEW_TARGETS
     };
-    let mut seeds = std::collections::HashSet::new();
+    let mut seeds = crate::exec::id_hash::id_set(rows.len());
     // Sub-windows under construction: (covered, targets in order, seeds).
-    let mut groups: Vec<(std::collections::HashSet<NodeId>, Vec<NodeId>, Vec<NodeId>)> =
+    let mut groups: Vec<(crate::exec::id_hash::IdSet, Vec<NodeId>, Vec<NodeId>)> =
         vec![Default::default()];
     // 3.6 ftrav: endpoints taken so far, against `target_budget` (a capped
     // window). The window is cut before the row whose seed would pass the
@@ -15302,7 +15301,7 @@ async fn window_expand_targets(
         let mut fresh: Vec<NodeId> = Vec::new();
         {
             let (covered, _, _) = groups.last().expect("one group");
-            let mut local = std::collections::HashSet::new();
+            let mut local = crate::exec::id_hash::id_set(edges.len());
             for edge in edges.iter() {
                 let target = partner_id(edge, direction, seed.id);
                 if !covered.contains(&target) && local.insert(target) {
@@ -15323,7 +15322,7 @@ async fn window_expand_targets(
             }
             // Recompute against a new (empty) group: every partner is
             // fresh there.
-            let mut local = std::collections::HashSet::new();
+            let mut local = crate::exec::id_hash::id_set(edges.len());
             fresh = edges
                 .iter()
                 .map(|edge| partner_id(edge, direction, seed.id))
@@ -15349,7 +15348,7 @@ async fn window_expand_targets(
     }
     let mut out = WindowTargets {
         subs: Vec::with_capacity(groups.len()),
-        seed_sub: HashMap::new(),
+        seed_sub: crate::exec::id_hash::id_map(seeds.len()),
     };
     for (covered, targets, group_seeds) in groups {
         if targets.is_empty() || group_seeds.is_empty() {
@@ -15781,7 +15780,7 @@ pub(crate) enum ExpandTargets {
     /// endpoints a single hop proved lack the target label, so their edges
     /// are skipped without reading the node.
     Views(
-        HashMap<NodeId, namidb_storage::NodeView>,
+        crate::exec::id_hash::IdMap<namidb_storage::NodeView>,
         std::collections::HashSet<NodeId>,
     ),
     /// 3.7: a single hop whose consumer keeps only some of the endpoint's
@@ -15790,7 +15789,7 @@ pub(crate) enum ExpandTargets {
     /// shared by every row that reaches the endpoint: binding it copies a
     /// pointer. The set is as in `Views`.
     Bound(
-        HashMap<NodeId, RuntimeValue>,
+        crate::exec::id_hash::IdMap<RuntimeValue>,
         std::collections::HashSet<NodeId>,
     ),
     /// Nothing prepared: each edge resolves its own endpoint, except the
@@ -16046,7 +16045,7 @@ pub(crate) async fn prepare_expand_targets(
                 crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
                 let mut rejected = std::collections::HashSet::new();
                 if shared_endpoint_values_enabled() {
-                    let mut values = HashMap::with_capacity(unique_targets.len());
+                    let mut values = crate::exec::id_hash::id_map(unique_targets.len());
                     for (id, view) in unique_targets.iter().copied().zip(fetched) {
                         match view {
                             Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
@@ -16061,7 +16060,7 @@ pub(crate) async fn prepare_expand_targets(
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(ExpandTargets::Bound(values, rejected));
                 }
-                let mut views = HashMap::with_capacity(unique_targets.len());
+                let mut views = crate::exec::id_hash::id_map(unique_targets.len());
                 for (id, view) in unique_targets.iter().copied().zip(fetched) {
                     match view {
                         Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
@@ -16116,7 +16115,8 @@ pub(crate) async fn prepare_expand_targets(
     // labels of those views: they are exactly what the batched lookup below
     // would return, so neither the label sidecar nor the lookup is asked
     // about them again. On a warm expansion this is most of the endpoints.
-    let mut known: HashMap<NodeId, namidb_storage::NodeView> = HashMap::new();
+    let mut known: crate::exec::id_hash::IdMap<namidb_storage::NodeView> =
+        crate::exec::id_hash::id_map(0);
     if !multi_hop && !target_labels.is_empty() && views_usable {
         let mut rest = Vec::new();
         for (id, cached) in unique_targets

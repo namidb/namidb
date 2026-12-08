@@ -228,7 +228,7 @@ pub(crate) fn targets_from_scan(
     map: &HashMap<NodeId, NodeView>,
     targets: &[NodeId],
 ) -> ExpandTargets {
-    let mut views = HashMap::with_capacity(targets.len());
+    let mut views = crate::exec::id_hash::id_map(targets.len());
     let mut rejected = HashSet::new();
     for id in targets {
         match map.get(id) {
