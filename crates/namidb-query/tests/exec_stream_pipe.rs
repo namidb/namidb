@@ -383,6 +383,9 @@ async fn the_streamed_routes_are_taken() {
         (TOPN[12], (1, 0, 0)),
         (AGGREGATES[0], (0, 0, 1)),
     ];
+    // 3.7: with it on, the columnar route (`exec::col_agg`) answers the
+    // aggregate first.
+    namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(Some(false));
     for (q, (topn, late, agg)) in cases {
         let before = stream_pipe_counts();
         run(&g, q, true, None).await.unwrap();
@@ -397,6 +400,7 @@ async fn the_streamed_routes_are_taken() {
         run(&g, q, false, None).await.unwrap();
         assert_eq!(stream_pipe_counts(), before, "switched off: {q}");
     }
+    namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(None);
 }
 
 #[tokio::test]

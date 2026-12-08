@@ -18269,7 +18269,7 @@ fn fingerprint_value(v: &RuntimeValue) -> String {
     out
 }
 
-fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
+pub(crate) fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
     use std::fmt::Write;
     match v {
         RuntimeValue::Null => out.push_str("Z;"),
@@ -19134,6 +19134,23 @@ async fn try_fused_expand_aggregate(
     outer: Option<&Row>,
     routing: &PlanRouting,
 ) -> Result<Option<(Vec<Row>, Option<crate::exec::memory::RowsTally>)>, ExecError> {
+    // 3.7 (`exec::col_agg`): a chain of hops feeding the aggregate runs over
+    // node ids. It also takes the shapes the streamed pipeline and the
+    // materialising path below would (several hops, a projection or a
+    // DISTINCT between the hops and the aggregate), so it is tried first.
+    if let Some(out) = crate::exec::col_agg::try_columnar_aggregate(
+        input,
+        group_by,
+        aggregations,
+        snapshot,
+        params,
+        outer,
+        routing,
+    )
+    .await?
+    {
+        return Ok(Some(out));
+    }
     if !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::ExpandAggregateStream)
         || !aggregate_accounting_enabled()
         || !(aggregations_stream(aggregations) || aggregations_fold(aggregations))

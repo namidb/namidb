@@ -396,10 +396,15 @@ async fn a_streamed_expand_aggregate_returns_the_same_rows_and_errors() {
     ];
     let streamed = plan_limits::counters().expand_aggregate_streamed;
     for shape in shapes {
+        // 3.7: the columnar route (`exec::col_agg`) takes these shapes
+        // first; with it off, the streamed hop answers them.
+        let columnar = run(&writer, shape, &Params::new(), &[], 256 * MIB, None).await;
+        namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(Some(false));
         let on = {
             plan_limits::set_aggregate_expand_wave_for_tests(Some(64));
             run(&writer, shape, &Params::new(), &[], 256 * MIB, None).await
         };
+        namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(None);
         let off = run(
             &writer,
             shape,
@@ -413,6 +418,7 @@ async fn a_streamed_expand_aggregate_returns_the_same_rows_and_errors() {
         let off_rows = off.result.unwrap_or_else(|e| panic!("{shape}: {e}"));
         // Same groups, each with its values in the same order.
         assert_eq!(sorted(&on_rows), sorted(&off_rows), "{shape}");
+        assert_eq!(columnar.result.as_ref(), Ok(&on_rows), "{shape}");
     }
     assert!(plan_limits::counters().expand_aggregate_streamed > streamed);
 }

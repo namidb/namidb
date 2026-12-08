@@ -8,6 +8,8 @@
 
 pub mod apply_join; // 3.7
 pub mod auto_index;
+// 3.7: columnar expand-to-aggregate.
+pub mod col_agg;
 // 3.6 fmw: concurrent write statements.
 pub mod concurrent;
 pub mod delete_batch;
