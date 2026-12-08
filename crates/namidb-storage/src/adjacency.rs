@@ -563,9 +563,14 @@ impl EdgeAdjacency {
     /// Returns `None` when the key has zero rows in the SSTs.
     pub fn lookup(&self, key: NodeId) -> Option<EdgeSlice<'_>> {
         let idx = match self.directory.range(&key) {
+            // Within the bucket, compare keys as one `u128` each (the same
+            // order as `NodeId`'s byte comparison, without a `memcmp` call).
             Some(range) => {
+                let target = wide_key(&key);
                 let lo = range.start;
-                lo + self.keys[range].binary_search(&key).ok()?
+                lo + self.keys[range]
+                    .binary_search_by(|probe| wide_key(probe).cmp(&target))
+                    .ok()?
             }
             None => self.keys.binary_search(&key).ok()?,
         };
