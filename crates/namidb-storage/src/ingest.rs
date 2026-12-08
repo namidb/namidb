@@ -100,7 +100,11 @@ pub use pipeline::{
     set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
     staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
 };
-pub use unique_seed::{unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats};
+pub use unique_seed::{
+    unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats, unique_population_scans,
+    unique_scan_max_rows, unique_scan_projection_enabled, unique_staged_tracking_enabled,
+    unique_staged_tracking_stats,
+};
 // 3.6 cf-writes
 pub use pipeline::{set_staging_during_commit_total_cap_for_tests, staging_request_exemptions};
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
@@ -257,8 +261,9 @@ impl WriterLocalCacheRegistry {
                 // Safe with or without a staged overlay: the next probe
                 // reconstructs from that exact overlay, while rollback over
                 // an empty map is a no-op. Diagnostic counters intentionally
-                // live outside `reset` and remain monotonic.
-                unique.reset();
+                // live outside `reset` and remain monotonic. 3.7 o-uniq: a
+                // unique check in flight finishes on its seed first.
+                unique.reset_for_memory_pressure();
             }
         }
     }
@@ -1671,40 +1676,79 @@ impl WriterSession {
         // from the committed sidecars (one probe pass over the SSTs, plus the
         // staged overlay) instead of scanning the whole label, whose cost
         // grows with the graph. The seed journals the key like a MERGE seed.
+        let single_string = matches!(sorted.as_slice(), [(_, Value::Str(_))]);
+        // 3.7 o-uniq: a memory-pressure pass (on its own thread) waits for
+        // this check's seed and the probe that reads it, so a reset cannot
+        // send the check to a label scan.
+        let check = self.unique_index.begin_check();
+        let mut seeded = false;
         if let [(property, Value::Str(value))] = sorted.as_slice() {
-            if self.try_point_seed_unique(label, property, value).await? {
+            seeded = self.try_point_seed_unique(label, property, value).await?;
+            if seeded {
                 if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
                     return Ok(answer);
                 }
             }
-        } else if self
-            .try_point_seed_unique_any(label, &names, &values)
-            .await?
+        }
+        // 3.6 c-write (stress-4): any other indexable key or tuple. 3.7
+        // o-uniq: also a String key the String seed declined (a busy
+        // writer's staged-size cap, a batch's seed cap on a large label).
+        if (!single_string || (!seeded && unique_staged_tracking_enabled()))
+            && self
+                .try_point_seed_unique_any(label, &names, &values)
+                .await?
         {
-            // 3.6 c-write (stress-4): any other indexable key or tuple.
             if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
                 return Ok(answer);
             }
         }
+        // A pressure pass deferred meanwhile runs now, before the scan.
+        drop(check);
         // 3.6 fmw: a concurrent-write fork never pays a population scan.
         self.unique_index.refuse_population_in_fork(label)?;
         // Not populated yet: one label scan over the RYOW overlay — the same
         // source of truth the per-row scan fallback uses — then re-probe.
-        let views = self.overlay_snapshot().scan_label(label).await?;
-        if self.pending_has_node_mutations() {
-            // The overlay already contains staged node mutations whose prior
-            // tuples were not observed. Keep the map exact for RYOW, but mark
-            // it disposable if this pending batch is rolled back.
-            self.unique_index.populate_staged(
-                label,
-                &names,
-                views.iter().map(|v| (v.id, &*v.properties)),
-            );
-        } else {
-            // An empty or edge-only batch cannot affect scan_label: this is a
-            // committed node baseline that can stay hot across rollback.
+        // 3.7 o-uniq: the scan reads only the constraint's properties and
+        // keeps only their keys, so the label is never materialised whole
+        // (`NAMIDB_UNIQUE_SCAN_PROJECTION=0` reads every property, as 3.6).
+        let staged = self.pending_has_node_mutations();
+        unique_seed::POPULATION_SCANS.fetch_add(1, Ordering::Relaxed);
+        if unique_scan_projection_enabled() {
+            let mut keys: Vec<(NodeId, crate::unique_index::UniqueKey)> = Vec::new();
+            self.overlay_snapshot()
+                .visit_label_with_projection(label, &names, |view| -> Result<()> {
+                    if let Some(key) =
+                        crate::unique_index::encode_node_key(&names, &view.properties)
+                    {
+                        keys.push((view.id, key));
+                    }
+                    Ok(())
+                })
+                .await?;
             self.unique_index
-                .populate(label, &names, views.iter().map(|v| (v.id, &*v.properties)));
+                .populate_keys(label, &names, keys.into_iter(), staged);
+        } else {
+            let views = self.overlay_snapshot().scan_label(label).await?;
+            if staged {
+                // The overlay already contains staged node mutations whose
+                // prior tuples were not observed. Keep the map exact for
+                // RYOW, but mark it disposable if this pending batch is
+                // rolled back.
+                self.unique_index.populate_staged(
+                    label,
+                    &names,
+                    views.iter().map(|v| (v.id, &*v.properties)),
+                );
+            } else {
+                // An empty or edge-only batch cannot affect scan_label: this
+                // is a committed node baseline that can stay hot across
+                // rollback.
+                self.unique_index.populate(
+                    label,
+                    &names,
+                    views.iter().map(|v| (v.id, &*v.properties)),
+                );
+            }
         }
         Ok(self
             .unique_index

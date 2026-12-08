@@ -162,6 +162,12 @@ pub use ingest::{
     staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
     unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats,
 };
+// 3.7 o-uniq: unique checks on large labels without label scans.
+pub use ingest::{
+    unique_population_scans, unique_scan_max_rows, unique_scan_projection_enabled,
+    unique_staged_tracking_enabled, unique_staged_tracking_stats,
+};
+pub use unique_index::unique_deferred_resets;
 // 3.6 cf-writes: staging-cap test hook and counters.
 pub use ingest::{
     flush_parallel_seq_tolerated, set_staging_during_commit_total_cap_for_tests,

@@ -8361,6 +8361,41 @@ impl<'mt> Snapshot<'mt> {
     /// Validate the additive metadata attached to one node SST and return its
     /// live physical row count. Empty `per_label_counts` is the legacy marker:
     /// it can still answer the global count, but never a label count.
+    /// 3.7 o-uniq: an upper bound, from manifest metadata alone (no I/O), on
+    /// the nodes labelled `label` this snapshot can hold: every node SST's
+    /// per-label count (its whole row count when it has none) plus every
+    /// buffered row. Versions of one node in several SSTs are each counted,
+    /// so this over-counts; it never under-counts.
+    pub fn label_rows_upper_bound(&self, label: &str) -> u64 {
+        let manifest = &self.manifest.manifest;
+        let label_id = manifest.label_dict.id(label).map(|id| id.get());
+        let mut total = u64::try_from(self.memtable.len()).unwrap_or(u64::MAX);
+        if let Some(overlay) = &self.overlay {
+            total = total.saturating_add(u64::try_from(overlay.len()).unwrap_or(u64::MAX));
+        }
+        for idx in self.manifest.index.node_descriptors() {
+            if !node_sst_can_contain_label(manifest, idx, label) {
+                continue;
+            }
+            let desc = &manifest.ssts[idx];
+            let rows = desc
+                .label_index
+                .as_ref()
+                .filter(|index| !index.per_label_counts.is_empty() && desc.scope.is_empty())
+                .and_then(|index| {
+                    let id = label_id?;
+                    index
+                        .per_label_counts
+                        .iter()
+                        .find(|(candidate, _)| *candidate == id)
+                        .map(|(_, count)| *count)
+                })
+                .unwrap_or(desc.row_count);
+            total = total.saturating_add(rows);
+        }
+        total
+    }
+
     fn validated_node_descriptor_live_count(&self, desc: &SstDescriptor) -> Option<u64> {
         let tombstones = match &desc.kind_specific {
             crate::manifest::KindSpecificStats::Nodes { tombstone_count } => *tombstone_count,

@@ -31,6 +31,69 @@ pub fn unique_point_seed_any_type_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE"))
 }
 
+/// 3.7 o-uniq: `NAMIDB_UNIQUE_STAGED_TRACKING` (default on). A unique map
+/// created for a point seed files the key of every staged node row of its
+/// label (one walk when it is created while rows are staged, then the
+/// staging chokepoints), so later seeds reconcile the staged overlay by one
+/// point read per committed candidate instead of walking every staged row,
+/// and the staged-size caps that sent a busy writer to a full label scan no
+/// longer apply. `0` restores the 3.6 walk and caps.
+pub fn unique_staged_tracking_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_UNIQUE_STAGED_TRACKING"))
+}
+
+/// 3.7 o-uniq: `NAMIDB_UNIQUE_SCAN_MAX_ROWS` (default 65,536). A unique
+/// check on a label that may hold more nodes than this (an upper bound from
+/// the manifest and the buffered rows) never populates its map with a full
+/// label scan while a point seed can answer it: the per-batch seed count cap
+/// does not apply there. Below it, a label scan still populates the complete
+/// map after `MAX_POINT_SEEDS_PER_BATCH` seeds, as in 3.6. `0` removes the
+/// limit (the 3.6 behaviour on every label).
+pub fn unique_scan_max_rows() -> u64 {
+    static ROWS: OnceLock<u64> = OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("NAMIDB_UNIQUE_SCAN_MAX_ROWS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(|rows| if rows == 0 { u64::MAX } else { rows })
+            .unwrap_or(65_536)
+    })
+}
+
+/// 3.7 o-uniq: `NAMIDB_UNIQUE_SCAN_PROJECTION` (default on). When a unique
+/// check must still populate its map with a label scan (no point seed can
+/// answer it), the scan reads only the constraint's properties and streams
+/// the label where the layout allows, keeping one key per node instead of
+/// every node's whole property map. `0` restores the 3.6 full scan.
+pub fn unique_scan_projection_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_UNIQUE_SCAN_PROJECTION"))
+}
+
+/// Tracking maps created.
+static TRACKING_MAPS: AtomicU64 = AtomicU64::new(0);
+/// Seeds that ran past a cap because the label is too large to scan.
+static LARGE_LABEL_SEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// Label scans that populated a unique map (every writer of the process).
+pub(super) static POPULATION_SCANS: AtomicU64 = AtomicU64::new(0);
+
+/// 3.7 o-uniq: label scans that populated a whole unique map because no
+/// point seed could answer a check.
+pub fn unique_population_scans() -> u64 {
+    POPULATION_SCANS.load(Ordering::Relaxed)
+}
+
+/// 3.7 o-uniq: `(tracking maps created, seeds past the batch cap on a large
+/// label)`.
+pub fn unique_staged_tracking_stats() -> (u64, u64) {
+    (
+        TRACKING_MAPS.load(Ordering::Relaxed),
+        LARGE_LABEL_SEEDS.load(Ordering::Relaxed),
+    )
+}
+
 /// Keys seeded through this path, and lookups that could not answer.
 static SEEDED_KEYS: AtomicU64 = AtomicU64::new(0);
 static DECLINED: AtomicU64 = AtomicU64::new(0);
@@ -95,6 +158,64 @@ fn tuple_variants(tuple: &[Value]) -> Option<Vec<Vec<Value>>> {
 }
 
 impl WriterSession {
+    /// 3.7 o-uniq: make sure `(label, names)` has a map that knows every
+    /// staged claimant (see [`unique_staged_tracking_enabled`]). Returns
+    /// `true` when it has one: a complete map, a tracking map that already
+    /// existed, or one created or upgraded here from one walk over the
+    /// staged node rows. `false` when tracking is off or the map holds
+    /// non-unique postings. A memory-pressure pass may still reset the index
+    /// afterwards; [`crate::unique_index::UniqueConstraintIndex::seed_tracked_keys`]
+    /// refuses the seed then.
+    pub(super) fn ensure_unique_staged_tracking(
+        &self,
+        label: &str,
+        names: &[String],
+    ) -> Result<bool> {
+        if !unique_staged_tracking_enabled() || label.is_empty() || names.is_empty() {
+            return Ok(false);
+        }
+        if self.unique_index.tracks_staged(label, names) == Some(true) {
+            return Ok(true);
+        }
+        let has_staged_nodes = self.staged_memtable.iter_nodes().next().is_some();
+        let mut claims: Vec<(NodeId, UniqueKey)> = Vec::new();
+        if has_staged_nodes {
+            if let Some(target) = self.label_dict.id(label).map(|id| id.get()) {
+                for (key, entry) in self.staged_memtable.iter_nodes() {
+                    self.staged_unique_overlay_rows_scanned
+                        .fetch_add(1, Ordering::Relaxed);
+                    let MemKey::Node { id } = key else {
+                        continue;
+                    };
+                    let MemOp::Upsert(payload) = &entry.op else {
+                        continue;
+                    };
+                    let record = NodeWriteRecord::decode(payload)?;
+                    if record.labels.binary_search(&target).is_err() {
+                        continue;
+                    }
+                    if let Some(claim) = encode_node_key(names, &record.properties) {
+                        claims.push((*id, claim));
+                    }
+                }
+            }
+        }
+        TRACKING_MAPS.fetch_add(1, Ordering::Relaxed);
+        Ok(self.unique_index.adopt_tracking(
+            label,
+            names,
+            claims,
+            has_staged_nodes || self.pending_has_node_mutations(),
+        ))
+    }
+
+    /// 3.7 o-uniq: whether `label` may hold more nodes than a unique check
+    /// should ever load with a label scan ([`unique_scan_max_rows`]).
+    pub(super) fn unique_label_too_large_to_scan(&self, label: &str) -> bool {
+        let limit = unique_scan_max_rows();
+        limit != u64::MAX && self.overlay_snapshot().label_rows_upper_bound(label) > limit
+    }
+
     /// Seed the writer's unique index with the exact holders of `tuples`
     /// (aligned with `names`, which are sorted, as the index keys them),
     /// including their strict numeric variants. Returns `true` when every
@@ -147,6 +268,9 @@ impl WriterSession {
             requested.extend(keys);
             probed.push(tuple);
         }
+        // 3.7 o-uniq: with a map that knows every staged claimant, the staged
+        // overlay costs one point read per committed candidate below.
+        let tracking = self.ensure_unique_staged_tracking(label, names)?;
         // Already known keys need nothing.
         requested.retain(|key| self.unique_index.probe(label, names, key, None).is_none());
         if requested.is_empty() {
@@ -216,7 +340,30 @@ impl WriterSession {
         // (deleted, relabelled or re-keyed) and may claim a key itself.
         let staged = self.pending_has_node_mutations();
         let mut holders: HashMap<UniqueKey, Vec<NodeId>> = HashMap::new();
-        if staged {
+        if staged && tracking {
+            // No staged row claims a key the tracking map does not know, so
+            // only the committed candidates need their staged version: a
+            // staged row shadows its committed version (deleted, relabelled
+            // or re-keyed) and keeps the key only if it still carries it.
+            let target = self.label_dict.id(label).map(|id| id.get());
+            for (id, key) in std::mem::take(&mut committed) {
+                let Some(entry) = self.staged_memtable.get(&MemKey::Node { id }) else {
+                    holders.entry(key).or_default().push(id);
+                    continue;
+                };
+                let MemOp::Upsert(payload) = &entry.op else {
+                    continue;
+                };
+                let (Some(target), record) = (target, NodeWriteRecord::decode(payload)?) else {
+                    continue;
+                };
+                if record.labels.binary_search(&target).is_ok()
+                    && encode_node_key(names, &record.properties).as_ref() == Some(&key)
+                {
+                    holders.entry(key).or_default().push(id);
+                }
+            }
+        } else if staged {
             let target = self.label_dict.id(label).map(|id| id.get());
             let mut staged_claims: Vec<(NodeId, UniqueKey)> = Vec::new();
             for (key, entry) in self.staged_memtable.iter_nodes() {
@@ -262,7 +409,17 @@ impl WriterSession {
             }
         }
         crate::deferred_counters::add(&SEEDED_KEYS, entries.len() as u64);
-        if staged {
+        if tracking {
+            // 3.7 o-uniq: these answers assume the map still knows every
+            // staged claimant; a reset since (a pass outside a unique
+            // check's guard, during a batch prime) refuses them.
+            if !self
+                .unique_index
+                .seed_tracked_keys(label, names, entries, staged)
+            {
+                return Ok(false);
+            }
+        } else if staged {
             self.unique_index.seed_staged_keys(label, names, entries);
         } else {
             self.unique_index.seed_committed_keys(label, names, entries);
@@ -338,13 +495,21 @@ impl WriterSession {
         {
             return Ok(false);
         }
+        // 3.7 o-uniq: a tracking map makes the staged overlay a point read
+        // per candidate, so the staged-size cap only guards the walk.
         if self.pending_has_node_mutations()
             && self.staged_memtable.len() > MAX_STAGED_KEYS_FOR_POINT_SEED
+            && !self.ensure_unique_staged_tracking(label, names)?
         {
             return Ok(false);
         }
         if self.point_seeds_taken() >= MAX_POINT_SEEDS_PER_BATCH {
-            return Ok(false);
+            // Past the cap a label scan populates the complete map, which is
+            // cheaper for a small label; a large one keeps seeding instead.
+            if !self.unique_label_too_large_to_scan(label) {
+                return Ok(false);
+            }
+            LARGE_LABEL_SEEDS.fetch_add(1, Ordering::Relaxed);
         }
         self.note_point_seed();
         let tuple: Vec<Value> = values.iter().map(|value| (*value).clone()).collect();
@@ -378,6 +543,7 @@ impl WriterSession {
                     .len()
                     .saturating_mul(MAX_STAGED_PER_TUPLE)
                     .max(MIN_STAGED_FOR_PRIME)
+            && !self.ensure_unique_staged_tracking(label, names)?
         {
             return Ok(0);
         }
