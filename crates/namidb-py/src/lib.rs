@@ -1608,9 +1608,7 @@ impl Client {
                             None => {
                                 let (labels, base) = match stored.remove(&id) {
                                     Some(n) => (
-                                        std::sync::Arc::unwrap_or_clone(n.labels)
-                                            .into_iter()
-                                            .collect(),
+                                        n.labels.iter().cloned().collect(),
                                         std::sync::Arc::unwrap_or_clone(n.properties),
                                     ),
                                     None => (Vec::new(), BTreeMap::new()),

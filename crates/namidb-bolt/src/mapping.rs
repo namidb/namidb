@@ -231,9 +231,7 @@ fn node_to_bolt_owned(n: NodeValue, mode: ElementIdMode) -> Value {
         .collect();
     Node {
         id: legacy_id,
-        labels: std::sync::Arc::unwrap_or_clone(n.labels)
-            .into_iter()
-            .collect(),
+        labels: n.labels.iter().cloned().collect(),
         properties,
         element_id: Some(element_id),
     }

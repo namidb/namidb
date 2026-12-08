@@ -882,11 +882,9 @@ impl DeltaInputs {
                             let NodeView {
                                 labels, properties, ..
                             } = view;
-                            NodeCountState::of(
-                                std::sync::Arc::unwrap_or_clone(labels),
-                                &tracked,
-                                |name| properties.get(name),
-                            )
+                            NodeCountState::of((*labels).clone(), &tracked, |name| {
+                                properties.get(name)
+                            })
                         });
                         (old, new)
                     })

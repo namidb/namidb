@@ -3553,7 +3553,9 @@ async fn apply_set(
                 // (keyed by id) so the row carries the full set.
                 let added_labels: Vec<String> = labels
                     .iter()
-                    .filter(|l| Arc::make_mut(&mut n.labels).insert((*l).clone()))
+                    .filter(|l| {
+                        namidb_storage::LabelSet::make_mut(&mut n.labels).insert((*l).clone())
+                    })
                     .cloned()
                     .collect();
                 let mut core_props = node_runtime_props_to_core(&n.properties)?;
@@ -3827,7 +3829,7 @@ async fn apply_remove(
                 // up with zero labels — Cypher permits unlabelled nodes.
                 let removed = labels
                     .iter()
-                    .filter(|l| Arc::make_mut(&mut n.labels).remove(*l))
+                    .filter(|l| namidb_storage::LabelSet::make_mut(&mut n.labels).remove(*l))
                     .count();
                 let record = NodeWriteRecord {
                     properties: node_runtime_props_to_core(&n.properties)?,

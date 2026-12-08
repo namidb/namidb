@@ -38,6 +38,7 @@ pub mod fresh_objects; // 3.6 r4-uniq
 pub mod ingest;
 pub mod janitor;
 pub mod label_members; // 3.7 q3-labels
+pub mod label_set; // 3.7 q5-shared
 pub mod load;
 pub mod local;
 pub mod manifest;

@@ -3485,7 +3485,7 @@ pub(crate) async fn execute_expand_projected_into(
     namidb_core::profile_scope!("walker::execute_expand");
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
-    let stub_labels: namidb_storage::LabelSet = Arc::new(target_labels.iter().cloned().collect());
+    let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
     let raw_max = length.as_ref().map(|l| l.max).unwrap_or(1);
@@ -4995,7 +4995,7 @@ async fn execute_expand_level_window(
 ) -> Result<Vec<Row>, ExecError> {
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
-    let stub_labels: namidb_storage::LabelSet = Arc::new(target_labels.iter().cloned().collect());
+    let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
     const NEIGHBOUR_MEMO_MAX_EDGES: usize = 1_000_000;
     let materialise_trail = path_binding.is_some();
     let type_index: HashMap<&str, u16> = edge_types
@@ -21271,7 +21271,7 @@ async fn execute_expand_factor(
 ) -> Result<FactorRowSet, ExecError> {
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
-    let stub_labels: namidb_storage::LabelSet = Arc::new(target_labels.iter().cloned().collect());
+    let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
     namidb_core::profile_scope!("walker::execute_expand_factor");
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);

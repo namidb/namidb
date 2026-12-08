@@ -675,11 +675,13 @@ fn snapshot_local_cache_max_bytes(name: &str) -> usize {
 /// [`Snapshot::indexed_node_ids_by_property_value_capped_where`].
 pub type IndexedNodeFilter<'a> = dyn Fn(&NodeView) -> bool + Send + Sync + 'a;
 
-/// A node's label set, shared by reference count: cloning a view, a cache
-/// hit or a query value built from a view copies a pointer, not the names.
-/// Read it like a `BTreeSet<String>` (it dereferences to one); change it
-/// with `Arc::make_mut`.
-pub type LabelSet = Arc<BTreeSet<String>>;
+/// A node's label set: a handle to a set interned process-wide (or, past
+/// the interner's bound, a reference-counted one), so cloning a view, a
+/// cache hit or a query value built from a view copies a pointer without
+/// touching a counter other threads share. Read it like a
+/// `BTreeSet<String>` (it dereferences to one); change it with
+/// [`LabelSet::make_mut`]. See [`crate::label_set`].
+pub use crate::label_set::LabelSet;
 
 /// A node view's properties, shared by reference count like [`LabelSet`].
 pub type NodeProperties = Arc<BTreeMap<String, Value>>;
@@ -16747,17 +16749,17 @@ fn shared_label_set(
     build: impl FnOnce() -> BTreeSet<String>,
 ) -> LabelSet {
     if !eligible || !shared_label_sets_enabled() {
-        return Arc::new(build());
+        return LabelSet::shared(build());
     }
     LAST_LABEL_SET.with(|last| {
         let mut last = last.borrow_mut();
         if let Some(set) = last.as_ref() {
             if matches(set) {
-                return Arc::clone(set);
+                return set.clone();
             }
         }
-        let set = Arc::new(build());
-        *last = Some(Arc::clone(&set));
+        let set = LabelSet::intern(build());
+        *last = Some(set.clone());
         set
     })
 }
@@ -16793,7 +16795,10 @@ mod shared_label_set_tests {
         let first = labels_from_ids(&[0], &a, "scope");
         let second = labels_from_ids(&[0], &a, "scope");
         assert_eq!(names(&first), ["Person"]);
-        assert!(Arc::ptr_eq(&first, &second), "the same names share one set");
+        assert!(
+            LabelSet::ptr_eq(&first, &second),
+            "the same names share one set"
+        );
         // Same ids, another dictionary: the names decide, never the ids.
         let b = dict(&["Forum", "Person"]);
         assert_eq!(names(&labels_from_ids(&[0], &b, "scope")), ["Forum"]);
@@ -16820,7 +16825,7 @@ mod shared_label_set_tests {
         let y = labels_from_ids(&ids, &w, "");
         assert_eq!(x.len(), 12);
         assert_eq!(x, y);
-        assert!(!Arc::ptr_eq(&x, &y));
+        assert!(!LabelSet::ptr_eq(&x, &y));
     }
 }
 
