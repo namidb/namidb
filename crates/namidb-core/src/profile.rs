@@ -77,10 +77,22 @@ fn profiler() -> &'static Mutex<Profiler> {
 
 /// Record one observation of `stage` lasting `ns` nanoseconds.
 /// Caller normally goes through [`ProfileGuard`] / [`profile_scope!`].
+///
+/// Returns at once, without touching the process-global table, unless
+/// `NAMIDB_PROFILE_DUMP=1` ([`enabled`], a cached atomic load) and
+/// recording is not paused. Before 3.7 a direct call (a cache-hit counter
+/// on the read path) took the global mutex even with profiling off, which
+/// serialised concurrent lookups on one lock.
+#[inline]
 pub fn record(stage: &'static str, ns: u128) {
-    if !recording() {
+    if !enabled() || !recording() {
         return;
     }
+    record_slow(stage, ns);
+}
+
+#[cold]
+fn record_slow(stage: &'static str, ns: u128) {
     let mut p = profiler().lock().unwrap();
     let entry = p.stages.entry(stage).or_default();
     entry.count = entry.count.saturating_add(1);
@@ -208,6 +220,26 @@ mod tests {
         assert_eq!(rows[1].2, 3000);
         reset();
         // Restore cache so other tests see real env-var state.
+        ENABLED_CACHE.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn nothing_is_recorded_while_disabled() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        ENABLED_CACHE.store(1, Ordering::Relaxed);
+        record("disabled", 1000);
+        drop(ProfileGuard::new("disabled_guard"));
+        assert!(dump().is_empty(), "recorded while disabled: {:?}", dump());
+        // Paused while enabled records nothing either; resumed records again.
+        ENABLED_CACHE.store(2, Ordering::Relaxed);
+        pause();
+        record("paused", 1000);
+        assert!(dump().is_empty(), "recorded while paused: {:?}", dump());
+        resume();
+        record("resumed", 1000);
+        assert_eq!(dump().len(), 1);
+        reset();
         ENABLED_CACHE.store(0, Ordering::Relaxed);
     }
 }
