@@ -15,14 +15,12 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
-## [3.7.0] - 2026-12-08
+## [3.7.0] - 2026-12-05
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take
 seconds instead of minutes, so sustained batch ingest no longer runs into the
 memtable bound and the engine holds less memory; restore points can be thinned
-(opt-in); manifest bodies are smaller; and opening an idle namespace no longer
-lists the write-ahead log its restore points keep, which took over ten seconds
-on large ones. Cypher answers that differed from
+(opt-in); and manifest bodies are smaller. Cypher answers that differed from
 openCypher (comparison chains, value semantics, pattern forms in expressions,
 unbounded `shortestPath`) are fixed, and graph reads do less work: in-memory
 adjacency is on by default and smaller, top-k and aggregates stream through
@@ -190,11 +188,7 @@ format 2). See **Upgrade and rollback**.
   them beyond that spread.
   `NAMIDB_NODE_KEY_COLUMNS=0` writes the 3.6 layout and
   `NAMIDB_KEY_COLUMN_READS=0` reads the pages;
-  `namidb_key_column_loads_total` counts the columns loaded,
-  `namidb_projected_read_cache_bytes` reports what the projected-read cache
-  holds (it sits outside `NAMIDB_CACHE_MAX_BYTES`), and
-  `namidb_projected_read_chunks_total{route=projected|fallback|rented}`
-  counts how projected reads were answered;
+  `namidb_key_column_loads_total` counts the columns loaded;
   `namidb migrate` rewrites a
   database into (or, with key columns off, out of) the new layout; see
   **Upgrade and rollback** and `docs/architecture/storage-format.md`.
@@ -771,10 +765,10 @@ format 2). See **Upgrade and rollback**.
     values. Every commit gives the namespace new statistics, and the first
     statement planned against them drops the plans built against the old
     ones, so a plan is never reused across a change of statistics, indexes
-    or constraints. Bounded to 1024 statements of up to 16 KiB, and to
-    2 MiB of statement text, per namespace and cache (the parse cache and
-    the plan cache), so distinct large statements cannot hold memory no
-    budget sees. `NAMIDB_STATEMENT_CACHE=off` plans every request as before.
+    or constraints. Bounded to 1024 statements of up to 16 KiB per
+    namespace, and to 2 MiB of statement text per cache, so many distinct
+    large statements cannot hold memory that no budget sees.
+    `NAMIDB_STATEMENT_CACHE=off` plans every request as before.
   - The memory admission of a read sampled the resident set from procfs on
     every statement. It now reuses a sample at most 2 ms old while the
     process is below the reclaim threshold (or has no memory ceiling); near
@@ -825,6 +819,44 @@ format 2). See **Upgrade and rollback**.
   before. The bytes, metadata and ETags are the same either way.
   `namidb_local_file_reads_total{path}` counts both;
   `NAMIDB_LOCAL_PAGE_CACHE_READS=0` sends every read to the I/O threads.
+- **The projected-read cache is visible in the metrics.**
+  `namidb_projected_read_cache_bytes` reports what it holds and
+  `namidb_projected_read_chunks_total{route}` counts chunks answered by the
+  projected route, by the fallback to whole records, and by rented pages.
+  Its per-SST demand counts start over after 4096 SSTs, so SSTs compacted
+  away are not remembered for the life of the process.
+- **Less bookkeeping per row.** The working-memory accounting estimated
+  every row several times: the operator's growth meter sized each row as it
+  pushed it, the operator boundary walked the finished rows again (every
+  node's labels and properties included), and a variable-length expansion
+  sized the rows of each window twice. On the multi-hop reads that carry
+  several nodes per row that was 15 to 20% of the CPU. Now:
+  - The expansions (single hop and level by level), the projections and the
+    streamed aggregates hand the count their meter made to the operator
+    boundary, which charges it instead of estimating the rows again; an
+    expansion window keeps the count it made of each row as it built it;
+    a projection that consumes its input sizes that input a stride at a
+    time, so a node shared by many rows is sized once per stride.
+  - A streamed pipeline projects each row in place, without a copy of the
+    row, a one-row vector and a meter per row.
+  - A streamed aggregate finds the group of each row without allocating
+    its fingerprint and key values again; only a new group builds them.
+
+  Every estimate, check and refusal is the same number at the same point:
+  the query memory limit and the row cap refuse exactly what they refused
+  (checked at one byte under and at the peak of each statement of a test
+  set, with the accounting on and off), and debug builds assert at every
+  boundary that the count handed over equals the estimate it replaces.
+  Answers are unchanged (the previous build, this one and another graph
+  database on 2,000 generated queries with writes, and the social-network
+  read set at two sizes). On that read set, with one connection and the
+  server on four cores, friend recommendations take 11 to 12% less time,
+  the experts among friends of friends 9 to 14% less, friends' employers
+  in a country 6 to 17% less and recent likes of a person's messages 10 to
+  12% less, and single-hop aggregates over some 3 million messages 3 to 7%
+  less; the other reads are unchanged, and 16 connections running the
+  whole read set on the larger graph completed about 10% more statements
+  per second. `NAMIDB_METER_CARRY=0` estimates every row again as before.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -985,57 +1017,6 @@ under **Known differences**.
   the rows are the same. The values must be literals, parameters, variables,
   property reads, `id()`, `elementId()`, `startNode()` or `endNode()`.
 
-- **A cold open no longer lists the retained WAL.** A writer claim picks its
-  next WAL segment above every segment in the bucket. When the claimed
-  manifest referenced none (a flushed namespace, the usual state of one that
-  was idle) and neither did its six previous versions (each wake of an idle
-  namespace adds a claim version, and maintenance commits add more), the
-  claim listed the whole `wal/` family, which the restore point window keeps
-  for days: one LIST page per thousand segments, over ten seconds on a
-  namespace with a few hundred thousand of them, although nothing needed
-  replay, and writes (and reads that wait for the claim) waited behind it.
-  Segment keys are fixed-width hex, so key order is seq order: the claim
-  now finds the highest segment with a few rounds of concurrent one-page
-  LISTs that start after a seq (`start-after` on S3 and GCS), narrowing
-  until one reaches the end of the listing. The cost grows with
-  the logarithm of the seq instead of with the number of segments, and the
-  answer is the one a full listing gives, so the next seq, recovery (which
-  replays exactly the segments the manifest references, as before), orphan
-  segments, retried creates and a fenced writer's collisions behave as
-  before. A store that ignores the offset is detected and listed in full;
-  Azure, local file and HTTP stores and S3 Express directory buckets, whose
-  offset listing reads from the start, keep the full listing. A commit whose
-  segment create collides with an orphan lists only above the collided seq.
-  The open log gains
-  `wal_list_route` (`floor`, `seek`, `seek_fallback`, `history`, `full`)
-  and `wal_list_probes`. `NAMIDB_WAL_TAIL_SEEK=off` restores the 3.6 claim
-  (older manifest versions, then the whole family).
-- **A lagging advisory costs one round trip, not one per version.** The
-  first load of an open reads the pointer after the advisory `current.json`
-  instead of only probing it, and probes the one after it alongside; an
-  advisory one version behind (a claim or flush whose advisory PUT was still
-  owed when the process stopped) resolves in three round trips instead of
-  five, and a longer lag probes sixteen pointers per round trip instead of
-  one. An evicted namespace sends the advisory PUT it still owes.
-  `NAMIDB_POINTER_RESOLVE_LOOKAHEAD=0` restores the 3.6 walk.
-
-  Measured on a local S3-compatible store behind 25 ms of added latency per
-  request, opening (deferred claim) a flushed namespace whose last eight
-  versions are idle claims, with its advisory one version behind, three
-  opens per size, before (both settings off, the 3.7.0 open path) and
-  after, medians:
-
-  | Retained segments | Open before | Open after | WAL listing before | WAL listing after | LIST requests before / after |
-  |---|---|---|---|---|---|
-  | 20,000 | 2.49 s | 0.53 s | 2.15 s | 0.28 s | 21 / 31 |
-  | 100,000 | 10.05 s | 1.40 s | 9.72 s | 1.09 s | 101 / 63 |
-  | 300,000 | 29.54 s | 0.78 s | 29.13 s | 0.54 s | 301 / 63 |
-
-  Reads were served after 0.20 to 0.27 s before and 0.14 to 0.22 s after
-  (the pointer resolve went from 135 to 171 ms to 72 to 135 ms); the claim
-  is the same two PUTs. Every open replayed nothing and picked the seq a
-  full listing picks.
-
 ### Known differences
 
 - `toString()` of a list is not supported.
@@ -1138,9 +1119,7 @@ under **Known differences**.
 - **Rolling back to 3.6.x** (after the key columns are rewritten away, see
   above) loses only what 3.7.0 adds: projected reads and key columns are
   gone, flushes build serially again and start only at
-  `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest bodies grow again as 3.6 writes them,
-  a cold open of a flushed namespace lists its retained WAL again, and
-  thinning stops (marks already
+  `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest bodies grow again as 3.6 writes them, and thinning stops (marks already
   written are ignored; accelerators already thinned stay absent from old
   restore points, whose copies answer the same and log one
   `edge point accelerator unavailable` warning per missing edge point index
@@ -1182,8 +1161,6 @@ under **Known differences**.
   | `NAMIDB_STATEMENT_CACHE` | on | Parse and plan reuse per namespace; `off` plans every request. |
   | `NAMIDB_MEMORY_SAMPLE_REUSE_MS` | `2` | Age of a resident-set sample a read admission may reuse; `0` samples every time. |
   | `NAMIDB_POINT_READ_SLOTS` | one per CPU, at least 4 | Point-read lane; `0` turns it off. |
-  | `NAMIDB_WAL_TAIL_SEEK` | `auto` | A claim over a manifest that references no WAL segment finds the highest one with one-page probes; `auto` on every store but Azure, local file and HTTP stores and S3 Express directory buckets, `on` on every store, `off` restores the 3.6 claim (older manifest versions, then the whole `wal/` family). |
-  | `NAMIDB_POINTER_RESOLVE_LOOKAHEAD` | on | The first load of an open reads the pointer after the advisory and probes the one after it; `0` restores the 3.6 forward walk. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
