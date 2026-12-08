@@ -2009,6 +2009,21 @@ pub(crate) async fn apply_rows_keep(
         )
         .await;
     }
+    // 3.7 (`exec::id_chain`): an OPTIONAL chain read above by identity
+    // only is walked by id.
+    let rows = match optional {
+        Some(pad) if cap.is_none() => {
+            match crate::exec::id_chain::optional_apply(
+                rows, subplan, pad, snapshot, params, routing, keep,
+            )
+            .await?
+            {
+                Ok(out) => return Ok(out),
+                Err(rows) => rows,
+            }
+        }
+        _ => rows,
+    };
     // 3.7: a chain of hops answers many rows as one hash join.
     if cap.is_none() && rows.len() > 1 && crate::exec::apply_join::enabled() {
         if let Some(shape) = crate::exec::apply_join::shape(subplan) {
@@ -2520,6 +2535,9 @@ async fn semi_apply_batched(
 ) -> Result<Vec<Row>, ExecError> {
     use crate::exec::subquery_memo::{key_for, lookup, store, MemoKind, Memoised};
     let bindings = semi_batch_bindings(subplan);
+    // 3.7 (`exec::id_chain`): a chain that ends on its bound node is
+    // answered by id, without rows.
+    let id_chain = crate::exec::id_chain::into_chain(subplan);
     let mut matched = vec![false; rows.len()];
     let mark = crate::exec::memory::frame_base();
     let mut start = 0usize;
@@ -2554,6 +2572,26 @@ async fn semi_apply_batched(
         if groups.is_empty() {
             start = end;
             continue;
+        }
+        if let Some(chain) = &id_chain {
+            let outer: Vec<&Row> = groups
+                .iter()
+                .map(|(_, _, members)| &rows[members[0]])
+                .collect();
+            if let Some(answers) = chain.exists(snapshot, &outer).await? {
+                let answered: usize = groups.iter().map(|(_, _, members)| members.len()).sum();
+                crate::exec::subquery_memo::record_batched(answered);
+                for ((key, _, members), answer) in groups.into_iter().zip(answers) {
+                    for index in members {
+                        matched[index] = answer;
+                    }
+                    if let Some(key) = key {
+                        store(snapshot, key, Memoised::Exists(answer));
+                    }
+                }
+                start = end;
+                continue;
+            }
         }
         let batch: Vec<Row> = groups
             .iter()

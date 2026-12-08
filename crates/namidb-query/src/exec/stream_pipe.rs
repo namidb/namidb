@@ -311,6 +311,120 @@ fn project_borrowed(
     Ok(out)
 }
 
+/// 3.7 (`exec::id_chain`): the stages from `at` are two or more hops up to
+/// the outermost Expand, Filters, then a projection that discards the
+/// input and reads nothing the hops bind. Every row one input row yields
+/// then projects to the same row, so the hops are walked by id and that
+/// row is handed on once per path whose Filters hold. `false` when the
+/// shape or the walk declines (nothing was handed on).
+#[allow(clippy::too_many_arguments)]
+async fn id_chain_tail(
+    pipe: &Pipe<'_>,
+    at: usize,
+    rows: &[Row],
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    last: LastBinding<'_>,
+    sink: &mut ExpandSinkRef<'_>,
+) -> Result<bool, ExecError> {
+    use crate::exec::id_chain::{self, ChainHop, EndBinding};
+    use crate::exec::subquery_memo::volatile_expression;
+    if !id_chain::enabled() || last.cut.is_some() || rows.is_empty() {
+        return Ok(false);
+    }
+    let mut hops: Vec<ChainHop<'_>> = Vec::new();
+    for stage in &pipe.stages[at..=pipe.last_expand] {
+        let Stage::Expand(expand) = stage else {
+            return Ok(false);
+        };
+        if expand.optional || expand.back_reference {
+            return Ok(false);
+        }
+        hops.push(ChainHop {
+            source: expand.source,
+            edge_type: expand.edge_type,
+            direction: expand.direction,
+            rel_alias: expand.rel_alias,
+            target_alias: expand.target_alias,
+            target_labels: expand.target_labels,
+            unique_rels: expand.unique_rels,
+        });
+    }
+    if hops.len() < 2 || !id_chain::chain_ok(&hops) {
+        return Ok(false);
+    }
+    let mut filters: Vec<&Expression> = Vec::new();
+    let mut next = pipe.last_expand + 1;
+    while let Some(Stage::Filter(predicate)) = pipe.stages.get(next) {
+        filters.push(predicate);
+        next += 1;
+    }
+    let Some(Stage::Project {
+        items,
+        discard: true,
+    }) = pipe.stages.get(next)
+    else {
+        return Ok(false);
+    };
+    let end_alias = hops[hops.len() - 1].target_alias;
+    let bound = id_chain::chain_bound(&hops);
+    let mut not_end = bound.clone();
+    not_end.remove(end_alias);
+    let end_only: BTreeSet<&str> = [end_alias].into_iter().collect();
+    if filters
+        .iter()
+        .any(|f| !id_chain::reads_none_of(f, &not_end) || volatile_expression(f))
+        || items.iter().any(|item| {
+            !id_chain::reads_none_of(&item.expression, &bound)
+                || volatile_expression(&item.expression)
+        })
+    {
+        return Ok(false);
+    }
+    let after = &pipe.stages[next..];
+    for stage in &after[1..] {
+        let volatile = match stage {
+            Stage::Filter(predicate) => volatile_expression(predicate),
+            Stage::Project { items, .. } => items
+                .iter()
+                .any(|item| volatile_expression(&item.expression)),
+            Stage::Expand(_) => true,
+        };
+        if volatile {
+            return Ok(false);
+        }
+    }
+    let end = if filters
+        .iter()
+        .all(|f| id_chain::reads_none_of(f, &end_only))
+    {
+        EndBinding::Unread
+    } else if last.skip_materialize {
+        EndBinding::Stub
+    } else {
+        EndBinding::Projected(last.projection)
+    };
+    let mut probe = crate::exec::limits::DeadlineProbe::new();
+    id_chain::count_paths(
+        snapshot,
+        &hops,
+        rows,
+        &filters,
+        end,
+        params,
+        |row, _, paths| {
+            if let Some(out) = apply_row_stages_ref(after, row, params)? {
+                for _ in 0..paths {
+                    probe.tick()?;
+                    sink(&out)?;
+                }
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
 /// Run the stages from `at` over `rows`, handing every final row to `sink`
 /// in the plain path's order.
 #[allow(clippy::too_many_arguments)]
@@ -348,6 +462,11 @@ fn run_stages<'a>(
             for row in &rows {
                 sink(row)?;
             }
+            return Ok(());
+        }
+        // 3.7 (`exec::id_chain`): a chain whose rows leave as constants is
+        // counted by id.
+        if id_chain_tail(pipe, at, &rows, snapshot, params, last, &mut *sink).await? {
             return Ok(());
         }
         let Stage::Expand(expand) = &pipe.stages[at] else {

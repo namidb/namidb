@@ -111,6 +111,23 @@ pub(crate) struct StatementMemo {
     entries: Mutex<HashMap<(usize, MemoKind, u64), Vec<(Vec<Option<RuntimeValue>>, Memoised)>>>,
     bytes: AtomicUsize,
     ends: Mutex<HashMap<EndKey, BoundEnd>>,
+    /// 3.7 (`exec::id_chain`): per chain signature hash and start node, the
+    /// signature and the start's walk.
+    #[allow(clippy::type_complexity)]
+    chains: Mutex<HashMap<(u64, NodeId), (Arc<str>, Arc<super::id_chain::Walked>)>>,
+    /// 3.7 (`exec::id_chain`): what the statement proved about single
+    /// nodes, per interned question (a label set, an endpoint projection):
+    /// `Proof::Member` answers, `Proof::Value` bindings (`None`: the node
+    /// does not qualify).
+    proofs: Mutex<NodeProofs>,
+}
+
+/// Per-node answers the id-only chains share within a statement.
+#[derive(Default)]
+struct NodeProofs {
+    questions: Vec<Arc<str>>,
+    members: HashMap<(u32, NodeId), bool>,
+    values: HashMap<(u32, NodeId), Option<RuntimeValue>>,
 }
 
 tokio::task_local! {
@@ -201,6 +218,8 @@ pub(crate) async fn scope<F: std::future::Future>(snapshot: &Snapshot<'_>, fut: 
         entries: Mutex::new(HashMap::new()),
         bytes: AtomicUsize::new(0),
         ends: Mutex::new(HashMap::new()),
+        chains: Mutex::new(HashMap::new()),
+        proofs: Mutex::new(NodeProofs::default()),
     });
     MEMO.scope(memo, fut).await
 }
@@ -460,6 +479,154 @@ fn mentions_volatile(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// Whether `expr` may call a function whose value changes between calls
+/// (see [`mentions_volatile`]).
+pub(crate) fn volatile_expression(expr: &crate::parser::Expression) -> bool {
+    mentions_volatile(&format!("{expr:?}"))
+}
+
+// ─── id-only chain walks (3.7, `exec::id_chain`) ────────────────────────
+
+fn signature_hash(signature: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    signature.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The statement's walk of the chain `signature` from `start`, if kept.
+pub(crate) fn chain_lookup(
+    snapshot: &Snapshot<'_>,
+    signature: &Arc<str>,
+    start: NodeId,
+) -> Option<Arc<super::id_chain::Walked>> {
+    if !switches().0 {
+        return None;
+    }
+    let memo = current(snapshot)?;
+    let chains = memo.chains.lock().ok()?;
+    let (kept, walked) = chains.get(&(signature_hash(signature), start))?;
+    (**kept == **signature).then(|| Arc::clone(walked))
+}
+
+/// Keep the walk of the chain `signature` from `start` while the memo has
+/// room.
+pub(crate) fn chain_store(
+    snapshot: &Snapshot<'_>,
+    signature: &Arc<str>,
+    start: NodeId,
+    walked: Arc<super::id_chain::Walked>,
+) {
+    if !switches().0 {
+        return;
+    }
+    let Some(memo) = current(snapshot) else {
+        return;
+    };
+    if !memo.admit(walked.bytes().saturating_add(signature.len())) {
+        return;
+    }
+    if let Ok(mut chains) = memo.chains.lock() {
+        chains
+            .entry((signature_hash(signature), start))
+            .or_insert_with(|| (Arc::clone(signature), walked));
+    };
+}
+
+fn question_id(proofs: &mut NodeProofs, question: &str) -> u32 {
+    if let Some(at) = proofs.questions.iter().position(|q| &**q == question) {
+        return at as u32;
+    }
+    proofs.questions.push(question.into());
+    (proofs.questions.len() - 1) as u32
+}
+
+/// The statement's earlier answers to `question` (label membership) for
+/// `ids`, `None` per id it has none for; `None` without a memo.
+pub(crate) fn members_lookup(
+    snapshot: &Snapshot<'_>,
+    question: &str,
+    ids: &[NodeId],
+) -> Option<Vec<Option<bool>>> {
+    if !switches().0 {
+        return None;
+    }
+    let memo = current(snapshot)?;
+    let mut proofs = memo.proofs.lock().ok()?;
+    let q = question_id(&mut proofs, question);
+    Some(
+        ids.iter()
+            .map(|id| proofs.members.get(&(q, *id)).copied())
+            .collect(),
+    )
+}
+
+/// Keep label-membership answers to `question` while the memo has room.
+pub(crate) fn members_store(snapshot: &Snapshot<'_>, question: &str, answers: &[(NodeId, bool)]) {
+    if !switches().0 || answers.is_empty() {
+        return;
+    }
+    let Some(memo) = current(snapshot) else {
+        return;
+    };
+    if !memo.admit(answers.len().saturating_mul(48)) {
+        return;
+    }
+    if let Ok(mut proofs) = memo.proofs.lock() {
+        let q = question_id(&mut proofs, question);
+        for (id, member) in answers {
+            proofs.members.insert((q, *id), *member);
+        }
+    };
+}
+
+/// The statement's earlier endpoint bindings for `question` (labels and
+/// projection) of `ids`: per id `None` when unknown, `Some(None)` when the
+/// node does not qualify. `None` without a memo.
+pub(crate) fn values_lookup(
+    snapshot: &Snapshot<'_>,
+    question: &str,
+    ids: &[NodeId],
+) -> Option<Vec<Option<Option<RuntimeValue>>>> {
+    if !switches().0 {
+        return None;
+    }
+    let memo = current(snapshot)?;
+    let mut proofs = memo.proofs.lock().ok()?;
+    let q = question_id(&mut proofs, question);
+    Some(
+        ids.iter()
+            .map(|id| proofs.values.get(&(q, *id)).cloned())
+            .collect(),
+    )
+}
+
+/// Keep endpoint bindings for `question` while the memo has room.
+pub(crate) fn values_store(
+    snapshot: &Snapshot<'_>,
+    question: &str,
+    values: Vec<(NodeId, Option<RuntimeValue>)>,
+) {
+    if !switches().0 || values.is_empty() {
+        return;
+    }
+    let Some(memo) = current(snapshot) else {
+        return;
+    };
+    let bytes: usize = values
+        .iter()
+        .map(|(_, v)| 64 + v.as_ref().map_or(0, super::memory::estimate_value_bytes))
+        .sum();
+    if !memo.admit(bytes) {
+        return;
+    }
+    if let Ok(mut proofs) = memo.proofs.lock() {
+        let q = question_id(&mut proofs, question);
+        for (id, value) in values {
+            proofs.values.insert((q, id), value);
+        }
+    };
 }
 
 // ─── bound-end edge probes ─────────────────────────────────────────────
