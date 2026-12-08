@@ -378,6 +378,51 @@ format 2). See **Upgrade and rollback**.
   first pass on, and the short reads were unchanged. One background build
   runs at a time, so a fresh process does not decode several relationship
   types at once.
+- **Label proofs from memory, and small labels scanned by their own rows.**
+  Proving that expansion endpoints carry the target label (or exist at all)
+  walked each node SST's paged label sidecar for every batch of endpoints:
+  header and footer validation, then root-to-leaf paths whose pages came
+  through the range cache and were checksummed each time. On interactive
+  reads that was a third of a weighted path search and a sixth of a
+  friend-of-friend tag count. Each label of each node SST is now decoded once
+  into a sorted id array held in memory, and a proof is a binary search.
+  Nothing on disk changes: an array is a pure function of its immutable
+  sidecar, loaded with the paged path's checks and the manifest's exact
+  per-label count (any failure keeps the paged path), so a commit that does
+  not replace the SST keeps it, and the memtable and newer SSTs are resolved
+  first exactly as before. A label of at most 16,384 ids in an SST is loaded
+  by the read that needs it, a larger one in the background while the paged
+  path answers. The arrays get an eighth of the graph-topology (adjacency)
+  share of `NAMIDB_CACHE_MAX_BYTES`, taken out of the adjacency cache's
+  ceiling so the total is unchanged, and the memory guard's reclaim releases
+  them. `NAMIDB_LABEL_MEMBERS=0` keeps every proof on the sidecar pages (and
+  so does `NAMIDB_ADJACENCY=0`). Separately, a projected scan of a label
+  (`MATCH (c:Country) RETURN c.name`, `MATCH (t:Tag {name: $x})`) read the
+  structural columns of every row of every node SST to find the label's
+  rows: about 27 ms for a 111-node label among 0.33 million nodes. When the
+  compacted label's postings are at most a sixteenth of its SSTs' rows, its
+  ids now come from the postings and its rows are read by id with only the
+  projected and filtered properties; predicates are evaluated on those rows,
+  and rows come back in the same order. The same holds for a limited scan and
+  for a label of at most 16,384 ids visited by a streamed top-k. Any posting
+  whose row is missing or lacks the label sends the scan back to the
+  structural pass. `NAMIDB_LABEL_SCAN_POSTINGS=0` keeps the structural pass.
+  Answers are unchanged (a differential of both routes against the paged
+  sidecar and the whole node read over random graphs with relabels, deletes,
+  overlapping SSTs and unflushed writes, and byte-identical answers on an
+  interactive read workload). On a generated social graph of 0.33 million
+  nodes (one connection, 4 CPUs, alternated with the previous build) a
+  weighted path search went from 199 to 134 ms, a tag-class reply count from
+  225 to 172 ms, a friend-of-friend tag count from 342 to 272 ms and a
+  birthday-window recommendation from 61 to 54 ms; on 3.2 million nodes from
+  1.95 to 1.16 s, 613 to 329 ms, 3.42 to 2.47 s and 494 to 382 ms. Projected
+  scans of small labels (countries, tag classes, a city top-3, organisations
+  by name) went from 27 to 42 ms to 0.6 to 11 ms on the smaller graph and from
+  230 to 260 ms to 0.4 to 10 ms on the larger one, where a tag by name and
+  persons by first name went from 267 and 247 ms to 53 and 12 ms. New metrics:
+  `namidb_label_member_probes_total`, `namidb_label_member_ids_total`,
+  `namidb_label_member_loads_total{mode}`, `namidb_label_member_evictions_total`,
+  `namidb_label_member_resident_bytes`, `namidb_label_scan_postings_total`.
 - **Expansions read many nodes' relationships in one batched edge read.**
   Where no in-memory adjacency serves a type (a type whose CSR does not fit
   its budget, expansions that read relationship properties, and the first
