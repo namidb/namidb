@@ -363,9 +363,9 @@ format 2). See **Upgrade and rollback**.
   single-hop endpoints whose binding is projected (not to path bindings,
   variable-length hops or back-references), the paged single hop's keys and
   page, and the survivors of a streamed top-k. The structures share one
-  process-wide cache, `NAMIDB_PROJECTED_READ_CACHE_MIB` (default a quarter of
-  `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, in addition to it; `0` turns the
-  cache and the route off), which the memory guard's reclaim releases with
+  process-wide cache, `NAMIDB_PROJECTED_READ_CACHE_MIB` (a share inside
+  `NAMIDB_CACHE_MAX_BYTES`, see below; `0` turns the cache and the route
+  off), which the memory guard's reclaim releases with
   the other shared caches. `NAMIDB_PROJECTED_NODE_READS=0` restores the
   whole reads. An SST's index is built only once reads have asked it for a
   sixteenth of its rows, so a few small reads on a cold reader never pay for
@@ -378,6 +378,55 @@ format 2). See **Upgrade and rollback**.
   23.0 s, 19.2 s, 5.09 s, 577 ms and 314 ms to 3.43 s, 5.83 s, 4.47 s,
   232 ms and 65 ms, and 16 connections over the whole mix from 0.57
   statements/s with 13 timeouts to 4.52 with none.
+- **Endpoint filters run on the decoded property pages, and the projected
+  route reaches variable-length hops.** A filter right after an expansion
+  that reads only the endpoint's own properties and parameters
+  (`MATCH (a)<-[:R]-(m) WHERE $lo <= m.date < $hi`) used to be evaluated on
+  rows: every endpoint was read, given a view, a node value and a row, and
+  most of them were then dropped. The filter is now also evaluated by the
+  projected read itself, on the decoded pages of the properties it reads,
+  and only the endpoints it passes get a view; the pages of the other kept
+  properties are read only where some endpoint passed. The Filter stays in
+  the plan and runs again on what passes, so only whole predicates of the
+  leading Filters are pushed, they may read nothing of the row but
+  `alias.key` values, parameters and literals, no subquery, pattern or
+  argument-less or non-deterministic function, and a predicate that raises
+  an error keeps the endpoint (the Filter raises it as before). It applies
+  to streamed expansions (inner hops and the last hop of a streamed top-k or
+  aggregate) and to the fused single-hop aggregate, never to an OPTIONAL hop.
+  A streamed top-k whose sort keys read only the endpoint's properties also
+  hands the read its running cut: once the heap is full, an endpoint whose
+  keys do not sort strictly before the heap's worst row is dropped on the
+  pages too. `NAMIDB_ENDPOINT_PREFILTER=0` turns both off. The levels of a
+  variable-length expansion without a path binding now read their endpoints
+  through the projected route too (every existing endpoint is returned,
+  whatever its labels, and no filter is pushed there);
+  `NAMIDB_PROJECTED_VAR_LENGTH=0` reads them whole as before. On a
+  generated social graph (LDBC SNB interactive reads, scale factors 0.1 and
+  1, one connection, old and new binaries alternated on the same cores) the
+  medians of IC3 went from 461 ms to 194 ms and from 4.47 s to 2.01 s, and
+  of IC9 from 364 ms to 321 ms and from 3.35 s to 2.11 s, with the same
+  answers; IC5 and IC6 stayed within noise. With 16 connections on a shared
+  machine the whole mix went from 12.9 to 23.6 statements/s and from 3.6 to
+  4.4.
+- **Small reads no longer wait for a structural index.** An SST's
+  structural index for the projected reads is built once the reads that
+  needed it asked for a sixteenth of its rows in total. When many small
+  reads (point reads, anchored hops) reached that together, the one that
+  completed it waited for a structural scan of the whole SST inside an
+  ordinary short statement. It now reads its records whole and the index is
+  built in the background; a read that alone asks for a sixteenth of the
+  rows still builds it inline. A cold point read after a start costs the
+  same object-store requests with the projected reads on as off (2 requests
+  in 2 waves in the test that counts them).
+  `NAMIDB_PROJECTED_BACKGROUND_INDEX=0` builds inline as before.
+- **The projected-read cache is inside `NAMIDB_CACHE_MAX_BYTES`.** Its
+  budget was a quarter of the maximum (at most 1 GiB) in addition to it. It
+  is now reserved inside the maximum before the other tiers are fitted, an
+  eighth of it by default (at most 1 GiB; `NAMIDB_PROJECTED_READ_CACHE_MIB`
+  sets it, clamped to the maximum, `0` turns it and the projected route
+  off), it is counted in the shared cache usage, and the memory guard's
+  reclaim still releases it.
 - **In-memory adjacency is on by default.** The CSR adjacency cache
   (`NAMIDB_ADJACENCY`) was opt-in because it was keyed by the manifest
   version: every commit, a WAL group commit included, made it rebuild the
