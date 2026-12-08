@@ -1846,9 +1846,9 @@ under **Known differences**.
   so throughput fell and memory rose as the buffer grew. A build now starts
   from the last map of the same label and property and applies only the
   rows that differ (the two states share every subtree no commit touched).
-  The last map is kept per label and property and dropped at the next flush
-  or memory-pressure pass. `NAMIDB_CLAIMANT_CATCH_UP=0` restores the full
-  build.
+  The last map is kept per label and property and dropped at the next flush,
+  and at a memory-pressure pass unless that pass keeps the maps (see below).
+  `NAMIDB_CLAIMANT_CATCH_UP=0` restores the full build.
 - **A herd of concurrent-write forks after the population-scan memo
   expired.** When a fork needs an index population scan over a label, the
   statements over that label go to the writer for a while (the memo,
@@ -1941,8 +1941,9 @@ under **Known differences**.
   properties and keeps only their values, charged to the statement's memory
   budget while it runs, so a label too large for that budget stops the
   statement with a memory error instead of the process. A memory-pressure pass
-  that clears the unique index while a check is seeding now waits for that
-  check (a few point reads) instead of sending it to the label scan, and keeps
+  that clears the unique index while a check is seeding is now deferred until
+  that check ends (a few point reads) instead of sending it to the label scan
+  (the pass itself does not wait), and keeps
   the maps a label scan loaded, up to `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES`
   (an eighth of the cache limit by default), so the next check does not scan
   the label again. Uniqueness is as strict as before.
@@ -1968,9 +1969,10 @@ under **Known differences**.
   write-lookup map.** The pass dropped the maps of buffered values that unique
   and equality checks read, although it changes no row, so every statement
   running at the time rebuilt one from every buffered row at once, an
-  allocation burst at the moment memory was shortest. The pass now keeps them
-  while they total at most `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` (an
-  eighth of the cache limit by default); `0` drops them, as before. New
+  allocation burst at the moment memory was shortest. The pass now keeps them,
+  and the last maps a build catches up from, while they total at most
+  `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` (an eighth of the cache limit
+  by default); `0` drops them, as before. New
   counter `namidb_claimant_maps_kept_under_pressure_total` on `/v0/metrics`.
 
 ### Known differences
