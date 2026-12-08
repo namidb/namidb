@@ -45,6 +45,10 @@ pub const LABEL_MEMBER_SHARE_DIVISOR: usize = 8;
 /// Share of the range-page tier lent to decoded paged-index pages (3.7).
 pub const INDEX_PAGE_SHARE_DIVISOR: usize = 16;
 
+/// Share of the range-page tier lent to decoded full-text posting and
+/// dictionary blocks (3.7).
+pub const TEXT_BLOCK_SHARE_DIVISOR: usize = 8;
+
 const CACHE_TIER_COUNT: usize = 12;
 
 /// Effective capacities after applying the process-wide maximum.
@@ -334,7 +338,21 @@ impl CacheCapacities {
     /// resident memory tier, so enabling NVMe never adds an unaccounted fixed
     /// buffer on top of `NAMIDB_CACHE_MAX_BYTES`.
     pub fn range_page_capacity_bytes(&self) -> usize {
-        self.range_page_bytes - self.index_page_capacity_bytes()
+        self.range_page_bytes - self.index_page_capacity_bytes() - self.text_block_capacity_bytes()
+    }
+
+    /// Ceiling of the decoded full-text block cache (3.7, see
+    /// `sst::text::v4` `v4_block_cache.rs`): `1 / TEXT_BLOCK_SHARE_DIVISOR`
+    /// of the range-page tier, taken out of it, so the sum of every tier is
+    /// unchanged. The blocks it keeps are decoded copies of pages that tier
+    /// would otherwise hold. `0` without the `text-index` feature or when
+    /// `NAMIDB_TEXT_BLOCK_CACHE=0`.
+    pub fn text_block_capacity_bytes(&self) -> usize {
+        #[cfg(feature = "text-index")]
+        if crate::sst::text::v4::text_block_cache_env_enabled() {
+            return self.range_page_bytes / TEXT_BLOCK_SHARE_DIVISOR;
+        }
+        0
     }
 
     /// Ceiling of the decoded paged-index page cache (3.7, see
@@ -631,6 +649,7 @@ pub fn shared_cache_capacities() -> CacheCapacities {
             cache_path_registry_bytes = capacities.path_registry_capacity_bytes(),
             range_page_cache_bytes = capacities.range_page_capacity_bytes(),
             index_page_cache_bytes = capacities.index_page_capacity_bytes(),
+            text_block_cache_bytes = capacities.text_block_capacity_bytes(),
             node_cache_bytes = capacities.node_view_capacity_bytes(),
             adjacency_cache_bytes = capacities.adjacency_capacity_bytes(),
             label_member_cache_bytes = capacities.label_member_capacity_bytes(),
@@ -677,6 +696,19 @@ pub fn shared_cache_usage_bytes() -> usize {
         .saturating_add(range_pages)
         .saturating_add(crate::read::projected_read_cache_bytes())
         .saturating_add(crate::sst::paged_index::index_page_cache_bytes())
+        .saturating_add(text_block_cache_usage_bytes())
+}
+
+/// Bytes the decoded full-text block cache holds (0 without `text-index`).
+fn text_block_cache_usage_bytes() -> usize {
+    #[cfg(feature = "text-index")]
+    {
+        crate::sst::text::v4::text_block_cache_bytes()
+    }
+    #[cfg(not(feature = "text-index"))]
+    {
+        0
+    }
 }
 
 /// The node-view tier's default reservation (see
@@ -899,10 +931,18 @@ mod tests {
         let big = 8 * DEFAULT_CACHE_MAX_BYTES;
         let plan = default_requests().scaled_with_reservations(big, None, Some(big / 4));
         assert_eq!(plan.node_view_capacity_bytes(), big / 4);
-        // The decoded index pages' share comes out of the range-page tier.
+        // The decoded index pages' and full-text blocks' shares come out of
+        // the range-page tier.
         assert_eq!(
-            plan.range_page_capacity_bytes() + plan.index_page_capacity_bytes(),
+            plan.range_page_capacity_bytes()
+                + plan.index_page_capacity_bytes()
+                + plan.text_block_capacity_bytes(),
             1536 * 1024 * 1024
+        );
+        #[cfg(feature = "text-index")]
+        assert_eq!(
+            plan.text_block_capacity_bytes(),
+            1536 * 1024 * 1024 / TEXT_BLOCK_SHARE_DIVISOR
         );
         assert!(plan.total_capacity_bytes() <= big);
     }

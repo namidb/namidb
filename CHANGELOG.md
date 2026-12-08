@@ -1494,6 +1494,23 @@ format 2). See **Upgrade and rollback**.
   466 to 1,120 at 22 (3.6.1: 743 and 902).
   `NAMIDB_INDEX_VALUE_PAGES=0` reads and warms every posting as its own
   block again.
+- **Full-text search keeps decoded posting and dictionary blocks.** A
+  `search.bm25` statement (and the sparse leg of `search.hybrid`) read every
+  posting block of its terms through the range cache, checked its checksum,
+  decompressed it and parsed it posting by posting, and the dictionary
+  blocks that locate the terms the same way, on every statement. The common
+  words of a query have long lists that the scorer reads in full or nearly
+  so, which made decompression and parsing most of a warm search's CPU
+  time. Posting blocks (without positions) and dictionary blocks are now
+  kept decoded per immutable index segment, in a cache sized at an eighth of
+  the range-page tier and taken out of it; it counts in the shared cache
+  usage and the memory guard's reclaim releases it. A hit must carry the
+  raw checksum its block reference names. Rankings are unchanged (the same
+  top-10 and top-100 ids and bit-identical scores on 200 queries). On a
+  passage-retrieval corpus of 20,000 passages with a server on three cores,
+  searches went from about 240 to about 640 statements per second at one
+  connection and from about 640 to about 1,720 at 16.
+  `NAMIDB_TEXT_BLOCK_CACHE=0` decodes every block on every read again.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -1903,6 +1920,7 @@ under **Known differences**.
   | `NAMIDB_SCAN_PREDICATE_FIRST` | on | A filter hands the label scan below it its comparisons with parameters, and the scan tests them before building nodes; `0` builds every node and filters. |
   | `NAMIDB_INDEX_PAGE_CACHE` | on, a sixteenth of the range-page tier, inside it | Decoded index pages answer point probes; `0` reads every probe through the range reads. |
   | `NAMIDB_INDEX_VALUE_PAGES` | on | Short index postings are read and warmed by the 4 KiB value page; `0` reads and warms each posting as its own block. |
+  | `NAMIDB_TEXT_BLOCK_CACHE` | on, an eighth of the range-page tier, inside it | Full-text searches reuse decoded posting and dictionary blocks; `0` decodes every block on every read. |
   | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
   | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
   | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |

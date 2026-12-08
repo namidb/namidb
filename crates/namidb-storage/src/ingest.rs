@@ -5228,6 +5228,9 @@ pub fn clear_shared_caches() {
     crate::edge_property_pages::clear_edge_property_page_cache();
     // 3.7: decoded paged-index pages (inside the range-page tier's share).
     crate::sst::paged_index::clear_index_page_cache();
+    // 3.7: decoded full-text posting and dictionary blocks (likewise).
+    #[cfg(feature = "text-index")]
+    crate::sst::text::v4::clear_text_block_cache();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value
