@@ -15,12 +15,14 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
-## [3.7.0] - 2026-12-05
+## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take
 seconds instead of minutes, so sustained batch ingest no longer runs into the
 memtable bound and the engine holds less memory; restore points can be thinned
-(opt-in); and manifest bodies are smaller. Cypher answers that differed from
+(opt-in); manifest bodies are smaller; and opening an idle namespace no longer
+lists the write-ahead log its restore points keep, which took over ten seconds
+on large ones. Cypher answers that differed from
 openCypher (comparison chains, value semantics, pattern forms in expressions,
 unbounded `shortestPath`) are fixed, and graph reads do less work: in-memory
 adjacency is on by default and smaller, top-k and aggregates stream through
@@ -61,6 +63,195 @@ refuses it cleanly until `namidb migrate` with `NAMIDB_NODE_KEY_COLUMNS=0`
 rewrites them away. With `NAMIDB_NODE_KEY_COLUMNS=0` from the start, a
 bucket written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage
 format 2). See **Upgrade and rollback**.
+
+### Upgrade and rollback
+
+- **Back up every database before the upgrade.** Once 3.7.0 has written a
+  node SST with key columns (the default), 3.6.x cannot open the database
+  until `namidb migrate` with `NAMIDB_NODE_KEY_COLUMNS=0` rewrites them
+  away, and a restore point or backup taken while the database is in
+  storage format 4 can only be restored by 3.7.0. To keep the previous
+  layout, start every 3.7.0 process with `NAMIDB_NODE_KEY_COLUMNS=0`.
+
+- **Storage format 4: node key columns.** By default every node SST 3.7.0
+  writes (flush, compaction, `namidb migrate`) carries key columns in its
+  property-page object (property-page format 2), and the manifest commit
+  that installs the first such SST stamps the namespace storage format 4
+  (`version`, `min_reader_version` and `min_writer_version` 4). Nothing else
+  changes: the manifest, WAL, pointer and every other SST and sidecar
+  format are those of 3.6.x. With key columns on, every new node SST takes
+  the new layout (even one with no property eligible for a column), and
+  with `NAMIDB_NODE_KEY_COLUMNS=0` it is written in the 3.6 layout.
+  - **Upgrading** needs no step. Databases written by 3.6.x, 3.5.x and
+    earlier releases open, read and write as before; SSTs with and without
+    key columns coexist in one database (flush, compaction, backup,
+    restore, replicas and the sweep handle both), and each SST gains key
+    columns when a compaction rewrites it. `namidb migrate --store <uri>`
+    (or `client.migrate()` in Python) rewrites every remaining node SST now,
+    one manifest commit per SST, each read back and compared row by row
+    first; `--dry-run` (and `client.storage_format()`) reports how many SSTs
+    carry key columns and how many would be rewritten. Take a backup first
+    if you may roll back without rewriting.
+  - **3.6.x refuses a format-4 database** before reading or writing
+    anything, as it refuses any newer format: a 3.6.1 server started on one
+    exits with `namespace was written in storage format 4 by namidb 3.7.0
+    and needs format 4 to read; this build of NamiDB supports up to format
+    3`, a namespace it opens on request answers `409` with
+    `"code": "unsupported_storage_format"`, Rust returns
+    `Error::NewerStorageFormat` and Python raises
+    `namidb.StorageFormatError`. The bucket is not touched.
+  - **Rolling back to 3.6.x**: stop the 3.7.0 writers, run
+    `NAMIDB_NODE_KEY_COLUMNS=0 namidb migrate --store <uri>` with the 3.7.0
+    CLI, which rewrites every SST that has key columns without them; the
+    commit that leaves none lowers the stamp to what the rest needs
+    (format 2, or 3 when a 3.6 feature is in use; `NAMIDB_STORAGE_FORMAT_RELAX=0`
+    keeps the raise), and 3.6.x opens the database again with the same
+    answers. Relationship-index sidecars left by a dropped index keep it
+    at format 3 (3.6.x opens it, 3.5.x does not). Set
+    `NAMIDB_NODE_KEY_COLUMNS=0` on every 3.7.0 process that may still
+    write to the database before you run the command: a flush or
+    compaction with key columns on writes them again and raises the format
+    back to 4. A restore point (or a backup) from before the first SST with
+    key columns stays readable by 3.6.x as it is; one taken while the
+    database was in format 4 needs 3.7.0 to restore (3.6.x refuses it). A
+    3.6.1 sweep leaves those older restore points intact. Running 3.7.0 with
+    `NAMIDB_NODE_KEY_COLUMNS=0` from the start never raises the format.
+  - **Upgrade every process before the first SST with key columns.**
+    Replicas, other writers, the CLI and the Python package that open the
+    same bucket must run 3.7.0 before a 3.7.0 writer with key columns on
+    flushes or compacts. A 3.6.x replica cannot load the format-4 manifest:
+    it keeps answering from its last version until its staleness bound,
+    then fails. To upgrade a fleet gradually, start the 3.7.0 writer with
+    `NAMIDB_NODE_KEY_COLUMNS=0` and turn key columns on once nothing older
+    reads the bucket.
+- **Everything else keeps the 3.6 formats.** Without key columns, 3.7.0
+  writes the manifest, WAL, SST and pointer formats of 3.6.x. A database in
+  storage format 2 still rolls back to 3.5.5, and one in format 3 to 3.6.0
+  or 3.6.1. A parallel flush writes
+  the objects a serial flush writes; merged proven-empty search ranges and
+  capped string bounds are values 3.6.0 already reads; thinning marks live
+  under `<namespace>/gc/marks/`, which older releases neither list nor
+  delete. With key columns off, 3.6.0 opens, recovers and claims every
+  state this release can leave, including one interrupted in the middle of
+  a flush.
+- **Rolling back to 3.6.x** (after the key columns are rewritten away, see
+  above) loses only what 3.7.0 adds: projected reads and key columns are
+  gone, flushes build serially again and start only at
+  `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest bodies grow again as 3.6 writes them,
+  a cold open of a flushed namespace lists its retained WAL again, and
+  thinning stops (marks already
+  written are ignored; accelerators already thinned stay absent from old
+  restore points, whose copies answer the same and log one
+  `edge point accelerator unavailable` warning per missing edge point index
+  read until compacted).
+- **New settings and their defaults.** All are read at start unless noted.
+
+  | Setting | Default | Effect |
+  |---|---|---|
+  | `NAMIDB_FLUSH_BUILD_THREADS` | half the CPUs (container quota), 1 to 8, at most one per 512 MiB of `NAMIDB_MEMORY_MAX_BYTES` | Threads one flush build may use; `1` runs the 3.6 serial build (at most 16). |
+  | `NAMIDB_MEMTABLE_SOFT_FLUSH` | on | A write starts a flush at the latest at half of the memtable hard bound; `0` restores the 3.6 trigger. |
+  | `NAMIDB_SWEEP_THIN_ACCELERATORS` (`--sweep-thin-accelerators`) | off | Thin restore points (see **Added**); needs `NAMIDB_RESTORE_POINT_RETENTION` above zero. |
+  | `NAMIDB_SWEEP_THIN_GRACE` (`--sweep-thin-grace`) | `1h` (at least `15m`) | Store time between marking and deleting a thinning candidate. |
+  | `NAMIDB_SWEEP_MAX_THIN_DELETES` (`--sweep-max-thin-deletes`) | `50000` | Thinning deletions per pass (also the mark chunk size). |
+  | `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES` | on (read on every use) | Merge adjacent proven-empty search ranges; `0` writes the lists as 3.6 did. |
+  | `NAMIDB_MANIFEST_STAT_STRING_CAP` | `64` bytes | Prefix kept for per-SST text and binary min/max; `0` keeps whole values. |
+  | `NAMIDB_JSON_NONFINITE_NULL` | off | `1` returns `NaN` and the infinities as `null` in HTTP JSON again. |
+  | `NAMIDB_MAP_ORDER_LEGACY` | off | `1` restores the 3.6 map comparison and ordering. |
+  | `NAMIDB_AGGREGATE_HELD_ROW_CAP` | on | `0` counts the rows a streamed single-hop aggregate reads against the row cap, as 3.6 did. |
+  | `NAMIDB_NODE_KEY_COLUMNS` | on | New node SSTs carry key columns (storage format 4); `0` writes the 3.6 property-page layout, and `namidb migrate` run with it rewrites key columns away. |
+  | `NAMIDB_KEY_COLUMN_READS` | on | Projected reads answer from key columns; `0` reads the property pages instead (the columns are still written). |
+  | `NAMIDB_STORAGE_FORMAT_RELAX` | on | A commit that leaves no SST with key columns lowers the format stamp to what the rest needs; `0` keeps the raise. |
+  | `NAMIDB_ADJACENCY` | on (was off) | In-memory CSR adjacency; `0` restores the paged path everywhere. |
+  | `NAMIDB_ADJACENCY_COMPACT` | on | Compact CSR entries; `0` keeps the previous layout. |
+  | `NAMIDB_EDGE_BATCH` | on | A hop reads the relationships of all its input nodes together; `0` reads node by node. |
+  | `NAMIDB_NODE_CACHE_EVICTION` | S3-FIFO | `fifo` restores first-in, first-out eviction of the node-view cache. |
+  | `NAMIDB_NODE_CACHE_SHARDS` | one per 4 MiB, at most 64 | Shards of the node-view cache. |
+  | `NAMIDB_PROJECTED_NODE_READS` | on | Projected endpoint reads; `0` reads endpoints whole. |
+  | `NAMIDB_PROJECTED_READ_CACHE_MIB` | an eighth of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, inside it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
+  | `NAMIDB_LOCAL_PAGE_CACHE_READS` | on (Linux) | Page-cache hits of `file://` range reads on the calling thread; `0` sends every read to the I/O threads. |
+  | `NAMIDB_STREAM_PIPE` | on | Top-k and aggregates stream through expansions; `0` restores the materialising path. |
+  | `NAMIDB_COLUMNAR_AGGREGATE` | on | Aggregates over a chain of single hops run over node ids; `0` restores the row path. |
+  | `NAMIDB_ID_PIPELINES` | on | Streamed expansions lend their rows to the consumer and copy only what is kept; `0` restores the copy per relationship. |
+  | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
+  | `NAMIDB_EXPAND_INTO_SET`, `NAMIDB_SEMI_APPLY_BATCH` | on | Bound-end sets and batched `[NOT] EXISTS`; `0` restores the per-row paths. |
+  | `NAMIDB_ID_CHAINS` | on | Correlated chains whose answer needs only identities (`[NOT] EXISTS` toward a bound node, identity-only `OPTIONAL MATCH`, comprehensions of constants) are walked by id; `0` restores the row paths. |
+  | `NAMIDB_ANCHOR_SELECTIVITY` / `NAMIDB_ANCHOR_SCAN_PREDICATES` | on / on | Chains toward a bound node walk from it (also with a filtered first node); `0` keeps the written plan. |
+  | `NAMIDB_APPLY_HASH_JOIN` | on | Whole-pattern `OPTIONAL MATCH` and correlated chains as a hash join; `0` runs them per row. |
+  | `NAMIDB_CARRY_LIVENESS` | on | Hops and subqueries drop variables no later clause reads; `0` keeps every variable. |
+  | `NAMIDB_ALL_SHORTEST_BIDIRECTIONAL` | on | `allShortestPaths` for one pair meets in the middle; `0` keeps the path-state search. |
+  | `NAMIDB_ENDPOINT_VALUE_HOIST` | on | `startNode(r).key` in a `WHERE` hoists the value; `0` hoists the node. |
+  | `NAMIDB_SHARED_HEAP_MEMO` | on | A memory estimate sizes each shared node once; `0` sizes every holder. |
+  | `NAMIDB_WAL_TAIL_SEEK` | `auto` | A claim over a manifest that references no WAL segment finds the highest one with one-page probes; `auto` on every store but Azure, local file and HTTP stores and S3 Express directory buckets, `on` on every store, `off` restores the 3.6 claim (older manifest versions, then the whole `wal/` family). |
+  | `NAMIDB_POINTER_RESOLVE_LOOKAHEAD` | on | The first load of an open reads the pointer after the advisory and probes the one after it; `0` restores the 3.6 forward walk. |
+  | `NAMIDB_STATEMENT_CACHE` | on | Parse and plan reuse per namespace; `off` plans every request. |
+  | `NAMIDB_MEMORY_SAMPLE_REUSE_MS` | `2` | Age of a resident-set sample a read admission may reuse; `0` samples every time. |
+  | `NAMIDB_POINT_READ_SLOTS` | one per CPU, at least 4 | Point-read lane; `0` turns it off. |
+  | `NAMIDB_PROJECTED_BACKGROUND_INDEX` | on | Small projected reads start an SST's structural index in the background and read records whole meanwhile; `0` builds it inline. |
+  | `NAMIDB_PROJECTED_VAR_LENGTH` | on | Variable-length levels without a path binding read their endpoints through the projected route; `0` reads them whole. |
+  | `NAMIDB_ENDPOINT_PREFILTER` | on | Endpoint filters and a streamed top-k's cut run on the decoded property pages; `0` turns both off. |
+  | `NAMIDB_KEY_COLUMN_RANGES` | on | A key-column block whose minimum and maximum a pushed endpoint filter refuses skips the filter; `0` evaluates every row. |
+  | `NAMIDB_NODE_DIRECTORY` | on | Projected reads find rows through an in-memory id table per node SST and decide pushed endpoint filters on typed values; `0` uses binary search and evaluates every filter as an expression. |
+  | `NAMIDB_SHARED_LABEL_SETS` | on | Decoded nodes share label sets; `0` gives every node its own. |
+  | `NAMIDB_INTERN_LABEL_SETS` | on | Label sets interned process-wide (at most 4,096 sets, 1 MiB); `0` keeps them reference-counted. |
+  | `NAMIDB_NODE_CACHE_GROUPED_PROBES` | on | A batch node-cache probe locks and counts each shard once; `0` probes key by key. |
+  | `NAMIDB_NODE_CACHE_L1_PROMOTE` | off | `1` also copies a view found in the shared node cache into the statement's own cache, as before 3.7. |
+  | `NAMIDB_COARSE_DEADLINE_CLOCK` | on | Deadline probes read the coarse clock first; `0` reads the precise clock on every probe. |
+  | `NAMIDB_SHARED_ENDPOINT_VALUES` | on | A projected single hop shares one row value per endpoint; `0` builds one per row. |
+  | `NAMIDB_EXPAND_ID_HASH` | on | An expansion's endpoint maps hash node ids with a folded multiply; `0` uses SipHash. |
+  | `NAMIDB_LABEL_MEMBERS` | on | Label proofs from in-memory label arrays (an eighth of the adjacency tier); `0` reads the sidecar pages. |
+  | `NAMIDB_LABEL_SCAN_POSTINGS` | on | Projected scans of a small label read its rows by id; `0` keeps the structural pass. |
+  | `NAMIDB_SCAN_PREDICATE_FIRST` | on | A filter hands the label scan below it its comparisons with parameters, and the scan tests them before building nodes; `0` builds every node and filters. |
+  | `NAMIDB_INDEX_PAGE_CACHE` | on, a sixteenth of the range-page tier, inside it | Decoded index pages answer point probes; `0` reads every probe through the range reads. |
+  | `NAMIDB_INDEX_VALUE_PAGES` | on | Short index postings are read and warmed by the 4 KiB value page; `0` reads and warms each posting as its own block. |
+  | `NAMIDB_TEXT_BLOCK_CACHE` | on, an eighth of the range-page tier, inside it | Full-text searches reuse decoded posting and dictionary blocks; `0` decodes every block on every read. |
+  | `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES` | 128 MiB, in addition to `NAMIDB_CACHE_MAX_BYTES` | Decoded rows of vector delta segments kept next to their codes, so a search re-scores its candidates without reading pages; `0` reads the pages. |
+  | `NAMIDB_VECTOR_MIN_NPROBE` | unset (128 pages with RaBitQ codes, 64 without) | The fewest clustered-base leaf pages a vector search probes; below the default `ef` sets the width and recall drops. |
+  | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
+  | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
+  | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
+  | `NAMIDB_EDGE_EXISTS_CSR` | on | Relationship existence probes answered from the resident adjacency; `0` reads the edge point index. |
+  | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
+  | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
+  | `NAMIDB_ROW_HEAP_MEMO` | on | Rows and node values remember their memory estimate; `0` sizes them from scratch at every operator boundary. |
+  | `NAMIDB_PROPERTY_KEY_INTERNING` | on | Node property keys are names from a bounded process-wide interner; `0` keeps every key as its own string (the sorted property vector stays). |
+  | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
+  | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` or `IS NULL` walks the adjacency; `0` reads it whole. |
+  | `NAMIDB_SHORTEST_TOPOLOGY` | on | Shortest-path searches read partner ids and then only the returned relationships whole; `0` reads properties during the search. |
+  | `NAMIDB_ID_BFS` | on | `shortestPath` for one pair reads partner ids and builds only the returned path's relationships; `0` reads relationship values at every level. |
+  | `NAMIDB_ROUTING_CACHE` | on | A cached plan's analysis is reused across executions; `0` analyses every execution. |
+  | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
+  | `NAMIDB_HTTP_INLINE_READ_US` | `1000` | An anchored HTTP read whose last four runs each took at most this many microseconds runs on the connection's runtime worker (at most half the workers at once); `0` runs every read on its own thread. |
+  | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
+  | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
+  | `NAMIDB_LATE_EXPAND_TOPN` | on | A streamed top-k feeds its last hop in growing chunks so its cut prunes the later endpoint reads; `0` sends every row through at once. |
+  | `NAMIDB_TOPN_BELOW_EXPAND` | on | A top-k whose keys are bound before a trailing hop ranks the hop's input first; `0` expands every input row. |
+  | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
+  | `NAMIDB_NVME_CACHE_SMALL_READ_SPANS` | on | A small read that misses in RAM is served from, or fetched as, the 64 KiB device span around it; `0` fetches exactly the small range, as 3.6 did. |
+  | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
+  | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
+  | `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` | `1000` | When the population-scan memo of a label expires, one statement probes a fork while the others stay on the writer, until the probe answers or this many milliseconds pass; `0` lets every queued statement fork at once (3.6). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE` | on | A statement runs on the writer instead of a concurrent-write fork while resident memory is at or above 90% of `NAMIDB_MEMORY_MAX_BYTES`; `0` restores the 3.6 check (query memory pool only). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_LEDGER` | on | A concurrent-write fork starts only if the process stays below that threshold with every fork in flight's reservation plus its own (the working set recent forks reached, at least 1 MiB); `0` leaves the forks in flight out of the check. |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` | off | `1`: a concurrent-write fork starts only if the process also stays below that threshold with the buffered rows' bytes for each fork in flight and for the new one (an earlier 3.7.0 candidate's default). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS` | on | The buffered rows of the share above include the rows a flush took out of the live memtable that are still held; `0` counts the live memtable alone. |
+  | `NAMIDB_CLAIMANT_BUILD_CHARGE` | on | A write-lookup map build charges what it adds to the statement's memory budget as it goes and can be stopped mid-way by it; `0` builds unmetered (3.6). |
+  | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
+  | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
+  | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |
+  | `NAMIDB_CLAIMANT_CATCH_UP` | on | The write-lookup map is built from the previous one plus the changed rows; `0` builds it from every buffered row. |
+  | `NAMIDB_UNIQUE_STAGED_TRACKING` | on | The unique map records the keys of staged rows, so a unique check needs no pass over them and no staged-size limit; `0` restores the pass and the 512-row limit. |
+  | `NAMIDB_UNIQUE_SCAN_MAX_ROWS` | `65536` | Above this many nodes (an upper bound from the manifest), a unique check never loads its label while the disk index can answer it; `0` removes the limit (3.6). |
+  | `NAMIDB_UNIQUE_SCAN_PROJECTION` | on | A unique check that must scan its label reads only the key properties; `0` reads every property. |
+  | `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps complete unique maps (loaded by a label scan) up to this many bytes in all, so the next check does not scan the label again; `0` drops them, as 3.6 did. |
+  | `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` | on | A concurrent write taken before the last commits starts its write-lookup map from the newer one; `0` builds it from every buffered row. |
+  | `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps the write-lookup maps of the buffered rows up to this many bytes; `0` drops them, as before. |
+  | `NAMIDB_ALLOCATOR_PRESSURE_RETURN` | on | From 80% of `NAMIDB_MEMORY_MAX_BYTES` until resident memory is back under 75%, freed memory goes back to the operating system at once and a statement ending on a blocking thread returns that thread's free pages; `0` keeps the normal purge delay (3.6). Needs a memory ceiling. |
+  | `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT` | `500` ms | A write that finds no memory room for a concurrent-write fork releases the writer and waits for room once, at most this long and never past its deadline, before it forks or runs on the writer; `0` goes straight to the writer (3.6). |
+  | `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING` | on | An unset `NAMIDB_CACHE_MAX_BYTES` is 1 GiB or a quarter of the resolved `NAMIDB_MEMORY_MAX_BYTES`, whichever is smaller; `0` keeps 1 GiB whatever the ceiling (3.6). An explicit `NAMIDB_CACHE_MAX_BYTES` is always kept. |
+
+  `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
+  asks for it on an engine with thinning off answers `400`. Restore point
+  headers are always read with one 4 KiB ranged read (no setting).
 
 ### Added
 
@@ -210,7 +401,11 @@ format 2). See **Upgrade and rollback**.
   them beyond that spread.
   `NAMIDB_NODE_KEY_COLUMNS=0` writes the 3.6 layout and
   `NAMIDB_KEY_COLUMN_READS=0` reads the pages;
-  `namidb_key_column_loads_total` counts the columns loaded;
+  `namidb_key_column_loads_total` counts the columns loaded,
+  `namidb_projected_read_cache_bytes` reports what the projected-read cache
+  holds (a share inside `NAMIDB_CACHE_MAX_BYTES`, see below), and
+  `namidb_projected_read_chunks_total{route=projected|fallback|rented}`
+  counts how projected reads were answered;
   `namidb migrate` rewrites a
   database into (or, with key columns off, out of) the new layout; see
   **Upgrade and rollback** and `docs/architecture/storage-format.md`.
@@ -1156,10 +1351,10 @@ format 2). See **Upgrade and rollback**.
     values. Every commit gives the namespace new statistics, and the first
     statement planned against them drops the plans built against the old
     ones, so a plan is never reused across a change of statistics, indexes
-    or constraints. Bounded to 1024 statements of up to 16 KiB per
-    namespace, and to 2 MiB of statement text per cache, so many distinct
-    large statements cannot hold memory that no budget sees.
-    `NAMIDB_STATEMENT_CACHE=off` plans every request as before.
+    or constraints. Bounded to 1024 statements of up to 16 KiB, and to
+    2 MiB of statement text, per namespace and cache (the parse cache and
+    the plan cache), so distinct large statements cannot hold memory no
+    budget sees. `NAMIDB_STATEMENT_CACHE=off` plans every request as before.
   - The memory admission of a read sampled the resident set from procfs on
     every statement. It now reuses a sample at most 2 ms old while the
     process is below the reclaim threshold (or has no memory ceiling); near
@@ -1261,12 +1456,6 @@ format 2). See **Upgrade and rollback**.
   before. The bytes, metadata and ETags are the same either way.
   `namidb_local_file_reads_total{path}` counts both;
   `NAMIDB_LOCAL_PAGE_CACHE_READS=0` sends every read to the I/O threads.
-- **The projected-read cache is visible in the metrics.**
-  `namidb_projected_read_cache_bytes` reports what it holds and
-  `namidb_projected_read_chunks_total{route}` counts chunks answered by the
-  projected route, by the fallback to whole records, and by rented pages.
-  Its per-SST demand counts start over after 4096 SSTs, so SSTs compacted
-  away are not remembered for the life of the process.
 - **Less bookkeeping per row.** The working-memory accounting estimated
   every row several times: the operator's growth meter sized each row as it
   pushed it, the operator boundary walked the finished rows again (every
@@ -2041,6 +2230,57 @@ under **Known differences**.
   them. **2 GiB is the memory floor for this write load as measured**;
   smaller containers were not measured and are not supported for it.
 
+- **A cold open no longer lists the retained WAL.** A writer claim picks its
+  next WAL segment above every segment in the bucket. When the claimed
+  manifest referenced none (a flushed namespace, the usual state of one that
+  was idle) and neither did its six previous versions (each wake of an idle
+  namespace adds a claim version, and maintenance commits add more), the
+  claim listed the whole `wal/` family, which the restore point window keeps
+  for days: one LIST page per thousand segments, over ten seconds on a
+  namespace with a few hundred thousand of them, although nothing needed
+  replay, and writes (and reads that wait for the claim) waited behind it.
+  Segment keys are fixed-width hex, so key order is seq order: the claim
+  now finds the highest segment with a few rounds of concurrent one-page
+  LISTs that start after a seq (`start-after` on S3 and GCS), narrowing
+  until one reaches the end of the listing. The cost grows with
+  the logarithm of the seq instead of with the number of segments, and the
+  answer is the one a full listing gives, so the next seq, recovery (which
+  replays exactly the segments the manifest references, as before), orphan
+  segments, retried creates and a fenced writer's collisions behave as
+  before. A store that ignores the offset is detected and listed in full;
+  Azure, local file and HTTP stores and S3 Express directory buckets, whose
+  offset listing reads from the start, keep the full listing. A commit whose
+  segment create collides with an orphan lists only above the collided seq.
+  The open log gains
+  `wal_list_route` (`floor`, `seek`, `seek_fallback`, `history`, `full`)
+  and `wal_list_probes`. `NAMIDB_WAL_TAIL_SEEK=off` restores the 3.6 claim
+  (older manifest versions, then the whole family).
+- **A lagging advisory costs one round trip, not one per version.** The
+  first load of an open reads the pointer after the advisory `current.json`
+  instead of only probing it, and probes the one after it alongside; an
+  advisory one version behind (a claim or flush whose advisory PUT was still
+  owed when the process stopped) resolves in three round trips instead of
+  five, and a longer lag probes sixteen pointers per round trip instead of
+  one. An evicted namespace sends the advisory PUT it still owes.
+  `NAMIDB_POINTER_RESOLVE_LOOKAHEAD=0` restores the 3.6 walk.
+
+  Measured on a local S3-compatible store behind 25 ms of added latency per
+  request, opening (deferred claim) a flushed namespace whose last eight
+  versions are idle claims, with its advisory one version behind, three
+  opens per size, before (both settings off, the 3.7.0 open path) and
+  after, medians:
+
+  | Retained segments | Open before | Open after | WAL listing before | WAL listing after | LIST requests before / after |
+  |---|---|---|---|---|---|
+  | 20,000 | 2.49 s | 0.53 s | 2.15 s | 0.28 s | 21 / 31 |
+  | 100,000 | 10.05 s | 1.40 s | 9.72 s | 1.09 s | 101 / 63 |
+  | 300,000 | 29.54 s | 0.78 s | 29.13 s | 0.54 s | 301 / 63 |
+
+  Reads were served after 0.20 to 0.27 s before and 0.14 to 0.22 s after
+  (the pointer resolve went from 135 to 171 ms to 72 to 135 ms); the claim
+  is the same two PUTs. Every open replayed nothing and picked the seq a
+  full listing picks.
+
 ### Known differences
 
 - `toString()` of a list is not supported.
@@ -2070,184 +2310,8 @@ under **Known differences**.
   relationships(p) WHERE r.w > 2)`) filters the shortest path the search
   found: when that path fails the predicate there is no row. The reference
   engine instead searches for the shortest path that satisfies it.
-
-### Upgrade and rollback
-
-- **Storage format 4: node key columns.** By default every node SST 3.7.0
-  writes (flush, compaction, `namidb migrate`) carries key columns in its
-  property-page object (property-page format 2), and the manifest commit
-  that installs the first such SST stamps the namespace storage format 4
-  (`version`, `min_reader_version` and `min_writer_version` 4). Nothing else
-  changes: the manifest, WAL, pointer and every other SST and sidecar
-  format are those of 3.6.x. With key columns on, every new node SST takes
-  the new layout (even one with no property eligible for a column), and
-  with `NAMIDB_NODE_KEY_COLUMNS=0` it is written in the 3.6 layout.
-  - **Upgrading** needs no step. Databases written by 3.6.x, 3.5.x and
-    earlier releases open, read and write as before; SSTs with and without
-    key columns coexist in one database (flush, compaction, backup,
-    restore, replicas and the sweep handle both), and each SST gains key
-    columns when a compaction rewrites it. `namidb migrate --store <uri>`
-    (or `client.migrate()` in Python) rewrites every remaining node SST now,
-    one manifest commit per SST, each read back and compared row by row
-    first; `--dry-run` (and `client.storage_format()`) reports how many SSTs
-    carry key columns and how many would be rewritten. Take a backup first
-    if you may roll back without rewriting.
-  - **3.6.x refuses a format-4 database** before reading or writing
-    anything, as it refuses any newer format: a 3.6.1 server started on one
-    exits with `namespace was written in storage format 4 by namidb 3.7.0
-    and needs format 4 to read; this build of NamiDB supports up to format
-    3`, a namespace it opens on request answers `409` with
-    `"code": "unsupported_storage_format"`, Rust returns
-    `Error::NewerStorageFormat` and Python raises
-    `namidb.StorageFormatError`. The bucket is not touched.
-  - **Rolling back to 3.6.x**: stop the 3.7.0 writers, run
-    `NAMIDB_NODE_KEY_COLUMNS=0 namidb migrate --store <uri>` with the 3.7.0
-    CLI, which rewrites every SST that has key columns without them; the
-    commit that leaves none lowers the stamp to what the rest needs
-    (format 2, or 3 when a 3.6 feature is in use; `NAMIDB_STORAGE_FORMAT_RELAX=0`
-    keeps the raise), and 3.6.x opens the database again with the same
-    answers. Relationship-index sidecars left by a dropped index keep it
-    at format 3 (3.6.x opens it, 3.5.x does not). Set
-    `NAMIDB_NODE_KEY_COLUMNS=0` on every 3.7.0 process that may still
-    write to the database before you run the command: a flush or
-    compaction with key columns on writes them again and raises the format
-    back to 4. A restore point (or a backup) from before the first SST with
-    key columns stays readable by 3.6.x as it is; one taken while the
-    database was in format 4 needs 3.7.0 to restore (3.6.x refuses it). A
-    3.6.1 sweep leaves those older restore points intact. Running 3.7.0 with
-    `NAMIDB_NODE_KEY_COLUMNS=0` from the start never raises the format.
-  - **Upgrade every process before the first SST with key columns.**
-    Replicas, other writers, the CLI and the Python package that open the
-    same bucket must run 3.7.0 before a 3.7.0 writer with key columns on
-    flushes or compacts. A 3.6.x replica cannot load the format-4 manifest:
-    it keeps answering from its last version until its staleness bound,
-    then fails. To upgrade a fleet gradually, start the 3.7.0 writer with
-    `NAMIDB_NODE_KEY_COLUMNS=0` and turn key columns on once nothing older
-    reads the bucket.
-- **Everything else keeps the 3.6 formats.** Without key columns, 3.7.0
-  writes the manifest, WAL, SST and pointer formats of 3.6.x. A database in
-  storage format 2 still rolls back to 3.5.5, and one in format 3 to 3.6.0
-  or 3.6.1. A parallel flush writes
-  the objects a serial flush writes; merged proven-empty search ranges and
-  capped string bounds are values 3.6.0 already reads; thinning marks live
-  under `<namespace>/gc/marks/`, which older releases neither list nor
-  delete. With key columns off, 3.6.0 opens, recovers and claims every
-  state this release can leave, including one interrupted in the middle of
-  a flush.
-- **Rolling back to 3.6.x** (after the key columns are rewritten away, see
-  above) loses only what 3.7.0 adds: projected reads and key columns are
-  gone, flushes build serially again and start only at
-  `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest bodies grow again as 3.6 writes them, and thinning stops (marks already
-  written are ignored; accelerators already thinned stay absent from old
-  restore points, whose copies answer the same and log one
-  `edge point accelerator unavailable` warning per missing edge point index
-  read until compacted).
-- **New settings and their defaults.** All are read at start unless noted.
-
-  | Setting | Default | Effect |
-  |---|---|---|
-  | `NAMIDB_FLUSH_BUILD_THREADS` | half the CPUs (container quota), 1 to 8, at most one per 512 MiB of `NAMIDB_MEMORY_MAX_BYTES` | Threads one flush build may use; `1` runs the 3.6 serial build (at most 16). |
-  | `NAMIDB_MEMTABLE_SOFT_FLUSH` | on | A write starts a flush at the latest at half of the memtable hard bound; `0` restores the 3.6 trigger. |
-  | `NAMIDB_SWEEP_THIN_ACCELERATORS` (`--sweep-thin-accelerators`) | off | Thin restore points (see **Added**); needs `NAMIDB_RESTORE_POINT_RETENTION` above zero. |
-  | `NAMIDB_SWEEP_THIN_GRACE` (`--sweep-thin-grace`) | `1h` (at least `15m`) | Store time between marking and deleting a thinning candidate. |
-  | `NAMIDB_SWEEP_MAX_THIN_DELETES` (`--sweep-max-thin-deletes`) | `50000` | Thinning deletions per pass (also the mark chunk size). |
-  | `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES` | on (read on every use) | Merge adjacent proven-empty search ranges; `0` writes the lists as 3.6 did. |
-  | `NAMIDB_MANIFEST_STAT_STRING_CAP` | `64` bytes | Prefix kept for per-SST text and binary min/max; `0` keeps whole values. |
-  | `NAMIDB_JSON_NONFINITE_NULL` | off | `1` returns `NaN` and the infinities as `null` in HTTP JSON again. |
-  | `NAMIDB_MAP_ORDER_LEGACY` | off | `1` restores the 3.6 map comparison and ordering. |
-  | `NAMIDB_AGGREGATE_HELD_ROW_CAP` | on | `0` counts the rows a streamed single-hop aggregate reads against the row cap, as 3.6 did. |
-  | `NAMIDB_NODE_KEY_COLUMNS` | on | New node SSTs carry key columns (storage format 4); `0` writes the 3.6 property-page layout, and `namidb migrate` run with it rewrites key columns away. |
-  | `NAMIDB_KEY_COLUMN_READS` | on | Projected reads answer from key columns; `0` reads the property pages instead (the columns are still written). |
-  | `NAMIDB_STORAGE_FORMAT_RELAX` | on | A commit that leaves no SST with key columns lowers the format stamp to what the rest needs; `0` keeps the raise. |
-  | `NAMIDB_ADJACENCY` | on (was off) | In-memory CSR adjacency; `0` restores the paged path everywhere. |
-  | `NAMIDB_ADJACENCY_COMPACT` | on | Compact CSR entries; `0` keeps the previous layout. |
-  | `NAMIDB_EDGE_BATCH` | on | A hop reads the relationships of all its input nodes together; `0` reads node by node. |
-  | `NAMIDB_NODE_CACHE_EVICTION` | S3-FIFO | `fifo` restores first-in, first-out eviction of the node-view cache. |
-  | `NAMIDB_NODE_CACHE_SHARDS` | one per 4 MiB, at most 64 | Shards of the node-view cache. |
-  | `NAMIDB_PROJECTED_NODE_READS` | on | Projected endpoint reads; `0` reads endpoints whole. |
-  | `NAMIDB_PROJECTED_READ_CACHE_MIB` | an eighth of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, inside it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
-  | `NAMIDB_LOCAL_PAGE_CACHE_READS` | on (Linux) | Page-cache hits of `file://` range reads on the calling thread; `0` sends every read to the I/O threads. |
-  | `NAMIDB_STREAM_PIPE` | on | Top-k and aggregates stream through expansions; `0` restores the materialising path. |
-  | `NAMIDB_COLUMNAR_AGGREGATE` | on | Aggregates over a chain of single hops run over node ids; `0` restores the row path. |
-  | `NAMIDB_ID_PIPELINES` | on | Streamed expansions lend their rows to the consumer and copy only what is kept; `0` restores the copy per relationship. |
-  | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
-  | `NAMIDB_EXPAND_INTO_SET`, `NAMIDB_SEMI_APPLY_BATCH` | on | Bound-end sets and batched `[NOT] EXISTS`; `0` restores the per-row paths. |
-  | `NAMIDB_ID_CHAINS` | on | Correlated chains whose answer needs only identities (`[NOT] EXISTS` toward a bound node, identity-only `OPTIONAL MATCH`, comprehensions of constants) are walked by id; `0` restores the row paths. |
-  | `NAMIDB_ANCHOR_SELECTIVITY` / `NAMIDB_ANCHOR_SCAN_PREDICATES` | on / on | Chains toward a bound node walk from it (also with a filtered first node); `0` keeps the written plan. |
-  | `NAMIDB_APPLY_HASH_JOIN` | on | Whole-pattern `OPTIONAL MATCH` and correlated chains as a hash join; `0` runs them per row. |
-  | `NAMIDB_CARRY_LIVENESS` | on | Hops and subqueries drop variables no later clause reads; `0` keeps every variable. |
-  | `NAMIDB_ALL_SHORTEST_BIDIRECTIONAL` | on | `allShortestPaths` for one pair meets in the middle; `0` keeps the path-state search. |
-  | `NAMIDB_ENDPOINT_VALUE_HOIST` | on | `startNode(r).key` in a `WHERE` hoists the value; `0` hoists the node. |
-  | `NAMIDB_SHARED_HEAP_MEMO` | on | A memory estimate sizes each shared node once; `0` sizes every holder. |
-  | `NAMIDB_STATEMENT_CACHE` | on | Parse and plan reuse per namespace; `off` plans every request. |
-  | `NAMIDB_MEMORY_SAMPLE_REUSE_MS` | `2` | Age of a resident-set sample a read admission may reuse; `0` samples every time. |
-  | `NAMIDB_POINT_READ_SLOTS` | one per CPU, at least 4 | Point-read lane; `0` turns it off. |
-  | `NAMIDB_PROJECTED_BACKGROUND_INDEX` | on | Small projected reads start an SST's structural index in the background and read records whole meanwhile; `0` builds it inline. |
-  | `NAMIDB_PROJECTED_VAR_LENGTH` | on | Variable-length levels without a path binding read their endpoints through the projected route; `0` reads them whole. |
-  | `NAMIDB_ENDPOINT_PREFILTER` | on | Endpoint filters and a streamed top-k's cut run on the decoded property pages; `0` turns both off. |
-  | `NAMIDB_KEY_COLUMN_RANGES` | on | A key-column block whose minimum and maximum a pushed endpoint filter refuses skips the filter; `0` evaluates every row. |
-  | `NAMIDB_NODE_DIRECTORY` | on | Projected reads find rows through an in-memory id table per node SST and decide pushed endpoint filters on typed values; `0` uses binary search and evaluates every filter as an expression. |
-  | `NAMIDB_SHARED_LABEL_SETS` | on | Decoded nodes share label sets; `0` gives every node its own. |
-  | `NAMIDB_INTERN_LABEL_SETS` | on | Label sets interned process-wide (at most 4,096 sets, 1 MiB); `0` keeps them reference-counted. |
-  | `NAMIDB_NODE_CACHE_GROUPED_PROBES` | on | A batch node-cache probe locks and counts each shard once; `0` probes key by key. |
-  | `NAMIDB_NODE_CACHE_L1_PROMOTE` | off | `1` also copies a view found in the shared node cache into the statement's own cache, as before 3.7. |
-  | `NAMIDB_COARSE_DEADLINE_CLOCK` | on | Deadline probes read the coarse clock first; `0` reads the precise clock on every probe. |
-  | `NAMIDB_SHARED_ENDPOINT_VALUES` | on | A projected single hop shares one row value per endpoint; `0` builds one per row. |
-  | `NAMIDB_EXPAND_ID_HASH` | on | An expansion's endpoint maps hash node ids with a folded multiply; `0` uses SipHash. |
-  | `NAMIDB_LABEL_MEMBERS` | on | Label proofs from in-memory label arrays (an eighth of the adjacency tier); `0` reads the sidecar pages. |
-  | `NAMIDB_LABEL_SCAN_POSTINGS` | on | Projected scans of a small label read its rows by id; `0` keeps the structural pass. |
-  | `NAMIDB_SCAN_PREDICATE_FIRST` | on | A filter hands the label scan below it its comparisons with parameters, and the scan tests them before building nodes; `0` builds every node and filters. |
-  | `NAMIDB_INDEX_PAGE_CACHE` | on, a sixteenth of the range-page tier, inside it | Decoded index pages answer point probes; `0` reads every probe through the range reads. |
-  | `NAMIDB_INDEX_VALUE_PAGES` | on | Short index postings are read and warmed by the 4 KiB value page; `0` reads and warms each posting as its own block. |
-  | `NAMIDB_TEXT_BLOCK_CACHE` | on, an eighth of the range-page tier, inside it | Full-text searches reuse decoded posting and dictionary blocks; `0` decodes every block on every read. |
-  | `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES` | 128 MiB, in addition to `NAMIDB_CACHE_MAX_BYTES` | Decoded rows of vector delta segments kept next to their codes, so a search re-scores its candidates without reading pages; `0` reads the pages. |
-  | `NAMIDB_VECTOR_MIN_NPROBE` | unset (128 pages with RaBitQ codes, 64 without) | The fewest clustered-base leaf pages a vector search probes; below the default `ef` sets the width and recall drops. |
-  | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
-  | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
-  | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
-  | `NAMIDB_EDGE_EXISTS_CSR` | on | Relationship existence probes answered from the resident adjacency; `0` reads the edge point index. |
-  | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
-  | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
-  | `NAMIDB_ROW_HEAP_MEMO` | on | Rows and node values remember their memory estimate; `0` sizes them from scratch at every operator boundary. |
-  | `NAMIDB_PROPERTY_KEY_INTERNING` | on | Node property keys are names from a bounded process-wide interner; `0` keeps every key as its own string (the sorted property vector stays). |
-  | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
-  | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` or `IS NULL` walks the adjacency; `0` reads it whole. |
-  | `NAMIDB_SHORTEST_TOPOLOGY` | on | Shortest-path searches read partner ids and then only the returned relationships whole; `0` reads properties during the search. |
-  | `NAMIDB_ID_BFS` | on | `shortestPath` for one pair reads partner ids and builds only the returned path's relationships; `0` reads relationship values at every level. |
-  | `NAMIDB_ROUTING_CACHE` | on | A cached plan's analysis is reused across executions; `0` analyses every execution. |
-  | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
-  | `NAMIDB_HTTP_INLINE_READ_US` | `1000` | An anchored HTTP read whose last four runs each took at most this many microseconds runs on the connection's runtime worker (at most half the workers at once); `0` runs every read on its own thread. |
-  | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
-  | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
-  | `NAMIDB_LATE_EXPAND_TOPN` | on | A streamed top-k feeds its last hop in growing chunks so its cut prunes the later endpoint reads; `0` sends every row through at once. |
-  | `NAMIDB_TOPN_BELOW_EXPAND` | on | A top-k whose keys are bound before a trailing hop ranks the hop's input first; `0` expands every input row. |
-  | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
-  | `NAMIDB_NVME_CACHE_SMALL_READ_SPANS` | on | A small read that misses in RAM is served from, or fetched as, the 64 KiB device span around it; `0` fetches exactly the small range, as 3.6 did. |
-  | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
-  | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
-  | `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` | `1000` | When the population-scan memo of a label expires, one statement probes a fork while the others stay on the writer, until the probe answers or this many milliseconds pass; `0` lets every queued statement fork at once (3.6). |
-  | `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE` | on | A statement runs on the writer instead of a concurrent-write fork while resident memory is at or above 90% of `NAMIDB_MEMORY_MAX_BYTES`; `0` restores the 3.6 check (query memory pool only). |
-  | `NAMIDB_CONCURRENT_WRITES_FORK_LEDGER` | on | A concurrent-write fork starts only if the process stays below that threshold with every fork in flight's reservation plus its own (the working set recent forks reached, at least 1 MiB); `0` leaves the forks in flight out of the check. |
-  | `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` | off | `1`: a concurrent-write fork starts only if the process also stays below that threshold with the buffered rows' bytes for each fork in flight and for the new one (an earlier 3.7.0 candidate's default). |
-  | `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS` | on | The buffered rows of the share above include the rows a flush took out of the live memtable that are still held; `0` counts the live memtable alone. |
-  | `NAMIDB_CLAIMANT_BUILD_CHARGE` | on | A write-lookup map build charges what it adds to the statement's memory budget as it goes and can be stopped mid-way by it; `0` builds unmetered (3.6). |
-  | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
-  | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
-  | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |
-  | `NAMIDB_CLAIMANT_CATCH_UP` | on | The write-lookup map is built from the previous one plus the changed rows; `0` builds it from every buffered row. |
-  | `NAMIDB_UNIQUE_STAGED_TRACKING` | on | The unique map records the keys of staged rows, so a unique check needs no pass over them and no staged-size limit; `0` restores the pass and the 512-row limit. |
-  | `NAMIDB_UNIQUE_SCAN_MAX_ROWS` | `65536` | Above this many nodes (an upper bound from the manifest), a unique check never loads its label while the disk index can answer it; `0` removes the limit (3.6). |
-  | `NAMIDB_UNIQUE_SCAN_PROJECTION` | on | A unique check that must scan its label reads only the key properties; `0` reads every property. |
-  | `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps complete unique maps (loaded by a label scan) up to this many bytes in all, so the next check does not scan the label again; `0` drops them, as 3.6 did. |
-  | `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` | on | A concurrent write taken before the last commits starts its write-lookup map from the newer one; `0` builds it from every buffered row. |
-  | `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps the write-lookup maps of the buffered rows up to this many bytes; `0` drops them, as before. |
-  | `NAMIDB_ALLOCATOR_PRESSURE_RETURN` | on | From 80% of `NAMIDB_MEMORY_MAX_BYTES` until resident memory is back under 75%, freed memory goes back to the operating system at once and a statement ending on a blocking thread returns that thread's free pages; `0` keeps the normal purge delay (3.6). Needs a memory ceiling. |
-  | `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT` | `500` ms | A write that finds no memory room for a concurrent-write fork releases the writer and waits for room once, at most this long and never past its deadline, before it forks or runs on the writer; `0` goes straight to the writer (3.6). |
-  | `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING` | on | An unset `NAMIDB_CACHE_MAX_BYTES` is 1 GiB or a quarter of the resolved `NAMIDB_MEMORY_MAX_BYTES`, whichever is smaller; `0` keeps 1 GiB whatever the ceiling (3.6). An explicit `NAMIDB_CACHE_MAX_BYTES` is always kept. |
-
-  `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
-  asks for it on an engine with thinning off answers `400`. Restore point
-  headers are always read with one 4 KiB ranged read (no setting).
+- An unquoted identifier with non-ASCII letters (`n.ζeta`) does not parse;
+  quote it with backticks. The reference engine accepts it. (Also in 3.6.)
 
 ## [3.6.1] - 2026-12-04
 
