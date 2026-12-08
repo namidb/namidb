@@ -802,7 +802,11 @@ mod tests {
         assert!(has_node_key_columns(&with_columns));
         let stamp = with_columns.storage_format.clone().unwrap();
         assert_eq!(
-            (stamp.version, stamp.min_reader_version, stamp.min_writer_version),
+            (
+                stamp.version,
+                stamp.min_reader_version,
+                stamp.min_writer_version
+            ),
             (4, 4, 4)
         );
         // As if every SST were rewritten without key columns.
@@ -838,7 +842,11 @@ mod tests {
         relax_after_key_columns_gone(&mut with_sidecar);
         let stamp = with_sidecar.storage_format.clone().unwrap();
         assert_eq!(
-            (stamp.version, stamp.min_reader_version, stamp.min_writer_version),
+            (
+                stamp.version,
+                stamp.min_reader_version,
+                stamp.min_writer_version
+            ),
             (3, 3, 3)
         );
         // 3.6.x (format 3) opens it; 3.5.x (format 2) still refuses it.

@@ -19,8 +19,7 @@ use uuid::Uuid;
 
 use namidb_core::{NamespaceId, NodeId, Schema, Value};
 use namidb_storage::read::{
-    key_column_loads, set_key_column_reads_for_tests, set_projected_node_reads_for_tests,
-    Snapshot,
+    key_column_loads, set_key_column_reads_for_tests, set_projected_node_reads_for_tests, Snapshot,
 };
 use namidb_storage::sst::nodes::property_pages::set_node_key_columns_for_tests;
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
@@ -44,7 +43,9 @@ impl Rng {
 }
 
 fn nid(i: u64) -> NodeId {
-    NodeId::from_uuid(Uuid::from_bytes(((i as u128 + 1) << 64 | 0x5a).to_be_bytes()))
+    NodeId::from_uuid(Uuid::from_bytes(
+        ((i as u128 + 1) << 64 | 0x5a).to_be_bytes(),
+    ))
 }
 
 const PROPS: [&str; 14] = [
@@ -349,7 +350,13 @@ async fn key_columns_across_blocks_mixed_layouts_and_shadowing_match_the_model()
         }
     }
     session.commit_batch().await.unwrap();
-    check(&session.snapshot(), &model, &mut rng, "memtable over both SSTs").await;
+    check(
+        &session.snapshot(),
+        &model,
+        &mut rng,
+        "memtable over both SSTs",
+    )
+    .await;
 
     // Flush (key columns on), then compact everything into one SST.
     session.flush(Schema::empty()).await.unwrap();
@@ -371,7 +378,13 @@ async fn key_columns_across_blocks_mixed_layouts_and_shadowing_match_the_model()
         .await
         .unwrap();
     assert_eq!(stamp_reader(&session), 4);
-    check(&session.snapshot(), &model, &mut rng, "rewritten with, reopened").await;
+    check(
+        &session.snapshot(),
+        &model,
+        &mut rng,
+        "rewritten with, reopened",
+    )
+    .await;
 
     set_node_key_columns_for_tests(None);
     set_key_column_reads_for_tests(None);
