@@ -1013,9 +1013,10 @@ impl<'a> Snapshot<'a> {
                             let may_pass = match verdict {
                                 Some((at, may_pass)) if at == window => may_pass,
                                 _ => {
-                                    let may_pass = column.block_range(ordinal).is_none_or(
-                                        |(min, max)| filter.range_may_pass(slot, &min, &max),
-                                    );
+                                    let may_pass =
+                                        column.block_range(ordinal).is_none_or(|(min, max)| {
+                                            filter.range_may_pass(slot, &min, &max)
+                                        });
                                     verdict = Some((window, may_pass));
                                     may_pass
                                 }

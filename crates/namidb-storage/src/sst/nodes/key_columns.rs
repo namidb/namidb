@@ -902,7 +902,9 @@ impl KeyColumn {
     /// the block holding `ordinal`, as values of the column's kind; `None`
     /// for a string column, an empty window, or a block without a range.
     pub fn block_range(&self, ordinal: u64) -> Option<(Value, Value)> {
-        let slot = *self.slots.get(usize::try_from(self.window_of(ordinal)).ok()?)?;
+        let slot = *self
+            .slots
+            .get(usize::try_from(self.window_of(ordinal)).ok()?)?;
         if slot == u32::MAX {
             return None;
         }

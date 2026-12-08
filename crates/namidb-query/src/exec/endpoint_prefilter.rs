@@ -426,7 +426,11 @@ impl ProjectedNodeFilter for EndpointPrefilter<'_> {
         // Filter above would raise: only predicates that cannot fail (a
         // conjunction of comparisons and null tests of this node's keys,
         // literals and parameters) may refuse one.
-        if !self.predicates.iter().all(|predicate| self.infallible(predicate)) {
+        if !self
+            .predicates
+            .iter()
+            .all(|predicate| self.infallible(predicate))
+        {
             return true;
         }
         self.predicates
@@ -568,9 +572,8 @@ mod tests {
             .expect("pushed");
         assert!(filter.range_may_pass(0, &Value::I64(20), &Value::I64(30)));
         let infallible = where_of("m.date < $lo AND m.date IS NOT NULL AND m.date <> 3");
-        let filter =
-            EndpointPrefilter::build(&[&infallible], "m", Some(&keep(&["date"])), &params)
-                .expect("pushed");
+        let filter = EndpointPrefilter::build(&[&infallible], "m", Some(&keep(&["date"])), &params)
+            .expect("pushed");
         assert!(!filter.range_may_pass(0, &Value::I64(20), &Value::I64(30)));
 
         // Not in the projection: nothing to evaluate on.
