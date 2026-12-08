@@ -347,7 +347,7 @@ impl<'a> EndpointPrefilter<'a> {
         }
         let node = NodeValue {
             id: NodeId::from_uuid(uuid::Uuid::nil()),
-            labels: BTreeSet::new(),
+            labels: Default::default(),
             properties: BTreeMap::new(),
         };
         Some(Self {
@@ -422,9 +422,46 @@ impl ProjectedNodeFilter for EndpointPrefilter<'_> {
         let Some(key) = self.properties.get(slot) else {
             return true;
         };
+        // A refused range skips `accepts`, so it may not hide an error the
+        // Filter above would raise: only predicates that cannot fail (a
+        // conjunction of comparisons and null tests of this node's keys,
+        // literals and parameters) may refuse one.
+        if !self.predicates.iter().all(|predicate| self.infallible(predicate)) {
+            return true;
+        }
         self.predicates
             .iter()
             .all(|predicate| self.conjunction_may_pass(predicate, key, min, max))
+    }
+}
+
+impl EndpointPrefilter<'_> {
+    /// Whether evaluating `expr` cannot fail on any row: an `AND` of
+    /// comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`) and `IS [NOT] NULL`
+    /// tests whose operands are this node's keys, literals or parameters.
+    /// Comparisons of any two values answer true, false or null.
+    fn infallible(&self, expr: &Expression) -> bool {
+        use crate::parser::BinaryOp;
+        let operand = |e: &Expression| match &e.kind {
+            ExpressionKind::Literal(_) | ExpressionKind::Parameter(_) => true,
+            ExpressionKind::Property(access) => matches!(&access.target.kind,
+                ExpressionKind::Variable(id) if id.name == self.alias),
+            _ => false,
+        };
+        match &expr.kind {
+            ExpressionKind::Binary { op, left, right } => match op {
+                BinaryOp::And => self.infallible(left) && self.infallible(right),
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => operand(left) && operand(right),
+                _ => false,
+            },
+            ExpressionKind::IsNull { expr, .. } => operand(expr),
+            _ => false,
+        }
     }
 }
 
@@ -474,7 +511,7 @@ impl EndpointPrefilter<'_> {
         let mut row = Row::new();
         let node = NodeValue {
             id: NodeId::from_uuid(uuid::Uuid::nil()),
-            labels: BTreeSet::new(),
+            labels: Default::default(),
             properties: BTreeMap::from([(key.to_string(), RuntimeValue::from(probe.clone()))]),
         };
         row.set(self.alias.clone(), RuntimeValue::Node(Arc::new(node)));
@@ -524,6 +561,17 @@ mod tests {
         assert!(!filter.range_may_pass(0, &Value::I64(0), &Value::I64(9)));
         assert!(!filter.range_may_pass(0, &Value::I64(20), &Value::I64(30)));
         assert!(filter.range_may_pass(0, &Value::I64(19), &Value::I64(30)));
+        // A predicate that can fail on a row (an integer division by zero)
+        // never refuses a range: the Filter above must still raise it.
+        let fallible = where_of("m.date < $lo AND m.date / 0 > 1");
+        let filter = EndpointPrefilter::build(&[&fallible], "m", Some(&keep(&["date"])), &params)
+            .expect("pushed");
+        assert!(filter.range_may_pass(0, &Value::I64(20), &Value::I64(30)));
+        let infallible = where_of("m.date < $lo AND m.date IS NOT NULL AND m.date <> 3");
+        let filter =
+            EndpointPrefilter::build(&[&infallible], "m", Some(&keep(&["date"])), &params)
+                .expect("pushed");
+        assert!(!filter.range_may_pass(0, &Value::I64(20), &Value::I64(30)));
 
         // Not in the projection: nothing to evaluate on.
         assert!(EndpointPrefilter::build(&[&ok], "m", Some(&keep(&["x"])), &params).is_none());

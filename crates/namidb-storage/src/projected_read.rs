@@ -70,6 +70,44 @@ static SERVED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static RENTED: AtomicU64 = AtomicU64::new(0);
 static FILTERED: AtomicU64 = AtomicU64::new(0);
+static RANGE_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Nodes a [`ProjectedNodeFilter`] refused by a key-column block's
+/// minimum and maximum alone, without evaluating the filter, since process
+/// start (counted in [`projected_read_filtered`] too).
+pub fn projected_read_range_refused() -> u64 {
+    RANGE_REFUSED.load(Ordering::Relaxed)
+}
+
+/// `NAMIDB_KEY_COLUMN_RANGES=0` evaluates a projected filter on every row
+/// of a key column, never refusing a block by its minimum and maximum.
+pub const KEY_COLUMN_RANGES_ENV: &str = "NAMIDB_KEY_COLUMN_RANGES";
+
+static KEY_COLUMN_RANGES_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Force the key-column block-range refusal on or off for the whole
+/// process (`None` = environment). For tests and benchmarks.
+pub fn set_key_column_ranges_for_tests(enabled: Option<bool>) {
+    KEY_COLUMN_RANGES_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+fn key_column_ranges_enabled() -> bool {
+    match KEY_COLUMN_RANGES_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(KEY_COLUMN_RANGES_ENV))
+}
 
 /// Nodes a [`ProjectedNodeFilter`] dropped on the decoded property pages,
 /// before any view was built, since process start.
@@ -97,12 +135,15 @@ pub trait ProjectedNodeFilter: Send + Sync {
     /// `Some(Value::Null)` for a stored null.
     fn accepts(&self, values: &[Option<Value>]) -> bool;
 
-    /// KEY-COLUMN HOOK (storage format 4). Whether some node whose value of
-    /// `properties()[slot]` lies in `[min, max]` (non-null values of one
-    /// kind) may pass. `false` lets a reader with per-block min/max (the key
-    /// columns of `.npp` format 2) skip the block's rows without reading
-    /// their values. The page route here does not call it: it is the hook
-    /// the key-column read connects to. Always `true` is correct.
+    /// Key columns (storage format 4): whether some node whose value of
+    /// `properties()[slot]` lies in `[min, max]` (non-null, non-NaN values
+    /// of one kind, exact) may pass. When it answers `false` for a key
+    /// column's block, every row of that block whose value lies in the range
+    /// is refused without [`Self::accepts`]; rows without the property, with
+    /// a null or a NaN are still decided by [`Self::accepts`]. It must
+    /// therefore only answer `false` when `accepts` would refuse every such
+    /// node and could not fail on it. Pages carry no ranges and never call
+    /// it. Always `true` is correct.
     fn range_may_pass(&self, _slot: usize, _min: &Value, _max: &Value) -> bool {
         true
     }
@@ -952,12 +993,39 @@ impl<'a> Snapshot<'a> {
                 if !filled {
                     return Ok(Err(Miss::Decline));
                 }
+                // A row whose value of a filter property lies in its key-column
+                // block's range, a range the filter refuses as a whole
+                // (`ProjectedNodeFilter::range_may_pass`), is refused without
+                // evaluating the filter.
+                let mut refused = vec![false; rows.len()];
                 for (property, column) in &first_columns {
                     let Some(slot) = slots.iter().position(|name| name == *property) else {
                         continue;
                     };
+                    let mut verdict: Option<(u64, bool)> = None;
                     for (position, (row, _)) in rows.iter().enumerate() {
-                        if let Some(value) = column.get(*row as u64).to_value() {
+                        if refused[position] {
+                            continue;
+                        }
+                        let ordinal = *row as u64;
+                        if key_column_ranges_enabled() && column.in_block_range(ordinal) {
+                            let window = column.window_of(ordinal);
+                            let may_pass = match verdict {
+                                Some((at, may_pass)) if at == window => may_pass,
+                                _ => {
+                                    let may_pass = column.block_range(ordinal).is_none_or(
+                                        |(min, max)| filter.range_may_pass(slot, &min, &max),
+                                    );
+                                    verdict = Some((window, may_pass));
+                                    may_pass
+                                }
+                            };
+                            if !may_pass {
+                                refused[position] = true;
+                                continue;
+                            }
+                        }
+                        if let Some(value) = column.get(ordinal).to_value() {
                             values[position * width + slot] = Some(value);
                         }
                     }
@@ -965,7 +1033,10 @@ impl<'a> Snapshot<'a> {
                 let mut verdicts = Vec::with_capacity(rows.len());
                 let mut dropped = 0u64;
                 for (position, row_values) in values.chunks_mut(width.max(1)).enumerate() {
-                    let accepted = filter.accepts(row_values);
+                    let accepted = !refused[position] && filter.accepts(row_values);
+                    if refused[position] {
+                        RANGE_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    }
                     if accepted {
                         for (slot, value) in row_values.iter_mut().enumerate() {
                             if let Some(value) = value.take() {

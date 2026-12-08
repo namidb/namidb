@@ -893,6 +893,42 @@ impl KeyColumn {
         self.bytes
     }
 
+    /// The block window holding physical ordinal `ordinal`.
+    pub fn window_of(&self, ordinal: u64) -> u64 {
+        ordinal / u64::from(KEY_COLUMN_BLOCK_ROWS)
+    }
+
+    /// The validated minimum and maximum of the non-null, non-NaN values of
+    /// the block holding `ordinal`, as values of the column's kind; `None`
+    /// for a string column, an empty window, or a block without a range.
+    pub fn block_range(&self, ordinal: u64) -> Option<(Value, Value)> {
+        let slot = *self.slots.get(usize::try_from(self.window_of(ordinal)).ok()?)?;
+        if slot == u32::MAX {
+            return None;
+        }
+        let (min, max) = self.meta.blocks.get(slot as usize)?.min_max?;
+        let value = |bits: u64| match self.kind {
+            KeyColumnKind::Bool => Some(Value::Bool(bits == 1)),
+            KeyColumnKind::I64 => Some(Value::I64(bits as i64)),
+            KeyColumnKind::F64 => Some(Value::F64(f64::from_bits(bits))),
+            KeyColumnKind::Date => Some(Value::Date(bits as i64 as i32)),
+            KeyColumnKind::DateTime => Some(Value::DateTime(bits as i64)),
+            KeyColumnKind::Str => None,
+        };
+        Some((value(min)?, value(max)?))
+    }
+
+    /// Whether the cell at `ordinal` is a value its block's
+    /// [`Self::block_range`] covers: present, non-null, numeric and not NaN
+    /// (NaN is left out of a block's range).
+    pub fn in_block_range(&self, ordinal: u64) -> bool {
+        match self.get(ordinal) {
+            KeyCell::Bool(_) | KeyCell::I64(_) | KeyCell::Date(_) | KeyCell::DateTime(_) => true,
+            KeyCell::F64(value) => !value.is_nan(),
+            KeyCell::Absent | KeyCell::Null | KeyCell::Str(_) => false,
+        }
+    }
+
     /// The cell at physical ordinal `ordinal`.
     pub fn get(&self, ordinal: u64) -> KeyCell<'_> {
         let window = ordinal / u64::from(KEY_COLUMN_BLOCK_ROWS);
