@@ -5230,12 +5230,15 @@ impl<'mt> Snapshot<'mt> {
         // Slot key uses the logical node generation: an edge-only commit can
         // reuse the view, while a node mutation advances the generation.
         if let Some(shared) = &self.shared_node_cache {
-            if let Some(cached) = shared.get(&cache_key) {
+            if let Some(hit) = shared.get_weighed(&cache_key) {
                 namidb_core::profile::record("Snapshot::lookup_node.l2_hit", 0);
-                // Promote into L1 so subsequent intra-snap calls skip L2.
-                self.node_cache
-                    .insert_without_eviction(cache_key.clone(), cached.clone());
-                return Ok(cached);
+                // The L2 serves the next probe as well; copying the view into
+                // L1 too is the pre-3.7 behaviour, behind a switch.
+                if crate::node_cache::l1_promotion_enabled() {
+                    self.node_cache
+                        .insert_weighed_without_eviction(cache_key.clone(), hit.clone());
+                }
+                return Ok(hit.view);
             }
         }
 
@@ -5249,13 +5252,7 @@ impl<'mt> Snapshot<'mt> {
             .lookup_node_by_id(id)
             .await?
             .filter(|v| label.is_empty() || v.labels.contains(label));
-        // Insert into L1.
-        self.node_cache
-            .insert_without_eviction(cache_key.clone(), result.clone());
-        // Insert into L2 if attached.
-        if let Some(shared) = &self.shared_node_cache {
-            shared.insert(cache_key, result.clone());
-        }
+        self.cache_fresh_view(cache_key, &result);
         Ok(result)
     }
 
@@ -5276,10 +5273,12 @@ impl<'mt> Snapshot<'mt> {
             return Ok(cached);
         }
         if let Some(shared) = &self.shared_node_cache {
-            if let Some(cached) = shared.get(&cache_key) {
-                self.node_cache
-                    .insert_without_eviction(cache_key.clone(), cached.clone());
-                return Ok(cached);
+            if let Some(hit) = shared.get_weighed(&cache_key) {
+                if crate::node_cache::l1_promotion_enabled() {
+                    self.node_cache
+                        .insert_weighed_without_eviction(cache_key.clone(), hit.clone());
+                }
+                return Ok(hit.view);
             }
         }
         let result = self
@@ -5288,12 +5287,34 @@ impl<'mt> Snapshot<'mt> {
             .pop()
             .flatten()
             .filter(|v| label.is_empty() || v.labels.contains(label));
-        self.node_cache
-            .insert_without_eviction(cache_key.clone(), result.clone());
-        if let Some(shared) = &self.shared_node_cache {
-            shared.insert(cache_key, result.clone());
-        }
+        self.cache_fresh_view(cache_key, &result);
         Ok(result)
+    }
+
+    /// Put a freshly resolved view (or absence) into L1 and, when attached,
+    /// L2, weighing it once for both. Returns its
+    /// [`NodeView::estimated_bytes`] (`0` for an absence).
+    fn cache_fresh_view(
+        &self,
+        cache_key: crate::node_cache::NodeCacheKey,
+        view: &Option<NodeView>,
+    ) -> usize {
+        if self.node_cache.capacity_bytes() == 0 && self.shared_node_cache.is_none() {
+            return view.as_ref().map_or(0, NodeView::estimated_bytes);
+        }
+        let weighed = crate::node_cache::WeighedView::new(view.clone());
+        let retained = weighed.retained_bytes();
+        match &self.shared_node_cache {
+            Some(shared) => {
+                self.node_cache
+                    .insert_weighed_without_eviction(cache_key.clone(), weighed.clone());
+                shared.insert_weighed(cache_key, weighed);
+            }
+            None => self
+                .node_cache
+                .insert_weighed_without_eviction(cache_key, weighed),
+        }
+        retained
     }
 
     /// Labels probed for every id of a descriptor before the wide-schema
@@ -6190,10 +6211,14 @@ impl<'mt> Snapshot<'mt> {
         // memory account chunk by chunk, so a lookup over a hub's whole
         // neighbourhood stops at the limit instead of after resolving it.
         let mut retained = crate::cancel::RetainMeter::new();
-        let mut charge = |views: &[Option<NodeView>]| -> Result<()> {
+        // Each view's estimate comes from the chunk: a cache hit carries the
+        // one computed when the view entered the cache.
+        let mut charge = |views: &[Option<NodeView>], bytes: &[usize]| -> Result<()> {
             if retained.active() {
-                for view in views.iter().flatten() {
-                    retained.add(view.estimated_bytes())?;
+                for (view, bytes) in views.iter().zip(bytes) {
+                    if view.is_some() {
+                        retained.add(*bytes)?;
+                    }
                 }
             }
             Ok(())
@@ -6202,14 +6227,14 @@ impl<'mt> Snapshot<'mt> {
             let mut out = Vec::with_capacity(ids.len());
             for slice in ids.chunks(chunk) {
                 crate::cancel::check()?;
-                let views = self.batch_lookup_nodes_chunk(label, slice).await?;
-                charge(&views)?;
+                let (views, bytes) = self.batch_lookup_nodes_chunk(label, slice).await?;
+                charge(&views, &bytes)?;
                 out.extend(views);
             }
             return Ok(out);
         }
-        let views = self.batch_lookup_nodes_chunk(label, ids).await?;
-        charge(&views)?;
+        let (views, bytes) = self.batch_lookup_nodes_chunk(label, ids).await?;
+        charge(&views, &bytes)?;
         Ok(views)
     }
 
@@ -6240,16 +6265,35 @@ impl<'mt> Snapshot<'mt> {
         out
     }
 
+    /// One chunk of [`Self::batch_lookup_nodes`]: the views, and beside
+    /// them each view's [`NodeView::estimated_bytes`] (`0` where absent).
     async fn batch_lookup_nodes_chunk(
         &self,
         label: &str,
         ids: &[NodeId],
-    ) -> Result<Vec<Option<NodeView>>> {
+    ) -> Result<(Vec<Option<NodeView>>, Vec<usize>)> {
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let mut out: Vec<Option<NodeView>> = vec![None; ids.len()];
+        let mut out_bytes: Vec<usize> = vec![0; ids.len()];
+        // Hand `view` to every output slot of one id: copies for all but the
+        // last, which takes the view itself.
+        let place = |out: &mut [Option<NodeView>],
+                     out_bytes: &mut [usize],
+                     outputs: &[usize],
+                     view: Option<NodeView>,
+                     bytes: usize| {
+            if let Some((&last, rest)) = outputs.split_last() {
+                for &i in rest {
+                    out[i] = view.clone();
+                    out_bytes[i] = bytes;
+                }
+                out[last] = view;
+                out_bytes[last] = bytes;
+            }
+        };
 
         // Group output indices by id_bytes so duplicate `ids` map to the
         // same view, and so the L2 / SST passes only do unique work.
@@ -6271,19 +6315,19 @@ impl<'mt> Snapshot<'mt> {
         for ((id_bytes, outputs), cached) in unique_ids
             .iter()
             .map(|id_bytes| (id_bytes, &id_to_outputs[id_bytes]))
-            .zip(self.node_cache.get_many(&l1_keys))
+            .zip(self.node_cache.get_many_weighed(&l1_keys))
         {
-            if let Some(cached) = cached {
+            if let Some(hit) = cached {
                 namidb_core::profile::record("Snapshot::batch_lookup_nodes.l1_hit", 0);
-                for &i in outputs {
-                    out[i] = cached.clone();
-                }
+                let bytes = hit.retained_bytes();
+                place(&mut out, &mut out_bytes, outputs, hit.view, bytes);
                 pending.remove(id_bytes);
             }
         }
 
         // L2 cache pass: same logic against the cross-snapshot cache.
         if let Some(shared) = &self.shared_node_cache {
+            let promote = crate::node_cache::l1_promotion_enabled();
             let pending_ids = pending.iter().copied().collect::<Vec<_>>();
             let pending_keys = pending_ids
                 .iter()
@@ -6294,21 +6338,28 @@ impl<'mt> Snapshot<'mt> {
             for ((id_bytes, key), cached) in pending_ids
                 .iter()
                 .zip(&pending_keys)
-                .zip(shared.get_many(&pending_keys))
+                .zip(shared.get_many_weighed(&pending_keys))
             {
-                if let Some(cached) = cached {
+                if let Some(hit) = cached {
                     namidb_core::profile::record("Snapshot::batch_lookup_nodes.l2_hit", 0);
-                    for &i in &id_to_outputs[id_bytes] {
-                        out[i] = cached.clone();
+                    let bytes = hit.retained_bytes();
+                    let outputs = &id_to_outputs[id_bytes];
+                    // The L2 serves the next probe as well; copying the view
+                    // into L1 too is the pre-3.7 behaviour, behind a switch.
+                    if promote {
+                        place(&mut out, &mut out_bytes, outputs, hit.view.clone(), bytes);
+                        self.node_cache
+                            .insert_weighed_without_eviction(key.clone(), hit);
+                    } else {
+                        place(&mut out, &mut out_bytes, outputs, hit.view, bytes);
                     }
-                    self.node_cache.insert_without_eviction(key.clone(), cached);
                     pending.remove(id_bytes);
                 }
             }
         }
 
         if pending.is_empty() {
-            return Ok(out);
+            return Ok((out, out_bytes));
         }
 
         // Aggregate winners across memtable + every (Nodes, label) SST
@@ -6716,26 +6767,25 @@ impl<'mt> Snapshot<'mt> {
 
         // 3. Push every (resolved or negative) outcome into the output
         // vector and populate the cache tiers.
-        let shared = self.shared_node_cache.clone();
         for id_bytes in &pending {
             let view = winners
                 .remove(id_bytes)
                 .map(|(_, v)| v)
                 .unwrap_or(None)
                 .filter(|v| label.is_empty() || v.labels.contains(label));
-            for &i in &id_to_outputs[id_bytes] {
-                out[i] = view.clone();
-            }
             let id = NodeId::from_uuid(Uuid::from_bytes(*id_bytes));
             let cache_key = self.node_cache_key(label, id);
-            self.node_cache
-                .insert_without_eviction(cache_key.clone(), view.clone());
-            if let Some(ref shared) = shared {
-                shared.insert(cache_key, view);
-            }
+            let bytes = self.cache_fresh_view(cache_key, &view);
+            place(
+                &mut out,
+                &mut out_bytes,
+                &id_to_outputs[id_bytes],
+                view,
+                bytes,
+            );
         }
 
-        Ok(out)
+        Ok((out, out_bytes))
     }
 
     /// Force the legacy uncached path. Bypasses both L1 and L2. Used by

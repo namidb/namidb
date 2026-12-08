@@ -30,8 +30,9 @@
 //! 2. **L2** — this cache (`Arc`-shared across snapshots).
 //! 3. **L3** — `Snapshot::lookup_node_uncached` (the SST walk).
 //!
-//! On L2 hit we promote into L1 so the rest of the snapshot bypasses L2
-//! entirely. On L3 hit we insert into both L1 and L2.
+//! On L3 hit we insert into both L1 and L2, weighing the view once for
+//! both ([`WeighedView`]). An L2 hit is served from the L2 alone; before
+//! 3.7 it was also copied into L1 (`NAMIDB_NODE_CACHE_L1_PROMOTE=1`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -59,6 +60,36 @@ pub fn node_cache_enabled() -> bool {
     std::env::var("NAMIDB_NODE_CACHE")
         .map(|v| v != "0")
         .unwrap_or(true)
+}
+
+/// Environment switch for [`NodeViewCache::get_many_weighed`]'s shard
+/// grouping; `0` / `off` / `false` probes key by key, as before 3.7.
+pub const NODE_CACHE_GROUPED_PROBES_ENV: &str = "NAMIDB_NODE_CACHE_GROUPED_PROBES";
+
+fn grouped_probes_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(NODE_CACHE_GROUPED_PROBES_ENV))
+}
+
+/// Environment switch: `1` / `on` / `true` copies a view found in the
+/// shared L2 into the snapshot's L1 as well, as before 3.7. By default an
+/// L2 hit is served from the L2 alone: the copy cost a write lock, a map
+/// insert and two reference-count updates per node, and the L2 serves the
+/// next probe of the same view as well as the L1 would.
+pub const NODE_CACHE_L1_PROMOTE_ENV: &str = "NAMIDB_NODE_CACHE_L1_PROMOTE";
+
+/// Whether an L2 hit is also copied into the snapshot's L1
+/// ([`NODE_CACHE_L1_PROMOTE_ENV`]).
+pub fn l1_promotion_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var(NODE_CACHE_L1_PROMOTE_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        )
+    })
 }
 
 /// Read `NAMIDB_NODE_CACHE_BUDGET_MIB` or fall back to
@@ -562,6 +593,38 @@ impl std::hash::Hash for SlotKey {
 /// ⇔ "materialised NodeView".
 pub type CachedNodeView = Option<NodeView>;
 
+/// A cached view with the two sizes the read path needs of it, computed
+/// once when the view first enters a cache and carried with it from then on:
+/// its share of a cache's budget ([`approx_size`], before the key's part)
+/// and the bytes a query's memory account is charged for keeping it
+/// ([`NodeView::estimated_bytes`], `0` for a cached absence). A hit hands
+/// both back, so neither an L2-to-L1 copy nor the caller's memory charge
+/// walks the view's properties again.
+#[derive(Clone, Debug)]
+pub struct WeighedView {
+    pub view: CachedNodeView,
+    size: usize,
+    retained: usize,
+}
+
+impl WeighedView {
+    /// Weigh `view` (walks its labels and properties once).
+    pub fn new(view: CachedNodeView) -> Self {
+        let size = approx_size(&view);
+        let retained = view.as_ref().map_or(0, NodeView::estimated_bytes);
+        WeighedView {
+            view,
+            size,
+            retained,
+        }
+    }
+
+    /// [`NodeView::estimated_bytes`] of the view, `0` for an absence.
+    pub fn retained_bytes(&self) -> usize {
+        self.retained
+    }
+}
+
 /// Counters of one shard, on its own cache lines so concurrent probes of
 /// different shards never write the same line.
 #[derive(Debug, Default)]
@@ -576,6 +639,10 @@ struct Entry {
     scope: NodeKeyScope,
     view: CachedNodeView,
     weight: usize,
+    /// [`WeighedView::size`] and [`WeighedView::retained`] of `view`, kept
+    /// so a hit hands them back without weighing the view again.
+    size: usize,
+    retained: usize,
     /// Hits since insertion or since the last eviction pass, capped at
     /// [`MAX_FREQ`]. Atomic so a hit only needs the shard's read lock.
     freq: AtomicU8,
@@ -651,7 +718,7 @@ impl ShardState {
         &mut self,
         slot: SlotKey,
         scope: NodeKeyScope,
-        view: CachedNodeView,
+        weighed: WeighedView,
         weight: usize,
         main: bool,
     ) {
@@ -668,8 +735,10 @@ impl ShardState {
             slot,
             Entry {
                 scope,
-                view,
+                view: weighed.view,
                 weight,
+                size: weighed.size,
+                retained: weighed.retained,
                 freq: AtomicU8::new(0),
                 seq,
                 main,
@@ -921,11 +990,22 @@ impl NodeViewCache {
     }
 
     #[inline]
-    fn probe(&self, key: &NodeCacheKey) -> Option<CachedNodeView> {
-        let slot = key.slot();
-        let shard = self.shard(&slot);
-        let state = Self::read(shard);
-        match state.map.get(&slot) {
+    fn shard_index(&self, slot: &SlotKey) -> usize {
+        use std::hash::BuildHasher;
+        let hash = self.hasher.hash_one(slot);
+        ((hash >> 40) & self.shard_mask) as usize
+    }
+
+    /// Look `slot` up in an already locked shard, banking a hit on the
+    /// entry. The caller counts the hit or miss.
+    #[inline]
+    fn probe_locked(
+        &self,
+        state: &ShardState,
+        slot: &SlotKey,
+        key: &NodeCacheKey,
+    ) -> Option<WeighedView> {
+        match state.map.get(slot) {
             Some(entry) if entry.scope.same(&key.scope) => {
                 if self.policy == EvictionPolicy::S3Fifo {
                     let freq = entry.freq.load(Ordering::Relaxed);
@@ -934,19 +1014,37 @@ impl NodeViewCache {
                         entry.freq.store(freq + 1, Ordering::Relaxed);
                     }
                 }
-                shard.stats.hits.fetch_add(1, Ordering::Relaxed);
-                Some(entry.view.clone())
+                Some(WeighedView {
+                    view: entry.view.clone(),
+                    size: entry.size,
+                    retained: entry.retained,
+                })
             }
-            _ => {
-                shard.stats.misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
+            _ => None,
         }
+    }
+
+    fn probe(&self, key: &NodeCacheKey) -> Option<WeighedView> {
+        let slot = key.slot();
+        let shard = self.shard(&slot);
+        let hit = self.probe_locked(&Self::read(shard), &slot, key);
+        let counter = if hit.is_some() {
+            &shard.stats.hits
+        } else {
+            &shard.stats.misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        hit
     }
 
     /// Probe the cache. Returns `Some(cached)` on hit (positive or
     /// negative), `None` on miss. Increments hit/miss counters.
     pub fn get(&self, key: &NodeCacheKey) -> Option<CachedNodeView> {
+        self.probe(key).map(|hit| hit.view)
+    }
+
+    /// [`Self::get`] with the view's weights (see [`WeighedView`]).
+    pub fn get_weighed(&self, key: &NodeCacheKey) -> Option<WeighedView> {
         self.probe(key)
     }
 
@@ -956,13 +1054,75 @@ impl NodeViewCache {
     /// [`Self::get`]: `None` is a miss, `Some(None)` is a cached tombstone /
     /// absent result. Output order and duplicates match `keys`.
     pub fn get_many(&self, keys: &[NodeCacheKey]) -> Vec<Option<CachedNodeView>> {
-        keys.iter().map(|key| self.probe(key)).collect()
+        self.get_many_weighed(keys)
+            .into_iter()
+            .map(|hit| hit.map(|hit| hit.view))
+            .collect()
+    }
+
+    /// [`Self::get_many`] with each view's weights (see [`WeighedView`]).
+    ///
+    /// The keys are probed shard by shard: each shard's read lock is taken
+    /// once for all of its keys and its hit and miss counters are added to
+    /// once, instead of once per key. Those lock words and counters are
+    /// shared by every thread probing the cache, so per-key updates moved
+    /// their cache lines between cores on every node of a batch.
+    /// `NAMIDB_NODE_CACHE_GROUPED_PROBES=0` probes key by key.
+    pub fn get_many_weighed(&self, keys: &[NodeCacheKey]) -> Vec<Option<WeighedView>> {
+        if keys.len() < 2 || !grouped_probes_enabled() {
+            return keys.iter().map(|key| self.probe(key)).collect();
+        }
+        let mut order: Vec<(u32, u32)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (self.shard_index(&key.slot()) as u32, i as u32))
+            .collect();
+        order.sort_unstable();
+        let mut out: Vec<Option<WeighedView>> = vec![None; keys.len()];
+        let mut start = 0;
+        while start < order.len() {
+            let shard_index = order[start].0;
+            let end = start
+                + order[start..]
+                    .iter()
+                    .take_while(|(shard, _)| *shard == shard_index)
+                    .count();
+            let shard = &self.shards[shard_index as usize];
+            let (mut hits, mut misses) = (0u64, 0u64);
+            {
+                let state = Self::read(shard);
+                for &(_, i) in &order[start..end] {
+                    let key = &keys[i as usize];
+                    let hit = self.probe_locked(&state, &key.slot(), key);
+                    if hit.is_some() {
+                        hits += 1;
+                    } else {
+                        misses += 1;
+                    }
+                    out[i as usize] = hit;
+                }
+            }
+            if hits > 0 {
+                shard.stats.hits.fetch_add(hits, Ordering::Relaxed);
+            }
+            if misses > 0 {
+                shard.stats.misses.fetch_add(misses, Ordering::Relaxed);
+            }
+            start = end;
+        }
+        out
     }
 
     /// Insert (or overwrite) the entry for `key`, evicting by the cache's
     /// policy (see [`NodeViewCache`]) until it fits its shard.
     pub fn insert(&self, key: NodeCacheKey, view: CachedNodeView) {
-        let weight = entry_weight(&key, &view);
+        self.insert_weighed(key, WeighedView::new(view));
+    }
+
+    /// [`Self::insert`] of a view already weighed (a hit of another cache,
+    /// or one weighed once for both tiers).
+    pub fn insert_weighed(&self, key: NodeCacheKey, view: WeighedView) {
+        let weight = weighed_entry_weight(&key, &view);
         let slot = key.slot();
         let shard = self.shard(&slot);
         shard.stats.inserts.fetch_add(1, Ordering::Relaxed);
@@ -1002,6 +1162,14 @@ impl NodeViewCache {
         if self.capacity_bytes == 0 {
             return;
         }
+        self.insert_weighed_without_eviction(key, WeighedView::new(view));
+    }
+
+    /// [`Self::insert_without_eviction`] of a view already weighed.
+    pub fn insert_weighed_without_eviction(&self, key: NodeCacheKey, view: WeighedView) {
+        if self.capacity_bytes == 0 {
+            return;
+        }
         let slot = key.slot();
         let shard = self.shard(&slot);
         let mut state = Self::write(shard);
@@ -1009,7 +1177,7 @@ impl NodeViewCache {
         if !present && state.used_bytes() >= state.capacity_bytes {
             return;
         }
-        let weight = entry_weight(&key, &view);
+        let weight = weighed_entry_weight(&key, &view);
         let was_main = state.remove(&slot).is_some_and(|previous| previous.main);
         if state.used_bytes().saturating_add(weight) > state.capacity_bytes {
             return;
@@ -1100,9 +1268,19 @@ impl NodeViewCache {
 /// keys from one snapshot normally share it through `Arc<str>`. That
 /// conservative overcount is what bounds adversarial multi-tenant churn where
 /// every entry arrives with a distinct, long namespace allocation.
+#[cfg(test)]
 fn entry_weight(key: &NodeCacheKey, view: &CachedNodeView) -> usize {
+    key_weight(key, approx_size(view))
+}
+
+/// [`entry_weight`] from the view size a [`WeighedView`] carries.
+fn weighed_entry_weight(key: &NodeCacheKey, view: &WeighedView) -> usize {
+    key_weight(key, view.size)
+}
+
+fn key_weight(key: &NodeCacheKey, view_size: usize) -> usize {
     const INDEX_OVERHEAD_BYTES: usize = 256;
-    approx_size(view)
+    view_size
         // The entry keeps the key's scope (namespace, label, hash) alive; a
         // scope is shared by the keys of one snapshot, charged per entry.
         .saturating_add(key.label().len().saturating_mul(2))
@@ -1653,6 +1831,93 @@ mod tests {
         assert_eq!(c.entries(), 0);
         assert_eq!(c.used_bytes(), 0);
         assert_eq!(c.audit().3, 0, "prune drops the queue slots too");
+    }
+
+    #[test]
+    fn weighed_views_carry_the_weights_an_insert_computes() {
+        let key = NodeCacheKey::new(NS, 1, "Person", nid(1));
+        let view = Some(make_view("Alice"));
+        let weighed = WeighedView::new(view.clone());
+        assert_eq!(
+            weighed.retained_bytes(),
+            view.as_ref().unwrap().estimated_bytes()
+        );
+        assert_eq!(WeighedView::new(None).retained_bytes(), 0);
+        assert_eq!(
+            weighed_entry_weight(&key, &weighed),
+            entry_weight(&key, &view)
+        );
+        // An L2 hit copied into an L1 is charged exactly what a fresh
+        // insert of the same view is.
+        let l2 = NodeViewCache::new(1024 * 1024);
+        let l1_copy = NodeViewCache::new(1024 * 1024);
+        let l1_fresh = NodeViewCache::new(1024 * 1024);
+        l2.insert(key.clone(), view.clone());
+        let hit = l2.get_weighed(&key).expect("hit");
+        assert_eq!(hit.retained_bytes(), weighed.retained_bytes());
+        l1_copy.insert_weighed_without_eviction(key.clone(), hit);
+        l1_fresh.insert_without_eviction(key.clone(), view);
+        assert_eq!(l1_copy.used_bytes(), l1_fresh.used_bytes());
+        assert_eq!(l1_copy.used_bytes(), l2.used_bytes());
+        let (_, recomputed, accounted, _, entries) = l1_copy.audit();
+        assert_eq!(
+            (recomputed, accounted, entries),
+            (l2.used_bytes(), l2.used_bytes(), 1)
+        );
+    }
+
+    #[test]
+    fn grouped_batch_probes_keep_order_duplicates_and_exact_counters() {
+        // Many shards, keys spread over them, probed in one batch.
+        let c = NodeViewCache::new(64 * MIN_SHARD_BYTES);
+        assert!(c.shards.len() > 1);
+        let keys: Vec<NodeCacheKey> = (0..200u32)
+            .map(|n| NodeCacheKey::new(NS, 1, "Person", wide_nid(n)))
+            .collect();
+        for (n, key) in keys.iter().enumerate() {
+            match n % 3 {
+                0 => c.insert(key.clone(), Some(make_view(&format!("v{n}")))),
+                1 => c.insert(key.clone(), None),
+                _ => {}
+            }
+        }
+        let mut probe = keys.clone();
+        probe.extend(keys.iter().rev().take(50).cloned());
+        let got = c.get_many_weighed(&probe);
+        let one_by_one: Vec<Option<CachedNodeView>> = probe.iter().map(|k| c.get(k)).collect();
+        assert_eq!(got.len(), probe.len());
+        for (i, (hit, single)) in got.iter().zip(&one_by_one).enumerate() {
+            let n = if i < 200 { i } else { 199 - (i - 200) };
+            match n % 3 {
+                0 => {
+                    let view = hit.as_ref().and_then(|h| h.view.as_ref()).expect("view");
+                    assert_eq!(
+                        view.properties.get("name"),
+                        Some(&Value::Str(format!("v{n}")))
+                    );
+                    assert_eq!(
+                        hit.as_ref().unwrap().retained_bytes(),
+                        view.estimated_bytes()
+                    );
+                }
+                1 => assert!(matches!(hit, Some(h) if h.view.is_none())),
+                _ => assert!(hit.is_none()),
+            }
+            assert_eq!(hit.as_ref().map(|h| h.view.clone()), *single);
+        }
+        let expected_hits = probe
+            .iter()
+            .filter(|k| {
+                let n = keys.iter().position(|x| x == *k).unwrap();
+                n % 3 != 2
+            })
+            .count() as u64;
+        let expected_misses = probe.len() as u64 - expected_hits;
+        // Both passes counted: the grouped one and the key-by-key one.
+        assert_eq!(c.hits(), 2 * expected_hits);
+        assert_eq!(c.misses(), 2 * expected_misses);
+        assert_eq!(c.get_many(&probe).len(), probe.len());
+        assert_eq!(c.hits(), 3 * expected_hits);
     }
 
     #[test]

@@ -463,7 +463,7 @@ impl Snapshot<'_> {
         let mut out = Vec::with_capacity(ids.len());
         for slice in ids.chunks(chunk) {
             crate::cancel::check()?;
-            out.extend(self.batch_lookup_nodes_chunk(label, slice).await?);
+            out.extend(self.batch_lookup_nodes_chunk(label, slice).await?.0);
         }
         Ok(out)
     }
