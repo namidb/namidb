@@ -4650,6 +4650,7 @@ mod tests {
         // value. Real coverage lives in `mapping::tests` and in the
         // server-side integration test.
         let _ = NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
             labels: std::iter::once("X".to_string())
                 .collect::<std::collections::BTreeSet<_>>()

@@ -3132,6 +3132,7 @@ async fn apply_create(
                 note_created_node(outcome, id);
                 row_created.push(id);
                 let node_value = NodeValue {
+                    heap: Default::default(),
                     id,
                     labels: labels
                         .iter()
@@ -3288,6 +3289,7 @@ async fn apply_node_property_run(
         unreachable!("node_property_run checked the binding");
     };
     let mut node = Arc::unwrap_or_clone(node);
+    node.heap.forget();
     let label_vec: Vec<String> = node.labels.iter().cloned().collect();
     let mut core_props = node_runtime_props_to_core(&node.properties)?;
     let mut keys: Vec<&str> = Vec::with_capacity(items.len());
@@ -3331,6 +3333,7 @@ async fn apply_node_property_run(
         .map_err(ExecError::from)?;
     outcome.properties_set += items.len() as u64;
     let updated = NodeValue {
+        heap: Default::default(),
         id: node.id,
         labels: node.labels,
         properties: runtime_props,
@@ -3490,6 +3493,7 @@ async fn apply_set(
                         .map_err(ExecError::from)?;
                     outcome.properties_set += 1;
                     let updated = NodeValue {
+                        heap: Default::default(),
                         id: n.id,
                         labels: n.labels,
                         properties: runtime_props,
@@ -3544,6 +3548,7 @@ async fn apply_set(
         } => match row.get(target_alias).cloned() {
             Some(RuntimeValue::Node(n)) => {
                 let mut n = Arc::unwrap_or_clone(n);
+                n.heap.forget();
                 // Union the new labels into the node's set, then re-upsert
                 // (keyed by id) so the row carries the full set.
                 let added_labels: Vec<String> = labels
@@ -3586,6 +3591,7 @@ async fn apply_set(
                     .map_err(ExecError::from)?;
                 outcome.labels_set += added_labels.len() as u64;
                 let updated = NodeValue {
+                    heap: Default::default(),
                     id: n.id,
                     labels: n.labels,
                     properties: runtime_props,
@@ -3697,6 +3703,7 @@ async fn apply_set_map(
                 .map_err(ExecError::from)?;
             outcome.properties_set += incoming.len() as u64;
             let updated = NodeValue {
+                heap: Default::default(),
                 id: n.id,
                 labels: n.labels,
                 properties: final_runtime,
@@ -3763,6 +3770,7 @@ async fn apply_remove(
         RemoveOp::Property { target_alias, key } => match row.get(target_alias).cloned() {
             Some(RuntimeValue::Node(n)) => {
                 let mut n = Arc::unwrap_or_clone(n);
+                n.heap.forget();
                 let labels: Vec<String> = n.labels.iter().cloned().collect();
                 if let Some(label) = not_null_label(writer, &labels, key) {
                     return Err(ExecError::Constraint(format!(
@@ -3782,7 +3790,7 @@ async fn apply_remove(
                 writer
                     .upsert_node_with_labels(n.labels.iter().cloned(), n.id, &record)
                     .map_err(ExecError::from)?;
-                n.properties.remove(key);
+                n.properties_mut().remove(key);
                 outcome.properties_set += 1;
                 synchronize_node_bindings(&mut row, &n);
             }
@@ -3814,6 +3822,7 @@ async fn apply_remove(
         } => match row.get(target_alias).cloned() {
             Some(RuntimeValue::Node(n)) => {
                 let mut n = Arc::unwrap_or_clone(n);
+                n.heap.forget();
                 // Set difference, then re-upsert (keyed by id). A node may end
                 // up with zero labels — Cypher permits unlabelled nodes.
                 let removed = labels

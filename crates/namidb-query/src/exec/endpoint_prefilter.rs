@@ -520,6 +520,7 @@ impl<'a> EndpointPrefilter<'a> {
             return None;
         }
         let node = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(uuid::Uuid::nil()),
             labels: Default::default(),
             properties: BTreeMap::new(),
@@ -752,6 +753,7 @@ impl ProjectedNodeFilter for EndpointPrefilter<'_> {
                 return true;
             };
             let node = Arc::make_mut(node);
+            node.heap.forget();
             for (key, value) in self.properties.iter().zip(values) {
                 match value {
                     Some(value) => {
@@ -883,6 +885,7 @@ impl EndpointPrefilter<'_> {
         let probe = if smallest { min } else { max };
         let mut row = Row::new();
         let node = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(uuid::Uuid::nil()),
             labels: Default::default(),
             properties: BTreeMap::from([(key.to_string(), RuntimeValue::from(probe.clone()))]),

@@ -1568,6 +1568,9 @@ struct SharedNodeHeaps {
 
 impl SharedNodeHeaps {
     fn node(&mut self, node: &Arc<NodeValue>) -> usize {
+        if row_heap_memo_enabled() {
+            return node_heap_remembered(node);
+        }
         if Arc::strong_count(node) == 1 || !shared_heap_memo_enabled() {
             return node_heap(node);
         }
@@ -1602,6 +1605,45 @@ impl std::hash::Hasher for AddressHasher {
 fn shared_heap_memo_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_SHARED_HEAP_MEMO"))
+}
+
+thread_local! {
+    static ROW_HEAP_MEMO_FORCED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 3.7: whether node values (and, below, rows) remember their heap
+/// estimate (`NodeValue::heap`) so the accounting sizes each once instead
+/// of walking every node's properties at every operator boundary.
+/// `NAMIDB_ROW_HEAP_MEMO=0` walks them every time, as before (the same
+/// numbers, slower).
+pub(crate) fn row_heap_memo_enabled() -> bool {
+    if let Some(forced) = ROW_HEAP_MEMO_FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_ROW_HEAP_MEMO"))
+}
+
+/// Force [`row_heap_memo_enabled`] for the calling thread (`None` restores
+/// the process setting); differential tests.
+#[doc(hidden)]
+pub fn set_row_heap_memo_for_tests(on: Option<bool>) {
+    ROW_HEAP_MEMO_FORCED.with(|cell| cell.set(on));
+}
+
+/// [`node_heap`], remembered in the node (3.7). A node is changed in place
+/// only through code that forgets the memo (`NodeValue::properties_mut`,
+/// `NodeHeapMemo::forget`), and a copy starts without one; debug builds
+/// check every remembered size against a fresh walk.
+pub(crate) fn node_heap_remembered(node: &NodeValue) -> usize {
+    if let Some(bytes) = node.heap.get() {
+        debug_assert_eq!(bytes, node_heap(node), "a node's remembered heap is stale");
+        return bytes;
+    }
+    let bytes = node_heap(node);
+    node.heap.set(bytes);
+    bytes
 }
 
 pub(crate) fn node_heap(node: &NodeValue) -> usize {
@@ -1862,6 +1904,7 @@ mod tests {
     fn shared_nodes_are_charged_to_every_holder() {
         let node = |name: &str| {
             Arc::new(NodeValue {
+                heap: Default::default(),
                 id: namidb_core::id::NodeId::new(),
                 labels: ["Person".to_string()]
                     .into_iter()
@@ -1930,6 +1973,37 @@ mod tests {
         copied_meter.active = true;
         copied_meter.observe(&copied).unwrap();
         assert_eq!(meter.bytes, copied_meter.bytes);
+    }
+
+    /// 3.7: a node's remembered size equals a fresh walk, also after the
+    /// node is changed in place or copied, with the memo on or off.
+    #[test]
+    fn remembered_node_sizes_equal_a_fresh_walk() {
+        for memo in [true, false] {
+            set_row_heap_memo_for_tests(Some(memo));
+            let mut node = Arc::new(NodeValue::new(
+                namidb_core::id::NodeId::new(),
+                ["Person".to_string()]
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into(),
+                [("name".to_string(), RuntimeValue::String("a".repeat(50)))]
+                    .into_iter()
+                    .collect(),
+            ));
+            let value = RuntimeValue::Node(node.clone());
+            assert_eq!(estimate_value_bytes(&value), node_heap(&node));
+            assert_eq!(estimate_value_bytes(&value), node_heap(&node));
+            drop(value);
+            Arc::make_mut(&mut node)
+                .properties_mut()
+                .insert("bio".into(), RuntimeValue::String("b".repeat(300)));
+            let value = RuntimeValue::Node(node.clone());
+            assert_eq!(estimate_value_bytes(&value), node_heap(&node));
+            let copy = RuntimeValue::Node(Arc::new((*node).clone()));
+            assert_eq!(estimate_value_bytes(&copy), estimate_value_bytes(&value));
+        }
+        set_row_heap_memo_for_tests(None);
     }
 
     #[test]

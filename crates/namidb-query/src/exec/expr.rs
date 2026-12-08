@@ -2666,6 +2666,7 @@ mod tests {
     #[test]
     fn property_take_on_a_shared_node_leaves_it_whole() {
         let node = Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
             labels: Default::default(),
             properties: [("k".to_string(), RuntimeValue::String("v".into()))]
@@ -2846,6 +2847,7 @@ mod tests {
         let mut props = BTreeMap::new();
         props.insert("name".into(), RuntimeValue::String("Ada".into()));
         let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -3453,6 +3455,7 @@ mod tests {
     fn dot_underscore_id_on_node_returns_uuid_string() {
         let id = namidb_core::id::NodeId::new();
         let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -3473,6 +3476,7 @@ mod tests {
         let mut props = BTreeMap::new();
         props.insert("id".into(), RuntimeValue::String("external-42".into()));
         let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -3489,6 +3493,7 @@ mod tests {
         // No user-defined `id` property → accessor must yield Null, not
         // fall back to the internal NodeId.
         let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -3503,6 +3508,7 @@ mod tests {
     #[test]
     fn label_eq_internal_function() {
         let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()

@@ -4588,6 +4588,7 @@ pub(crate) async fn execute_expand_projected_into(
                                 }
                             } else if skip_target_materialize {
                                 Some(NodeValue {
+                                    heap: Default::default(),
                                     id: target_id,
                                     labels: stub_labels.clone(),
                                     properties: std::collections::BTreeMap::new(),
@@ -5374,6 +5375,7 @@ async fn execute_expand_level_window(
                                 }
                             }
                             let stub = || NodeValue {
+                                heap: Default::default(),
                                 id: target_id,
                                 labels: stub_labels.clone(),
                                 properties: std::collections::BTreeMap::new(),
@@ -7202,6 +7204,7 @@ async fn db_schema_procedure(
                     properties.insert("indexes".to_string(), RuntimeValue::List(indexes));
                     properties.insert("constraints".to_string(), RuntimeValue::List(constraints));
                     RuntimeValue::Node(Arc::new(NodeValue {
+                        heap: Default::default(),
                         id: virtual_schema_node_id(&label),
                         labels: BTreeSet::from([label]).into(),
                         properties,
@@ -7744,6 +7747,7 @@ async fn hydrate_ranked(
                     Some(exists) => {
                         for (id, exists) in chunk.iter().zip(exists) {
                             out.push(exists.then(|| NodeValue {
+                                heap: Default::default(),
                                 id: *id,
                                 labels: BTreeSet::from([label.to_string()]).into(),
                                 properties: std::collections::BTreeMap::new(),
@@ -7914,7 +7918,7 @@ async fn bind_vector_nodes(
             None => {
                 if let Some(RuntimeValue::Node(node)) = row.bindings.get_mut("node") {
                     Arc::make_mut(node)
-                        .properties
+                        .properties_mut()
                         .retain(|name, _| keys.iter().any(|key| key == name));
                 }
             }
@@ -10699,7 +10703,7 @@ async fn hybrid_search_procedure(
                 node = Arc::unwrap_or_clone(checked);
             }
             if let Some(keys) = kept_keys.as_ref() {
-                node.properties.retain(|name, _| keys.contains(name));
+                node.properties_mut().retain(|name, _| keys.contains(name));
             }
             raw.push(vec![
                 RuntimeValue::Node(Arc::new(node)),
@@ -10728,6 +10732,7 @@ async fn hybrid_search_procedure(
 /// empty — the procedure output is about identity + score/component).
 fn node_runtime(id: NodeId) -> RuntimeValue {
     RuntimeValue::Node(Arc::new(NodeValue {
+        heap: Default::default(),
         id,
         labels: BTreeSet::new().into(),
         properties: std::collections::BTreeMap::new(),
@@ -17821,6 +17826,7 @@ async fn try_indexed_ordered_node_prefix(
                 Row::new().with(
                     alias.clone(),
                     RuntimeValue::Node(Arc::new(NodeValue {
+                        heap: Default::default(),
                         id: *id,
                         labels: BTreeSet::from([label.clone()]).into(),
                         properties,
@@ -21594,6 +21600,7 @@ async fn execute_expand_factor(
                         slots.push(Slot {
                             name: target_arc.clone(),
                             value: RuntimeValue::Node(Arc::new(NodeValue {
+                                heap: Default::default(),
                                 id: target_id,
                                 labels: stub_labels.clone(),
                                 properties: std::collections::BTreeMap::new(),
@@ -23547,6 +23554,7 @@ mod tests {
     fn identity_fingerprint_ignores_properties() {
         let id = namidb_core::id::NodeId::new();
         let slim = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
             labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
             properties: BTreeMap::new(),
@@ -23557,12 +23565,14 @@ mod tests {
             RuntimeValue::Vector(vec![0.5; 768]),
         );
         let fat = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
             labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
             properties: fat_props,
         }));
         assert_eq!(fingerprint_value(&slim), fingerprint_value(&fat));
         let other = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
             labels: std::collections::BTreeSet::new().into(),
             properties: BTreeMap::new(),

@@ -720,6 +720,7 @@ mod tests {
     fn node_carries_element_id_on_v5() {
         let u = Uuid::now_v7();
         let node = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(u),
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -745,6 +746,7 @@ mod tests {
     fn node_omits_element_id_on_v4() {
         let u = Uuid::now_v7();
         let node = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(u),
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
@@ -914,6 +916,7 @@ mod tests {
     #[test]
     fn owned_runtime_conversion_matches_graph_and_nested_semantics() {
         let a = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(Uuid::from_u128(1)),
             labels: ["Articulo".to_string()]
                 .into_iter()
@@ -927,6 +930,7 @@ mod tests {
             .collect(),
         };
         let b = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(Uuid::from_u128(2)),
             labels: ["Norma".to_string()]
                 .into_iter()

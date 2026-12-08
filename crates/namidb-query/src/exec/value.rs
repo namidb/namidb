@@ -127,7 +127,7 @@ impl RuntimeValue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NodeValue {
     pub id: NodeId,
     /// Full label set the node carries. A node may have zero or more labels;
@@ -138,6 +138,71 @@ pub struct NodeValue {
     /// [`namidb_storage::LabelSet`]).
     pub labels: namidb_storage::LabelSet,
     pub properties: BTreeMap<String, RuntimeValue>,
+    /// 3.7: the node's heap estimate, computed once by the working-memory
+    /// accounting (`exec::memory`) instead of walking its properties for
+    /// every row and every operator that holds it. A copy starts unknown;
+    /// code that changes a node in place calls [`NodeValue::properties_mut`]
+    /// or [`NodeHeapMemo::forget`]. Not part of the value: ignored by
+    /// equality and `Debug`.
+    pub heap: NodeHeapMemo,
+}
+
+impl std::fmt::Debug for NodeValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeValue")
+            .field("id", &self.id)
+            .field("labels", &self.labels)
+            .field("properties", &self.properties)
+            .finish()
+    }
+}
+
+/// The remembered heap estimate of a [`NodeValue`] (0 = not computed; a
+/// node's estimate is never 0). Cloning yields an unknown memo, so a copy
+/// made to be changed (`Arc::make_mut` on a shared node) never inherits a
+/// size; equality ignores it.
+#[derive(Default)]
+pub struct NodeHeapMemo(std::sync::atomic::AtomicUsize);
+
+impl NodeHeapMemo {
+    #[inline]
+    pub fn get(&self) -> Option<usize> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    #[inline]
+    pub fn set(&self, bytes: usize) {
+        self.0.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Drop the remembered estimate (the node changed in place).
+    #[inline]
+    pub fn forget(&mut self) {
+        *self.0.get_mut() = 0;
+    }
+}
+
+impl Clone for NodeHeapMemo {
+    #[inline]
+    fn clone(&self) -> Self {
+        NodeHeapMemo::default()
+    }
+}
+
+impl PartialEq for NodeHeapMemo {
+    #[inline]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for NodeHeapMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeHeapMemo")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,12 +258,35 @@ impl From<NodeView> for NodeValue {
 }
 
 impl NodeValue {
+    /// A node value (its heap estimate not yet computed).
+    pub fn new(
+        id: NodeId,
+        labels: namidb_storage::LabelSet,
+        properties: BTreeMap<String, RuntimeValue>,
+    ) -> Self {
+        NodeValue {
+            id,
+            labels,
+            properties,
+            heap: NodeHeapMemo::default(),
+        }
+    }
+
+    /// The properties, to change in place: the remembered heap estimate is
+    /// dropped.
+    #[inline]
+    pub fn properties_mut(&mut self) -> &mut BTreeMap<String, RuntimeValue> {
+        self.heap.forget();
+        &mut self.properties
+    }
+
     /// A node value carrying only the properties in `keep` (all of them
     /// with `None`). Id and labels are always whole (the label set is
     /// shared, not copied). Only the kept values are cloned and converted.
     pub fn from_view_projected(view: &NodeView, keep: Option<&BTreeSet<String>>) -> Self {
         match keep {
             None => NodeValue {
+                heap: Default::default(),
                 id: view.id,
                 labels: view.labels.clone(),
                 properties: view
@@ -208,6 +296,7 @@ impl NodeValue {
                     .collect(),
             },
             Some(keep) => NodeValue {
+                heap: Default::default(),
                 id: view.id,
                 labels: view.labels.clone(),
                 properties: keep
@@ -252,6 +341,7 @@ impl NodeValue {
                 .collect(),
         };
         NodeValue {
+            heap: Default::default(),
             id: view.id,
             labels: view.labels,
             properties,
@@ -363,6 +453,7 @@ mod tests {
 
     fn sample_node() -> NodeValue {
         NodeValue {
+            heap: Default::default(),
             id: NodeId::new(),
             labels: ["Person".to_string()]
                 .into_iter()
