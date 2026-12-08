@@ -243,6 +243,64 @@ async fn primary_app_create(app: &Router, k: i64) {
     assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
 }
 
+/// 3.7 o-replica: a replica read that waits for a read slot while the
+/// primary commits moves to the snapshot published when it gets the slot.
+/// It answers 200 with the data committed during its wait, under a lag of
+/// its new snapshot, where it used to run on the snapshot it planned
+/// against at arrival and be refused `replica_stale` once the wait passed
+/// the bound (its data really was that old).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_queued_for_its_slot_runs_on_the_snapshot_published_when_admitted() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("ra-repin");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    primary_app_create(&primary_app, 1).await;
+    let bound = Duration::from_millis(400);
+    let (mut replica, _) = replica_on(
+        store.clone(),
+        paths.clone(),
+        settings(bound),
+        Duration::ZERO,
+    )
+    .await;
+    // One read slot, held by the test: the read below queues for it.
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    replica.query_gate = Some(Arc::clone(&gate));
+    let held = Arc::clone(&gate).acquire_owned().await.unwrap();
+    let link = replica.replica.clone().unwrap();
+    link.follower.refresh().await.unwrap();
+    let repinned_before = replica_answer::reads_repinned();
+    let app = build_router(replica.clone());
+    let read =
+        tokio::spawn(async move { cypher(&app, "MATCH (d:Doc) RETURN d.k AS k ORDER BY k").await });
+    // The read is admitted fresh and planned against version 1's data.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!read.is_finished());
+    // While it queues, the primary commits twice and the follower keeps
+    // confirming the head, past the staleness bound.
+    primary_app_create(&primary_app, 2).await;
+    link.follower.refresh().await.unwrap();
+    primary_app_create(&primary_app, 3).await;
+    let started = Instant::now();
+    while started.elapsed() < bound + Duration::from_millis(200) {
+        link.follower.refresh().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(link.lag_ms() < 200, "head age {}", link.lag_ms());
+    drop(held);
+    let read = read.await.unwrap();
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
+    let rows = read.body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{:?}", read.body);
+    assert!(read.lag.unwrap() < 300, "lag {:?}", read.lag);
+    assert!(replica_answer::reads_repinned() > repinned_before);
+    // A read that did not queue keeps its snapshot (nothing newer).
+    let app = build_router(replica.clone());
+    let again = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c").await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.body);
+    assert_eq!(again.body["rows"][0]["c"], 3);
+}
+
 /// v3-F2: a replica read whose store request hangs (the store drops
 /// packets) answers 503 `replica_stale` once the silence is declared, not
 /// at the statement timeout; while the declaration holds, every further

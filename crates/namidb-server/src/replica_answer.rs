@@ -20,6 +20,7 @@
 //! * The store watch is on by default with a silence of half the staleness
 //!   bound (`NAMIDB_REPLICA_STORE_SILENCE`, a duration; `0` turns it off).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -254,6 +255,121 @@ pub(crate) fn answer_bolt<T>(
 }
 
 // ---------------------------------------------------------------------------
+// 3.7 o-replica: a read runs on the snapshot published when it gets its read
+// slot.
+//
+// A replica read plans against the snapshot published when it arrives and
+// then waits for a read slot. Under a read flood that wait is seconds, and
+// with the primary committing meanwhile the planned snapshot ages while it
+// waits: the answer-time check above then refused healthy, current reads as
+// `replica_stale` (its data really was that old). Once the read has its
+// slot, it moves to the snapshot published then (planned again for it), and
+// its ticket moves with it, so the time spent queued no longer ages the data
+// it reads. The answer-time check itself is unchanged.
+
+/// `NAMIDB_REPLICA_PIN_AFTER_ADMISSION=0`: a replica read runs on the
+/// snapshot it planned against when it arrived, however long it then waited
+/// for a read slot (3.6).
+pub(crate) fn pin_after_admission_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !knob_off("NAMIDB_REPLICA_PIN_AFTER_ADMISSION"))
+}
+
+static REPINNED: AtomicU64 = AtomicU64::new(0);
+
+/// What a statement's read recorded for its answer-time check.
+#[derive(Debug, Default, Clone, Copy)]
+struct ReadRecord {
+    /// The confirmation `(version, confirmed_ms)` of the snapshot it moved
+    /// to once it had its read slot.
+    moved: Option<(u64, u64)>,
+}
+
+tokio::task_local! {
+    static REPIN: Arc<Mutex<ReadRecord>>;
+}
+
+/// Where the statement run under [`RepinSlot::scope`] records the snapshot
+/// it moved to, for its answer-time check.
+#[derive(Clone, Default)]
+pub(crate) struct RepinSlot(Arc<Mutex<ReadRecord>>);
+
+impl RepinSlot {
+    /// Run one statement with this slot in scope.
+    pub(crate) async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        REPIN.scope(Arc::clone(&self.0), fut).await
+    }
+
+    /// The ticket to judge the statement's answer by: `admitted`, moved to
+    /// the snapshot the statement moved to, if it did.
+    pub(crate) fn ticket(&self, admitted: &ReadTicket) -> ReadTicket {
+        let record = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ticket = *admitted;
+        if let Some((version, confirmed_ms)) = record.moved {
+            if version > ticket.version {
+                // The outage epoch stays the admission's: an outage that
+                // started while the read queued still counts.
+                ticket.version = version;
+                ticket.confirmed_ms = confirmed_ms;
+            }
+        }
+        ticket
+    }
+}
+
+/// Replica reads that moved to a newer snapshot once they had their slot.
+pub(crate) fn reads_repinned() -> u64 {
+    REPINNED.load(Ordering::Relaxed)
+}
+
+/// A newer snapshot for a replica read that has its read slot.
+pub(crate) struct Repin {
+    snapshot: namidb_storage::PinnedSnapshot,
+    /// The follower's confirmation, read before the snapshot was loaded
+    /// (so the snapshot is this version or a later one).
+    confirmation: (u64, u64),
+}
+
+impl Repin {
+    pub(crate) fn snapshot(&self) -> &namidb_storage::PinnedSnapshot {
+        &self.snapshot
+    }
+
+    /// The read runs on this snapshot: record it for the answer-time check.
+    pub(crate) fn commit(self) -> namidb_storage::PinnedSnapshot {
+        let _ = REPIN.try_with(|slot| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).moved = Some(self.confirmation);
+        });
+        REPINNED.fetch_add(1, Ordering::Relaxed);
+        self.snapshot
+    }
+}
+
+/// After a replica read got its read slot: the snapshot published now, when
+/// it is newer than `planned_version`. `None` keeps the planned snapshot: not
+/// a replica, the switch is off, no [`RepinSlot`] is in scope (nothing
+/// would record the move), or nothing newer was published.
+pub(crate) fn newer_snapshot(
+    link: Option<&Arc<ReplicaLink>>,
+    cell: &namidb_storage::SnapshotCell,
+    planned_version: u64,
+) -> Option<Repin> {
+    let link = link?;
+    if !pin_after_admission_enabled() || REPIN.try_with(|_| ()).is_err() {
+        return None;
+    }
+    let confirmation = link.follower.confirmation();
+    if confirmation.0 <= planned_version {
+        return None;
+    }
+    let snapshot = cell.load();
+    (snapshot.manifest_version() >= confirmation.0).then_some(Repin {
+        snapshot,
+        confirmation,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Shutdown (F4).
 
 /// `NAMIDB_REPLICA_RELEASE_FIRST=0`: leases are released after the drains
@@ -309,6 +425,19 @@ async fn release_links(links: Vec<Arc<ReplicaLink>>) {
 
 pub(crate) fn render_metrics(out: &mut String) {
     use std::fmt::Write as _;
+    // 3.7 o-replica
+    let _ = writeln!(
+        out,
+        "# HELP namidb_replica_reads_repinned_total Replica reads that moved to the snapshot \
+         published when they got their read slot (newer than the one they planned against on \
+         arrival)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_replica_reads_repinned_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_replica_reads_repinned_total {}",
+        reads_repinned()
+    );
     let _ = writeln!(
         out,
         "# HELP namidb_replica_store_outage_total A read replica's object store: times it was \

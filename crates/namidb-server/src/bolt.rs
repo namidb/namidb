@@ -1523,6 +1523,32 @@ impl ServerBackend {
                     };
                 }
             });
+            // 3.7 o-replica: a replica read that waited for its slot moves to
+            // the snapshot published now (`replica_answer::newer_snapshot`).
+            let (owned, plan) = match crate::replica_answer::newer_snapshot(
+                self.state.replica.as_ref(),
+                &self.state.snapshot,
+                owned.manifest().manifest.version,
+            ) {
+                Some(newer) => {
+                    let manifest = &newer.snapshot().manifest().manifest;
+                    let catalog = self.state.catalog_for(manifest);
+                    match self.state.statement_cache.plan(
+                        cypher,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                    ) {
+                        Ok(replanned) if !replanned.contains_write() => {
+                            // The planned snapshot is let go at once.
+                            drop(owned);
+                            (newer.commit(), replanned)
+                        }
+                        _ => (owned, plan),
+                    }
+                }
+                None => (owned, plan),
+            };
             // Working-memory budget (#203). The finished rows are handed to
             // the session and streamed record by record on PULL; the budget
             // goes with them, so its shared-pool reservation keeps counting
@@ -2190,23 +2216,27 @@ impl ServerBackend {
         );
         // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
         let ticket = std::sync::OnceLock::new();
+        let repin = crate::replica_answer::RepinSlot::default();
         let mut obs = namidb_storage::cancel::with_cancel_flag(
             registered.cancel_flag(),
             // 3.6 c-int2: boxed, so the RUN future (and every caller's
             // frame that moves it) stays a pointer, not the whole statement
             // state: the merged 3.6 statement path overflowed a 2 MiB stack.
-            request.scope(Box::pin(self.run_query(
+            // 3.7 o-replica: with the slot a replica read records the
+            // snapshot it moves to once it has its read slot.
+            request.scope(repin.scope(Box::pin(self.run_query(
                 cypher,
                 params,
                 &cancellation,
                 timeouts,
                 &ticket,
-            ))),
+            )))),
         )
         .await;
         drop(registered);
         if let (Some(link), Some(ticket)) = (&self.state.replica, ticket.get()) {
-            obs.result = crate::replica_answer::answer_bolt(obs.result, link, ticket);
+            let ticket = repin.ticket(ticket);
+            obs.result = crate::replica_answer::answer_bolt(obs.result, link, &ticket);
         }
         self.state.metrics.observe_query(
             Protocol::Bolt,

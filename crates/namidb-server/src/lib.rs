@@ -5920,21 +5920,25 @@ async fn cypher_one(
         .metrics
         .queries()
         .register(Protocol::Http, &state.namespace, &req.query);
+    // 3.7 o-replica: the snapshot a replica read moves to once it has its
+    // read slot.
+    let repin = replica_answer::RepinSlot::default();
     let obs = namidb_storage::cancel::with_cancel_flag(
         registered.cancel_flag(),
-        run_cypher(state, &req, principal),
+        repin.scope(run_cypher(state, &req, principal)),
     )
     .await;
     drop(registered);
     state
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    let ticket = ticket.map(|admitted| repin.ticket(admitted));
     // Read after the statement finished: at or above the version a write
     // committed or a read served.
     replica::stamp_read(
         version_token::stamp_version(obs.response, state.snapshot.manifest_version()),
         state.replica.as_ref(),
-        ticket,
+        ticket.as_ref(),
     )
 }
 
@@ -6614,6 +6618,30 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 Err(refusal) => return admission_refused_observation(started, refusal),
             },
         );
+        // 3.7 o-replica: a replica read that waited for its slot moves to
+        // the snapshot published now (`replica_answer::newer_snapshot`).
+        let (owned, plan) = match replica_answer::newer_snapshot(
+            state.replica.as_ref(),
+            &state.snapshot,
+            owned.manifest().manifest.version,
+        ) {
+            Some(newer) => {
+                let manifest = &newer.snapshot().manifest().manifest;
+                let catalog = state.catalog_for(manifest);
+                match state
+                    .statement_cache
+                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                {
+                    Ok(replanned) if !replanned.contains_write() => {
+                        // The planned snapshot is let go at once.
+                        drop(owned);
+                        (newer.commit(), replanned)
+                    }
+                    _ => (owned, plan),
+                }
+            }
+            None => (owned, plan),
+        };
         // Working-memory budget (#203): held until the response body is
         // built below, which charges its own copies of the result.
         let budget = state.memory.query_budget();
@@ -8367,15 +8395,19 @@ async fn dispatch_cypher_multi(
         .metrics
         .queries()
         .register(Protocol::Http, namespace, &req.query);
+    // 3.7 o-replica: the snapshot a replica read moves to once it has its
+    // read slot.
+    let repin = replica_answer::RepinSlot::default();
     let obs = namidb_storage::cancel::with_cancel_flag(
         registered.cancel_flag(),
-        run_cypher_multi(&ns_state, shared, &req, principal),
+        repin.scope(run_cypher_multi(&ns_state, shared, &req, principal)),
     )
     .await;
     drop(registered);
     shared
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    let ticket = ticket.map(|admitted| repin.ticket(&admitted));
     replica::stamp_read(
         version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version()),
         ns_state.replica.as_ref(),
@@ -9142,6 +9174,30 @@ async fn run_cypher_multi(
                 Err(refusal) => return admission_refused_observation(started, refusal),
             },
         );
+        // 3.7 o-replica: a replica read that waited for its slot moves to
+        // the snapshot published now (`replica_answer::newer_snapshot`).
+        let (owned, plan) = match replica_answer::newer_snapshot(
+            ns_state.replica.as_ref(),
+            &ns_state.snapshot,
+            owned.manifest().manifest.version,
+        ) {
+            Some(newer) => {
+                let manifest = &newer.snapshot().manifest().manifest;
+                let catalog = ns_state.catalog_for(manifest);
+                match ns_state
+                    .statement_cache
+                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                {
+                    Ok(replanned) if !replanned.contains_write() => {
+                        // The planned snapshot is let go at once.
+                        drop(owned);
+                        (newer.commit(), replanned)
+                    }
+                    _ => (owned, plan),
+                }
+            }
+            None => (owned, plan),
+        };
         // Working-memory budget (#203): held until the response body is
         // built below, which charges its own copies of the result.
         let budget = shared.memory.query_budget();
