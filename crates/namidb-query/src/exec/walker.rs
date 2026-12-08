@@ -1054,127 +1054,8 @@ fn execute_operator<'a>(
                 // anything reads them numerically.
                 let skip = resolve_row_count(skip, params, "SKIP")?;
                 let limit = resolve_row_count(limit, params, "LIMIT")?;
-                // LIMIT-pushdown: with no ORDER BY (keys empty) and a finite
-                // limit, the child only needs its first `skip + limit` rows.
-                // Run it under a row budget (`execute_capped`) so an
-                // Expand/NodeScan can stop early instead of materialising its
-                // full output before we truncate. Any plan shape the budget
-                // can't safely cross falls back to full execution inside
-                // `execute_capped`, so the worst case equals today's
-                // behaviour. The sort/skip/take below are unchanged — they
-                // still truncate the (possibly over-shooting) result exactly.
-                if !keys.is_empty() && limit != u64::MAX {
-                    // The indexed prefix returns the window itself, ordered
-                    // and with SKIP applied.
-                    if let Some(rows) = try_indexed_ordered_node_prefix(
-                        input, keys, snapshot, params, skip, limit, routing,
-                    )
-                    .await?
-                    {
-                        return Ok(rows);
-                    }
-                    // Any other key over a label scan: read the key columns
-                    // only, keep a bounded heap, hydrate the window.
-                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
-                        input,
-                        keys,
-                        snapshot,
-                        params,
-                        row_count_as_usize(skip),
-                        row_count_as_usize(limit),
-                        &routing.row_label_aliases,
-                    )
-                    .await?
-                    {
-                        return Ok(rows);
-                    }
-                }
-                // 3.7: a chain of expansions streams through its Filters
-                // and Projects into a bounded heap (single hops are left to
-                // the paged route below first).
-                if limit != u64::MAX {
-                    if let Some(rows) = super::stream_pipe::try_streamed_topn(
-                        input,
-                        keys,
-                        row_count_as_usize(skip),
-                        row_count_as_usize(limit),
-                        snapshot,
-                        params,
-                        outer,
-                        routing,
-                        true,
-                    )
-                    .await?
-                    {
-                        return Ok(rows);
-                    }
-                }
-                // 3.6 ftrav: a paged single hop hydrates only its page.
-                if let Some(rows) = super::rel_page::try_late_page(
-                    input, keys, skip, limit, snapshot, params, outer, routing,
-                )
-                .await?
-                {
-                    return Ok(rows);
-                }
-                // 3.7: stream an expansion through its Filters into a bounded
-                // heap, binding the endpoints of the window only.
-                if limit != u64::MAX {
-                    if let Some(rows) = super::stream_pipe::try_streamed_topn(
-                        input,
-                        keys,
-                        row_count_as_usize(skip),
-                        row_count_as_usize(limit),
-                        snapshot,
-                        params,
-                        outer,
-                        routing,
-                        false,
-                    )
-                    .await?
-                    {
-                        return Ok(rows);
-                    }
-                }
-                let mut rows = if keys.is_empty() && limit != u64::MAX {
-                    let cap = row_window_bound(skip, limit);
-                    execute_capped(input, snapshot, params, outer, routing, cap).await?
-                } else {
-                    execute_inner_with_routing(input, snapshot, params, outer, routing).await?
-                };
-                if !keys.is_empty() {
-                    // Bounded top-k when a finite LIMIT keeps fewer rows than the
-                    // input has: O(n log k) heap instead of a full O(n log n)
-                    // sort of every row (identical result — same stable order).
-                    let bound = row_count_as_usize(skip).saturating_add(if limit == u64::MAX {
-                        usize::MAX
-                    } else {
-                        row_count_as_usize(limit)
-                    });
-                    if bound != usize::MAX && bound < rows.len() {
-                        rows = bounded_topk(rows, keys, params, bound)?;
-                    } else {
-                        sort_rows(&mut rows, keys, params)?;
-                    }
-                }
-                let skip = row_count_as_usize(skip);
-                if skip >= rows.len() {
-                    return Ok(Vec::new());
-                }
-                let mut iter = rows.into_iter().skip(skip);
-                let take = if limit == u64::MAX {
-                    usize::MAX
-                } else {
-                    row_count_as_usize(limit)
-                };
-                let mut out = Vec::with_capacity(take.min(64));
-                for _ in 0..take {
-                    match iter.next() {
-                        Some(r) => out.push(r),
-                        None => break,
-                    }
-                }
-                Ok(out)
+                execute_topn_window(input, keys, skip, limit, snapshot, params, outer, routing)
+                    .await
             }
 
             LogicalPlan::Distinct { input } => {
@@ -1676,6 +1557,164 @@ fn execute_operator<'a>(
                 ])
             }
         }
+    }
+    .boxed()
+}
+
+/// The rows of `TopN { input, keys, skip, limit }` with SKIP and LIMIT
+/// resolved (`u64::MAX`: no LIMIT): the window, SKIP applied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_topn_window<'a>(
+    input: &'a LogicalPlan,
+    keys: &'a [OrderKey],
+    skip: u64,
+    limit: u64,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    outer: Option<&'a Row>,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        // LIMIT-pushdown: with no ORDER BY (keys empty) and a finite
+        // limit, the child only needs its first `skip + limit` rows.
+        // Run it under a row budget (`execute_capped`) so an
+        // Expand/NodeScan can stop early instead of materialising its
+        // full output before we truncate. Any plan shape the budget
+        // can't safely cross falls back to full execution inside
+        // `execute_capped`, so the worst case equals today's
+        // behaviour. The sort/skip/take below are unchanged — they
+        // still truncate the (possibly over-shooting) result exactly.
+        if !keys.is_empty() && limit != u64::MAX {
+            // The indexed prefix returns the window itself, ordered
+            // and with SKIP applied.
+            if let Some(rows) =
+                try_indexed_ordered_node_prefix(input, keys, snapshot, params, skip, limit, routing)
+                    .await?
+            {
+                return Ok(rows);
+            }
+            // Any other key over a label scan: read the key columns
+            // only, keep a bounded heap, hydrate the window.
+            if let Some(rows) = super::late_topn::try_late_hydrated_topn(
+                input,
+                keys,
+                snapshot,
+                params,
+                row_count_as_usize(skip),
+                row_count_as_usize(limit),
+                &routing.row_label_aliases,
+            )
+            .await?
+            {
+                return Ok(rows);
+            }
+        }
+        // 3.7: keys bound before a trailing hop rank the hop's input
+        // first (`optimize::topn_below_expand`).
+        if limit != u64::MAX {
+            if let Some(hop) = crate::optimize::topn_below_expand::trailing_expand(input, keys) {
+                if let Some(rows) = super::late_expand::try_topn_below_expand(
+                    &hop,
+                    keys,
+                    row_count_as_usize(skip),
+                    row_count_as_usize(limit),
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    return Ok(rows);
+                }
+            }
+        }
+        // 3.7: a chain of expansions streams through its Filters
+        // and Projects into a bounded heap (single hops are left to
+        // the paged route below first).
+        if limit != u64::MAX {
+            if let Some(rows) = super::stream_pipe::try_streamed_topn(
+                input,
+                keys,
+                row_count_as_usize(skip),
+                row_count_as_usize(limit),
+                snapshot,
+                params,
+                outer,
+                routing,
+                true,
+            )
+            .await?
+            {
+                return Ok(rows);
+            }
+        }
+        // 3.6 ftrav: a paged single hop hydrates only its page.
+        if let Some(rows) = super::rel_page::try_late_page(
+            input, keys, skip, limit, snapshot, params, outer, routing,
+        )
+        .await?
+        {
+            return Ok(rows);
+        }
+        // 3.7: stream an expansion through its Filters into a bounded
+        // heap, binding the endpoints of the window only.
+        if limit != u64::MAX {
+            if let Some(rows) = super::stream_pipe::try_streamed_topn(
+                input,
+                keys,
+                row_count_as_usize(skip),
+                row_count_as_usize(limit),
+                snapshot,
+                params,
+                outer,
+                routing,
+                false,
+            )
+            .await?
+            {
+                return Ok(rows);
+            }
+        }
+        let mut rows = if keys.is_empty() && limit != u64::MAX {
+            let cap = row_window_bound(skip, limit);
+            execute_capped(input, snapshot, params, outer, routing, cap).await?
+        } else {
+            execute_inner_with_routing(input, snapshot, params, outer, routing).await?
+        };
+        if !keys.is_empty() {
+            // Bounded top-k when a finite LIMIT keeps fewer rows than the
+            // input has: O(n log k) heap instead of a full O(n log n)
+            // sort of every row (identical result — same stable order).
+            let bound = row_count_as_usize(skip).saturating_add(if limit == u64::MAX {
+                usize::MAX
+            } else {
+                row_count_as_usize(limit)
+            });
+            if bound != usize::MAX && bound < rows.len() {
+                rows = bounded_topk(rows, keys, params, bound)?;
+            } else {
+                sort_rows(&mut rows, keys, params)?;
+            }
+        }
+        let skip = row_count_as_usize(skip);
+        if skip >= rows.len() {
+            return Ok(Vec::new());
+        }
+        let mut iter = rows.into_iter().skip(skip);
+        let take = if limit == u64::MAX {
+            usize::MAX
+        } else {
+            row_count_as_usize(limit)
+        };
+        let mut out = Vec::with_capacity(take.min(64));
+        for _ in 0..take {
+            match iter.next() {
+                Some(r) => out.push(r),
+                None => break,
+            }
+        }
+        Ok(out)
     }
     .boxed()
 }

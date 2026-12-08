@@ -49,6 +49,7 @@ pub mod pushdown;
 pub mod rel_index_seek;
 // 3.6 c-plan
 pub mod subquery_limit;
+pub mod topn_below_expand; // 3.7
 mod unique_lookup;
 #[cfg(feature = "vector-index")]
 pub mod vector_search;

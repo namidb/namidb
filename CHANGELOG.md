@@ -1327,6 +1327,28 @@ format 2). See **Upgrade and rollback**.
   direct friends 4.4 to 5 ms instead of 7.6 to 9 ms (16 to 20 ms instead of
   28 to 34 ms).
   `NAMIDB_LATE_EXPAND_TOPN=0` sends every input row through the hop at once.
+- **A top-k ranks the rows before a trailing hop it does not sort by.**
+  `MATCH ...(c:Comment)-[:HAS_CREATOR]->(p:Person) RETURN ... ORDER BY
+  c.creationDate DESC, c.id LIMIT 20` expanded every comment to its creator
+  and then kept 20 rows. When the sort keys read only bindings made before
+  a trailing single hop (no path, no shortest path, no re-bound variable,
+  nothing between the hop and the top-k) and cannot raise an error
+  (variables, literals, parameters and property reads), the input rows are
+  ranked first (a top-k of the input, itself served by the streamed and
+  late-binding routes) and expanded in that order until `SKIP + LIMIT` rows
+  exist: every row of an input row has that row's keys, and its rows come
+  together and in the hop's order, so nothing later can sort before them.
+  When the ranked rows expand into too few rows, the input is ranked once
+  more, as deep as their yield suggests; past that, the statement runs as
+  before. Answers and tie
+  order are unchanged (a randomized differential with ties, nulls, NaN,
+  mixed key types, SKIP, LIMIT 0, hops giving no, one or several rows,
+  OPTIONAL hops, unflushed updates and deletes). `EXPLAIN` adds `# route:
+  TopN below Expand → ranks the rows before the hop to <alias> first`. On a
+  generated social graph of 0.33 million nodes, the most recent replies to
+  a person's messages expand 20 replies instead of about 2,100 and take
+  about 4.5 ms instead of 8.4 ms with one connection.
+  `NAMIDB_TOPN_BELOW_EXPAND=0` expands every input row.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -1693,6 +1715,7 @@ under **Known differences**.
   | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
   | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
   | `NAMIDB_LATE_EXPAND_TOPN` | on | A streamed top-k feeds its last hop in growing chunks so its cut prunes the later endpoint reads; `0` sends every row through at once. |
+  | `NAMIDB_TOPN_BELOW_EXPAND` | on | A top-k whose keys are bound before a trailing hop ranks the hop's input first; `0` expands every input row. |
   | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
 

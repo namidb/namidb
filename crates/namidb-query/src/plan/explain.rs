@@ -1193,6 +1193,12 @@ pub fn collect_route_notes(
             };
             out.push(note);
         }
+        // 3.7: a top-k ranked below its trailing Expand.
+        LogicalPlan::TopN { input, keys, .. } => {
+            if let Some(note) = crate::optimize::topn_below_expand::route_note(input, keys) {
+                out.push(note);
+            }
+        }
         _ => {}
     }
     for child in plan.children() {

@@ -1,11 +1,14 @@
 //! Late work under a top-k over expansions (3.7, `exec::late_expand`):
 //! the outermost Expand of a streamed top-k fed in chunks under the heap's
-//! cut (`NAMIDB_LATE_EXPAND_TOPN`). Every query runs with the route on and
-//! off, with the streamed pipeline on and off, on randomised graphs (part
-//! flushed, part in the memtable, updates and deletes after the flush), and
-//! the rows must be identical, in order: ties across input rows, SKIP and
-//! LIMIT 0, null, NaN and missing keys, mixed directions and mixed key
-//! types. Plus the route taken.
+//! cut (`NAMIDB_LATE_EXPAND_TOPN`), and a top-k ranked below a trailing
+//! Expand whose keys it does not read (`NAMIDB_TOPN_BELOW_EXPAND`). Every
+//! query runs with both routes on and off, with the streamed pipeline on
+//! and off, on randomised graphs (part flushed, part in the memtable,
+//! updates and deletes after the flush), and the rows must be identical,
+//! in order: ties across input rows, SKIP and LIMIT 0, null, NaN and
+//! missing keys, mixed directions and mixed key types, and hops that
+//! give an input row no, one or several rows. Plus the routes taken and
+//! the EXPLAIN line of the rule.
 
 // Tests serialise on a process-wide std mutex (they share the switches and
 // the route counters) and each runs on its own current-thread runtime.
@@ -17,8 +20,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use namidb_core::id::{NamespaceId, NodeId};
 use namidb_core::schema::{DataType, LabelDef, PropertyDef, Schema, SchemaBuilder};
 use namidb_core::value::Value as CoreValue;
-use namidb_query::exec::late_expand::{chunked_runs, set_cut_chunks_for_tests};
+use namidb_query::exec::late_expand::{late_expand_counts, set_cut_chunks_for_tests};
 use namidb_query::exec::stream_pipe::set_stream_pipe_for_tests;
+use namidb_query::optimize::topn_below_expand::set_enabled_for_tests as set_below_for_tests;
 use namidb_query::{
     execute_with_limits, lower, optimize, parse, LogicalPlan, Params, Row, RuntimeValue,
     StatsCatalog,
@@ -39,9 +43,10 @@ fn serial() -> MutexGuard<'static, ()> {
 struct Switches;
 
 impl Switches {
-    fn set(pipe: bool, chunks: bool) -> Self {
+    fn set(pipe: bool, chunks: bool, below: bool) -> Self {
         set_stream_pipe_for_tests(Some(pipe));
         set_cut_chunks_for_tests(Some(chunks));
+        set_below_for_tests(Some(below));
         Switches
     }
 }
@@ -50,6 +55,7 @@ impl Drop for Switches {
     fn drop(&mut self) {
         set_stream_pipe_for_tests(None);
         set_cut_chunks_for_tests(None);
+        set_below_for_tests(None);
     }
 }
 
@@ -295,7 +301,7 @@ async fn run(
     late: bool,
     row_cap: Option<usize>,
 ) -> Result<Vec<Row>, String> {
-    let _switches = Switches::set(pipe, late);
+    let _switches = Switches::set(pipe, late, late);
     let plan = plan_of(q);
     let snapshot = g.writer.snapshot();
     execute_with_limits(&plan, &snapshot, &params(), None, row_cap)
@@ -327,6 +333,50 @@ const CUT: &[&str] = &[
      RETURN m.mid AS mid ORDER BY m.date DESC LIMIT 0",
     "MATCH (p:Person) WITH p MATCH (p)<-[:C]-(m:Msg) WHERE m.date IS NULL OR m.date > 1 \
      RETURN m.mid AS mid, m.text AS t ORDER BY m.date DESC, m.mid LIMIT 8",
+];
+
+/// Top-ks whose keys are bound before a trailing hop.
+const BELOW: &[&str] = &[
+    // Keys of the message, a hop to its creator (one row per input).
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.name AS n, p.mid AS pm, m.mid AS mid \
+     ORDER BY m.date DESC, m.mid LIMIT 5",
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p, m.mid AS mid ORDER BY m.date, m.mid SKIP 4 LIMIT 6",
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.mid AS pm, m.mid AS mid ORDER BY m.date LIMIT 0",
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.mid AS pm, m.mid AS mid \
+     ORDER BY m.score DESC, m.mid ASC LIMIT 7",
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.mid AS pm, m.mid AS mid, m.mix AS x \
+     ORDER BY m.mix DESC, m.date ASC LIMIT 9",
+    // Ties only: every row ranks by its position.
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.mid AS pm, m.mid AS mid ORDER BY m.k LIMIT 6",
+    // The chain of IC8's shape: replies to a person's messages, then the
+    // reply's creator.
+    "MATCH (s:Person)<-[:C]-(:Msg)<-[:REPLY]-(c:Msg)-[:C]->(p:Person) \
+     RETURN p.mid AS pm, p.name AS pn, c.date AS d, c.mid AS cm, c.text AS t \
+     ORDER BY d DESC, cm ASC LIMIT 6",
+    "MATCH (s:Person {k: $k})<-[:C]-(:Msg)<-[:REPLY]-(c:Msg)-[:C]->(p:Person) \
+     RETURN p.mid AS pm, c.mid AS cm ORDER BY c.date DESC, c.mid ASC SKIP 2 LIMIT 3",
+    // A hop that gives an input none, one or several rows (tags), with a
+    // relationship binding returned.
+    "MATCH (m:Msg)-[r:TAGGED]->(t:Tag) RETURN m.mid AS mid, t.name AS tn, r IS NULL AS rn \
+     ORDER BY m.date DESC, m.mid LIMIT 7",
+    "MATCH (m:Msg)-[:TAGGED]->(t:Tag) RETURN m.mid AS mid, t.name AS tn \
+     ORDER BY m.date, m.mid SKIP 5 LIMIT 40",
+    "MATCH (p:Person)<-[:C]-(m:Msg)-[:TAGGED]->(t:Tag) RETURN p.mid AS pm, m.mid AS mid, t.name AS tn \
+     ORDER BY p.mid DESC, m.date LIMIT 11",
+    // Expands into nothing: ranked once, then left to the plain path.
+    "MATCH (m:Msg)-[:C]->(t:Tag) RETURN m.mid AS mid ORDER BY m.date LIMIT 5",
+    // Most inputs expand into nothing (replies are rarer than messages).
+    "MATCH (m:Msg)<-[:REPLY]-(c:Msg) RETURN m.mid AS mid, c.mid AS cm \
+     ORDER BY m.date DESC, m.mid LIMIT $n",
+    // OPTIONAL: every input row gives at least one row.
+    "MATCH (m:Msg) OPTIONAL MATCH (m)-[:TAGGED]->(t:Tag) \
+     RETURN m.mid AS mid, t.name AS tn ORDER BY m.date DESC, m.mid LIMIT 8",
+    // Keys that read the hop: the rule does not apply.
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.mid AS pm, m.mid AS mid \
+     ORDER BY p.mid, m.date LIMIT 5",
+    // A key that can fail is not evaluated early: the rule does not apply.
+    "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.mid AS pm, m.mid AS mid \
+     ORDER BY toInteger(m.mid) DESC LIMIT 5",
 ];
 
 async fn compare(g: &Graph, seed: u64, queries: &[&str]) {
@@ -362,20 +412,103 @@ async fn chunked_cut_matches_unchunked() {
 }
 
 #[tokio::test]
-async fn the_chunked_route_is_taken() {
+async fn topn_below_expand_matches_the_full_top_k() {
+    let _guard = serial();
+    for seed in 0..24u64 {
+        let g = graph(
+            seed,
+            12 + (seed as usize % 25),
+            60 + (seed as usize * 13) % 300,
+        )
+        .await;
+        compare(&g, seed, BELOW).await;
+    }
+}
+
+/// (chunked last hops, top-ks below a hop, re-rankings); `None`: not checked.
+type Expected = (Option<u64>, u64, Option<u64>);
+
+#[tokio::test]
+async fn the_late_routes_are_taken() {
     let _guard = serial();
     let g = graph(5, 30, 400).await;
-    for (q, chunked) in [(CUT[0], 1), (CUT[4], 1), (CUT[6], 0)] {
-        let before = chunked_runs();
+    // `None`: not checked.
+    let cases: &[(&str, Expected)] = &[
+        (CUT[0], (Some(1), 0, Some(0))),
+        (CUT[4], (Some(1), 0, Some(0))),
+        (BELOW[0], (Some(0), 1, Some(0))),
+        (BELOW[6], (None, 1, None)),
+        // Nothing to expand into: ranked once, then the plain path.
+        (BELOW[11], (Some(0), 1, Some(1))),
+        (BELOW[14], (None, 0, Some(0))),
+        (BELOW[15], (Some(0), 0, Some(0))),
+    ];
+    for (q, (chunked, below, reranks)) in cases {
+        let before = late_expand_counts();
         run(&g, q, true, true, None).await.unwrap();
+        let after = late_expand_counts();
         assert_eq!(
-            chunked_runs() - before,
-            chunked,
+            after.1 - before.1,
+            *below,
             "{q}\nplan:\n{}",
             namidb_query::explain(&plan_of(q))
         );
-        let before = chunked_runs();
+        if let Some(chunked) = chunked {
+            assert_eq!(after.0 - before.0, *chunked, "chunked last hops of {q}");
+        }
+        if let Some(reranks) = reranks {
+            assert_eq!(after.2 - before.2, *reranks, "re-rankings of {q}");
+        }
+        let before = late_expand_counts();
         run(&g, q, true, false, None).await.unwrap();
-        assert_eq!(chunked_runs(), before, "switched off: {q}");
+        assert_eq!(late_expand_counts(), before, "switched off: {q}");
     }
+}
+
+#[tokio::test]
+async fn explain_names_the_rule() {
+    let _guard = serial();
+    let g = graph(2, 12, 60).await;
+    let snapshot = g.writer.snapshot();
+    let notes = |q: &str, on: bool| {
+        set_below_for_tests(Some(on));
+        let mut out = Vec::new();
+        namidb_query::plan::explain::collect_route_notes(&plan_of(q), &snapshot, &mut out);
+        set_below_for_tests(None);
+        out
+    };
+    let rule = "# route: TopN below Expand → ranks the rows before the hop to p first";
+    assert!(
+        notes(BELOW[0], true).iter().any(|l| l == rule),
+        "{:?}",
+        notes(BELOW[0], true)
+    );
+    assert!(!notes(BELOW[0], false)
+        .iter()
+        .any(|l| l.contains("TopN below")));
+    assert!(!notes(BELOW[14], true)
+        .iter()
+        .any(|l| l.contains("TopN below")));
+}
+
+#[tokio::test]
+async fn the_row_cap_still_applies() {
+    let _guard = serial();
+    let g = graph(3, 10, 600).await;
+    let cap = Some(100);
+    // A window larger than the cap is refused on both paths.
+    let q = "MATCH (m:Msg)-[:C]->(p:Person) RETURN m.mid AS mid ORDER BY m.date LIMIT 150";
+    for late in [false, true] {
+        let res = run(&g, q, true, late, cap).await;
+        assert!(
+            res.as_ref().err().is_some_and(|e| e.contains("row cap")),
+            "a 150-row window over a 100-row cap (late {late}): {res:?}"
+        );
+    }
+    // A window within it answers the same.
+    let q = "MATCH (m:Msg)-[:C]->(p:Person) RETURN p.mid AS pm, m.mid AS mid ORDER BY m.date, m.mid LIMIT 5";
+    assert_eq!(
+        rows_text(&run(&g, q, true, true, cap).await.unwrap()),
+        rows_text(&run(&g, q, true, false, None).await.unwrap()),
+    );
 }
