@@ -18003,6 +18003,10 @@ pub(crate) struct StreamFold<'a> {
     groups: std::collections::BTreeMap<String, (Vec<RuntimeValue>, Vec<StreamAcc>)>,
     pub(crate) meter: crate::exec::memory::GrowthMeter,
     guard: crate::exec::limits::DeadlineProbe,
+    /// 3.7: the current row's group fingerprint and key values, reused from
+    /// row to row so a row of a known group allocates neither.
+    scratch_key: String,
+    scratch_vals: Vec<RuntimeValue>,
 }
 
 impl<'a> StreamFold<'a> {
@@ -18018,6 +18022,8 @@ impl<'a> StreamFold<'a> {
             groups: std::collections::BTreeMap::new(),
             meter: crate::exec::memory::GrowthMeter::new(),
             guard: crate::exec::limits::DeadlineProbe::new(),
+            scratch_key: String::new(),
+            scratch_vals: Vec::new(),
         }
     }
 
@@ -18029,6 +18035,37 @@ impl<'a> StreamFold<'a> {
     pub(crate) fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
         self.guard.tick()?;
         let params = self.params;
+        if crate::exec::memory::meter_carry_enabled() {
+            // 3.7: the fingerprint is built in a reused buffer and a known
+            // group is found by it without allocating; only a new group
+            // builds its key, exactly as below.
+            self.scratch_key.clear();
+            self.scratch_vals.clear();
+            for (expr, _) in self.group_by {
+                let v = evaluate(expr, row, params)?;
+                fingerprint_into(&mut self.scratch_key, &v);
+                self.scratch_key.push('|');
+                self.scratch_vals.push(v);
+            }
+            if let Some(group) = self.groups.get_mut(self.scratch_key.as_str()) {
+                let mut grown = 0usize;
+                for (acc, (_, agg)) in group.1.iter_mut().zip(self.aggregations) {
+                    grown = grown.saturating_add(acc.update(agg, row, params)?);
+                }
+                if grown > 0 {
+                    self.meter.add(grown)?;
+                }
+                return Ok(());
+            }
+            let mut key_vals = Vec::with_capacity(self.group_by.len());
+            let mut fingerprint = String::new();
+            for v in self.scratch_vals.drain(..) {
+                fingerprint.push_str(&fingerprint_value(&v));
+                fingerprint.push('|');
+                key_vals.push(v);
+            }
+            return self.fold_into(fingerprint, key_vals, row);
+        }
         let mut key_vals = Vec::with_capacity(self.group_by.len());
         let mut fingerprint = String::new();
         for (expr, _) in self.group_by {
@@ -18037,6 +18074,18 @@ impl<'a> StreamFold<'a> {
             fingerprint.push('|');
             key_vals.push(v);
         }
+        self.fold_into(fingerprint, key_vals, row)
+    }
+
+    /// Fold `row` into the group `fingerprint` (key values `key_vals`),
+    /// creating the group when it is new.
+    fn fold_into(
+        &mut self,
+        fingerprint: String,
+        key_vals: Vec<RuntimeValue>,
+        row: &Row,
+    ) -> Result<(), ExecError> {
+        let params = self.params;
         let group = match self.groups.entry(fingerprint) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
