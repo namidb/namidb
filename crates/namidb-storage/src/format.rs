@@ -252,6 +252,33 @@ pub fn relax_after_key_columns_gone(next: &mut Manifest) {
     }
     next.storage_format = Some(StorageFormat::current());
     stamp_feature_formats(next);
+    // Relationship-index and parallel-relationship sidecars outlive the
+    // features that wrote them (`required_feature_format` does not see them),
+    // and a 3.5.x compaction must not see them: keep format 3 while any is
+    // left, as `relax_after_language_index_drop` does.
+    if has_format3_sidecars(next) {
+        let floor = crate::rel_index::REL_INDEX_MIN_FORMAT
+            .max(crate::parallel_edges::PARALLEL_EDGES_MIN_FORMAT);
+        let stamp = next
+            .storage_format
+            .get_or_insert_with(StorageFormat::current);
+        stamp.version = stamp.version.max(floor);
+        stamp.min_reader_version = stamp.min_reader_version.max(floor);
+        stamp.min_writer_version = stamp.min_writer_version.max(floor);
+    }
+}
+
+/// Whether any SST of `manifest` still carries a relationship-index or
+/// parallel-relationship multiplicity sidecar (format-3 data that can outlive
+/// its feature's entry in the manifest).
+fn has_format3_sidecars(manifest: &Manifest) -> bool {
+    manifest.ssts.iter().any(|sst| {
+        sst.equality_property_indices.iter().any(|index| {
+            crate::rel_index::is_descriptor_property(&index.property)
+                // 3.6 c-edges: parallel-relationship multiplicity sidecars.
+                || crate::parallel_meta::is_descriptor_property(&index.property)
+        })
+    })
 }
 
 /// Raise `manifest`'s stamp to the feature format its contents need, so a
@@ -304,14 +331,7 @@ pub fn relax_after_language_index_drop(next: &mut Manifest) {
     {
         return;
     }
-    let rel_sidecars = next.ssts.iter().any(|sst| {
-        sst.equality_property_indices.iter().any(|index| {
-            crate::rel_index::is_descriptor_property(&index.property)
-                    // 3.6 c-edges: parallel-relationship multiplicity sidecars.
-                    || crate::parallel_meta::is_descriptor_property(&index.property)
-        })
-    });
-    if rel_sidecars {
+    if has_format3_sidecars(next) {
         return;
     }
     next.storage_format = Some(StorageFormat::current());
@@ -761,6 +781,69 @@ mod tests {
             .collect();
         rows.sort_by_key(|(id, _)| *id);
         rows
+    }
+
+    /// Rewriting the key columns away lowers a 4/4/4 stamp, but never below
+    /// format 3 while relationship-index sidecars outlive their index (a
+    /// 3.5.x compaction must not see them).
+    #[tokio::test]
+    async fn key_columns_gone_keep_format_3_for_leftover_rel_sidecars() {
+        let (store, paths) = ns("kc-relax-sidecars");
+        let mut session = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        session.upsert_node("Doc", NodeId::new(), &doc(1)).unwrap();
+        session.commit_batch().await.unwrap();
+        let schema = session.snapshot().manifest().manifest.schema.clone();
+        // Key columns are on by default.
+        session.flush(schema).await.unwrap();
+        drop(session);
+        let with_columns = current(&store, &paths).await;
+        assert!(has_node_key_columns(&with_columns));
+        let stamp = with_columns.storage_format.clone().unwrap();
+        assert_eq!(
+            (stamp.version, stamp.min_reader_version, stamp.min_writer_version),
+            (4, 4, 4)
+        );
+        // As if every SST were rewritten without key columns.
+        let mut gone = with_columns.clone();
+        for sst in &mut gone.ssts {
+            if let Some(pages) = sst
+                .node_locator
+                .as_mut()
+                .and_then(|locator| locator.property_pages.as_mut())
+            {
+                pages.format_version =
+                    crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_FORMAT_VERSION;
+            }
+        }
+        assert!(!has_node_key_columns(&gone));
+        let mut plain = gone.clone();
+        relax_after_key_columns_gone(&mut plain);
+        assert_eq!(plain.storage_format.as_ref().unwrap().min_reader_version, 2);
+        assert_eq!(plain.storage_format.as_ref().unwrap().min_writer_version, 2);
+
+        // A relationship-index sidecar left behind by a dropped index.
+        let sidecar: crate::manifest::EqualityIndexDescriptor =
+            serde_json::from_value(serde_json::json!({
+                "property": crate::rel_index::descriptor_property("w"),
+                "path": "sst/level0/x.eqidx",
+                "size_bytes": 1,
+                "distinct_values": 1,
+            }))
+            .unwrap();
+        let mut with_sidecar = gone.clone();
+        with_sidecar.ssts[0].equality_property_indices.push(sidecar);
+        assert_eq!(required_feature_format(&with_sidecar), 0);
+        relax_after_key_columns_gone(&mut with_sidecar);
+        let stamp = with_sidecar.storage_format.clone().unwrap();
+        assert_eq!(
+            (stamp.version, stamp.min_reader_version, stamp.min_writer_version),
+            (3, 3, 3)
+        );
+        // 3.6.x (format 3) opens it; 3.5.x (format 2) still refuses it.
+        ensure_writable_by(&with_sidecar, 3).unwrap();
+        assert!(ensure_readable_by(&with_sidecar, 2).is_err());
     }
 
     #[tokio::test]
