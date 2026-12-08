@@ -1157,6 +1157,7 @@ impl MemoryGovernor {
     /// Tell storage's maintenance memory gate what the last sample showed.
     fn publish_pressure(&self, resident: usize) {
         use namidb_storage::background::{set_memory_pressure, MemoryPressure};
+        note_allocator_pressure(self.max_bytes, resident);
         if !self.publishes_pressure.load(Ordering::Relaxed) {
             return;
         }
@@ -1450,6 +1451,108 @@ pub fn set_allocator_reclaim(reclaim: fn()) {
     let _ = ALLOCATOR_RECLAIM.set(reclaim);
 }
 
+/// 3.7: how the global allocator changes how soon it returns freed memory
+/// (see [`note_allocator_pressure`]); installed by the binary like
+/// [`set_allocator_reclaim`].
+static ALLOCATOR_PRESSURE_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Whether the allocator is in its prompt-return mode.
+static ALLOCATOR_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// `NAMIDB_ALLOCATOR_PRESSURE_RETURN` (default on; `0` = 3.6 behaviour):
+/// near the memory ceiling the allocator returns freed memory at once, and
+/// a statement run on a blocking thread hands that thread's free pages back
+/// when it ends.
+pub const ALLOCATOR_PRESSURE_RETURN_ENV: &str = "NAMIDB_ALLOCATOR_PRESSURE_RETURN";
+
+fn allocator_pressure_return() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(ALLOCATOR_PRESSURE_RETURN_ENV)
+            .map_or(true, |value| !matches!(value.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// Register the allocator's prompt-return switch (`true` = return freed
+/// memory at once, `false` = the normal delay). Later calls are ignored.
+pub fn set_allocator_pressure_hook(hook: fn(bool)) {
+    let _ = ALLOCATOR_PRESSURE_HOOK.set(hook);
+}
+
+/// Prompt-return mode starts at this share of the ceiling (the 80% the
+/// governor resumes at, before the 90% reclaim threshold)...
+const ALLOCATOR_PRESSURE_ON_PERCENT: usize = RESUME_PERCENT;
+/// ... and ends below this one.
+const ALLOCATOR_PRESSURE_OFF_PERCENT: usize = 75;
+
+/// Next prompt-return state from the current one and a resident sample.
+fn allocator_pressure_next(current: bool, max_bytes: usize, resident: usize) -> bool {
+    if max_bytes == 0 {
+        return false;
+    }
+    if current {
+        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_OFF_PERCENT)
+    } else {
+        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_ON_PERCENT)
+    }
+}
+
+/// 3.7: switch the allocator's prompt-return mode from a resident sample.
+///
+/// The allocator (mimalloc) keeps freed memory committed for a delay (ten
+/// seconds, see `main.rs`) and keeps the pages a thread freed in that
+/// thread's heap until the thread allocates again. Under a burst of
+/// concurrent writes the statements run on many blocking threads; in a
+/// 2 GiB container resident memory stayed above the reclaim threshold after
+/// the burst with an empty memtable and the caches cleared, statements fell
+/// back to the writer and admissions were refused. From 80% of the ceiling
+/// the delay is zero, and a statement that ends on a blocking thread
+/// returns that thread's free pages ([`after_blocking_statement`]); below
+/// 75% the normal delay comes back.
+pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize) {
+    if !allocator_pressure_return() {
+        return;
+    }
+    let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
+    let next = allocator_pressure_next(current, max_bytes, resident);
+    if next != current
+        && ALLOCATOR_PRESSURE
+            .compare_exchange(current, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        if let Some(hook) = ALLOCATOR_PRESSURE_HOOK.get() {
+            hook(next);
+        }
+        tracing::debug!(prompt_return = next, resident, max_bytes, "allocator mode");
+    }
+}
+
+/// Whether the allocator is in prompt-return mode now.
+pub fn allocator_pressure_mode() -> bool {
+    ALLOCATOR_PRESSURE.load(Ordering::Relaxed)
+}
+
+/// Statements that returned their blocking thread's free pages when they
+/// ended (see [`after_blocking_statement`]).
+static THREAD_RETURNS: AtomicU64 = AtomicU64::new(0);
+
+pub fn allocator_thread_returns() -> u64 {
+    THREAD_RETURNS.load(Ordering::Relaxed)
+}
+
+/// Called on a blocking thread when the statement it ran ends: in
+/// prompt-return mode, give this thread's free pages back now (the
+/// allocator cannot reach another thread's heap, and an idle pool thread
+/// keeps them until it runs again).
+pub(crate) fn after_blocking_statement() {
+    if allocator_pressure_mode() {
+        if let Some(reclaim) = ALLOCATOR_RECLAIM.get() {
+            reclaim();
+            THREAD_RETURNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Ask the allocator(s) to return wholly free pages to the OS: the global
 /// allocator through its registered hook, and glibc's heap (still used by
 /// C dependencies that call `malloc` directly) through `malloc_trim`.
@@ -1555,6 +1658,42 @@ mod tests {
             "disabled admission must not sample or mutate the RSS gauge"
         );
         assert_eq!(governor.observe_for_test(usize::MAX), Ok(false));
+    }
+
+    #[test]
+    fn allocator_prompt_return_starts_at_80_percent_and_ends_below_75() {
+        assert!(!allocator_pressure_next(false, 0, usize::MAX), "no ceiling");
+        assert!(!allocator_pressure_next(false, 1_000, 799));
+        assert!(allocator_pressure_next(false, 1_000, 800));
+        assert!(allocator_pressure_next(true, 1_000, 760), "hysteresis");
+        assert!(allocator_pressure_next(true, 1_000, 750));
+        assert!(!allocator_pressure_next(true, 1_000, 749));
+    }
+
+    static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_LAST: AtomicBool = AtomicBool::new(false);
+    fn record_hook(on: bool) {
+        HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        HOOK_LAST.store(on, Ordering::SeqCst);
+    }
+
+    /// The governor's samples switch the allocator's prompt-return mode
+    /// once per crossing, not once per sample.
+    #[test]
+    fn governor_samples_switch_the_allocator_mode_on_crossings_only() {
+        set_allocator_pressure_hook(record_hook);
+        let governor = MemoryGovernor::new(1_000);
+        governor.publish_pressure(500);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
+        governor.publish_pressure(850);
+        governor.publish_pressure(900);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
+        assert!(HOOK_LAST.load(Ordering::SeqCst) && allocator_pressure_mode());
+        governor.publish_pressure(760);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
+        governor.publish_pressure(700);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 2);
+        assert!(!HOOK_LAST.load(Ordering::SeqCst) && !allocator_pressure_mode());
     }
 
     #[test]

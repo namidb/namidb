@@ -620,11 +620,33 @@ const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 /// at once when the process nears its ceiling.
 const DEFAULT_PURGE_DELAY_MS: std::os::raw::c_long = 10_000;
 
+/// The purge delay in effect outside prompt-return mode (what
+/// [`tune_allocator`] or `MIMALLOC_PURGE_DELAY` set).
+static NORMAL_PURGE_DELAY_MS: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(DEFAULT_PURGE_DELAY_MS as isize);
+
+/// 3.7 memory governor hook (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`): near the
+/// ceiling, purge freed memory at once; otherwise back to the normal delay.
+fn mimalloc_pressure(prompt: bool) {
+    let delay = if prompt {
+        0
+    } else {
+        NORMAL_PURGE_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) as std::os::raw::c_long
+    };
+    // SAFETY: `mi_option_set` only stores the option's value; mimalloc reads
+    // it at its next purge decision.
+    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, delay) }
+}
+
 /// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
 /// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
 /// allocator's own default).
 fn tune_allocator() {
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+        // SAFETY: `mi_option_get` only reads the option (mimalloc parses the
+        // environment variable on first read).
+        let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     // SAFETY: `mi_option_set` only stores the option's value; it is read on
@@ -678,6 +700,7 @@ fn raise_open_file_limit() {
 fn main() -> anyhow::Result<()> {
     tune_allocator();
     namidb_server::memory::set_allocator_reclaim(mimalloc_reclaim);
+    namidb_server::memory::set_allocator_pressure_hook(mimalloc_pressure);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -863,6 +886,15 @@ mod tests {
         // SAFETY: as above.
         let after = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
+        // 3.7: near the ceiling the delay is zero, then back to normal.
+        mimalloc_pressure(true);
+        // SAFETY: as above.
+        let prompt = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(prompt, 0);
+        mimalloc_pressure(false);
+        // SAFETY: as above.
+        let normal = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(normal, DEFAULT_PURGE_DELAY_MS);
     }
 
     /// The three boolean flags accept `1/0/yes/no/on/off` on the CLI and —

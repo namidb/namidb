@@ -80,7 +80,10 @@ where
     let running = Running::enter();
     let worker = tokio::task::spawn_blocking(move || {
         let _running = running;
-        handle.block_on(namidb_storage::cancel::with_cancel_flag(flag, fut))
+        let output = handle.block_on(namidb_storage::cancel::with_cancel_flag(flag, fut));
+        // 3.7: near the ceiling, hand what this read freed back now.
+        crate::memory::after_blocking_statement();
+        output
     });
     let output = worker.await;
     guard.0 = None;

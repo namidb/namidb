@@ -240,10 +240,13 @@ where
     let running = RunningWrite::enter();
     let worker = tokio::task::spawn_blocking(move || {
         let _running = running;
-        match flag {
+        let output = match flag {
             Some(flag) => handle.block_on(namidb_storage::cancel::with_cancel_flag(flag, fut)),
             None => handle.block_on(fut),
-        }
+        };
+        // 3.7: near the ceiling, hand what this write freed back now.
+        crate::memory::after_blocking_statement();
+        output
     });
     match worker.await {
         Ok(output) => output,

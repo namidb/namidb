@@ -4657,6 +4657,28 @@ fn render_c_cold(out: &mut String) {
         out,
         "namidb_memory_reclaim_passes_total{{outcome=\"cleared\"}} {cleared}"
     );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_allocator_prompt_return 1 while the allocator returns freed memory at once \
+         (resident memory at 80% of NAMIDB_MEMORY_MAX_BYTES or more, until below 75%)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_allocator_prompt_return gauge");
+    let _ = writeln!(
+        out,
+        "namidb_allocator_prompt_return {}",
+        u8::from(crate::memory::allocator_pressure_mode())
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_allocator_thread_returns_total Statements that handed their blocking \
+         thread's free memory back when they ended, in prompt-return mode."
+    );
+    let _ = writeln!(out, "# TYPE namidb_allocator_thread_returns_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_allocator_thread_returns_total {}",
+        crate::memory::allocator_thread_returns()
+    );
 }
 
 // 3.6 c-v2
