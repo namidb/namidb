@@ -1076,6 +1076,39 @@ under **Known differences**.
   the rows are the same. The values must be literals, parameters, variables,
   property reads, `id()`, `elementId()`, `startNode()` or `endNode()`.
 
+- **shortestPath and allShortestPaths with a lower bound of 2 or more.**
+  The search for `-[*2..6]-` keeps a few walks per node and length (it needs
+  walks longer than the shortest), and kept one: a relationship already on
+  that walk could block it where another walk was free, and the search
+  returned a longer path than the shortest, or none (85 of 7,328 searches on
+  small generated graphs, adjacent endpoints among them). The search now
+  proves that no dropped walk could have gone further than a kept one, and
+  otherwise repeats itself keeping 8, then 64 walks per node and length,
+  then every walk, under the query's deadline and memory limit. On graphs
+  with cycles, parallel relationships, self-loops and adjacent or equal
+  endpoints, every answer equals an exhaustive search's. `allShortestPaths`
+  with such a bound finds each target's shortest length that way first and
+  then enumerates the paths of that length only, so a target it cannot reach
+  no longer runs into the query timeout when the pattern has no upper bound;
+  a search also ends once a level reaches no new node and no target was
+  reached. `NAMIDB_SHORTEST_EXACT_LOWER_BOUND=0` restores the 3.6 search.
+- **A stored NaN matched comparisons folded into a scan.** `WHERE p.x =
+  1.0`, `<= 1.0` and `>= 1.0` returned nodes whose `x` is NaN when the
+  comparison ran inside the scan, and not when it ran as a filter (as in a
+  chain walked from a bound node), so the answer depended on the plan.
+  openCypher compares NaN with nothing; both plans now give that answer.
+  Cypher stores a NaN result as null, so only values written through the
+  storage API or Python were affected.
+- **MERGE rows counted against the query's memory budget.** A `MERGE` that
+  matches several existing patterns per input row multiplied its rows
+  without counting them: `UNWIND range(1, 6000) AS i MERGE (n:N) RETURN
+  count(*)` over 2,000 `N` nodes grew to 3.6 GB under a 256 MiB budget and
+  stopped only at the write timeout. Its rows, and a writing `CALL`
+  subquery's, are now counted as they accumulate, as `UNWIND`'s are. Every
+  other write-path row generator (`UNWIND`, `FOREACH`, the write cross
+  product, `SET`, `REMOVE` and `DELETE` over a large match) was checked to
+  stop at the deadline and under the budget, and each has a test.
+
 ### Known differences
 
 - `toString()` of a list is not supported.
@@ -1098,15 +1131,9 @@ under **Known differences**.
   (it is held as a UTC datetime), of a stored vector
   `LIST<FLOAT NOT NULL> NOT NULL` and of a byte array
   `LIST<INTEGER NOT NULL> NOT NULL`.
-- `shortestPath` with a lower bound of 2 or more (`-[*2..6]-`) can return a
-  longer path than the shortest, or no path, when the shortest one needs a
-  relationship that the search's walk to an intermediate node had already
-  used: it keeps one walk per node and length. On small generated graphs
-  85 of 7,328 such searches differed from an exact search, among them
-  endpoints that are adjacent. `allShortestPaths` with such a lower bound
-  and no upper bound can run into the query timeout even on small graphs. A
-  lower bound of 0 or 1 is exact. The reference engine refuses a lower
-  bound other than 0 or 1 in both functions.
+- The reference engine refuses a lower bound other than 0 or 1 in
+  `shortestPath` and `allShortestPaths`; NamiDB answers with the shortest
+  paths whose length is at least the bound (see **Fixed**).
 - A `WHERE` on the path of a `shortestPath` (`WHERE all(r IN
   relationships(p) WHERE r.w > 2)`) filters the shortest path the search
   found: when that path fails the predicate there is no row. The reference
@@ -1220,6 +1247,7 @@ under **Known differences**.
   | `NAMIDB_STATEMENT_CACHE` | on | Parse and plan reuse per namespace; `off` plans every request. |
   | `NAMIDB_MEMORY_SAMPLE_REUSE_MS` | `2` | Age of a resident-set sample a read admission may reuse; `0` samples every time. |
   | `NAMIDB_POINT_READ_SLOTS` | one per CPU, at least 4 | Point-read lane; `0` turns it off. |
+  | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
