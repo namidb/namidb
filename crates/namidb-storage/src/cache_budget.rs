@@ -36,6 +36,12 @@ pub const DEFAULT_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 /// thousand views then missed on nearly every one, at any eviction policy.
 pub const DEFAULT_NODE_VIEW_SHARE_DIVISOR: usize = 4;
 
+/// The in-memory label-membership arrays get `1 / LABEL_MEMBER_SHARE_DIVISOR`
+/// of the graph-topology (adjacency) tier. A label array costs 16 bytes per
+/// labelled node of an SST; a CSR costs about as much per edge, and graphs
+/// have far more edges than nodes.
+pub const LABEL_MEMBER_SHARE_DIVISOR: usize = 8;
+
 const CACHE_TIER_COUNT: usize = 12;
 
 /// Effective capacities after applying the process-wide maximum.
@@ -326,9 +332,23 @@ impl CacheCapacities {
         self.node_view_bytes
     }
 
-    /// Effective `AdjacencyCache` ceiling.
+    /// Effective `AdjacencyCache` ceiling: the graph-topology tier minus
+    /// the share lent to in-memory label membership.
     pub fn adjacency_capacity_bytes(&self) -> usize {
-        self.adjacency_bytes
+        self.adjacency_bytes - self.label_member_capacity_bytes()
+    }
+
+    /// Ceiling of the in-memory label-membership arrays
+    /// ([`crate::label_members`]): `1 / LABEL_MEMBER_SHARE_DIVISOR` of the
+    /// graph-topology tier, taken out of the adjacency share, so the sum of
+    /// every tier is unchanged. `0` when `NAMIDB_LABEL_MEMBERS=0` or the
+    /// adjacency tier is off.
+    pub fn label_member_capacity_bytes(&self) -> usize {
+        if crate::label_members::label_members_env_enabled() {
+            self.adjacency_bytes / LABEL_MEMBER_SHARE_DIVISOR
+        } else {
+            0
+        }
     }
 
     /// Sum of every effective shared-cache ceiling.
@@ -528,6 +548,7 @@ pub fn shared_cache_capacities() -> CacheCapacities {
             range_page_cache_bytes = capacities.range_page_capacity_bytes(),
             node_cache_bytes = capacities.node_view_capacity_bytes(),
             adjacency_cache_bytes = capacities.adjacency_capacity_bytes(),
+            label_member_cache_bytes = capacities.label_member_capacity_bytes(),
             "resolved process-wide cache capacities"
         );
         // adjacency_cache_bytes=0 reads like a budget-split bug in the field
@@ -563,8 +584,10 @@ pub fn shared_cache_usage_bytes() -> usize {
         .as_ref()
         .map_or(0, |cache| cache.used_bytes());
     let range_pages = crate::range_cache::shared_range_cache_usage_bytes();
+    let label_members = crate::label_members::label_members_cache_bytes();
     sst.saturating_add(nodes)
         .saturating_add(adjacency)
+        .saturating_add(label_members)
         .saturating_add(range_pages)
 }
 
@@ -650,6 +673,25 @@ mod tests {
         assert_eq!(plan.sst_capacity_bytes(), 0);
         assert_eq!(plan.node_view_capacity_bytes(), 0);
         assert_eq!(plan.adjacency_capacity_bytes(), 0);
+    }
+
+    #[test]
+    fn the_label_member_share_comes_out_of_the_adjacency_tier() {
+        let mut values = [0; CACHE_TIER_COUNT];
+        values[11] = 800 * 1024 * 1024;
+        let plan = requested(values);
+        let labels = plan.label_member_capacity_bytes();
+        if crate::label_members::label_members_env_enabled() {
+            assert_eq!(labels, 100 * 1024 * 1024);
+        } else {
+            assert_eq!(labels, 0);
+        }
+        assert_eq!(
+            plan.adjacency_capacity_bytes() + labels,
+            800 * 1024 * 1024,
+            "the two shares add up to the tier, so the total is unchanged"
+        );
+        assert_eq!(plan.total_capacity_bytes(), 800 * 1024 * 1024);
     }
 
     #[test]

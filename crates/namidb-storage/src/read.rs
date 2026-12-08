@@ -5324,34 +5324,51 @@ impl<'mt> Snapshot<'mt> {
                     break;
                 }
                 let probe_ids: Vec<[u8; 16]> = unproved.iter().map(|(_, id)| *id).collect();
-                let (matches, stats) =
-                    match crate::sst::paged_index::batch_label_contains_from_source(
-                        &source,
-                        *label_id,
-                        &probe_ids,
-                        *descriptor.id.as_bytes(),
-                        &index.per_label_counts,
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            if let Some(cache) = &self.cache {
-                                cache.record_label_membership_fallback();
-                            }
-                            return Ok(None);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                if let Some(cache) = &self.cache {
-                    cache.record_label_membership_probe(probe_ids.len(), stats);
-                }
-                if matches.len() != probe_ids.len() || stats.index_entries != index.posting_count {
+                let matches = if let Some(members) = self
+                    .label_members_for(descriptor, &source, *label_id)
+                    .await?
+                {
+                    crate::label_members::record_hit(probe_ids.len());
                     if let Some(cache) = &self.cache {
-                        cache.record_label_membership_fallback();
+                        cache.record_label_membership_probe(probe_ids.len(), Default::default());
                     }
-                    return Ok(None);
-                }
+                    probe_ids
+                        .iter()
+                        .map(|id| members.contains(id))
+                        .collect::<Vec<bool>>()
+                } else {
+                    let (matches, stats) =
+                        match crate::sst::paged_index::batch_label_contains_from_source(
+                            &source,
+                            *label_id,
+                            &probe_ids,
+                            *descriptor.id.as_bytes(),
+                            &index.per_label_counts,
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(error) if optional_accelerator_fallback(&error) => {
+                                if let Some(cache) = &self.cache {
+                                    cache.record_label_membership_fallback();
+                                }
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                    if let Some(cache) = &self.cache {
+                        cache.record_label_membership_probe(probe_ids.len(), stats);
+                    }
+                    if matches.len() != probe_ids.len()
+                        || stats.index_entries != index.posting_count
+                    {
+                        if let Some(cache) = &self.cache {
+                            cache.record_label_membership_fallback();
+                        }
+                        return Ok(None);
+                    }
+                    matches
+                };
                 let mut still = Vec::with_capacity(unproved.len());
                 for ((position, id), found) in unproved.into_iter().zip(matches) {
                     if found {
@@ -5878,6 +5895,63 @@ impl<'mt> Snapshot<'mt> {
         }
     }
 
+    /// The in-memory array of `label_id`'s ids in the label sidecar of
+    /// `desc` ([`crate::label_members`]): resident, or loaded now when the
+    /// label is small. A larger label starts a background load and answers
+    /// `None` until it lands, as does a disabled route or a sidecar that
+    /// fails a load check; the caller then reads the sidecar pages.
+    async fn label_members_for(
+        &self,
+        desc: &SstDescriptor,
+        source: &crate::range_cache::PinnedObjectRangeSource,
+        label_id: u32,
+    ) -> Result<Option<Arc<crate::label_members::LabelMembers>>> {
+        use crate::label_members as members;
+        if !members::label_members_enabled() {
+            return Ok(None);
+        }
+        let Some(index) = &desc.label_index else {
+            return Ok(None);
+        };
+        let Some(expected) = index
+            .per_label_counts
+            .iter()
+            .find(|(candidate, _)| *candidate == label_id)
+            .map(|(_, count)| *count)
+        else {
+            return Ok(None);
+        };
+        let key = members::MembersKey {
+            sidecar: Arc::from(format!(
+                "{}/{}",
+                self.paths.namespace_prefix().as_ref(),
+                index.path
+            )),
+            sst_id: *desc.id.as_bytes(),
+            label_id,
+        };
+        if let Some(resident) = members::resident(&key) {
+            return Ok(Some(resident));
+        }
+        if members::rejected(&key, expected) {
+            return Ok(None);
+        }
+        let binding = members::LoadBinding {
+            per_label_counts: index.per_label_counts.clone(),
+            posting_count: index.posting_count,
+            expected,
+        };
+        if expected > members::INLINE_LOAD_MAX {
+            members::request_background_load(source.clone(), key, binding);
+            return Ok(None);
+        }
+        match members::load_inline(source, key, &binding).await {
+            Ok(loaded) => Ok(loaded),
+            Err(error) if optional_accelerator_fallback(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Which of `ids` carry `label_id` in the label sidecar of `desc`, in
     /// order. `None` when the sidecar fails its checks.
     async fn probe_label_membership(
@@ -5890,6 +5964,14 @@ impl<'mt> Snapshot<'mt> {
         let Some(index) = &desc.label_index else {
             return Ok(None);
         };
+        if let Some(members) = self.label_members_for(desc, source, label_id).await? {
+            crate::label_members::record_hit(ids.len());
+            if let Some(cache) = &self.cache {
+                // Still a probe of `ids.len()` candidates, with no page read.
+                cache.record_label_membership_probe(ids.len(), Default::default());
+            }
+            return Ok(Some(ids.iter().map(|id| members.contains(id)).collect()));
+        }
         let (matches, stats) = match crate::sst::paged_index::batch_label_contains_from_source(
             source,
             label_id,
@@ -21270,6 +21352,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn batched_label_membership_is_exact_ordered_and_fails_closed() {
+        // The paged sidecar probe itself: arrays held in memory
+        // (`crate::label_members`) would answer without it.
+        crate::label_members::set_label_members_for_tests(Some(false));
         let store = make_store();
         let paths = make_paths("batched-label-membership");
         let (_ms, _fence, _schema, committed) =

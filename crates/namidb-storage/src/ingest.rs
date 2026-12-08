@@ -5222,6 +5222,8 @@ pub fn clear_shared_caches() {
     crate::parallel_meta::clear_cache_for_reclaim();
     // 3.7: projected node reads' structural indexes and decoded pages.
     crate::read::clear_projected_read_cache();
+    // 3.7: in-memory label membership (inside the adjacency tier's share).
+    crate::label_members::clear_label_members();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value
