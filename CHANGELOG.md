@@ -36,6 +36,11 @@ rows through an in-memory id table, index probes and relationship property
 pages are held decoded (the latter as typed columns), neighbour lists come
 straight from the in-memory adjacency, shortest-path searches walk the
 topology alone, and streamed expansions and rows copy and size less.
+Node values keep their properties in one compact sorted vector with
+interned keys, label sets are interned, aggregates over single hops and
+correlated chains that need only identities run over node ids, a top-k
+prunes its last hop's reads with its cut, single-pair shortest paths walk
+partner ids, and very short HTTP reads run on the connection's worker.
 **The node storage layout changes (storage format 4):**
 node SSTs gain typed key columns for small properties, which projected reads
 answer from. A database written by any earlier release opens, reads and
