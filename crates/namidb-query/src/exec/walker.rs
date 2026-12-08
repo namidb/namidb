@@ -4126,17 +4126,21 @@ pub(crate) async fn execute_expand_projected_into(
                                 None => continue,
                             }
                         };
-                        let rel_value = RuntimeValue::Rel(Box::new(RelValue::from(edge.clone())));
+                        // Only a bound relationship or a path trail reads it.
+                        let rel_value = (rel_alias.is_some() || materialise_trail)
+                            .then(|| RuntimeValue::Rel(Box::new(RelValue::from(edge.clone()))));
                         let mut new_row = step.row.clone();
                         let mut new_rel_values = step.rel_values.clone();
                         if bind_rel_list {
                             if rel_alias.is_some() {
-                                new_rel_values.push(rel_value.clone());
+                                new_rel_values.extend(rel_value.clone());
                             }
                         } else if let Some(name) = rel_alias {
                             // A fixed single relationship (`[r:KNOWS]`, no `*`)
                             // binds the scalar relationship.
-                            new_row.set(name, rel_value.clone());
+                            if let Some(rel_value) = &rel_value {
+                                new_row.set(name, rel_value.clone());
+                            }
                         }
                         // For shortestPath trail materialisation we need a
                         // target NodeValue regardless of `skip_target_materialize`.
@@ -4207,7 +4211,7 @@ pub(crate) async fn execute_expand_projected_into(
                         // carries it from row.clone() above.
                         let mut new_trail = step.trail.clone();
                         if materialise_trail {
-                            new_trail.push(rel_value);
+                            new_trail.extend(rel_value);
                             if let Some(nv) = target_node_value {
                                 new_trail.push(RuntimeValue::Node(Arc::new(nv)));
                             } else {
