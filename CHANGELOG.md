@@ -313,11 +313,13 @@ format 2). See **Upgrade and rollback**.
     `property_sidecars`, `sst_metadata`, `edge_streams`, `edge_readers`,
     `bloom_filters`, `search_indexes` (search builds), `cache_path_registry`,
     `range_pages` (RAM), `index_pages`, `node_views`, `adjacency`,
-    `label_members` and `projected_reads`.
+    `label_members`, `projected_reads` and `text_blocks` (decoded full-text
+    blocks, text builds).
   - Tiers with their own budget: `replica_node_views` (a replica's private
     node views), `edge_property_pages`, `paged_edge_readers`,
     `posting_lengths`, `catalog_names`, `fresh_objects`,
-    `parallel_relationship_meta` and `vector_codes` (vector builds).
+    `parallel_relationship_meta`, `vector_codes` and `vector_delta_rows`
+    (decoded rows of fresh vector deltas; both vector builds).
   - `namidb_cache_tier_lookups_total{tier,result="hit"|"miss"}` and
     `namidb_cache_tier_evictions_total{tier}` cover the tiers that count them.
     Hit and miss counters of the SST tiers, node views and adjacency were

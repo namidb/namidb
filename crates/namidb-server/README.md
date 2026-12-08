@@ -709,6 +709,7 @@ pages counted by the kernel).
 | `adjacency` | `cache_max` | In-memory adjacency (CSR) | lookups, evictions |
 | `label_members` | `cache_max` | In-memory label membership arrays | evictions |
 | `projected_reads` | `cache_max` | Structural indexes, node directory, page spans, decoded property pages and key columns (a miss is an entry built from an SST) | lookups, evictions |
+| `text_blocks` | `cache_max` | Decoded full-text posting and dictionary blocks, an eighth of the range-page share taken out of it (text builds only; a miss is a block decoded) | lookups |
 | `replica_node_views` | `own` | A replica's private node views (same budget as `node_views`) | |
 | `edge_property_pages` | `own` | Decoded relationship property pages (a miss is a page decoded) | lookups |
 | `paged_edge_readers` | `own` | Opened paged edge readers shared by snapshots | |
@@ -717,6 +718,7 @@ pages counted by the kernel).
 | `fresh_objects` | `own` | Bodies of objects this process just wrote | |
 | `parallel_relationship_meta` | `own` | Parsed parallel-relationship sidecars | |
 | `vector_codes` | `own` | Resident vector codes (vector builds only) | |
+| `vector_delta_rows` | `own` | Decoded rows of fresh vector deltas kept next to their codes (`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`; vector builds only) | |
 
 `namidb_memory_resident_parts_bytes{part="caches"}` is the sum of every
 tier's resident bytes, read once per scrape with the tier gauges;

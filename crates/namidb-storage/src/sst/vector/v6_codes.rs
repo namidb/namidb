@@ -218,6 +218,15 @@ pub fn resident_code_cache_bytes() -> (usize, usize) {
     (code_cache_bytes(), resident)
 }
 
+/// `(budget, resident)` bytes of the decoded delta rows kept next to the
+/// codes (`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`), for the per-tier cache
+/// metrics ([`crate::cache_tiers`]). The codes' own bytes are in
+/// [`resident_code_cache_bytes`].
+pub fn resident_exact_row_cache_bytes() -> (usize, usize) {
+    let resident = cache().lock().map(|cache| cache.exact_bytes).unwrap_or(0);
+    (exact_row_cache_bytes(), resident)
+}
+
 /// Drop every resident code; the next query per segment rebuilds them.
 pub(crate) fn clear_resident_codes() {
     if let Ok(mut cache) = cache().lock() {

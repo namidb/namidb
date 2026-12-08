@@ -145,7 +145,9 @@ use TierBudget::{CacheMax, Own};
 /// hits and misses are probes (a miss read at least one header, page or
 /// value); for the RAM range pages a miss is any lookup the RAM tier did not
 /// answer (an NVMe hit or a fetch from the store); for the relationship
-/// property pages a miss is a page decoded into the cache.
+/// property pages a miss is a page decoded into the cache; for the full-text
+/// blocks a miss is a block decoded from its bytes on a read the cache could
+/// serve.
 #[rustfmt::skip]
 pub static TIERS: &[Tier] = &[
     // Inside NAMIDB_CACHE_MAX_BYTES.
@@ -181,6 +183,9 @@ pub static TIERS: &[Tier] = &[
     Tier::new("projected_reads", CacheMax, crate::read::projected_read_cache_capacity_bytes, crate::read::projected_read_cache_bytes)
         .lookups(|| crate::read::projected_read_cache_counters().0, || crate::read::projected_read_cache_counters().1)
         .evictions(|| crate::read::projected_read_cache_counters().2),
+    #[cfg(feature = "text-index")]
+    Tier::new("text_blocks", CacheMax, || plan().text_block_capacity_bytes(), crate::sst::text::v4::text_block_cache_bytes)
+        .lookups(|| crate::sst::text::v4::text_block_cache_counts().0, || crate::sst::text::v4::text_block_cache_counts().1),
     // Budgets of their own, in addition to NAMIDB_CACHE_MAX_BYTES.
     Tier::new("replica_node_views", Own, || crate::follower::private_node_cache_bytes().0, || crate::follower::private_node_cache_bytes().1),
     Tier::new("edge_property_pages", Own, crate::edge_property_pages::edge_property_page_cache_budget_bytes, crate::edge_property_pages::edge_property_page_cache_usage_bytes)
@@ -192,6 +197,8 @@ pub static TIERS: &[Tier] = &[
     Tier::new("parallel_relationship_meta", Own, || crate::parallel_meta::cache_bytes().0, || crate::parallel_meta::cache_bytes().1),
     #[cfg(feature = "vector-index")]
     Tier::new("vector_codes", Own, || crate::sst::vector::v6::resident_code_cache_bytes().0, || crate::sst::vector::v6::resident_code_cache_bytes().1),
+    #[cfg(feature = "vector-index")]
+    Tier::new("vector_delta_rows", Own, || crate::sst::vector::v6::resident_exact_row_cache_bytes().0, || crate::sst::vector::v6::resident_exact_row_cache_bytes().1),
 ];
 
 /// Every registered tier's numbers, in [`TIERS`] order.

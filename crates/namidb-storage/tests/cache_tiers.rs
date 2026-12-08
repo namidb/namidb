@@ -210,6 +210,23 @@ fn own_accounting(name: &str) -> (usize, usize, Option<u64>, Option<u64>, Option
             let (capacity, resident) = namidb_storage::sst::vector::v6::resident_code_cache_bytes();
             (capacity, resident, None, None, None)
         }
+        #[cfg(feature = "vector-index")]
+        "vector_delta_rows" => {
+            let (capacity, resident) =
+                namidb_storage::sst::vector::v6::resident_exact_row_cache_bytes();
+            (capacity, resident, None, None, None)
+        }
+        #[cfg(feature = "text-index")]
+        "text_blocks" => {
+            let (hits, misses) = namidb_storage::sst::text::v4::text_block_cache_counts();
+            (
+                plan.text_block_capacity_bytes(),
+                namidb_storage::sst::text::v4::text_block_cache_bytes(),
+                Some(hits),
+                Some(misses),
+                None,
+            )
+        }
         other => panic!("tier {other} has no independent check here: add one"),
     }
 }
