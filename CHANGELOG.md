@@ -213,6 +213,33 @@ format 2). See **Upgrade and rollback**.
   addition to it like the shared edge-reader cache), the memory guard's
   reclaim releases it, and `0` turns it off. Legacy property streams and any
   page that does not decode are read as before. Nothing written changes.
+- **Relationship property pages held as typed columns.** The decoded pages
+  above held a parsed value per row, and the overflow stream (properties not
+  declared in the schema, which is where most relationship properties live)
+  a whole property map per row: several hundred bytes per relationship. On a
+  large graph the pages a workload reads did not fit the budget, so they were
+  evicted and parsed again, and each eviction freed its maps under the cache
+  lock. A page is still parsed exactly as before and is then held as one
+  column per property: a presence bitmap, a null bitmap when a row holds an
+  explicit null, and the values of one kind (integer, float, boolean, date,
+  datetime, or strings in one buffer); a property whose rows mix kinds or
+  hold lists, maps, bytes or vectors keeps its parsed values, and an overflow
+  page with more than 64 property names, or much sparser than its maps, keeps
+  its maps. A relationship's date costs about 9 bytes instead of about 300.
+  Reading a row rebuilds exactly the value the parse produced. Entries are
+  weighed by their heap bytes and evicted ones are freed outside the lock; a
+  page that misses is decoded once while concurrent readers of it wait for
+  that decode; exact `(type, src, dst)` lookups that return properties read
+  the same pages instead of decoding the row's page again. `/v0/metrics`
+  reports `namidb_edge_property_page_cache_bytes` and
+  `namidb_edge_property_page_reads_total{result="hit"|"miss"|"wait"}`.
+  On a graph of about 3 million nodes and 17 million relationships, the
+  relationship property pages a set of interactive reads touched took about
+  20 MB typed, and a read that sorts the likes of a person's messages by date
+  went from about 113 to about 72 ms at one connection (four cores); other
+  reads were unchanged or a little faster.
+  `NAMIDB_EDGE_PROPERTY_TYPED_PAGES=0` keeps the parsed pages. Nothing
+  written changes.
 
 - **Hub windows read in batches.** A hop over many seeds whose relationship
   type holds a hub (a partner list above 1,024 in some file) read the window
@@ -1295,6 +1322,7 @@ under **Known differences**.
   | `NAMIDB_LABEL_MEMBERS` | on | Label proofs from in-memory label arrays (an eighth of the adjacency tier); `0` reads the sidecar pages. |
   | `NAMIDB_LABEL_SCAN_POSTINGS` | on | Projected scans of a small label read its rows by id; `0` keeps the structural pass. |
   | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
+  | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
   | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
   | `NAMIDB_EDGE_EXISTS_CSR` | on | Relationship existence probes answered from the resident adjacency; `0` reads the edge point index. |
   | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
