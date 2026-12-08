@@ -1539,8 +1539,29 @@ format 2). See **Upgrade and rollback**.
   them next to its codes, built by the first query's exact scan, and its
   candidates are re-scored from them with the same score and tie order,
   reading no page. Hits and scores are unchanged. On 20,000 freshly loaded
-  768-dimension rows (3 CPUs), a `k = 10` search went from 120 ms to 2.6 ms;
-  `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES=0` re-scores from the pages again.
+  768-dimension rows (3 CPUs), a `k = 10` search went from about 130 ms to
+  about 17 ms; `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES=0` re-scores from the
+  pages again.
+- **A clustered vector base prepares each probed page in fewer passes.** A
+  base codes its rows against their page's center, so a query rotates its
+  residual and builds a 1-bit lookup table on every page it probes: about
+  40% of a search's CPU at the 128-page probe floor. The table is now
+  filled from fixed operands instead of a data-dependent index, the first
+  two transform stages run together, and each rotation round's scale rides
+  on the next round's signed gather. Every value is the same floating-point
+  operation on the same operands, so the tables, the rotation and every
+  answer are bitwise unchanged (tests compare them bit for bit with the
+  previous code). On 20,000 768-dimension rows the server spends about
+  18% less CPU per `k = 10` search (5.0 to 4.1 ms).
+- **`NAMIDB_VECTOR_MIN_NPROBE` sets the clustered-base page floor.** Every
+  probe reads at least 128 leaf pages (64 without RaBitQ codes), which sits
+  above `ef / 4` for every `ef` up to 512: on a small or mid-sized base an
+  ordinary search is close to exhaustive, and `ef` cannot lower its cost
+  or its recall. The setting replaces the floor, so `ef` trades recall for
+  work below it. Unset (the default) nothing changes. On 20,000
+  768-dimension rows at `ef = 64`, a floor of 16 pages gives recall@10
+  0.948 for 1.9 ms of CPU per search, 32 pages 0.989 for 2.4 ms, against
+  0.9995 for 4.2 ms at the default floor.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -1952,6 +1973,7 @@ under **Known differences**.
   | `NAMIDB_INDEX_VALUE_PAGES` | on | Short index postings are read and warmed by the 4 KiB value page; `0` reads and warms each posting as its own block. |
   | `NAMIDB_TEXT_BLOCK_CACHE` | on, an eighth of the range-page tier, inside it | Full-text searches reuse decoded posting and dictionary blocks; `0` decodes every block on every read. |
   | `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES` | 128 MiB, in addition to `NAMIDB_CACHE_MAX_BYTES` | Decoded rows of vector delta segments kept next to their codes, so a search re-scores its candidates without reading pages; `0` reads the pages. |
+  | `NAMIDB_VECTOR_MIN_NPROBE` | unset (128 pages with RaBitQ codes, 64 without) | The fewest clustered-base leaf pages a vector search probes; below the default `ef` sets the width and recall drops. |
   | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
   | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
   | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
