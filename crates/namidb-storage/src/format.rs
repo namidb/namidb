@@ -74,6 +74,20 @@ pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 4;
 /// refuse such a namespace instead of opening it.
 pub const NODE_KEY_COLUMNS_FORMAT: u32 = 4;
 
+/// The format a node SST written by this process now raises a namespace to:
+/// [`NODE_KEY_COLUMNS_FORMAT`] while new node property pages carry key
+/// columns (`NAMIDB_NODE_KEY_COLUMNS`, default on), [`STORAGE_FORMAT_VERSION`]
+/// otherwise. What `/v0/version` reports as `build_writes_storage_format`.
+pub fn node_sst_write_format() -> u32 {
+    if crate::sst::nodes::property_pages::node_property_pages_write_version()
+        == crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION
+    {
+        NODE_KEY_COLUMNS_FORMAT
+    } else {
+        STORAGE_FORMAT_VERSION
+    }
+}
+
 /// Format required by a namespace with a full-text index whose analyzer
 /// stems ([`crate::text::TextAnalyzer::is_language`]).
 pub const TEXT_LANGUAGE_ANALYZER_FORMAT: u32 = 3;

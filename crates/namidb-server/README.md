@@ -265,7 +265,7 @@ byte-identical to static-token-only). Build the server with, e.g.,
 |---|---|---|---|
 | `GET`  | `/v0/livez`        | public  | Lock-free liveness (process is up) |
 | `GET`  | `/v0/health`       | public  | Readiness + manifest version + epoch + writer status (503 while the writer is degraded) |
-| `GET`  | `/v0/version`      | public  | Server build version |
+| `GET`  | `/v0/version`      | public  | Server build version, the namespace's storage format stamp and the formats the build reads and writes (see `docs/architecture/storage-format.md`) |
 | `GET`  | `/v0/metrics`      | public  | Prometheus metrics (text exposition) |
 | `POST` | `/v0/cypher`       | bearer  | Run a Cypher query (read or write) |
 | `POST` | `/v0/admin/flush`  | bearer  | Force a memtable -> L0 SST flush; remains available and globally serialized under RSS pressure |

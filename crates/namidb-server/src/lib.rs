@@ -1111,7 +1111,7 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         .memory
         .attach_query_registry(Arc::clone(shared.metrics.queries()));
     let public = Router::new()
-        .route("/v0/version", get(version))
+        .route("/v0/version", get(version_multi))
         .route("/v0/metrics", get(metrics_handler_multi));
 
     // Multi-tenant namespace-scoped routes: /:namespace/v0/...
@@ -4506,6 +4506,9 @@ struct HealthResponse {
     /// checkpoint on the next open (`NAMIDB_SEARCH_BUILD_CHECKPOINT_SECS`), but
     /// loses the work since that checkpoint, and other builds start over.
     search_builds_in_flight: Vec<SearchBuildHealth>,
+    /// The namespace's storage format stamp (3.7; `null` for a manifest
+    /// written before stamps existed).
+    namespace_storage_format: Option<StorageFormatStamp>,
 }
 
 /// One entry of [`HealthResponse::search_builds_in_flight`].
@@ -4557,6 +4560,7 @@ fn health_response(
         memory_max_bytes: memory.max_bytes(),
         memory_pressure,
         search_builds_in_flight: search_builds_in_flight(),
+        namespace_storage_format: StorageFormatStamp::of(manifest),
     };
     let code = if degraded {
         StatusCode::SERVICE_UNAVAILABLE
@@ -4607,22 +4611,78 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 struct VersionResponse {
     version: &'static str,
     build_target: &'static str,
-    /// Newest storage format this build reads, and the one it writes (see
-    /// `namidb_storage::format`). A namespace whose manifest stamp needs a
-    /// newer `min_reader_version` is refused with 409.
+    /// The storage format stamp of the namespace this server serves, from
+    /// its latest published manifest (3.7). Absent on the multi-tenant
+    /// server, which serves many (each namespace's `/v0/health` carries its
+    /// own), and `null` for a manifest written before stamps existed (3.3.1
+    /// and older).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespace_storage_format: Option<Option<StorageFormatStamp>>,
+    /// The newest storage format this build reads and writes (3.7). A
+    /// namespace whose stamp needs a newer reader is refused with 409.
+    build_newest_storage_format: u32,
+    /// The format a node SST this process writes now raises a namespace to
+    /// (3.7): the key-column format (4) with `NAMIDB_NODE_KEY_COLUMNS` on,
+    /// the base format (2) with it off.
+    build_writes_storage_format: u32,
+    /// The stamp this build gives a namespace that uses no feature format
+    /// (3.7; the 3.6 `storage_format` field under a name that says so).
+    build_base_storage_format: u32,
+    /// Deprecated alias of `build_base_storage_format`, kept for older
+    /// clients: a build constant, not the namespace's format.
     storage_format: u32,
-    /// Newest storage format this build reads (a namespace raises its stamp
-    /// to a feature format only once it uses that feature).
+    /// Deprecated alias of `build_newest_storage_format`.
     newest_storage_format: u32,
 }
 
-async fn version() -> impl IntoResponse {
-    Json(VersionResponse {
+/// A namespace's storage format stamp (`namidb_storage::StorageFormat`), as
+/// `/v0/version` and `/v0/health` report it.
+#[derive(Serialize)]
+struct StorageFormatStamp {
+    /// Format the writer of the latest manifest wrote with.
+    version: u32,
+    /// Oldest format a reader must support to read the namespace.
+    min_reader_version: u32,
+    /// Oldest format a writer must support to commit on top of it.
+    min_writer_version: u32,
+    /// Release that committed the latest manifest.
+    written_by: String,
+}
+
+impl StorageFormatStamp {
+    fn of(manifest: &Manifest) -> Option<Self> {
+        manifest.storage_format.as_ref().map(|stamp| Self {
+            version: stamp.version,
+            min_reader_version: stamp.min_reader_version,
+            min_writer_version: stamp.min_writer_version,
+            written_by: stamp.written_by.clone(),
+        })
+    }
+}
+
+fn version_response(namespace: Option<&Manifest>) -> VersionResponse {
+    let base = namidb_storage::STORAGE_FORMAT_VERSION;
+    let newest = namidb_storage::format::NEWEST_STORAGE_FORMAT_VERSION;
+    VersionResponse {
         version: env!("CARGO_PKG_VERSION"),
         build_target: env!("CARGO_PKG_NAME"),
-        storage_format: namidb_storage::STORAGE_FORMAT_VERSION,
-        newest_storage_format: namidb_storage::format::NEWEST_STORAGE_FORMAT_VERSION,
-    })
+        namespace_storage_format: namespace.map(StorageFormatStamp::of),
+        build_newest_storage_format: newest,
+        build_writes_storage_format: namidb_storage::format::node_sst_write_format(),
+        build_base_storage_format: base,
+        storage_format: base,
+        newest_storage_format: newest,
+    }
+}
+
+async fn version(State(state): State<AppState>) -> impl IntoResponse {
+    let owned = state.snapshot.load();
+    Json(version_response(Some(&owned.manifest().manifest)))
+}
+
+/// `/v0/version` of the multi-tenant server: the build's formats only.
+async fn version_multi() -> impl IntoResponse {
+    Json(version_response(None))
 }
 
 /// Prometheus scrape endpoint. Renders the process query metrics in the text
@@ -14574,6 +14634,62 @@ mod tests {
             body["storage_format"],
             namidb_storage::STORAGE_FORMAT_VERSION
         );
+    }
+
+    async fn get_value(app: &Router, uri: &str) -> serde_json::Value {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// 3.7: `/v0/version` says the namespace's own stamp next to the build's
+    /// formats, and `/v0/health` carries the stamp too. Before, the only
+    /// field was the build's base format (2), which read like the namespace's
+    /// format even once the namespace was stamped 4.
+    #[tokio::test]
+    async fn version_reports_the_namespace_stamp_and_the_build_formats() {
+        let app = fixture(None).await;
+        let newest = namidb_storage::format::NEWEST_STORAGE_FORMAT_VERSION;
+        let base = namidb_storage::STORAGE_FORMAT_VERSION;
+        let writes = namidb_storage::format::node_sst_write_format();
+
+        let fresh = get_value(&app, "/v0/version").await;
+        assert_eq!(fresh["build_newest_storage_format"], newest);
+        assert_eq!(fresh["build_base_storage_format"], base);
+        assert_eq!(fresh["build_writes_storage_format"], writes);
+        // The 3.6 names keep their values.
+        assert_eq!(fresh["storage_format"], base);
+        assert_eq!(fresh["newest_storage_format"], newest);
+        let stamp = &fresh["namespace_storage_format"];
+        assert_eq!(stamp["version"], base, "{fresh}");
+        assert_eq!(stamp["min_reader_version"], base, "{fresh}");
+
+        let (status, _) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "UNWIND range(1, 50) AS i CREATE (:P {id: i, name: 'n' + toString(i)})"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post_json(&app, "/v0/admin/flush", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let after = get_value(&app, "/v0/version").await;
+        let stamp = &after["namespace_storage_format"];
+        // A node SST written now raises the namespace to what the build writes.
+        assert_eq!(stamp["version"], writes, "{after}");
+        assert_eq!(stamp["min_reader_version"], writes, "{after}");
+        assert!(stamp["written_by"].as_str().unwrap().starts_with("namidb "));
+        // The build constants did not move.
+        assert_eq!(after["storage_format"], base);
+        assert_eq!(after["build_newest_storage_format"], newest);
+
+        let health = get_value(&app, "/v0/health").await;
+        assert_eq!(health["namespace_storage_format"], *stamp, "{health}");
     }
 
     #[tokio::test]

@@ -30,9 +30,16 @@ The stamp is plain JSON in `manifest/v<N>.json`, so tools outside the engine
 can read the format of a namespace without linking it: follow
 `manifest/current.json` (or the highest `manifest/pointer/p<N>.json`) to the
 manifest body and read `storage_format`; a missing field means 3.3.1 or
-older wrote it. The server reports the format it supports as
-`storage_format` in `GET /v0/version`, so a deployment can compare the two
-before routing a namespace to a server.
+older wrote it. `GET /v0/version` reports both sides (3.7):
+`namespace_storage_format` is the stamp of the namespace the server serves
+(omitted on the multi-tenant server, where each namespace's `/v0/health`
+carries it), `build_newest_storage_format` is the newest format the build
+reads and writes, `build_writes_storage_format` the format a node SST it
+writes now raises a namespace to (4 with key columns on, 2 with them off),
+and `build_base_storage_format` the stamp it gives a namespace that uses no
+feature format. The older `storage_format` field is that base format, a build
+constant (2 in 3.7), not the namespace's format; it and
+`newest_storage_format` are kept for older clients.
 
 ## Format numbers
 
