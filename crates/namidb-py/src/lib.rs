@@ -1611,7 +1611,7 @@ impl Client {
                                         std::sync::Arc::unwrap_or_clone(n.labels)
                                             .into_iter()
                                             .collect(),
-                                        n.properties,
+                                        std::sync::Arc::unwrap_or_clone(n.properties),
                                     ),
                                     None => (Vec::new(), BTreeMap::new()),
                                 };
@@ -2537,7 +2537,7 @@ fn node_view_to_py<'py>(py: Python<'py>, v: &NodeView) -> PyResult<Bound<'py, Py
     d.set_item("lsn", v.lsn)?;
     d.set_item("schema_version", v.schema_version)?;
     let props = PyDict::new_bound(py);
-    for (k, val) in &v.properties {
+    for (k, val) in v.properties.iter() {
         props.set_item(k, value_to_py(py, val)?)?;
     }
     d.set_item("properties", props)?;

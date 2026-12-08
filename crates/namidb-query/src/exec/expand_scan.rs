@@ -238,7 +238,8 @@ fn projected_bytes(view: &NodeView, keep: &BTreeSet<String>) -> usize {
             .iter()
             .filter(|(key, _)| keep.contains(*key))
             .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into(),
         lsn: view.lsn,
         schema_version: view.schema_version,
     };

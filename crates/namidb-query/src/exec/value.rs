@@ -188,25 +188,25 @@ impl RelValue {
 
 impl From<NodeView> for NodeValue {
     fn from(v: NodeView) -> Self {
-        NodeValue {
-            id: v.id,
-            labels: v.labels,
-            properties: v
-                .properties
-                .into_iter()
-                .map(|(k, val)| (k, RuntimeValue::from(val)))
-                .collect(),
-        }
+        NodeValue::from_owned_filtered(v, |_| true)
     }
 }
 
 impl NodeValue {
     /// A node value carrying only the properties in `keep` (all of them
-    /// with `None`). Id and labels are always whole. Only the kept values
-    /// are cloned and converted.
+    /// with `None`). Id and labels are always whole (the label set is
+    /// shared, not copied). Only the kept values are cloned and converted.
     pub fn from_view_projected(view: &NodeView, keep: Option<&BTreeSet<String>>) -> Self {
         match keep {
-            None => NodeValue::from(view.clone()),
+            None => NodeValue {
+                id: view.id,
+                labels: view.labels.clone(),
+                properties: view
+                    .properties
+                    .iter()
+                    .map(|(key, value)| (key.clone(), RuntimeValue::from(value.clone())))
+                    .collect(),
+            },
             Some(keep) => NodeValue {
                 id: view.id,
                 labels: view.labels.clone(),
@@ -222,21 +222,39 @@ impl NodeValue {
         }
     }
 
-    /// [`Self::from_view_projected`] for an owned view: the kept values are
-    /// moved, the rest dropped unconverted.
+    /// [`Self::from_view_projected`] for an owned view: when no one else
+    /// holds its properties (a fresh decode) the kept values are moved and
+    /// the rest dropped unconverted; when they are shared (a node-cache hit)
+    /// only the kept ones are cloned.
     pub fn from_owned_projected(view: NodeView, keep: Option<&BTreeSet<String>>) -> Self {
         match keep {
             None => NodeValue::from(view),
-            Some(keep) => NodeValue {
-                id: view.id,
-                labels: view.labels,
-                properties: view
-                    .properties
-                    .into_iter()
-                    .filter(|(key, _)| keep.contains(key))
-                    .map(|(key, value)| (key, RuntimeValue::from(value)))
-                    .collect(),
-            },
+            Some(keep) if keep.len() < view.properties.len() / 4 => {
+                // A few of many: look them up instead of walking the map.
+                NodeValue::from_view_projected(&view, Some(keep))
+            }
+            Some(keep) => NodeValue::from_owned_filtered(view, |key| keep.contains(key)),
+        }
+    }
+
+    /// The node value of `view` with the properties `keep` accepts.
+    pub fn from_owned_filtered(view: NodeView, keep: impl Fn(&str) -> bool) -> Self {
+        let properties = match std::sync::Arc::try_unwrap(view.properties) {
+            Ok(owned) => owned
+                .into_iter()
+                .filter(|(key, _)| keep(key))
+                .map(|(key, value)| (key, RuntimeValue::from(value)))
+                .collect(),
+            Err(shared) => shared
+                .iter()
+                .filter(|(key, _)| keep(key))
+                .map(|(key, value)| (key.clone(), RuntimeValue::from(value.clone())))
+                .collect(),
+        };
+        NodeValue {
+            id: view.id,
+            labels: view.labels,
+            properties,
         }
     }
 }

@@ -582,6 +582,9 @@ pub type IndexedNodeFilter<'a> = dyn Fn(&NodeView) -> bool + Send + Sync + 'a;
 /// with `Arc::make_mut`.
 pub type LabelSet = Arc<BTreeSet<String>>;
 
+/// A node view's properties, shared by reference count like [`LabelSet`].
+pub type NodeProperties = Arc<BTreeMap<String, Value>>;
+
 /// Projection of a node row materialised by the read path.
 ///
 /// A node carries a *set* of labels. Today the set always has exactly one
@@ -594,7 +597,9 @@ pub struct NodeView {
     /// Shared: the views of one SST's rows with the same labels, the node
     /// caches and the query values bound from them all point at one set.
     pub labels: LabelSet,
-    pub properties: BTreeMap<String, Value>,
+    /// Shared like `labels`: a node-cache hit or a copied view points at the
+    /// same map. Change it with `Arc::make_mut`.
+    pub properties: NodeProperties,
     pub lsn: u64,
     pub schema_version: u64,
 }
@@ -1907,7 +1912,7 @@ impl<'mt> Snapshot<'mt> {
             self.scan_label_with_predicates_and_projection(label, &[], Some(&names))
                 .await?
         };
-        let entries = views.iter().map(|view| (view.id, &view.properties));
+        let entries = views.iter().map(|view| (view.id, &*view.properties));
         if self.transactional_property_index_staged {
             index.populate_staged(label, &names, entries);
         } else {
@@ -2889,7 +2894,7 @@ impl<'mt> Snapshot<'mt> {
             self.scan_label_with_predicates_and_projection(label, &[], Some(&names))
                 .await?
         };
-        let entries = views.iter().map(|view| (view.id, &view.properties));
+        let entries = views.iter().map(|view| (view.id, &*view.properties));
         if self.transactional_property_index_staged {
             index.populate_staged(label, &names, entries);
         } else {
@@ -6239,7 +6244,7 @@ impl<'mt> Snapshot<'mt> {
                                                 &self.manifest.manifest.label_dict,
                                                 &desc.scope,
                                             ),
-                                            properties: record.properties,
+                                            properties: record.properties.into(),
                                             lsn,
                                             schema_version: record.schema_version,
                                         });
@@ -8368,7 +8373,7 @@ impl<'mt> Snapshot<'mt> {
                         continue;
                     }
                     if let Some(requested) = &requested_projection {
-                        view.properties
+                        Arc::make_mut(&mut view.properties)
                             .retain(|property, _| requested.contains(property.as_str()));
                     }
                     if retained.active() {
@@ -8557,7 +8562,7 @@ impl<'mt> Snapshot<'mt> {
                     continue;
                 };
                 if let Some(requested) = &requested_projection {
-                    view.properties
+                    Arc::make_mut(&mut view.properties)
                         .retain(|property, _| requested.contains(property.as_str()));
                 }
                 if retained.active() {
@@ -8803,7 +8808,7 @@ impl<'mt> Snapshot<'mt> {
             }
             if let Some(requested) = &requested_projection {
                 for row in &mut rows {
-                    row.properties
+                    Arc::make_mut(&mut row.properties)
                         .retain(|property, _| requested.contains(property.as_str()));
                 }
             }
@@ -8942,7 +8947,7 @@ impl<'mt> Snapshot<'mt> {
                                     continue;
                                 }
                                 if let Some(requested) = &requested_projection {
-                                    view.properties.retain(|property, _| {
+                                    Arc::make_mut(&mut view.properties).retain(|property, _| {
                                         requested.contains(property.as_str())
                                     });
                                 }
@@ -9170,8 +9175,7 @@ impl<'mt> Snapshot<'mt> {
         if let Some(requested) = projection {
             let keep: BTreeSet<&str> = requested.iter().map(String::as_str).collect();
             for row in &mut rows {
-                row.properties
-                    .retain(|name, _| keep.contains(name.as_str()));
+                Arc::make_mut(&mut row.properties).retain(|name, _| keep.contains(name.as_str()));
             }
         }
         Ok(Some(rows))
@@ -9275,7 +9279,7 @@ impl<'mt> Snapshot<'mt> {
                             view: NodeView {
                                 id,
                                 labels: decode_node_labels(&batch, row, dict, &desc.scope),
-                                properties: BTreeMap::new(),
+                                properties: BTreeMap::new().into(),
                                 lsn,
                                 schema_version: sv_col.value(row),
                             },
@@ -9353,7 +9357,7 @@ impl<'mt> Snapshot<'mt> {
                 return false;
             }
             if let Some(requested) = requested_projection {
-                view.properties
+                Arc::make_mut(&mut view.properties)
                     .retain(|property, _| requested.contains(property.as_str()));
             }
             true
@@ -9490,7 +9494,7 @@ impl<'mt> Snapshot<'mt> {
                     );
                     return Ok(false);
                 }
-                out[*position].properties = projected_node_properties(property_row);
+                out[*position].properties = projected_node_properties(property_row).into();
                 if retained.active() {
                     retained.add(crate::mem_estimate::map_heap_bytes(
                         &out[*position].properties,
@@ -9549,7 +9553,8 @@ impl<'mt> Snapshot<'mt> {
                         row,
                         &sst_label_def,
                         projection_set.as_ref(),
-                    )?;
+                    )?
+                    .into();
                     if retained.active() {
                         retained.add(crate::mem_estimate::map_heap_bytes(
                             &out[*position].properties,
@@ -9762,7 +9767,8 @@ impl<'mt> Snapshot<'mt> {
                             row,
                             &sst_label_def,
                             projection_set.as_ref(),
-                        )?,
+                        )?
+                        .into(),
                         lsn,
                         schema_version: sv_col.value(row),
                     };
@@ -9792,7 +9798,7 @@ impl<'mt> Snapshot<'mt> {
                 continue;
             }
             if let Some(requested) = &requested_projection {
-                view.properties
+                Arc::make_mut(&mut view.properties)
                     .retain(|property, _| requested.contains(property.as_str()));
             }
             out.push(view);
@@ -14337,7 +14343,7 @@ impl<'mt> Snapshot<'mt> {
                 Some(NodeView {
                     id: node_id,
                     labels: decode_node_labels(batch, row, dict, &desc.scope),
-                    properties,
+                    properties: properties.into(),
                     lsn,
                     schema_version: schema_version_col.value(row),
                 }),
@@ -14574,7 +14580,7 @@ impl<'mt> Snapshot<'mt> {
                 Some(NodeView {
                     id: node_id,
                     labels: row.labels,
-                    properties: projected_node_properties(property_row),
+                    properties: projected_node_properties(property_row).into(),
                     lsn: row.lsn,
                     schema_version: row.schema_version,
                 }),
@@ -14901,7 +14907,7 @@ fn append_limited_node_batch(
         let mut view = NodeView {
             id: NodeId::from_uuid(Uuid::from_bytes(row_id_bytes)),
             labels,
-            properties,
+            properties: properties.into(),
             lsn: lsn_col.value(row),
             schema_version: schema_version_col.value(row),
         };
@@ -14909,7 +14915,7 @@ fn append_limited_node_batch(
             continue;
         }
         if let Some(requested) = requested_projection {
-            view.properties
+            Arc::make_mut(&mut view.properties)
                 .retain(|property, _| requested.contains(property.as_str()));
         }
         if retained.active() {
@@ -15419,7 +15425,7 @@ fn node_view_from_payload(
     Ok(NodeView {
         id,
         labels,
-        properties: rec.properties,
+        properties: rec.properties.into(),
         lsn,
         schema_version: rec.schema_version,
     })
@@ -16131,7 +16137,7 @@ fn find_node_row_in_batches(
                 Some(NodeView {
                     id: target,
                     labels: decode_node_labels(batch, row, dict, scope_fallback),
-                    properties,
+                    properties: properties.into(),
                     lsn,
                     schema_version,
                 }),
@@ -16207,7 +16213,7 @@ fn batch_harvest_node_rows(
                 Some(NodeView {
                     id,
                     labels: decode_node_labels(batch, row, dict, scope_fallback),
-                    properties,
+                    properties: properties.into(),
                     lsn,
                     schema_version,
                 })
@@ -21816,7 +21822,7 @@ pub(crate) mod tests {
                         let mut whole = BTreeMap::from([("name".to_string(), name.clone())]);
                         whole.extend(emb.clone().map(|emb| ("emb".to_string(), emb)));
                         assert_eq!(
-                            (full[i].id, &full[i].properties),
+                            (full[i].id, &*full[i].properties),
                             (*id, &whole),
                             "ranged={ranged}"
                         );
@@ -21826,11 +21832,11 @@ pub(crate) mod tests {
                             "ranged={ranged}"
                         );
                         assert_eq!(
-                            names[i].properties,
+                            *names[i].properties,
                             BTreeMap::from([("name".to_string(), name)])
                         );
                         let point = snap.lookup_node("Device", *id).await.unwrap().unwrap();
-                        assert_eq!(point.properties, whole, "ranged={ranged}");
+                        assert_eq!(*point.properties, whole, "ranged={ranged}");
                     }
                     // A batched lookup resolves through the exact records.
                     let ids: Vec<NodeId> = expected.iter().map(|(id, _, _)| *id).collect();
@@ -22018,7 +22024,7 @@ pub(crate) mod tests {
                     assert_eq!(whole.labels, narrow.labels);
                     assert_eq!(whole.lsn, narrow.lsn);
                     assert_eq!(
-                        narrow.properties,
+                        *narrow.properties,
                         BTreeMap::from([("name".to_string(), whole.properties["name"].clone())])
                     );
                 }

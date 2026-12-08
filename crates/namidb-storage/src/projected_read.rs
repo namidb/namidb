@@ -562,7 +562,7 @@ fn declines(error: &Error) -> bool {
 }
 
 fn project_view(mut view: NodeView, keep: &BTreeSet<String>) -> NodeView {
-    view.properties.retain(|name, _| keep.contains(name));
+    Arc::make_mut(&mut view.properties).retain(|name, _| keep.contains(name));
     view
 }
 
@@ -917,7 +917,7 @@ impl<'a> Snapshot<'a> {
                     Some(NodeView {
                         id: NodeId::from_uuid(Uuid::from_bytes(id_bytes)),
                         labels,
-                        properties,
+                        properties: properties.into(),
                         lsn: index.lsns[row],
                         schema_version: index.schema_version(row),
                     }),

@@ -777,7 +777,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|view| (view.id, view.properties))
+            .map(|view| (view.id, Arc::unwrap_or_clone(view.properties)))
             .collect();
         rows.sort_by_key(|(id, _)| *id);
         rows

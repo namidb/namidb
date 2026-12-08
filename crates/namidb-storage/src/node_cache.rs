@@ -1191,7 +1191,7 @@ mod tests {
         NodeView {
             id: nid(1),
             labels: BTreeSet::from(["Person".to_string()]).into(),
-            properties: props,
+            properties: props.into(),
             lsn: 10,
             schema_version: 1,
         }
@@ -1277,8 +1277,7 @@ mod tests {
         let c = NodeViewCache::new(4 * 1024);
         let k = NodeCacheKey::new(NS, 1, "Document", nid(1));
         let mut view = make_view("large");
-        view.properties
-            .insert("embedding".into(), Value::Vec(vec![0.5; 2048]));
+        Arc::make_mut(&mut view.properties).insert("embedding".into(), Value::Vec(vec![0.5; 2048]));
 
         c.insert(k.clone(), Some(view));
 
@@ -1302,7 +1301,7 @@ mod tests {
         let padded_view = || {
             let mut view = make_view("padding-padding-padding-padding-padding");
             for i in 0..8 {
-                view.properties
+                Arc::make_mut(&mut view.properties)
                     .insert(format!("k_{i}"), Value::Str("v".repeat(32)));
             }
             view

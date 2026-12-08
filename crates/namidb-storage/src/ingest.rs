@@ -1673,13 +1673,13 @@ impl WriterSession {
             self.unique_index.populate_staged(
                 label,
                 &names,
-                views.iter().map(|v| (v.id, &v.properties)),
+                views.iter().map(|v| (v.id, &*v.properties)),
             );
         } else {
             // An empty or edge-only batch cannot affect scan_label: this is a
             // committed node baseline that can stay hot across rollback.
             self.unique_index
-                .populate(label, &names, views.iter().map(|v| (v.id, &v.properties)));
+                .populate(label, &names, views.iter().map(|v| (v.id, &*v.properties)));
         }
         Ok(self
             .unique_index
@@ -1789,7 +1789,7 @@ impl WriterSession {
                 let candidate = NodeView {
                     id: *id,
                     labels: labels.into(),
-                    properties: record.properties,
+                    properties: record.properties.into(),
                     lsn: entry.lsn,
                     schema_version: record.schema_version,
                 };
@@ -2377,7 +2377,7 @@ impl WriterSession {
                 Ok(StagedValue::Upsert(NodeView {
                     id,
                     labels: labels.into(),
-                    properties: record.properties,
+                    properties: record.properties.into(),
                     lsn: entry.lsn,
                     schema_version: record.schema_version,
                 }))
@@ -10059,7 +10059,7 @@ mod tests {
         s.unique_index().populate(
             "Person",
             &["key".to_string()],
-            views.iter().map(|v| (v.id, &v.properties)),
+            views.iter().map(|v| (v.id, &*v.properties)),
         );
         let scans = s.unique_index().populate_scans();
 

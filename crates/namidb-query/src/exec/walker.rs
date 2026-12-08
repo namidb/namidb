@@ -7057,10 +7057,8 @@ const COLUMN_SLOT_BYTES: usize = 48;
 
 /// A node with only `keys` of its properties (no property for an empty
 /// list).
-fn keys_projected_node(mut view: namidb_storage::NodeView, keys: &[String]) -> NodeValue {
-    view.properties
-        .retain(|name, _| keys.iter().any(|key| key == name));
-    NodeValue::from(view)
+fn keys_projected_node(view: namidb_storage::NodeView, keys: &[String]) -> NodeValue {
+    NodeValue::from_owned_filtered(view, |name| keys.iter().any(|key| key == name))
 }
 
 /// Retained bytes of a projected node: its slot, labels and properties.
@@ -8379,7 +8377,8 @@ mod bm25_document_streaming_tests {
                     "title".to_string(),
                     namidb_core::Value::Str(title.to_string()),
                 ),
-            ]),
+            ])
+            .into(),
             lsn: 1,
             schema_version: 1,
         }
@@ -10894,7 +10893,7 @@ async fn vector_search_rows_routed(
                     }
                     for mut view in batch.drain(..) {
                         if let Some(requested) = &projection {
-                            view.properties
+                            Arc::make_mut(&mut view.properties)
                                 .retain(|name, _| requested.iter().any(|r| r == name));
                         }
                         consider(view)?;
@@ -11851,7 +11850,8 @@ async fn seek_filter_membership(
             properties: properties
                 .iter()
                 .filter_map(|p| view.properties.get(p).map(|v| (p.clone(), v.clone())))
-                .collect(),
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into(),
             lsn: view.lsn,
             schema_version: view.schema_version,
         };
