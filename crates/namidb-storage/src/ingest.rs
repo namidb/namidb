@@ -7843,6 +7843,85 @@ mod tests {
         );
     }
 
+    /// Batched writers pinned to the same committed memtable used to build
+    /// one claimant map each at the same moment: 16 copies of a map over
+    /// every buffered node row, which is what filled a 2 GiB process during
+    /// a batched CREATE probe. The build now runs once per committed
+    /// memtable and the others take its result.
+    #[test]
+    fn concurrent_lookups_on_one_memtable_build_its_claimant_map_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut session = rt
+            .block_on(WriterSession::open_with_caches(
+                make_store(),
+                make_paths("ingest-claimant-single-flight"),
+                SessionCaches {
+                    sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                    ..SessionCaches::none()
+                },
+            ))
+            .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        rt.block_on(session.flush(unique_name_schema())).unwrap();
+        // Enough buffered rows that every build takes a while.
+        let buffered = 20_000u128;
+        for i in 0..buffered {
+            let id = NodeId::from_uuid(Uuid::from_u128(1_000_000 + i));
+            session
+                .upsert_node("Person", id, &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        rt.block_on(session.commit_batch()).unwrap();
+
+        let values = vec!["Alice".to_string(), "p7".to_string(), "missing".to_string()];
+        let expected = vec![
+            Some(alice),
+            Some(NodeId::from_uuid(Uuid::from_u128(1_000_007))),
+            None,
+        ];
+        let scans = session.property_index_cache().memtable_population_scans();
+        let threads = 8;
+        let barrier = std::sync::Barrier::new(threads);
+        let session = &session;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let barrier = &barrier;
+                    let values = &values;
+                    scope.spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let snapshot = session.snapshot();
+                        barrier.wait();
+                        rt.block_on(
+                            snapshot.batch_lookup_nodes_by_property("Person", "name", values),
+                        )
+                        .unwrap()
+                        .iter()
+                        .map(|view| view.as_ref().map(|view| view.id))
+                        .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), expected);
+            }
+        });
+        assert_eq!(
+            session.property_index_cache().memtable_population_scans() - scans,
+            1,
+            "one committed memtable, one claimant map build"
+        );
+    }
+
     #[tokio::test]
     async fn memtable_claimants_carry_incrementally_across_existing_node_auto_commits() {
         const NODE_COUNT: u64 = 2_000;

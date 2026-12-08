@@ -1996,13 +1996,21 @@ impl<'mt> Snapshot<'mt> {
         label: &str,
         property: &str,
     ) -> Result<Arc<crate::property_index::MemtableClaimantIndex>> {
-        if let (Some(cache), Some(cell)) =
-            (&self.property_index_cache, &self.memtable_claimant_cell)
-        {
-            if let Some(index) = cache.get_memtable_claimants(cell, label, property) {
-                return Ok(index);
+        let _build_guard = match (&self.property_index_cache, &self.memtable_claimant_cell) {
+            (Some(cache), Some(cell)) => {
+                if let Some(index) = cache.get_memtable_claimants(cell, label, property) {
+                    return Ok(index);
+                }
+                // One build per committed memtable: a caller that waited for
+                // a concurrent build of the same map takes its result.
+                let guard = cache.claimant_build_guard(cell);
+                if let Some(index) = cache.get_memtable_claimants(cell, label, property) {
+                    return Ok(index);
+                }
+                guard
             }
-        }
+            _ => None,
+        };
 
         let mut index: HashMap<String, crate::property_index::ClaimantIds> = HashMap::new();
         let mut rows_examined = 0usize;

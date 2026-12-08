@@ -1829,6 +1829,12 @@ under **Known differences**.
   key, still got a 64-slot persistent set, about 1.6 KB, so the map over
   300,000 buffered nodes took about 500 MB. One node is now stored inline
   (16 bytes). `NAMIDB_CLAIMANT_INLINE=0` restores the set.
+- **Concurrent writers each built their own copy of that map.**
+  Statements that started on the same committed rows built it at the same
+  moment, one copy each, so 16 connections writing batches held 16 copies.
+  The map of a committed state is now built once; the other statements wait
+  for it and share it. `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0` restores one
+  build per statement.
 
 ### Known differences
 
@@ -2016,6 +2022,7 @@ under **Known differences**.
   | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
   | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
+  | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

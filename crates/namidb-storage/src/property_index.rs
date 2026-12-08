@@ -49,6 +49,15 @@ type GlobalPropertyIndices = HashMap<(u64, String), Arc<HashMap<String, Vec<Node
 /// low-cardinality values such as Bool.
 pub(crate) type MemtableClaimantIndex = PersistentHashMap<String, ClaimantIds>;
 
+/// `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` (default on): one build of a
+/// memtable claimant map per committed memtable at a time.
+pub(crate) const CLAIMANT_BUILD_SINGLE_FLIGHT_ENV: &str = "NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT";
+
+fn claimant_build_single_flight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_BUILD_SINGLE_FLIGHT_ENV))
+}
+
 /// `NAMIDB_CLAIMANT_INLINE` (default on): a property value with one
 /// memtable claimant stores it inline (see [`ClaimantIds`]); `0` gives every
 /// value its own persistent set again.
@@ -211,6 +220,12 @@ pub(crate) struct MemtableClaimantCell {
     /// Per full-text index (by name), the memtable rows whose indexed text
     /// differs from the version the index covers (see [`TextChangedIndex`]).
     text_changed: RwLock<PersistentHashMap<String, Arc<TextChangedIndex>>>,
+    /// Held while a claimant map of this cell is built, so statements pinned
+    /// to the same committed memtable build it once and share it instead of
+    /// each decoding every buffered row into a map of its own (16 batched
+    /// writers each built one at the same moment, and the copies, not the
+    /// rows, filled the process).
+    claimant_build: std::sync::Mutex<()>,
 }
 
 /// The memtable rows that change what one full-text index would see.
@@ -385,6 +400,7 @@ impl MemtableClaimantCell {
             indices: RwLock::new(carried),
             vector_tails: RwLock::new(carried_tails),
             text_changed: RwLock::new(carried_text),
+            claimant_build: std::sync::Mutex::new(()),
         })
     }
 
@@ -1315,6 +1331,23 @@ impl PropertyIndexCache {
                 w.insert((generation, label, property), index);
             }
         }
+    }
+
+    /// Serialize claimant-map builds of `cell` (see
+    /// [`MemtableClaimantCell::claimant_build`]). `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0`
+    /// lets every caller build its own copy again.
+    pub(crate) fn claimant_build_guard<'a>(
+        &self,
+        cell: &'a MemtableClaimantCell,
+    ) -> Option<std::sync::MutexGuard<'a, ()>> {
+        if !claimant_build_single_flight() {
+            return None;
+        }
+        Some(
+            cell.claimant_build
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn get_memtable_claimants(
