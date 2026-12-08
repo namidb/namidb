@@ -4825,7 +4825,7 @@ fn render_c_write(out: &mut String) {
     let memory = namidb_storage::concurrent::memory_stats();
     let (seeded, declined) = namidb_storage::unique_point_seed_any_type_stats();
     let (claim_waits, claim_wait_timeouts) = crate::claim_wait::stats();
-    let counters: [(&str, &str, u64); 14] = [
+    let counters: [(&str, &str, u64); 15] = [
         (
             "namidb_concurrent_write_attempts_total",
             "Write statement attempts executed against a fork.",
@@ -4857,6 +4857,12 @@ fn render_c_write(out: &mut String) {
             "namidb_concurrent_write_scan_memo_expiries_total",
             "Population-scan memo entries that expired, so forks are tried on the label again.",
             memory.scan_memo_expiries,
+        ),
+        (
+            "namidb_concurrent_write_scan_memo_probes_total",
+            "Probe forks an expired population-scan memo entry let through, one at a time per \
+             label.",
+            memory.scan_memo_probes,
         ),
         (
             "namidb_staging_backlog_refusals_total",

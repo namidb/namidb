@@ -1845,6 +1845,24 @@ under **Known differences**.
   The last map is kept per label and property and dropped at the next flush
   or memory-pressure pass. `NAMIDB_CLAIMANT_CATCH_UP=0` restores the full
   build.
+- **A herd of concurrent-write forks after the population-scan memo
+  expired.** When a fork needs an index population scan over a label, the
+  statements over that label go to the writer for a while (the memo,
+  `NAMIDB_CONCURRENT_WRITES_SCAN_MEMO_SKIPS`, 64 statements), then a fork is
+  tried again. Every statement queued at that moment forked at once: with
+  64 Bolt sessions looping a one-row `CREATE` on a label with a unique key,
+  right after 500-row `UNWIND` batches had filled the memtable, 64 forks
+  started at the same moment, each doing lookup work that grows with the
+  buffered rows, and the primary went from about 3 to 8 GB resident in two to fifteen seconds
+  and was killed by its container limit (the same happened over HTTP, and
+  to 16 batched writers; it is not specific to Bolt). Now an expired entry
+  lets one probe fork through while the other statements keep going to the
+  writer; the probe's answer settles the label (it forks again when the
+  probe ran, and waits again when the probe still needed the scan), and
+  without an answer one more probe may go after
+  `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` (default 1000). `0` restores the
+  3.6 behaviour. `namidb_concurrent_write_scan_memo_probes_total` counts the
+  probes.
 
 ### Known differences
 
@@ -2030,6 +2048,7 @@ under **Known differences**.
   | `NAMIDB_NVME_CACHE_SMALL_READ_SPANS` | on | A small read that misses in RAM is served from, or fetched as, the 64 KiB device span around it; `0` fetches exactly the small range, as 3.6 did. |
   | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
   | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
+  | `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` | `1000` | When the population-scan memo of a label expires, one statement probes a fork while the others stay on the writer, until the probe answers or this many milliseconds pass; `0` lets every queued statement fork at once (3.6). |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
   | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
   | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |

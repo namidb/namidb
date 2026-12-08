@@ -680,6 +680,9 @@ where
             Some(held) => writer = held,
             None => return (Prephase::Busy, plan, params),
         }
+        // The fork ran without a population scan: a label the scan memo let
+        // it probe forks again.
+        writer.concurrent_log().note_fork_ran(&label_refs);
         if over_budget {
             break Fallback::Budget;
         }
