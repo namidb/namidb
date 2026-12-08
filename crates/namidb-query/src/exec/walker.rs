@@ -26,6 +26,7 @@ use super::row::Row;
 use super::value::{NodeValue, RelValue, RuntimeValue};
 
 pub mod all_shortest;
+pub mod id_bfs;
 pub mod lower_bound;
 pub mod node_similarity;
 pub mod shortest_topology;
@@ -6005,6 +6006,11 @@ async fn bidirectional_search(
     // (no properties are read, and a value is only observed once
     // `shortest_topology` refills it): keep its identity in a few bytes.
     let compact = edge_read_mode == EdgeReadMode::Topology && shortest_topology::enabled();
+    // 3.7 (`id_bfs`): the same search over partner ids, building no
+    // relationship value per adjacency entry.
+    if compact && id_bfs::applies(snapshot, edge_types) {
+        return id_bfs::search(snapshot, edge_types, direction, src, dst, max, dead).await;
+    }
     let mut fwd = Side::new(src);
     let mut bwd = Side::new(dst);
     let flipped = flip_direction(direction);

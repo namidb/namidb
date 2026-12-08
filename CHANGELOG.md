@@ -1003,6 +1003,30 @@ format 2). See **Upgrade and rollback**.
   from about 0.9 to about 0.5 ms on a tenth of it.
   `NAMIDB_SHORTEST_TOPOLOGY=0` reads properties during the search and keeps
   whole relationship values per reached node again.
+- **A shortest path between two nodes walks partner ids.** The
+  meet-in-the-middle `shortestPath` search for one pair read each level as
+  relationship values: one value per adjacency entry, with its type name
+  copied into it, built and dropped for every relationship of every frontier
+  node, although the search only follows partners and keeps, per reached
+  node, the node it came from. It now reads each level as partner ids
+  (straight from the in-memory adjacency where it is resident), keeps per
+  reached node its depth, predecessor, relationship type and orientation,
+  and builds relationship values only for the returned path. The partner
+  lists, their order, the side expanded at each round and the meeting rule
+  are those of the value search, so the same path is returned among those
+  of equal length; compared path for path with the value search, and with a
+  breadth-first search, on generated graphs with two relationship types,
+  self-loops, deleted relationships and nodes, levels wider than one batched
+  read, flushed and compacted files and unflushed writes, through the
+  adjacency and through the edge files. A pattern type holding parallel
+  relationships keeps the value search (the path must keep the
+  relationship's parallel ordinal), and so does `NAMIDB_EDGE_BATCH=0`.
+  The working-memory check and the deadline are unchanged. On the
+  social-network dataset above (eight cores, one connection), the shortest
+  path between two people took about 0.53 instead of 0.6 ms, with a sixth
+  less server CPU per statement, and about 0.6 instead of 0.8 ms on the
+  dataset ten times larger (with the inline HTTP reads below, about 0.4 ms
+  on both). `NAMIDB_ID_BFS=0` keeps the value search.
 - **Endpoint values in a WHERE are read once.** A `WHERE` comparing
   `startNode(r).id` or `endNode(r).id` of a relationship bound earlier
   looked each call up separately and carried the whole node on every row of
@@ -1710,6 +1734,7 @@ under **Known differences**.
   | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
   | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` or `IS NULL` walks the adjacency; `0` reads it whole. |
   | `NAMIDB_SHORTEST_TOPOLOGY` | on | Shortest-path searches read partner ids and then only the returned relationships whole; `0` reads properties during the search. |
+  | `NAMIDB_ID_BFS` | on | `shortestPath` for one pair reads partner ids and builds only the returned path's relationships; `0` reads relationship values at every level. |
   | `NAMIDB_ROUTING_CACHE` | on | A cached plan's analysis is reused across executions; `0` analyses every execution. |
   | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
   | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
