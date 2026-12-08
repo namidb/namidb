@@ -192,8 +192,11 @@ impl SplitMix64 {
 
 #[derive(Debug, Clone)]
 struct RotationRound {
-    signs: Vec<f32>,
     perm: Vec<u32>,
+    /// `signs[perm[i]]`, and that times the previous round's normalisation
+    /// (`±norm`, exact): what the gather multiplies by, read in order.
+    gather_signs: Vec<f32>,
+    gather_signs_scaled: Vec<f32>,
 }
 
 /// Seeded randomized block Hadamard rotation of `dim`-vectors into
@@ -215,17 +218,27 @@ impl Rotation {
             .checked_next_multiple_of(PAD_MULTIPLE)
             .ok_or_else(|| Error::invariant("vector v5 rabitq dimension overflows"))?;
         let block = 1usize << padded.trailing_zeros();
+        let norm = 1.0 / (block as f32).sqrt();
         let mut rng = SplitMix64(seed ^ (padded as u64).wrapping_mul(0xA24B_AED4_963E_E407));
         let rounds = (0..rounds)
             .map(|_| {
-                let signs = (0..padded)
+                let signs: Vec<f32> = (0..padded)
                     .map(|_| if rng.next() & 1 == 0 { 1.0 } else { -1.0 })
                     .collect();
                 let mut perm: Vec<u32> = (0..padded as u32).collect();
                 for i in (1..padded).rev() {
                     perm.swap(i, rng.below(i + 1));
                 }
-                RotationRound { signs, perm }
+                let gather_signs: Vec<f32> = perm
+                    .iter()
+                    .map(|&src| signs[src as usize])
+                    .collect::<Vec<f32>>();
+                let gather_signs_scaled = gather_signs.iter().map(|sign| norm * sign).collect();
+                RotationRound {
+                    perm,
+                    gather_signs,
+                    gather_signs_scaled,
+                }
             })
             .collect();
         Ok(Self {
@@ -242,24 +255,48 @@ impl Rotation {
     }
 
     fn resident_bytes(&self) -> usize {
-        self.rounds.len() * self.padded * (size_of::<f32>() + size_of::<u32>())
+        self.rounds.len() * self.padded * (2 * size_of::<f32>() + size_of::<u32>())
     }
 
     /// Rotate `input` (`dim` values) into `out` (`padded` values). `scratch`
     /// must also hold `padded` values.
+    ///
+    /// Each round is a signed permutation, a block FWHT and a scale by
+    /// `norm`. A round's scale is carried into the next round's signed
+    /// gather (`(x * norm) * ±1 == x * ±norm` exactly), and the two buffers
+    /// take turns as source and destination, so a round makes two passes
+    /// instead of three; every value is bitwise the three-pass result.
     fn apply(&self, input: &[f32], out: &mut [f32], scratch: &mut [f32]) {
         debug_assert_eq!(input.len(), self.dim);
         out[..self.dim].copy_from_slice(input);
         out[self.dim..].fill(0.0);
         let norm = 1.0 / (self.block as f32).sqrt();
-        for round in &self.rounds {
-            for (dst, &src) in scratch.iter_mut().zip(&round.perm) {
-                let src = src as usize;
-                *dst = out[src] * round.signs[src];
+        // Whether the latest (unscaled) round result is in `out`.
+        let mut in_out = true;
+        for (index, round) in self.rounds.iter().enumerate() {
+            let signs = if index == 0 {
+                &round.gather_signs
+            } else {
+                &round.gather_signs_scaled
+            };
+            let (from, to): (&[f32], &mut [f32]) = if in_out {
+                (&*out, &mut *scratch)
+            } else {
+                (&*scratch, &mut *out)
+            };
+            for ((dst, &src), &sign) in to.iter_mut().zip(&round.perm).zip(signs) {
+                *dst = from[src as usize] * sign;
             }
-            for block in scratch.chunks_exact_mut(self.block) {
+            for block in to.chunks_exact_mut(self.block) {
                 fwht(block);
             }
+            in_out = !in_out;
+        }
+        if in_out {
+            for value in out.iter_mut() {
+                *value *= norm;
+            }
+        } else {
             for (dst, src) in out.iter_mut().zip(scratch.iter()) {
                 *dst = *src * norm;
             }
@@ -267,10 +304,51 @@ impl Rotation {
     }
 }
 
+/// `table[v]` = the sum of the `coords[t]` whose bit `t` is set in `v`,
+/// each entry computed as `table[v & (v - 1)] + coords[trailing_zeros(v)]`
+/// (bits added from the highest to the lowest). The entries are the same
+/// additions of the same operands as that recurrence, so they are bitwise
+/// its values; only the order they are computed in differs. Bits 3..8 are
+/// built first (32 entries), then each run of 8 from its first entry with
+/// bits 2, 1 and 0, which needs no data-dependent index.
+#[inline]
+fn fill_partial_sums(table: &mut [f32; 256], coords: &[f32; 8]) {
+    let mut high = [0.0f32; 32];
+    for group in 1..32usize {
+        high[group] = high[group & (group - 1)] + coords[3 + group.trailing_zeros() as usize];
+    }
+    let [c0, c1, c2] = [coords[0], coords[1], coords[2]];
+    for (run, base) in table.as_chunks_mut::<8>().0.iter_mut().zip(high) {
+        let with2 = base + c2;
+        let with1 = base + c1;
+        let with21 = with2 + c1;
+        *run = [
+            base,
+            base + c0,
+            with1,
+            with1 + c0,
+            with2,
+            with2 + c0,
+            with21,
+            with21 + c0,
+        ];
+    }
+}
+
 /// Unnormalized in-place fast Walsh-Hadamard transform (`len` a power of two).
 fn fwht(values: &mut [f32]) {
     let len = values.len();
-    let mut half = 1;
+    // The first two stages pair neighbours inside each run of 4; written per
+    // run they vectorise. Same butterflies on the same operands as the
+    // general loop below, in an order that does not change any of them.
+    if len >= 4 {
+        for run in values.as_chunks_mut::<4>().0 {
+            let [a, b, c, d] = *run;
+            let (ab, a_b, cd, c_d) = (a + b, a - b, c + d, c - d);
+            *run = [ab + cd, a_b + c_d, ab - cd, a_b - c_d];
+        }
+    }
+    let mut half = if len >= 4 { 4 } else { 1 };
     while half < len {
         for start in (0..len).step_by(half * 2) {
             let (left, right) = values[start..start + half * 2].split_at_mut(half);
@@ -1025,11 +1103,7 @@ impl QueryScorer {
             .iter_mut()
             .zip(self.rotated.as_chunks::<8>().0)
         {
-            table[0] = 0.0;
-            for value in 1..256usize {
-                let low = value.trailing_zeros() as usize;
-                table[value] = table[value & (value - 1)] + coords[low];
-            }
+            fill_partial_sums(table, coords);
         }
     }
 
