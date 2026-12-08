@@ -126,9 +126,10 @@ pub use cache::{
     DEFAULT_SST_CACHE_BUDGET_MIB,
 };
 pub use cache_budget::{
-    cache_max_bytes, search_index_cache_max_bytes, shared_cache_capacities,
-    shared_cache_capacity_bytes, shared_cache_usage_bytes, validate_cache_configuration,
-    CacheCapacities, DEFAULT_CACHE_MAX_BYTES,
+    cache_max_bytes, default_cache_max_bytes, search_index_cache_max_bytes,
+    set_memory_ceiling_bytes, shared_cache_capacities, shared_cache_capacity_bytes,
+    shared_cache_usage_bytes, validate_cache_configuration, CacheCapacities,
+    DEFAULT_CACHE_MAX_BYTES,
 };
 pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};
 #[cfg(feature = "text-index")]

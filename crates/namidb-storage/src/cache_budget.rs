@@ -528,9 +528,49 @@ pub fn validate_cache_configuration() -> Result<(), String> {
     Ok(())
 }
 
+/// 3.7: the process memory ceiling (`NAMIDB_MEMORY_MAX_BYTES`, resolved)
+/// the server runs under, `0` when none; see [`set_memory_ceiling_bytes`].
+static MEMORY_CEILING_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Share of the memory ceiling the caches get by default (3.7): the
+/// statements' working memory may reserve up to 75% of the ceiling (the
+/// server's query-memory pool), so caches and statements together fit under
+/// it by construction.
+pub const DEFAULT_CACHE_CEILING_PERCENT: usize = 25;
+
+/// `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING=0` keeps the 3.6 default (1 GiB
+/// whatever the ceiling).
+pub const CACHE_MAX_FROM_CEILING_ENV: &str = "NAMIDB_CACHE_MAX_BYTES_FROM_CEILING";
+
+/// Register the process memory ceiling before storage opens. The server
+/// calls it once at startup; `0` means none.
+pub fn set_memory_ceiling_bytes(bytes: usize) {
+    MEMORY_CEILING_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The default aggregate cache limit: [`DEFAULT_CACHE_MAX_BYTES`], or less
+/// under a small memory ceiling ([`DEFAULT_CACHE_CEILING_PERCENT`] of it).
+pub fn default_cache_max_bytes() -> usize {
+    default_cache_max_for(
+        MEMORY_CEILING_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        std::env::var(CACHE_MAX_FROM_CEILING_ENV)
+            .map_or(true, |value| !matches!(value.trim(), "0" | "off" | "false")),
+    )
+}
+
+fn default_cache_max_for(ceiling: usize, from_ceiling: bool) -> usize {
+    if !from_ceiling || ceiling == 0 {
+        return DEFAULT_CACHE_MAX_BYTES;
+    }
+    let share = ((ceiling as u128 * DEFAULT_CACHE_CEILING_PERCENT as u128) / 100) as usize;
+    DEFAULT_CACHE_MAX_BYTES.min(share)
+}
+
 /// Read the exact-byte aggregate cache limit.
 ///
-/// An unset value uses [`DEFAULT_CACHE_MAX_BYTES`]. The official server
+/// An unset value uses [`default_cache_max_bytes`]: 1 GiB, or a quarter of
+/// the process memory ceiling when that is smaller (3.7). The official server
 /// validates malformed values before opening storage. Embedded callers that
 /// bypass startup validation retain the historical fallback, but receive an
 /// explicit error log instead of a silent, potentially surprising 1 GiB cap.
@@ -542,14 +582,15 @@ pub fn cache_max_bytes() -> usize {
         false,
     ) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => DEFAULT_CACHE_MAX_BYTES,
+        Ok(None) => default_cache_max_bytes(),
         Err(error) => {
+            let fallback = default_cache_max_bytes();
             tracing::error!(
                 %error,
-                fallback_bytes = DEFAULT_CACHE_MAX_BYTES,
+                fallback_bytes = fallback,
                 "invalid aggregate cache limit; embedded caller bypassed startup validation"
             );
-            DEFAULT_CACHE_MAX_BYTES
+            fallback
         }
     }
 }
@@ -735,6 +776,28 @@ fn env_enabled(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_cache_max_is_a_quarter_of_a_small_memory_ceiling() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        // No ceiling, or the switch off: 1 GiB as in 3.6.
+        assert_eq!(
+            super::default_cache_max_for(0, true),
+            DEFAULT_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            super::default_cache_max_for(GIB, false),
+            DEFAULT_CACHE_MAX_BYTES
+        );
+        // A 2 GiB container's 90% ceiling: a quarter of it.
+        let ceiling = 2 * GIB / 10 * 9;
+        assert_eq!(super::default_cache_max_for(ceiling, true), ceiling / 4);
+        // Large ceilings keep 1 GiB.
+        assert_eq!(
+            super::default_cache_max_for(16 * GIB, true),
+            DEFAULT_CACHE_MAX_BYTES
+        );
+    }
+
     use super::*;
 
     fn requested(values: [usize; CACHE_TIER_COUNT]) -> CacheCapacities {

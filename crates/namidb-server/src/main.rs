@@ -808,6 +808,8 @@ fn main() -> anyhow::Result<()> {
 
     let memory_max_bytes = namidb_server::memory::resolve_memory_max_bytes(&cli.memory_max_bytes)
         .map_err(anyhow::Error::msg)?;
+    // 3.7: an unset NAMIDB_CACHE_MAX_BYTES is derived from the ceiling.
+    namidb_storage::set_memory_ceiling_bytes(memory_max_bytes);
     let query_memory_max_bytes = namidb_server::memory::resolve_query_memory_max_bytes(
         &cli.query_memory_max_bytes,
         memory_max_bytes,
