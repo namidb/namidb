@@ -3438,6 +3438,7 @@ pub(crate) async fn execute_expand_projected_into(
                     NEIGHBOUR_MEMO_MAX_EDGES,
                     &mut meter,
                     hub_read_ahead || memtable_edges,
+                    degree_bound.filter(|_| hub_read_ahead),
                 )
                 .await?;
                 if seed_prefetch && max == 1 && !back_reference && scanned_targets.is_none() {
@@ -15117,6 +15118,7 @@ async fn prefetch_seed_neighbours(
     max_memo_edges: usize,
     meter: &mut crate::exec::memory::GrowthMeter,
     hubs: bool,
+    hub_degree_bound: Option<u64>,
 ) -> Result<bool, ExecError> {
     use futures::stream::{self, StreamExt};
     // With hubs in the edge type, fewer lists are in flight at once and the
@@ -15173,6 +15175,48 @@ async fn prefetch_seed_neighbours(
         }
         return Ok(true);
     }
+    // 3.7: with hubs in the edge type the seeds were read one at a time
+    // (four in flight), each paying its own index, offset and property-page
+    // reads. When the persisted degree bound lets a batch's worst case fit
+    // the window's edge budget, read them in batches of that many seeds
+    // instead: at most one batch of lists is held at once, and the memo and
+    // window budgets apply exactly as below. `NAMIDB_HUB_BATCH=0` turns it
+    // off.
+    if let Some(batch) = hub_batch_keys(hub_degree_bound) {
+        if hubs
+            && edge_types
+                .iter()
+                .all(|edge_type| batched_neighbours(snapshot, edge_type, seeds.len(), mode))
+        {
+            HUB_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for chunk in seeds.chunks(batch) {
+                crate::exec::limits::check_deadline()?;
+                let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
+                for edge_type in edge_types {
+                    let read =
+                        neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                    for (list, edges) in lists.iter_mut().zip(read) {
+                        list.extend(edges);
+                    }
+                }
+                for (id, edges) in chunk.iter().copied().zip(lists) {
+                    if memo_edges.saturating_add(edges.len()) > max_memo_edges {
+                        return Ok(false);
+                    }
+                    if meter.active() {
+                        meter.add(estimate_edges_bytes(&edges))?;
+                    }
+                    *memo_edges += edges.len();
+                    window_edges = window_edges.saturating_add(edges.len());
+                    memo.insert(id, Arc::new(edges));
+                }
+                if window_edges >= window_budget {
+                    break;
+                }
+            }
+            return Ok(true);
+        }
+    }
     let mut reads = stream::iter(seeds)
         .map(|id| async move {
             neighbours_of_any(snapshot, edge_types, direction, id, mode)
@@ -15201,6 +15245,52 @@ async fn prefetch_seed_neighbours(
 
 /// Partner lists in flight at once when the edge type holds hubs.
 const HUB_PREFETCH_CONCURRENCY: usize = 4;
+
+/// Fewest seeds per batch worth batching a hub window for; below it the
+/// seeds are read one at a time, [`HUB_PREFETCH_CONCURRENCY`] in flight.
+const HUB_BATCH_MIN_KEYS: usize = 8;
+
+/// Hub windows read in batches ([`hub_batch_keys`]), process-wide.
+static HUB_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Hub windows [`prefetch_seed_neighbours`] read in batches so far.
+pub fn hub_batch_windows() -> u64 {
+    HUB_BATCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    static HUB_BATCH_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Turn the hub batches on or off on the CURRENT thread (`None` restores
+/// the process setting). For differential tests on a current-thread runtime.
+pub fn set_hub_batch_for_tests(on: Option<bool>) {
+    HUB_BATCH_TEST_OVERRIDE.with(|cell| cell.set(on));
+}
+
+fn hub_batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HUB_BATCH_TEST_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| {
+            *ON.get_or_init(|| {
+                !std::env::var("NAMIDB_HUB_BATCH")
+                    .map(|raw| matches!(raw.trim(), "0" | "false" | "off" | "no"))
+                    .unwrap_or(false)
+            })
+        })
+}
+
+/// Seeds per batch of a hub window whose partner lists are bounded by
+/// `degree_bound` each: as many as fit [`HUB_PREFETCH_WINDOW_EDGES`] in the
+/// worst case, at most [`EDGE_BATCH_KEYS`]. `None` when fewer than
+/// [`HUB_BATCH_MIN_KEYS`] fit, the bound is unknown, or the batches are off.
+fn hub_batch_keys(degree_bound: Option<u64>) -> Option<usize> {
+    let bound = usize::try_from(degree_bound?.max(1)).unwrap_or(usize::MAX);
+    let keys = (HUB_PREFETCH_WINDOW_EDGES / bound).min(EDGE_BATCH_KEYS);
+    (keys >= HUB_BATCH_MIN_KEYS && hub_batch_enabled()).then_some(keys)
+}
 
 /// Edges one window reads ahead when the edge type holds hubs.
 const HUB_PREFETCH_WINDOW_EDGES: usize = 262_144;

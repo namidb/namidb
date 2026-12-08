@@ -220,6 +220,15 @@ format 2). See **Upgrade and rollback**.
   reclaim releases it, and `0` turns it off. Legacy property streams and any
   page that does not decode are read as before. Nothing written changes.
 
+- **Hub windows read in batches.** A hop over many seeds whose relationship
+  type holds a hub (a partner list above 1,024 in some file) read the window
+  ahead one seed at a time, four in flight, each seed paying its own index,
+  offset and property-page reads. When the files' degree bound lets a batch's
+  worst case fit the window's edge budget (262,144 relationships), the seeds
+  are now read in batches of that many (at most 256), with the same memo and
+  window budgets; with a larger bound they are read one at a time as before.
+  `NAMIDB_HUB_BATCH=0` turns it off.
+
 ### Changed
 
 - **Flushes start earlier.** A committed write starts a flush once the
