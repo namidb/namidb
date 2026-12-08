@@ -1802,10 +1802,51 @@ impl<'mt> Snapshot<'mt> {
                         .flat_map(move |o| o.iter_out_edges(edge_type, key)),
                 ),
             ),
+            // 3.7: the memtable's per-destination index yields exactly the
+            // entries the filtered type walk below does, in the same order,
+            // without visiting the type's other relationships.
+            EdgeDirection::Inverse if csr_fast_partners_enabled() => Box::new(
+                self.memtable.iter_in_edges(edge_type, key).chain(
+                    self.overlay
+                        .iter()
+                        .flat_map(move |o| o.iter_in_edges(edge_type, key)),
+                ),
+            ),
             EdgeDirection::Inverse => Box::new(
                 self.edge_mem_entries_for_type(edge_type)
                     .filter(move |(mk, _)| matches!(mk, MemKey::Edge { dst, .. } if *dst == key)),
             ),
+        }
+    }
+
+    /// Whether the memtable or the staged overlay buffers any relationship
+    /// of `edge_type`, live or deleted. One ordered probe per map.
+    fn edge_mem_has_type(&self, edge_type: &str) -> bool {
+        self.memtable.has_edge_type(edge_type)
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.has_edge_type(edge_type))
+    }
+
+    /// Whether [`Self::edge_mem_entries_for_key`] of these arguments would
+    /// yield anything. One ordered probe per map.
+    fn edge_mem_has_key(&self, edge_type: &str, key: NodeId, direction: EdgeDirection) -> bool {
+        match direction {
+            EdgeDirection::Forward => {
+                self.memtable.has_out_edges(edge_type, key)
+                    || self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.has_out_edges(edge_type, key))
+            }
+            EdgeDirection::Inverse => {
+                self.memtable.has_in_edges(edge_type, key)
+                    || self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.has_in_edges(edge_type, key))
+            }
         }
     }
 
@@ -11072,6 +11113,90 @@ impl<'mt> Snapshot<'mt> {
         Ok(EdgeListView { edges })
     }
 
+    /// The CSR a batched topology read of `keys` keys of `(edge_type,
+    /// direction)` uses, if any (the batch counts every key toward the
+    /// build demand).
+    async fn batch_topology_adjacency(
+        &self,
+        edge_type: &str,
+        keys: usize,
+        direction: EdgeDirection,
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        match (adjacency_mode(), self.adjacency_cache.as_ref()) {
+            (AdjacencyMode::Off, _) | (_, None) => Ok(None),
+            (mode, Some(cache)) => {
+                self.resolve_adjacency_counted(
+                    cache,
+                    edge_type,
+                    direction,
+                    mode == AdjacencyMode::Forced,
+                    u32::try_from(keys).unwrap_or(u32::MAX),
+                )
+                .await
+            }
+        }
+    }
+
+    /// 3.7: the partner ids of [`Self::batch_edge_lookup_topology`], flat:
+    /// for every key, in key order, the partner (the destination for
+    /// [`EdgeDirection::Forward`], the source for
+    /// [`EdgeDirection::Inverse`]) of each view that call returns for it, in
+    /// the same order and with the same multiplicity. No [`EdgeView`] (and no
+    /// relationship type string) is built for a key whose partner list a
+    /// resident CSR answers as stored ([`Self::csr_slice_is_answer`]), nor
+    /// for the batched paged route.
+    pub async fn batch_neighbour_ids(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<NeighbourIds> {
+        namidb_core::profile_scope!("Snapshot::batch_neighbour_ids");
+        let mut out = NeighbourIds::with_keys(keys.len());
+        let partner_of = |view: &EdgeView| match direction {
+            EdgeDirection::Forward => view.dst,
+            EdgeDirection::Inverse => view.src,
+        };
+        if keys.len() < 2 || !edge_batch_enabled() || self.edge_type_has_parallel_rows(edge_type) {
+            for view in self
+                .batch_edge_lookup_topology(edge_type, keys, direction)
+                .await?
+            {
+                out.ids.extend(view.edges.iter().map(partner_of));
+                out.close_key();
+            }
+            return Ok(out);
+        }
+        if let Some(adj) = self
+            .batch_topology_adjacency(edge_type, keys.len(), direction)
+            .await?
+        {
+            let type_buffered = self.edge_mem_has_type(edge_type);
+            for key in keys {
+                if self.csr_slice_is_answer(&adj, edge_type, *key, direction, type_buffered) {
+                    CSR_FAST_PARTNER_READS.with(|count| count.set(count.get() + 1));
+                    if let Some(slice) = adj.lookup(*key) {
+                        slice.live_partners_into(&mut out.ids);
+                    }
+                } else {
+                    let view =
+                        self.csr_rows_for_key(&adj, edge_type, *key, direction, type_buffered)?;
+                    out.ids.extend(view.edges.iter().map(partner_of));
+                }
+                out.close_key();
+            }
+            return Ok(out);
+        }
+        for partners in self
+            .batch_sorted_partners_via_sst(edge_type, keys, direction)
+            .await?
+        {
+            out.ids.extend(partners);
+            out.close_key();
+        }
+        Ok(out)
+    }
+
     /// [`Self::edge_lookup_topology`] of every key in `keys`, in the same
     /// order and with the same results. A resident CSR answers each key; the
     /// paged route reads every key through one
@@ -11095,23 +11220,14 @@ impl<'mt> Snapshot<'mt> {
             }
             return Ok(out);
         }
-        let csr = match (adjacency_mode(), self.adjacency_cache.as_ref()) {
-            (AdjacencyMode::Off, _) | (_, None) => None,
-            (mode, Some(cache)) => {
-                self.resolve_adjacency_counted(
-                    cache,
-                    edge_type,
-                    direction,
-                    mode == AdjacencyMode::Forced,
-                    u32::try_from(keys.len()).unwrap_or(u32::MAX),
-                )
-                .await?
-            }
-        };
+        let csr = self
+            .batch_topology_adjacency(edge_type, keys.len(), direction)
+            .await?;
         if let Some(adj) = csr {
+            let type_buffered = self.edge_mem_has_type(edge_type);
             return keys
                 .iter()
-                .map(|key| self.edge_lookup_via_csr_rows(&adj, edge_type, *key, direction))
+                .map(|key| self.csr_rows_for_key(&adj, edge_type, *key, direction, type_buffered))
                 .collect();
         }
         let partners = self
@@ -11732,6 +11848,63 @@ impl<'mt> Snapshot<'mt> {
         key: NodeId,
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
+        self.csr_rows_for_key(adj, edge_type, key, direction, true)
+    }
+
+    /// Whether `key`'s partner list in `adj` is its slice's live rows as
+    /// stored: the CSR holds one row per partner in ascending order and
+    /// nothing is buffered for the key in the memtable or staged overlay.
+    /// `type_buffered = false` is the caller's proof (one probe per batch)
+    /// that nothing of the whole type is buffered.
+    fn csr_slice_is_answer(
+        &self,
+        adj: &EdgeAdjacency,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+        type_buffered: bool,
+    ) -> bool {
+        csr_fast_partners_enabled()
+            && adj.partners_reconciled()
+            && !(type_buffered && self.edge_mem_has_key(edge_type, key, direction))
+    }
+
+    /// [`Self::edge_lookup_via_csr_rows`]. With
+    /// [`Self::csr_slice_is_answer`] the views come straight from the
+    /// slice's live rows (the same views, in the same order, the reconcile
+    /// below builds: one winner per partner, deletions hidden, ascending
+    /// partner); otherwise the memtable, the staged overlay and the slice
+    /// are reconciled per partner.
+    fn csr_rows_for_key(
+        &self,
+        adj: &EdgeAdjacency,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+        type_buffered: bool,
+    ) -> Result<EdgeListView> {
+        if self.csr_slice_is_answer(adj, edge_type, key, direction, type_buffered) {
+            CSR_FAST_PARTNER_READS.with(|count| count.set(count.get() + 1));
+            let Some(slice) = adj.lookup(key) else {
+                return Ok(EdgeListView { edges: Vec::new() });
+            };
+            let mut edges = Vec::with_capacity(slice.len());
+            for (partner, lsn) in slice.live_edges() {
+                let (src, dst) = match direction {
+                    EdgeDirection::Forward => (key, partner),
+                    EdgeDirection::Inverse => (partner, key),
+                };
+                edges.push(EdgeView {
+                    edge_type: edge_type.to_string(),
+                    src,
+                    dst,
+                    properties: BTreeMap::new(),
+                    lsn,
+                    ordinal: 0,
+                });
+            }
+            return Ok(EdgeListView { edges });
+        }
         let key_bytes = *key.as_bytes();
 
         // 2. Per-partner last-write-wins state. Memtable + CSR feed it.
@@ -15508,6 +15681,92 @@ impl EdgeRowProperties {
             Self::Typed(typed) => Ok(typed.properties((edge_offset + i) as u64)),
         }
     }
+}
+
+/// Partner ids of many keys, flat: key `i`'s partners are
+/// `ids[offsets[i]..offsets[i + 1]]` ([`Self::of`]). Built by
+/// [`Snapshot::batch_neighbour_ids`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NeighbourIds {
+    /// Every key's partners, one key after the other.
+    pub ids: Vec<NodeId>,
+    /// `offsets[i]..offsets[i + 1]` bounds key `i`'s partners in `ids`;
+    /// one more entry than keys, starting at 0.
+    pub offsets: Vec<usize>,
+}
+
+impl NeighbourIds {
+    /// Empty, with room for `keys` keys.
+    pub fn with_keys(keys: usize) -> Self {
+        let mut offsets = Vec::with_capacity(keys + 1);
+        offsets.push(0);
+        Self {
+            ids: Vec::new(),
+            offsets,
+        }
+    }
+
+    /// End the current key: the ids pushed since the previous call are its
+    /// partners.
+    pub fn close_key(&mut self) {
+        self.offsets.push(self.ids.len());
+    }
+
+    /// Number of keys.
+    pub fn keys(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// Partners of key `i`.
+    pub fn of(&self, i: usize) -> &[NodeId] {
+        &self.ids[self.offsets[i]..self.offsets[i + 1]]
+    }
+
+    /// Append every key of `other` after this one's keys.
+    pub fn extend_keys(&mut self, other: &NeighbourIds) {
+        for i in 0..other.keys() {
+            self.ids.extend_from_slice(other.of(i));
+            self.close_key();
+        }
+    }
+}
+
+/// Whether a CSR partner list with nothing buffered for its key is read
+/// straight from the slice ([`Snapshot::csr_slice_is_answer`]), inverse
+/// memtable probes use the memtable's per-destination index, and CSRs built
+/// meanwhile get a key table for their lookups. On by default;
+/// `NAMIDB_CSR_FAST_PARTNERS=0` (read once per process) reconciles every
+/// key through the per-partner map, walks the type for inverse probes and
+/// binary-searches all keys, as before 3.7. Answers are the same either way.
+pub fn csr_fast_partners_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = CSR_FAST_PARTNERS_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_CSR_FAST_PARTNERS"))
+}
+
+thread_local! {
+    static CSR_FAST_PARTNERS_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Force [`csr_fast_partners_enabled`] on the CURRENT thread (`Some`), or
+/// restore the process setting (`None`). For tests.
+pub fn set_csr_fast_partners_for_tests(on: Option<bool>) {
+    CSR_FAST_PARTNERS_TEST_OVERRIDE.with(|cell| cell.set(on));
+}
+
+thread_local! {
+    /// CSR partner lists answered straight from the slice on this thread (a
+    /// thread-local, so the hot path never shares a cache line).
+    static CSR_FAST_PARTNER_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many CSR partner lists the CURRENT thread read straight from the
+/// slice (no reconcile). For tests.
+pub fn csr_fast_partner_reads_on_this_thread() -> u64 {
+    CSR_FAST_PARTNER_READS.with(std::cell::Cell::get)
 }
 
 /// Whether a relationship existence probe may answer from the resident CSR

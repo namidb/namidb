@@ -190,6 +190,35 @@ impl<'a> EdgeSlice<'a> {
     pub fn tombstones(&self) -> Vec<bool> {
         (0..self.len()).map(|i| self.tombstone(i)).collect()
     }
+
+    /// Append the partner of every edge of this slice that is not a
+    /// deletion, in stored (ascending) order, to `out`.
+    ///
+    /// On a [`EdgeAdjacency::partners_reconciled`] CSR, and with nothing
+    /// buffered for this key in the memtable, this is exactly the
+    /// last-write-wins partner list of the key: one row per partner, so
+    /// each row is its partner's winner, and a deletion hides it.
+    pub fn live_partners_into(&self, out: &mut Vec<NodeId>) {
+        out.reserve(self.len());
+        for i in self.lo..self.hi {
+            if !self.adjacency.versions.tombstone(i) {
+                out.push(self.adjacency.partners.get(i));
+            }
+        }
+    }
+
+    /// `(partner, lsn)` of every edge of this slice that is not a deletion,
+    /// in stored order: [`Self::live_partners_into`] with the LSN.
+    pub fn live_edges(&self) -> impl Iterator<Item = (NodeId, u64)> + '_ {
+        (self.lo..self.hi)
+            .filter(|i| !self.adjacency.versions.tombstone(*i))
+            .map(|i| {
+                (
+                    self.adjacency.partners.get(i),
+                    self.adjacency.versions.lsn(i),
+                )
+            })
+    }
 }
 
 /// Partner column of a CSR.
@@ -345,9 +374,111 @@ pub struct EdgeAdjacency {
     /// supersede rule only: the cache key is the SST set.
     pub manifest_version: u64,
     keys: Vec<NodeId>,
+    /// Where each key range starts in `keys` (see [`KeyDirectory`]): a
+    /// lookup binary-searches a few keys instead of all of them. Empty
+    /// (plain binary search) with `NAMIDB_CSR_FAST_PARTNERS=0`.
+    directory: KeyDirectory,
     offsets: Vec<u32>,
     partners: PartnerColumn,
     versions: VersionColumn,
+    /// Every key's slice holds at most one row per partner, in strictly
+    /// ascending partner order (checked when the CSR is assembled; the
+    /// merge in [`adjacency_from_bodies`] always produces this). Then a
+    /// slice row is its partner's last-write-wins winner and a read can take
+    /// the slice as it is, without a per-key reconcile. In memory only.
+    partners_reconciled: bool,
+}
+
+/// Keys of a CSR as big-endian `u128` (the order of [`NodeId`]).
+fn wide_key(id: &NodeId) -> u128 {
+    u128::from_be_bytes(*id.as_bytes())
+}
+
+/// A bucket table over the sorted keys of a CSR: key `k` (as [`wide_key`])
+/// falls in bucket `(k - min) >> shift`, and `starts[b]..starts[b + 1]` are
+/// the indexes of the keys in bucket `b`. About two keys per bucket and 4
+/// bytes per bucket. Node ids made in bulk spread evenly over their range,
+/// so a lookup binary-searches one or two keys instead of `log2(keys)`
+/// scattered ones; a skewed range only makes some buckets larger (never a
+/// wrong answer: the search runs inside the bucket's exact bounds).
+/// 3.7, in memory only.
+#[derive(Debug, Default)]
+struct KeyDirectory {
+    min: u128,
+    max: u128,
+    shift: u32,
+    starts: Vec<u32>,
+}
+
+/// Largest bucket count of one [`KeyDirectory`] (16 MiB of starts).
+const KEY_DIRECTORY_MAX_BUCKETS: usize = 1 << 22;
+
+/// Fewest keys a CSR needs before it gets a [`KeyDirectory`].
+const KEY_DIRECTORY_MIN_KEYS: usize = 64;
+
+impl KeyDirectory {
+    /// The table for `keys` (sorted ascending, as a CSR stores them), or
+    /// an empty one (plain binary search) for a small or unsorted CSR.
+    fn build(keys: &[NodeId]) -> Self {
+        if keys.len() < KEY_DIRECTORY_MIN_KEYS
+            || keys.len() > u32::MAX as usize
+            || !keys.windows(2).all(|w| w[0] < w[1])
+        {
+            return Self::default();
+        }
+        let min = wide_key(&keys[0]);
+        let max = wide_key(&keys[keys.len() - 1]);
+        let buckets = (keys.len() / 2)
+            .next_power_of_two()
+            .clamp(1, KEY_DIRECTORY_MAX_BUCKETS);
+        let span_bits = 128 - (max - min).leading_zeros();
+        let shift = span_bits.saturating_sub(buckets.trailing_zeros());
+        let bucket_count = (((max - min) >> shift) as usize) + 1;
+        let mut starts = Vec::with_capacity(bucket_count + 1);
+        let mut next = 0usize;
+        for bucket in 0..bucket_count {
+            while next < keys.len() && (((wide_key(&keys[next]) - min) >> shift) as usize) < bucket
+            {
+                next += 1;
+            }
+            starts.push(next as u32);
+        }
+        starts.push(keys.len() as u32);
+        Self {
+            min,
+            max,
+            shift,
+            starts,
+        }
+    }
+
+    /// The index range of `keys` that holds `key` if any key does, or
+    /// `None` when the table is empty (search everything).
+    #[inline]
+    fn range(&self, key: &NodeId) -> Option<std::ops::Range<usize>> {
+        if self.starts.is_empty() {
+            return None;
+        }
+        let k = wide_key(key);
+        if k < self.min || k > self.max {
+            return Some(0..0);
+        }
+        let bucket = ((k - self.min) >> self.shift) as usize;
+        Some(self.starts[bucket] as usize..self.starts[bucket + 1] as usize)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.starts.capacity().saturating_mul(4)
+    }
+}
+
+/// Whether every slice of `keys`/`offsets` lists strictly ascending
+/// partners (so at most one row per partner).
+fn slices_reconciled(offsets: &[u32], partners: &[NodeId]) -> bool {
+    offsets.windows(2).all(|bounds| {
+        let (lo, hi) = (bounds[0] as usize, bounds[1] as usize);
+        lo <= hi && hi <= partners.len() && partners[lo..hi].windows(2).all(|w| w[0] < w[1])
+    })
 }
 
 impl EdgeAdjacency {
@@ -381,6 +512,12 @@ impl EdgeAdjacency {
     ) -> Self {
         keys.shrink_to_fit();
         offsets.shrink_to_fit();
+        let partners_reconciled = slices_reconciled(&offsets, &partners);
+        let directory = if crate::read::csr_fast_partners_enabled() {
+            KeyDirectory::build(&keys)
+        } else {
+            KeyDirectory::default()
+        };
         let (partners, versions) = if adjacency_compact_enabled() {
             (
                 PartnerColumn::compact(partners),
@@ -397,10 +534,19 @@ impl EdgeAdjacency {
             direction,
             manifest_version,
             keys,
+            directory,
             offsets,
             partners,
             versions,
+            partners_reconciled,
         }
+    }
+
+    /// Whether every key's slice holds one row per partner in ascending
+    /// order (see the field). A read of such a CSR with nothing buffered for
+    /// the key takes the slice's live rows as the partner list.
+    pub fn partners_reconciled(&self) -> bool {
+        self.partners_reconciled
     }
 
     /// Count of distinct keys (src for forward, dst for inverse).
@@ -416,7 +562,13 @@ impl EdgeAdjacency {
     /// Look up `key` and return its edges.
     /// Returns `None` when the key has zero rows in the SSTs.
     pub fn lookup(&self, key: NodeId) -> Option<EdgeSlice<'_>> {
-        let idx = self.keys.binary_search(&key).ok()?;
+        let idx = match self.directory.range(&key) {
+            Some(range) => {
+                let lo = range.start;
+                lo + self.keys[range].binary_search(&key).ok()?
+            }
+            None => self.keys.binary_search(&key).ok()?,
+        };
         Some(EdgeSlice {
             adjacency: self,
             lo: self.offsets[idx] as usize,
@@ -437,6 +589,7 @@ impl EdgeAdjacency {
             .capacity()
             .saturating_mul(16)
             .saturating_add(self.offsets.capacity().saturating_mul(4))
+            .saturating_add(self.directory.heap_bytes())
             .saturating_add(self.partners.heap_bytes())
             .saturating_add(self.versions.heap_bytes())
             .saturating_add(self.edge_type.capacity())
@@ -1529,6 +1682,26 @@ mod tests {
                         })
                         .unwrap_or_default();
                     assert_eq!(got, want, "round {round} key {byte}");
+                    // 3.7: every merge yields one row per partner, so the
+                    // live rows as stored are the key's partner list.
+                    assert!(adj.partners_reconciled());
+                    let mut live = Vec::new();
+                    if let Some(slice) = adj.lookup(nid(byte)) {
+                        slice.live_partners_into(&mut live);
+                        let with_lsn: Vec<(NodeId, u64)> = slice.live_edges().collect();
+                        let want_with_lsn: Vec<(NodeId, u64)> = want
+                            .iter()
+                            .filter(|(_, _, t)| !*t)
+                            .map(|(p, l, _)| (*p, *l))
+                            .collect();
+                        assert_eq!(with_lsn, want_with_lsn);
+                    }
+                    let want_live: Vec<NodeId> = want
+                        .iter()
+                        .filter(|(_, _, t)| !*t)
+                        .map(|(p, _, _)| *p)
+                        .collect();
+                    assert_eq!(live, want_live, "round {round} key {byte}");
                 }
             };
             let bodies: Vec<Bytes> = ssts.iter().map(|rows| body(rows)).collect();
@@ -1557,6 +1730,100 @@ mod tests {
                 check(&merged, &expected(&ssts));
             }
         }
+    }
+
+    /// A CSR whose slice repeats a partner, or lists partners out of
+    /// order, is not taken as reconciled: its reads keep the per-partner
+    /// reconcile.
+    #[test]
+    fn partners_reconciled_requires_strictly_ascending_slices() {
+        let build = |partners: Vec<NodeId>| {
+            let n = partners.len();
+            EdgeAdjacency::from_columns(
+                "T".into(),
+                EdgeDirection::Forward,
+                1,
+                vec![nid(1), nid(2)],
+                vec![0, 2, n as u32],
+                partners,
+                (0..n as u64).collect(),
+                vec![false; n],
+            )
+        };
+        assert!(build(vec![nid(3), nid(4), nid(3), nid(9)]).partners_reconciled());
+        assert!(!build(vec![nid(3), nid(3), nid(3), nid(9)]).partners_reconciled());
+        assert!(!build(vec![nid(4), nid(3), nid(3), nid(9)]).partners_reconciled());
+        assert!(!build(vec![nid(3), nid(4), nid(9), nid(9)]).partners_reconciled());
+        assert!(EdgeAdjacency::empty("T".into(), EdgeDirection::Inverse, 1).partners_reconciled());
+    }
+
+    /// The key directory finds exactly the keys a binary search finds,
+    /// for even, clustered and extreme key ranges, present and absent keys.
+    #[test]
+    fn key_directory_lookup_equals_binary_search() {
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let id = |wide: u128| NodeId::from_uuid(Uuid::from_bytes(wide.to_be_bytes()));
+        for shape in 0..6 {
+            let count = [70usize, 500, 4097, 200, 3000, 1000][shape];
+            let mut wides: Vec<u128> = (0..count)
+                .map(|i| match shape {
+                    // Time-ordered ids: a shared prefix, a dense tail.
+                    0 | 1 => (0x0190_0000_0000u128 << 80) | (u128::from(next()) & 0xffff_ffff),
+                    // Even over the whole space.
+                    2 => (u128::from(next()) << 64) | u128::from(next()),
+                    // Two far clusters (a skewed range).
+                    3 | 4 => {
+                        if i % 2 == 0 {
+                            u128::from(next() % 1000)
+                        } else {
+                            u128::MAX - u128::from(next() % 1000)
+                        }
+                    }
+                    // Consecutive.
+                    _ => 1_000_000 + i as u128,
+                })
+                .collect();
+            wides.sort_unstable();
+            wides.dedup();
+            let keys: Vec<NodeId> = wides.iter().map(|w| id(*w)).collect();
+            let n = keys.len();
+            let adj = EdgeAdjacency::from_columns(
+                "T".into(),
+                EdgeDirection::Forward,
+                1,
+                keys.clone(),
+                (0..=n as u32).collect(),
+                keys.clone(),
+                vec![1; n],
+                vec![false; n],
+            );
+            let directory = KeyDirectory::build(&keys);
+            assert_eq!(
+                directory.starts.is_empty(),
+                n < KEY_DIRECTORY_MIN_KEYS,
+                "shape {shape}"
+            );
+            let mut probes: Vec<u128> = wides.clone();
+            probes.extend(wides.iter().map(|w| w.wrapping_add(1)));
+            probes.extend(wides.iter().map(|w| w.wrapping_sub(1)));
+            probes.extend([0, u128::MAX, 1 << 127]);
+            for probe in probes {
+                let key = id(probe);
+                let want = keys.binary_search(&key).ok();
+                let got = adj.lookup(key).map(|slice| slice.partner(0));
+                assert_eq!(got, want.map(|i| keys[i]), "shape {shape} probe {probe:x}");
+            }
+        }
+        // Small or unsorted key lists keep the plain search.
+        assert!(KeyDirectory::build(&[nid(1), nid(2)]).starts.is_empty());
+        let unsorted: Vec<NodeId> = (0..100u8).rev().map(nid).collect();
+        assert!(KeyDirectory::build(&unsorted).starts.is_empty());
     }
 
     #[test]

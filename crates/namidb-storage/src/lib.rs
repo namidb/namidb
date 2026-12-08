@@ -214,6 +214,10 @@ pub use read::EqualitySidecarProbeStats;
 #[cfg(feature = "vector-index")]
 pub use read::VectorFilterSearch;
 pub use read::{
+    csr_fast_partner_reads_on_this_thread, csr_fast_partners_enabled,
+    set_csr_fast_partners_for_tests, NeighbourIds,
+};
+pub use read::{
     equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,
     EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage, NodeScanCursor,
     NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell,
