@@ -4521,6 +4521,11 @@ async fn execute_expand_level_window(
     } else {
         SUBWINDOW_VIEW_TARGETS
     };
+    // 3.7: without a path binding a level's endpoints are bound with the
+    // kept properties only (results) or only traversed, so they are read
+    // through the projected route; a path binds whole nodes.
+    let level_projection =
+        projection.filter(|_| !materialise_trail && !back_reference && !skip_target_materialize);
     let mut out: Vec<Row> = Vec::new();
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut memo: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
@@ -4775,7 +4780,7 @@ async fn execute_expand_level_window(
                             skip_target_materialize,
                             true,
                             true,
-                            None,
+                            level_projection,
                         )
                         .await?
                     };
@@ -16163,8 +16168,14 @@ pub(crate) async fn prepare_expand_targets_filtered(
     // node caches nor the label sidecar are consulted; nothing is decoded
     // beyond the kept properties. `NAMIDB_PROJECTED_NODE_READS=0` restores
     // the path below.
+    // 3.7: the same for the levels of a variable-length expansion without a
+    // path binding (`execute_expand_level_window`): every existing endpoint
+    // is returned, whatever its labels (they decide results, not
+    // traversal), and no filter is pushed (the walk goes through nodes a
+    // filter on the results would refuse).
+    let prefilter = prefilter.filter(|_| !multi_hop);
     if let Some(keep) = endpoint_projection {
-        if !multi_hop
+        if (!multi_hop || crate::exec::endpoint_prefilter::projected_var_length_enabled())
             && views_usable
             && unique_targets.len() <= expand_target_view_budget()
             && namidb_storage::read::projected_node_reads_enabled()
@@ -16196,7 +16207,10 @@ pub(crate) async fn prepare_expand_targets_filtered(
                 let mut views = crate::exec::id_hash::id_map(unique_targets.len());
                 for (id, view) in unique_targets.iter().copied().zip(fetched) {
                     match view {
-                        Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
+                        Some(view)
+                            if multi_hop
+                                || target_labels.iter().all(|l| view.labels.contains(l)) =>
+                        {
                             views.insert(id, view);
                         }
                         _ => {

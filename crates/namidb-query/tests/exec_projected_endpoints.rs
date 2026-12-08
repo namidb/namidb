@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use namidb_core::id::{NamespaceId, NodeId};
 use namidb_core::schema::{DataType, LabelDef, PropertyDef, Schema, SchemaBuilder};
 use namidb_core::value::Value as CoreValue;
-use namidb_query::exec::endpoint_prefilter::set_endpoint_prefilter_for_tests;
+use namidb_query::exec::endpoint_prefilter::{
+    set_endpoint_prefilter_for_tests, set_projected_var_length_for_tests,
+};
 use namidb_query::{
     execute_with_limits, lower, optimize, parse, LogicalPlan, Params, Row, RuntimeValue,
     StatsCatalog,
@@ -497,12 +499,13 @@ const PREFILTER_QUERIES: &[&str] = &[
      ORDER BY m.score DESC, m.date LIMIT 5",
 ];
 
-/// Restores the pushdown switch when dropped.
+/// Restores the pushdown and variable-length switches when dropped.
 struct Pushdown;
 
 impl Pushdown {
     fn set(on: bool) -> Self {
         set_endpoint_prefilter_for_tests(Some(on));
+        set_projected_var_length_for_tests(Some(on));
         Pushdown
     }
 }
@@ -510,6 +513,7 @@ impl Pushdown {
 impl Drop for Pushdown {
     fn drop(&mut self) {
         set_endpoint_prefilter_for_tests(None);
+        set_projected_var_length_for_tests(None);
     }
 }
 

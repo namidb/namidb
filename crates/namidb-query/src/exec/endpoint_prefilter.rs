@@ -66,6 +66,37 @@ pub fn endpoint_prefilter_enabled() -> bool {
     *ON.get_or_init(|| env_on(ENDPOINT_PREFILTER_ENV))
 }
 
+/// Environment switch of the projected route for the levels of a
+/// variable-length expansion; `0` reads their endpoints whole, as 3.6 did.
+pub const PROJECTED_VAR_LENGTH_ENV: &str = "NAMIDB_PROJECTED_VAR_LENGTH";
+
+static VAR_LENGTH_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Force the variable-length projected route on or off (`None` =
+/// environment).
+pub fn set_projected_var_length_for_tests(enabled: Option<bool>) {
+    VAR_LENGTH_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether the levels of a variable-length expansion without a path binding
+/// read their endpoints through the projected route (3.7).
+pub fn projected_var_length_enabled() -> bool {
+    match VAR_LENGTH_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_on(PROJECTED_VAR_LENGTH_ENV))
+}
+
 fn env_on(name: &str) -> bool {
     !matches!(
         std::env::var(name)
