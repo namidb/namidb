@@ -301,6 +301,53 @@ async fn a_read_queued_for_its_slot_runs_on_the_snapshot_published_when_admitted
     assert_eq!(again.body["rows"][0]["c"], 3);
 }
 
+/// 3.7 vops: a read the read admission turned away (503 `overloaded`) while
+/// the follower's head is past the staleness bound answers `replica_stale`,
+/// store outage or not: a replica that cannot vouch for its data sends the
+/// client to the primary instead of asking it to retry the replica. Within
+/// the bound the refusal stays `overloaded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_refusal_past_the_bound_answers_replica_stale() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("ra-overload-stale");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    primary_app_create(&primary_app, 1).await;
+    let bound = Duration::from_millis(300);
+    let (replica, _) = replica_on(
+        store.clone(),
+        paths.clone(),
+        settings(bound),
+        Duration::from_millis(400),
+    )
+    .await;
+    let link = replica.replica.clone().unwrap();
+    let overloaded = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"code": "overloaded"})),
+        )
+            .into_response()
+    };
+    let body_of = |answer: axum::response::Response| async move {
+        let status = answer.status();
+        let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    link.follower.refresh().await.unwrap();
+    let fresh = link.ticket();
+    let (status, body) = body_of(replica_answer::answer_http(overloaded(), &link, &fresh)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("overloaded"), "{body}");
+    // Nothing confirms the head (no follow loop here): past the bound, with
+    // the store answering.
+    tokio::time::sleep(bound + Duration::from_millis(150)).await;
+    assert!(link.follower.head_age() > bound);
+    assert!(!link.liveness.as_ref().unwrap().unreachable());
+    let (status, body) = body_of(replica_answer::answer_http(overloaded(), &link, &fresh)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("replica_stale"), "{body}");
+}
+
 /// A policy hook that allows only its first `allowed` checks.
 struct AllowFirst {
     allowed: usize,
