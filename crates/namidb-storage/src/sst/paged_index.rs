@@ -5531,6 +5531,52 @@ mod tests {
         set_index_page_cache_for_tests(None);
     }
 
+    /// Generations are unique only within one store: two stores holding
+    /// different sidecars at the same path, with the same generation (fresh
+    /// in-memory stores number their entity tags alike), must each answer
+    /// from their own pages.
+    #[tokio::test]
+    async fn decoded_pages_are_scoped_to_their_store() {
+        set_index_page_cache_for_tests(Some(true));
+        let path = Path::from("pinned/same-path.pidx");
+        let mut sources = Vec::new();
+        let mut expected = Vec::new();
+        for offset in [0u128, 1_000_000] {
+            let index: BTreeMap<String, [u8; 16]> = (0..5_000u128)
+                .map(|n| (format!("key-{n:08}"), id(n + offset)))
+                .collect();
+            let store = RangeProbeStore::new(Duration::ZERO);
+            store
+                .put(&path, PutPayload::from(build_unique(&index).unwrap()))
+                .await
+                .unwrap();
+            let cache = ImmutableRangeCache::open(page_cache_config())
+                .await
+                .unwrap();
+            let source = pinned_test_source(store, &path, Some(cache)).await;
+            sources.push(source);
+            expected.push(index);
+        }
+        assert_eq!(
+            sources[0].generation(),
+            sources[1].generation(),
+            "the case needs colliding generations"
+        );
+        let probes: Vec<String> = [3u128, 2_500, 4_999]
+            .iter()
+            .map(|n| format!("key-{n:08}"))
+            .collect();
+        for _round in 0..2 {
+            for (source, index) in sources.iter().zip(&expected) {
+                let found = probe_unique_from_source(source, &probes).await.unwrap().0;
+                let want: BTreeMap<String, [u8; 16]> =
+                    probes.iter().map(|key| (key.clone(), index[key])).collect();
+                assert_eq!(found, want);
+            }
+        }
+        set_index_page_cache_for_tests(None);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pinned_batches_preserve_order_and_cap_remote_concurrency() {
         let index: BTreeMap<String, [u8; 16]> = (0..100_000u128)

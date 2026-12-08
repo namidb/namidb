@@ -314,8 +314,10 @@ struct Shard {
 }
 
 struct Cache {
-    /// location → (generation, object number). A different generation at the
-    /// same location is a different object.
+    /// store scope and location → (generation, object number). A different
+    /// generation at the same location is a different object, and so is the
+    /// same location in another store: generations are unique only within
+    /// one store (the range cache scopes its keys the same way).
     objects: RwLock<HashMap<String, Vec<(crate::range_cache::PinnedObjectGeneration, u64)>>>,
     next_object: AtomicU64,
     shards: Vec<Mutex<Shard>>,
@@ -356,7 +358,8 @@ impl ObjectPages {
         if budget == 0 || !source.has_range_cache() {
             return None;
         }
-        let location = source.location().as_ref();
+        let location = format!("{}|{}", source.store_scope(), source.location().as_ref());
+        let location = location.as_str();
         let generation = source.generation();
         let cache = cache();
         if let Some(found) = cache

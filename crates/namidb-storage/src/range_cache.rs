@@ -2526,6 +2526,13 @@ impl PinnedObjectRangeSource {
         self.range_cache.is_some()
     }
 
+    /// The store scope a process-wide cache keyed by this object's location
+    /// must add ([`cache_store_token`]): generations are unique only within
+    /// one store.
+    pub(crate) fn store_scope(&self) -> String {
+        cache_store_token(&self.store)
+    }
+
     pub fn stats(&self) -> PinnedObjectRangeStats {
         PinnedObjectRangeStats {
             logical_requests: self.counters.logical_requests.load(Ordering::Relaxed),
