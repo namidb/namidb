@@ -199,6 +199,40 @@ static LABEL_SCAN_POSTINGS_SERVED: std::sync::atomic::AtomicU64 =
 static LABEL_SCAN_POSTINGS_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
+/// Environment switch for predicate-first label scans (3.7); `0` / `off`
+/// / `false` reads every candidate whole before testing a scan predicate.
+pub const SCAN_PREDICATE_FIRST_ENV: &str = "NAMIDB_SCAN_PREDICATE_FIRST";
+
+static SCAN_PREDICATE_FIRST_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Whether label scans test their predicates on the projected property
+/// reads before building a node (3.7), and the query layer hands a scan the
+/// simple conjuncts of the filter above it that compare a property with a
+/// parameter.
+pub fn scan_predicate_first_enabled() -> bool {
+    match SCAN_PREDICATE_FIRST_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| !crate::background::env_flag_off(SCAN_PREDICATE_FIRST_ENV))
+}
+
+/// Force predicate-first label scans on or off for the whole process
+/// (`None` = environment). For tests and benchmarks.
+pub fn set_scan_predicate_first_for_tests(enabled: Option<bool>) {
+    SCAN_PREDICATE_FIRST_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Whether small-label projected scans may read the label's rows by id.
 pub fn label_scan_postings_enabled() -> bool {
     match LABEL_SCAN_POSTINGS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -8606,6 +8640,11 @@ impl<'mt> Snapshot<'mt> {
         let result_limit = limit.unwrap_or(usize::MAX);
         let mut out = Vec::with_capacity(result_limit.min(64));
         let mut retained = crate::cancel::RetainMeter::new();
+        let filter = ScanPredicateFilter::new(predicates);
+        let filter_keep = filter
+            .as_ref()
+            .map(ScanPredicateFilter::property_set)
+            .unwrap_or_default();
 
         for &idx in descriptors {
             if !node_sst_can_contain_label(&self.manifest.manifest, idx, label)
@@ -8631,6 +8670,37 @@ impl<'mt> Snapshot<'mt> {
                 };
                 if ids.is_empty() {
                     break;
+                }
+                // 3.7: test the predicates on the projected reads of their
+                // own properties first, and read whole records only for the
+                // candidates that pass. With disjoint SSTs and no node
+                // memtable every posting is its id's only version, so a node
+                // the projected read leaves out fails the predicates.
+                let ids = match &filter {
+                    Some(filter) => match self
+                        .try_batch_lookup_nodes_projected_filtered(
+                            &ids,
+                            &filter_keep,
+                            Some(filter as &dyn ProjectedNodeFilter),
+                        )
+                        .await?
+                    {
+                        Some(views) if views.len() == ids.len() => ids
+                            .into_iter()
+                            .zip(views)
+                            .filter(|(_, view)| {
+                                view.as_ref().is_some_and(|view| {
+                                    node_view_matches_predicates(view, predicates)
+                                })
+                            })
+                            .map(|(id, _)| id)
+                            .collect(),
+                        _ => ids,
+                    },
+                    None => ids,
+                };
+                if ids.is_empty() {
+                    continue;
                 }
                 let resolved = self.batch_lookup_nodes(label, &ids).await?;
                 if resolved.len() != ids.len() {
@@ -8734,13 +8804,25 @@ impl<'mt> Snapshot<'mt> {
             )
             .collect();
         let requested: BTreeSet<&str> = projection.iter().map(String::as_str).collect();
+        let filter = ScanPredicateFilter::new(predicates);
         let mut out = Vec::new();
         for idx in chosen {
             let Some(ids) = self.label_posting_ids(idx, label_id).await? else {
                 return Ok(None);
             };
             crate::cancel::check()?;
-            let views = match self.try_batch_lookup_nodes_projected(&ids, &keep).await? {
+            // 3.7: the predicates are tested on the pages or key columns
+            // first, and a node that fails them gets no view (an empty slot,
+            // skipped below; the postings are this layout's only versions).
+            let filtered = filter.is_some();
+            let views = match self
+                .try_batch_lookup_nodes_projected_filtered(
+                    &ids,
+                    &keep,
+                    filter.as_ref().map(|f| f as &dyn ProjectedNodeFilter),
+                )
+                .await?
+            {
                 Some(views) => views,
                 None if postings
                     <= LABEL_SCAN_WHOLE_READ_MAX.max(rows / LABEL_SCAN_WHOLE_READ_DIVISOR) =>
@@ -8757,6 +8839,9 @@ impl<'mt> Snapshot<'mt> {
             }
             for view in views {
                 let Some(mut view) = view else {
+                    if filtered {
+                        continue;
+                    }
                     return Ok(None);
                 };
                 if !view.labels.contains(label) {
@@ -16814,6 +16899,100 @@ fn row_carries_label(
 /// 3VL evaluation of a conjunctive predicate list against a single
 /// `NodeView`. `true` ⇔ every predicate evaluates to `true`. Missing
 /// properties evaluate as NULL; ordered predicates against NULL drop.
+/// Scan predicates as a [`ProjectedNodeFilter`] (3.7): a projected read
+/// evaluates them on the decoded property pages or key columns and builds no
+/// view for a node that fails them. Every scan still tests the predicates on
+/// the views it keeps ([`node_view_matches_predicates`]), so this only skips
+/// work for nodes that test would drop.
+struct ScanPredicateFilter<'p> {
+    properties: Vec<String>,
+    /// (slot in `properties`, predicate)
+    predicates: Vec<(usize, &'p ScanPredicate)>,
+}
+
+impl<'p> ScanPredicateFilter<'p> {
+    /// `None` without predicates or when predicate-first scans are off.
+    fn new(predicates: &'p [ScanPredicate]) -> Option<Self> {
+        if predicates.is_empty() || !scan_predicate_first_enabled() {
+            return None;
+        }
+        let mut properties: Vec<String> = Vec::new();
+        let mut slotted = Vec::with_capacity(predicates.len());
+        for predicate in predicates {
+            let slot = match properties.iter().position(|p| p == predicate.column()) {
+                Some(slot) => slot,
+                None => {
+                    properties.push(predicate.column().to_string());
+                    properties.len() - 1
+                }
+            };
+            slotted.push((slot, predicate));
+        }
+        Some(Self {
+            properties,
+            predicates: slotted,
+        })
+    }
+
+    fn property_set(&self) -> BTreeSet<String> {
+        self.properties.iter().cloned().collect()
+    }
+}
+
+impl ProjectedNodeFilter for ScanPredicateFilter<'_> {
+    fn properties(&self) -> &[String] {
+        &self.properties
+    }
+
+    fn accepts(&self, values: &[Option<Value>]) -> bool {
+        self.predicates
+            .iter()
+            .all(|(slot, predicate)| eval_against_value(predicate, values[*slot].as_ref()))
+    }
+
+    fn range_may_pass(&self, slot: usize, min: &Value, max: &Value) -> bool {
+        self.predicates
+            .iter()
+            .filter(|(at, _)| *at == slot)
+            .all(|(_, predicate)| scan_predicate_range_may_pass(predicate, min, max))
+    }
+}
+
+/// Whether some value `v` with `min <= v <= max` (non-null, not NaN, of the
+/// bounds' kind) may satisfy `predicate`. `false` only when the comparisons
+/// with the bounds prove that none can: a bound the predicate cannot compare
+/// with (another kind) means it compares with no value of that kind either,
+/// so [`eval_against_value`] refuses every such value too.
+fn scan_predicate_range_may_pass(predicate: &ScanPredicate, min: &Value, max: &Value) -> bool {
+    use ScanPredicate as P;
+    let holds = |predicate: P, value: &Value| eval_against_value(&predicate, Some(value));
+    let column = || predicate.column().to_string();
+    let may_equal = |target: &crate::sst::stats::StatScalar| {
+        holds(
+            P::GtEq {
+                column: column(),
+                value: target.clone(),
+            },
+            max,
+        ) && holds(
+            P::LtEq {
+                column: column(),
+                value: target.clone(),
+            },
+            min,
+        )
+    };
+    match predicate {
+        P::Eq { value, .. } => may_equal(value),
+        P::In { values, .. } => values.iter().any(may_equal),
+        // Every value of a block's range is non-null.
+        P::IsNull { .. } => false,
+        P::IsNotNull { .. } => true,
+        P::Lt { .. } | P::LtEq { .. } => holds(predicate.clone(), min),
+        P::Gt { .. } | P::GtEq { .. } => holds(predicate.clone(), max),
+    }
+}
+
 fn node_view_matches_predicates(view: &NodeView, predicates: &[ScanPredicate]) -> bool {
     for p in predicates {
         let val = view.properties.get(p.column());

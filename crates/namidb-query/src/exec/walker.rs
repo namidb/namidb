@@ -634,13 +634,25 @@ fn execute_operator<'a>(
                 predicates,
                 projection,
             } => {
+                let limit = row_cap_scan_limit(snapshot, label.as_deref());
+                if let Some(all) = pushed_scan_predicates(plan, predicates) {
+                    return scan_nodes_with_runtime_predicates(
+                        snapshot,
+                        label.as_deref(),
+                        alias,
+                        &all,
+                        projection.as_deref(),
+                        limit,
+                    )
+                    .await;
+                }
                 scan_nodes(
                     snapshot,
                     label.as_deref(),
                     alias,
                     predicates,
                     projection.as_deref(),
-                    row_cap_scan_limit(snapshot, label.as_deref()),
+                    limit,
                 )
                 .await
             }
@@ -949,8 +961,24 @@ fn execute_operator<'a>(
             }
 
             LogicalPlan::Filter { input, predicate } => {
-                let rows =
-                    execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let rows = match scan_under_filter(input, predicate, params) {
+                    // 3.7: the label scan right below takes the filter's
+                    // simple property-versus-parameter conjuncts and tests
+                    // them before it builds a node. It still runs as its own
+                    // operator (row cap, memory, profile), and the filter
+                    // still runs above it.
+                    Some(pushed) => {
+                        SCAN_PUSHED
+                            .scope(
+                                (input.as_ref() as *const LogicalPlan as usize, pushed),
+                                execute_inner_with_routing(input, snapshot, params, outer, routing),
+                            )
+                            .await?
+                    }
+                    None => {
+                        execute_inner_with_routing(input, snapshot, params, outer, routing).await?
+                    }
+                };
                 let mut out = Vec::with_capacity(rows.len());
                 let mut guard = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
@@ -1889,6 +1917,17 @@ pub(crate) fn execute_capped<'a>(
                 predicates,
                 projection,
             } => {
+                if let Some(all) = pushed_scan_predicates(plan, predicates) {
+                    return scan_nodes_with_runtime_predicates(
+                        snapshot,
+                        label.as_deref(),
+                        alias,
+                        &all,
+                        projection.as_deref(),
+                        Some(cap),
+                    )
+                    .await;
+                }
                 scan_nodes(
                     snapshot,
                     label.as_deref(),
@@ -2832,6 +2871,161 @@ fn row_cap_scan_limit(snapshot: &Snapshot<'_>, label: Option<&str>) -> Option<us
     Some(cap.saturating_add(1))
 }
 
+tokio::task_local! {
+    /// The scan predicates a `Filter` hands the `NodeScan` directly below it
+    /// (keyed by that scan's plan node), for the length of that scan.
+    static SCAN_PUSHED: (usize, Vec<namidb_storage::sst::predicates::ScanPredicate>);
+}
+
+/// The conjuncts of a `Filter` directly over a label `NodeScan` that
+/// compare one property of the scanned alias with a parameter (or a
+/// literal) in a form the storage scan can test: `=`, `<`, `<=`, `>`, `>=`,
+/// `IN`, `IS [NOT] NULL` (3.7). The plan cannot carry them, since parameter
+/// values are known only at run time. `None` when no conjunct qualifies or
+/// `NAMIDB_SCAN_PREDICATE_FIRST=0`.
+///
+/// The storage scan applies them with the semantics it applies to the
+/// plan's own predicates, which the planner already treats as exact; the
+/// filter above stays the authority all the same.
+fn scan_under_filter(
+    input: &LogicalPlan,
+    predicate: &Expression,
+    params: &Params,
+) -> Option<Vec<namidb_storage::sst::predicates::ScanPredicate>> {
+    let LogicalPlan::NodeScan {
+        label: Some(_),
+        alias,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    if !namidb_storage::read::scan_predicate_first_enabled() {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(predicate, &mut conjuncts);
+    let mut pushed = Vec::new();
+    for conjunct in conjuncts {
+        let Some(bound) = bind_parameters_as_literals(conjunct, params) else {
+            continue;
+        };
+        if let Some(scan) =
+            crate::optimize::parquet_pushdown::try_into_scan_predicate(&bound, alias)
+        {
+            pushed.push(scan);
+        }
+    }
+    (!pushed.is_empty()).then_some(pushed)
+}
+
+/// The scan's own predicates plus those its `Filter` handed it (see
+/// [`scan_under_filter`]), when it handed any to this scan node.
+fn pushed_scan_predicates(
+    plan: &LogicalPlan,
+    predicates: &[namidb_storage::sst::predicates::ScanPredicate],
+) -> Option<Vec<namidb_storage::sst::predicates::ScanPredicate>> {
+    let key = plan as *const LogicalPlan as usize;
+    SCAN_PUSHED
+        .try_with(|(scan, pushed)| {
+            (*scan == key).then(|| predicates.iter().chain(pushed).cloned().collect())
+        })
+        .ok()
+        .flatten()
+}
+
+fn collect_and_conjuncts<'e>(expr: &'e Expression, out: &mut Vec<&'e Expression>) {
+    match &expr.kind {
+        ExpressionKind::Binary {
+            op: crate::parser::ast::BinaryOp::And,
+            left,
+            right,
+        } => {
+            collect_and_conjuncts(left, out);
+            collect_and_conjuncts(right, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+/// `expr` with each parameter operand of a comparison, `IN` list or
+/// `IS [NOT] NULL` replaced by the literal of its value: an integer, float,
+/// string or boolean, or a list of them for `IN`. `None` when the
+/// expression has no such shape or a value has no literal form (null, a
+/// temporal value, a map, a node), so the conjunct is left to the filter.
+fn bind_parameters_as_literals(expr: &Expression, params: &Params) -> Option<Expression> {
+    use crate::parser::ast::Literal;
+    fn literal(value: &RuntimeValue) -> Option<Literal> {
+        Some(match value {
+            RuntimeValue::Integer(n) => Literal::Integer(*n),
+            RuntimeValue::Float(f) => Literal::Float(*f),
+            RuntimeValue::String(s) => Literal::String(s.clone()),
+            RuntimeValue::Bool(b) => Literal::Boolean(*b),
+            _ => return None,
+        })
+    }
+    let operand = |side: &Expression, list: bool| -> Option<Expression> {
+        let ExpressionKind::Parameter(name) = &side.kind else {
+            return Some(side.clone());
+        };
+        let value = params.get(name)?;
+        let kind = match (value, list) {
+            (RuntimeValue::List(items), true) => ExpressionKind::List(
+                items
+                    .iter()
+                    .map(|item| {
+                        literal(item).map(|lit| Expression {
+                            kind: ExpressionKind::Literal(lit),
+                            span: side.span,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            (_, true) => return None,
+            (value, false) => ExpressionKind::Literal(literal(value)?),
+        };
+        Some(Expression {
+            kind,
+            span: side.span,
+        })
+    };
+    let kind = match &expr.kind {
+        ExpressionKind::Binary { op, left, right } => ExpressionKind::Binary {
+            op: *op,
+            left: Box::new(operand(left, false)?),
+            right: Box::new(operand(right, false)?),
+        },
+        ExpressionKind::In { item, list } => ExpressionKind::In {
+            item: item.clone(),
+            list: Box::new(operand(list, true)?),
+        },
+        ExpressionKind::IsNull { .. } => expr.kind.clone(),
+        _ => return None,
+    };
+    Some(Expression {
+        kind,
+        span: expr.span,
+    })
+}
+
+/// [`scan_nodes`] for a scan whose predicates include ones taken from the
+/// filter above it at run time: those are not recorded as automatic-index
+/// candidates (the plan's own scan predicates are, as before).
+async fn scan_nodes_with_runtime_predicates(
+    snapshot: &Snapshot<'_>,
+    label: Option<&str>,
+    alias: &str,
+    predicates: &[namidb_storage::sst::predicates::ScanPredicate],
+    projection: Option<&[String]>,
+    limit: Option<usize>,
+) -> Result<Vec<Row>, ExecError> {
+    let nodes = scan_node_views_inner(snapshot, label, predicates, projection, limit).await?;
+    Ok(nodes
+        .into_iter()
+        .map(|n| Row::new().with(alias, RuntimeValue::Node(Arc::new(NodeValue::from(n)))))
+        .collect())
+}
+
 /// Leaf `NodeScan`: one row per live node, binding `alias`. With `limit`
 /// the storage scan stops after that many rows (a scan-order prefix).
 pub(crate) async fn scan_nodes(
@@ -2889,6 +3083,16 @@ pub(crate) async fn scan_node_views(
     if let Some(label) = label {
         note_scanned_predicates(snapshot, label, predicates);
     }
+    scan_node_views_inner(snapshot, label, predicates, projection, limit).await
+}
+
+async fn scan_node_views_inner(
+    snapshot: &Snapshot<'_>,
+    label: Option<&str>,
+    predicates: &[namidb_storage::sst::predicates::ScanPredicate],
+    projection: Option<&[String]>,
+    limit: Option<usize>,
+) -> Result<Vec<namidb_storage::NodeView>, ExecError> {
     Ok(match (label, limit) {
         (Some(label), Some(limit)) => {
             snapshot
