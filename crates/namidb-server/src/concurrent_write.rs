@@ -48,17 +48,14 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// `NAMIDB_CONCURRENT_WRITES` (default on; `0` = 3.5.5 single-writer
-/// execution).
 /// `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` (default on): before a
 /// fork starts, every fork in flight and the new one are each assumed to
-/// take up to the live memtable's bytes in lookups they do not charge (a
-/// fork decodes the buffered rows of the labels it checks), and the fork
-/// starts only when that still leaves the process below its reclaim
-/// threshold. Measured: 64 forks started below the threshold right after
-/// 500-row batches had filled the memtable, then took the process from 4.7
-/// to 6.8 GB in two seconds and past its container limit. `0` checks the
-/// threshold alone.
+/// take up to the buffered rows' bytes in lookups (a fork decodes the
+/// buffered rows of the labels it checks), and the fork starts only when
+/// that still leaves the process below its reclaim threshold. Measured: 64
+/// forks started below the threshold right after 500-row batches had filled
+/// the memtable, then took the process from 4.7 to 6.8 GB in two seconds and
+/// past its container limit. `0` checks the threshold alone.
 fn fork_memtable_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -67,6 +64,38 @@ fn fork_memtable_share() -> bool {
     })
 }
 
+/// Bytes the forks in flight plus one more may still take that resident
+/// memory does not show yet (see [`fork_memtable_share`]). The buffered rows
+/// are the live memtable plus the rows that flushes in flight cover: a flush
+/// copies them into the objects it builds, and a fork that started before
+/// the flush was installed keeps reading them after they leave the live
+/// memtable.
+/// `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS=0` leaves them out (the live
+/// memtable alone, as before).
+fn fork_uncharged_estimate(live_forks: usize, memtable_bytes: usize) -> usize {
+    if !fork_memtable_share() {
+        return 0;
+    }
+    let flushing = if fork_flush_rows() {
+        namidb_storage::flush_rows_in_flight_bytes()
+    } else {
+        0
+    };
+    live_forks
+        .saturating_add(1)
+        .saturating_mul(memtable_bytes.saturating_add(flushing))
+}
+
+fn fork_flush_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS")
+            .map_or(true, |value| value.trim() != "0")
+    })
+}
+
+/// `NAMIDB_CONCURRENT_WRITES` (default on; `0` = 3.5.5 single-writer
+/// execution).
 pub(crate) fn enabled() -> bool {
     std::env::var("NAMIDB_CONCURRENT_WRITES").map_or(true, |value| value.trim() != "0")
 }
@@ -593,13 +622,12 @@ where
         // 3.7: so does a process at its reclaim threshold, whatever the pool
         // holds (a fork's lookups are not charged to it as they grow), and
         // one that would reach it if every fork in flight plus this one took
-        // a memtable's worth of lookups.
+        // the buffered rows' worth of lookups (`fork_uncharged_estimate`).
         let budget = new_budget();
-        let uncharged = if fork_memtable_share() {
-            (writer.concurrent_log().live_forks() + 1).saturating_mul(writer.memtable_bytes())
-        } else {
-            0
-        };
+        let uncharged = fork_uncharged_estimate(
+            writer.concurrent_log().live_forks(),
+            writer.memtable_bytes(),
+        );
         if budget
             .as_deref()
             .is_some_and(|budget| !budget.pool_has_room() || !budget.fork_has_room(uncharged))
@@ -758,6 +786,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fork admission leaves room for the buffered rows once per fork in
+    /// flight and for the new one, and those rows include what a flush in
+    /// flight covers: a fork that started before the flush was installed
+    /// keeps reading them after they leave the live memtable, while
+    /// `memtable_bytes()` drops.
+    #[tokio::test]
+    async fn fork_admission_counts_the_rows_a_flush_in_flight_covers() {
+        assert!(fork_flush_rows(), "the default");
+        let (store, paths) = namidb_storage::parse_uri("memory://fork-admission-flush").unwrap();
+        let mut writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        for i in 0..500u128 {
+            let id = namidb_core::NodeId::from_uuid(uuid::Uuid::from_u128(1_000 + i));
+            let mut record = namidb_storage::NodeWriteRecord::default();
+            record
+                .properties
+                .insert("id".into(), namidb_core::Value::I64(i as i64));
+            writer.upsert_node("P", id, &record).unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        let memtable = writer.memtable_bytes();
+        assert!(memtable > 0);
+        let before = fork_uncharged_estimate(3, memtable);
+        let flush = writer.begin_background_flush().await.unwrap().unwrap();
+        let during = fork_uncharged_estimate(3, memtable);
+        assert!(
+            during >= before + 4 * memtable,
+            "four forks each leave room for the flushing rows too: {before} -> {during}"
+        );
+        drop(flush);
+        assert_eq!(fork_uncharged_estimate(3, memtable), before);
+    }
 
     #[test]
     fn fallback_reasons_index_their_counters() {

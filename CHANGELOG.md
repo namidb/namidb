@@ -1894,6 +1894,14 @@ under **Known differences**.
   finished map goes to the shared cache. `namidb_claimant_build_stops_total`
   and `namidb_claimant_build_charged_bytes_total` count them.
   `NAMIDB_CLAIMANT_BUILD_CHARGE=0` builds unmetered (3.6).
+- **Fork admission did not count the rows a flush in flight covers.** The
+  memtable share above used the live memtable alone. A flush copies the rows
+  it covers into the objects it builds, and a fork that started before the
+  flush was installed keeps reading them after they leave the live memtable,
+  so right after a flush the share understated what the buffered rows hold.
+  It now adds those rows (process-wide, from the flush cut until it is
+  installed or dropped), shown in `namidb_flush_rows_in_flight_bytes`.
+  `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS=0` uses the live memtable alone.
 
 ### Known differences
 
@@ -2081,7 +2089,8 @@ under **Known differences**.
   | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
   | `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` | `1000` | When the population-scan memo of a label expires, one statement probes a fork while the others stay on the writer, until the probe answers or this many milliseconds pass; `0` lets every queued statement fork at once (3.6). |
   | `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE` | on | A statement runs on the writer instead of a concurrent-write fork while resident memory is at or above 90% of `NAMIDB_MEMORY_MAX_BYTES`; `0` restores the 3.6 check (query memory pool only). |
-  | `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` | on | A concurrent-write fork starts only if the process stays below that threshold with one live-memtable's bytes for each fork in flight and for the new one; `0` checks the threshold alone. |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` | on | A concurrent-write fork starts only if the process stays below that threshold with the buffered rows' bytes (the live memtable plus the rows flushes in flight cover) for each fork in flight and for the new one; `0` checks the threshold alone. |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS` | on | The buffered rows of the share above include the rows flushes in flight cover; `0` counts the live memtable alone. |
   | `NAMIDB_CLAIMANT_BUILD_CHARGE` | on | A write-lookup map build charges what it adds to the statement's memory budget as it goes and can be stopped mid-way by it; `0` builds unmetered (3.6). |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
   | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |

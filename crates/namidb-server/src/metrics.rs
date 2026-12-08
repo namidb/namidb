@@ -4911,7 +4911,31 @@ fn render_c_write(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
-    let gauges: [(&str, &str, u64); 4] = [
+    let (claimant_stops, claimant_charged) = namidb_storage::property_index::claimant_build_stats();
+    let counters: [(&str, &str, u64); 2] = [
+        (
+            "namidb_claimant_build_stops_total",
+            "Memtable claimant-map builds stopped mid-way by the statement's memory budget, \
+             the process ceiling, a deadline or a cancel.",
+            claimant_stops,
+        ),
+        (
+            "namidb_claimant_build_charged_bytes_total",
+            "Bytes memtable claimant-map builds charged to their statements' memory budgets.",
+            claimant_charged,
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let gauges: [(&str, &str, u64); 5] = [
+        (
+            "namidb_flush_rows_in_flight_bytes",
+            "Bytes of memtable rows that flushes in flight cover, process-wide.",
+            namidb_storage::flush_rows_in_flight_bytes() as u64,
+        ),
         (
             "namidb_concurrent_write_log_keys",
             "Keys every concurrent-write footprint log of the process retains.",
