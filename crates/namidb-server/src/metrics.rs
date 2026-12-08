@@ -1542,6 +1542,7 @@ impl Metrics {
         render_plan_routes(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
+        render_label_members(&mut out);
         // 3.6 fcold
         render_cold_path(&mut out);
         // 3.6 v2
@@ -3641,6 +3642,74 @@ fn render_traversal_work(out: &mut String) {
             "namidb_page_endpoint_rows_total{{kind=\"{kind}\"}} {value}"
         );
     }
+}
+
+/// In-memory label membership and small-label scans (3.7).
+fn render_label_members(out: &mut String) {
+    use std::fmt::Write as _;
+    let stats = namidb_storage::label_members::label_member_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_probes_total Label-membership probes (one node SST, one \
+         label, a batch of ids) answered from in-memory label arrays instead of the paged \
+         label sidecar."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_probes_total counter");
+    let _ = writeln!(out, "namidb_label_member_probes_total {}", stats.hits);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_ids_total Ids those probes answered."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_ids_total counter");
+    let _ = writeln!(out, "namidb_label_member_ids_total {}", stats.ids_answered);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_loads_total In-memory label arrays loaded \
+         (mode: inline, or background for a large label; failed: a load check failed and \
+         the paged sidecar kept serving)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_loads_total counter");
+    for (mode, value) in [
+        ("inline", stats.loads.saturating_sub(stats.background_loads)),
+        ("background", stats.background_loads),
+        ("failed", stats.load_failures),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_label_member_loads_total{{mode=\"{mode}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_evictions_total Label arrays evicted to stay in budget."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_evictions_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_label_member_evictions_total {}",
+        stats.evictions
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_resident_bytes Bytes of label arrays held in memory."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_resident_bytes gauge");
+    let _ = writeln!(
+        out,
+        "namidb_label_member_resident_bytes {}",
+        stats.resident_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_scan_postings_total Projected scans of a small label answered \
+         by reading its rows by id instead of a structural pass over every node SST."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_scan_postings_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_label_scan_postings_total {}",
+        namidb_storage::read::label_scan_postings_served()
+    );
 }
 
 // 3.6 v2
