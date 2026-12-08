@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use namidb_core::{NamespaceId, NodeId, Schema, Value};
 use namidb_storage::read::{
-    projected_read_cache_bytes, projected_read_counts, set_projected_node_reads_for_tests,
-    NodeView, Snapshot,
+    projected_read_cache_bytes, projected_read_counts, projected_read_filtered,
+    set_projected_node_reads_for_tests, NodeView, ProjectedNodeFilter, Snapshot,
 };
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
 
@@ -110,6 +110,67 @@ fn same(a: &[Option<NodeView>], b: &[Option<NodeView>]) -> bool {
         })
 }
 
+/// `creationDate < below` (a missing or null date fails), the shape of a
+/// date-range filter pushed into the read.
+struct DateBelow {
+    properties: Vec<String>,
+    below: i64,
+}
+
+impl ProjectedNodeFilter for DateBelow {
+    fn properties(&self) -> &[String] {
+        &self.properties
+    }
+
+    fn accepts(&self, values: &[Option<Value>]) -> bool {
+        matches!(values[0], Some(Value::I64(date)) if date < self.below)
+    }
+}
+
+fn date_passes(view: &NodeView, below: i64) -> bool {
+    matches!(view.properties.get("creationDate"), Some(Value::I64(date)) if *date < below)
+}
+
+/// The filtered read returns the unfiltered read's view for every node the
+/// filter passes, and `None` or that same view (a memtable winner is not
+/// filtered) for every other one.
+async fn compare_filtered(
+    snap: &Snapshot<'_>,
+    ids: &[NodeId],
+    keep: &BTreeSet<String>,
+    rng: &mut Rng,
+) {
+    let mut keep = keep.clone();
+    keep.insert("creationDate".to_string());
+    let filter = DateBelow {
+        properties: vec!["creationDate".to_string()],
+        below: 1_000_000 + rng.below(1_000) as i64,
+    };
+    let whole = project(snap.batch_lookup_nodes("", ids).await.unwrap(), &keep);
+    let Some(filtered) = snap
+        .try_batch_lookup_nodes_projected_filtered(ids, &keep, Some(&filter))
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    assert_eq!(whole.len(), filtered.len());
+    for (whole, filtered) in whole.iter().zip(&filtered) {
+        match (whole, filtered) {
+            (Some(view), Some(_)) => assert!(
+                same(std::slice::from_ref(whole), std::slice::from_ref(filtered)),
+                "a filtered view differs: {view:?} / {filtered:?}"
+            ),
+            (Some(view), None) => assert!(
+                !date_passes(view, filter.below),
+                "a node the filter passes was dropped: {view:?}"
+            ),
+            (None, None) => {}
+            (None, Some(view)) => panic!("an absent node was returned: {view:?}"),
+        }
+    }
+}
+
 async fn compare(snap: &Snapshot<'_>, rng: &mut Rng, nodes: u64, rounds: usize) {
     for _ in 0..rounds {
         let n = 1 + rng.below(nodes + 10) as usize;
@@ -129,6 +190,7 @@ async fn compare(snap: &Snapshot<'_>, rng: &mut Rng, nodes: u64, rounds: usize) 
             same(&whole, &projected),
             "projected read differs for keep {keep:?}:\nwhole {whole:?}\nprojected {projected:?}"
         );
+        compare_filtered(snap, &ids, &keep, rng).await;
     }
 }
 
@@ -136,6 +198,7 @@ async fn compare(snap: &Snapshot<'_>, rng: &mut Rng, nodes: u64, rounds: usize) 
 async fn projected_reads_match_whole_reads_on_random_graphs() {
     set_projected_node_reads_for_tests(Some(true));
     let (served_before, fallbacks_before) = projected_read_counts();
+    let filtered_before = projected_read_filtered();
     for seed in 1..=12u64 {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -199,6 +262,10 @@ async fn projected_reads_match_whole_reads_on_random_graphs() {
     assert!(
         served_after > served_before,
         "the projected route was never taken"
+    );
+    assert!(
+        projected_read_filtered() > filtered_before,
+        "the filter never dropped a node on the pages"
     );
     // Every SST written here has property pages: nothing falls back.
     assert_eq!(fallbacks_after, fallbacks_before);

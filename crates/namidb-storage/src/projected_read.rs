@@ -69,6 +69,44 @@ pub use crate::cache_budget::PROJECTED_READ_CACHE_MIB_ENV;
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static RENTED: AtomicU64 = AtomicU64::new(0);
+static FILTERED: AtomicU64 = AtomicU64::new(0);
+
+/// Nodes a [`ProjectedNodeFilter`] dropped on the decoded property pages,
+/// before any view was built, since process start.
+pub fn projected_read_filtered() -> u64 {
+    FILTERED.load(Ordering::Relaxed)
+}
+
+/// A predicate over a few properties of a node that a projected read
+/// evaluates on the decoded property pages, before it builds a view (3.7).
+/// A node it refuses is answered as `None`, like an absent one, and none of
+/// its other kept properties is decoded. The caller keeps its own filter
+/// above the read: this one may only drop what that filter drops, and may
+/// keep anything (a node it cannot decide is kept).
+///
+/// It is applied only to nodes answered from SST pages; a node whose winning
+/// version is in the memtable, and every node of a chunk that falls back to
+/// whole records, is returned unfiltered.
+pub trait ProjectedNodeFilter: Send + Sync {
+    /// The properties the predicate reads, in slot order. The filter is
+    /// ignored unless every one of them is in the read's `keep` set.
+    fn properties(&self) -> &[String];
+
+    /// Whether the node may pass: `values[i]` is its value of
+    /// `properties()[i]`, `None` when it lacks the property and
+    /// `Some(Value::Null)` for a stored null.
+    fn accepts(&self, values: &[Option<Value>]) -> bool;
+
+    /// KEY-COLUMN HOOK (storage format 4). Whether some node whose value of
+    /// `properties()[slot]` lies in `[min, max]` (non-null values of one
+    /// kind) may pass. `false` lets a reader with per-block min/max (the key
+    /// columns of `.npp` format 2) skip the block's rows without reading
+    /// their values. The page route here does not call it: it is the hook
+    /// the key-column read connects to. Always `true` is correct.
+    fn range_may_pass(&self, _slot: usize, _min: &Value, _max: &Value) -> bool {
+        true
+    }
+}
 
 /// `(chunks answered by the projected route, chunks that fell back because
 /// a structure was unusable)` since process start.
@@ -580,7 +618,7 @@ impl<'a> Snapshot<'a> {
         let mut out = Vec::with_capacity(ids.len());
         for slice in ids.chunks(chunk) {
             crate::cancel::check()?;
-            let views = match self.projected_chunk_counted(slice, keep).await? {
+            let views = match self.projected_chunk_counted(slice, keep, None).await? {
                 Some(views) => views,
                 None => self.projected_fallback(slice, keep).await?,
             };
@@ -603,6 +641,19 @@ impl<'a> Snapshot<'a> {
         ids: &[NodeId],
         keep: &BTreeSet<String>,
     ) -> Result<Option<Vec<Option<NodeView>>>> {
+        self.try_batch_lookup_nodes_projected_filtered(ids, keep, None)
+            .await
+    }
+
+    /// [`Self::try_batch_lookup_nodes_projected`] that evaluates `filter`
+    /// on the decoded property pages first: a node it refuses is answered as
+    /// `None` without a view (see [`ProjectedNodeFilter`]).
+    pub async fn try_batch_lookup_nodes_projected_filtered(
+        &self,
+        ids: &[NodeId],
+        keep: &BTreeSet<String>,
+        filter: Option<&dyn ProjectedNodeFilter>,
+    ) -> Result<Option<Vec<Option<NodeView>>>> {
         if ids.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -614,7 +665,7 @@ impl<'a> Snapshot<'a> {
         let mut out = Vec::with_capacity(ids.len());
         for slice in ids.chunks(chunk) {
             crate::cancel::check()?;
-            let Some(views) = self.projected_chunk_counted(slice, keep).await? else {
+            let Some(views) = self.projected_chunk_counted(slice, keep, filter).await? else {
                 return Ok(None);
             };
             if retained.active() {
@@ -632,8 +683,9 @@ impl<'a> Snapshot<'a> {
         &self,
         ids: &[NodeId],
         keep: &BTreeSet<String>,
+        filter: Option<&dyn ProjectedNodeFilter>,
     ) -> Result<Option<Vec<Option<NodeView>>>> {
-        Ok(match self.projected_chunk(ids, keep).await? {
+        Ok(match self.projected_chunk(ids, keep, filter).await? {
             Ok(views) => {
                 SERVED.fetch_add(1, Ordering::Relaxed);
                 Some(views)
@@ -668,7 +720,16 @@ impl<'a> Snapshot<'a> {
         &self,
         ids: &[NodeId],
         keep: &BTreeSet<String>,
+        filter: Option<&dyn ProjectedNodeFilter>,
     ) -> Result<std::result::Result<Vec<Option<NodeView>>, Miss>> {
+        // A filter reading a property the read does not keep is ignored.
+        let filter = filter.filter(|filter| {
+            !filter.properties().is_empty()
+                && filter
+                    .properties()
+                    .iter()
+                    .all(|property| keep.contains(property))
+        });
         let mut unique: Vec<[u8; 16]> = ids.iter().map(|id| *id.as_bytes()).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -823,27 +884,10 @@ impl<'a> Snapshot<'a> {
             if sparse_read_is_cheaper(desc, rows.len(), undecoded_bytes) {
                 return Ok(Err(Miss::Decline));
             }
-            // Fetch and decode the pages a few at a time: on a cold reader each
-            // is a round trip of its own.
-            let wanted: Vec<(&String, usize)> = plans
-                .iter()
-                .flat_map(|(property, pages)| pages.iter().map(move |page| (*property, page.0)))
-                .collect();
-            let mut decoded: Vec<Option<Arc<DecodedPage>>> = Vec::with_capacity(wanted.len());
-            for wave in wanted.chunks(PAGE_FETCH_FAN_OUT) {
-                let mut fetches = Vec::with_capacity(wave.len());
-                for (property, page) in wave {
-                    fetches.push(self.decoded_page(&reader, desc, property, *page));
-                }
-                for page in futures::future::join_all(fetches).await {
-                    decoded.push(page?);
-                }
-            }
-            if decoded.iter().any(Option::is_none) {
-                return Ok(Err(Miss::Decline));
-            }
-            let mut decoded = decoded.into_iter().flatten();
-            let mut properties: Vec<BTreeMap<String, Value>> = vec![BTreeMap::new(); rows.len()];
+            // Key columns first: each loads once per SST (or is cached); one
+            // that fails to load hands its property back to the pages.
+            let mut column_plans: Vec<(&String, Vec<PageRun>)> = Vec::new();
+            let mut loaded: Vec<(&String, Arc<KeyColumn>)> = Vec::new();
             for (property, source) in columns {
                 let column = match source {
                     KeyColumnSource::Cached(column) => Some(column),
@@ -852,13 +896,7 @@ impl<'a> Snapshot<'a> {
                     }
                 };
                 match column {
-                    Some(column) => {
-                        for (position, (row, _)) in rows.iter().enumerate() {
-                            if let Some(value) = column.get(*row as u64).to_value() {
-                                properties[position].insert(property.clone(), value);
-                            }
-                        }
-                    }
+                    Some(column) => loaded.push((property, column)),
                     // The column did not load: its pages answer.
                     None => {
                         let Some(spans) = self.property_spans(&reader, desc, property).await?
@@ -871,31 +909,129 @@ impl<'a> Snapshot<'a> {
                         let Some(spans) = spans else {
                             continue;
                         };
-                        let pages = page_runs(&spans, &rows);
-                        if self
-                            .fill_property(&reader, desc, property, &rows, &pages, &mut properties)
-                            .await?
-                            .is_none()
-                        {
-                            return Ok(Err(Miss::Decline));
-                        }
+                        column_plans.push((property, page_runs(&spans, &rows)));
                     }
                 }
             }
-            for (property, pages) in &plans {
-                for &(_, at, end) in pages {
-                    let page = decoded
-                        .next()
-                        .ok_or_else(|| Error::invariant("projected page plan misaligned"))?;
-                    for position in at..end {
-                        if let Some(value) = page.value_at(rows[position].0 as u64) {
-                            properties[position].insert((*property).clone(), value);
+            // Fetch and decode the pages a few at a time: on a cold reader each
+            // is a round trip of its own. With a filter, its properties' pages
+            // and columns come first; the other properties are then read only
+            // for the rows it passes.
+            let is_filtered = |property: &String| {
+                filter.is_some_and(|filter| filter.properties().contains(property))
+            };
+            let (first, second): (Vec<_>, Vec<_>) = plans
+                .iter()
+                .chain(column_plans.iter())
+                .partition(|(property, _)| filter.is_none() || is_filtered(property));
+            let (first_columns, second_columns): (Vec<_>, Vec<_>) = loaded
+                .into_iter()
+                .partition(|(property, _)| filter.is_none() || is_filtered(property));
+            let mut properties: Vec<BTreeMap<String, Value>> = vec![BTreeMap::new(); rows.len()];
+            let mut pass: Option<Vec<bool>> = None;
+            if let Some(filter) = filter {
+                // The filter's values go to one flat array, not to per-row
+                // maps: a refused row costs a slot per property, no view.
+                let slots = filter.properties();
+                let width = slots.len();
+                let mut values: Vec<Option<Value>> = vec![None; rows.len() * width];
+                let filled = self
+                    .fill_planned(
+                        &reader,
+                        desc,
+                        &rows,
+                        &first,
+                        None,
+                        |position, property, value| {
+                            if let Some(slot) = slots.iter().position(|name| name == property) {
+                                values[position * width + slot] = Some(value);
+                            }
+                        },
+                    )
+                    .await?;
+                if !filled {
+                    return Ok(Err(Miss::Decline));
+                }
+                for (property, column) in &first_columns {
+                    let Some(slot) = slots.iter().position(|name| name == *property) else {
+                        continue;
+                    };
+                    for (position, (row, _)) in rows.iter().enumerate() {
+                        if let Some(value) = column.get(*row as u64).to_value() {
+                            values[position * width + slot] = Some(value);
                         }
                     }
                 }
+                let mut verdicts = Vec::with_capacity(rows.len());
+                let mut dropped = 0u64;
+                for (position, row_values) in values.chunks_mut(width.max(1)).enumerate() {
+                    let accepted = filter.accepts(row_values);
+                    if accepted {
+                        for (slot, value) in row_values.iter_mut().enumerate() {
+                            if let Some(value) = value.take() {
+                                properties[position].insert(slots[slot].clone(), value);
+                            }
+                        }
+                    } else {
+                        dropped += 1;
+                    }
+                    verdicts.push(accepted);
+                }
+                FILTERED.fetch_add(dropped, Ordering::Relaxed);
+                pass = Some(verdicts);
+            } else if !self
+                .fill_planned(
+                    &reader,
+                    desc,
+                    &rows,
+                    &first,
+                    None,
+                    |position, property, value| {
+                        properties[position].insert(property.clone(), value);
+                    },
+                )
+                .await?
+            {
+                return Ok(Err(Miss::Decline));
+            }
+            let columns_left = if filter.is_none() {
+                first_columns
+            } else {
+                second_columns
+            };
+            for (property, column) in &columns_left {
+                for (position, (row, _)) in rows.iter().enumerate() {
+                    if pass.as_ref().is_some_and(|pass| !pass[position]) {
+                        continue;
+                    }
+                    if let Some(value) = column.get(*row as u64).to_value() {
+                        properties[position].insert((*property).clone(), value);
+                    }
+                }
+            }
+            if !self
+                .fill_planned(
+                    &reader,
+                    desc,
+                    &rows,
+                    &second,
+                    pass.as_deref(),
+                    |position, property, value| {
+                        properties[position].insert(property.clone(), value);
+                    },
+                )
+                .await?
+            {
+                return Ok(Err(Miss::Decline));
             }
             let mut label_names: HashMap<u32, crate::read::LabelSet> = HashMap::new();
-            for ((row, id_bytes), properties) in rows.into_iter().zip(properties) {
+            for (position, ((row, id_bytes), properties)) in
+                rows.into_iter().zip(properties).enumerate()
+            {
+                if pass.as_ref().is_some_and(|pass| !pass[position]) {
+                    // Refused by the filter: answered as `None`.
+                    continue;
+                }
                 let set = index.row_label_set[row];
                 let labels = label_names
                     .entry(set)
@@ -922,6 +1058,52 @@ impl<'a> Snapshot<'a> {
             }
         }
         Ok(Ok(out))
+    }
+
+    /// Decode the planned pages of `plans` (a few at a time) and fill their
+    /// values to `put` (by position in `rows`). With `pass`, only rows it
+    /// marks are filled and a page none of them needs is not read. `false`
+    /// when a page is unavailable (the chunk declines).
+    async fn fill_planned(
+        &self,
+        reader: &NodePropertyPageReader,
+        desc: &SstDescriptor,
+        rows: &[(usize, [u8; 16])],
+        plans: &[&(&String, Vec<PageRun>)],
+        pass: Option<&[bool]>,
+        mut put: impl FnMut(usize, &String, Value),
+    ) -> Result<bool> {
+        let needed = |at: usize, end: usize| pass.is_none_or(|pass| pass[at..end].contains(&true));
+        let wanted: Vec<(&String, PageRun)> = plans
+            .iter()
+            .flat_map(|(property, pages)| {
+                pages
+                    .iter()
+                    .filter(|&&(_, at, end)| needed(at, end))
+                    .map(move |page| (*property, *page))
+            })
+            .collect();
+        for wave in wanted.chunks(PAGE_FETCH_FAN_OUT) {
+            let mut fetches = Vec::with_capacity(wave.len());
+            for (property, (page, _, _)) in wave {
+                fetches.push(self.decoded_page(reader, desc, property, *page));
+            }
+            let decoded = futures::future::join_all(fetches).await;
+            for ((property, (_, at, end)), page) in wave.iter().zip(decoded) {
+                let Some(page) = page? else {
+                    return Ok(false);
+                };
+                for position in *at..*end {
+                    if pass.is_some_and(|pass| !pass[position]) {
+                        continue;
+                    }
+                    if let Some(value) = page.value_at(rows[position].0 as u64) {
+                        put(position, property, value);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// The page spans of `property` in `desc` (cached): `Some(None)` when no

@@ -127,9 +127,10 @@ pub use incident_batch_read::{incident_batch_stats, IncidentBatchStats};
 pub use overlap_prefix_read::NodeScanCursor;
 pub use projected_read::{
     clear_projected_read_cache, key_column_loads, projected_node_reads_enabled,
-    projected_read_cache_bytes, projected_read_counts, projected_read_rented,
-    set_key_column_reads_for_tests, set_projected_node_reads_for_tests, KEY_COLUMN_READS_ENV,
-    PROJECTED_NODE_READS_ENV, PROJECTED_READ_CACHE_MIB_ENV,
+    projected_read_cache_bytes, projected_read_counts, projected_read_filtered,
+    projected_read_rented, set_key_column_reads_for_tests, set_projected_node_reads_for_tests,
+    ProjectedNodeFilter, KEY_COLUMN_READS_ENV, PROJECTED_NODE_READS_ENV,
+    PROJECTED_READ_CACHE_MIB_ENV,
 };
 // 3.6 fddl: live-count schema name listings (field item B4).
 #[path = "schema_listing.rs"]
