@@ -192,6 +192,9 @@ pub(crate) struct KeyColumnBuilder {
     kind: Option<KeyColumnKind>,
     viable: bool,
     window: Option<u32>,
+    /// Last ordinal pushed: values are stored in push order and addressed
+    /// by rank, so ordinals must ascend strictly.
+    last_ordinal: Option<u64>,
     present: Vec<u64>,
     non_null: Vec<u64>,
     fixed: Vec<u64>,
@@ -260,6 +263,7 @@ impl KeyColumnBuilder {
             kind: None,
             viable: true,
             window: None,
+            last_ordinal: None,
             present: Vec::new(),
             non_null: Vec::new(),
             fixed: Vec::new(),
@@ -300,6 +304,10 @@ impl KeyColumnBuilder {
         if !self.viable {
             return Ok(());
         }
+        if self.last_ordinal.is_some_and(|last| ordinal <= last) {
+            return Err(Error::invariant("key-column cells out of ordinal order"));
+        }
+        self.last_ordinal = Some(ordinal);
         let parsed = match value {
             None => None,
             Some(bytes) => match parse_canonical(bytes) {
