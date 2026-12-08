@@ -26,6 +26,7 @@ use super::row::Row;
 use super::value::{NodeValue, RelValue, RuntimeValue};
 
 pub mod all_shortest;
+pub mod lower_bound;
 pub mod node_similarity;
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection, SourceSpan};
 use crate::plan::logical::{
@@ -3679,6 +3680,7 @@ pub(crate) async fn execute_expand_projected_into(
                 trail: initial_trail,
                 rels: Vec::new(),
                 rel_values: Vec::new(),
+                alt: false,
             }]
         } else {
             Vec::new()
@@ -3708,13 +3710,37 @@ pub(crate) async fn execute_expand_projected_into(
         // node-visited pruning would drop; dedup the frontier on (node, hop)
         // instead so it stays O(V) per level rather than deg^hop. First-mode
         // only: allShortestPaths must keep every distinct same-length path.
-        // (Theoretical corner: the kept walk at (node, hop) could be
-        // trail-blocked where a dropped one was not — accepted for "some
-        // shortest path" output over the previous exhaustive frontier, which
-        // simply hung on realistic graphs.)
-        let hop_keyed_prune = shortest == crate::plan::ShortestMode::First && min >= 2;
+        // The kept walk at (node, hop) can be trail-blocked where a dropped
+        // one was not; 3.7 detects that and searches again (`lower_bound`).
+        let mut hop_keyed_prune = shortest == crate::plan::ShortestMode::First && min >= 2;
         let mut visited_at_hop: std::collections::HashSet<(NodeId, u32)> =
             std::collections::HashSet::new();
+        // 3.7: an exact search for a lower bound of 2 or more (see
+        // `lower_bound`). `allShortestPaths` first finds the target's
+        // shortest length with the `First` search (`probing`), then
+        // enumerates every trail of that length.
+        let exact_lower = shortest != crate::plan::ShortestMode::None
+            && min >= 2
+            && max > 1
+            && lower_bound::enabled();
+        let mut probing = exact_lower
+            && shortest == crate::plan::ShortestMode::All
+            && existing_target_id.is_some()
+            && semi.is_none();
+        let mut mode = if probing {
+            crate::plan::ShortestMode::First
+        } else {
+            shortest
+        };
+        let mut keyed: Option<lower_bound::KeyedLevels> = None;
+        if exact_lower {
+            // A semi-join's predicate sees the path: keep every walk.
+            hop_keyed_prune = mode == crate::plan::ShortestMode::First && semi.is_none();
+            keyed = hop_keyed_prune
+                .then(|| lower_bound::KeyedLevels::new(lower_bound::FIRST_CAP, starting));
+        }
+        let restart_frontier = exact_lower.then(|| frontier.clone());
+        let mut max_run = max;
         let hop_start = min.max(1);
         let _ = hop_start;
         let mut cap_met = false;
@@ -3722,7 +3748,9 @@ pub(crate) async fn execute_expand_projected_into(
         if zero_decides {
             frontier.clear();
         }
-        for hop in 1..=max {
+        let mut hop: u32 = 0;
+        while hop < max_run {
+            hop += 1;
             if frontier.is_empty() {
                 break;
             }
@@ -3751,6 +3779,7 @@ pub(crate) async fn execute_expand_projected_into(
             }
             let mut guard_tick: u32 = 0;
             let mut next_frontier = Vec::new();
+            let mut probe_len: Option<u32> = None;
             let mut level_seen: std::collections::HashSet<NodeId> =
                 std::collections::HashSet::new();
             // Phase 1: pre-collect neighbours for every step so we can
@@ -4038,14 +4067,23 @@ pub(crate) async fn execute_expand_projected_into(
                         };
                         if let Some(k) = &edge_key {
                             if step.rels.contains(k) {
+                                if let Some(keyed) = keyed.as_mut() {
+                                    keyed.blocked(step.alt, step.tail, target_id, k);
+                                }
                                 continue;
                             }
                         }
                         // (node, hop) dedup AFTER the trail check, so a walk the
                         // trail rule rejects cannot consume the slot a valid
                         // alternative arrival needed.
-                        if hop_keyed_prune && !visited_at_hop.insert((target_id, hop)) {
-                            continue;
+                        if hop_keyed_prune {
+                            let kept = match (keyed.as_mut(), &edge_key) {
+                                (Some(keyed), Some(k)) => keyed.arrive(target_id, k),
+                                _ => visited_at_hop.insert((target_id, hop)),
+                            };
+                            if !kept {
+                                continue;
+                            }
                         }
                         // Back-reference fast path: skip the lookup_node
                         // (the binding's NodeView is already on the row).
@@ -4293,13 +4331,14 @@ pub(crate) async fn execute_expand_projected_into(
                         // waste for exactly the same reason, and a `*1..2` over a
                         // 300x300 fan-out spent longer building the doomed
                         // frontier than answering the query.
-                        if hop < max {
+                        if hop < max_run {
                             next_frontier.push(Step {
                                 tail: target_id,
                                 row: new_row.clone(),
                                 trail: new_trail.clone(),
                                 rels: new_rels,
                                 rel_values: new_rel_values.clone(),
+                                alt: step.alt,
                             });
                         }
                         if hop >= min.max(1) {
@@ -4309,6 +4348,12 @@ pub(crate) async fn execute_expand_projected_into(
                                     Some(existing) => target_id == existing,
                                     None => true,
                                 };
+                            if keeps && probing {
+                                // The shortest length is `hop`; the
+                                // enumeration below emits the paths.
+                                probe_len = Some(hop);
+                                break 'wave_edges;
+                            }
                             if keeps {
                                 let mut hit_row = new_row;
                                 if bind_rel_list {
@@ -4336,7 +4381,7 @@ pub(crate) async fn execute_expand_projected_into(
                                 // shortestPath: at most one row per
                                 // (source, target). Stop the whole BFS
                                 // for this seed row.
-                                if shortest == crate::plan::ShortestMode::First {
+                                if mode == crate::plan::ShortestMode::First {
                                     break 'wave_edges;
                                 }
                                 // Semi-join build side: this seed's key is
@@ -4368,7 +4413,8 @@ pub(crate) async fn execute_expand_projected_into(
                 if !wave_hydration || wave_start >= total_edges {
                     break;
                 }
-                if shortest == crate::plan::ShortestMode::First && matched_any {
+                if mode == crate::plan::ShortestMode::First && (matched_any || probe_len.is_some())
+                {
                     break;
                 }
                 if let Some(c) = cap {
@@ -4411,6 +4457,43 @@ pub(crate) async fn execute_expand_projected_into(
                 // admits every same-level arrival above.
                 for step in &next_frontier {
                     visited.insert(step.tail);
+                }
+            }
+            if let Some(length) = probe_len {
+                // `allShortestPaths`: enumerate every trail of the length
+                // the exact search found, and no longer ones.
+                probing = false;
+                mode = shortest;
+                hop_keyed_prune = false;
+                keyed = None;
+                max_run = length;
+                frontier = restart_frontier.clone().unwrap_or_default();
+                hop = 0;
+                continue;
+            }
+            if let Some(levels) = keyed.as_mut() {
+                let exact = levels.seal();
+                if existing_target_id
+                    .is_some_and(|target| levels.unreachable(std::iter::once(&target)))
+                {
+                    // Every node this search can reach was reached, and not
+                    // the target: there is no path.
+                    break;
+                }
+                levels.next_level();
+                if !exact {
+                    // A dropped walk may have reached a state the kept one
+                    // could not: search again keeping more walks per state,
+                    // then every walk.
+                    keyed = lower_bound::escalate(levels.cap(), starting);
+                    hop_keyed_prune = keyed.is_some();
+                    visited_at_hop.clear();
+                    frontier = restart_frontier.clone().unwrap_or_default();
+                    hop = 0;
+                    continue;
+                }
+                for step in next_frontier.iter_mut() {
+                    step.alt |= levels.flags(step.tail);
                 }
             }
             frontier = next_frontier;
@@ -5644,9 +5727,20 @@ async fn execute_expand_shortest_grouped(
             /// The relationship values, when the trail or the relationship
             /// list is bound.
             rel_values: Vec<RuntimeValue>,
+            /// See [`Step::alt`].
+            alt: bool,
         }
         let bfs_prune = min <= 1;
-        let hop_keyed_prune = shortest == crate::plan::ShortestMode::First && min >= 2;
+        // 3.7: an exact search for a lower bound of 2 or more (see
+        // `lower_bound`): `keyed_cap` walks per (node, hop) state, `None`
+        // for every walk. `allShortestPaths` first finds each target's
+        // shortest length with the `First` search (`probing`), then
+        // enumerates every trail of that length.
+        let exact_lower = min >= 2 && max > 1 && lower_bound::enabled();
+        let all_lower = exact_lower && shortest == crate::plan::ShortestMode::All;
+        let mut probing = all_lower;
+        let mut keyed_cap: Option<u32> = exact_lower.then_some(lower_bound::FIRST_CAP);
+        let mut lengths: HashMap<NodeId, u32> = HashMap::new();
         let bind_rels = rel_alias.is_some();
         let keep_rel_values = bind_rels || materialise_trail;
         // A path only runs through nodes that exist: an edge whose far end
@@ -5662,6 +5756,29 @@ async fn execute_expand_shortest_grouped(
         loop {
             remaining.clone_from(&run_targets);
             pending.clear();
+            let mode = if probing {
+                crate::plan::ShortestMode::First
+            } else {
+                shortest
+            };
+            let hop_keyed_prune = if exact_lower {
+                mode == crate::plan::ShortestMode::First && keyed_cap.is_some()
+            } else {
+                shortest == crate::plan::ShortestMode::First && min >= 2
+            };
+            let mut keyed = match keyed_cap {
+                Some(cap) if exact_lower && hop_keyed_prune => {
+                    Some(lower_bound::KeyedLevels::new(cap, starting))
+                }
+                _ => None,
+            };
+            let max_run = if all_lower && !probing {
+                remaining.retain(|target| lengths.contains_key(target));
+                lengths.values().copied().max().unwrap_or(0)
+            } else {
+                max
+            };
+            let mut restart = false;
             let mut visited: HashSet<NodeId> = if bfs_prune {
                 HashSet::from([starting])
             } else {
@@ -5673,6 +5790,7 @@ async fn execute_expand_shortest_grouped(
                 nodes: Vec::new(),
                 rels: Vec::new(),
                 rel_values: Vec::new(),
+                alt: false,
             }];
             // `All` for one pair: a node-level meet-in-the-middle search and
             // an enumeration of the shortest-path graph, emitting the same
@@ -5703,7 +5821,7 @@ async fn execute_expand_shortest_grouped(
                 remaining.clear();
                 frontier.clear();
             }
-            for hop in 1..=max {
+            for hop in 1..=max_run {
                 if remaining.is_empty() || frontier.is_empty() {
                     break;
                 }
@@ -5842,6 +5960,9 @@ async fn execute_expand_shortest_grouped(
                         };
                         if let Some(k) = &edge_key {
                             if state.rels.contains(k) {
+                                if let Some(keyed) = keyed.as_mut() {
+                                    keyed.blocked(state.alt, state.tail, target_id, k);
+                                }
                                 continue;
                             }
                         }
@@ -5855,8 +5976,14 @@ async fn execute_expand_shortest_grouped(
                                 continue;
                             }
                         }
-                        if hop_keyed_prune && !visited_at_hop.insert((target_id, hop)) {
-                            continue;
+                        if hop_keyed_prune {
+                            let kept = match (keyed.as_mut(), &edge_key) {
+                                (Some(keyed), Some(k)) => keyed.arrive(target_id, k),
+                                _ => visited_at_hop.insert((target_id, hop)),
+                            };
+                            if !kept {
+                                continue;
+                            }
                         }
                         let mut new_nodes = state.nodes.clone();
                         new_nodes.push(target_id);
@@ -5874,7 +6001,7 @@ async fn execute_expand_shortest_grouped(
                                 .or_default()
                                 .push((new_nodes.clone(), new_rel_values.clone()));
                             level_hit.insert(target_id);
-                            if shortest == crate::plan::ShortestMode::First {
+                            if mode == crate::plan::ShortestMode::First {
                                 // One path per (src, dst); later arrivals (even
                                 // same-level) are surplus.
                                 remaining.remove(&target_id);
@@ -5885,10 +6012,11 @@ async fn execute_expand_shortest_grouped(
                             nodes: new_nodes,
                             rels: new_rels,
                             rel_values: new_rel_values,
+                            alt: state.alt,
                         });
                     }
                 }
-                if shortest == crate::plan::ShortestMode::All {
+                if mode == crate::plan::ShortestMode::All {
                     // Seal this level's finds: every arrival at the target's
                     // first-reached level was emitted; longer paths are not
                     // shortest.
@@ -5901,7 +6029,32 @@ async fn execute_expand_shortest_grouped(
                         visited.insert(state.tail);
                     }
                 }
+                if let Some(levels) = keyed.as_mut() {
+                    // A dropped walk may have reached a state the kept one
+                    // could not: search again keeping more walks per state,
+                    // then every walk (below).
+                    let exact = levels.seal();
+                    if levels.unreachable(remaining.iter()) {
+                        // Every node this search can reach was reached, and
+                        // none of the targets left: they have no path.
+                        break;
+                    }
+                    levels.next_level();
+                    if !exact && !remaining.is_empty() {
+                        restart = true;
+                        break;
+                    }
+                    for state in next_frontier.iter_mut() {
+                        state.alt |= levels.flags(state.tail);
+                    }
+                }
                 frontier = next_frontier;
+            }
+            if restart {
+                keyed_cap =
+                    lower_bound::escalate(keyed_cap.unwrap_or(lower_bound::FIRST_CAP), starting)
+                        .map(|levels| levels.cap());
+                continue;
             }
 
             // The nodes of every returned path of the run are read in one batch
@@ -5960,10 +6113,32 @@ async fn execute_expand_shortest_grouped(
                     }
                 }
             }
-            if newly_dead.is_empty() {
-                break;
+            if !newly_dead.is_empty() {
+                dead.extend(newly_dead);
+                // Lengths found through a dead node no longer hold.
+                probing = all_lower;
+                keyed_cap = exact_lower.then_some(lower_bound::FIRST_CAP);
+                continue;
             }
-            dead.extend(newly_dead);
+            if probing {
+                // `allShortestPaths`: every target's shortest length is
+                // known; enumerate the trails of exactly that length.
+                lengths = pending
+                    .iter()
+                    .filter_map(|(target, found)| {
+                        found
+                            .first()
+                            .map(|(nodes, _)| (*target, nodes.len() as u32))
+                    })
+                    .collect();
+                pending.clear();
+                probing = false;
+                if lengths.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            break;
         }
 
         // Build the returned paths: the ACTUAL node reached at each hop (a
@@ -6029,6 +6204,7 @@ async fn execute_expand_shortest_grouped(
     Ok(out)
 }
 
+#[derive(Clone)]
 struct Step {
     tail: NodeId,
     row: Row,
@@ -6050,6 +6226,9 @@ struct Step {
     /// relationships, never to one hop. Populated only when the pattern
     /// declares an alias.
     rel_values: Vec<RuntimeValue>,
+    /// A state on this walk's way had arrivals the `(node, hop)`-keyed
+    /// frontier dropped (see [`lower_bound`]).
+    alt: bool,
 }
 
 /// Flat (no-index) top-k vector search over `label`'s `property` embeddings
