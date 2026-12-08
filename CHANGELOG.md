@@ -263,6 +263,36 @@ format 2). See **Upgrade and rollback**.
   answers from it and the unflushed writes, with the same newest-write-wins
   rule. `NAMIDB_EDGE_EXISTS_CSR=0` turns it off.
 
+- **Aggregates over a chain of hops run over node ids.** An aggregate fed by
+  a chain of single hops (`MATCH (a)<-[:R]-(b)-[:S]->(c) WHERE ...
+  [WITH DISTINCT ...] [WITH <expressions>] RETURN <keys>, <aggregates>`)
+  built a row per expanded relationship (a copy of the seed row plus the
+  endpoint's node value, its property map included) and then filtered,
+  projected and deduplicated it before folding it. It now runs over ids:
+  each hop reads its partner ids in batches from the adjacency; endpoints
+  are read a wave at a time by the hop's own batched endpoint read (label
+  proof, projected properties with the newest version winning and the
+  hop's filters pushed into the read, or an id-only stub), or from one
+  projected scan of the label once the hop has read a large share of it,
+  and each node value is kept in a bounded per-hop memo for the paths that
+  reach the same endpoint again; a filter that reads only the endpoint,
+  parameters and values bound before the chain is decided once per
+  endpoint; `DISTINCT` over nodes keys on their ids; and one reused row per
+  seed is bound only to what a later stage reads before the rows reach the
+  same streamed aggregate as before.
+  A relationship property a hop's filter reads is read with the
+  relationships, as the Expand reads it, and an `OPTIONAL MATCH` as the last
+  hop pads a source without a match. Rows, their order (`collect()`
+  included), errors, the row cap (it counts the groups held) and the
+  deadline are those of the row path; a differential over random graphs
+  with unflushed updates, a property changing type between files, explicit
+  nulls, label changes and deletes compares the two. Variable-length,
+  undirected or multi-type hops, types with parallel relationships, a
+  relationship variable read past its own hop and graph reads inside an
+  expression keep the row path, and so does everything with
+  `NAMIDB_STREAM_PIPE=0`. `NAMIDB_COLUMNAR_AGGREGATE=0` restores the row
+  path.
+
 ### Changed
 
 - **Concurrent reads share fewer cache lines.** At 16 connections a
@@ -1566,6 +1596,7 @@ under **Known differences**.
   | `NAMIDB_PROJECTED_READ_CACHE_MIB` | an eighth of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, inside it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
   | `NAMIDB_LOCAL_PAGE_CACHE_READS` | on (Linux) | Page-cache hits of `file://` range reads on the calling thread; `0` sends every read to the I/O threads. |
   | `NAMIDB_STREAM_PIPE` | on | Top-k and aggregates stream through expansions; `0` restores the materialising path. |
+  | `NAMIDB_COLUMNAR_AGGREGATE` | on | Aggregates over a chain of single hops run over node ids; `0` restores the row path. |
   | `NAMIDB_ID_PIPELINES` | on | Streamed expansions lend their rows to the consumer and copy only what is kept; `0` restores the copy per relationship. |
   | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
   | `NAMIDB_EXPAND_INTO_SET`, `NAMIDB_SEMI_APPLY_BATCH` | on | Bound-end sets and batched `[NOT] EXISTS`; `0` restores the per-row paths. |
