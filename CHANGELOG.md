@@ -1916,6 +1916,33 @@ under **Known differences**.
   cut and its install: its rows are still in the live memtable then). The
   memtable share above, when turned on, adds them to the live memtable;
   `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS=0` leaves them out.
+- **A unique check on a large label loaded the whole label.** A `CREATE`,
+  `MERGE` or `SET` of a unique key that the writer's unique index could not
+  answer yet was seeded from the equality index on disk only while the
+  writer had at most 512 staged rows and the batch had taken fewer than 64
+  such seeds; past either limit it read every node of the label into memory
+  and kept one entry per node. With 16 connections writing batches into a
+  label of four million nodes the staged rows were always past the limit,
+  so the checks loaded the label again after each memory-pressure pass, and
+  the process ran out of memory (concurrent writes refused that scan and
+  waited for the writer). The unique map now records the key of every
+  staged node of its label (one pass over the staged rows when it is
+  created, then each staged write), so a seed checks only the stored
+  candidates of the requested keys against their staged versions, one point
+  read each, at any number of staged rows; and on a label that may hold more
+  than `NAMIDB_UNIQUE_SCAN_MAX_ROWS` nodes (default 65,536, from the
+  manifest) a check keeps seeding past the 64-seed limit instead of loading
+  the label. A label scan remains only for keys the disk index cannot answer
+  (an SST written before numeric keys were indexed, a composite key without
+  an index); it now reads only the key properties and keeps only their
+  values. A memory-pressure pass that clears the unique index while a check
+  is seeding now waits for that check (a few point reads) instead of sending
+  it to the label scan. Uniqueness is as strict as before. `NAMIDB_UNIQUE_STAGED_TRACKING=0`,
+  `NAMIDB_UNIQUE_SCAN_MAX_ROWS=0` and `NAMIDB_UNIQUE_SCAN_PROJECTION=0`
+  restore each part of the 3.6 behaviour. New counters on `/metrics`:
+  `namidb_unique_population_scans_total`, `namidb_unique_tracking_maps_total`,
+  `namidb_unique_large_label_seeds_total` and
+  `namidb_unique_deferred_resets_total`.
 
 ### Known differences
 
@@ -2111,6 +2138,9 @@ under **Known differences**.
   | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
   | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |
   | `NAMIDB_CLAIMANT_CATCH_UP` | on | The write-lookup map is built from the previous one plus the changed rows; `0` builds it from every buffered row. |
+  | `NAMIDB_UNIQUE_STAGED_TRACKING` | on | The unique map records the keys of staged rows, so a unique check needs no pass over them and no staged-size limit; `0` restores the pass and the 512-row limit. |
+  | `NAMIDB_UNIQUE_SCAN_MAX_ROWS` | `65536` | Above this many nodes (an upper bound from the manifest), a unique check never loads its label while the disk index can answer it; `0` removes the limit (3.6). |
+  | `NAMIDB_UNIQUE_SCAN_PROJECTION` | on | A unique check that must scan its label reads only the key properties; `0` reads every property. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

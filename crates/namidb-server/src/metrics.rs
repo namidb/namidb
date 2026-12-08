@@ -4825,7 +4825,8 @@ fn render_c_write(out: &mut String) {
     let memory = namidb_storage::concurrent::memory_stats();
     let (seeded, declined) = namidb_storage::unique_point_seed_any_type_stats();
     let (claim_waits, claim_wait_timeouts) = crate::claim_wait::stats();
-    let counters: [(&str, &str, u64); 15] = [
+    let (tracking_maps, large_label_seeds) = namidb_storage::unique_staged_tracking_stats();
+    let counters: [(&str, &str, u64); 19] = [
         (
             "namidb_concurrent_write_attempts_total",
             "Write statement attempts executed against a fork.",
@@ -4879,6 +4880,28 @@ fn render_c_write(out: &mut String) {
             "namidb_unique_point_seed_any_type_declines_total",
             "Any-type unique point seeds the sidecars could not answer (label scan instead).",
             declined,
+        ),
+        (
+            "namidb_unique_population_scans_total",
+            "Label scans that loaded a unique map whole because no point seed could answer the \
+             check.",
+            namidb_storage::unique_population_scans(),
+        ),
+        (
+            "namidb_unique_deferred_resets_total",
+            "Memory-pressure resets of a unique index that waited for a unique check in flight.",
+            namidb_storage::unique_deferred_resets(),
+        ),
+        (
+            "namidb_unique_tracking_maps_total",
+            "Unique maps created that record the keys of the staged rows.",
+            tracking_maps,
+        ),
+        (
+            "namidb_unique_large_label_seeds_total",
+            "Unique point seeds taken past the per-batch seed limit because the label is too \
+             large to scan.",
+            large_label_seeds,
         ),
         (
             "namidb_manifest_ndv_sketches_folded_total",
