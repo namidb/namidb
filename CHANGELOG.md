@@ -1974,6 +1974,15 @@ under **Known differences**.
   `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` (an eighth of the cache limit
   by default); `0` drops them, as before. New
   counter `namidb_claimant_maps_kept_under_pressure_total` on `/v0/metrics`.
+- **SIGTERM could leave the server running until SIGKILL.** A read still
+  running when shutdown began could ask the object-range cache for a miss
+  after the runtime had closed; the new fetch task was dropped while the
+  cache held that shard's lock, and its drop waited on the same lock, so the
+  process never exited (about one stop in ten when a client disconnected
+  mid-query just before the signal). After the HTTP and Bolt drains the
+  server now waits at most five seconds for the remaining tasks, logs a
+  warning if it had to stop waiting, and exits; what was still running is
+  abandoned as a crash would leave it. Also in 3.6.1.
 
 ### Known differences
 
