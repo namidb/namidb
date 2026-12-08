@@ -5226,6 +5226,8 @@ pub fn clear_shared_caches() {
     crate::label_members::clear_label_members();
     // 3.7: decoded relationship property pages.
     crate::edge_property_pages::clear_edge_property_page_cache();
+    // 3.7: decoded paged-index pages (inside the range-page tier's share).
+    crate::sst::paged_index::clear_index_page_cache();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value

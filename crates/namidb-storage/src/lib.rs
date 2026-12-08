@@ -229,6 +229,11 @@ pub use read::{
     set_equality_sidecar_probe_concurrency_for_tests, PostingBound,
 };
 pub use reader::ReaderSession;
+// 3.7: decoded paged-index pages kept in memory.
+pub use sst::paged_index::{
+    clear_index_page_cache, index_page_cache_bytes, index_page_cache_counts,
+    set_index_page_cache_for_tests, INDEX_PAGE_CACHE_ENV,
+};
 // 3.6 p2
 pub use follower::{
     follower_counters, ApplyStats, Follower, FollowerCountersSnapshot, FollowerOptions,

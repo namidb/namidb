@@ -42,6 +42,9 @@ pub const DEFAULT_NODE_VIEW_SHARE_DIVISOR: usize = 4;
 /// have far more edges than nodes.
 pub const LABEL_MEMBER_SHARE_DIVISOR: usize = 8;
 
+/// Share of the range-page tier lent to decoded paged-index pages (3.7).
+pub const INDEX_PAGE_SHARE_DIVISOR: usize = 16;
+
 const CACHE_TIER_COUNT: usize = 12;
 
 /// Effective capacities after applying the process-wide maximum.
@@ -331,7 +334,20 @@ impl CacheCapacities {
     /// resident memory tier, so enabling NVMe never adds an unaccounted fixed
     /// buffer on top of `NAMIDB_CACHE_MAX_BYTES`.
     pub fn range_page_capacity_bytes(&self) -> usize {
-        self.range_page_bytes
+        self.range_page_bytes - self.index_page_capacity_bytes()
+    }
+
+    /// Ceiling of the decoded paged-index page cache (3.7, see
+    /// `sst::paged_index::page_cache`): `1 / INDEX_PAGE_SHARE_DIVISOR` of the
+    /// range-page tier, taken out of it, so the sum of every tier is
+    /// unchanged. The pages it keeps are decoded copies of pages that tier
+    /// would otherwise hold. `0` when `NAMIDB_INDEX_PAGE_CACHE=0`.
+    pub fn index_page_capacity_bytes(&self) -> usize {
+        if crate::sst::paged_index::index_page_cache_env_enabled() {
+            self.range_page_bytes / INDEX_PAGE_SHARE_DIVISOR
+        } else {
+            0
+        }
     }
 
     /// Effective `NodeViewCache` ceiling.
@@ -614,6 +630,7 @@ pub fn shared_cache_capacities() -> CacheCapacities {
             search_index_cache_bytes = capacities.search_index_capacity_bytes(),
             cache_path_registry_bytes = capacities.path_registry_capacity_bytes(),
             range_page_cache_bytes = capacities.range_page_capacity_bytes(),
+            index_page_cache_bytes = capacities.index_page_capacity_bytes(),
             node_cache_bytes = capacities.node_view_capacity_bytes(),
             adjacency_cache_bytes = capacities.adjacency_capacity_bytes(),
             label_member_cache_bytes = capacities.label_member_capacity_bytes(),
@@ -659,6 +676,7 @@ pub fn shared_cache_usage_bytes() -> usize {
         .saturating_add(label_members)
         .saturating_add(range_pages)
         .saturating_add(crate::read::projected_read_cache_bytes())
+        .saturating_add(crate::sst::paged_index::index_page_cache_bytes())
 }
 
 /// The node-view tier's default reservation (see
@@ -881,7 +899,11 @@ mod tests {
         let big = 8 * DEFAULT_CACHE_MAX_BYTES;
         let plan = default_requests().scaled_with_reservations(big, None, Some(big / 4));
         assert_eq!(plan.node_view_capacity_bytes(), big / 4);
-        assert_eq!(plan.range_page_capacity_bytes(), 1536 * 1024 * 1024);
+        // The decoded index pages' share comes out of the range-page tier.
+        assert_eq!(
+            plan.range_page_capacity_bytes() + plan.index_page_capacity_bytes(),
+            1536 * 1024 * 1024
+        );
         assert!(plan.total_capacity_bytes() <= big);
     }
 

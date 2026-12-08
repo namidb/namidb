@@ -27,6 +27,12 @@ use crate::range_cache::PinnedObjectRangeSource;
 
 // 3.6 c-cold: whole-tree warm-up (navigation, then leaves and short postings).
 mod warm;
+// 3.7: decoded pages and small values of immutable sidecars kept in memory.
+mod page_cache;
+pub use page_cache::{
+    clear_index_page_cache, index_page_cache_bytes, index_page_cache_counts,
+    index_page_cache_env_enabled, set_index_page_cache_for_tests, INDEX_PAGE_CACHE_ENV,
+};
 pub use warm::{warm_paged_leaves, warm_paged_navigation, PagedLeafPlan, PagedTreeShape};
 
 const MAGIC_V1: &[u8; 8] = b"NAMIPG01";
@@ -1868,6 +1874,12 @@ async fn read_ranges(
 trait PagedRangeSource: Send + Sync {
     async fn read_range(&self, range: Range<u64>) -> Result<Bytes>;
     async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>>;
+
+    /// The decoded-page cache's handle on this object, when it may be
+    /// cached (see [`page_cache`]).
+    fn decoded_pages(&self) -> Option<page_cache::ObjectPages> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1900,6 +1912,10 @@ impl PagedRangeSource for PinnedObjectRangeSource {
     async fn read_range(&self, range: Range<u64>) -> Result<Bytes> {
         self.read_range_as(range, crate::range_cache::ReadGranularity::Block)
             .await
+    }
+
+    fn decoded_pages(&self) -> Option<page_cache::ObjectPages> {
+        page_cache::ObjectPages::for_source(self)
     }
 
     /// A point lookup (a top-k hydration) touches a few pages per level and
@@ -3412,6 +3428,235 @@ async fn probe_source(
 }
 
 async fn probe_at_source(
+    source: &dyn PagedRangeSource,
+    expected: PagedIndexKind,
+    keys: &[Vec<u8>],
+    external_value_limit: Option<usize>,
+    base_offset: u64,
+) -> Result<(BTreeMap<Vec<u8>, Vec<u8>>, PagedProbeStats)> {
+    if let Some(pages) = source.decoded_pages() {
+        if let Some(probed) = probe_at_source_cached(
+            source,
+            pages,
+            expected,
+            keys,
+            external_value_limit,
+            base_offset,
+        )
+        .await?
+        {
+            return Ok(probed);
+        }
+    }
+    probe_at_source_paged(source, expected, keys, external_value_limit, base_offset).await
+}
+
+/// [`probe_at_source`] through the decoded-page cache (3.7): the header,
+/// pages and small external values already validated by an earlier probe of
+/// this object are used as they are, and whatever is missing is read,
+/// validated by the paged read's own parsers and kept. The answer is the
+/// paged read's: the same entry search over the same entries and the same
+/// value bytes. `None` (nothing returned) when a page cannot be represented,
+/// so the caller runs the paged read instead.
+async fn probe_at_source_cached(
+    source: &dyn PagedRangeSource,
+    mut pages: page_cache::ObjectPages,
+    expected: PagedIndexKind,
+    keys: &[Vec<u8>],
+    external_value_limit: Option<usize>,
+    base_offset: u64,
+) -> Result<Option<(BTreeMap<Vec<u8>, Vec<u8>>, PagedProbeStats)>> {
+    crate::cancel::check()?;
+    let mut stats = PagedProbeStats::default();
+    let header = match pages
+        .header(base_offset)
+        .filter(|header| header.kind == expected)
+    {
+        Some(header) => header,
+        None => {
+            pages.missed = true;
+            let header_bytes = source.read_range(header_range_at(base_offset)?).await?;
+            let header = Header::decode(&header_bytes, expected)?;
+            header.require_authoritative_integrity()?;
+            stats.bytes_read += header_bytes.len();
+            pages.keep_header(base_offset, header.clone());
+            std::sync::Arc::new(header)
+        }
+    };
+    stats.index_entries = header.entry_count;
+    let mut unique_keys: Vec<Vec<u8>> = keys
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique_keys.is_empty() {
+        page_cache::record_probe(!pages.missed);
+        return Ok(Some((BTreeMap::new(), stats)));
+    }
+
+    let mut assignments: BTreeMap<u32, Vec<Vec<u8>>> =
+        BTreeMap::from([(header.root_page, std::mem::take(&mut unique_keys))]);
+    let mut found_meta: Vec<ProbeMatch> = Vec::new();
+    loop {
+        crate::cancel::check()?;
+        let page_ids: Vec<u32> = assignments.keys().copied().collect();
+        let ranges: Vec<_> = page_ids
+            .iter()
+            .map(|id| page_range_at(base_offset, *id))
+            .collect::<Result<Vec<_>>>()?;
+        let mut decoded: Vec<Option<std::sync::Arc<page_cache::DecodedPage>>> = ranges
+            .iter()
+            .map(|range| pages.page(range.start, expected, header.format))
+            .collect();
+        let missing: Vec<usize> = (0..decoded.len())
+            .filter(|index| decoded[*index].is_none())
+            .collect();
+        if !missing.is_empty() {
+            pages.missed = true;
+            let wanted: Vec<_> = missing.iter().map(|index| ranges[*index].clone()).collect();
+            let read = source.read_ranges(&wanted).await?;
+            if read.len() != wanted.len() {
+                return Err(Error::invariant(format!(
+                    "paged range source returned {} pages for {} ranges",
+                    read.len(),
+                    wanted.len()
+                )));
+            }
+            stats.pages_read += read.len();
+            stats.bytes_read += read.iter().map(Bytes::len).sum::<usize>();
+            for (index, page) in missing.into_iter().zip(read) {
+                let page_id = page_ids[index];
+                if page.len() != PAGE_SIZE {
+                    return Err(Error::invariant(format!(
+                        "short paged-index page {page_id}"
+                    )));
+                }
+                // The paged read's own parsers validate the page (CRC and
+                // layout), so every refusal is the same error.
+                match page[0] {
+                    PAGE_INTERNAL => {
+                        parse_internal(&page, header.format)?;
+                    }
+                    PAGE_LEAF => {
+                        parse_leaf(&page, expected, header.format)?;
+                    }
+                    other => {
+                        return Err(Error::invariant(format!(
+                            "invalid paged-index page kind {other}"
+                        )));
+                    }
+                }
+                let Some(page) =
+                    page_cache::DecodedPage::from_validated(&page, expected, header.format)
+                else {
+                    return Ok(None);
+                };
+                let page = std::sync::Arc::new(page);
+                pages.keep_page(ranges[index].start, page.clone());
+                decoded[index] = Some(page);
+            }
+        }
+        let mut next: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+        let mut saw_internal = false;
+        for ((_page_id, page_keys), page) in assignments.into_iter().zip(decoded) {
+            let page = page.expect("every page is cached or read above");
+            if page.is_leaf() {
+                stats.leaf_entries_examined += page.len();
+                for key in page_keys {
+                    match page.find(&key) {
+                        Some(page_cache::FoundValue::Inline(value)) => {
+                            found_meta.push((key, Some(value.to_vec()), None));
+                        }
+                        Some(page_cache::FoundValue::External(offset, len, checksum)) => {
+                            found_meta.push((key, None, Some((offset, len, checksum))));
+                        }
+                        None => {}
+                    }
+                }
+            } else {
+                saw_internal = true;
+                for key in page_keys {
+                    let child = page
+                        .child_for(&key)
+                        .ok_or_else(|| Error::invariant("empty paged-index internal page"))?;
+                    next.entry(child).or_default().push(key);
+                }
+            }
+        }
+        if saw_internal {
+            assignments = next;
+        } else {
+            break;
+        }
+    }
+
+    let values_offset = base_offset
+        .checked_add(header.values_offset)
+        .ok_or_else(|| Error::invariant("paged-index values offset overflow"))?;
+    // (match index, range, checksum, whether the read is the whole value)
+    let mut external: Vec<(usize, Range<u64>, Option<u32>, bool)> = Vec::new();
+    for (idx, (_, value, external_meta)) in found_meta.iter_mut().enumerate() {
+        let Some((offset, len, checksum)) = *external_meta else {
+            continue;
+        };
+        stats.matched_value_bytes = stats.matched_value_bytes.saturating_add(len as u64);
+        let read_len = external_value_limit
+            .map(|limit| (len as usize).min(limit))
+            .unwrap_or(len as usize);
+        stats.values_truncated |= read_len < len as usize;
+        if read_len == 0 {
+            *value = Some(Vec::new());
+            continue;
+        }
+        let range = external_value_range(values_offset, offset, read_len)?;
+        if let Some(whole) = pages.value(range.start, len) {
+            *value = Some(whole[..read_len].to_vec());
+            continue;
+        }
+        let whole = read_len == len as usize;
+        external.push((idx, range, whole.then_some(checksum).flatten(), whole));
+    }
+    if !external.is_empty() {
+        pages.missed = true;
+        let value_ranges: Vec<_> = external
+            .iter()
+            .map(|(_, range, _, _)| range.clone())
+            .collect();
+        crate::cancel::check()?;
+        let values = source.read_ranges(&value_ranges).await?;
+        if values.len() != value_ranges.len() {
+            return Err(Error::invariant(format!(
+                "paged range source returned {} values for {} ranges",
+                values.len(),
+                value_ranges.len()
+            )));
+        }
+        stats.bytes_read += values.iter().map(Bytes::len).sum::<usize>();
+        for ((idx, range, checksum, whole), value) in external.into_iter().zip(values) {
+            if checksum.is_some_and(|expected| crc32fast::hash(&value) != expected) {
+                return Err(Error::invariant(
+                    "paged-index external-value checksum mismatch",
+                ));
+            }
+            // Only a whole value whose checksum was just verified is kept.
+            if whole && checksum.is_some() {
+                pages.keep_value(range.start, &value);
+            }
+            found_meta[idx].1 = Some(value.to_vec());
+        }
+    }
+
+    page_cache::record_probe(!pages.missed);
+    let found = found_meta
+        .into_iter()
+        .filter_map(|(key, value, _)| value.map(|value| (key, value)))
+        .collect();
+    Ok(Some((found, stats)))
+}
+
+/// [`probe_at_source`] by paged range reads only.
+async fn probe_at_source_paged(
     source: &dyn PagedRangeSource,
     expected: PagedIndexKind,
     keys: &[Vec<u8>],
@@ -5171,6 +5416,8 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_probe_reuses_warm_shared_range_pages() {
+        // The range pages themselves: decoded pages would answer first.
+        set_index_page_cache_for_tests(Some(false));
         let index: BTreeMap<String, [u8; 16]> = (0..20_000u128)
             .map(|n| (format!("key-{n:08}"), id(n)))
             .collect();
@@ -5201,6 +5448,87 @@ mod tests {
             "the identical second probe must be served entirely from warm pages"
         );
         assert!(cache.stats().memory_hits > 0);
+        set_index_page_cache_for_tests(None);
+    }
+
+    /// 3.7: a probe of pages already decoded reads nothing, and answers
+    /// exactly what the paged read answers, for present and absent keys,
+    /// unique and equality sidecars, and a truncated posting read.
+    #[tokio::test]
+    async fn pinned_probe_answers_from_decoded_pages() {
+        set_index_page_cache_for_tests(Some(true));
+        let index: BTreeMap<String, [u8; 16]> = (0..20_000u128)
+            .map(|n| (format!("key-{n:08}"), id(n)))
+            .collect();
+        let body = build_unique(&index).unwrap();
+        let mut postings: BTreeMap<String, Vec<[u8; 16]>> = BTreeMap::new();
+        for n in 0..30_000u128 {
+            postings
+                .entry(format!("v-{:05}", n % 997))
+                .or_default()
+                .push(id(n));
+        }
+        let equality = build_equality(&postings).unwrap();
+        let store = RangeProbeStore::new(Duration::ZERO);
+        let path = Path::from("pinned/decoded.pidx");
+        let equality_path = Path::from("pinned/decoded-eq.pidx");
+        store.put(&path, PutPayload::from(body)).await.unwrap();
+        store
+            .put(&equality_path, PutPayload::from(equality))
+            .await
+            .unwrap();
+        let cache = ImmutableRangeCache::open(page_cache_config())
+            .await
+            .unwrap();
+        let source = pinned_test_source(store.clone(), &path, Some(cache.clone())).await;
+        let equality_source =
+            pinned_test_source(store.clone(), &equality_path, Some(cache.clone())).await;
+        let probes: Vec<String> = [1u128, 777, 10_000, 19_999, 25_000]
+            .iter()
+            .map(|n| format!("key-{n:08}"))
+            .chain(["absent".to_string(), String::new()])
+            .collect();
+        let values: Vec<String> = ["v-00001", "v-00500", "v-00996", "v-99999"]
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+
+        set_index_page_cache_for_tests(Some(false));
+        let paged = probe_unique_from_source(&source, &probes).await.unwrap().0;
+        let paged_eq = probe_equality_limited_from_source(&equality_source, &values, None)
+            .await
+            .unwrap()
+            .0;
+        let paged_cut = probe_equality_limited_from_source(&equality_source, &values, Some(3))
+            .await
+            .unwrap();
+        set_index_page_cache_for_tests(Some(true));
+        for round in 0..2 {
+            let gets = store.state.range_gets.load(Ordering::SeqCst);
+            let (unique, stats) = probe_unique_from_source(&source, &probes).await.unwrap();
+            assert_eq!(unique, paged, "round {round}");
+            assert_eq!(stats.index_entries, 20_000);
+            let eq = probe_equality_limited_from_source(&equality_source, &values, None)
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(eq, paged_eq, "round {round}");
+            let cut = probe_equality_limited_from_source(&equality_source, &values, Some(3))
+                .await
+                .unwrap();
+            assert_eq!(cut.0, paged_cut.0, "round {round}");
+            assert_eq!(cut.1.matched_value_bytes, paged_cut.1.matched_value_bytes);
+            assert_eq!(cut.1.values_truncated, paged_cut.1.values_truncated);
+            assert_eq!(cut.1.index_entries, paged_cut.1.index_entries);
+            if round == 1 {
+                // Everything decoded on the first round: no read at all.
+                assert_eq!(store.state.range_gets.load(Ordering::SeqCst), gets);
+                assert_eq!(stats.pages_read, 0);
+                assert_eq!(stats.bytes_read, 0);
+            }
+        }
+        assert!(index_page_cache_bytes() > 0);
+        set_index_page_cache_for_tests(None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
