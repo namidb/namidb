@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use futures::stream::{self, StreamExt, TryStreamExt};
 #[cfg(test)]
 use object_store::path::Path;
 #[cfg(test)]
@@ -2442,6 +2443,9 @@ async fn find_inline_key(
     }
 }
 
+/// A tree page and the probe keys that descend through it.
+type PageKeys = (u32, Vec<Vec<u8>>);
+
 async fn batch_find_inline_keys(
     source: &dyn PagedRangeSource,
     binding: &LabelBinding,
@@ -2464,12 +2468,26 @@ async fn batch_find_inline_keys(
         let page_assignments: Vec<(u32, Vec<Vec<u8>>)> = assignments.into_iter().collect();
         let mut next: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
         let mut level_kind = None;
-        for batch in page_assignments.chunks(crate::range_cache::MAX_PINNED_OBJECT_RANGE_READS) {
+        let batches: Vec<&[PageKeys]> = page_assignments
+            .chunks(crate::range_cache::MAX_PINNED_OBJECT_RANGE_READS)
+            .collect();
+        // Every batch of a level is known up front: read up to
+        // `paged_probe_batches()` of them at once (one round trip each on an
+        // object store), then walk them in order exactly as before.
+        let mut reads: Vec<futures::future::BoxFuture<'_, Result<Vec<Bytes>>>> =
+            Vec::with_capacity(batches.len());
+        for batch in &batches {
             let ranges = batch
                 .iter()
                 .map(|(page_id, _)| page_range(*page_id))
                 .collect::<Vec<_>>();
-            let pages = source.read_ranges(&ranges).await?;
+            reads.push(Box::pin(async move { source.read_ranges(&ranges).await }));
+        }
+        let fetched: Vec<Vec<Bytes>> = stream::iter(reads)
+            .buffered(paged_probe_batches())
+            .try_collect()
+            .await?;
+        for (batch, pages) in batches.into_iter().zip(fetched) {
             if pages.len() != batch.len() {
                 return Err(Error::invariant(
                     "label-index range source returned the wrong page count",
@@ -2547,6 +2565,27 @@ async fn batch_find_inline_keys(
         }
     }
     Ok(found)
+}
+
+/// Default of `NAMIDB_PAGED_PROBE_BATCHES`.
+const DEFAULT_PAGED_PROBE_BATCHES: usize = 8;
+
+/// Batches of [`crate::range_cache::MAX_PINNED_OBJECT_RANGE_READS`] pages a
+/// batched label-membership probe reads at once on one level of the tree
+/// (`NAMIDB_PAGED_PROBE_BATCHES`, default [`DEFAULT_PAGED_PROBE_BATCHES`];
+/// `1` reads them one batch after another, as before 3.7). The pages read
+/// and the answer are the same either way; on an object store each batch
+/// is a round trip, so a level of a few hundred pages cost a dozen
+/// dependent round trips one at a time.
+fn paged_probe_batches() -> usize {
+    static BATCHES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BATCHES.get_or_init(|| {
+        std::env::var("NAMIDB_PAGED_PROBE_BATCHES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_PAGED_PROBE_BATCHES)
+            .clamp(1, 64)
+    })
 }
 
 async fn descend_to_leaf(
@@ -4929,6 +4968,61 @@ mod tests {
                 assert!(stats.bytes_read < body.len() / 10, "seek, not scan");
             }
         }
+    }
+
+    /// A batch spanning hundreds of leaf pages reads a level's 16-page
+    /// batches several at a time, with the same answer as one probe per id.
+    #[tokio::test]
+    async fn wide_label_batches_read_a_level_concurrently_with_the_same_answer() {
+        let mut builder = SortedSpooledPagedIndexBuilder::label_membership();
+        for node in (0..200_000_u128).step_by(2) {
+            builder
+                .push_inline(&label_membership_key(7, id(node)), &[])
+                .unwrap();
+        }
+        let counts = vec![(7, 100_000)];
+        let sst_id = id(42);
+        let body = builder
+            .finish()
+            .unwrap()
+            .bind_label_counts(&counts, sst_id)
+            .unwrap()
+            .into_bytes()
+            .unwrap();
+        let store = RangeProbeStore::new(Duration::from_millis(2));
+        let path = Path::from("labels/wide.pidx");
+        store.put(&path, PutPayload::from(body)).await.unwrap();
+        // With a range cache, as on an object store.
+        let cache = ImmutableRangeCache::open(page_cache_config())
+            .await
+            .unwrap();
+        let source = pinned_test_source(store.clone(), &path, Some(cache)).await;
+        // 512 ids spread over the whole key space, every other one absent.
+        let ids: Vec<[u8; 16]> = (0..512_u128).map(|i| id(i * 389)).collect();
+        let (batch, stats) = batch_label_contains_from_source(&source, 7, &ids, sst_id, &counts)
+            .await
+            .unwrap();
+        assert!(
+            stats.pages_read > 2 * crate::range_cache::MAX_PINNED_OBJECT_RANGE_READS,
+            "the batch must span several page batches: {stats:?}"
+        );
+        for (probe, present) in ids.iter().zip(&batch) {
+            let (single, _) = label_contains_from_source(&source, 7, *probe, sst_id, &counts)
+                .await
+                .unwrap();
+            assert_eq!(*present, single);
+        }
+        assert_eq!(
+            batch.iter().filter(|present| **present).count(),
+            ids.iter()
+                .filter(|probe| u128::from_be_bytes(**probe) % 2 == 0)
+                .count()
+        );
+        assert!(
+            store.state.max_active.load(Ordering::SeqCst)
+                > crate::range_cache::MAX_PINNED_OBJECT_RANGE_READS,
+            "a level's page batches were read one after another"
+        );
     }
 
     #[tokio::test]

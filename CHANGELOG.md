@@ -825,6 +825,16 @@ format 2). See **Upgrade and rollback**.
   prediction is it adds at most that many reads to the read slots. Answers
   do not change; `namidb_short_reads_on_lane_total` counts the reads it
   admitted.
+- **Batched label checks read a tree level's pages concurrently.** A batch
+  of label-membership checks (the label proof of an expansion's targets)
+  read each level of the label tree in batches of 16 pages, one batch
+  after another. On an object store each batch is a round trip, so a
+  batch spanning a few hundred leaf pages paid a dozen or more dependent
+  round trips (measured on an S3-compatible store with 20 ms per request:
+  waves of exactly 16 page reads, about 28 ms apart). Up to eight batches
+  of a level are now read at once (`NAMIDB_PAGED_PROBE_BATCHES`, `1` reads
+  them one after another as before); the pages read, their cache entries
+  and the answers are the same.
 - **Local-file stores read cached pages on the calling thread.** Every
   range-cache miss on a `file://` store went to a separate I/O thread and
   back: two thread wake-ups per read. With every CPU busy each wake-up
