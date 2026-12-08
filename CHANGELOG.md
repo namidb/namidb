@@ -391,7 +391,15 @@ format 2). See **Upgrade and rollback**.
   A streamed top-k whose sort keys read only the endpoint's properties also
   hands the read its running cut: once the heap is full, an endpoint whose
   keys do not sort strictly before the heap's worst row is dropped on the
-  pages too. `NAMIDB_ENDPOINT_PREFILTER=0` turns both off. The levels of a
+  pages too. `NAMIDB_ENDPOINT_PREFILTER=0` turns both off. Where a filtered
+  property is read from a key column, a block of 65,536 rows whose stored
+  minimum and maximum the pushed predicate refuses as a whole is refused
+  without evaluating it, row by row only for the values that lie in that
+  range (rows without the property, with a null or a NaN are still
+  evaluated); only predicates that cannot raise an error (comparisons and
+  null tests of the endpoint's keys, literals and parameters, joined by
+  `AND`) refuse a range, and `NAMIDB_KEY_COLUMN_RANGES=0` evaluates every
+  row. The levels of a
   variable-length expansion without a path binding now read their endpoints
   through the projected route too (every existing endpoint is returned,
   whatever its labels, and no filter is pushed there);
@@ -1233,7 +1241,7 @@ under **Known differences**.
   | `NAMIDB_NODE_CACHE_EVICTION` | S3-FIFO | `fifo` restores first-in, first-out eviction of the node-view cache. |
   | `NAMIDB_NODE_CACHE_SHARDS` | one per 4 MiB, at most 64 | Shards of the node-view cache. |
   | `NAMIDB_PROJECTED_NODE_READS` | on | Projected endpoint reads; `0` reads endpoints whole. |
-  | `NAMIDB_PROJECTED_READ_CACHE_MIB` | a quarter of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, in addition to it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
+  | `NAMIDB_PROJECTED_READ_CACHE_MIB` | an eighth of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, inside it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
   | `NAMIDB_LOCAL_PAGE_CACHE_READS` | on (Linux) | Page-cache hits of `file://` range reads on the calling thread; `0` sends every read to the I/O threads. |
   | `NAMIDB_STREAM_PIPE` | on | Top-k and aggregates stream through expansions; `0` restores the materialising path. |
   | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
@@ -1247,6 +1255,24 @@ under **Known differences**.
   | `NAMIDB_STATEMENT_CACHE` | on | Parse and plan reuse per namespace; `off` plans every request. |
   | `NAMIDB_MEMORY_SAMPLE_REUSE_MS` | `2` | Age of a resident-set sample a read admission may reuse; `0` samples every time. |
   | `NAMIDB_POINT_READ_SLOTS` | one per CPU, at least 4 | Point-read lane; `0` turns it off. |
+  | `NAMIDB_PROJECTED_BACKGROUND_INDEX` | on | Small projected reads start an SST's structural index in the background and read records whole meanwhile; `0` builds it inline. |
+  | `NAMIDB_PROJECTED_VAR_LENGTH` | on | Variable-length levels without a path binding read their endpoints through the projected route; `0` reads them whole. |
+  | `NAMIDB_ENDPOINT_PREFILTER` | on | Endpoint filters and a streamed top-k's cut run on the decoded property pages; `0` turns both off. |
+  | `NAMIDB_KEY_COLUMN_RANGES` | on | A key-column block whose minimum and maximum a pushed endpoint filter refuses skips the filter; `0` evaluates every row. |
+  | `NAMIDB_SHARED_LABEL_SETS` | on | Decoded nodes share label sets; `0` gives every node its own. |
+  | `NAMIDB_SHARED_ENDPOINT_VALUES` | on | A projected single hop shares one row value per endpoint; `0` builds one per row. |
+  | `NAMIDB_EXPAND_ID_HASH` | on | An expansion's endpoint maps hash node ids with a folded multiply; `0` uses SipHash. |
+  | `NAMIDB_LABEL_MEMBERS` | on | Label proofs from in-memory label arrays (an eighth of the adjacency tier); `0` reads the sidecar pages. |
+  | `NAMIDB_LABEL_SCAN_POSTINGS` | on | Projected scans of a small label read its rows by id; `0` keeps the structural pass. |
+  | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
+  | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
+  | `NAMIDB_EDGE_EXISTS_CSR` | on | Relationship existence probes answered from the resident adjacency; `0` reads the edge point index. |
+  | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
+  | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
+  | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` walks the adjacency; `0` reads it whole. |
+  | `NAMIDB_ROUTING_CACHE` | on | A cached plan's analysis is reused across executions; `0` analyses every execution. |
+  | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
+  | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
   | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
