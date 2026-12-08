@@ -515,7 +515,7 @@ fn division_by_zero(span: SourceSpan) -> EvalError {
     EvalError::new("division by zero", span)
 }
 
-fn eval_binary(
+pub(crate) fn eval_binary(
     op: BinaryOp,
     a: &RuntimeValue,
     b: &RuntimeValue,
@@ -1090,7 +1090,7 @@ pub(crate) fn orderability(a: &RuntimeValue, b: &RuntimeValue) -> Ordering {
 /// over [`literal_to_runtime`] does; `None` (evaluate the list) for a short
 /// list, a non-literal element or an item that is not a number, string or
 /// boolean.
-fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<RuntimeValue> {
+pub(crate) fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<RuntimeValue> {
     if items.len() < crate::exec::in_sets::MIN_SET_LEN
         || !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::InParamSets)
         || !matches!(
@@ -1135,7 +1135,7 @@ fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<Runtime
     })
 }
 
-fn eval_in(item: &RuntimeValue, list: &RuntimeValue) -> RuntimeValue {
+pub(crate) fn eval_in(item: &RuntimeValue, list: &RuntimeValue) -> RuntimeValue {
     // Nothing is in the empty list, null included.
     if matches!(list, RuntimeValue::List(items) if items.is_empty()) {
         return RuntimeValue::Bool(false);
