@@ -57,7 +57,7 @@ const PROPS: [&str; 14] = [
 /// of `chg` (an integer in even phases, a string in odd ones).
 fn record(rng: &mut Rng, i: u64, phase: u64) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
-    if i % 97 == 0 {
+    if i.is_multiple_of(97) {
         return map; // a labelled node with no properties
     }
     let pick = |rng: &mut Rng, n: u64| rng.below(n);
@@ -129,7 +129,7 @@ fn record(rng: &mut Rng, i: u64, phase: u64) -> BTreeMap<String, Value> {
     }
     map.insert(
         "chg".into(),
-        if phase % 2 == 0 {
+        if phase.is_multiple_of(2) {
             Value::I64(i as i64)
         } else {
             Value::Str(format!("c{i}"))
