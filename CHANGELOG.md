@@ -300,6 +300,45 @@ format 2). See **Upgrade and rollback**.
   to the correlated id-chain route below, which counts its paths per end
   node. `NAMIDB_COLUMNAR_AGGREGATE=0` restores the row path.
 
+- **Cache residency by tier.** `/v0/metrics` used to give one total
+  (`namidb_cache_resident_bytes`), and the tier capacities appeared only once,
+  in the start-up log line `resolved process-wide cache capacities`, so memory
+  could not be attributed to a tier. Every process-wide cache with byte
+  accounting now has `namidb_cache_tier_capacity_bytes{tier,budget}` and
+  `namidb_cache_tier_resident_bytes{tier,budget}`. `budget="cache_max"` marks
+  the tiers carved out of `NAMIDB_CACHE_MAX_BYTES`, and their resident bytes
+  add up to `namidb_cache_resident_bytes`. `budget="own"` marks a tier with a
+  budget of its own.
+  - Tiers inside the maximum: `sst_bodies`, `node_row_groups`,
+    `property_sidecars`, `sst_metadata`, `edge_streams`, `edge_readers`,
+    `bloom_filters`, `search_indexes` (search builds), `cache_path_registry`,
+    `range_pages` (RAM), `index_pages`, `node_views`, `adjacency`,
+    `label_members` and `projected_reads`.
+  - Tiers with their own budget: `replica_node_views` (a replica's private
+    node views), `edge_property_pages`, `paged_edge_readers`,
+    `posting_lengths`, `catalog_names`, `fresh_objects`,
+    `parallel_relationship_meta` and `vector_codes` (vector builds).
+  - `namidb_cache_tier_lookups_total{tier,result="hit"|"miss"}` and
+    `namidb_cache_tier_evictions_total{tier}` cover the tiers that count them.
+    Hit and miss counters of the SST tiers, node views and adjacency were
+    kept before but never exported. The projected-read cache now counts hits,
+    misses (entries built from an SST) and evictions.
+  - `namidb_cache_tier_part_resident_bytes{tier="projected_reads",part}`
+    splits that tier into `structural_indexes`, `node_directory`,
+    `page_spans`, `property_pages` and `key_columns`. The parts add up to the
+    tier.
+  - `namidb_memory_resident_parts_bytes{part="caches"|"other"}` splits the
+    sampled resident memory into what the tiers charge and the rest
+    (memtables, query working memory, open readers, allocator pages). The
+    cache part is the tiers' own accounting, not a kernel page count.
+  - Every number is read from the tier's own accounting and nothing about a
+    tier's behaviour or budget changes. A test compares each tier with its
+    own object and checks that the tiers inside the maximum add up to the
+    aggregate the memory guard uses. A new tier is one line in
+    `namidb_storage::cache_tiers::TIERS`.
+  - Not covered, because they keep no byte accounting: the per-namespace
+    property-index and unique-key maps and the statement cache.
+
 ### Changed
 
 - **Concurrent reads share fewer cache lines.** At 16 connections a
@@ -1594,6 +1633,23 @@ under **Known differences**.
   other write-path row generator (`UNWIND`, `FOREACH`, the write cross
   product, `SET`, `REMOVE` and `DELETE` over a large match) was checked to
   stop at the deadline and under the budget, and each has a test.
+
+- **`/v0/version` named a build constant as if it were the namespace's
+  storage format.** Its `storage_format` field was always 2 (the format this
+  build stamps a namespace that uses no feature format), so a namespace
+  already stamped 4 by its first node SST with key columns still read as 2.
+  The response now carries the namespace's own stamp as
+  `namespace_storage_format` (`version`, `min_reader_version`,
+  `min_writer_version` and `written_by` from its latest published manifest;
+  omitted on the multi-tenant server). It also carries
+  `build_newest_storage_format` (4, the newest format this build reads and
+  writes), `build_writes_storage_format` (the format a node SST written now
+  raises a namespace to: 4 with `NAMIDB_NODE_KEY_COLUMNS` on, 2 with it off)
+  and `build_base_storage_format` (2). `storage_format` and
+  `newest_storage_format` keep their values for older clients and are
+  deprecated. `/v0/health` carries the namespace's stamp as
+  `namespace_storage_format` too, on the single-tenant and the multi-tenant
+  server.
 
 ### Known differences
 
