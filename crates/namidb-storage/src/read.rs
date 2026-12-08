@@ -167,6 +167,62 @@ const SNAPSHOT_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 /// so a capped scan of a dense label is not mistaken for a LIMIT.
 const BOUNDED_LIMIT: usize = 4096;
 
+/// A projected scan of a label whose postings are at most this fraction of
+/// the rows of its node SSTs reads the label's rows by id instead of a
+/// structural pass over every row (see
+/// [`Snapshot::try_scan_small_label_projected`]).
+const LABEL_SCAN_SHARE_DIVISOR: u64 = 16;
+
+/// A label visit ([`Snapshot::visit_label_with_projection`]) takes the
+/// posting route only for a label of at most this many ids.
+const LABEL_VISIT_POSTINGS_MAX: u64 = 16 * 1024;
+
+/// Labels of at most this many ids take the posting route even when the
+/// projected point reads would read whole records.
+const LABEL_SCAN_WHOLE_READ_MAX: u64 = 4096;
+
+/// Environment switch of the posting route for small-label projected scans;
+/// `0` / `off` / `false` / `no` keeps the structural pass.
+pub const LABEL_SCAN_POSTINGS_ENV: &str = "NAMIDB_LABEL_SCAN_POSTINGS";
+
+static LABEL_SCAN_POSTINGS_SERVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LABEL_SCAN_POSTINGS_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Whether small-label projected scans may read the label's rows by id.
+pub fn label_scan_postings_enabled() -> bool {
+    match LABEL_SCAN_POSTINGS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| match std::env::var(LABEL_SCAN_POSTINGS_ENV) {
+        Err(_) => true,
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+    })
+}
+
+/// Force the small-label posting route on or off in tests (`None` restores
+/// the environment).
+pub fn set_label_scan_postings_for_tests(enabled: Option<bool>) {
+    let value = match enabled {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    LABEL_SCAN_POSTINGS_OVERRIDE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Projected label scans answered by the posting route since process start.
+pub fn label_scan_postings_served() -> u64 {
+    LABEL_SCAN_POSTINGS_SERVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One `(edge type, direction)` entry of [`Snapshot::adjacency_memo`].
 struct AdjacencyMemo {
     edge_type: String,
@@ -7553,6 +7609,29 @@ impl<'mt> Snapshot<'mt> {
             return Ok(());
         };
 
+        // A small label's rows by id instead of a structural pass over every
+        // SST; the same rows in the same (id) order. The projected point reads
+        // count them as retained for the query, which a visitor does not
+        // need, so only a label of a bounded size takes this route here.
+        if let Some(views) = self
+            .try_scan_small_label_projected(
+                &descriptors,
+                label,
+                &[],
+                projection,
+                Some(LABEL_VISIT_POSTINGS_MAX),
+            )
+            .await
+            .map_err(E::from)?
+        {
+            for (n, view) in views.into_iter().enumerate() {
+                if n % VISIT_YIELD_ROWS == VISIT_YIELD_ROWS - 1 {
+                    crate::cancel::yield_if_slice_spent().await;
+                }
+                visitor(view)?;
+            }
+            return Ok(());
+        }
         let dict = &self.manifest.manifest.label_dict;
         let requested_projection: BTreeSet<&str> = projection.iter().map(String::as_str).collect();
         let idxs: Vec<usize> = descriptors
@@ -8471,6 +8550,152 @@ impl<'mt> Snapshot<'mt> {
         Ok(Some(out))
     }
 
+    /// Projected scan of a small label in the disjoint layout, through its
+    /// label postings instead of a structural pass over every node SST (3.7).
+    ///
+    /// [`Self::try_scan_disjoint_label_sidecars`] leaves projected scans to
+    /// that pass whenever property pages exist, so a 100-node label paid for
+    /// reading the structural columns of every row of the SST. Here, when
+    /// the label's postings are at most `1 / LABEL_SCAN_SHARE_DIVISOR` of the
+    /// rows of the SSTs that hold it, its ids come from the postings (the
+    /// in-memory array when resident, else the sidecar pages) and are read
+    /// through [`Self::try_batch_lookup_nodes_projected`] with the projection
+    /// plus the predicate columns. Predicates are evaluated on those views
+    /// and rows are trimmed to the projection, in id order, as the pass
+    /// returns them. With disjoint SSTs and no node memtable every posting is
+    /// the id's only live version; a posting whose view is missing or lacks
+    /// the label is not, and the whole scan goes back to the pass, as does
+    /// any posting set that cannot prove completeness. When the projected
+    /// route would read whole records instead, only a label of at most
+    /// [`LABEL_SCAN_WHOLE_READ_MAX`] ids stays here.
+    /// `NAMIDB_LABEL_SCAN_POSTINGS=0` turns the route off.
+    async fn try_scan_small_label_projected(
+        &self,
+        descriptors: &[usize],
+        label: &str,
+        predicates: &[ScanPredicate],
+        projection: &[String],
+        max_postings: Option<u64>,
+    ) -> Result<Option<Vec<NodeView>>> {
+        if !label_scan_postings_enabled() {
+            return Ok(None);
+        }
+        let manifest = &self.manifest.manifest;
+        let Some(label_id) = manifest.label_dict.id(label) else {
+            return Ok(None);
+        };
+        let mut chosen = Vec::new();
+        let mut postings = 0_u64;
+        let mut rows = 0_u64;
+        for &idx in descriptors {
+            if !node_sst_can_contain_label(manifest, idx, label) {
+                continue;
+            }
+            let desc = &manifest.ssts[idx];
+            let Some(count) = desc.label_index.as_ref().and_then(|index| {
+                index
+                    .per_label_counts
+                    .iter()
+                    .find(|(candidate, _)| *candidate == label_id.get())
+                    .map(|(_, count)| *count)
+            }) else {
+                return Ok(None);
+            };
+            postings = postings.saturating_add(count);
+            rows = rows.saturating_add(desc.row_count);
+            chosen.push(idx);
+        }
+        if postings.saturating_mul(LABEL_SCAN_SHARE_DIVISOR) > rows
+            || max_postings.is_some_and(|max| postings > max)
+        {
+            return Ok(None);
+        }
+        let keep: BTreeSet<String> = projection
+            .iter()
+            .cloned()
+            .chain(
+                predicates
+                    .iter()
+                    .map(|predicate| predicate.column().to_string()),
+            )
+            .collect();
+        let requested: BTreeSet<&str> = projection.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for idx in chosen {
+            let Some(ids) = self.label_posting_ids(idx, label_id).await? else {
+                return Ok(None);
+            };
+            crate::cancel::check()?;
+            let views = match self.try_batch_lookup_nodes_projected(&ids, &keep).await? {
+                Some(views) => views,
+                None if postings <= LABEL_SCAN_WHOLE_READ_MAX => {
+                    self.batch_lookup_nodes_projected(&ids, &keep).await?
+                }
+                None => return Ok(None),
+            };
+            if views.len() != ids.len() {
+                return Ok(None);
+            }
+            if let Some(cache) = &self.cache {
+                cache.record_label_selected_node_rows(views.len());
+            }
+            for view in views {
+                let Some(mut view) = view else {
+                    return Ok(None);
+                };
+                if !view.labels.contains(label) {
+                    return Ok(None);
+                }
+                if !node_view_matches_predicates(&view, predicates) {
+                    continue;
+                }
+                view.properties
+                    .retain(|property, _| requested.contains(property.as_str()));
+                out.push(view);
+            }
+        }
+        LABEL_SCAN_POSTINGS_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(out))
+    }
+
+    /// Every id node SST `idx` lists under `label_id`, in id order: from the
+    /// in-memory array ([`crate::label_members`]) when it is resident or
+    /// small enough to load now, else from the sidecar pages. `None` when
+    /// the sidecar cannot prove completeness.
+    async fn label_posting_ids(
+        &self,
+        idx: usize,
+        label_id: LabelId,
+    ) -> Result<Option<Vec<NodeId>>> {
+        let desc = &self.manifest.manifest.ssts[idx];
+        if let Some(source) = self.label_membership_source(desc).await? {
+            if let Some(members) = self
+                .label_members_for(desc, &source, label_id.get())
+                .await?
+            {
+                return Ok(Some(
+                    members
+                        .ids_after(None)
+                        .map(|id| NodeId::from_uuid(Uuid::from_bytes(id)))
+                        .collect(),
+                ));
+            }
+        }
+        let Some(mut cursor) = self.label_posting_cursor(idx, label_id, None).await? else {
+            return Ok(None);
+        };
+        let mut ids = Vec::new();
+        loop {
+            let Some(page) = self.next_label_postings(&mut cursor, 4096).await? else {
+                return Ok(None);
+            };
+            if page.is_empty() {
+                return Ok(Some(ids));
+            }
+            ids.extend(page);
+        }
+    }
+
     /// Overlap-tolerant twin of [`Self::try_scan_disjoint_label_sidecars`],
     /// used when node SSTs overlap or the memtable holds nodes.
     ///
@@ -8914,6 +9139,30 @@ impl<'mt> Snapshot<'mt> {
                     cache.record_limited_node_scan_fast_path();
                 }
                 return Ok(rows);
+            }
+            // A small label's rows by id: the whole label is a few rows, in
+            // the id order the limited scan returns, so `after` and `limit`
+            // cut the same rows from it.
+            if let Some(projection) = projection {
+                if let Some(mut rows) = self
+                    .try_scan_small_label_projected(
+                        &descriptors,
+                        label,
+                        predicates,
+                        projection,
+                        None,
+                    )
+                    .await?
+                {
+                    if let Some(after) = after {
+                        rows.retain(|row| row.id > after);
+                    }
+                    rows.truncate(limit);
+                    if let Some(cache) = &self.cache {
+                        cache.record_limited_node_scan_fast_path();
+                    }
+                    return Ok(rows);
+                }
             }
         }
 
@@ -9689,15 +9938,28 @@ impl<'mt> Snapshot<'mt> {
 
         if let Some(label) = label {
             let rows = if let Some(descriptors) = self.disjoint_node_descriptors() {
-                self.try_scan_disjoint_label_sidecars(
-                    &descriptors,
-                    label,
-                    predicates,
-                    projection,
-                    None,
-                    None,
-                )
-                .await?
+                let mut rows = self
+                    .try_scan_disjoint_label_sidecars(
+                        &descriptors,
+                        label,
+                        predicates,
+                        projection,
+                        None,
+                        None,
+                    )
+                    .await?;
+                if let (None, Some(projection)) = (&rows, projection) {
+                    rows = self
+                        .try_scan_small_label_projected(
+                            &descriptors,
+                            label,
+                            predicates,
+                            projection,
+                            None,
+                        )
+                        .await?;
+                }
+                rows
             } else {
                 let mut rows = self
                     .try_scan_overlapping_label_sidecars(label, predicates, projection, None, None)

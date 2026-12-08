@@ -1,11 +1,13 @@
-//! In-memory label membership (3.7) against the paged sidecar path and the
-//! whole node read.
+//! In-memory label membership and small-label projected scans (3.7)
+//! against the paged sidecar path and the whole node read.
 //!
 //! On random graphs spread over several SSTs (relabels, rewrites and
 //! tombstones across flushes, a compaction in some seeds, unflushed writes in
 //! the memtable), label-membership and existence proofs answered from the
 //! in-memory label arrays must equal the proofs read from the sidecar pages,
-//! and both must agree with the labels of the whole node read.
+//! and both must agree with the labels of the whole node read. Projected
+//! label scans through the label's postings must return exactly the rows of
+//! the structural pass.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,7 +20,10 @@ use namidb_core::{NamespaceId, NodeId, Schema, Value};
 use namidb_storage::label_members::{
     clear_label_members, label_member_stats, label_members_cache_bytes, set_label_members_for_tests,
 };
-use namidb_storage::read::Snapshot;
+use namidb_storage::read::{
+    label_scan_postings_served, set_label_scan_postings_for_tests, NodeView, Snapshot,
+};
+use namidb_storage::sst::{ScanPredicate, StatScalar};
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
 
 struct Rng(u64);
@@ -36,7 +41,7 @@ impl Rng {
     }
 }
 
-/// `Rare` stays a small share of the rows.
+/// `Rare` stays a small share of the rows so the posting scan route runs.
 const LABELS: [&str; 5] = ["Message", "Post", "Comment", "Person", "Rare"];
 
 fn nid(i: u64) -> NodeId {
@@ -87,6 +92,17 @@ fn label_sets(rng: &mut Rng) -> Vec<Vec<String>> {
     out
 }
 
+fn summary(rows: &[NodeView]) -> Vec<String> {
+    rows.iter()
+        .map(|view| {
+            format!(
+                "{:?} {:?} {} {} {:?}",
+                view.id, view.labels, view.lsn, view.schema_version, view.properties
+            )
+        })
+        .collect()
+}
+
 /// Every proof the snapshot can give for random id batches, in one string
 /// per call, plus the whole read's answer to check against.
 async fn proofs(snap: &Snapshot<'_>, rng: &mut Rng, nodes: u64) -> Vec<String> {
@@ -121,26 +137,86 @@ async fn proofs(snap: &Snapshot<'_>, rng: &mut Rng, nodes: u64) -> Vec<String> {
     out
 }
 
-async fn everything(snap: &Snapshot<'_>, seed: u64, nodes: u64) -> Vec<String> {
-    let mut rng = Rng(seed);
-    proofs(snap, &mut rng, nodes).await
+async fn scans(snap: &Snapshot<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let projections: [&[&str]; 3] = [&["name"], &["id", "score"], &[]];
+    for label in ["Rare", "Person", "Nowhere"] {
+        for projection in projections {
+            let projection: Vec<String> = projection.iter().map(|p| p.to_string()).collect();
+            let predicate_sets = [
+                vec![],
+                vec![ScanPredicate::Eq {
+                    column: "name".to_string(),
+                    value: StatScalar::Utf8("n3".to_string()),
+                }],
+                vec![ScanPredicate::Gt {
+                    column: "score".to_string(),
+                    value: StatScalar::Int64(40),
+                }],
+            ];
+            for predicates in predicate_sets {
+                let rows = snap
+                    .scan_label_with_predicates_and_projection(
+                        label,
+                        &predicates,
+                        Some(&projection),
+                    )
+                    .await
+                    .unwrap();
+                out.push(format!(
+                    "scan {label} {projection:?} {predicates:?} {:?}",
+                    summary(&rows)
+                ));
+                let after = rows.get(1).map(|row| row.id);
+                for (limit, after) in [(1, None), (3, None), (2, after)] {
+                    let limited = snap
+                        .scan_nodes_with_optional_label_limited(
+                            Some(label),
+                            &predicates,
+                            Some(&projection),
+                            limit,
+                            after,
+                        )
+                        .await
+                        .unwrap();
+                    out.push(format!(
+                        "limited {label} {limit} {after:?} {projection:?} {predicates:?} {:?}",
+                        summary(&limited)
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
-/// The same answers with the label arrays on (loading, then resident) and
-/// off.
+async fn everything(snap: &Snapshot<'_>, seed: u64, nodes: u64) -> Vec<String> {
+    let mut rng = Rng(seed);
+    let mut out = proofs(snap, &mut rng, nodes).await;
+    out.extend(scans(snap).await);
+    out
+}
+
+/// The same answers with every route on, with the label arrays off, and
+/// with the posting scan off.
 async fn compare_routes(snap: &Snapshot<'_>, seed: u64, nodes: u64) {
     set_label_members_for_tests(Some(true));
+    set_label_scan_postings_for_tests(Some(true));
     // Twice: the first call loads the arrays, the second answers from them.
     let first = everything(snap, seed, nodes).await;
     let resident = everything(snap, seed, nodes).await;
     set_label_members_for_tests(Some(false));
     let paged = everything(snap, seed, nodes).await;
+    set_label_scan_postings_for_tests(Some(false));
+    let structural = everything(snap, seed, nodes).await;
     set_label_members_for_tests(Some(true));
-    let reloaded = everything(snap, seed, nodes).await;
+    let memory_no_scan = everything(snap, seed, nodes).await;
+    set_label_scan_postings_for_tests(Some(true));
     for (name, other) in [
         ("resident", &resident),
         ("paged", &paged),
-        ("reloaded", &reloaded),
+        ("structural", &structural),
+        ("members without the scan route", &memory_no_scan),
     ] {
         assert_eq!(first.len(), other.len());
         for (a, b) in first.iter().zip(other.iter()) {
@@ -150,8 +226,9 @@ async fn compare_routes(snap: &Snapshot<'_>, seed: u64, nodes: u64) {
 }
 
 #[tokio::test]
-async fn label_arrays_match_the_paged_and_whole_reads_on_random_graphs() {
+async fn label_routes_match_the_paged_and_whole_reads_on_random_graphs() {
     let hits_before = label_member_stats().hits;
+    let served_before = label_scan_postings_served();
     for seed in 1..=10u64 {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -216,11 +293,16 @@ async fn label_arrays_match_the_paged_and_whole_reads_on_random_graphs() {
         label_member_stats().hits > hits_before,
         "no proof was answered from memory"
     );
+    assert!(
+        label_scan_postings_served() > served_before,
+        "the posting scan route never ran"
+    );
     assert!(label_members_cache_bytes() > 0);
     // The memory guard's reclaim releases the arrays with the other caches.
     namidb_storage::clear_shared_caches();
     assert_eq!(label_members_cache_bytes(), 0);
     set_label_members_for_tests(None);
+    set_label_scan_postings_for_tests(None);
 }
 
 /// A label above the inline-load size is loaded in the background: the
