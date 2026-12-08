@@ -2753,7 +2753,7 @@ fn row_to_py_dict<'py>(
         }
     } else {
         for (k, v) in &row.bindings {
-            d.set_item(k, runtime_value_to_py(py, v)?)?;
+            d.set_item(k.as_str(), runtime_value_to_py(py, v)?)?;
         }
     }
     Ok(d)

@@ -1030,6 +1030,35 @@ format 2). See **Upgrade and rollback**.
   less; the other reads are unchanged, and 16 connections running the
   whole read set on the larger graph completed about 10% more statements
   per second. `NAMIDB_METER_CARRY=0` estimates every row again as before.
+- **Rows are cheaper to copy and to account for.** A row's variables were a
+  map from name to value: each copy of a row (every row an expansion
+  produces is one) allocated the map's tree nodes and a copy of every
+  variable name. They are now a small vector sorted by name, and names are
+  shared (interned for the life of the process, up to 4 MiB of names, then
+  reference-counted). Iteration order, equality and debug output are those
+  of the map, so results and `DISTINCT` order are unchanged. The
+  working-memory accounting also walked every row, and every property of
+  every node in it, at each operator boundary. A node value now remembers
+  its estimate once computed (a copy starts without one; the few places that
+  change a node in place drop it), and a row keeps the estimate of its
+  variables current as variables are added and removed (a copy of a row is
+  charged what it owns, without spare capacity). The estimates still model
+  the map, so every budget sees the same numbers as before, plus 8 bytes per
+  row slot of a row vector and per node value (a row is 32 bytes instead of
+  24, a node value carries its estimate); debug builds
+  check every remembered size against a fresh walk. Answers are unchanged
+  (byte-identical on the social-network read set at two sizes, and against
+  the previous build and another graph database on 2,000 generated queries
+  with writes). On that read set, with the server on four cores, the share
+  of friend recommendations' time spent in the accounting fell from about
+  24% to about 3%. On the larger graph with one connection, the tags that
+  co-occur on friends' posts take 34% less time, new topics among friends'
+  posts 21% less, friend recommendations 20% less and the experts among
+  friends 14% less, and 16 connections completed about 38% more statements
+  per second; on the smaller graph the multi-hop reads take 4 to 17% less
+  time and 16 connections are unchanged. The row
+  representation has no switch; `NAMIDB_ROW_HEAP_MEMO=0` sizes every row
+  and node from scratch at every boundary, as before.
 - **The first row of each group in a sort order is kept without the sort.**
   `WITH ... ORDER BY k WITH g, head(collect(x))` (the latest or earliest `x`
   of each group) sorted every input row and built a list of every `x` per
@@ -1459,6 +1488,7 @@ under **Known differences**.
   | `NAMIDB_EDGE_EXISTS_CSR` | on | Relationship existence probes answered from the resident adjacency; `0` reads the edge point index. |
   | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
   | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
+  | `NAMIDB_ROW_HEAP_MEMO` | on | Rows and node values remember their memory estimate; `0` sizes them from scratch at every operator boundary. |
   | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
   | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` or `IS NULL` walks the adjacency; `0` reads it whole. |
   | `NAMIDB_SHORTEST_TOPOLOGY` | on | Shortest-path searches read partner ids and then only the returned relationships whole; `0` reads properties during the search. |

@@ -2472,7 +2472,7 @@ async fn foreach_iterations(
             .bindings
             .keys()
             .filter(|name| rendered.contains(&format!("{name:?}")))
-            .cloned()
+            .map(|name| name.to_string())
             .collect();
         if keys.len() < row.bindings.len() {
             namidb_storage::row_route::record_row(
@@ -2481,7 +2481,7 @@ async fn foreach_iterations(
         }
         keys
     } else {
-        row.bindings.keys().cloned().collect()
+        row.bindings.keys().map(|name| name.to_string()).collect()
     };
     let mut carry = if carried_keys.len() == row.bindings.len() {
         row.clone()

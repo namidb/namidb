@@ -58,7 +58,7 @@ async fn a_hoisted_endpoint_is_not_a_visible_column() {
     )
     .await;
     assert_eq!(out.len(), 1);
-    let mut columns: Vec<&str> = out[0].bindings.keys().map(String::as_str).collect();
+    let mut columns: Vec<&str> = out[0].bindings.keys().map(|k| k.as_str()).collect();
     columns.sort_unstable();
     assert_eq!(columns, vec!["r", "x"]);
     let v = value(
@@ -119,7 +119,7 @@ async fn hoisted_endpoint_values_are_shared() {
     assert!(old_plan.matches("NodeById").count() >= 4, "{old_plan}");
     assert_eq!(new_plan.matches("NodeById").count(), 2, "{new_plan}");
     let star = rows(&writer, cases[1]).await;
-    let mut columns: Vec<&str> = star[0].bindings.keys().map(String::as_str).collect();
+    let mut columns: Vec<&str> = star[0].bindings.keys().map(|k| k.as_str()).collect();
     columns.sort_unstable();
     assert_eq!(columns, vec!["r", "x"]);
     // The comprehension's counts: 1->2 is the start of 1->2->3, 2->3 of

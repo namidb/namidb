@@ -17650,10 +17650,10 @@ fn project_row_owned(
             for ((item, how), slot) in items.iter().zip(moves).zip(values.iter_mut()) {
                 let taken = match how {
                     ProjectMove::Evaluate => continue,
-                    ProjectMove::Binding(name) => row.bindings.remove(*name),
+                    ProjectMove::Binding(name) => row.bindings.remove(name),
                     ProjectMove::Property(name, key) => row
                         .bindings
-                        .remove(*name)
+                        .remove(name)
                         .map(|target| crate::exec::expr::property_take(target, key)),
                 };
                 *slot = Some(match taken {

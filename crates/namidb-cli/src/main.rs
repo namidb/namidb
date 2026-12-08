@@ -960,7 +960,7 @@ fn print_rows(plan: Option<&namidb_query::LogicalPlan>, rows: &[namidb_query::Ro
     }
     let ordered: Vec<String> = match plan {
         Some(plan) => namidb_query::result_columns(plan, rows),
-        None => rows[0].bindings.keys().cloned().collect(),
+        None => rows[0].bindings.keys().map(|k| k.to_string()).collect(),
     };
     let columns: Vec<&String> = ordered.iter().collect();
     println!(

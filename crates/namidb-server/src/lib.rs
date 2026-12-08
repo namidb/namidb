@@ -9292,7 +9292,7 @@ fn row_values(rows: &[namidb_query::Row]) -> Vec<serde_json::Map<String, serde_j
         .map(|r| {
             r.bindings
                 .iter()
-                .map(|(k, v)| (k.clone(), runtime_to_json(v)))
+                .map(|(k, v)| (k.to_string(), runtime_to_json(v)))
                 .collect::<serde_json::Map<_, _>>()
         })
         .collect()

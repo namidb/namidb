@@ -1567,7 +1567,7 @@ fn tool_specs() -> Vec<Value> {
 fn row_to_json(row: &Row) -> Value {
     let mut obj = serde_json::Map::new();
     for (k, v) in &row.bindings {
-        obj.insert(k.clone(), rv_to_json(v));
+        obj.insert(k.to_string(), rv_to_json(v));
     }
     Value::Object(obj)
 }
