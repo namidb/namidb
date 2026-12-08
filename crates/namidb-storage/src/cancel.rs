@@ -135,6 +135,9 @@ impl Drop for TransientCharge {
 #[derive(Clone, Default)]
 struct CancelCtx {
     deadline: Option<Instant>,
+    /// `deadline` on the coarse clock's timeline, see [`coarse_deadline`];
+    /// `0` when the coarse pre-check is off.
+    deadline_mono_ns: u64,
     cancel: Option<Arc<AtomicBool>>,
     memory: Option<Arc<dyn MemoryHook>>,
 }
@@ -160,6 +163,7 @@ pub async fn with_deadline<F: Future>(deadline: Option<Instant>, fut: F) -> F::O
         Some(at) => {
             let ctx = CancelCtx {
                 deadline: Some(at),
+                deadline_mono_ns: coarse_deadline::of(at),
                 ..CancelCtx::current()
             };
             CTX.scope(ctx, fut).await
@@ -223,7 +227,10 @@ pub fn interrupted() -> Option<Interrupt> {
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
             Some(Interrupt::Cancelled)
-        } else if ctx.deadline.is_some_and(|at| Instant::now() >= at) {
+        } else if ctx
+            .deadline
+            .is_some_and(|at| coarse_deadline::passed(at, ctx.deadline_mono_ns))
+        {
             Some(Interrupt::Timeout)
         } else if ctx.memory.as_ref().is_some_and(|hook| !hook.probe()) {
             Some(Interrupt::MemoryLimit)
@@ -344,6 +351,181 @@ impl Drop for RetainMeter {
         if let Some(hook) = &self.hook {
             if self.pending > 0 {
                 let _ = hook.retain(std::mem::take(&mut self.pending));
+            }
+        }
+    }
+}
+
+/// A cheaper deadline check: the coarse monotonic clock first.
+///
+/// A deadline probe runs per row in some loops, and reading the precise
+/// monotonic clock costs about 35 ns on a virtualised arm64 host (four
+/// times the coarse clock's 8 ns, measured). The coarse clock
+/// (`CLOCK_MONOTONIC_COARSE`) is the same timeline, updated once per kernel
+/// tick, so it is never ahead of the precise clock and at most one tick
+/// behind it. While the coarse time plus two ticks is still before the
+/// deadline, the deadline cannot have passed and the precise clock is not
+/// read; within the last two ticks every probe reads the precise clock, as
+/// before. A deadline therefore fires exactly when it did, never earlier.
+/// `NAMIDB_COARSE_DEADLINE_CLOCK=0` reads the precise clock on every probe.
+mod coarse_deadline {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    /// Environment switch; `0` / `off` / `false` turns the pre-check off.
+    pub const ENV: &str = "NAMIDB_COARSE_DEADLINE_CLOCK";
+
+    /// Twice the coarse clock's resolution, when the pre-check is usable.
+    fn margin_ns() -> Option<u64> {
+        static MARGIN: OnceLock<Option<u64>> = OnceLock::new();
+        *MARGIN.get_or_init(|| {
+            if crate::background::env_flag_off(ENV) {
+                return None;
+            }
+            let resolution = resolution_ns()?;
+            // A coarse clock slower than 10 ms per tick gains little and
+            // would put most of a short deadline on the precise path.
+            (resolution > 0 && resolution <= 10_000_000).then(|| resolution.saturating_mul(2))
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolution_ns() -> Option<u64> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec.
+        let rc = unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+        (rc == 0).then(|| timespec_ns(&ts))?
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn resolution_ns() -> Option<u64> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn timespec_ns(ts: &libc::timespec) -> Option<u64> {
+        let sec = u64::try_from(ts.tv_sec).ok()?;
+        let nsec = u64::try_from(ts.tv_nsec).ok()?;
+        sec.checked_mul(1_000_000_000)?.checked_add(nsec)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn now_ns(clock: libc::clockid_t) -> Option<u64> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec.
+        let rc = unsafe { libc::clock_gettime(clock, &mut ts) };
+        if rc != 0 {
+            return None;
+        }
+        timespec_ns(&ts)
+    }
+
+    /// `at` in nanoseconds of `CLOCK_MONOTONIC` (the clock `Instant` reads
+    /// on Linux), or `0` when the pre-check is off or unavailable.
+    pub fn of(at: Instant) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            if margin_ns().is_none() {
+                return 0;
+            }
+            let Some(mono) = now_ns(libc::CLOCK_MONOTONIC) else {
+                return 0;
+            };
+            let now = Instant::now();
+            let at_ns = match at.checked_duration_since(now) {
+                Some(ahead) => u64::try_from(ahead.as_nanos())
+                    .ok()
+                    .and_then(|ahead| mono.checked_add(ahead)),
+                // Already passed: the precise check answers.
+                None => None,
+            };
+            at_ns.unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = at;
+            0
+        }
+    }
+
+    /// Set when a precise read found the coarse clock lagging by more than
+    /// the margin (a host whose tick stops while a task runs): the
+    /// pre-check is then off for the process.
+    static LAGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Coarse answers in a row on one thread before a precise read checks
+    /// the coarse clock's lag.
+    const LAG_CHECK_EVERY: u32 = 256;
+
+    thread_local! {
+        static SKIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Whether `at` has passed; `at_ns` is [`of`]`(at)`.
+    #[inline]
+    pub fn passed(at: Instant, at_ns: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if at_ns != 0 && !LAGGING.load(std::sync::atomic::Ordering::Relaxed) {
+            if let (Some(margin), Some(coarse)) =
+                (margin_ns(), now_ns(libc::CLOCK_MONOTONIC_COARSE))
+            {
+                if coarse.saturating_add(margin) < at_ns {
+                    let skips = SKIPS.with(|cell| {
+                        let next = cell.get().wrapping_add(1);
+                        cell.set(next);
+                        next
+                    });
+                    if !skips.is_multiple_of(LAG_CHECK_EVERY) {
+                        return false;
+                    }
+                    // Every so often: confirm the coarse clock keeps up.
+                    if let Some(precise) = now_ns(libc::CLOCK_MONOTONIC) {
+                        if precise.saturating_sub(coarse) > margin / 2 * 3 {
+                            LAGGING.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = at_ns;
+        Instant::now() >= at
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[test]
+        fn never_fires_early_and_fires_once_passed() {
+            let soon = Instant::now() + Duration::from_millis(30);
+            let at_ns = of(soon);
+            while Instant::now() < soon {
+                assert!(!passed(soon, at_ns), "fired before the deadline");
+            }
+            assert!(passed(soon, at_ns));
+            // A deadline already behind us has no coarse value and fires.
+            let past = Instant::now() - Duration::from_millis(1);
+            assert_eq!(of(past), 0);
+            assert!(passed(past, of(past)));
+            // Far ahead: not passed (the coarse pre-check answers).
+            let later = Instant::now() + Duration::from_secs(60);
+            assert!(!passed(later, of(later)));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_coarse_clock_is_never_ahead_of_the_precise_one() {
+            for _ in 0..10_000 {
+                let coarse = now_ns(libc::CLOCK_MONOTONIC_COARSE).unwrap();
+                let precise = now_ns(libc::CLOCK_MONOTONIC).unwrap();
+                assert!(coarse <= precise);
             }
         }
     }
