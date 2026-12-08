@@ -1523,6 +1523,19 @@ impl<'a> Snapshot<'a> {
                             .map(|(_, column)| column.as_ref())
                     })
                     .collect();
+                // Each key column's cells first, in one tight loop per
+                // column: the reads are independent, so their cache misses
+                // overlap instead of waiting one by one inside the filter.
+                let gathered: Vec<Option<Vec<KeyCell<'_>>>> = slot_columns
+                    .iter()
+                    .map(|column| {
+                        column.map(|column| {
+                            rows.iter()
+                                .map(|(row, _)| column.get(*row as u64))
+                                .collect()
+                        })
+                    })
+                    .collect();
                 let ranges = key_column_ranges_enabled();
                 // Per slot and block window, whether its range may pass
                 // (judged once per chunk: rows arrive in any order).
@@ -1540,9 +1553,9 @@ impl<'a> Snapshot<'a> {
                     // refused without evaluating the filter.
                     let mut refused = false;
                     for (slot, column) in slot_columns.iter().enumerate() {
-                        let cell = match column {
-                            Some(column) => {
-                                let cell = column.get(ordinal);
+                        let cell = match (column, &gathered[slot]) {
+                            (Some(column), Some(cells)) => {
+                                let cell = cells[position];
                                 let ranged = match cell {
                                     KeyCell::Bool(_)
                                     | KeyCell::I64(_)
@@ -1573,7 +1586,7 @@ impl<'a> Snapshot<'a> {
                                 }
                                 FilterCell::Key(cell)
                             }
-                            None => FilterCell::Value(values[position * width + slot].as_ref()),
+                            _ => FilterCell::Value(values[position * width + slot].as_ref()),
                         };
                         cells.push(cell);
                     }
