@@ -53,6 +53,8 @@ mod rv_commit_tests;
 #[cfg(test)]
 mod s1_outcome_tests; // 3.6 S1
 pub mod shared;
+#[doc(hidden)]
+pub mod short_reads;
 mod single_tenant_warm;
 pub mod statement_cache;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
@@ -3102,6 +3104,10 @@ pub struct ReadAdmission {
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
     /// Counts this read in [`namidb_storage::load`] while it executes.
     _load: namidb_storage::load::AdmittedRead,
+    /// A short-read-lane candidate's learning ticket: records how long the
+    /// read held its slot when the admission is dropped. Declared after the
+    /// permits so it is dropped after them; it only measures.
+    _short: Option<short_reads::Ticket>,
 }
 
 /// Admit one read: bounded wait on the namespace's own gate (when one is
@@ -3159,7 +3165,22 @@ pub async fn acquire_read_admission_with_memory(
     memory: Option<&Arc<memory::MemoryGovernor>>,
     deadline: tokio::time::Instant,
 ) -> Result<ReadAdmission, AdmissionRefused> {
-    let admission = acquire_read_slots(plan, namespace_gate, deadline)
+    acquire_read_admission_for_statement(plan, None, namespace_gate, memory, deadline).await
+}
+
+/// [`acquire_read_admission_with_memory`] for a statement whose text is
+/// known: `statement_key` ([`short_reads::statement_key`]) lets an anchored
+/// read that has run short recently take the short-read lane
+/// ([`short_reads`]) while every read slot is taken.
+#[doc(hidden)]
+pub async fn acquire_read_admission_for_statement(
+    plan: &namidb_query::LogicalPlan,
+    statement_key: Option<u64>,
+    namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
+    memory: Option<&Arc<memory::MemoryGovernor>>,
+    deadline: tokio::time::Instant,
+) -> Result<ReadAdmission, AdmissionRefused> {
+    let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline)
         .await
         .map_err(AdmissionRefused::Queue)?;
     if let Some(memory) = memory {
@@ -3173,6 +3194,7 @@ pub async fn acquire_read_admission_with_memory(
 
 async fn acquire_read_slots(
     plan: &namidb_query::LogicalPlan,
+    statement_key: Option<u64>,
     namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
     deadline: tokio::time::Instant,
 ) -> Result<ReadAdmission, &'static str> {
@@ -3184,8 +3206,11 @@ async fn acquire_read_slots(
             _admission: None,
             _scan: None,
             _load: namidb_storage::load::AdmittedRead::enter(),
+            _short: None,
         });
     }
+    let mut short = short_reads::Ticket::for_plan(plan, statement_key);
+    let mut on_short_lane = false;
     // A read counts as queued (`namidb_storage::load`) only while it
     // actually waits: a gate with a free permit hands it over at once.
     let namespace = match namespace_gate {
@@ -3233,23 +3258,57 @@ async fn acquire_read_slots(
                         }
                     }
                 },
-                None => {
-                    let _queued = namidb_storage::load::QueuedRead::enter();
-                    match tokio::time::timeout_at(deadline, gate.acquire()).await {
-                        Ok(permit) => Some(permit.expect("read admission gate is never closed")),
-                        Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                // Not a point read: an anchored read that has run short
+                // recently takes a slot of the short-read lane instead.
+                None => match short_reads::short_read_gate()
+                    .filter(|_| short.as_ref().is_some_and(short_reads::Ticket::eligible))
+                {
+                    Some(lane) => match lane.try_acquire() {
+                        Ok(permit) => {
+                            on_short_lane = true;
+                            Some(permit)
+                        }
+                        Err(_) => {
+                            let _queued = namidb_storage::load::QueuedRead::enter();
+                            let either = async {
+                                tokio::select! {
+                                    permit = gate.acquire() => (permit, false),
+                                    permit = lane.acquire() => (permit, true),
+                                }
+                            };
+                            match tokio::time::timeout_at(deadline, either).await {
+                                Ok((permit, lane)) => {
+                                    on_short_lane = lane;
+                                    Some(permit.expect("read admission gates are never closed"))
+                                }
+                                Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                            }
+                        }
+                    },
+                    None => {
+                        let _queued = namidb_storage::load::QueuedRead::enter();
+                        match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                            Ok(permit) => {
+                                Some(permit.expect("read admission gate is never closed"))
+                            }
+                            Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                        }
                     }
-                }
+                },
             },
         },
     };
     let scan = acquire_scan_permit(plan).await;
+    if let Some(short) = short.as_mut() {
+        short.admitted(on_short_lane);
+    }
     Ok(ReadAdmission {
         _trivial: None,
         _namespace: namespace,
         _admission: admission,
         _scan: scan,
         _load: namidb_storage::load::AdmittedRead::enter(),
+        _short: short,
     })
 }
 
@@ -6381,8 +6440,9 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(state.query_timeout));
         let admission = Arc::new(
-            match acquire_read_admission_with_memory(
+            match acquire_read_admission_for_statement(
                 &plan,
+                Some(short_reads::statement_key(&req.query)),
                 state.query_gate.as_ref(),
                 Some(&state.memory),
                 request.deadline,
@@ -8897,8 +8957,9 @@ async fn run_cypher_multi(
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(shared.query_timeout));
         let admission = Arc::new(
-            match acquire_read_admission_with_memory(
+            match acquire_read_admission_for_statement(
                 &plan,
+                Some(short_reads::statement_key(&req.query)),
                 ns_state.query_gate.as_ref(),
                 Some(&shared.memory),
                 request.deadline,

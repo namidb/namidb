@@ -1490,8 +1490,9 @@ impl ServerBackend {
             // timeout counts from the RUN's arrival.
             let request = crate::RequestAdmission::current_or_now(self.admission_window());
             let admission = tokio::select! {
-                admission = crate::acquire_read_admission_with_memory(
+                admission = crate::acquire_read_admission_for_statement(
                     &plan,
+                    Some(crate::short_reads::statement_key(cypher)),
                     self.state.query_gate.as_ref(),
                     Some(&self.state.memory),
                     request.deadline,

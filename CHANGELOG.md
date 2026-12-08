@@ -806,6 +806,25 @@ format 2). See **Upgrade and rollback**.
   used only when the read slots are full; every other read queues exactly
   as before, and answers do not change. `namidb_point_reads_on_lane_total`
   counts the reads it admitted.
+- **Short reads that are not point reads no longer queue behind long
+  reads either.** A read that starts from a lookup but has no static cost
+  bound (a variable-length walk such as `-[:REPLY_OF*0..]->`, a shortest
+  path between two looked-up nodes, an `OPTIONAL MATCH` around one node)
+  could not take the point-read lane, so at 64 connections mixing long and
+  short reads it waited about two seconds for a read slot while executing
+  in about a millisecond. The server now learns per statement text whether
+  such a read runs short: after three consecutive executions each within
+  `NAMIDB_SHORT_READ_MS` (default 50 ms, measured from admission, queue
+  time excluded) a read whose every start is a lookup by id or by an
+  indexed property (no scan, no `UNWIND`, no procedure, no write) takes a
+  slot of a separate short-read lane while every read slot is taken. One
+  execution over the budget takes the statement off the lane, and a lane
+  run still going past the budget stops further lane admissions of that
+  statement before it ends. The lane has one slot per CPU (at least four;
+  `NAMIDB_SHORT_READ_SLOTS`, `0` turns it off), so however wrong a
+  prediction is it adds at most that many reads to the read slots. Answers
+  do not change; `namidb_short_reads_on_lane_total` counts the reads it
+  admitted.
 - **Local-file stores read cached pages on the calling thread.** Every
   range-cache miss on a `file://` store went to a separate I/O thread and
   back: two thread wake-ups per read. With every CPU busy each wake-up
