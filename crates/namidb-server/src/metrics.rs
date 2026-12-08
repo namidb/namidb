@@ -4933,7 +4933,9 @@ fn render_c_write(out: &mut String) {
     let gauges: [(&str, &str, u64); 5] = [
         (
             "namidb_flush_rows_in_flight_bytes",
-            "Bytes of memtable rows that flushes in flight cover, process-wide.",
+            "Bytes of memtable rows a flush took out of the live memtable that are still held \
+             (by a flush under the writer lock, or by concurrent-write forks that started \
+             before the flush installed), process-wide.",
             namidb_storage::flush_rows_in_flight_bytes() as u64,
         ),
         (

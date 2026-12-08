@@ -66,10 +66,10 @@ fn fork_memtable_share() -> bool {
 
 /// Bytes the forks in flight plus one more may still take that resident
 /// memory does not show yet (see [`fork_memtable_share`]). The buffered rows
-/// are the live memtable plus the rows that flushes in flight cover: a flush
-/// copies them into the objects it builds, and a fork that started before
-/// the flush was installed keeps reading them after they leave the live
-/// memtable.
+/// are the live memtable plus the rows a flush took out of it that are still
+/// held ([`namidb_storage::flush_rows_in_flight_bytes`]: the frozen rows of
+/// a flush under the writer lock, and the rows an installed flush released
+/// while forks that started before still read them).
 /// `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS=0` leaves them out (the live
 /// memtable alone, as before).
 fn fork_uncharged_estimate(live_forks: usize, memtable_bytes: usize) -> usize {
@@ -788,37 +788,46 @@ mod tests {
     use super::*;
 
     /// Fork admission leaves room for the buffered rows once per fork in
-    /// flight and for the new one, and those rows include what a flush in
-    /// flight covers: a fork that started before the flush was installed
-    /// keeps reading them after they leave the live memtable, while
-    /// `memtable_bytes()` drops.
+    /// flight and for the new one, and those rows include what an installed
+    /// flush released while a fork that started before still reads them:
+    /// `memtable_bytes()` drops at the install, the fork's memory does not.
+    /// Between the flush's cut and its install the rows are still live and
+    /// are not counted twice.
     #[tokio::test]
-    async fn fork_admission_counts_the_rows_a_flush_in_flight_covers() {
+    async fn fork_admission_counts_the_rows_a_flush_released_under_a_fork() {
         assert!(fork_flush_rows(), "the default");
-        let (store, paths) = namidb_storage::parse_uri("memory://fork-admission-flush").unwrap();
-        let mut writer = namidb_storage::WriterSession::open(store, paths)
-            .await
-            .unwrap();
+        let writer_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut writer = open(writer_store, "fork-admission-flush").await;
         for i in 0..500u128 {
-            let id = namidb_core::NodeId::from_uuid(uuid::Uuid::from_u128(1_000 + i));
-            let mut record = namidb_storage::NodeWriteRecord::default();
-            record
-                .properties
-                .insert("id".into(), namidb_core::Value::I64(i as i64));
-            writer.upsert_node("P", id, &record).unwrap();
+            let id = NodeId::from_uuid(uuid::Uuid::from_u128(1_000 + i));
+            let record = NodeWriteRecord {
+                properties: BTreeMap::from([("k".into(), CoreValue::Str(format!("k{i}")))]),
+                schema_version: 1,
+                ..Default::default()
+            };
+            writer.upsert_node("Item", id, &record).unwrap();
         }
         writer.commit_batch().await.unwrap();
         let memtable = writer.memtable_bytes();
         assert!(memtable > 0);
+        let fork = writer.fork_for_concurrent_write().unwrap();
         let before = fork_uncharged_estimate(3, memtable);
         let flush = writer.begin_background_flush().await.unwrap().unwrap();
-        let during = fork_uncharged_estimate(3, memtable);
-        assert!(
-            during >= before + 4 * memtable,
-            "four forks each leave room for the flushing rows too: {before} -> {during}"
+        let built = flush.build().await.unwrap();
+        assert_eq!(
+            fork_uncharged_estimate(3, memtable),
+            before,
+            "the cut rows are still live: not counted twice"
         );
-        drop(flush);
-        assert_eq!(fork_uncharged_estimate(3, memtable), before);
+        writer.install_background_flush(built).await.unwrap();
+        assert_eq!(writer.memtable_bytes(), 0);
+        let after = fork_uncharged_estimate(3, 0);
+        assert!(
+            after >= before,
+            "four forks each leave room for the rows the fork still holds: {before} -> {after}"
+        );
+        drop(fork);
+        assert!(fork_uncharged_estimate(3, 0) <= after - 4 * memtable);
     }
 
     #[test]

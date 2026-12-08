@@ -429,6 +429,11 @@ pub struct WriterSession {
     /// nodes: it uses committed point batches plus a scalar, statement-local
     /// overlay instead of repeatedly walking all prior staged embeddings.
     staged_unique_overlay_rows_scanned: AtomicU64,
+    /// 3.7: the live memtable's version, as concurrent-write forks hold it.
+    /// A fork clones it when it starts; rows that later leave the live
+    /// memtable (a flush installs) stay resident for as long as such a fork
+    /// runs, and are counted in [`flush_rows_in_flight_bytes`] until then.
+    memtable_pin: Arc<MemtablePin>,
     /// First value type written for each DDL placeholder
     /// ([`PropertyDef::type_pending`]); the next flush commits them.
     pending_types: PendingTypes,
@@ -1515,6 +1520,7 @@ impl WriterSession {
             poisoned: false,
             flush_lineage: next_flush_lineage(),
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
+            memtable_pin: Arc::default(),
             pending_types: PendingTypes::default(),
             open_report: report,
             claim,
@@ -1568,6 +1574,25 @@ impl WriterSession {
     /// records. O(memtable_size) for the BTreeMap clone.
     fn refresh_published(&mut self) {
         self.published_memtable = Arc::new(self.memtable.snapshot_view());
+    }
+
+    /// `bytes` of rows just left the live memtable (a flush installed, or a
+    /// flush under the lock ended). Forks that started before still read
+    /// the version that holds them: count the rows in
+    /// [`flush_rows_in_flight_bytes`] until the last of those forks ends,
+    /// and give later forks a fresh version. With no fork holding it the
+    /// rows are counted nowhere: nothing in a fork can keep them.
+    fn retire_memtable_rows(&mut self, bytes: usize) {
+        if bytes == 0 || Arc::strong_count(&self.memtable_pin) == 1 {
+            return;
+        }
+        self.memtable_pin.retire(bytes);
+        self.memtable_pin = Arc::default();
+    }
+
+    /// The live memtable's version as a concurrent-write fork holds it.
+    pub(crate) fn memtable_pin(&self) -> Arc<MemtablePin> {
+        Arc::clone(&self.memtable_pin)
     }
 
     /// Seed exact total/per-label cardinalities from manifest metadata without
@@ -3409,7 +3434,11 @@ impl WriterSession {
             self.start_idle_search_generations().await?;
         }
         let frozen = self.memtable.freeze();
-        let _in_flight = FlushRowsInFlight::hold(frozen.bytes_estimate());
+        // `freeze` took the rows out of the live memtable: the flush holds
+        // them until it ends, and forks that started before may hold them
+        // after (see `retire_memtable_rows`).
+        let frozen_bytes = frozen.bytes_estimate();
+        let _in_flight = FlushRowsInFlight::hold(frozen_bytes);
         let mut restore = FrozenMemtableRestoreGuard::new(
             &mut self.memtable,
             &mut self.published_memtable,
@@ -3446,6 +3475,7 @@ impl WriterSession {
         // Release the guard's disjoint mutable field borrows before publishing
         // the newly committed manifest through the rest of the session.
         drop(restore);
+        self.retire_memtable_rows(frozen_bytes);
         self.install_current(outcome.committed.clone());
         // Drop cache side-map entries for SSTs this flush superseded, so the
         // (formerly insert-only) metadata/edge-stream/edge-reader maps do not
@@ -3546,13 +3576,10 @@ impl WriterSession {
             return Ok(None);
         }
         self.fence.assert_alive(self.current.manifest.epoch)?;
-        let frozen = self.memtable.checkpoint();
-        let in_flight = FlushRowsInFlight::hold(frozen.bytes_estimate());
         Ok(Some(BackgroundFlush {
             manifest_store: self.manifest_store.clone(),
             base: self.current.clone(),
-            frozen,
-            in_flight,
+            frozen: self.memtable.checkpoint(),
             schema,
             lineage: self.flush_lineage,
             retired_wal_seq: self
@@ -3579,7 +3606,6 @@ impl WriterSession {
             lineage,
             retired_wal_seq,
             uploaded,
-            in_flight: _in_flight,
         } = built;
         if lineage != self.flush_lineage {
             return Ok(BackgroundFlushInstall::Superseded);
@@ -3642,7 +3668,9 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         self.install_current(committed.clone());
+        let live_before = self.memtable.bytes_estimate();
         let released = self.memtable.release_flushed(&frozen);
+        self.retire_memtable_rows(live_before.saturating_sub(self.memtable.bytes_estimate()));
         self.prune_sst_cache();
         self.refresh_published();
         // Same physical-tier resets as a synchronous flush (see `flush`).
@@ -5095,9 +5123,6 @@ pub struct BackgroundFlush {
     schema: Schema,
     lineage: u64,
     retired_wal_seq: Option<u64>,
-    /// The rows this flush covers, counted in [`flush_rows_in_flight_bytes`]
-    /// until the flush is installed or dropped.
-    in_flight: FlushRowsInFlight,
 }
 
 impl BackgroundFlush {
@@ -5126,7 +5151,6 @@ impl BackgroundFlush {
             lineage: self.lineage,
             retired_wal_seq: self.retired_wal_seq,
             uploaded,
-            in_flight: self.in_flight,
         })
     }
 }
@@ -5140,23 +5164,54 @@ pub struct BuiltBackgroundFlush {
     lineage: u64,
     retired_wal_seq: Option<u64>,
     uploaded: crate::flush::UploadedFlush,
-    in_flight: FlushRowsInFlight,
 }
 
-/// Bytes of memtable rows that a flush in flight covers, in every namespace
-/// of the process (see [`flush_rows_in_flight_bytes`]).
+/// Bytes of memtable rows outside the live memtable that are still held, in
+/// every namespace of the process (see [`flush_rows_in_flight_bytes`]).
 static FLUSH_ROWS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// 3.7: the memtable rows that flushes in flight cover, process-wide, in
-/// bytes. While a flush runs, its rows are copied into the SSTs it builds,
-/// and a read that started before the flush was installed (a
-/// concurrent-write fork among them) keeps reading them after they leave the
-/// live memtable, so [`WriterSession::memtable_bytes`] alone understates what
-/// the buffered rows hold in memory. Counted from the flush cut until the
-/// flush is installed, superseded or dropped.
+/// 3.7: memtable rows that a flush took out of the live memtable and that
+/// are still held, process-wide, in bytes. [`WriterSession::memtable_bytes`]
+/// counts the live memtable only, while:
+/// - a flush under the writer lock holds the rows it froze until it ends
+///   (`freeze` empties the live memtable at once);
+/// - a concurrent-write fork reads the memtable version of the moment it
+///   started, so the rows a flush releases (when it installs, or when a
+///   flush under the lock ends) stay resident until every fork that started
+///   before has finished.
+///
+/// An off-lock flush is not counted between its cut and its install: its
+/// rows are still in the live memtable then, and the frozen copy shares
+/// them.
 pub fn flush_rows_in_flight_bytes() -> usize {
     FLUSH_ROWS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The live memtable's version as forks hold it (see
+/// `WriterSession::memtable_pin`). Rows retired while forks held this
+/// version count in [`flush_rows_in_flight_bytes`] until the last holder
+/// drops it.
+#[derive(Debug, Default)]
+pub(crate) struct MemtablePin {
+    retired: std::sync::atomic::AtomicUsize,
+}
+
+impl MemtablePin {
+    fn retire(&self, bytes: usize) {
+        self.retired
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        FLUSH_ROWS_IN_FLIGHT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for MemtablePin {
+    fn drop(&mut self) {
+        FLUSH_ROWS_IN_FLIGHT.fetch_sub(
+            *self.retired.get_mut(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 /// One flush's share of [`flush_rows_in_flight_bytes`], released on drop.
@@ -8016,57 +8071,77 @@ mod tests {
         assert!(small.peak.load(std::sync::atomic::Ordering::SeqCst) < entry * 2_000);
     }
 
-    /// The rows a flush in flight covers count in
-    /// `flush_rows_in_flight_bytes` from the cut until the flush is
-    /// installed (or dropped), so fork admission can leave room for the
-    /// copies the flush makes and for the reads that still hold them.
+    /// Rows a flush takes out of the live memtable stay resident while a
+    /// fork that started before still reads them: they count in
+    /// `flush_rows_in_flight_bytes` until the last such fork ends. An
+    /// off-lock flush is not counted between its cut and its install (the
+    /// rows are still in the live memtable, which `memtable_bytes` shows),
+    /// and rows no fork holds are not counted at all.
     #[tokio::test]
-    async fn a_background_flush_counts_its_rows_until_it_is_installed_or_dropped() {
-        let mut session = WriterSession::open(make_store(), make_paths("ingest-flush-in-flight"))
+    async fn rows_a_flush_releases_count_until_the_forks_holding_them_end() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut session = WriterSession::open(make_store(), make_paths("ingest-flush-pinned"))
             .await
             .unwrap();
-        for i in 0..500u128 {
-            let id = NodeId::from_uuid(Uuid::from_u128(1_000 + i));
-            session
-                .upsert_node("Person", id, &node_record(&format!("p{i}"), Some(1)))
-                .unwrap();
-        }
+        let fill = |session: &mut WriterSession, base: u128| {
+            for i in 0..500u128 {
+                let id = NodeId::from_uuid(Uuid::from_u128(base + i));
+                session
+                    .upsert_node("Person", id, &node_record(&format!("p{base}-{i}"), Some(1)))
+                    .unwrap();
+            }
+        };
+        fill(&mut session, 1_000);
         session.commit_batch().await.unwrap();
         let rows = session.memtable_bytes();
         assert!(rows > 0);
-        // Other tests of this process may flush at the same moment: compare
-        // with what this flush adds and removes.
-        let before = flush_rows_in_flight_bytes();
+
+        // A fork holds the current version while an off-lock flush runs.
+        let fork = session.memtable_pin();
         let flush = session.begin_background_flush().await.unwrap().unwrap();
-        assert!(flush_rows_in_flight_bytes() >= before + rows);
         let built = flush.build().await.unwrap();
-        assert!(
-            flush_rows_in_flight_bytes() >= before + rows,
-            "still held while built"
-        );
-        let held = flush_rows_in_flight_bytes();
+        assert_eq!(fork.retired.load(Relaxed), 0, "not counted before install");
+        assert_eq!(session.memtable_bytes(), rows, "still live until install");
         assert!(matches!(
             session.install_background_flush(built).await.unwrap(),
             BackgroundFlushInstall::Installed(_)
         ));
+        assert_eq!(session.memtable_bytes(), 0);
+        assert_eq!(
+            fork.retired.load(Relaxed),
+            rows,
+            "the fork still holds them"
+        );
+        assert!(flush_rows_in_flight_bytes() >= rows);
+        assert!(
+            !Arc::ptr_eq(&fork, &session.memtable_pin()),
+            "later forks get a fresh version"
+        );
+        let held = flush_rows_in_flight_bytes();
+        drop(fork);
         assert!(
             flush_rows_in_flight_bytes() <= held - rows,
-            "released once installed"
+            "released when the fork ends"
         );
 
-        // A flush that is dropped (a cancelled build) releases them too.
-        for i in 0..500u128 {
-            let id = NodeId::from_uuid(Uuid::from_u128(9_000 + i));
-            session
-                .upsert_node("Person", id, &node_record(&format!("q{i}"), Some(1)))
-                .unwrap();
-        }
+        // No fork: an installed flush counts nothing.
+        fill(&mut session, 5_000);
+        session.commit_batch().await.unwrap();
+        let unpinned = session.memtable_pin();
+        drop(unpinned);
+        let flush = session.begin_background_flush().await.unwrap().unwrap();
+        let built = flush.build().await.unwrap();
+        session.install_background_flush(built).await.unwrap();
+        assert_eq!(session.memtable_pin.retired.load(Relaxed), 0);
+
+        // A flush under the writer lock empties the live memtable at once:
+        // a fork that started before holds the rows after it too.
+        fill(&mut session, 9_000);
         session.commit_batch().await.unwrap();
         let rows = session.memtable_bytes();
-        let flush = session.begin_background_flush().await.unwrap().unwrap();
-        let held = flush_rows_in_flight_bytes();
-        drop(flush);
-        assert!(flush_rows_in_flight_bytes() <= held - rows);
+        let fork = session.memtable_pin();
+        session.flush(unique_name_schema()).await.unwrap();
+        assert_eq!(fork.retired.load(Relaxed), rows);
     }
 
     /// Batched writers pinned to the same committed memtable used to build

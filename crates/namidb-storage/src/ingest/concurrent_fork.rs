@@ -139,6 +139,9 @@ impl WriterSession {
             poisoned: true,
             flush_lineage: next_flush_lineage(),
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
+            // The fork reads this memtable version until it ends: rows a
+            // flush releases meanwhile stay counted (`retire_memtable_rows`).
+            memtable_pin: self.memtable_pin(),
             pending_types: PendingTypes::default(),
             label_dict: self.label_dict.clone(),
             // 3.6 fedge: the writer's staged parallel types (its overlay reads
