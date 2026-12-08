@@ -177,9 +177,12 @@ const LABEL_SCAN_SHARE_DIVISOR: u64 = 16;
 /// posting route only for a label of at most this many ids.
 const LABEL_VISIT_POSTINGS_MAX: u64 = 16 * 1024;
 
-/// Labels of at most this many ids take the posting route even when the
-/// projected point reads would read whole records.
+/// Labels of at most this many ids, or of at most
+/// `1 / LABEL_SCAN_WHOLE_READ_DIVISOR` of their SSTs' rows, take the posting
+/// route even when the projected point reads would read whole records: a
+/// whole record costs about as much as a hundred rows of the structural pass.
 const LABEL_SCAN_WHOLE_READ_MAX: u64 = 4096;
+const LABEL_SCAN_WHOLE_READ_DIVISOR: u64 = 128;
 
 /// Environment switch of the posting route for small-label projected scans;
 /// `0` / `off` / `false` / `no` keeps the structural pass.
@@ -8567,7 +8570,8 @@ impl<'mt> Snapshot<'mt> {
     /// the label is not, and the whole scan goes back to the pass, as does
     /// any posting set that cannot prove completeness. When the projected
     /// route would read whole records instead, only a label of at most
-    /// [`LABEL_SCAN_WHOLE_READ_MAX`] ids stays here.
+    /// [`LABEL_SCAN_WHOLE_READ_MAX`] ids or `1 / LABEL_SCAN_WHOLE_READ_DIVISOR`
+    /// of the rows stays here.
     /// `NAMIDB_LABEL_SCAN_POSTINGS=0` turns the route off.
     async fn try_scan_small_label_projected(
         &self,
@@ -8628,7 +8632,9 @@ impl<'mt> Snapshot<'mt> {
             crate::cancel::check()?;
             let views = match self.try_batch_lookup_nodes_projected(&ids, &keep).await? {
                 Some(views) => views,
-                None if postings <= LABEL_SCAN_WHOLE_READ_MAX => {
+                None if postings
+                    <= LABEL_SCAN_WHOLE_READ_MAX.max(rows / LABEL_SCAN_WHOLE_READ_DIVISOR) =>
+                {
                     self.batch_lookup_nodes_projected(&ids, &keep).await?
                 }
                 None => return Ok(None),
