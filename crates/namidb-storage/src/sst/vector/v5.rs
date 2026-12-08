@@ -282,11 +282,11 @@ impl VectorV5SearchOptions {
         // costs bandwidth and CPU, not round trips. Widening eventually
         // reaches every page when `ef` approaches the corpus, preserving
         // the exact-fallback/exhaustion logic.
-        let floor = if reader.has_rabitq() {
+        let floor = min_nprobe_override().unwrap_or(if reader.has_rabitq() {
             MIN_VECTOR_V5_RABITQ_NPROBE
         } else {
             MIN_VECTOR_V5_NPROBE
-        };
+        });
         let nprobe = ef.div_ceil(4).max(floor).min(page_count);
         let mut options = Self {
             nprobe,
@@ -389,6 +389,33 @@ fn probe_rows_enabled() -> bool {
             Ok("1" | "true" | "on")
         )
     })
+}
+
+/// `NAMIDB_VECTOR_MIN_NPROBE`: the page floor of every clustered-base probe
+/// in place of 128 (RaBitQ) / 64 (int8). The floor sits above `ef / 4` for
+/// every `ef` up to 512, so it alone sets the probe width of an ordinary
+/// search; a lower floor lets `ef` trade recall for work below that, a
+/// higher one raises recall for every `ef`. Unset (the default) keeps the
+/// floors, and with them every answer.
+fn min_nprobe_override() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(floor) = MIN_NPROBE_OVERRIDE.with(|cell| cell.get()) {
+        return Some(floor);
+    }
+    static FLOOR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_MIN_NPROBE")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|floor| *floor > 0)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the page floor on this thread.
+    pub(crate) static MIN_NPROBE_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

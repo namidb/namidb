@@ -4267,6 +4267,48 @@ mod tests {
         super::super::PROBE_ROWS_OVERRIDE.with(|cell| cell.set(None));
     }
 
+    /// `NAMIDB_VECTOR_MIN_NPROBE` replaces the page floor: below it `ef`
+    /// sets the width (fewer rows probed), unset it is the 128-page floor.
+    #[tokio::test]
+    async fn the_page_floor_setting_lets_ef_narrow_the_probe() {
+        let rows = clustered(40_000, 8, 32, 71);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let pages = reader.page_count();
+        assert!(pages > 16, "{pages} pages");
+        let default = VectorV5SearchOptions::engine(&reader, 64);
+        assert_eq!(default.nprobe, 128.min(pages));
+        super::super::MIN_NPROBE_OVERRIDE.with(|cell| cell.set(Some(1)));
+        let narrow = VectorV5SearchOptions::engine(&reader, 64);
+        assert_eq!(narrow.nprobe, 16);
+        assert!(narrow.nprobe < default.nprobe);
+        assert_eq!(VectorV5SearchOptions::engine(&reader, 8).nprobe, 2);
+        assert_eq!(
+            VectorV5SearchOptions::engine(&reader, 4_000).nprobe,
+            1_000.min(pages)
+        );
+        let wide = reader
+            .search_filter_groups(&rows[3].1, 10, default, &[])
+            .await
+            .unwrap();
+        let few = reader
+            .search_filter_groups(&rows[3].1, 10, narrow, &[])
+            .await
+            .unwrap();
+        assert!(few.eligible_rows_seen < wide.eligible_rows_seen);
+        assert_eq!(few.hits.len(), 10);
+        super::super::MIN_NPROBE_OVERRIDE.with(|cell| cell.set(None));
+        assert_eq!(
+            VectorV5SearchOptions::engine(&reader, 64).nprobe,
+            128.min(pages)
+        );
+    }
+
     /// Adaptive termination: off (`step_rows = 0`) it is the fixed probe;
     /// on, it never probes less, never past `max_probe_rows`, keeps the
     /// results independent of the I/O batch size, and helps a query whose
