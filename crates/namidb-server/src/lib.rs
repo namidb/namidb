@@ -3424,6 +3424,8 @@ pub(crate) fn admission_refused_observation(
     started: std::time::Instant,
     refusal: AdmissionRefused,
 ) -> ObservedQuery {
+    // 3.7 o-replica: a replica answers it as the refusal it is.
+    replica_answer::note_admission_refused();
     match refusal {
         AdmissionRefused::Queue(gate) => admission_exhausted_observation(started, gate),
         AdmissionRefused::Memory(pressure) => memory_pressure_observation(started, pressure),

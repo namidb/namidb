@@ -51,6 +51,19 @@ pub(crate) fn snapshot_age_enabled() -> bool {
     *ON.get_or_init(|| !knob_off("NAMIDB_REPLICA_SNAPSHOT_AGE"))
 }
 
+/// `NAMIDB_REPLICA_OVERLOAD_AS_STALE=1`: an admission refusal (503
+/// `overloaded` or `memory_pressure`) of a replica read is answered 503
+/// `replica_stale` whenever the head is past the staleness bound, store
+/// outage or not (3.6). Default: only when the store was declared
+/// unreachable while the read waited.
+fn overload_refusals_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("NAMIDB_REPLICA_OVERLOAD_AS_STALE")
+            .is_ok_and(|raw| matches!(raw.trim(), "1" | "true" | "on" | "yes"))
+    })
+}
+
 /// `NAMIDB_REPLICA_STALE_ERRORS=0`: a read's server error is answered as
 /// it is, even when the store was unreachable (3.6.0-rc3).
 fn stale_errors_enabled() -> bool {
@@ -142,6 +155,10 @@ pub(crate) struct ReadTicket {
     version: u64,
     confirmed_ms: u64,
     outage_epoch: u64,
+    // 3.7 o-replica
+    /// The read was turned away by the read admission (no slot or no memory
+    /// headroom within its window): nothing of it ran.
+    admission_refused: bool,
 }
 
 impl ReplicaLink {
@@ -153,6 +170,7 @@ impl ReplicaLink {
             version,
             confirmed_ms,
             outage_epoch: self.liveness.as_ref().map_or(0, |l| l.epoch()),
+            admission_refused: false,
         }
     }
 
@@ -198,11 +216,13 @@ pub(crate) fn verdict(
     if ok && lag_ms > bound && crate::replica::stale_at_response_enabled() {
         return Verdict::Stale { lag_ms };
     }
-    if server_error
-        && stale_errors_enabled()
-        && (link.outage_overlapped(ticket)
-            || link.follower.head_age() > link.settings.max_staleness)
-    {
+    // 3.7 o-replica: a read the admission turned away (the queue was full)
+    // is answered as that refusal while the store answers: the replica was
+    // busy, not unable to learn the head. Only a declared store outage makes
+    // it `replica_stale`.
+    let unconfirmed = link.follower.head_age() > link.settings.max_staleness
+        && !(ticket.admission_refused && overload_refusals_kept());
+    if server_error && stale_errors_enabled() && (link.outage_overlapped(ticket) || unconfirmed) {
         return Verdict::Stale {
             lag_ms: lag_ms.max(link.lag_ms()),
         };
@@ -283,6 +303,8 @@ struct ReadRecord {
     /// The confirmation `(version, confirmed_ms)` of the snapshot it moved
     /// to once it had its read slot.
     moved: Option<(u64, u64)>,
+    /// The read admission turned it away.
+    admission_refused: bool,
 }
 
 tokio::task_local! {
@@ -290,7 +312,8 @@ tokio::task_local! {
 }
 
 /// Where the statement run under [`RepinSlot::scope`] records the snapshot
-/// it moved to, for its answer-time check.
+/// it moved to (and whether the admission turned it away), for its
+/// answer-time check.
 #[derive(Clone, Default)]
 pub(crate) struct RepinSlot(Arc<Mutex<ReadRecord>>);
 
@@ -313,8 +336,19 @@ impl RepinSlot {
                 ticket.confirmed_ms = confirmed_ms;
             }
         }
+        ticket.admission_refused |= record.admission_refused;
         ticket
     }
+}
+
+/// The read admission turned the statement in scope away (a no-op outside
+/// a [`RepinSlot`]).
+pub(crate) fn note_admission_refused() {
+    let _ = REPIN.try_with(|slot| {
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admission_refused = true;
+    });
 }
 
 /// Replica reads that moved to a newer snapshot once they had their slot.

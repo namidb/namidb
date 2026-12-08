@@ -1507,6 +1507,9 @@ impl ServerBackend {
             let admission = std::sync::Arc::new(match admission {
                 Ok(admission) => admission,
                 Err(crate::AdmissionRefused::Queue(gate)) => {
+                    // 3.7 o-replica: a replica answers it as the refusal it
+                    // is.
+                    crate::replica_answer::note_admission_refused();
                     return RunObservation {
                         kind: Some(QueryKind::Read),
                         elapsed: started.elapsed(),
@@ -1516,6 +1519,7 @@ impl ServerBackend {
                     };
                 }
                 Err(crate::AdmissionRefused::Memory(pressure)) => {
+                    crate::replica_answer::note_admission_refused();
                     return RunObservation {
                         kind: Some(QueryKind::Read),
                         elapsed: started.elapsed(),

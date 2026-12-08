@@ -301,6 +301,69 @@ async fn a_read_queued_for_its_slot_runs_on_the_snapshot_published_when_admitted
     assert_eq!(again.body["rows"][0]["c"], 3);
 }
 
+/// 3.7 o-replica: a read the read admission turned away (503 `overloaded`,
+/// nothing of it ran) is answered as that refusal while the head is past
+/// the bound but the store answers: the replica was busy, it did not fail
+/// to learn the head. Other server errors past the bound stay
+/// `replica_stale`, as does an admission refusal during a store outage
+/// (`server_errors_during_an_outage_answer_replica_stale`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_refusal_past_the_bound_answers_overloaded() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("ra-overload");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    primary_app_create(&primary_app, 1).await;
+    let bound = Duration::from_millis(300);
+    let (replica, _) = replica_on(
+        store.clone(),
+        paths.clone(),
+        settings(bound),
+        Duration::from_millis(400),
+    )
+    .await;
+    let link = replica.replica.clone().unwrap();
+    let admitted = link.ticket();
+    let slot = replica_answer::RepinSlot::default();
+    slot.scope(async { replica_answer::note_admission_refused() })
+        .await;
+    let refused = slot.ticket(&admitted);
+    // Nothing confirms the head (no follow loop here): past the bound.
+    tokio::time::sleep(bound + Duration::from_millis(150)).await;
+    assert!(link.follower.head_age() > bound);
+    assert!(!link.liveness.as_ref().unwrap().unreachable());
+    let overloaded = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"code": "overloaded"})),
+        )
+            .into_response()
+    };
+    let body_of = |answer: axum::response::Response| async move {
+        let status = answer.status();
+        let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    let (status, body) = body_of(replica_answer::answer_http(overloaded(), &link, &refused)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("overloaded"), "{body}");
+    assert!(!body.contains("replica_stale"), "{body}");
+    // A read that ran and failed (a timeout) past the bound is still stale.
+    let (_, body) = body_of(replica_answer::answer_http(
+        StatusCode::GATEWAY_TIMEOUT.into_response(),
+        &link,
+        &admitted,
+    ))
+    .await;
+    assert!(body.contains("replica_stale"), "{body}");
+    // So is a successful answer whose snapshot is past the bound.
+    assert!(matches!(
+        replica_answer::verdict(&link, &refused, true, false),
+        Verdict::Stale { .. }
+    ));
+    // Outside a slot the note is a no-op.
+    replica_answer::note_admission_refused();
+}
+
 /// v3-F2: a replica read whose store request hangs (the store drops
 /// packets) answers 503 `replica_stale` once the silence is declared, not
 /// at the statement timeout; while the declaration holds, every further
