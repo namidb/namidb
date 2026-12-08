@@ -32,7 +32,13 @@
 //! not counted against the row cap; a chunk's own expansion still is, and
 //! the deadline and the memory budget apply throughout.
 //! `NAMIDB_STREAM_PIPE=0` restores the materialising path.
+//!
+//! 3.7 (`exec::id_pipe`): the consumers only read the rows of the outermost
+//! Expand, which binds every edge into one reused copy of its input row; the
+//! stages above it run on that borrowed row, a top-k copies a row only when
+//! it enters the heap, and the fold copies what it keeps.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
@@ -52,7 +58,8 @@ use super::value::RuntimeValue;
 use super::walker::{
     aggregate_accounting_enabled, aggregations_fold, aggregations_stream,
     execute_expand_projected_into, execute_inner_with_routing, project_row_streamed,
-    projected_node, should_skip_target_materialize, ExecError, ExpandSink, PlanRouting, StreamFold,
+    projected_node, should_skip_target_materialize, ExecError, ExpandEmit, ExpandSink,
+    ExpandSinkRef, PlanRouting, StreamFold,
 };
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection};
 use crate::plan::logical::{AggregateExpr, LogicalPlan, OrderKey, ProjectionItem};
@@ -208,6 +215,13 @@ fn pipe_of(plan: &LogicalPlan) -> Option<Pipe<'_>> {
     })
 }
 
+/// Whether `plan` is a chain of hops the pipeline runs (3.7): the fused
+/// single-hop aggregate leaves seeds of that shape to
+/// [`try_streamed_aggregate`].
+pub(crate) fn streams_chain(plan: &LogicalPlan) -> bool {
+    stream_pipe_enabled() && pipe_of(plan).is_some()
+}
+
 /// How the outermost Expand binds its endpoint.
 #[derive(Clone, Copy)]
 struct LastBinding<'r> {
@@ -240,6 +254,63 @@ fn apply_row_stages(
     Ok(Some(row))
 }
 
+/// [`apply_row_stages`] over a row the caller keeps: a Filter reads it in
+/// place and only a projection builds a row of its own (3.7).
+fn apply_row_stages_ref<'r>(
+    stages: &[Stage<'_>],
+    row: &'r Row,
+    params: &Params,
+) -> Result<Option<Cow<'r, Row>>, ExecError> {
+    let mut row = Cow::Borrowed(row);
+    for stage in stages {
+        match stage {
+            Stage::Filter(predicate) => {
+                if evaluate(predicate, &row, params)?.as_bool() != Some(true) {
+                    return Ok(None);
+                }
+            }
+            Stage::Project { items, discard } => {
+                row = Cow::Owned(match row {
+                    Cow::Borrowed(row) if *discard => project_borrowed(row, items, params)?,
+                    row => project_row_streamed(row.into_owned(), items, *discard, params)?,
+                });
+            }
+            Stage::Expand(_) => unreachable!("only per-row stages are applied row by row"),
+        }
+    }
+    Ok(Some(row))
+}
+
+/// A projection that discards the input bindings, over a row the caller
+/// keeps: the row [`project_row_streamed`] builds from a copy of it (every
+/// item evaluated against the input row, in order, before any is bound, and
+/// the same one-row memory check), without the copy.
+fn project_borrowed(
+    row: &Row,
+    items: &[ProjectionItem],
+    params: &Params,
+) -> Result<Row, ExecError> {
+    if !crate::exec::memory::meter_carry_enabled() {
+        return project_row_streamed(row.clone(), items, true, params);
+    }
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        values.push(evaluate(&item.expression, row, params)?);
+    }
+    let mut out = Row::new();
+    for (item, value) in items.iter().zip(values) {
+        out.set(item.alias.clone(), value);
+    }
+    if crate::exec::memory::memory_scoped() {
+        let bytes = crate::exec::memory::estimate_row_bytes(&out)
+            .saturating_add(crate::exec::memory::alloc_bytes(std::mem::size_of::<Row>()));
+        if bytes >= crate::exec::memory::METER_FLUSH_BYTES {
+            crate::exec::memory::check_transient(bytes)?;
+        }
+    }
+    Ok(out)
+}
+
 /// Run the stages from `at` over `rows`, handing every final row to `sink`
 /// in the plain path's order.
 #[allow(clippy::too_many_arguments)]
@@ -251,7 +322,7 @@ fn run_stages<'a>(
     params: &'a Params,
     routing: &'a PlanRouting,
     last: LastBinding<'a>,
-    sink: &'a mut ExpandSink<'_>,
+    sink: &'a mut ExpandSinkRef<'_>,
 ) -> BoxFuture<'a, Result<(), ExecError>> {
     async move {
         let mut rows = rows;
@@ -274,7 +345,7 @@ fn run_stages<'a>(
             at = next;
         }
         if at >= pipe.stages.len() {
-            for row in rows {
+            for row in &rows {
                 sink(row)?;
             }
             return Ok(());
@@ -306,14 +377,25 @@ fn run_stages<'a>(
                     last.cut,
                 )
             };
-            let mut forward = |row: Row| -> Result<(), ExecError> {
-                if let Some(row) = apply_row_stages(after, row, params)? {
-                    sink(row)?;
+            let mut forward = |row: &Row| -> Result<(), ExecError> {
+                if let Some(row) = apply_row_stages_ref(after, row, params)? {
+                    sink(&row)?;
                 }
                 Ok(())
             };
+            let borrowed = crate::exec::id_pipe::enabled();
             let leftover = {
-                let forward: &mut ExpandSink<'_> = &mut forward;
+                // 3.7 (`exec::id_pipe`): the stages above and the consumer
+                // only read the hop's rows.
+                let mut owned;
+                let emit = if borrowed {
+                    let forward: &mut ExpandSinkRef<'_> = &mut forward;
+                    ExpandEmit::Borrowed(forward)
+                } else {
+                    owned = |row: Row| forward(&row);
+                    let owned: &mut ExpandSink<'_> = &mut owned;
+                    ExpandEmit::Owned(owned)
+                };
                 let expanded = execute_expand_projected_into(
                     rows,
                     expand.source,
@@ -335,7 +417,7 @@ fn run_stages<'a>(
                     false,
                     last.projection,
                     None,
-                    Some(forward),
+                    Some(emit),
                     prefilter
                         .as_ref()
                         .map(|filter| filter as &dyn ProjectedNodeFilter),
@@ -343,7 +425,7 @@ fn run_stages<'a>(
                 );
                 expanded.await?
             };
-            for row in leftover {
+            for row in &leftover {
                 forward(row)?;
             }
             return Ok(());
@@ -367,50 +449,105 @@ fn run_stages<'a>(
                 params,
             )
         };
+        // 3.7 (`exec::id_pipe`): the Filters right after this Expand read its
+        // rows in place, and only the rows they keep are copied into the
+        // chunk handed on (the stages after the Filters start from there).
+        let after_filters = leading_filters(at + 1);
+        let borrowed = crate::exec::id_pipe::enabled() && !after_filters.is_empty();
         let mut chunk = FIRST_CHUNK_ROWS;
         let mut rest = rows.into_iter().peekable();
         while rest.peek().is_some() {
             crate::exec::limits::check_deadline()?;
             let input: Vec<Row> = rest.by_ref().take(chunk).collect();
             let seeds = input.len();
-            let produced = execute_expand_projected_into(
-                input,
-                expand.source,
-                expand.edge_type,
-                expand.direction,
-                expand.rel_alias,
-                expand.target_alias,
-                expand.target_labels,
-                None,
-                expand.optional,
-                expand.back_reference,
-                ShortestMode::None,
-                None,
-                expand.unique_rels,
-                snapshot,
-                routing.edge_read_mode(expand.rel_alias, None),
-                skip_materialize,
-                None,
-                false,
-                projection,
-                None,
-                None,
-                prefilter
-                    .as_ref()
-                    .map(|filter| filter as &dyn ProjectedNodeFilter),
-                None,
-            )
-            .await?;
-            let out = produced.len();
+            let prefilter = prefilter
+                .as_ref()
+                .map(|filter| filter as &dyn ProjectedNodeFilter);
+            let (produced, next, out) = if borrowed {
+                let mut kept: Vec<Row> = Vec::new();
+                let mut meter = crate::exec::memory::GrowthMeter::new();
+                let mut seen = 0usize;
+                let mut keep = |row: &Row| -> Result<(), ExecError> {
+                    seen += 1;
+                    for predicate in &after_filters {
+                        if evaluate(predicate, row, params)?.as_bool() != Some(true) {
+                            return Ok(());
+                        }
+                    }
+                    kept.push(row.clone());
+                    if kept.len().is_multiple_of(1_024) {
+                        crate::exec::limits::check_row_cap(kept.len())?;
+                        meter.observe(&kept)?;
+                    }
+                    Ok(())
+                };
+                let leftover = {
+                    let sink: &mut ExpandSinkRef<'_> = &mut keep;
+                    execute_expand_projected_into(
+                        input,
+                        expand.source,
+                        expand.edge_type,
+                        expand.direction,
+                        expand.rel_alias,
+                        expand.target_alias,
+                        expand.target_labels,
+                        None,
+                        expand.optional,
+                        expand.back_reference,
+                        ShortestMode::None,
+                        None,
+                        expand.unique_rels,
+                        snapshot,
+                        routing.edge_read_mode(expand.rel_alias, None),
+                        skip_materialize,
+                        None,
+                        false,
+                        projection,
+                        None,
+                        Some(ExpandEmit::Borrowed(sink)),
+                        prefilter,
+                        None,
+                    )
+                    .await?
+                };
+                for row in &leftover {
+                    keep(row)?;
+                }
+                crate::exec::limits::check_row_cap(kept.len())?;
+                meter.observe(&kept)?;
+                (kept, at + 1 + after_filters.len(), seen)
+            } else {
+                let produced = execute_expand_projected_into(
+                    input,
+                    expand.source,
+                    expand.edge_type,
+                    expand.direction,
+                    expand.rel_alias,
+                    expand.target_alias,
+                    expand.target_labels,
+                    None,
+                    expand.optional,
+                    expand.back_reference,
+                    ShortestMode::None,
+                    None,
+                    expand.unique_rels,
+                    snapshot,
+                    routing.edge_read_mode(expand.rel_alias, None),
+                    skip_materialize,
+                    None,
+                    false,
+                    projection,
+                    None,
+                    None,
+                    prefilter,
+                    None,
+                )
+                .await?;
+                let out = produced.len();
+                (produced, at + 1, out)
+            };
             run_stages(
-                pipe,
-                at + 1,
-                produced,
-                snapshot,
-                params,
-                routing,
-                last,
-                &mut *sink,
+                pipe, next, produced, snapshot, params, routing, last, &mut *sink,
             )
             .await?;
             // Keep the next chunk's output near the target.
@@ -522,15 +659,26 @@ struct Item {
     row: Row,
     descs: std::sync::Arc<[bool]>,
 }
+/// The heap order of two items' keys and positions.
+fn key_order(
+    vals: &[RuntimeValue],
+    pos: usize,
+    other_vals: &[RuntimeValue],
+    other_pos: usize,
+    descs: &[bool],
+) -> Ordering {
+    for (i, &desc) in descs.iter().enumerate() {
+        let o = order_for_sort(&vals[i], &other_vals[i], desc);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    pos.cmp(&other_pos)
+}
+
 impl Ord for Item {
     fn cmp(&self, other: &Self) -> Ordering {
-        for (i, &desc) in self.descs.iter().enumerate() {
-            let o = order_for_sort(&self.vals[i], &other.vals[i], desc);
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        self.pos.cmp(&other.pos)
+        key_order(&self.vals, self.pos, &other.vals, other.pos, &self.descs)
     }
 }
 impl PartialOrd for Item {
@@ -648,6 +796,9 @@ pub(crate) async fn try_streamed_topn(
 
     let base = execute_inner_with_routing(pipe.base, snapshot, params, outer, routing).await?;
     TOPN_RUNS.fetch_add(1, AtomicOrdering::Relaxed);
+    if crate::exec::id_pipe::enabled() {
+        crate::exec::id_pipe::record_borrowed_run();
+    }
     let descs: std::sync::Arc<[bool]> = keys
         .iter()
         .map(|k| matches!(k.direction, crate::parser::OrderDirection::Desc))
@@ -658,31 +809,40 @@ pub(crate) async fn try_streamed_topn(
     // against the row cap and the memory budget like the rows the plain
     // path would have materialised (a large SKIP keeps every skipped row).
     let mut meter = crate::exec::memory::GrowthMeter::new();
-    let mut push = |row: Row| -> Result<(), ExecError> {
+    // The row is copied only when it enters the heap (3.7).
+    let mut push = |row: &Row| -> Result<(), ExecError> {
         let mut vals = Vec::with_capacity(keys.len());
         for key in keys {
-            vals.push(evaluate(&key.expression, &row, params)?);
+            vals.push(evaluate(&key.expression, row, params)?);
         }
         if heap.len() < bound {
             crate::exec::limits::check_row_cap(heap.len() + 1)?;
-            meter.add(crate::exec::memory::estimate_row_bytes(&row))?;
+            meter.add(crate::exec::memory::estimate_row_bytes(row))?;
         }
-        let item = Item {
-            vals,
-            pos,
-            row,
-            descs: descs.clone(),
-        };
+        let at = pos;
         pos += 1;
         let changed = if heap.len() < bound {
-            heap.push(item);
-            true
-        } else if &item < heap.peek().expect("a positive bound keeps a heap item") {
-            heap.pop();
-            heap.push(item);
+            heap.push(Item {
+                vals,
+                pos: at,
+                row: row.clone(),
+                descs: descs.clone(),
+            });
             true
         } else {
-            false
+            let worst = heap.peek().expect("a positive bound keeps a heap item");
+            if key_order(&vals, at, &worst.vals, worst.pos, &descs) == Ordering::Less {
+                heap.pop();
+                heap.push(Item {
+                    vals,
+                    pos: at,
+                    row: row.clone(),
+                    descs: descs.clone(),
+                });
+                true
+            } else {
+                false
+            }
         };
         if changed && heap.len() == bound {
             if let (Some(cut), Some(worst)) = (cut.as_ref(), heap.peek()) {
@@ -692,7 +852,7 @@ pub(crate) async fn try_streamed_topn(
         Ok(())
     };
     {
-        let sink: &mut ExpandSink<'_> = &mut push;
+        let sink: &mut ExpandSinkRef<'_> = &mut push;
         run_stages(
             &pipe,
             0,
@@ -801,15 +961,18 @@ pub(crate) async fn try_streamed_aggregate(
     };
     let base = execute_inner_with_routing(pipe.base, snapshot, params, outer, routing).await?;
     AGGREGATE_RUNS.fetch_add(1, AtomicOrdering::Relaxed);
+    if crate::exec::id_pipe::enabled() {
+        crate::exec::id_pipe::record_borrowed_run();
+    }
     let mut fold = StreamFold::new(group_by, aggregations, params);
     let mut read = 0usize;
     // The fold's state moves into the charged total as it grows, so the
     // Expand's meters and the storage reads see it too.
     let mut charged = 0usize;
     let outcome = {
-        let mut process = |row: Row| -> Result<(), ExecError> {
+        let mut process = |row: &Row| -> Result<(), ExecError> {
             read += 1;
-            fold.fold(&row)?;
+            fold.fold(row)?;
             let grown = fold.meter.bytes();
             if grown >= crate::exec::memory::METER_FLUSH_BYTES {
                 crate::exec::memory::exchange(0, grown)?;
@@ -818,7 +981,7 @@ pub(crate) async fn try_streamed_aggregate(
             }
             Ok(())
         };
-        let sink: &mut ExpandSink<'_> = &mut process;
+        let sink: &mut ExpandSinkRef<'_> = &mut process;
         run_stages(
             &pipe,
             0,

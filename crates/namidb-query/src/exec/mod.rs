@@ -18,6 +18,7 @@ pub mod factor;
 pub mod fusion;
 pub mod graph_routes;
 pub(crate) mod id_hash; // 3.7
+pub mod id_pipe; // 3.7
 pub mod late_topn;
 pub mod leapfrog;
 pub mod limits;

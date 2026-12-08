@@ -3414,6 +3414,40 @@ pub(crate) async fn execute_expand_projected(
 /// [`try_fused_expand_aggregate`]).
 pub(crate) type ExpandSink<'s> = dyn FnMut(Row) -> Result<(), ExecError> + Send + 's;
 
+/// A streamed Expand's consumer that only reads each row (3.7, see
+/// `exec::id_pipe`): the row is valid for the call only.
+pub(crate) type ExpandSinkRef<'s> = dyn FnMut(&Row) -> Result<(), ExecError> + Send + 's;
+
+/// Where a streamed Expand hands each row it produces.
+pub(crate) enum ExpandEmit<'a, 's> {
+    /// The consumer takes every row.
+    Owned(&'a mut ExpandSink<'s>),
+    /// The consumer only reads each row: a single hop then binds every edge
+    /// into one reused row per input row instead of a copy per edge
+    /// (`exec::id_pipe`).
+    Borrowed(&'a mut ExpandSinkRef<'s>),
+}
+
+impl ExpandEmit<'_, '_> {
+    fn emit(&mut self, row: Row) -> Result<(), ExecError> {
+        match self {
+            ExpandEmit::Owned(sink) => sink(row),
+            ExpandEmit::Borrowed(sink) => sink(&row),
+        }
+    }
+
+    fn emit_ref(&mut self, row: &Row) -> Result<(), ExecError> {
+        match self {
+            ExpandEmit::Owned(sink) => sink(row.clone()),
+            ExpandEmit::Borrowed(sink) => sink(row),
+        }
+    }
+
+    fn borrowed(&self) -> bool {
+        matches!(self, ExpandEmit::Borrowed(_))
+    }
+}
+
 /// [`execute_expand_projected`] that, with `sink`, hands every row of the
 /// single-hop path to `sink` as it is produced instead of collecting it, and
 /// hydrates the endpoints in waves of
@@ -3443,7 +3477,7 @@ pub(crate) async fn execute_expand_projected_into(
     endpoint_distinct: bool,
     projection: Option<&BTreeSet<String>>,
     semi: Option<&SemiProbe<'_>>,
-    mut sink: Option<&mut ExpandSink<'_>>,
+    mut sink: Option<ExpandEmit<'_, '_>>,
     prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
     tally_out: Option<&mut Option<crate::exec::memory::RowsTally>>,
 ) -> Result<Vec<Row>, ExecError> {
@@ -3645,6 +3679,28 @@ pub(crate) async fn execute_expand_projected_into(
         rows.len(),
     );
     let mut scanned_targets: Option<HashMap<NodeId, namidb_storage::NodeView>> = None;
+    // 3.7 (`exec::id_pipe`): a single hop whose consumer only reads its rows
+    // binds every edge of an input row into one reused copy of that row,
+    // instead of a copy of the input row per edge that the consumer then
+    // drops. The rows it sees, and their order, are the same.
+    let scratch_mode = sink.as_ref().is_some_and(ExpandEmit::borrowed)
+        && crate::exec::id_pipe::enabled()
+        && min == 1
+        && max == 1
+        && !bind_rel_list
+        && !back_reference
+        && path_binding.is_none()
+        && semi.is_none()
+        && shortest == crate::plan::ShortestMode::None
+        && cap.is_none()
+        && !endpoint_bfs;
+    // 3.7: a single hop moves each step's row into its last use instead of
+    // copying it (see the per-edge loop).
+    let moves_rows = crate::exec::id_pipe::enabled()
+        && min == 1
+        && max == 1
+        && shortest == crate::plan::ShortestMode::None
+        && path_binding.is_none();
     for row_index in 0..rows.len() {
         if row_index >= prefetched_until {
             window_targets = None;
@@ -3773,7 +3829,7 @@ pub(crate) async fn execute_expand_projected_into(
                         path_binding,
                     );
                     match sink.as_mut() {
-                        Some(sink) => sink(padded)?,
+                        Some(sink) => sink.emit(padded)?,
                         None => out.push(padded),
                     }
                 }
@@ -3984,6 +4040,11 @@ pub(crate) async fn execute_expand_projected_into(
                 )?;
             }
             let mut guard_tick: u32 = 0;
+            // The reused row of `scratch_mode`, the step it belongs to, and
+            // the step whose row was moved out (`moves_rows`).
+            let mut scratch = Row::new();
+            let mut scratch_for: Option<usize> = None;
+            let mut taken_step: Option<usize> = None;
             let mut next_frontier = Vec::new();
             let mut probe_len: Option<u32> = None;
             let mut level_seen: std::collections::HashSet<NodeId> =
@@ -4216,8 +4277,10 @@ pub(crate) async fn execute_expand_projected_into(
                 // what the per-step break did before: once a hit is found in
                 // that mode the whole BFS for this seed stops.
                 let mut edge_index = 0usize;
-                'wave_edges: for (step, ns) in step_neighbours.iter() {
-                    for edge in ns.iter() {
+                'wave_edges: for (step_index, (step, ns)) in step_neighbours.iter_mut().enumerate()
+                {
+                    let step_edges = ns.len();
+                    for (edge_pos, edge) in ns.iter().enumerate() {
                         let i = edge_index;
                         edge_index += 1;
                         if i < wave_start {
@@ -4434,7 +4497,28 @@ pub(crate) async fn execute_expand_projected_into(
                         // Only a bound relationship or a path trail reads it.
                         let rel_value = (rel_alias.is_some() || materialise_trail)
                             .then(|| RuntimeValue::Rel(Box::new(RelValue::from(edge.clone()))));
-                        let mut new_row = step.row.clone();
+                        let mut new_row = match scratch_for.take() {
+                            // Every binding this hop sets is set again below.
+                            Some(at) if scratch_mode && at == step_index => {
+                                std::mem::take(&mut scratch)
+                            }
+                            // 3.7: a single hop's step feeds no later level,
+                            // so its row moves into the reused row, or into
+                            // the row of its last edge, instead of a copy.
+                            _ if moves_rows
+                                && taken_step != Some(step_index)
+                                && (scratch_mode || edge_pos + 1 == step_edges) =>
+                            {
+                                taken_step = Some(step_index);
+                                std::mem::take(&mut step.row)
+                            }
+                            _ if taken_step == Some(step_index) => {
+                                return Err(ExecError::Runtime(
+                                    "Expand: a moved input row was read again".into(),
+                                ));
+                            }
+                            _ => step.row.clone(),
+                        };
                         let mut new_rel_values = step.rel_values.clone();
                         if bind_rel_list {
                             if rel_alias.is_some() {
@@ -4514,6 +4598,22 @@ pub(crate) async fn execute_expand_projected_into(
                         // Back-reference: the binding stays at the
                         // original existing target; new_row already
                         // carries it from row.clone() above.
+                        if scratch_mode {
+                            // One hop (`min == max == 1`): this edge's row is
+                            // a result, read by the consumer in place.
+                            let keeps = bound_target_matches_labels
+                                && target_is_result
+                                && existing_target_id.is_none_or(|existing| existing == target_id);
+                            if keeps {
+                                matched_any = true;
+                                if let Some(sink) = sink.as_mut() {
+                                    sink.emit_ref(&new_row)?;
+                                }
+                            }
+                            scratch = new_row;
+                            scratch_for = Some(step_index);
+                            continue;
+                        }
                         let mut new_trail = step.trail.clone();
                         if materialise_trail {
                             new_trail.extend(rel_value);
@@ -4581,7 +4681,7 @@ pub(crate) async fn execute_expand_projected_into(
                                 matched_any = true;
                                 match sink.as_mut() {
                                     // 3.6 c-plan: streamed, never collected.
-                                    Some(sink) => sink(hit_row)?,
+                                    Some(sink) => sink.emit(hit_row)?,
                                     None => hop_results.push(hit_row),
                                 }
                                 // shortestPath: at most one row per
@@ -4714,7 +4814,7 @@ pub(crate) async fn execute_expand_projected_into(
             let padded =
                 optional_null_row(row, rel_alias, target_alias, back_reference, path_binding);
             match sink.as_mut() {
-                Some(sink) => sink(padded)?,
+                Some(sink) => sink.emit(padded)?,
                 None => out.push(padded),
             }
         }
@@ -18860,6 +18960,12 @@ async fn try_fused_expand_aggregate(
     {
         return Ok(None);
     }
+    // 3.7 (`exec::id_pipe`): seeds that are themselves a chain of hops are
+    // left to the streamed pipeline, which runs the whole chain in chunks
+    // and filters each hop's rows in place instead of materialising them.
+    if crate::exec::id_pipe::enabled() && super::stream_pipe::streams_chain(seeds) {
+        return Ok(None);
+    }
     // Stacked Filters apply bottom-up.
     filters.reverse();
     let rows = execute_inner_with_routing(seeds, snapshot, params, outer, routing).await?;
@@ -18874,7 +18980,8 @@ async fn try_fused_expand_aggregate(
     // `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` counts the streamed rows as 3.6 did.
     let held_cap =
         crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::AggregateHeldRowCap);
-    let mut process = |row: Row| -> Result<(), ExecError> {
+    // 3.7 (`exec::id_pipe`): the fold only reads each row.
+    let mut process = |row: &Row| -> Result<(), ExecError> {
         if produced.is_multiple_of(namidb_storage::cancel::CHECK_STRIDE) {
             crate::exec::limits::check_row_cap(if held_cap {
                 fold.group_count()
@@ -18884,11 +18991,11 @@ async fn try_fused_expand_aggregate(
         }
         produced += 1;
         for predicate in &filters {
-            if evaluate(predicate, &row, params)?.as_bool() != Some(true) {
+            if evaluate(predicate, row, params)?.as_bool() != Some(true) {
                 return Ok(());
             }
         }
-        fold.fold(&row)?;
+        fold.fold(row)?;
         let grown = fold.meter.bytes();
         if grown >= crate::exec::memory::METER_FLUSH_BYTES {
             crate::exec::memory::exchange(0, grown)?;
@@ -18911,8 +19018,20 @@ async fn try_fused_expand_aggregate(
             params,
         )
     };
+    let borrowed = crate::exec::id_pipe::enabled();
+    if borrowed {
+        crate::exec::id_pipe::record_borrowed_run();
+    }
     let streamed = {
-        let sink: &mut ExpandSink<'_> = &mut process;
+        let mut owned;
+        let emit = if borrowed {
+            let sink: &mut ExpandSinkRef<'_> = &mut process;
+            ExpandEmit::Borrowed(sink)
+        } else {
+            owned = |row: Row| process(&row);
+            let sink: &mut ExpandSink<'_> = &mut owned;
+            ExpandEmit::Owned(sink)
+        };
         execute_expand_projected_into(
             rows,
             source,
@@ -18934,7 +19053,7 @@ async fn try_fused_expand_aggregate(
             false,
             projection,
             None,
-            Some(sink),
+            Some(emit),
             prefilter
                 .as_ref()
                 .map(|filter| filter as &dyn namidb_storage::read::ProjectedNodeFilter),
@@ -18943,7 +19062,7 @@ async fn try_fused_expand_aggregate(
         .await
     };
     let outcome = streamed.and_then(|leftover| {
-        for row in leftover {
+        for row in &leftover {
             process(row)?;
         }
         Ok(())
