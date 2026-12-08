@@ -498,6 +498,27 @@ impl MemtableSnapshot {
             .range((Bound::Included(start), Bound::Included(end)))
     }
 
+    /// Every node row that differs between `self` and `newer`, as
+    /// `(id, entry here, entry in newer)` (`None` = absent). Subtrees the two
+    /// snapshots share are skipped, so two snapshots a few commits apart
+    /// cost about the rows those commits wrote, not the memtable's size.
+    pub(crate) fn node_changes_to<'a>(
+        &'a self,
+        newer: &'a MemtableSnapshot,
+    ) -> impl Iterator<Item = (NodeId, Option<&'a MemEntry>, Option<&'a MemEntry>)> + 'a {
+        self.inner.diff(&newer.inner).filter_map(|item| match item {
+            imbl::ordmap::DiffItem::Add(MemKey::Node { id }, new) => Some((*id, None, Some(new))),
+            imbl::ordmap::DiffItem::Remove(MemKey::Node { id }, old) => {
+                Some((*id, Some(old), None))
+            }
+            imbl::ordmap::DiffItem::Update {
+                old: (MemKey::Node { id }, old),
+                new: (_, new),
+            } => Some((*id, Some(old), Some(new))),
+            _ => None,
+        })
+    }
+
     pub fn iter_edge_type<'a>(
         &'a self,
         edge_type: &'a str,

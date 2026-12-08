@@ -1835,6 +1835,16 @@ under **Known differences**.
   The map of a committed state is now built once; the other statements wait
   for it and share it. `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0` restores one
   build per statement.
+- **Under steady batched writes the map was rebuilt from every buffered
+  row after each commit.** A commit that lands while the map is being built
+  starts the next state without it, and with 16 connections writing
+  batches that was every state: each one decoded every buffered row again,
+  so throughput fell and memory rose as the buffer grew. A build now starts
+  from the last map of the same label and property and applies only the
+  rows that differ (the two states share every subtree no commit touched).
+  The last map is kept per label and property and dropped at the next flush
+  or memory-pressure pass. `NAMIDB_CLAIMANT_CATCH_UP=0` restores the full
+  build.
 
 ### Known differences
 
@@ -2023,6 +2033,7 @@ under **Known differences**.
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
   | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
   | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |
+  | `NAMIDB_CLAIMANT_CATCH_UP` | on | The write-lookup map is built from the previous one plus the changed rows; `0` builds it from every buffered row. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

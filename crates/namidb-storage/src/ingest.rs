@@ -7922,6 +7922,93 @@ mod tests {
         );
     }
 
+    /// A node commit that races a claimant build starts its generation with
+    /// an empty cell. The next build starts from the last map and applies
+    /// only the rows changed since (renames, deletes, relabels, new rows),
+    /// and answers exactly as a build over every buffered row.
+    #[tokio::test]
+    async fn a_claimant_map_catches_up_from_the_last_one_with_the_changed_rows_only() {
+        let mut session = WriterSession::open_with_caches(
+            make_store(),
+            make_paths("ingest-claimant-catch-up"),
+            SessionCaches {
+                sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                ..SessionCaches::none()
+            },
+        )
+        .await
+        .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        session.flush(unique_name_schema()).await.unwrap();
+        let id = |i: u128| NodeId::from_uuid(Uuid::from_u128(1_000_000 + i));
+        for i in 0..2_000u128 {
+            session
+                .upsert_node("Person", id(i), &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        async fn lookup(session: &WriterSession, values: Vec<String>) -> Vec<Option<NodeId>> {
+            session
+                .snapshot()
+                .batch_lookup_nodes_by_property("Person", "name", &values)
+                .await
+                .unwrap()
+                .iter()
+                .map(|view| view.as_ref().map(|view| view.id))
+                .collect()
+        }
+        assert_eq!(lookup(&session, vec!["p5".into()]).await, vec![Some(id(5))]);
+        let cache = session.property_index_cache().clone();
+        assert_eq!(cache.claimant_base_count(), 1);
+
+        // Rename one row, delete one, move one to another label, add one.
+        session
+            .upsert_node("Person", id(5), &node_record("renamed", Some(1)))
+            .unwrap();
+        session.tombstone_node("Person", id(6)).unwrap();
+        let mut moved = node_record("p7", Some(1));
+        moved.labels.clear();
+        session.upsert_node("Robot", id(7), &moved).unwrap();
+        session
+            .upsert_node("Person", id(9_999), &node_record("p9999", Some(1)))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        cache.empty_current_claimant_cell_for_tests();
+
+        let rows = cache.memtable_population_rows();
+        let values: Vec<String> = ["p5", "renamed", "p6", "p7", "p8", "p9999", "Alice", "p1999"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        let caught_up = lookup(&session, values.clone()).await;
+        assert_eq!(
+            caught_up,
+            vec![
+                None,
+                Some(id(5)),
+                None,
+                None,
+                Some(id(8)),
+                Some(id(9_999)),
+                Some(alice),
+                Some(id(1_999)),
+            ]
+        );
+        let examined = cache.memtable_population_rows() - rows;
+        assert!(
+            examined <= 8,
+            "the catch-up must read the changed rows, not all 2,004: read {examined}"
+        );
+
+        // The same answers from a build over every buffered row.
+        cache.reset_memtable_claimants();
+        assert_eq!(cache.claimant_base_count(), 0);
+        assert_eq!(lookup(&session, values).await, caught_up);
+    }
+
     #[tokio::test]
     async fn memtable_claimants_carry_incrementally_across_existing_node_auto_commits() {
         const NODE_COUNT: u64 = 2_000;

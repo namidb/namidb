@@ -49,6 +49,28 @@ type GlobalPropertyIndices = HashMap<(u64, String), Arc<HashMap<String, Vec<Node
 /// low-cardinality values such as Bool.
 pub(crate) type MemtableClaimantIndex = PersistentHashMap<String, ClaimantIds>;
 
+/// A completed claimant map and the committed memtable it describes (see
+/// `PropertyIndexCache::claimant_bases`).
+#[derive(Debug, Clone)]
+pub(crate) struct ClaimantBase {
+    /// The property-index generation of the snapshot that built it.
+    pub(crate) generation: u64,
+    /// The dictionary id the label resolved to when it was built.
+    pub(crate) label_id: namidb_core::LabelId,
+    pub(crate) memtable: crate::memtable::MemtableSnapshot,
+    pub(crate) index: Arc<MemtableClaimantIndex>,
+}
+
+/// `NAMIDB_CLAIMANT_CATCH_UP` (default on): build a memtable claimant map
+/// from the previous one plus the rows changed since, instead of from every
+/// buffered row.
+pub(crate) const CLAIMANT_CATCH_UP_ENV: &str = "NAMIDB_CLAIMANT_CATCH_UP";
+
+pub(crate) fn claimant_catch_up_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_CATCH_UP_ENV))
+}
+
 /// `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` (default on): one build of a
 /// memtable claimant map per committed memtable at a time.
 pub(crate) const CLAIMANT_BUILD_SINGLE_FLIGHT_ENV: &str = "NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT";
@@ -1140,6 +1162,18 @@ pub struct PropertyIndexCache {
     /// node commits and reset on flush/pressure; immutable snapshots pin their
     /// own cell so representation changes cannot create false negatives.
     memtable_claimants: RwLock<Arc<MemtableClaimantCell>>,
+    /// The last claimant map built per `(label, property)`, with the
+    /// committed memtable it is exact for. A node commit that races a build
+    /// starts the next generation with an empty cell, and under a steady
+    /// stream of batched writes that was every generation: each one decoded
+    /// every buffered row again. A build now starts from this map and applies
+    /// only the rows that differ between its memtable and the snapshot's
+    /// (shared memtable subtrees are skipped). Dropped with the claimant
+    /// cells on flush, pressure and schema resets.
+    claimant_bases: std::sync::Mutex<HashMap<(String, String), ClaimantBase>>,
+    /// Bumped each time the kept claimant maps are dropped, so a build that
+    /// started before a flush cannot keep a map of the flushed memtable.
+    claimant_bases_epoch: AtomicU64,
     /// Complete label-agnostic fallback indexes. These are populated only
     /// when an older SST lacks the global equality sidecar; one all-node scan
     /// amortises every correlated `(n {key})` lookup that follows.
@@ -1348,6 +1382,99 @@ impl PropertyIndexCache {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The last completed claimant map of `(label, property)`, when it was
+    /// built at `generation` or earlier with the label resolved to
+    /// `label_id`.
+    pub(crate) fn claimant_base(
+        &self,
+        label: &str,
+        property: &str,
+        generation: u64,
+        label_id: namidb_core::LabelId,
+    ) -> Option<ClaimantBase> {
+        if !claimant_catch_up_enabled() {
+            return None;
+        }
+        self.claimant_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(label.to_string(), property.to_string()))
+            .filter(|base| base.generation <= generation && base.label_id == label_id)
+            .cloned()
+    }
+
+    /// The current value of the counter bumped whenever the kept claimant
+    /// maps are dropped; read before a build and passed back to
+    /// [`Self::keep_claimant_base`].
+    pub(crate) fn claimant_bases_epoch(&self) -> u64 {
+        self.claimant_bases_epoch.load(Ordering::Acquire)
+    }
+
+    /// Remember `index` as the claimant map of `memtable` unless a map of a
+    /// newer generation is already kept or the kept maps were dropped since
+    /// `epoch` was read.
+    pub(crate) fn keep_claimant_base(
+        &self,
+        label: &str,
+        property: &str,
+        epoch: u64,
+        base: ClaimantBase,
+    ) {
+        if !claimant_catch_up_enabled() {
+            return;
+        }
+        let mut bases = self
+            .claimant_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.claimant_bases_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        let key = (label.to_string(), property.to_string());
+        if bases
+            .get(&key)
+            .is_some_and(|kept| kept.generation > base.generation)
+        {
+            return;
+        }
+        let replaced = bases.insert(key, base);
+        drop(bases);
+        drop(replaced);
+    }
+
+    /// Forget every kept claimant map (flush, pressure, schema reset).
+    fn drop_claimant_bases(&self) {
+        let dropped = {
+            let mut bases = self
+                .claimant_bases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.claimant_bases_epoch.fetch_add(1, Ordering::AcqRel);
+            std::mem::take(&mut *bases)
+        };
+        drop(dropped);
+    }
+
+    /// Kept claimant maps (tests).
+    #[cfg(test)]
+    pub(crate) fn claimant_base_count(&self) -> usize {
+        self.claimant_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Start the current generation with an empty claimant cell, as a node
+    /// commit that raced a build does, keeping the claimant bases (tests).
+    #[cfg(test)]
+    pub(crate) fn empty_current_claimant_cell_for_tests(&self) {
+        *self
+            .memtable_claimants
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(MemtableClaimantCell::default());
     }
 
     pub(crate) fn get_memtable_claimants(
@@ -1823,6 +1950,7 @@ impl PropertyIndexCache {
     /// a concurrent pressure pass therefore cannot overwrite a just-applied
     /// count delta with its pre-commit copy.
     pub(crate) fn reset_preserving_node_counts(&self) {
+        self.drop_claimant_bases();
         let retired = {
             let _transition = self
                 .generation_transition
@@ -1870,6 +1998,7 @@ impl PropertyIndexCache {
     /// Called after committed node mutations and schema/index changes that
     /// can alter property lookup semantics, not representation-only flushes.
     pub fn reset(&self) {
+        self.drop_claimant_bases();
         let retired = {
             let _transition = self
                 .generation_transition
@@ -1917,6 +2046,7 @@ impl PropertyIndexCache {
     /// published before the flush retain the old cell; snapshots published
     /// after it start from an empty memtable and immutable sidecars.
     pub(crate) fn reset_memtable_claimants(&self) {
+        self.drop_claimant_bases();
         let retired = {
             let _transition = self
                 .generation_transition

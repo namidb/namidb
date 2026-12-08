@@ -2012,32 +2012,68 @@ impl<'mt> Snapshot<'mt> {
             _ => None,
         };
 
-        let mut index: HashMap<String, crate::property_index::ClaimantIds> = HashMap::new();
+        // A cached snapshot (no staged node rows in its overlay) can start
+        // from the last map built for this pair and apply only the rows that
+        // changed since (`PropertyIndexCache::claimant_bases`).
+        // The label must resolve to the same id for both maps: a row the
+        // last map skipped because its label was not in that snapshot's
+        // dictionary yet would otherwise stay skipped (unchanged rows are not
+        // looked at again).
+        let label_id = self.manifest.manifest.label_dict.id(label);
+        let catch_up = match (
+            &self.property_index_cache,
+            self.property_index_generation,
+            label_id,
+        ) {
+            (Some(cache), Some(generation), Some(label_id))
+                if self.memtable_claimant_cell.is_some()
+                    && self
+                        .overlay
+                        .as_ref()
+                        .is_none_or(|overlay| overlay.iter_nodes().next().is_none()) =>
+            {
+                Some((cache, generation, label_id, cache.claimant_bases_epoch()))
+            }
+            _ => None,
+        };
+        let base = catch_up.and_then(|(cache, generation, label_id, _)| {
+            cache.claimant_base(label, property, generation, label_id)
+        });
         let mut rows_examined = 0usize;
-        for (mk, entry) in self.node_entries() {
-            let MemKey::Node { id } = mk else {
-                continue;
-            };
-            rows_examined = rows_examined.saturating_add(1);
-            let MemOp::Upsert(payload) = &entry.op else {
-                continue;
-            };
-            let record = NodeWriteRecord::decode(payload)?;
-            if !label.is_empty()
-                && !record_carries_label(&record, label, &self.manifest.manifest.label_dict)
-            {
-                continue;
+        let index = match base {
+            Some(base) => {
+                let mut index = (*base.index).clone();
+                for (id, old, new) in base.memtable.node_changes_to(self.memtable) {
+                    rows_examined = rows_examined.saturating_add(1);
+                    if let Some(value) = self.claimant_value(old, label, property)? {
+                        if let Some(ids) = index.get_mut(&value) {
+                            ids.remove(&id);
+                            if ids.is_empty() {
+                                index.remove(&value);
+                            }
+                        }
+                    }
+                    if let Some(value) = self.claimant_value(new, label, property)? {
+                        index.entry(value).or_default().insert(id);
+                    }
+                }
+                index
             }
-            if let Some(value) = record
-                .properties
-                .get(property)
-                .and_then(crate::cache::encode_equality_property_value)
-            {
-                index.entry(value).or_default().insert(*id);
+            None => {
+                let mut index: HashMap<String, crate::property_index::ClaimantIds> = HashMap::new();
+                for (mk, entry) in self.node_entries() {
+                    let MemKey::Node { id } = mk else {
+                        continue;
+                    };
+                    rows_examined = rows_examined.saturating_add(1);
+                    if let Some(value) = self.claimant_value(Some(entry), label, property)? {
+                        index.entry(value).or_default().insert(*id);
+                    }
+                }
+                index.into_iter().collect()
             }
-        }
-        let index: Arc<crate::property_index::MemtableClaimantIndex> =
-            Arc::new(index.into_iter().collect());
+        };
+        let index: Arc<crate::property_index::MemtableClaimantIndex> = Arc::new(index);
         if let (Some(cache), Some(cell)) =
             (&self.property_index_cache, &self.memtable_claimant_cell)
         {
@@ -2048,8 +2084,48 @@ impl<'mt> Snapshot<'mt> {
                 property.to_string(),
                 index.clone(),
             );
+            if let Some((cache, generation, label_id, epoch)) = catch_up {
+                cache.keep_claimant_base(
+                    label,
+                    property,
+                    epoch,
+                    crate::property_index::ClaimantBase {
+                        generation,
+                        label_id,
+                        memtable: self.memtable.clone(),
+                        index: index.clone(),
+                    },
+                );
+            }
         }
         Ok(index)
+    }
+
+    /// The equality key `entry` claims for `(label, property)`: `None` for an
+    /// absent row, a tombstone, another label or a missing/unindexable value.
+    fn claimant_value(
+        &self,
+        entry: Option<&MemEntry>,
+        label: &str,
+        property: &str,
+    ) -> Result<Option<String>> {
+        let Some(MemEntry {
+            op: MemOp::Upsert(payload),
+            ..
+        }) = entry
+        else {
+            return Ok(None);
+        };
+        let record = NodeWriteRecord::decode(payload)?;
+        if !label.is_empty()
+            && !record_carries_label(&record, label, &self.manifest.manifest.label_dict)
+        {
+            return Ok(None);
+        }
+        Ok(record
+            .properties
+            .get(property)
+            .and_then(crate::cache::encode_equality_property_value))
     }
 
     /// Probe (and lazily populate) the writer-private committed+staged
