@@ -5772,30 +5772,85 @@ async fn bidirectional_search(
     dead: &std::collections::HashSet<NodeId>,
 ) -> Result<Option<(Vec<NodeId>, Vec<EdgeView>)>, ExecError> {
     use crate::exec::id_hash::{id_map, IdMap};
+    /// The relationship a node was first reached by.
+    enum Hop {
+        /// The start of a side.
+        Start,
+        /// A topology read (3.7, `shortest_topology`): the relationship is
+        /// rebuilt from its type, stored orientation and parallel ordinal
+        /// when the path is returned, instead of keeping a value (and its
+        /// type name) for every node the search reaches.
+        Compact {
+            type_index: u32,
+            ordinal: u32,
+            parent_is_src: bool,
+        },
+        /// Any other read: the relationship value as read.
+        Whole(Box<EdgeView>),
+    }
+    /// How a node was first reached on one side.
+    struct Reached {
+        depth: u32,
+        parent: NodeId,
+        hop: Hop,
+    }
     struct Side {
         depth: u32,
         frontier: Vec<NodeId>,
-        visited: IdMap<u32>,
-        parents: IdMap<(NodeId, EdgeView)>,
+        reached: IdMap<Reached>,
         /// Partner reads per expanded node on this side's last level: the
         /// estimate of what expanding the next level costs.
         edges_per_node: f64,
     }
     impl Side {
         fn new(start: NodeId) -> Self {
-            let mut visited = id_map(1);
-            visited.insert(start, 0);
+            let mut reached = id_map(1);
+            reached.insert(
+                start,
+                Reached {
+                    depth: 0,
+                    parent: start,
+                    hop: Hop::Start,
+                },
+            );
             Side {
                 depth: 0,
                 frontier: vec![start],
-                visited,
-                parents: id_map(0),
+                reached,
                 edges_per_node: 1.0,
             }
         }
         /// Estimated adjacency entries the next level reads.
         fn next_cost(&self) -> f64 {
             self.frontier.len() as f64 * self.edges_per_node.max(1.0)
+        }
+        /// The relationship `node` was reached by, and the node before it.
+        fn step_to(&self, node: NodeId, edge_types: &[String]) -> Option<(NodeId, EdgeView)> {
+            let reached = self.reached.get(&node)?;
+            let edge = match &reached.hop {
+                Hop::Start => return None,
+                Hop::Whole(edge) => (**edge).clone(),
+                Hop::Compact {
+                    type_index,
+                    ordinal,
+                    parent_is_src,
+                } => {
+                    let (src, dst) = if *parent_is_src {
+                        (reached.parent, node)
+                    } else {
+                        (node, reached.parent)
+                    };
+                    EdgeView {
+                        edge_type: edge_types[*type_index as usize].clone(),
+                        src,
+                        dst,
+                        properties: Default::default(),
+                        lsn: 0,
+                        ordinal: *ordinal,
+                    }
+                }
+            };
+            Some((reached.parent, edge))
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -5806,6 +5861,7 @@ async fn bidirectional_search(
         edge_types: &[String],
         dir: RelationshipDirection,
         edge_read_mode: EdgeReadMode,
+        compact: bool,
         best: &mut Option<(u32, NodeId)>,
         dead: &std::collections::HashSet<NodeId>,
     ) -> Result<(), ExecError> {
@@ -5826,15 +5882,33 @@ async fn bidirectional_search(
                 if dead.contains(&partner) {
                     continue;
                 }
-                match side.visited.entry(partner) {
-                    std::collections::hash_map::Entry::Occupied(_) => continue,
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(new_depth);
-                    }
-                }
-                side.parents.insert(partner, (node, edge));
-                if let Some(&other_depth) = other.visited.get(&partner) {
-                    let total = new_depth + other_depth;
+                let std::collections::hash_map::Entry::Vacant(slot) = side.reached.entry(partner)
+                else {
+                    continue;
+                };
+                let type_index = if compact {
+                    edge_types
+                        .iter()
+                        .position(|t| *t == edge.edge_type)
+                        .and_then(|i| u32::try_from(i).ok())
+                } else {
+                    None
+                };
+                let hop = match type_index {
+                    Some(type_index) => Hop::Compact {
+                        type_index,
+                        ordinal: edge.ordinal,
+                        parent_is_src: edge.src == node,
+                    },
+                    None => Hop::Whole(Box::new(edge)),
+                };
+                slot.insert(Reached {
+                    depth: new_depth,
+                    parent: node,
+                    hop,
+                });
+                if let Some(other_reached) = other.reached.get(&partner) {
+                    let total = new_depth + other_reached.depth;
                     if best.is_none_or(|(current, _)| total < current) {
                         *best = Some((total, partner));
                     }
@@ -5848,6 +5922,10 @@ async fn bidirectional_search(
         Ok(())
     }
 
+    // Topology reads carry no relationship value worth keeping per node
+    // (no properties are read, and a value is only observed once
+    // `shortest_topology` refills it): keep its identity in a few bytes.
+    let compact = edge_read_mode == EdgeReadMode::Topology && shortest_topology::enabled();
     let mut fwd = Side::new(src);
     let mut bwd = Side::new(dst);
     let flipped = flip_direction(direction);
@@ -5857,7 +5935,7 @@ async fn bidirectional_search(
         // under the query's deadline and working-memory budget.
         crate::exec::limits::check_deadline()?;
         crate::exec::memory::check_transient(
-            (fwd.parents.len() + bwd.parents.len())
+            (fwd.reached.len() + bwd.reached.len())
                 .saturating_mul(BIDIRECTIONAL_ENTRY_BYTES)
                 .saturating_add((fwd.frontier.len() + bwd.frontier.len()).saturating_mul(16)),
         )?;
@@ -5881,6 +5959,7 @@ async fn bidirectional_search(
                 edge_types,
                 direction,
                 edge_read_mode,
+                compact,
                 &mut best,
                 dead,
             )
@@ -5893,6 +5972,7 @@ async fn bidirectional_search(
                 edge_types,
                 flipped,
                 edge_read_mode,
+                compact,
                 &mut best,
                 dead,
             )
@@ -5915,10 +5995,8 @@ async fn bidirectional_search(
     let mut cursor = meet;
     while cursor != src {
         let (parent, edge) = fwd
-            .parents
-            .get(&cursor)
-            .expect("forward parent chain")
-            .clone();
+            .step_to(cursor, edge_types)
+            .expect("forward parent chain");
         edges.push(edge);
         nodes.push(parent);
         cursor = parent;
@@ -5928,10 +6006,8 @@ async fn bidirectional_search(
     let mut cursor = meet;
     while cursor != dst {
         let (parent, edge) = bwd
-            .parents
-            .get(&cursor)
-            .expect("backward parent chain")
-            .clone();
+            .step_to(cursor, edge_types)
+            .expect("backward parent chain");
         edges.push(edge);
         nodes.push(parent);
         cursor = parent;
