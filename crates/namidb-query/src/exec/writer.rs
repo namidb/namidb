@@ -559,6 +559,7 @@ fn execute_write_inner_mode<'a>(
                 } else {
                     Vec::new()
                 };
+                let mut out_meter = OutputMeter::new();
                 if let Some(PreparedSingleNodeMergeBatch {
                     rows: prepared,
                     mut prefetched_nodes,
@@ -583,6 +584,7 @@ fn execute_write_inner_mode<'a>(
                         .await?;
                         if retain_output {
                             out.extend(merged);
+                            out_meter.observe(&out)?;
                         }
                     }
                 } else if let Some(PreparedBoundRelationshipMergeBatch {
@@ -610,6 +612,7 @@ fn execute_write_inner_mode<'a>(
                         .await?;
                         if retain_output {
                             out.extend(merged);
+                            out_meter.observe(&out)?;
                         }
                     }
                 } else {
@@ -631,6 +634,7 @@ fn execute_write_inner_mode<'a>(
                         .await?;
                         if retain_output {
                             out.extend(merged);
+                            out_meter.observe(&out)?;
                         }
                     }
                 }
@@ -682,6 +686,8 @@ fn execute_write_inner_mode<'a>(
                 } else {
                     Vec::new()
                 };
+                let mut out_meter = OutputMeter::new();
+                let mut probe = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
                     crate::exec::limits::check_deadline()?;
                     let sub_rows = exec_foreach_body_mode(
@@ -695,12 +701,14 @@ fn execute_write_inner_mode<'a>(
                     .await?;
                     if retain_output {
                         for s in sub_rows {
+                            probe.tick()?;
                             let mut merged = row.clone();
                             for (k, v) in &s.bindings {
                                 merged.set(k.clone(), v.clone());
                             }
                             out.push(merged);
                         }
+                        out_meter.observe(&out)?;
                     }
                 }
                 Ok(out)
@@ -765,7 +773,11 @@ fn execute_write_inner_mode<'a>(
             LogicalPlan::Filter { input, predicate } => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
                 let mut out = Vec::with_capacity(rows.len());
+                // 3.7: a filter over a large written input probes the
+                // deadline like the read path's.
+                let mut probe = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
+                    probe.tick()?;
                     let v = evaluate(predicate, &row, params)?;
                     if retain_output && v.as_bool() == Some(true) {
                         out.push(row);
@@ -2293,7 +2305,9 @@ fn exec_foreach_body_mode<'a>(
                 } else {
                     Vec::new()
                 };
+                let mut out_meter = OutputMeter::new();
                 for row in rows {
+                    crate::exec::limits::check_deadline()?;
                     let merged = apply_merge(
                         pattern,
                         on_match_sets,
@@ -2310,6 +2324,7 @@ fn exec_foreach_body_mode<'a>(
                     .await?;
                     if retain_output {
                         out.extend(merged);
+                        out_meter.observe(&out)?;
                     }
                 }
                 Ok(out)
@@ -2348,6 +2363,37 @@ fn exec_foreach_body_mode<'a>(
         }
     }
     .boxed()
+}
+
+/// 3.7: rows a write operator multiplies (`MERGE` matching several existing
+/// patterns per input row, a writing `CALL` subquery) count against the
+/// statement's working-memory budget as they accumulate, as `UNWIND`'s do.
+/// Before, `UNWIND range(1, 6000) AS i MERGE (n:N) RETURN count(*)` over
+/// 2,000 `N` nodes grew to 3.6 GB under a 256 MiB budget and stopped only
+/// at the write timeout.
+struct OutputMeter {
+    meter: crate::exec::memory::GrowthMeter,
+    next: usize,
+}
+
+impl OutputMeter {
+    fn new() -> Self {
+        Self {
+            meter: crate::exec::memory::GrowthMeter::new(),
+            next: 0,
+        }
+    }
+
+    /// Account `out`'s new rows once at least a stride of them arrived.
+    fn observe(&mut self, out: &Vec<Row>) -> Result<(), ExecError> {
+        if out.len() >= self.next {
+            self.meter.observe(out)?;
+            self.next = out
+                .len()
+                .saturating_add(namidb_storage::cancel::CHECK_STRIDE);
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
