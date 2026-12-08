@@ -1875,6 +1875,13 @@ trait PagedRangeSource: Send + Sync {
     async fn read_range(&self, range: Range<u64>) -> Result<Bytes>;
     async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>>;
 
+    /// The external values (postings, records) a point probe of a `kind`
+    /// tree matched, in input order. Default: [`Self::read_ranges`].
+    async fn read_values(&self, kind: PagedIndexKind, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        let _ = kind;
+        self.read_ranges(ranges).await
+    }
+
     /// The decoded-page cache's handle on this object, when it may be
     /// cached (see [`page_cache`]).
     fn decoded_pages(&self) -> Option<page_cache::ObjectPages> {
@@ -1903,6 +1910,43 @@ impl PagedRangeSource for LegacyObjectRangeSource {
 /// Probes of at most this many pages per level read exactly those pages; a
 /// wider probe reads whole cache pages, which its neighbouring pages share.
 const NARROW_PROBE_PAGES: usize = 16;
+
+/// Environment switch (3.7); `0` / `off` / `false` reads and warms every
+/// short posting as a block of its own, as 3.6 did.
+pub const INDEX_VALUE_PAGES_ENV: &str = "NAMIDB_INDEX_VALUE_PAGES";
+
+/// Equality postings of at most this many bytes (a unique key's 16 bytes, a
+/// short posting list) that a point probe reads go through the value pages
+/// holding them, which their key-order neighbours share; see
+/// [`PagedRangeSource::read_values`].
+pub(crate) const SHORT_VALUE_MAX_BYTES: u64 = 1024;
+
+static VALUE_PAGES_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Force short-value pages on or off for the whole process (`None` =
+/// environment). For tests and benchmarks.
+pub fn set_index_value_pages_for_tests(enabled: Option<bool>) {
+    VALUE_PAGES_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether short postings are read and warmed as value pages (on unless
+/// `NAMIDB_INDEX_VALUE_PAGES=0`).
+pub fn index_value_pages_enabled() -> bool {
+    match VALUE_PAGES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(INDEX_VALUE_PAGES_ENV))
+}
 
 // B+tree pages, headers and value records are self-contained blocks read
 // with the same bounds by every probe: a narrow probe caches each as its own
@@ -1947,6 +1991,77 @@ impl PagedRangeSource for PinnedObjectRangeSource {
             })
             .collect())
     }
+
+    /// An equality tree's short postings (a unique key's 16 bytes) are read
+    /// through the aligned value pages that hold them. Postings are written
+    /// in key order, so one value page holds a few hundred neighbours: read
+    /// as exact blocks, every first lookup of a key was one more dependent
+    /// GET after its leaf, and the leaf warm-up could afford to prime only
+    /// part of them; as value pages, a first miss caches the neighbours too
+    /// and the warm-up primes a whole value region for the bytes it holds
+    /// (see [`warm::warm_paged_leaves`]). Records, longer postings and wide
+    /// batches read as [`Self::read_ranges`] does.
+    async fn read_values(&self, kind: PagedIndexKind, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        let size = self.object_size();
+        if kind != PagedIndexKind::Equality
+            || !index_value_pages_enabled()
+            || !self.caches_ranges()
+            || ranges.len() > NARROW_PROBE_PAGES
+            || ranges.iter().any(|range| {
+                range.start >= range.end
+                    || range.end > size
+                    || range.end - range.start > SHORT_VALUE_MAX_BYTES
+            })
+        {
+            return <Self as PagedRangeSource>::read_ranges(self, ranges).await;
+        }
+        let covering: Vec<Vec<Range<u64>>> = ranges
+            .iter()
+            .map(|range| value_pages_covering(range, size))
+            .collect();
+        let mut pages: Vec<Range<u64>> = covering.iter().flatten().cloned().collect();
+        pages.sort_by_key(|page| page.start);
+        pages.dedup();
+        let bodies = self
+            .read_ranges_as(&pages, crate::range_cache::ReadGranularity::Block)
+            .await?;
+        let by_start: BTreeMap<u64, Bytes> =
+            pages.iter().map(|page| page.start).zip(bodies).collect();
+        ranges
+            .iter()
+            .zip(covering)
+            .map(|(range, cover)| {
+                let mut value = BytesMut::with_capacity((range.end - range.start) as usize);
+                for page in &cover {
+                    let body = &by_start[&page.start];
+                    if body.len() as u64 != page.end - page.start {
+                        return Err(Error::invariant("short paged-index value page"));
+                    }
+                    let from = range.start.max(page.start) - page.start;
+                    let to = range.end.min(page.end) - page.start;
+                    value.extend_from_slice(&body[from as usize..to as usize]);
+                }
+                Ok(value.freeze())
+            })
+            .collect()
+    }
+}
+
+/// Value pages: aligned windows of the object this many bytes long, each a
+/// range-cache entry of its own.
+pub(crate) const VALUE_PAGE_BYTES: u64 = PAGE_SIZE as u64;
+
+/// The value pages covering `range` in an object of `size` bytes, in order
+/// (the last one cut at the end of the object).
+pub(crate) fn value_pages_covering(range: &Range<u64>, size: u64) -> Vec<Range<u64>> {
+    let mut pages = Vec::new();
+    let mut at = range.start / VALUE_PAGE_BYTES * VALUE_PAGE_BYTES;
+    while at < range.end && at < size {
+        let end = at.saturating_add(VALUE_PAGE_BYTES).min(size);
+        pages.push(at..end);
+        at = end;
+    }
+    pages
 }
 
 /// Ranges of a sparse batch closer than this are read with one request.
@@ -3624,7 +3739,7 @@ async fn probe_at_source_cached(
             .map(|(_, range, _, _)| range.clone())
             .collect();
         crate::cancel::check()?;
-        let values = source.read_ranges(&value_ranges).await?;
+        let values = source.read_values(expected, &value_ranges).await?;
         if values.len() != value_ranges.len() {
             return Err(Error::invariant(format!(
                 "paged range source returned {} values for {} ranges",
@@ -3784,7 +3899,7 @@ async fn probe_at_source_paged(
     }
     let value_ranges: Vec<_> = external.iter().map(|(_, range, _)| range.clone()).collect();
     crate::cancel::check()?;
-    let values = source.read_ranges(&value_ranges).await?;
+    let values = source.read_values(expected, &value_ranges).await?;
     if values.len() != value_ranges.len() {
         return Err(Error::invariant(format!(
             "paged range source returned {} values for {} ranges",
@@ -5616,5 +5731,112 @@ mod tests {
             0,
             "every range GET must carry version or If-Match"
         );
+    }
+
+    /// One unique-key probe of `key` on `source`; the GETs it issued.
+    async fn unique_posting_gets(
+        store: &RangeProbeStore,
+        source: &PinnedObjectRangeSource,
+        key: u128,
+    ) -> usize {
+        let before = store.state.range_gets.load(Ordering::SeqCst);
+        let (found, _) =
+            probe_equality_limited_from_source(source, &[format!("key-{key:08}")], None)
+                .await
+                .unwrap();
+        assert_eq!(found.get(&format!("key-{key:08}")), Some(&vec![id(key)]));
+        store.state.range_gets.load(Ordering::SeqCst) - before
+    }
+
+    fn unique_postings(keys: u128) -> Bytes {
+        let postings: BTreeMap<String, Vec<[u8; 16]>> = (0..keys)
+            .map(|n| (format!("key-{n:08}"), vec![id(n)]))
+            .collect();
+        build_equality(&postings).unwrap()
+    }
+
+    /// 3.7: a unique key's 16-byte posting is read through the value page
+    /// that holds it, so the first probe of a key whose
+    /// leaf is already cached reads nothing when a neighbour's probe read
+    /// that page. Read as an exact block (the switch off, as 3.6) every
+    /// first lookup of a key paid one more GET.
+    #[tokio::test]
+    async fn neighbouring_postings_share_their_value_page() {
+        set_index_page_cache_for_tests(Some(false));
+        let body = unique_postings(20_000);
+        for (pages, neighbour_gets) in [(true, 0), (false, 1)] {
+            set_index_value_pages_for_tests(Some(pages));
+            let store = RangeProbeStore::new(Duration::ZERO);
+            let path = Path::from("pinned/value-pages.pidx");
+            store
+                .put(&path, PutPayload::from(body.clone()))
+                .await
+                .unwrap();
+            let cache = ImmutableRangeCache::open(page_cache_config())
+                .await
+                .unwrap();
+            let source = pinned_test_source(store.clone(), &path, Some(cache)).await;
+            assert!(unique_posting_gets(&store, &source, 100).await > 0);
+            assert_eq!(
+                unique_posting_gets(&store, &source, 101).await,
+                neighbour_gets,
+                "value pages {pages}"
+            );
+            // A repeated probe reads nothing either way.
+            assert_eq!(unique_posting_gets(&store, &source, 101).await, 0);
+        }
+        set_index_value_pages_for_tests(None);
+        set_index_page_cache_for_tests(None);
+    }
+
+    /// 3.7: the leaf warm-up primes short postings as the value pages probes
+    /// look up: after it no probe reads anything, and the postings cost the
+    /// budget their pages, not a cached block per key.
+    #[tokio::test]
+    async fn warmed_postings_are_the_pages_probes_read() {
+        set_index_page_cache_for_tests(Some(false));
+        let body = unique_postings(20_000);
+        let mut charged = Vec::new();
+        for pages in [true, false] {
+            set_index_value_pages_for_tests(Some(pages));
+            let store = RangeProbeStore::new(Duration::ZERO);
+            let path = Path::from("pinned/value-warm.pidx");
+            store
+                .put(&path, PutPayload::from(body.clone()))
+                .await
+                .unwrap();
+            let mut config = RangeCacheConfig::memory_only(64 * 1024 * 1024);
+            config.max_entry_bytes = 64 * 1024;
+            config.page_size_bytes = PAGE_SIZE;
+            config.key_namespace = "paged-index-warm-tests".into();
+            let cache = ImmutableRangeCache::open(config).await.unwrap();
+            let source = pinned_test_source(store.clone(), &path, Some(cache)).await;
+            let plan = warm_paged_navigation(&source, PagedTreeShape::Property)
+                .await
+                .unwrap()
+                .expect("a range cache warms");
+            let budget = plan.leaf_cost() + plan.posting_cost();
+            let mut remaining = budget;
+            let warmed = warm_paged_leaves(&source, &plan, true, &mut remaining)
+                .await
+                .unwrap();
+            assert_eq!(warmed.postings, 20_000, "value pages {pages}");
+            charged.push(budget - remaining);
+            for key in [0u128, 7_777, 19_999] {
+                assert_eq!(
+                    unique_posting_gets(&store, &source, key).await,
+                    0,
+                    "value pages {pages}, key {key}"
+                );
+            }
+        }
+        assert!(
+            charged[0] * 4 < charged[1],
+            "pages charge {} against blocks {}",
+            charged[0],
+            charged[1]
+        );
+        set_index_value_pages_for_tests(None);
+        set_index_page_cache_for_tests(None);
     }
 }

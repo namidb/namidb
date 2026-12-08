@@ -26,7 +26,7 @@ use std::ops::Range;
 use super::{
     external_value_range, header_range_at, page_range_at, parse_leaf, Header, LeafValue,
     PagedFormat, PagedIndexKind, HEADER_SIZE, LABEL_FOOTER_BYTES, PAGE_SIZE,
-    PREFETCH_NODE_RECORD_INTERNAL_PAGES,
+    PREFETCH_NODE_RECORD_INTERNAL_PAGES, SHORT_VALUE_MAX_BYTES, VALUE_PAGE_BYTES,
 };
 use crate::error::{Error, Result};
 use crate::range_cache::{PinnedObjectRangeSource, ReadGranularity};
@@ -76,6 +76,17 @@ impl PagedLeafPlan {
     pub fn posting_cost(&self) -> u64 {
         if self.kind != PagedIndexKind::Equality {
             return 0;
+        }
+        if super::index_value_pages_enabled() {
+            // Short postings are primed as the value pages that hold them
+            // (one entry per page, not per key).
+            let page = VALUE_PAGE_BYTES;
+            let pages = self
+                .entry_count
+                .saturating_mul(UNIQUE_POSTING_BYTES)
+                .div_ceil(page)
+                .saturating_add(1);
+            return pages.saturating_mul(page + ENTRY_OVERHEAD_BYTES);
         }
         self.entry_count
             .saturating_mul(UNIQUE_POSTING_BYTES + ENTRY_OVERHEAD_BYTES)
@@ -250,6 +261,11 @@ pub async fn warm_paged_leaves(
     }
     *remaining -= leaf_cost;
     let mut postings_fit = postings && plan.kind == PagedIndexKind::Equality;
+    // Short postings go in as the value pages a probe's value read looks up
+    // (see `PagedRangeSource::read_values`), each page charged once.
+    let value_pages = super::index_value_pages_enabled();
+    let object_size = source.object_size();
+    let mut primed_value_pages: std::collections::BTreeSet<u64> = Default::default();
     let mut first = 0u32;
     while first < plan.leaf_count {
         crate::cancel::check()?;
@@ -269,6 +285,8 @@ pub async fn warm_paged_leaves(
         // Postings are written in key order, so a chunk's postings are
         // neighbours in the value region.
         let mut postings: Vec<Range<u64>> = Vec::new();
+        let mut value_page_ranges: Vec<Range<u64>> = Vec::new();
+        let mut paged_postings = 0usize;
         'pages: for page in &pages {
             // A page that fails validation is left to the probe, which
             // reports it.
@@ -282,20 +300,45 @@ pub async fn warm_paged_leaves(
                 if len == 0 || len > WARM_MAX_POSTING_BYTES {
                     continue;
                 }
+                let range = external_value_range(plan.values_offset, offset, len as usize)?;
+                if value_pages
+                    && u64::from(len) <= SHORT_VALUE_MAX_BYTES
+                    && range.end <= object_size
+                {
+                    for page in super::value_pages_covering(&range, object_size) {
+                        if primed_value_pages.contains(&page.start) {
+                            continue;
+                        }
+                        let cost = (page.end - page.start) + ENTRY_OVERHEAD_BYTES;
+                        if cost > *remaining {
+                            postings_fit = false;
+                            break 'pages;
+                        }
+                        *remaining -= cost;
+                        primed_value_pages.insert(page.start);
+                        value_page_ranges.push(page);
+                    }
+                    paged_postings += 1;
+                    continue;
+                }
                 let cost = u64::from(len) + ENTRY_OVERHEAD_BYTES;
                 if cost > *remaining {
                     postings_fit = false;
                     break 'pages;
                 }
                 *remaining -= cost;
-                postings.push(external_value_range(
-                    plan.values_offset,
-                    offset,
-                    len as usize,
-                )?);
+                postings.push(range);
             }
         }
         drop(pages);
+        if !value_page_ranges.is_empty() {
+            value_page_ranges.sort_by_key(|range| range.start);
+            let primed = prime(source, &value_page_ranges).await?;
+            warmed.postings += paged_postings;
+            warmed.bytes = warmed
+                .bytes
+                .saturating_add(primed.iter().map(|page| page.len() as u64).sum::<u64>());
+        }
         postings.sort_by_key(|range| (range.start, range.end));
         postings.dedup();
         // Priming needs disjoint blocks; overlapping postings (never written

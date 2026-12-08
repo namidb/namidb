@@ -237,6 +237,10 @@ pub use sst::paged_index::{
     clear_index_page_cache, index_page_cache_bytes, index_page_cache_counts,
     set_index_page_cache_for_tests, INDEX_PAGE_CACHE_ENV,
 };
+// 3.7: short index postings read and warmed by the 4 KiB value page.
+pub use sst::paged_index::{
+    index_value_pages_enabled, set_index_value_pages_for_tests, INDEX_VALUE_PAGES_ENV,
+};
 // 3.6 p2
 pub use follower::{
     follower_counters, ApplyStats, Follower, FollowerCountersSnapshot, FollowerOptions,

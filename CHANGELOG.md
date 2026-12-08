@@ -1441,6 +1441,32 @@ format 2). See **Upgrade and rollback**.
   a person's messages expand 20 replies instead of about 2,100 and take
   about 4.5 ms instead of 8.4 ms with one connection.
   `NAMIDB_TOPN_BELOW_EXPAND=0` expands every input row.
+- **Unique-key lookups on a cold or small cache read their postings by the
+  page.** A lookup through a unique or equality index reads the key's leaf,
+  then its posting (16 bytes for a unique key) from the index's value
+  region. Each posting was read and cached as a block of its own, so every
+  first lookup of a key paid one more dependent object-store GET, and the
+  leaf warm-up charged each posting about 270 bytes of its budget. 3.6.1 had
+  the same reads, but its larger range-page share let the warm-up prime
+  every posting; the 3.7 split of `NAMIDB_CACHE_MAX_BYTES` (node views,
+  adjacency and projected reads have their own shares) leaves the range
+  pages less (0.5 GiB of a 3 GiB maximum in the measured deployment, against
+  1.7 GiB on 3.6.1), and the postings no longer fit. Point reads that keep
+  meeting new keys were then slower than on 3.6.1: graph point and one-hop
+  reads at 64 connections against an S3-compatible store in a 3-CPU, 8 GiB
+  container ran 23 to 32% slower. Postings of up to 1 KiB that
+  a point probe reads now come from the aligned 4 KiB value page that holds
+  them, cached as one entry, which a few hundred neighbouring keys share;
+  the leaf warm-up primes those same pages, charged once per page, so a
+  unique index's postings cost it about 16 bytes per key instead of about
+  270. Answers are unchanged; records, longer postings and wide batches read
+  as before. In that deployment, after a restart, the reads now issue
+  0.84 to 1.0 object-store GETs per statement, against 1.9 to 2.1 before
+  and 1.1 to 1.25 on 3.6.1; the median of three alternated runs on a
+  shared host went from 448 to 812 statements/s at 64 connections and from
+  466 to 1,120 at 22 (3.6.1: 743 and 902).
+  `NAMIDB_INDEX_VALUE_PAGES=0` reads and warms every posting as its own
+  block again.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -1808,6 +1834,7 @@ under **Known differences**.
   | `NAMIDB_LABEL_SCAN_POSTINGS` | on | Projected scans of a small label read its rows by id; `0` keeps the structural pass. |
   | `NAMIDB_SCAN_PREDICATE_FIRST` | on | A filter hands the label scan below it its comparisons with parameters, and the scan tests them before building nodes; `0` builds every node and filters. |
   | `NAMIDB_INDEX_PAGE_CACHE` | on, a sixteenth of the range-page tier, inside it | Decoded index pages answer point probes; `0` reads every probe through the range reads. |
+  | `NAMIDB_INDEX_VALUE_PAGES` | on | Short index postings are read and warmed by the 4 KiB value page; `0` reads and warms each posting as its own block. |
   | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
   | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
   | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
