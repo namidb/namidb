@@ -828,6 +828,13 @@ under **Known differences**.
   9007199254740992.0` is false. The reference engine answers true when both
   sides are literals (it folds them to floats first) and false through
   variables.
+- `DISTINCT`, grouping keys and `count(DISTINCT …)` keep an integer apart
+  from the equal float (`1` and `1.0`, also inside lists and maps), although
+  `1 = 1.0` is true; the reference engine treats them as one value. `-0.0`
+  and `0.0` are one value in both.
+- `UNWIND` of a value that is neither a list nor null is an error; the
+  reference engine unwinds it as a list of one. `x IN v` with a `v` that is
+  not a list is null; the reference engine refuses such a parameter.
 - Integer overflow is an error (`abs(-9223372036854775808)`,
   `-9223372036854775808 / -1`, the negation of the smallest integer, `+`,
   `-`, `*`); the reference engine returns the wrapped value.
