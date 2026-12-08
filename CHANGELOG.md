@@ -1863,6 +1863,16 @@ under **Known differences**.
   `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` (default 1000). `0` restores the
   3.6 behaviour. `namidb_concurrent_write_scan_memo_probes_total` counts the
   probes.
+- **Concurrent-write forks started at any memory level.** A fork's lookups
+  over the buffered rows are not charged to the statement as they grow, and
+  the check before a fork looked only at the query memory pool (64 MB
+  reserved while the process was at 8 GB in the case above). A statement now
+  runs on the writer, queued behind it, instead of forking while the
+  process is at or above the reclaim threshold (90% of
+  `NAMIDB_MEMORY_MAX_BYTES`); it is admitted and answered as before, and
+  forks resume when memory comes back down. Counted in
+  `namidb_concurrent_write_fallbacks_total{reason="memory"}`.
+  `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE=0` restores the 3.6 check.
 
 ### Known differences
 
@@ -2049,6 +2059,7 @@ under **Known differences**.
   | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
   | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
   | `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` | `1000` | When the population-scan memo of a label expires, one statement probes a fork while the others stay on the writer, until the probe answers or this many milliseconds pass; `0` lets every queued statement fork at once (3.6). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE` | on | A statement runs on the writer instead of a concurrent-write fork while resident memory is at or above 90% of `NAMIDB_MEMORY_MAX_BYTES`; `0` restores the 3.6 check (query memory pool only). |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
   | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
   | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |

@@ -573,10 +573,12 @@ where
         // 3.6 c-write (SRV-6): the budget exists before the fork, and a
         // shared pool without room for one more statement sends this one to
         // the writer instead of starting a fork that buffers a write set.
+        // 3.7: so does a process at its reclaim threshold, whatever the pool
+        // holds (a fork's lookups are not charged to it as they grow).
         let budget = new_budget();
         if budget
             .as_deref()
-            .is_some_and(|budget| !budget.pool_has_room())
+            .is_some_and(|budget| !budget.pool_has_room() || !budget.fork_has_room())
         {
             break Fallback::Memory;
         }

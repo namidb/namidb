@@ -51,6 +51,19 @@ const RESUME_PERCENT: usize = 80;
 const HARD_RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
 
 // 3.6 c-cold: trim the allocator before clearing the read caches.
+/// `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE=0`: a concurrent-write fork
+/// starts whatever the process's resident memory (3.6). By default a
+/// statement runs on the writer instead while the process is at or above
+/// the reclaim threshold.
+pub const FORK_PRESSURE_GATE_ENV: &str = "NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE";
+
+fn fork_pressure_gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(FORK_PRESSURE_GATE_ENV).map_or(true, |value| value.trim() != "0")
+    })
+}
+
 /// `NAMIDB_RECLAIM_TRIM_FIRST=0`: every reclaim clears the caches (3.5.5).
 pub const RECLAIM_TRIM_FIRST_ENV: &str = "NAMIDB_RECLAIM_TRIM_FIRST";
 /// Shortest gap between two trim-only reclaims.
@@ -563,8 +576,25 @@ impl MemoryGovernor {
         if self.max_bytes > 0 {
             let governor = Arc::clone(self);
             budget = budget.with_probe(Arc::new(move || governor.probe_running_query()));
+            if fork_pressure_gate() {
+                let governor = Arc::clone(self);
+                budget = budget.with_fork_room(Arc::new(move || governor.fork_has_room()));
+            }
         }
         Some(Arc::new(budget))
+    }
+
+    /// Whether a concurrent-write fork may start: the process is below the
+    /// reclaim threshold ([`RECLAIM_PERCENT`] of the ceiling). A fork's
+    /// lookups over the buffered rows are not charged as they grow, so it
+    /// starts only with that headroom; otherwise the statement runs on the
+    /// writer, queued behind it, where the writer's own index answers it.
+    fn fork_has_room(&self) -> bool {
+        let Some(resident) = (self.resident_sampler)() else {
+            return true;
+        };
+        self.resident_bytes.store(resident, Ordering::Relaxed);
+        resident < self.reclaim_bytes
     }
 
     /// Resident-memory probe for a running query: `Some((resident, max))`

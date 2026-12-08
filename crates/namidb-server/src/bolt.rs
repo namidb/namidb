@@ -4354,6 +4354,85 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(300));
     }
 
+    /// Bolt auto-commit writes against a small memory limit: while the
+    /// process sits at the reclaim threshold, below the ceiling, every
+    /// statement is admitted and runs queued on the writer instead of
+    /// starting a concurrent-write fork whose lookups are not charged as they
+    /// grow; with headroom back they fork again. 64 sessions writing at once
+    /// all complete either way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bolt_writes_under_memory_pressure_queue_on_the_writer() {
+        use std::sync::atomic::AtomicUsize;
+        static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+        const MAX: usize = 1 << 30;
+        let memory_fallbacks = || {
+            crate::concurrent_write::metrics()
+                .fallbacks
+                .iter()
+                .find(|(reason, _)| *reason == "memory")
+                .map_or(0, |(_, count)| *count)
+        };
+        let (store, paths) = namidb_storage::parse_uri("memory://bolt-write-pressure").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(MAX)
+                .with_resident_sampler(|| Some(RESIDENT.load(Ordering::Relaxed))),
+        );
+        let state = AppState::new(writer, None, "bolt-write-pressure".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let backend = |_| {
+            Arc::new(ServerBackend::new(
+                state.clone(),
+                Arc::new(std::sync::Mutex::new(None)),
+            ))
+        };
+        let write_all = |base: i64| {
+            let sessions: Vec<_> = (0..64).map(backend).collect();
+            async move {
+                let runs = sessions.into_iter().enumerate().map(|(i, session)| {
+                    tokio::spawn(async move {
+                        let mut params = Params::new();
+                        params.insert(
+                            "id".into(),
+                            namidb_query::RuntimeValue::Integer(base + i as i64),
+                        );
+                        session
+                            .run("CREATE (:P {id: $id})", params)
+                            .await
+                            .map(|_| ())
+                    })
+                });
+                for run in futures::future::join_all(runs).await {
+                    run.unwrap().expect("admitted and written");
+                }
+            }
+        };
+
+        // 95% of the ceiling: past the reclaim threshold (90%), still
+        // admitted at statement start.
+        RESIDENT.store(MAX / 100 * 95, Ordering::Relaxed);
+        let before = memory_fallbacks();
+        write_all(0).await;
+        assert!(
+            memory_fallbacks() - before >= 64,
+            "every write ran on the writer: {} of 64",
+            memory_fallbacks() - before
+        );
+        assert_eq!(governor.rejected_queries(), 0);
+
+        // Headroom back: the statements fork again.
+        RESIDENT.store(MAX / 2, Ordering::Relaxed);
+        let before = memory_fallbacks();
+        let attempts = crate::concurrent_write::metrics().attempts;
+        write_all(1_000).await;
+        assert!(crate::concurrent_write::metrics().attempts > attempts);
+        assert_eq!(memory_fallbacks(), before, "no write was held back");
+
+        assert_eq!(bolt_count(&backend(0), "P").await, 128);
+    }
+
     /// BEGIN with access mode `r` (every driver `execute_read`) runs on a
     /// snapshot: it neither waits for nor holds the writer lock, and it
     /// keeps reading the state it pinned at BEGIN.

@@ -267,6 +267,11 @@ impl QueryMemoryPool {
 /// the process is at or above its ceiling, `None` otherwise.
 pub type MemoryProbe = Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>;
 
+/// Whether the process has room to start work it cannot charge to a
+/// statement budget as it goes (a concurrent-write fork, see
+/// [`QueryMemoryBudget::with_fork_room`]).
+pub type ForkRoom = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// One query's working-memory account. Create one per statement, scope it
 /// with [`with_query_memory`], and keep the `Arc` to charge work done after
 /// execution (for example, building a response body) with [`Self::charge`].
@@ -278,6 +283,7 @@ pub struct QueryMemoryBudget {
     pool: Option<Arc<QueryMemoryPool>>,
     pool_held: AtomicUsize,
     probe: Option<MemoryProbe>,
+    fork_room: Option<ForkRoom>,
     next_probe_at: AtomicUsize,
     /// Rows a storage read has kept for the operator that is running,
     /// reported through the storage [`namidb_storage::cancel::MemoryHook`].
@@ -318,6 +324,7 @@ impl QueryMemoryBudget {
             pool: None,
             pool_held: AtomicUsize::new(0),
             probe: None,
+            fork_room: None,
             next_probe_at: AtomicUsize::new(PROBE_INTERVAL_BYTES),
             storage_bytes: AtomicUsize::new(0),
             exceeded: Mutex::new(None),
@@ -338,6 +345,21 @@ impl QueryMemoryBudget {
     pub fn with_probe(mut self, probe: MemoryProbe) -> Self {
         self.probe = Some(probe);
         self
+    }
+
+    /// Ask `room` before a statement starts a concurrent-write fork: a fork
+    /// does lookup work over the buffered rows that it does not charge as
+    /// it goes, so a process near its ceiling runs the statement on the
+    /// writer instead.
+    pub fn with_fork_room(mut self, room: ForkRoom) -> Self {
+        self.fork_room = Some(room);
+        self
+    }
+
+    /// Whether a concurrent-write fork may start now ([`Self::with_fork_room`];
+    /// `true` without a check).
+    pub fn fork_has_room(&self) -> bool {
+        self.fork_room.as_ref().is_none_or(|room| room())
     }
 
     /// The per-query limit in bytes.
