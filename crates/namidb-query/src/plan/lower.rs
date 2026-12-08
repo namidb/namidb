@@ -1471,8 +1471,23 @@ fn hoist_pattern_comprehensions(
         .iter()
         .filter(|b| b.starts_with("__pc"))
         .count();
+    // 3.7: a comprehension whose `WHERE` or projection reads the graph
+    // itself (a pattern predicate, `EXISTS`, `COUNT { }`, a nested
+    // comprehension, `startNode()`) was refused: a `PatternList`
+    // evaluates both row by row. It now takes the nested path below.
+    let row_by_row = |pc: &ast::PatternComprehension| {
+        !subquery_expr::contains_hoistable_subquery(&pc.projection)
+            && !pc
+                .predicate
+                .as_ref()
+                .is_some_and(subquery_expr::contains_hoistable_subquery)
+    };
     for item in items {
-        if let ExpressionKind::PatternComprehension(pc) = &item.expression.kind {
+        let hoisted = match &item.expression.kind {
+            ExpressionKind::PatternComprehension(pc) if row_by_row(pc) => Some(pc),
+            _ => None,
+        };
+        if let Some(pc) = hoisted {
             let alias = format!("__pc{}", counter);
             counter += 1;
             let subplan = lower_pattern_comprehension_subplan(pc, ctx)?;

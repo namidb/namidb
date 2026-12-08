@@ -767,6 +767,12 @@ under **Known differences**.
   error (`Expand back-reference target ... is not a Node`, `binding ... not
   bound`). Such a subplan now starts from the outer row, crossed with the
   scan of its first node.
+- **Comprehension items whose body reads the graph.** A pattern
+  comprehension that is a whole `RETURN` or `WITH` item and whose `WHERE`
+  or projection itself holds a pattern predicate, `EXISTS`, `COUNT { }`, a
+  nested comprehension or `startNode()` / `endNode()` was refused (`not
+  supported in this position`). It is now planned as the same comprehension
+  nested in an expression already was.
 - **shortestPath without an upper bound.** `shortestPath((a)-[*]-(b))`,
   `-[*1..]-` and `allShortestPaths((a)-[*0..]-(b))` (IC13, IC14) used to be
   refused. A lower bound of 0 or 1 now searches breadth-first until the

@@ -162,3 +162,40 @@ async fn pattern_forms_that_start_at_a_new_node_read_the_outer_row() {
     .await;
     assert_eq!(ids(&v), vec![1, 6]);
 }
+
+/// A whole `RETURN` item comprehension whose `WHERE` or projection reads
+/// the graph itself was refused ("not supported in this position").
+#[tokio::test]
+async fn comprehension_items_whose_body_reads_the_graph() {
+    let writer = graph("forms-graph-body").await;
+    // R: 1->2, 2->3, 3->4, 1->5, 5->3
+    for (query, want) in [
+        (
+            "MATCH (a:T {id: 2}) RETURN [(a)-->(m) WHERE count { (m)-->() } > 0 | m.id] AS v",
+            list(vec![i(3)]),
+        ),
+        (
+            "MATCH (a:T {id: 1}) \
+             RETURN [(a)-[q]->(m) WHERE endNode(q).id > 2 | startNode(q).id] AS v",
+            list(vec![i(1)]),
+        ),
+        (
+            "MATCH (a:T {id: 1}) RETURN [(a)-->(m) WHERE exists((m)-->()) | m.nope] AS v",
+            list(vec![NULL, NULL]),
+        ),
+    ] {
+        assert_eq!(value(&writer, query).await, want, "{query}");
+    }
+    let v = value(
+        &writer,
+        "MATCH (a:T {id: 1}) RETURN [(a)-->(m) WHERE (m)-->(:T {id: 3}) | m.id] AS v",
+    )
+    .await;
+    assert_eq!(ids(&v), vec![2, 5]);
+    let v = value(
+        &writer,
+        "MATCH (a:T {id: 1}) RETURN [(a)-->(m) | size([(m)-->(x) | x])] AS v",
+    )
+    .await;
+    assert_eq!(v, list(vec![i(1), i(1)]));
+}
