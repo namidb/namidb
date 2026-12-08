@@ -524,3 +524,46 @@ async fn cold_first_execution_is_a_few_concurrent_rounds() {
         );
     }
 }
+
+/// 3.7: a cold point read costs the same object-store requests with the
+/// projected endpoint reads on as with them off (round 2's projected route
+/// first took 6 dependent requests where the whole read takes 2): a small
+/// read never builds a structural index or opens property pages on a cold
+/// reader, it reads the records whole. Both runs return the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_point_read_costs_no_more_with_projected_reads() {
+    use namidb_storage::read::set_projected_node_reads_for_tests;
+    let mut measured = Vec::new();
+    for on in [false, true] {
+        set_projected_node_reads_for_tests(Some(on));
+        let name = format!("cold-projected-{on}");
+        let (cold, warm, _, _, published) = scenario(&name, 6, true).await;
+        eprintln!(
+            "{name}: cold {} req / {} waves, warm {} req, published {} req / {} waves",
+            cold.requests, cold.waves, warm.requests, published.requests, published.waves
+        );
+        measured.push((cold, published));
+    }
+    set_projected_node_reads_for_tests(None);
+    let (off_cold, off_published) = &measured[0];
+    let (on_cold, on_published) = &measured[1];
+    assert_eq!(on_cold.rows, off_cold.rows);
+    assert_eq!(on_published.rows, off_published.rows);
+    assert!(
+        on_cold.requests <= off_cold.requests && on_cold.waves <= off_cold.waves,
+        "cold: on {} req / {} waves, off {} req / {} waves",
+        on_cold.requests,
+        on_cold.waves,
+        off_cold.requests,
+        off_cold.waves
+    );
+    assert!(
+        on_published.requests <= off_published.requests
+            && on_published.waves <= off_published.waves,
+        "published: on {} req / {} waves, off {} req / {} waves",
+        on_published.requests,
+        on_published.waves,
+        off_published.requests,
+        off_published.waves
+    );
+}

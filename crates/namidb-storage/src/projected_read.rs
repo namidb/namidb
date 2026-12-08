@@ -1285,6 +1285,37 @@ impl<'a> Snapshot<'a> {
         if !demand_reached(&key, desc.row_count, demand) {
             return Ok(Err(Miss::Rent));
         }
+        // 3.7 cold path: the threshold was reached by many reads together
+        // (point reads, small hops), not by this one. Build the index in the
+        // background and read this one whole, so a small read never waits
+        // for a structural scan of the whole SST.
+        let own_demand_suffices =
+            (demand as u64).saturating_mul(BUILD_DEMAND_DIVISOR) >= desc.row_count;
+        if !own_demand_suffices && background_index_builds_enabled() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let build = self.structural_build(desc);
+                runtime.spawn(async move {
+                    let flight = single_flight(&key).await;
+                    let _guard = flight.lock().await;
+                    if cache_contains(&key) {
+                        return;
+                    }
+                    match build.run().await {
+                        Ok(Some(index)) => {
+                            let index = Arc::new(index);
+                            let weight = index.weight();
+                            cache_insert(key, Entry::Structural(index), weight);
+                            BACKGROUND_BUILDS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, "background structural index build failed");
+                        }
+                    }
+                });
+                return Ok(Err(Miss::Rent));
+            }
+        }
         let flight = single_flight(&key).await;
         let _guard = flight.lock().await;
         if let Some(Entry::Structural(index)) = cache_get(&key) {
@@ -1306,8 +1337,54 @@ impl<'a> Snapshot<'a> {
         &self,
         desc: &SstDescriptor,
     ) -> Result<Option<StructuralIndex>> {
-        let absolute = self.sst_cache_path(desc);
-        let label_def = self.label_def_for_node_sst(desc);
+        self.structural_build(desc).run().await
+    }
+
+    /// What building `desc`'s structural index needs, owned (so a
+    /// background task can run it).
+    fn structural_build(&self, desc: &SstDescriptor) -> StructuralBuild {
+        StructuralBuild {
+            store: self.store.clone(),
+            absolute: self.sst_cache_path(desc),
+            size_bytes: desc.size_bytes,
+            row_count: desc.row_count,
+            label_def: self.label_def_for_node_sst(desc),
+            cache: self.cache.clone(),
+        }
+    }
+}
+
+/// Environment switch of the background structural-index builds (3.7);
+/// `0` builds the index inside the read that reaches the threshold, as the
+/// first 3.7 builds did.
+pub const PROJECTED_BACKGROUND_INDEX_ENV: &str = "NAMIDB_PROJECTED_BACKGROUND_INDEX";
+
+static BACKGROUND_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+/// Structural indexes built in the background since process start.
+pub fn projected_background_index_builds() -> u64 {
+    BACKGROUND_BUILDS.load(Ordering::Relaxed)
+}
+
+fn background_index_builds_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(PROJECTED_BACKGROUND_INDEX_ENV))
+}
+
+/// The inputs of one structural-index build.
+struct StructuralBuild {
+    store: Arc<dyn object_store::ObjectStore>,
+    absolute: String,
+    size_bytes: u64,
+    row_count: u64,
+    label_def: namidb_core::schema::LabelDef,
+    cache: Option<crate::cache::SstCache>,
+}
+
+impl StructuralBuild {
+    async fn run(self) -> Result<Option<StructuralIndex>> {
+        let absolute = self.absolute;
+        let label_def = self.label_def;
         let cached_metadata = self
             .cache
             .as_ref()
@@ -1316,7 +1393,7 @@ impl<'a> Snapshot<'a> {
         let (mut stream, metadata) = node_scan_limited_async(
             self.store.clone(),
             Path::from(absolute.clone()),
-            desc.size_bytes,
+            self.size_bytes,
             &label_def,
             &[],
             Some(&[]),
@@ -1328,7 +1405,7 @@ impl<'a> Snapshot<'a> {
                 cache.insert_metadata(absolute, metadata);
             }
         }
-        let rows = usize::try_from(desc.row_count).unwrap_or(usize::MAX);
+        let rows = usize::try_from(self.row_count).unwrap_or(usize::MAX);
         let mut ids: Vec<[u8; 16]> = Vec::with_capacity(rows);
         let mut lsns: Vec<u64> = Vec::with_capacity(rows);
         let mut tombstones: Vec<u64> = Vec::new();
@@ -1407,7 +1484,7 @@ impl<'a> Snapshot<'a> {
                 }
             }
         }
-        if ids.len() as u64 != desc.row_count {
+        if ids.len() as u64 != self.row_count {
             return Ok(None);
         }
         let schema_versions = match versions.first() {

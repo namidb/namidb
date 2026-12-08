@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use namidb_core::{NamespaceId, NodeId, Schema, Value};
 use namidb_storage::read::{
-    projected_read_cache_bytes, projected_read_counts, projected_read_filtered,
-    set_projected_node_reads_for_tests, NodeView, ProjectedNodeFilter, Snapshot,
+    projected_background_index_builds, projected_read_cache_bytes, projected_read_counts,
+    projected_read_filtered, set_projected_node_reads_for_tests, NodeView, ProjectedNodeFilter,
+    Snapshot,
 };
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
 
@@ -274,5 +275,59 @@ async fn projected_reads_match_whole_reads_on_random_graphs() {
     assert!(projected_read_cache_bytes() > 0, "nothing was cached");
     namidb_storage::clear_shared_caches();
     assert_eq!(projected_read_cache_bytes(), 0);
+    set_projected_node_reads_for_tests(None);
+}
+
+/// 3.7 cold path: reads that are each too small to justify a structural
+/// index never build one inline. The read whose demand completes the
+/// threshold reads whole records and starts the build in the background;
+/// the reads after it are answered by the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_reads_build_the_structural_index_in_the_background() {
+    set_projected_node_reads_for_tests(Some(true));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = NamespacePaths::new("tenants", NamespaceId::new("pr-background").unwrap());
+    let mut session = WriterSession::open(store, paths).await.unwrap();
+    let mut rng = Rng(77);
+    let nodes = 1600u64;
+    for i in 0..nodes {
+        let record = random_record(&mut rng, i);
+        session
+            .upsert_node_with_labels(vec!["Message".to_string()], nid(i), &record)
+            .unwrap();
+    }
+    session.commit_batch().await.unwrap();
+    session.flush(Schema::empty()).await.unwrap();
+    let snap = session.snapshot();
+    let keep: BTreeSet<String> = ["id".to_string()].into();
+    let builds_before = projected_background_index_builds();
+    // 50 ids a read: 800 < 1600 rows, so no read alone justifies the index;
+    // the second one completes the demand of a sixteenth.
+    let batch = |start: u64| (start..start + 50).map(nid).collect::<Vec<_>>();
+    for start in [0, 50] {
+        assert!(
+            snap.try_batch_lookup_nodes_projected(&batch(start), &keep)
+                .await
+                .unwrap()
+                .is_none(),
+            "a small read must not build the index inline"
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while projected_background_index_builds() == builds_before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background build never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let ids = batch(200);
+    let projected = snap
+        .try_batch_lookup_nodes_projected(&ids, &keep)
+        .await
+        .unwrap()
+        .expect("answered by the index built in the background");
+    let whole = project(snap.batch_lookup_nodes("", &ids).await.unwrap(), &keep);
+    assert!(same(&whole, &projected));
     set_projected_node_reads_for_tests(None);
 }
