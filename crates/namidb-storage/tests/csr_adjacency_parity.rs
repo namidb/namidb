@@ -422,3 +422,99 @@ async fn csr_cache_reuses_across_snapshots_of_same_manifest_version() {
     // Snapshot #1 missed (then built); snapshot #2 hit.
     assert_eq!(cache.hits(), 1, "second snapshot's lookup is a hit");
 }
+
+/// 3.7: a relationship existence probe answered from the resident CSR and
+/// the memtable agrees with the file probe for every pair, across two files
+/// (updates and deletions in the newer one) and unflushed writes on top.
+#[tokio::test]
+async fn csr_existence_probe_matches_the_file_probe() {
+    let store = store();
+    let paths = paths("csr-parity-exists");
+    let ms = ManifestStore::new(store.clone(), paths.clone());
+    let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+    let fence = WriterFence::new(base.manifest.epoch);
+    let schema = SchemaBuilder::new()
+        .label(person_label())
+        .unwrap()
+        .edge_type(knows_edge())
+        .unwrap()
+        .build();
+    let edge = |src: u8, dst: u8| MemKey::Edge {
+        edge_type: "KNOWS".into(),
+        src: sorted_node_id(src),
+        dst: sorted_node_id(dst),
+    };
+    let mut lsn = 1u64;
+    let mut mt = Memtable::new();
+    for src in 1..40u8 {
+        for k in 0..(src % 4) {
+            lsn += 1;
+            mt.apply(
+                edge(src, 1 + ((src as u32 * 7 + k as u32 * 11) % 45) as u8),
+                lsn,
+                MemOp::Upsert(edge_payload()),
+            );
+        }
+    }
+    let first = flush(&ms, &fence, &base, &mt.freeze(), schema.clone())
+        .await
+        .unwrap();
+    let mut mt = Memtable::new();
+    for src in (1..40u8).step_by(3) {
+        lsn += 1;
+        let op = if src % 2 == 0 {
+            MemOp::Tombstone
+        } else {
+            MemOp::Upsert(edge_payload())
+        };
+        mt.apply(edge(src, 1 + ((src as u32 * 7) % 45) as u8), lsn, op);
+        lsn += 1;
+        mt.apply(edge(src, 46), lsn, MemOp::Upsert(edge_payload()));
+    }
+    let second = flush(&ms, &fence, &first.committed, &mt.freeze(), schema.clone())
+        .await
+        .unwrap();
+    let mut live = Memtable::new();
+    lsn += 1;
+    live.apply(edge(5, 46), lsn, MemOp::Tombstone);
+    lsn += 1;
+    live.apply(edge(4, 2), lsn, MemOp::Upsert(edge_payload()));
+    lsn += 1;
+    live.apply(edge(7, 1 + (7 * 7) % 45), lsn, MemOp::Tombstone);
+    let view = live.snapshot_view();
+    let cache = Arc::new(AdjacencyCache::new(4 * 1024 * 1024));
+    let snap = Snapshot::new(
+        second.committed.clone(),
+        &view,
+        store.clone(),
+        paths.clone(),
+    )
+    .with_adjacency_cache(cache.clone());
+    // Make the CSR resident.
+    snap.out_edges_via_csr("KNOWS", sorted_node_id(1))
+        .await
+        .unwrap();
+    let mut answered = 0;
+    let mut present = 0;
+    for src in 0..48u8 {
+        for dst in 0..48u8 {
+            let (src, dst) = (sorted_node_id(src), sorted_node_id(dst));
+            let files = snap.contains_edge_via_sst("KNOWS", src, dst).await.unwrap();
+            if let Some(csr) = snap.contains_edge_via_csr("KNOWS", src, dst).await.unwrap() {
+                assert_eq!(csr, files, "{src:?} -> {dst:?}");
+                answered += 1;
+            }
+            present += usize::from(files);
+        }
+    }
+    assert_eq!(answered, 48 * 48, "the resident CSR answers every probe");
+    assert!(present > 20);
+    namidb_storage::read::set_edge_exists_csr_for_tests(Some(false));
+    assert_eq!(
+        snap.contains_edge_via_csr("KNOWS", sorted_node_id(1), sorted_node_id(2))
+            .await
+            .unwrap(),
+        None
+    );
+    namidb_storage::read::set_edge_exists_csr_for_tests(None);
+}

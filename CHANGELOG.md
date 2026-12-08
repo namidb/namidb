@@ -229,6 +229,13 @@ format 2). See **Upgrade and rollback**.
   window budgets; with a larger bound they are read one at a time as before.
   `NAMIDB_HUB_BATCH=0` turns it off.
 
+- **Relationship existence from the in-memory adjacency.** A pattern test
+  between two bound nodes that reads no relationship property (`NOT
+  (a)-[:KNOWS]-(b)`, a hop into a bound end) probed the edge files' point
+  index for every pair. When the type's in-memory adjacency is resident it now
+  answers from it and the unflushed writes, with the same newest-write-wins
+  rule. `NAMIDB_EDGE_EXISTS_CSR=0` turns it off.
+
 ### Changed
 
 - **Flushes start earlier.** A committed write starts a flush once the

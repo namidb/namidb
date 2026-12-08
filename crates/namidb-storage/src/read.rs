@@ -7128,6 +7128,56 @@ impl<'mt> Snapshot<'mt> {
         self.manifest.manifest.has_parallel_edges(edge_type)
     }
 
+    /// 3.7: [`Self::contains_edge_via_sst`] answered from the resident CSR
+    /// of `edge_type` (forward) plus the memtable and staged overlay, with
+    /// the same last-write-wins rule as the CSR partner lists. `None` when no
+    /// CSR is resident (the caller probes the files), the type may hold
+    /// parallel rows, or `NAMIDB_EDGE_EXISTS_CSR=0`.
+    pub async fn contains_edge_via_csr(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+    ) -> Result<Option<bool>> {
+        if !edge_exists_csr_enabled() || self.edge_type_has_parallel_rows(edge_type) {
+            return Ok(None);
+        }
+        let Some(adj) = self
+            .topology_adjacency(edge_type, EdgeDirection::Forward)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // (lsn, live) of the winning version, first source winning a tie:
+        // the memtable and staged overlay, then the CSR rows.
+        let mut winner: Option<(u64, bool)> = None;
+        let mut offer = |lsn: u64, live: bool| match winner {
+            Some((existing, _)) if existing >= lsn => {}
+            _ => winner = Some((lsn, live)),
+        };
+        for (mk, entry) in self.edge_mem_entries_for_key(edge_type, src, EdgeDirection::Forward) {
+            let MemKey::Edge {
+                edge_type: et,
+                src: s,
+                dst: d,
+            } = mk
+            else {
+                continue;
+            };
+            if et == edge_type && *s == src && *d == dst {
+                offer(entry.lsn, matches!(entry.op, MemOp::Upsert(_)));
+            }
+        }
+        if let Some(slice) = adj.lookup(src) {
+            for i in 0..slice.len() {
+                if slice.partner(i) == dst {
+                    offer(slice.lsn(i), !slice.tombstone(i));
+                }
+            }
+        }
+        Ok(Some(winner.is_some_and(|(_, live)| live)))
+    }
+
     /// Exact relationship existence probe without decoding property streams.
     pub async fn contains_edge_via_sst(
         &self,
@@ -15455,6 +15505,27 @@ impl EdgeRowProperties {
             Self::Typed(typed) => Ok(typed.properties((edge_offset + i) as u64)),
         }
     }
+}
+
+/// Whether a relationship existence probe may answer from the resident CSR
+/// (`NAMIDB_EDGE_EXISTS_CSR`, default on).
+fn edge_exists_csr_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if EDGE_EXISTS_CSR_TEST_OVERRIDE.with(std::cell::Cell::get) == Some(false) {
+        return false;
+    }
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_EDGE_EXISTS_CSR"))
+}
+
+thread_local! {
+    static EDGE_EXISTS_CSR_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Turn [`Snapshot::contains_edge_via_csr`] off (`Some(false)`) on the
+/// CURRENT thread, or restore the process setting (`None`). For tests.
+pub fn set_edge_exists_csr_for_tests(on: Option<bool>) {
+    EDGE_EXISTS_CSR_TEST_OVERRIDE.with(|cell| cell.set(on));
 }
 
 /// The shared decoded-page cache's name for an edge SST: store and path.

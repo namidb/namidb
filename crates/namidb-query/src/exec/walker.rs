@@ -15636,7 +15636,12 @@ async fn exact_edge(
             .await
             .map_err(ExecError::from);
     }
-    if !snapshot.contains_edge_via_sst(edge_type, src, dst).await? {
+    // 3.7: the resident CSR answers before the files are probed.
+    let exists = match snapshot.contains_edge_via_csr(edge_type, src, dst).await? {
+        Some(exists) => exists,
+        None => snapshot.contains_edge_via_sst(edge_type, src, dst).await?,
+    };
+    if !exists {
         return Ok(Vec::new());
     }
     Ok(vec![EdgeView {
