@@ -122,6 +122,13 @@ fn cache() -> &'static Mutex<CodeCache> {
     CACHE.get_or_init(|| Mutex::new(CodeCache::default()))
 }
 
+/// `(budget, resident)` bytes of the resident-code cache, for the per-tier
+/// cache metrics ([`crate::cache_tiers`]).
+pub fn resident_code_cache_bytes() -> (usize, usize) {
+    let resident = cache().lock().map(|cache| cache.bytes).unwrap_or(0);
+    (code_cache_bytes(), resident)
+}
+
 /// Drop every resident code; the next query per segment rebuilds them.
 pub(crate) fn clear_resident_codes() {
     if let Ok(mut cache) = cache().lock() {

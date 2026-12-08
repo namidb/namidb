@@ -592,6 +592,16 @@ fn cache() -> &'static Mutex<TableCache> {
     })
 }
 
+/// `(budget, resident)` bytes of the parsed-sidecar cache, for the per-tier
+/// cache metrics ([`crate::cache_tiers`]).
+pub fn cache_bytes() -> (usize, usize) {
+    let resident = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bytes;
+    (cache_budget(), resident)
+}
+
 fn cache_budget() -> usize {
     std::env::var(PARALLEL_EDGE_META_CACHE_ENV)
         .ok()

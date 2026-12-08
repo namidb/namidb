@@ -18,6 +18,7 @@ pub mod background;
 pub mod backup;
 pub mod cache;
 pub mod cache_budget;
+pub mod cache_tiers; // 3.7 per-tier cache metrics
 pub mod cancel;
 pub mod clock_probe;
 pub mod cold_path; // 3.6 fcold
@@ -129,6 +130,7 @@ pub use cache_budget::{
     shared_cache_capacity_bytes, shared_cache_usage_bytes, validate_cache_configuration,
     CacheCapacities, DEFAULT_CACHE_MAX_BYTES,
 };
+pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};
 #[cfg(feature = "text-index")]
 pub use compact::PreparedTextReanalysis;
 pub use compact::{

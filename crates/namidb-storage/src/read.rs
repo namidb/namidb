@@ -129,12 +129,13 @@ pub use overlap_prefix_read::NodeScanCursor;
 pub use projected_read::{
     clear_projected_read_cache, key_column_loads, node_directory_enabled,
     projected_background_index_builds, projected_node_reads_enabled, projected_read_cache_bytes,
+    projected_read_cache_capacity_bytes, projected_read_cache_counters, projected_read_cache_parts,
     projected_read_counts, projected_read_filtered, projected_read_range_refused,
     projected_read_rented, projected_read_typed_decisions, set_key_column_ranges_for_tests,
     set_key_column_reads_for_tests, set_node_directory_for_tests,
     set_projected_node_reads_for_tests, FilterCell, ProjectedNodeFilter, KEY_COLUMN_RANGES_ENV,
     KEY_COLUMN_READS_ENV, NODE_DIRECTORY_ENV, PROJECTED_BACKGROUND_INDEX_ENV,
-    PROJECTED_NODE_READS_ENV, PROJECTED_READ_CACHE_MIB_ENV,
+    PROJECTED_NODE_READS_ENV, PROJECTED_READ_CACHE_MIB_ENV, PROJECTED_READ_CACHE_PARTS,
 };
 // 3.6 fddl: live-count schema name listings (field item B4).
 #[path = "schema_listing.rs"]
@@ -432,9 +433,12 @@ where
         );
     }
 
-    #[cfg(test)]
     fn used_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
     }
 
     #[cfg(test)]
@@ -464,6 +468,32 @@ fn shared_edge_reader_cache() -> &'static Mutex<SnapshotByteCache<String, Arc<Pa
             SHARED_EDGE_READER_CACHE_MAX_ENTRIES,
         ))
     })
+}
+
+/// `(capacity, resident)` bytes of a process-wide [`SnapshotByteCache`], for
+/// the per-tier cache metrics ([`crate::cache_tiers`]).
+fn process_cache_bytes<K: Eq + Hash + Clone, V: Clone>(
+    cache: &Mutex<SnapshotByteCache<K, V>>,
+) -> (usize, usize) {
+    cache
+        .lock()
+        .map(|cache| (cache.capacity_bytes(), cache.used_bytes()))
+        .unwrap_or((0, 0))
+}
+
+/// `(capacity, resident)` bytes of the shared opened edge-SST reader cache.
+pub fn shared_edge_reader_cache_bytes() -> (usize, usize) {
+    process_cache_bytes(shared_edge_reader_cache())
+}
+
+/// `(capacity, resident)` bytes of the equality posting-length memo.
+pub fn shared_posting_length_cache_bytes() -> (usize, usize) {
+    process_cache_bytes(shared_posting_lengths())
+}
+
+/// `(capacity, resident)` bytes of the property-page catalog-name memo.
+pub fn shared_catalog_name_cache_bytes() -> (usize, usize) {
+    process_cache_bytes(shared_catalog_names())
 }
 
 /// Rows `Snapshot::visit_label_with_projection` hands its visitor between

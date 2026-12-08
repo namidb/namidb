@@ -2102,6 +2102,13 @@ impl SstCache {
     pub fn edge_readers_inserts(&self) -> u64 {
         self.stats.edge_readers_inserts.load(Ordering::Relaxed)
     }
+    /// Bytes held by the opened edge-SST reader tier (sum of entry weights).
+    pub fn edge_readers_usage_bytes(&self) -> usize {
+        self.edge_readers.usage()
+    }
+    pub fn edge_readers_capacity_bytes(&self) -> usize {
+        self.budgets.decoded.edge_reader_bytes
+    }
 
     /// Look up a decoded unique-property sidecar by immutable object path.
     pub fn get_unique_property_sidecar(&self, key: &str) -> Option<Arc<UniquePropertySidecar>> {

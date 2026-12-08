@@ -515,6 +515,54 @@ struct Cache {
     map: HashMap<Key, Slot>,
     queue: VecDeque<Key>,
     bytes: usize,
+    /// `bytes` by entry kind ([`Entry::part`]), for the per-tier metrics;
+    /// the parts always add up to `bytes`.
+    parts: [usize; CACHE_PART_COUNT],
+}
+
+/// Entry kinds the cache reports its bytes by ([`projected_read_cache_parts`]).
+const CACHE_PART_COUNT: usize = 5;
+const PART_STRUCTURAL: usize = 0;
+const PART_NODE_DIRECTORY: usize = 1;
+const PART_SPANS: usize = 2;
+const PART_PAGES: usize = 3;
+const PART_KEY_COLUMNS: usize = 4;
+
+/// Names of the parts, in [`Cache::parts`] order.
+pub const PROJECTED_READ_CACHE_PARTS: [&str; CACHE_PART_COUNT] = [
+    "structural_indexes",
+    "node_directory",
+    "page_spans",
+    "property_pages",
+    "key_columns",
+];
+
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+impl Entry {
+    /// `weight` split by part: a structural index's node directory is
+    /// reported on its own, the rest of its weight (and the per-entry
+    /// overhead) as the structural part.
+    fn parts(&self, weight: usize) -> [usize; CACHE_PART_COUNT] {
+        let mut parts = [0; CACHE_PART_COUNT];
+        match self {
+            Entry::Structural(index) => {
+                let directory = index
+                    .directory
+                    .as_ref()
+                    .map_or(0, node_directory::IdTable::bytes)
+                    .min(weight);
+                parts[PART_NODE_DIRECTORY] = directory;
+                parts[PART_STRUCTURAL] = weight - directory;
+            }
+            Entry::Spans(_) => parts[PART_SPANS] = weight,
+            Entry::Page(_) => parts[PART_PAGES] = weight,
+            Entry::KeyColumn(_) => parts[PART_KEY_COLUMNS] = weight,
+        }
+        parts
+    }
 }
 
 impl Cache {
@@ -524,6 +572,16 @@ impl Cache {
         Some(slot.entry.clone())
     }
 
+    fn account(&mut self, slot: &Slot, added: bool) {
+        for (total, part) in self.parts.iter_mut().zip(slot.entry.parts(slot.weight)) {
+            *total = if added {
+                total.saturating_add(part)
+            } else {
+                total.saturating_sub(part)
+            };
+        }
+    }
+
     fn insert(&mut self, key: Key, entry: Entry, weight: usize, budget: usize) {
         let weight = weight.saturating_add(128);
         if weight > budget {
@@ -531,6 +589,7 @@ impl Cache {
         }
         if let Some(old) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.weight);
+            self.account(&old, false);
             self.queue.retain(|queued| queued != &key);
         }
         let mut passes = self.queue.len().saturating_mul(2);
@@ -548,6 +607,8 @@ impl Cache {
             }
             if let Some(slot) = self.map.remove(&victim) {
                 self.bytes = self.bytes.saturating_sub(slot.weight);
+                self.account(&slot, false);
+                CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
             }
         }
         if self.bytes.saturating_add(weight) > budget {
@@ -555,14 +616,13 @@ impl Cache {
         }
         self.bytes = self.bytes.saturating_add(weight);
         self.queue.push_back(key.clone());
-        self.map.insert(
-            key,
-            Slot {
-                entry,
-                weight,
-                referenced: AtomicBool::new(false),
-            },
-        );
+        let slot = Slot {
+            entry,
+            weight,
+            referenced: AtomicBool::new(false),
+        };
+        self.account(&slot, true);
+        self.map.insert(key, slot);
     }
 }
 
@@ -572,7 +632,11 @@ fn cache() -> &'static Mutex<Cache> {
 }
 
 fn cache_get(key: &Key) -> Option<Entry> {
-    cache().lock().ok()?.get(key)
+    let hit = cache().lock().ok()?.get(key);
+    if hit.is_some() {
+        CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    hit
 }
 
 fn cache_contains(key: &Key) -> bool {
@@ -612,6 +676,10 @@ fn sparse_read_is_cheaper(desc: &SstDescriptor, rows: usize, undecoded_bytes: u6
 }
 
 fn cache_insert(key: Key, entry: Entry, weight: usize) {
+    // A miss is an entry built from its SST and offered to the cache (a
+    // lookup that found nothing and then waited for another builder is
+    // counted as the hit it ends with).
+    CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut cache) = cache().lock() {
         cache.insert(key, entry, weight, budget_bytes());
     }
@@ -620,6 +688,28 @@ fn cache_insert(key: Key, entry: Entry, weight: usize) {
 /// Bytes the projected-read cache holds now.
 pub fn projected_read_cache_bytes() -> usize {
     cache().lock().map(|cache| cache.bytes).unwrap_or(0)
+}
+
+/// [`projected_read_cache_bytes`] split by part, in
+/// [`PROJECTED_READ_CACHE_PARTS`] order; the parts add up to the total.
+pub fn projected_read_cache_parts() -> [usize; CACHE_PART_COUNT] {
+    cache().lock().map(|cache| cache.parts).unwrap_or_default()
+}
+
+/// Budget of the projected-read cache, in bytes.
+pub fn projected_read_cache_capacity_bytes() -> usize {
+    budget_bytes()
+}
+
+/// `(hits, misses, evictions)` of the projected-read cache since process
+/// start: lookups answered from it, entries built from an SST and offered to
+/// it, and entries evicted to stay within its budget.
+pub fn projected_read_cache_counters() -> (u64, u64, u64) {
+    (
+        CACHE_HITS.load(Ordering::Relaxed),
+        CACHE_MISSES.load(Ordering::Relaxed),
+        CACHE_EVICTIONS.load(Ordering::Relaxed),
+    )
 }
 
 /// Drop every cached structural index and decoded page. The memory guard's
@@ -2221,5 +2311,38 @@ mod tests {
         assert!(matches!(ints.cells, PageCells::I64(_)));
         assert_eq!(ints.value_at(2), Some(Value::I64(5)));
         assert_eq!(ints.value_at(3), None);
+    }
+
+    /// 3.7 per-tier metrics: the cache's bytes by part follow every insert,
+    /// replacement and eviction, and always add up to its total.
+    #[test]
+    fn cache_parts_add_up_through_inserts_replacements_and_evictions() {
+        let key = |i: u32| Key::Page("s".into(), Uuid::nil(), "p".into(), i);
+        let spans = |i: u32| Key::Spans("s".into(), Uuid::nil(), format!("p{i}"));
+        let page = Arc::new(DecodedPage {
+            ordinals: vec![1, 2],
+            cells: PageCells::I64(vec![3, 4]),
+            weight: 0,
+        });
+        let mut cache = Cache::default();
+        let budget = 10 * (1000 + 128);
+        let evictions = CACHE_EVICTIONS.load(Ordering::Relaxed);
+        for i in 0..6 {
+            cache.insert(key(i), Entry::Page(page.clone()), 1000, budget);
+            cache.insert(spans(i), Entry::Spans(None), 1000, budget);
+            assert_eq!(cache.parts.iter().sum::<usize>(), cache.bytes);
+        }
+        // Twelve entries of 1128 bytes in a budget of ten: two were evicted.
+        assert_eq!(cache.bytes, 10 * 1128);
+        assert!(CACHE_EVICTIONS.load(Ordering::Relaxed) >= evictions + 2);
+        assert_eq!(
+            cache.parts[PART_PAGES] + cache.parts[PART_SPANS],
+            cache.bytes
+        );
+        // A replacement takes the old entry's bytes out of its part.
+        cache.insert(key(5), Entry::Spans(None), 2000, budget);
+        assert_eq!(cache.parts.iter().sum::<usize>(), cache.bytes);
+        assert_eq!(cache.parts[PART_KEY_COLUMNS], 0);
+        assert_eq!(cache.parts[PART_STRUCTURAL], 0);
     }
 }

@@ -4016,7 +4016,7 @@ async fn open_memory_fallback(ram_budget_bytes: usize) -> (Option<ImmutableRange
 
 /// Synchronous usage probe for the aggregate cache-budget reporter. It never
 /// initializes the async range cache as a side effect.
-pub(crate) fn shared_range_cache_usage_bytes() -> usize {
+pub fn shared_range_cache_usage_bytes() -> usize {
     SHARED_RANGE_CACHE
         .get()
         .and_then(Option::as_ref)
