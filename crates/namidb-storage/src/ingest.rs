@@ -5224,6 +5224,8 @@ pub fn clear_shared_caches() {
     crate::read::clear_projected_read_cache();
     // 3.7: in-memory label membership (inside the adjacency tier's share).
     crate::label_members::clear_label_members();
+    // 3.7: decoded relationship property pages.
+    crate::edge_property_pages::clear_edge_property_page_cache();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value

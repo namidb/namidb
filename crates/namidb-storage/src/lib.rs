@@ -26,6 +26,7 @@ pub mod compact;
 pub mod concurrent;
 pub mod deferred_counters; // 3.6 c-write
 pub mod deferred_drop;
+pub mod edge_property_pages; // 3.7
 pub mod error;
 pub mod fence;
 pub mod flush;

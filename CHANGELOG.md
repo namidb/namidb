@@ -207,6 +207,18 @@ format 2). See **Upgrade and rollback**.
   3.6.1 written to, rewritten into key columns and read back equal, then
   refused by the 3.6.1 image with nothing changed, rewritten back and read
   equal by 3.6.1, and backup, restore and a replica of a mixed store.
+- **Relationship properties from decoded pages kept in memory.** A hop that
+  returns, filters or sorts on a relationship property (a membership's join
+  date, a like's date, a job's start year) decoded the edge file's property
+  page again for every partner list it read (checksum, zstd, one string per
+  row, then a JSON parse per value), several microseconds per relationship
+  even with every byte cached. Each page is now decoded and parsed once and
+  kept, typed, in a process-wide cache shared by per-node and batched reads.
+  Its budget is `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` (an exact byte
+  count; by default 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in
+  addition to it like the shared edge-reader cache), the memory guard's
+  reclaim releases it, and `0` turns it off. Legacy property streams and any
+  page that does not decode are read as before. Nothing written changes.
 
 ### Changed
 

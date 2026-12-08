@@ -74,6 +74,7 @@ use crate::adjacency::{
 use crate::cache::{
     DecodedNodeRowGroup, EqualityPropertySidecar, NodeRowGroupKey, SstCache, UniquePropertySidecar,
 };
+use crate::edge_property_pages::TypedEdgeColumns;
 use crate::error::{Error, Result};
 use crate::flush::{decode_exact_node_record, EdgeWriteRecord, NodeWriteRecord};
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
@@ -11195,13 +11196,8 @@ impl<'mt> Snapshot<'mt> {
             .edge_type(edge_type)
             .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
             .unwrap_or_default();
-        /// One key's rows in one SST: the lookup, its overflow strings and
-        /// its declared property columns.
-        type Hydrated = (
-            EdgeLookup,
-            Option<Vec<Option<String>>>,
-            Vec<(String, Vec<Option<String>>)>,
-        );
+        /// One key's rows in one SST: the lookup and its property rows.
+        type Hydrated = (EdgeLookup, EdgeRowProperties);
         /// One declared property's values, per found key (taken once).
         type DeclaredColumns = (String, Vec<Option<Vec<Option<String>>>>);
         let names = &declared_property_names;
@@ -11227,6 +11223,29 @@ impl<'mt> Snapshot<'mt> {
                     ranges.push(row_start..row_end);
                     found.push((key_index, lookup));
                 }
+                // 3.7: typed pages from the shared decoded-page cache.
+                if let Some(typed) = TypedEdgeColumns::load(
+                    &reader,
+                    &edge_object_key(&self.store, &absolute),
+                    names,
+                    &ranges,
+                )
+                .await?
+                {
+                    let typed = Arc::new(typed);
+                    return Ok::<_, Error>(
+                        found
+                            .into_iter()
+                            .map(|(key_index, lookup)| {
+                                (
+                                    idx,
+                                    key_index,
+                                    (lookup, EdgeRowProperties::Typed(typed.clone())),
+                                )
+                            })
+                            .collect(),
+                    );
+                }
                 let mut overflow = reader
                     .read_property_rows_many(OVERFLOW_JSON_NAME, &ranges)
                     .await?
@@ -11246,7 +11265,14 @@ impl<'mt> Snapshot<'mt> {
                             (name.clone(), values[position].take().unwrap_or_default())
                         })
                         .collect();
-                    out.push((idx, key_index, (lookup, key_overflow, key_declared)));
+                    out.push((
+                        idx,
+                        key_index,
+                        (
+                            lookup,
+                            EdgeRowProperties::Strings(key_overflow, key_declared),
+                        ),
+                    ));
                 }
                 Ok::<_, Error>(out)
             })
@@ -11263,7 +11289,7 @@ impl<'mt> Snapshot<'mt> {
         for (key_index, (ssts, mut map)) in candidates.iter().zip(latest).enumerate() {
             let key = keys[key_index];
             for idx in ssts {
-                let Some((lookup, overflow, declared)) = found.remove(&(*idx, key_index)) else {
+                let Some((lookup, row_properties)) = found.remove(&(*idx, key_index)) else {
                     continue;
                 };
                 for (i, partner_id) in lookup.partners.iter().enumerate() {
@@ -11276,11 +11302,7 @@ impl<'mt> Snapshot<'mt> {
                             EdgeDirection::Forward => (key, partner_node),
                             EdgeDirection::Inverse => (partner_node, key),
                         };
-                        let properties = decode_edge_properties(
-                            overflow.as_ref().and_then(|values| values.get(i)),
-                            &declared,
-                            i,
-                        )?;
+                        let properties = row_properties.properties(lookup.edge_offset, i)?;
                         Some(EdgeView {
                             edge_type: edge_type.to_string(),
                             src: src_id,
@@ -11533,9 +11555,6 @@ impl<'mt> Snapshot<'mt> {
                 ..row_start
                     .checked_add(lookup.partners.len() as u64)
                     .ok_or_else(|| Error::invariant("edge lookup row range overflows u64"))?;
-            let overflow = paged_reader
-                .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
-                .await?;
             let declared_property_names: Vec<String> = self
                 .manifest
                 .manifest
@@ -11543,16 +11562,33 @@ impl<'mt> Snapshot<'mt> {
                 .edge_type(edge_type)
                 .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
                 .unwrap_or_default();
-            let mut declared: Vec<(String, Vec<Option<String>>)> =
-                Vec::with_capacity(declared_property_names.len());
-            for name in declared_property_names {
-                if let Some(values) = paged_reader
-                    .read_property_rows(&name, row_range.clone())
-                    .await?
-                {
-                    declared.push((name, values));
+            // 3.7: typed pages from the shared decoded-page cache.
+            let row_properties = match TypedEdgeColumns::load(
+                &paged_reader,
+                &edge_object_key(&self.store, &absolute),
+                &declared_property_names,
+                std::slice::from_ref(&row_range),
+            )
+            .await?
+            {
+                Some(typed) => EdgeRowProperties::Typed(Arc::new(typed)),
+                None => {
+                    let overflow = paged_reader
+                        .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
+                        .await?;
+                    let mut declared: Vec<(String, Vec<Option<String>>)> =
+                        Vec::with_capacity(declared_property_names.len());
+                    for name in declared_property_names {
+                        if let Some(values) = paged_reader
+                            .read_property_rows(&name, row_range.clone())
+                            .await?
+                        {
+                            declared.push((name, values));
+                        }
+                    }
+                    EdgeRowProperties::Strings(overflow, declared)
                 }
-            }
+            };
             for (i, partner_id) in lookup.partners.iter().enumerate() {
                 let lsn = lookup.lsns[i];
                 let tomb = lookup.tombstones[i];
@@ -11564,11 +11600,7 @@ impl<'mt> Snapshot<'mt> {
                         EdgeDirection::Forward => (key, partner_node),
                         EdgeDirection::Inverse => (partner_node, key),
                     };
-                    let properties = decode_edge_properties(
-                        overflow.as_ref().and_then(|values| values.get(i)),
-                        &declared,
-                        i,
-                    )?;
+                    let properties = row_properties.properties(lookup.edge_offset, i)?;
                     Some(EdgeView {
                         edge_type: edge_type.to_string(),
                         src: src_id,
@@ -15399,6 +15431,40 @@ fn decode_overflow_props(slot: Option<&Option<String>>) -> Result<BTreeMap<Strin
 /// collision in the wire data is anomalous and most likely the result
 /// of a legacy SST. Order: overflow first, then declared (so the
 /// declared values shadow).
+/// 3.7: one partner list's property rows in one edge SST: the decoded
+/// strings of the string path, or the SST's typed pages from the shared
+/// decoded-page cache (`crate::edge_property_pages`). Both give the same map.
+enum EdgeRowProperties {
+    Strings(
+        Option<Vec<Option<String>>>,
+        Vec<(String, Vec<Option<String>>)>,
+    ),
+    Typed(Arc<TypedEdgeColumns>),
+}
+
+impl EdgeRowProperties {
+    /// The property map of the list's `i`-th row; the list starts at SST
+    /// row `edge_offset`.
+    fn properties(&self, edge_offset: usize, i: usize) -> Result<BTreeMap<String, Value>> {
+        match self {
+            Self::Strings(overflow, declared) => decode_edge_properties(
+                overflow.as_ref().and_then(|values| values.get(i)),
+                declared,
+                i,
+            ),
+            Self::Typed(typed) => Ok(typed.properties((edge_offset + i) as u64)),
+        }
+    }
+}
+
+/// The shared decoded-page cache's name for an edge SST: store and path.
+fn edge_object_key(store: &Arc<dyn ObjectStore>, absolute: &str) -> Arc<str> {
+    Arc::from(format!(
+        "{}|{absolute}",
+        crate::range_cache::cache_store_token(store)
+    ))
+}
+
 fn decode_edge_properties(
     overflow_slot: Option<&Option<String>>,
     declared_streams: &[(String, Vec<Option<String>>)],
@@ -20369,6 +20435,43 @@ pub(crate) mod tests {
             }
             assert!(with_properties > 0, "the batch must hydrate properties");
         }
+
+        // 3.7: the decoded-page cache answers exactly what the string path
+        // answers, batched and per key, and serves repeated reads.
+        let (hits_before, _) = crate::edge_property_pages::edge_property_page_cache_counters();
+        for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
+            let cached = snap
+                .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            crate::edge_property_pages::set_edge_property_page_cache_for_tests(Some(false));
+            let strings = snap
+                .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let mut one_strings = Vec::new();
+            for key in &keys {
+                one_strings.push(
+                    snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                        .await
+                        .unwrap(),
+                );
+            }
+            crate::edge_property_pages::set_edge_property_page_cache_for_tests(None);
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(cached[i].edges, strings[i].edges, "{direction:?} key {i}");
+                let one = snap
+                    .edge_lookup_via_sst("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(one.edges, one_strings[i].edges, "{direction:?} key {i}");
+            }
+        }
+        let (hits_after, _) = crate::edge_property_pages::edge_property_page_cache_counters();
+        assert!(
+            hits_after > hits_before,
+            "repeated reads must hit decoded pages"
+        );
     }
 
     #[tokio::test]

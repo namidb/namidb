@@ -39,7 +39,7 @@ use crate::sst::edges::format::{
     SECTION_PROPERTY_STREAM, SECTION_SST_BINDING,
 };
 use crate::sst::edges::property_pages::{
-    decode_property_page, PropertyPageIndex, PROPERTY_PAGES_HEADER_LEN,
+    decode_property_page, PropertyPageEntry, PropertyPageIndex, PROPERTY_PAGES_HEADER_LEN,
 };
 use crate::sst::edges::reader::{EdgeLookup, EdgePointLookup, EdgeRowProjection, EdgeSstReader};
 use crate::sst::edges::EdgeDirection;
@@ -876,6 +876,75 @@ impl PagedEdgeReader {
             out.push(values);
         }
         Ok(Some(out))
+    }
+
+    /// 3.7: the page directory of property stream `name`, for callers that
+    /// keep decoded pages (`crate::edge_property_pages`). `Ok(None)` when the
+    /// SST has no such stream, `Ok(Some(None))` when the stream is not paged
+    /// (a legacy Arrow stream: read it with [`Self::read_property_rows`]).
+    /// Validated exactly as [`Self::read_property_rows_many`] validates it.
+    pub(crate) async fn property_page_directory(
+        &self,
+        name: &str,
+    ) -> Result<Option<Option<Vec<PropertyPageEntry>>>> {
+        let Some(entry) = self.footer.find(SECTION_PROPERTY_STREAM, name) else {
+            return Ok(None);
+        };
+        if !matches!(
+            entry.codec,
+            CODEC_PROPERTY_PAGED_NONE | CODEC_PROPERTY_PAGED_ZSTD
+        ) {
+            return Ok(Some(None));
+        }
+        let header = self
+            .object
+            .read_section_range(entry, 0..PROPERTY_PAGES_HEADER_LEN as u64)
+            .await?;
+        let prefix_len = PropertyPageIndex::required_prefix_len(&header, entry.length)?;
+        let prefix = self
+            .object
+            .read_section_range(entry, 0..prefix_len as u64)
+            .await?;
+        let index = PropertyPageIndex::parse_prefix(&prefix, entry.length)?;
+        if index.row_count != self.footer.edge_count {
+            return Err(self.object.corrupted(format!(
+                "property stream '{name}' rows {} != edge_count {}",
+                index.row_count, self.footer.edge_count
+            )));
+        }
+        Ok(Some(Some(index.entries)))
+    }
+
+    /// 3.7: every row of one page of the paged property stream `name`, read
+    /// and checked exactly as [`Self::read_property_rows_many`] reads it.
+    /// `page` comes from [`Self::property_page_directory`].
+    pub(crate) async fn read_property_page(
+        &self,
+        name: &str,
+        page: PropertyPageEntry,
+    ) -> Result<Vec<Option<String>>> {
+        let entry = self
+            .footer
+            .find(SECTION_PROPERTY_STREAM, name)
+            .ok_or_else(|| {
+                self.object
+                    .corrupted("property stream vanished from the footer")
+            })?;
+        let encoded_end = page
+            .offset
+            .checked_add(page.encoded_len)
+            .ok_or_else(|| self.object.corrupted("property page byte end exceeds u64"))?;
+        let encoded = self
+            .object
+            .read_section_range(entry, page.offset..encoded_end)
+            .await?;
+        decode_property_page(&encoded, page, entry.codec == CODEC_PROPERTY_PAGED_ZSTD)
+            .map_err(|error| with_object_path(error, self.object.path()))
+    }
+
+    /// Rows in this SST (the property streams' row count).
+    pub(crate) fn edge_row_count(&self) -> u64 {
+        self.footer.edge_count
     }
 
     /// Resolve a key to its sorted key-array position.
