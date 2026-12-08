@@ -71,6 +71,57 @@ pub(crate) fn claimant_catch_up_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_CATCH_UP_ENV))
 }
 
+/// 3.7 o-uniq: `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` (default an
+/// eighth of `NAMIDB_CACHE_MAX_BYTES`). A memory-pressure pass keeps the
+/// claimant maps of the committed memtable and the catch-up bases while they
+/// total at most this many estimated bytes (they are bounded by the memtable,
+/// whose thresholds follow the memory limit). `0` drops them, as before.
+pub(crate) const CLAIMANT_KEEP_UNDER_PRESSURE_ENV: &str =
+    "NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES";
+
+pub(crate) fn claimant_keep_under_pressure_max_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var(CLAIMANT_KEEP_UNDER_PRESSURE_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| crate::cache_budget::cache_max_bytes() / 8)
+    })
+}
+
+/// Memory-pressure passes that kept the claimant maps.
+static CLAIMANTS_KEPT_UNDER_PRESSURE: AtomicU64 = AtomicU64::new(0);
+
+/// 3.7 o-uniq: memory-pressure passes that kept the claimant maps (every
+/// writer of the process).
+pub fn claimants_kept_under_pressure() -> u64 {
+    CLAIMANTS_KEPT_UNDER_PRESSURE.load(Ordering::Relaxed)
+}
+
+/// Estimated bytes of a claimant map: its length times the mean size of a
+/// sample of entries (key text, extra holders) plus the table's per-entry
+/// overhead.
+fn claimant_index_bytes(index: &MemtableClaimantIndex) -> usize {
+    let len = index.len();
+    if len == 0 {
+        return 0;
+    }
+    let sample: Vec<usize> = index
+        .iter()
+        .take(256)
+        .map(|(key, ids)| {
+            let extra = if ids.len() > 1 {
+                ids.len().saturating_mul(48)
+            } else {
+                0
+            };
+            key.len().saturating_add(extra)
+        })
+        .collect();
+    let mean = sample.iter().sum::<usize>() / sample.len().max(1);
+    len.saturating_mul(mean.saturating_add(96))
+}
+
 /// 3.7 o-uniq: `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` (default on). A
 /// snapshot pinned to an older generation than the kept claimant map (a
 /// concurrent-write fork taken before the last commits) catches up from that
@@ -1296,7 +1347,8 @@ pub struct PropertyIndexCache {
     /// every buffered row again. A build now starts from this map and applies
     /// only the rows that differ between its memtable and the snapshot's
     /// (shared memtable subtrees are skipped). Dropped with the claimant
-    /// cells on flush, pressure and schema resets.
+    /// cells on flush and schema resets, and on a pressure pass that does
+    /// not keep the cell's maps.
     claimant_bases: std::sync::Mutex<HashMap<(String, String), ClaimantBase>>,
     /// Bumped each time the kept claimant maps are dropped, so a build that
     /// started before a flush cannot keep a map of the flushed memtable.
@@ -1575,7 +1627,8 @@ impl PropertyIndexCache {
         drop(replaced);
     }
 
-    /// Forget every kept claimant map (flush, pressure, schema reset).
+    /// Forget every kept claimant map (flush, schema reset, and a pressure
+    /// pass when they exceed their budget).
     fn drop_claimant_bases(&self) {
         let dropped = {
             let mut bases = self
@@ -2081,12 +2134,62 @@ impl PropertyIndexCache {
     /// a concurrent pressure pass therefore cannot overwrite a just-applied
     /// count delta with its pre-commit copy.
     pub(crate) fn reset_preserving_node_counts(&self) {
-        self.drop_claimant_bases();
+        self.reset_preserving_node_counts_inner(false);
+    }
+
+    /// 3.7 o-uniq: [`Self::reset_preserving_node_counts`] for a memory-
+    /// pressure pass. The claimant maps of the current committed memtable
+    /// (and the kept catch-up bases) stay when they total at most
+    /// [`claimant_keep_under_pressure_max_bytes`]: a pass changes no row, so
+    /// they stay exact, and dropping them made every concurrent statement
+    /// rebuild one from every buffered row right away, the allocation burst
+    /// that kept the process at its ceiling. Other corpus-sized maps, the
+    /// vector tails and the text-change sets are dropped as before.
+    pub(crate) fn reset_for_memory_pressure(&self) {
+        self.reset_preserving_node_counts_inner(true);
+    }
+
+    fn reset_preserving_node_counts_inner(&self, keep_claimants_within_budget: bool) {
+        let budget = if keep_claimants_within_budget && claimant_catch_up_enabled() {
+            claimant_keep_under_pressure_max_bytes()
+        } else {
+            0
+        };
+        let bases_bytes = if budget > 0 {
+            self.claimant_bases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .map(|base| claimant_index_bytes(&base.index))
+                .sum::<usize>()
+        } else {
+            0
+        };
         let retired = {
             let _transition = self
                 .generation_transition
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Read under the transition lock: no commit can install a cell
+            // for a newer memtable in between, so what is kept is exact for
+            // the memtable every new snapshot reads.
+            let kept: Option<MemtableClaimantIndices> = (budget > 0)
+                .then(|| {
+                    let cell = self.current_memtable_claimant_cell();
+                    let indices = cell
+                        .indices
+                        .read()
+                        .map(|indices| indices.clone())
+                        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+                    let bytes = indices
+                        .values()
+                        .map(|index| claimant_index_bytes(index))
+                        .sum::<usize>()
+                        .saturating_add(bases_bytes);
+                    (bytes <= budget).then_some(indices)
+                })
+                .flatten();
+            let keeping = kept.is_some();
             let old_generation = self.generation();
             let carried = self.node_counts.read().ok().and_then(|guard| {
                 guard
@@ -2106,7 +2209,13 @@ impl PropertyIndexCache {
                     .memtable_claimants
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-                Arc::new(MemtableClaimantCell::default()),
+                Arc::new(match kept {
+                    Some(indices) => MemtableClaimantCell {
+                        indices: RwLock::new(indices),
+                        ..MemtableClaimantCell::default()
+                    },
+                    None => MemtableClaimantCell::default(),
+                }),
             );
             let retired_global = std::mem::take(
                 &mut *self
@@ -2120,9 +2229,16 @@ impl PropertyIndexCache {
                     carried.unwrap_or_else(|| Arc::new(ExactNodeCountCell::default())),
                 ));
             }
-            (retired_indices, retired_claimants, retired_global)
+            (retired_indices, retired_claimants, retired_global, keeping)
         };
-        drop(retired);
+        let (retired_indices, retired_claimants, retired_global, keeping) = retired;
+        if keeping {
+            CLAIMANTS_KEPT_UNDER_PRESSURE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.drop_claimant_bases();
+        }
+        // Corpus-sized maps are destroyed outside the transition lock.
+        drop((retired_indices, retired_claimants, retired_global));
     }
 
     /// Advance the logical node generation and drop every cached index.

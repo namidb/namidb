@@ -254,8 +254,10 @@ impl WriterLocalCacheRegistry {
                 // Pressure evicts corpus-sized maps and advances their logical
                 // generation, but keeps the O(labels) exact-count vector hot.
                 // Pinned snapshots may retain an already-cloned old map; the
-                // generation bump prevents them from repopulating it.
-                property.reset_preserving_node_counts();
+                // generation bump prevents them from repopulating it. 3.7
+                // o-uniq: the committed memtable's claimant maps stay when
+                // they fit their budget (a pass changes no row).
+                property.reset_for_memory_pressure();
             }
             if let Some(unique) = unique {
                 // Safe with or without a staged overlay: the next probe
@@ -8484,6 +8486,81 @@ mod tests {
         // The newer map stays the kept one.
         assert_eq!(cache.claimant_base_count(), 1);
         assert_eq!(lookup(&session, &values[..1]).await, vec![None]);
+    }
+
+    /// 3.7 o-uniq: a memory-pressure pass keeps the claimant map of the
+    /// committed memtable (it fits its budget): the next lookup reads no
+    /// buffered row, answers exactly, and a later commit still patches it.
+    #[tokio::test]
+    async fn a_memory_pressure_pass_keeps_the_claimant_map_of_the_buffered_rows() {
+        let mut session = WriterSession::open_with_caches(
+            make_store(),
+            make_paths("ingest-claimant-keep-under-pressure"),
+            SessionCaches {
+                sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                ..SessionCaches::none()
+            },
+        )
+        .await
+        .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        session.flush(unique_name_schema()).await.unwrap();
+        let id = |i: u128| NodeId::from_uuid(Uuid::from_u128(3_000_000 + i));
+        for i in 0..2_000u128 {
+            session
+                .upsert_node("Person", id(i), &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        async fn lookup(session: &WriterSession, values: &[String]) -> Vec<Option<NodeId>> {
+            session
+                .snapshot()
+                .batch_lookup_nodes_by_property("Person", "name", values)
+                .await
+                .unwrap()
+                .iter()
+                .map(|view| view.as_ref().map(|view| view.id))
+                .collect()
+        }
+        let values: Vec<String> = ["p5", "renamed", "Alice", "p1999", "nobody"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![Some(id(5)), None, Some(alice), Some(id(1_999)), None]
+        );
+        let cache = session.property_index_cache().clone();
+        let rows = cache.memtable_population_rows();
+
+        crate::clear_shared_caches();
+
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![Some(id(5)), None, Some(alice), Some(id(1_999)), None]
+        );
+        let examined = cache.memtable_population_rows() - rows;
+        let keeping = crate::property_index::claimant_catch_up_enabled()
+            && crate::property_index::claimant_keep_under_pressure_max_bytes() > 0;
+        if keeping {
+            assert_eq!(examined, 0, "the pass kept the map");
+            assert!(crate::property_index::claimants_kept_under_pressure() >= 1);
+        } else {
+            // The pass drops it: the lookup reads every buffered row again.
+            assert!(examined >= 2_000, "read {examined}");
+        }
+        // A commit after the pass patches the kept map.
+        session
+            .upsert_node("Person", id(5), &node_record("renamed", Some(1)))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![None, Some(id(5)), Some(alice), Some(id(1_999)), None]
+        );
     }
 
     #[tokio::test]

@@ -4826,7 +4826,7 @@ fn render_c_write(out: &mut String) {
     let (seeded, declined) = namidb_storage::unique_point_seed_any_type_stats();
     let (claim_waits, claim_wait_timeouts) = crate::claim_wait::stats();
     let (tracking_maps, large_label_seeds) = namidb_storage::unique_staged_tracking_stats();
-    let counters: [(&str, &str, u64); 20] = [
+    let counters: [(&str, &str, u64); 21] = [
         (
             "namidb_concurrent_write_attempts_total",
             "Write statement attempts executed against a fork.",
@@ -4896,6 +4896,11 @@ fn render_c_write(out: &mut String) {
             "namidb_unique_complete_maps_kept_total",
             "Complete unique maps a memory-pressure pass kept instead of dropping.",
             namidb_storage::unique_complete_maps_kept(),
+        ),
+        (
+            "namidb_claimant_maps_kept_under_pressure_total",
+            "Memory-pressure passes that kept the write-lookup maps of the buffered rows.",
+            namidb_storage::property_index::claimants_kept_under_pressure(),
         ),
         (
             "namidb_unique_tracking_maps_total",

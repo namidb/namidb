@@ -1960,6 +1960,14 @@ under **Known differences**.
   applies the rows that differ between the two states backwards, which is
   exact in either direction. `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER=0` builds
   such a map from every buffered row, as before.
+- **A memory-pressure pass made every writing statement rebuild the
+  write-lookup map.** The pass dropped the maps of buffered values that unique
+  and equality checks read, although it changes no row, so every statement
+  running at the time rebuilt one from every buffered row at once, an
+  allocation burst at the moment memory was shortest. The pass now keeps them
+  while they total at most `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` (an
+  eighth of the cache limit by default); `0` drops them, as before. New
+  counter `namidb_claimant_maps_kept_under_pressure_total` on `/v0/metrics`.
 
 ### Known differences
 
@@ -2160,6 +2168,7 @@ under **Known differences**.
   | `NAMIDB_UNIQUE_SCAN_PROJECTION` | on | A unique check that must scan its label reads only the key properties; `0` reads every property. |
   | `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps complete unique maps (loaded by a label scan) up to this many bytes in all, so the next check does not scan the label again; `0` drops them, as 3.6 did. |
   | `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` | on | A concurrent write taken before the last commits starts its write-lookup map from the newer one; `0` builds it from every buffered row. |
+  | `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps the write-lookup maps of the buffered rows up to this many bytes; `0` drops them, as before. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
