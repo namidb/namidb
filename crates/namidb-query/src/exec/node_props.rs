@@ -130,17 +130,18 @@ pub fn interning_enabled() -> bool {
     *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_PROPERTY_KEY_INTERNING"))
 }
 
-/// Slots of the per-thread table of recently interned names.
-const RECENT_SLOTS: usize = 128;
+/// Slots of the per-thread table of recently interned names (two ways per
+/// set: a name may sit in its slot or in the neighbouring one).
+const RECENT_SLOTS: usize = 256;
 
 thread_local! {
     /// The names this thread already took from the global interner, so a
     /// repeated name costs a hash lookup and no shared lock.
     static LOCAL: RefCell<HashSet<&'static str, BuildHasherDefault<KeyHasher>>> =
         RefCell::new(HashSet::default());
-    /// A direct-mapped table in front of `LOCAL`, indexed by a name's length
-    /// and end bytes: a statement's nodes repeat the same few keys, so most
-    /// lookups end in one comparison of the name.
+    /// A small two-way table in front of `LOCAL`, indexed by a hash of a
+    /// name's length and end bytes: a statement's nodes repeat the same few
+    /// keys, so most lookups end in one or two comparisons of the name.
     static RECENT: [Cell<Option<&'static str>>; RECENT_SLOTS] =
         const { [const { Cell::new(None) }; RECENT_SLOTS] };
 }
@@ -148,11 +149,14 @@ thread_local! {
 #[inline]
 fn recent_slot(name: &str) -> usize {
     let bytes = name.as_bytes();
-    let first = bytes.first().copied().unwrap_or(0) as usize;
-    let last = bytes.last().copied().unwrap_or(0) as usize;
-    let mid = bytes.get(bytes.len() / 2).copied().unwrap_or(0) as usize;
-    (bytes.len().wrapping_mul(31) ^ first.wrapping_mul(7) ^ last.wrapping_mul(13) ^ mid)
-        % RECENT_SLOTS
+    let mut head = [0u8; 8];
+    let mut tail = [0u8; 8];
+    let n = bytes.len().min(8);
+    head[..n].copy_from_slice(&bytes[..n]);
+    tail[..n].copy_from_slice(&bytes[bytes.len() - n..]);
+    let word =
+        u64::from_le_bytes(head) ^ u64::from_le_bytes(tail).rotate_left(29) ^ bytes.len() as u64;
+    (word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize % RECENT_SLOTS
 }
 
 /// The interned copy of `name` from the process-wide interner (through the
@@ -162,14 +166,22 @@ fn intern_global(name: &str) -> Option<&'static str> {
         return None;
     }
     let slot = recent_slot(name);
-    let recent = RECENT.try_with(|recent| recent[slot].get()).ok().flatten();
-    if let Some(hit) = recent {
-        if hit == name {
-            return Some(hit);
-        }
+    let hit = RECENT
+        .try_with(|recent| {
+            [slot, slot ^ 1]
+                .into_iter()
+                .find_map(|i| recent[i].get().filter(|kept| *kept == name))
+        })
+        .ok()
+        .flatten();
+    if hit.is_some() {
+        return hit;
     }
     let found = intern_local(name)?;
-    let _ = RECENT.try_with(|recent| recent[slot].set(Some(found)));
+    let _ = RECENT.try_with(|recent| {
+        recent[slot ^ 1].set(recent[slot].get());
+        recent[slot].set(Some(found));
+    });
     Some(found)
 }
 
