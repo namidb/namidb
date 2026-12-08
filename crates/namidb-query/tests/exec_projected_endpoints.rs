@@ -368,6 +368,61 @@ async fn projected_endpoint_reads_match_whole_reads() {
     );
 }
 
+/// Restores the shared-endpoint-values setting when dropped.
+struct Shared;
+
+impl Shared {
+    fn set(on: bool) -> Self {
+        namidb_query::exec::walker::set_shared_endpoint_values_for_tests(Some(on));
+        Shared
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        namidb_query::exec::walker::set_shared_endpoint_values_for_tests(None);
+    }
+}
+
+/// 3.7 `NAMIDB_SHARED_ENDPOINT_VALUES`: a projected hop hands every row a
+/// shared value built once per endpoint; the rows are the ones each row's
+/// own value gave.
+#[tokio::test]
+async fn shared_endpoint_values_match_per_row_values() {
+    let _guard = serial();
+    let before = namidb_query::exec::walker::shared_endpoint_value_batches();
+    for seed in 0..16u64 {
+        let g = graph(
+            seed,
+            10 + (seed as usize % 17),
+            50 + (seed as usize * 11) % 140,
+        )
+        .await;
+        for q in QUERIES {
+            let off = {
+                let _shared = Shared::set(false);
+                run(&g, q, true).await
+            };
+            let on = {
+                let _shared = Shared::set(true);
+                run(&g, q, true).await
+            };
+            match (&off, &on) {
+                (Ok(off), Ok(on)) => assert_eq!(
+                    rows_text(on),
+                    rows_text(off),
+                    "seed {seed}: shared endpoint values differ for\n  {q}"
+                ),
+                _ => panic!("seed {seed}: `{q}`: off {off:?} on {on:?}"),
+            }
+        }
+    }
+    assert!(
+        namidb_query::exec::walker::shared_endpoint_value_batches() > before,
+        "no endpoint batch was answered with shared values"
+    );
+}
+
 #[tokio::test]
 async fn the_route_is_taken_only_for_projected_endpoints() {
     let _guard = serial();

@@ -3998,6 +3998,8 @@ pub(crate) async fn execute_expand_projected_into(
                         // made `(s)-[:R*1..n]->(a:Label)` return empty whenever the
                         // intermediate nodes were not themselves `Label`.
                         let mut target_is_result = true;
+                        // 3.7: the endpoint's shared row value (`ExpandTargets::Bound`).
+                        let mut target_bound: Option<&RuntimeValue> = None;
                         let target_view_opt = if back_reference {
                             None
                         } else if skip_target_materialize {
@@ -4014,6 +4016,38 @@ pub(crate) async fn execute_expand_projected_into(
                                 _ => continue,
                             }
                             None
+                        } else if let ExpandTargets::Bound(values, rejected) = target_membership {
+                            match values.get(&target_id) {
+                                None if rejected.contains(&target_id) => continue,
+                                Some(value) => {
+                                    let matches = matches!(
+                                        value,
+                                        RuntimeValue::Node(node)
+                                            if target_labels.iter().all(|l| node.labels.contains(l))
+                                    );
+                                    if !matches {
+                                        if max == 1 {
+                                            continue;
+                                        }
+                                        target_is_result = false;
+                                    }
+                                    target_bound = Some(value);
+                                    None
+                                }
+                                // As for `Views`: the point reader decides.
+                                None => match expand_point_read(snapshot, target_id).await? {
+                                    Some(v) => {
+                                        let matches =
+                                            target_labels.iter().all(|l| v.labels.contains(l));
+                                        if !matches && max == 1 {
+                                            continue;
+                                        }
+                                        target_is_result = matches;
+                                        Some(std::borrow::Cow::Owned(v))
+                                    }
+                                    None => continue,
+                                },
+                            }
                         } else if let ExpandTargets::Views(views, rejected) = target_membership {
                             // The hop's own materialisation answers directly, so a
                             // large fan-out no longer depends on cache retention.
@@ -4109,7 +4143,9 @@ pub(crate) async fn execute_expand_projected_into(
                         // Compute it once below and reuse for both the row binding
                         // and the trail.
                         let target_node_value: Option<NodeValue> =
-                            if let Some(view) = target_view_opt.as_ref() {
+                            if let Some(RuntimeValue::Node(node)) = target_bound {
+                                materialise_trail.then(|| node.as_ref().clone())
+                            } else if let Some(view) = target_view_opt.as_ref() {
                                 // Only the path trail needs the whole node
                                 // (the row binding below is projected).
                                 materialise_trail.then(|| NodeValue::from(view.as_ref().clone()))
@@ -4141,7 +4177,9 @@ pub(crate) async fn execute_expand_projected_into(
                                 None
                             };
 
-                        if let Some(view) = target_view_opt {
+                        if let Some(value) = target_bound {
+                            new_row.set(target_alias.to_string(), value.clone());
+                        } else if let Some(view) = target_view_opt {
                             new_row.set(
                                 target_alias.to_string(),
                                 match view {
@@ -15742,6 +15780,15 @@ pub(crate) enum ExpandTargets {
         HashMap<NodeId, namidb_storage::NodeView>,
         std::collections::HashSet<NodeId>,
     ),
+    /// 3.7: a single hop whose consumer keeps only some of the endpoint's
+    /// properties. Each endpoint's row value, built once from its projected
+    /// view by moving the kept values (the view is not kept beside it), is
+    /// shared by every row that reaches the endpoint: binding it copies a
+    /// pointer. The set is as in `Views`.
+    Bound(
+        HashMap<NodeId, RuntimeValue>,
+        std::collections::HashSet<NodeId>,
+    ),
     /// Nothing prepared: each edge resolves its own endpoint, except the
     /// endpoints a single hop already proved lack the target label.
     Cold(std::collections::HashSet<NodeId>),
@@ -15854,6 +15901,46 @@ fn expand_target_view_budget() -> usize {
         .unwrap_or(250_000)
 }
 
+/// Environment switch for [`ExpandTargets::Bound`]; `0` / `off` / `false`
+/// keeps the projected endpoint views and builds each row's value from its
+/// view, as before.
+pub(crate) const SHARED_ENDPOINT_VALUES_ENV: &str = "NAMIDB_SHARED_ENDPOINT_VALUES";
+
+static SHARED_ENDPOINT_VALUES_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Force [`ExpandTargets::Bound`] on or off for the process (`None` = the
+/// environment). For differential tests.
+pub fn set_shared_endpoint_values_for_tests(enabled: Option<bool>) {
+    SHARED_ENDPOINT_VALUES_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+static SHARED_ENDPOINT_VALUE_BATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Endpoint batches answered as shared row values
+/// ([`ExpandTargets::Bound`]) since process start.
+pub fn shared_endpoint_value_batches() -> u64 {
+    SHARED_ENDPOINT_VALUE_BATCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn shared_endpoint_values_enabled() -> bool {
+    match SHARED_ENDPOINT_VALUES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off(SHARED_ENDPOINT_VALUES_ENV))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_expand_targets(
     snapshot: &Snapshot<'_>,
@@ -15953,8 +16040,24 @@ pub(crate) async fn prepare_expand_targets(
                 .await?
             {
                 crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
-                let mut views = HashMap::with_capacity(unique_targets.len());
                 let mut rejected = std::collections::HashSet::new();
+                if shared_endpoint_values_enabled() {
+                    let mut values = HashMap::with_capacity(unique_targets.len());
+                    for (id, view) in unique_targets.iter().copied().zip(fetched) {
+                        match view {
+                            Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
+                                values.insert(id, projected_node(view, Some(keep)));
+                            }
+                            _ => {
+                                rejected.insert(id);
+                            }
+                        }
+                    }
+                    SHARED_ENDPOINT_VALUE_BATCHES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(ExpandTargets::Bound(values, rejected));
+                }
+                let mut views = HashMap::with_capacity(unique_targets.len());
                 for (id, view) in unique_targets.iter().copied().zip(fetched) {
                     match view {
                         Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
