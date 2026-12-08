@@ -3694,6 +3694,19 @@ pub(crate) async fn execute_expand_projected_into(
         && shortest == crate::plan::ShortestMode::None
         && cap.is_none()
         && !endpoint_bfs;
+    // 3.7: endpoint row values built from the hop's views, shared by the
+    // rows that reach the same endpoint. Only for a single hop whose rows
+    // are collected: they hold every value the map holds, while a streamed
+    // consumer drops its rows (and a wave its views) as it goes, and a map
+    // of its own values measured no faster.
+    let share_views = sink.is_none()
+        && crate::exec::id_pipe::enabled()
+        && min == 1
+        && max == 1
+        && shortest == crate::plan::ShortestMode::None
+        && path_binding.is_none();
+    let mut shared_views: crate::exec::id_hash::IdMap<RuntimeValue> =
+        crate::exec::id_hash::id_map(0);
     // 3.7: a single hop moves each step's row into its last use instead of
     // copying it (see the per-edge loop).
     let moves_rows = crate::exec::id_pipe::enabled()
@@ -4208,10 +4221,20 @@ pub(crate) async fn execute_expand_projected_into(
                 // wave; a streamed wave drops them before the next one.
                 let wave_storage_mark =
                     sink_waves.then(crate::exec::memory::storage_retained_bytes);
+                // 3.7: a seed whose whole partner list the seed window
+                // resolved is covered: its endpoints need no collecting to
+                // check that.
+                let listed_hit = if moves_rows && !back_reference && step_neighbours.len() == 1 {
+                    window_targets
+                        .as_ref()
+                        .and_then(|window| window.for_seed_list(starting, &step_neighbours[0].1))
+                } else {
+                    None
+                };
                 // Collect the endpoints of THIS window only.
                 let mut unique_targets: Vec<NodeId> = Vec::new();
                 let mut seen_targets = crate::exec::id_hash::id_set(0);
-                if !back_reference {
+                if !back_reference && listed_hit.is_none() {
                     let mut edge_index = 0usize;
                     for (step, ns) in step_neighbours.iter() {
                         for edge in ns.iter() {
@@ -4239,9 +4262,11 @@ pub(crate) async fn execute_expand_projected_into(
                 // prewarm the ordinary point cache for this window. This
                 // keeps work proportional to touched endpoints and avoids
                 // hydrating large vectors solely to evaluate `(:Label)`.
-                let window_hit = window_targets
-                    .as_ref()
-                    .and_then(|window| window.for_seed(starting, &unique_targets));
+                let window_hit = listed_hit.or_else(|| {
+                    window_targets
+                        .as_ref()
+                        .and_then(|window| window.for_seed(starting, &unique_targets))
+                });
                 let own_targets;
                 let target_membership = match window_hit {
                     Some(targets) => targets,
@@ -4576,6 +4601,23 @@ pub(crate) async fn execute_expand_projected_into(
                             new_row.set(
                                 target_alias.to_string(),
                                 match view {
+                                    // 3.7: one row value per endpoint, shared
+                                    // by the rows that reach it.
+                                    std::borrow::Cow::Borrowed(view) if share_views => {
+                                        match shared_views.get(&target_id) {
+                                            Some(value) => value.clone(),
+                                            None => {
+                                                let value = projected_node_ref(view, projection);
+                                                if shared_views.len() < SHARED_VIEW_VALUES_MAX {
+                                                    // The rows hold the value;
+                                                    // the map adds its entry.
+                                                    meter.add(SHARED_VIEW_ENTRY_BYTES)?;
+                                                    shared_views.insert(target_id, value.clone());
+                                                }
+                                                value
+                                            }
+                                        }
+                                    }
                                     std::borrow::Cow::Borrowed(view) => {
                                         projected_node_ref(view, projection)
                                     }
@@ -4824,6 +4866,13 @@ pub(crate) async fn execute_expand_projected_into(
     }
     Ok(out)
 }
+
+/// Endpoint row values one hop shares between its rows (see
+/// `execute_expand_projected_into`).
+const SHARED_VIEW_VALUES_MAX: usize = 65_536;
+
+/// What one entry of that map adds to the rows that hold its value.
+const SHARED_VIEW_ENTRY_BYTES: usize = 2 * std::mem::size_of::<(NodeId, RuntimeValue)>();
 
 /// Seeds of a variable-length expansion run level by level together.
 const LEVEL_SEED_WINDOW: usize = SEED_PREFETCH_WINDOW;
@@ -16020,6 +16069,9 @@ pub(crate) struct WindowTargets {
     subs: Vec<(crate::exec::id_hash::IdSet, ExpandTargets)>,
     /// Seed id -> the sub-window that resolved its endpoints.
     seed_sub: crate::exec::id_hash::IdMap<usize>,
+    /// 3.7: seed id -> the partner list whose endpoints its sub-window
+    /// resolved (held, so the identity below cannot be reused).
+    seed_lists: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
 }
 
 impl WindowTargets {
@@ -16031,6 +16083,16 @@ impl WindowTargets {
             .iter()
             .all(|id| covered.contains(id))
             .then_some(resolved)
+    }
+
+    /// [`Self::for_seed`] for a row whose hop walks `list`: when it is the
+    /// very list the seed's sub-window resolved, every endpoint it reaches
+    /// is covered (3.7).
+    fn for_seed_list(&self, seed: NodeId, list: &Arc<Vec<EdgeView>>) -> Option<&ExpandTargets> {
+        if !Arc::ptr_eq(self.seed_lists.get(&seed)?, list) {
+            return None;
+        }
+        Some(&self.subs[*self.seed_sub.get(&seed)?].1)
     }
 }
 
@@ -16079,6 +16141,9 @@ async fn window_expand_targets(
     // Sub-windows under construction: (covered, targets in order, seeds).
     let mut groups: Vec<(crate::exec::id_hash::IdSet, Vec<NodeId>, Vec<NodeId>)> =
         vec![Default::default()];
+    // The partner list each seed added to its group covers.
+    let mut lists: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>> =
+        crate::exec::id_hash::id_map(rows.len());
     // 3.6 ftrav: endpoints taken so far, against `target_budget` (a capped
     // window). The window is cut before the row whose seed would pass the
     // budget; the cut is returned so the caller starts its next window there.
@@ -16138,6 +16203,7 @@ async fn window_expand_targets(
             group.1.push(target);
         }
         group.2.push(seed.id);
+        lists.insert(seed.id, Arc::clone(edges));
     }
     if seeds.len() < 2 {
         return Ok((None, cut));
@@ -16145,6 +16211,7 @@ async fn window_expand_targets(
     let mut out = WindowTargets {
         subs: Vec::with_capacity(groups.len()),
         seed_sub: crate::exec::id_hash::id_map(seeds.len()),
+        seed_lists: crate::exec::id_hash::id_map(seeds.len()),
     };
     for (covered, targets, group_seeds) in groups {
         if targets.is_empty() || group_seeds.is_empty() {
@@ -16168,6 +16235,9 @@ async fn window_expand_targets(
         let index = out.subs.len();
         for seed in group_seeds {
             out.seed_sub.insert(seed, index);
+            if let Some(list) = lists.remove(&seed) {
+                out.seed_lists.insert(seed, list);
+            }
         }
         out.subs.push((covered, resolved));
     }
@@ -16568,8 +16638,9 @@ fn partner_id(edge: &EdgeView, direction: RelationshipDirection, source: NodeId)
 /// previously repeated one cold lookup per relationship.
 /// What [`prepare_expand_targets`] resolved for one hop.
 pub(crate) enum ExpandTargets {
-    /// Identity-only route: membership per distinct endpoint.
-    Membership(HashMap<NodeId, bool>),
+    /// Identity-only route: membership per distinct endpoint (3.7: hashed
+    /// like the hop's other endpoint maps, `exec::id_hash`).
+    Membership(crate::exec::id_hash::IdMap<bool>),
     /// Value-consuming route: the hop's endpoint views, materialised ONCE
     /// and consumed directly. Previously this batch was thrown away and
     /// every edge re-read its endpoint through the shared node cache —
@@ -16787,7 +16858,7 @@ pub(crate) async fn prepare_expand_targets_filtered(
 ) -> Result<ExpandTargets, ExecError> {
     if unique_targets.is_empty() {
         return Ok(if skip_target_materialize {
-            ExpandTargets::Membership(HashMap::new())
+            ExpandTargets::Membership(crate::exec::id_hash::id_map(0))
         } else {
             ExpandTargets::Cold(Default::default())
         });
