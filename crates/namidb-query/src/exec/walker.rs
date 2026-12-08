@@ -21696,6 +21696,9 @@ pub(crate) struct PlanRouting {
     /// (`projection_pushdown::required_node_properties`). Expand targets and
     /// id / property lookups bind only those.
     node_projection: std::collections::BTreeMap<String, Option<BTreeSet<String>>>,
+    /// 3.7: path bindings the statement reads only through `length()`
+    /// (`exec::path_length`): their hops read topology, not properties.
+    length_only_paths: BTreeSet<String>,
 }
 
 impl PlanRouting {
@@ -21722,6 +21725,7 @@ impl PlanRouting {
             } else {
                 std::collections::BTreeMap::new()
             },
+            length_only_paths: crate::exec::path_length::length_only_paths(plan),
         }
     }
 
@@ -21802,8 +21806,9 @@ impl PlanRouting {
     ) -> EdgeReadMode {
         // A path value owns its relationship values. Even when the explicit
         // relationship alias is not returned, `RETURN p` must observe the
-        // persisted property maps rather than a slim CSR projection.
-        if path_binding.is_some() {
+        // persisted property maps rather than a slim CSR projection. A path
+        // read only through `length()` (3.7) never shows them.
+        if path_binding.is_some_and(|p| !self.length_only_paths.contains(p)) {
             return EdgeReadMode::Properties;
         }
         let Some(alias) = rel_alias else {

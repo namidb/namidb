@@ -871,6 +871,16 @@ format 2). See **Upgrade and rollback**.
   can fail) are still evaluated for every row, so the same errors are raised.
   `EXPLAIN` shows the aggregate as `firstBy(x, [keys])`;
   `NAMIDB_FIRST_BY_AGGREGATE=0` keeps the sort.
+- **A path read only through `length()` walks the adjacency.** A path
+  binding (`p = (a)-[:R*1..3]-(b)`, `shortestPath(...)`) made every hop read
+  its relationships with their properties, because the path value owns them
+  and `RETURN p` shows them. When the statement reads the path only as
+  `length(p)` (for example `min(length(p))` over shortest paths), the hops
+  now read the topology alone, through the in-memory adjacency where it
+  exists, like a hop without a path. The paths found, their lengths and the
+  rows are the same. Any other use of the path (returning it, `nodes()`,
+  `relationships()`, `size()`, collecting it) keeps the full read;
+  `NAMIDB_LENGTH_ONLY_PATHS=0` turns this off.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
