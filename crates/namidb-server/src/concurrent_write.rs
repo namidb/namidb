@@ -176,6 +176,71 @@ fn fork_ledger_estimate() -> (usize, usize) {
     (reserved.saturating_add(next), next)
 }
 
+/// `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT` (milliseconds, default 500; `0` =
+/// the 3.6 behaviour): a statement that finds no memory room for a fork
+/// releases the writer and waits, at most this long and never past its
+/// optimistic deadline, for resident memory to come back under the
+/// threshold (forks in flight end, freed memory is returned), then checks
+/// again under the writer; only then does it run on the writer. Without
+/// the wait, every statement of a burst that met a full process ran
+/// serially on the writer even when the pressure lasted a moment.
+fn room_wait() -> std::time::Duration {
+    static WAIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let millis = std::env::var("NAMIDB_CONCURRENT_WRITES_ROOM_WAIT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(500);
+        std::time::Duration::from_millis(millis)
+    })
+}
+
+/// How often a statement waiting for fork room checks it.
+const ROOM_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Statements that waited for fork room, and those that found it.
+static ROOM_WAITS: AtomicU64 = AtomicU64::new(0);
+static ROOM_WAITS_ADMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// `(waits, admitted)` (see [`room_wait`]).
+pub(crate) fn room_wait_counts() -> (u64, u64) {
+    (
+        ROOM_WAITS.load(Ordering::Relaxed),
+        ROOM_WAITS_ADMITTED.load(Ordering::Relaxed),
+    )
+}
+
+/// How long this statement may wait for fork room: [`room_wait`], cut to
+/// what is left of `deadline`. `None` when that is nothing.
+fn room_wait_for(
+    wait: std::time::Duration,
+    deadline: Option<Instant>,
+) -> Option<std::time::Duration> {
+    let left = deadline.map_or(wait, |deadline| {
+        wait.min(deadline.saturating_duration_since(Instant::now()))
+    });
+    (!left.is_zero()).then_some(left)
+}
+
+/// Wait up to `wait` for `has_room`, polling; stops early on a cancel.
+/// Whether room was seen.
+async fn wait_for_room(wait: std::time::Duration, has_room: impl Fn() -> bool) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if cancel_raised() {
+            return false;
+        }
+        if has_room() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        tokio::time::sleep_until(until.min(now + ROOM_WAIT_POLL)).await;
+    }
+}
+
 fn fork_flush_rows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -694,6 +759,7 @@ where
     let mut plan = plan;
     let mut params = params;
     let mut attempt = 0usize;
+    let mut room_waited = false;
     let reason = loop {
         let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         if writer.concurrent_log().needs_scan(&label_refs) {
@@ -726,7 +792,42 @@ where
             .as_deref()
             .is_some_and(|budget| !budget.pool_has_room() || !budget.fork_has_room(uncharged))
         {
-            break Fallback::Memory;
+            // 3.7: wait once, without the writer, for room to come back.
+            let wait = room_wait_for(room_wait(), deadline).filter(|_| !room_waited);
+            let (Some(wait), Some(probe)) = (wait, budget.clone()) else {
+                break Fallback::Memory;
+            };
+            room_waited = true;
+            ROOM_WAITS.fetch_add(1, Ordering::Relaxed);
+            // What the writer adds (the buffered rows per fork) cannot be
+            // read without it: wait on the ledger's share, then check the
+            // whole again under the writer.
+            let rows_share = uncharged.saturating_sub(ledger);
+            drop(writer);
+            let room = wait_for_room(wait, || {
+                let (ledger, _) = fork_ledger_estimate();
+                probe.pool_has_room() && probe.fork_has_room(ledger.saturating_add(rows_share))
+            })
+            .await;
+            if room {
+                ROOM_WAITS_ADMITTED.fetch_add(1, Ordering::Relaxed);
+            }
+            match relock_after_fork(&mut relock, deadline, &mut waited).await {
+                Some(held) => writer = held,
+                None => return (Prephase::Busy, plan, params),
+            }
+            if cancel_raised() {
+                return (
+                    Prephase::Failed {
+                        error: ExecError::Cancelled,
+                        progress: WriteProgress::default(),
+                        budget: Some(probe),
+                    },
+                    plan,
+                    params,
+                );
+            }
+            continue;
         }
         let fork = match writer.fork_for_concurrent_write() {
             Ok(fork) => fork,
@@ -1448,6 +1549,65 @@ mod tests {
         )
         .await;
         assert!(exhausted.rejections() > 0, "the fork never met the pool");
+        finish(prephase, &plan, &params).await;
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 401);
+    }
+
+    /// 3.7: a statement that finds no memory room for a fork waits (without
+    /// the writer, within its deadline) for room to come back and then runs
+    /// on a fork, instead of going straight to the writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_waits_for_fork_room_within_its_deadline() {
+        if !enabled() || room_wait().is_zero() {
+            return;
+        }
+        assert_eq!(
+            room_wait_for(std::time::Duration::from_millis(500), Some(Instant::now())),
+            None,
+            "a spent deadline does not wait"
+        );
+        let writer = open(Arc::new(InMemory::new()), "room-wait").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let params = unwind_keys(400);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        // No room for the first checks (a burst holds the memory), room a
+        // few polls later.
+        let checks = Arc::new(AtomicU64::new(0));
+        let attempts = ATTEMPTS.load(Ordering::SeqCst);
+        let admitted = room_wait_counts().1;
+        let (prephase, plan, params) = prepare(
+            held,
+            plan,
+            params,
+            Some(Instant::now() + std::time::Duration::from_secs(10)),
+            &snapshot,
+            || {
+                let checks = Arc::clone(&checks);
+                Some(Arc::new(QueryMemoryBudget::new(usize::MAX).with_fork_room(
+                    Arc::new(move |_| checks.fetch_add(1, Ordering::SeqCst) >= 3),
+                )))
+            },
+            || {
+                let writer = Arc::clone(&writer);
+                async move { Some(writer.lock_owned().await) }
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                prephase,
+                Prephase::Locked {
+                    prepared: Some(_),
+                    ..
+                }
+            ),
+            "the statement ran on the writer instead of waiting for room"
+        );
+        assert!(ATTEMPTS.load(Ordering::SeqCst) > attempts);
+        assert!(room_wait_counts().1 > admitted);
         finish(prephase, &plan, &params).await;
         let (items, _) = state(&*writer.lock().await).await;
         assert_eq!(items.len(), 401);

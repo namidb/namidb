@@ -4848,7 +4848,8 @@ fn render_c_write(out: &mut String) {
     let (seeded, declined) = namidb_storage::unique_point_seed_any_type_stats();
     let (claim_waits, claim_wait_timeouts) = crate::claim_wait::stats();
     let (tracking_maps, large_label_seeds) = namidb_storage::unique_staged_tracking_stats();
-    let counters: [(&str, &str, u64); 21] = [
+    let (room_waits, room_admitted) = crate::concurrent_write::room_wait_counts();
+    let counters: [(&str, &str, u64); 23] = [
         (
             "namidb_concurrent_write_attempts_total",
             "Write statement attempts executed against a fork.",
@@ -4858,6 +4859,17 @@ fn render_c_write(out: &mut String) {
             "namidb_concurrent_write_relocks_total",
             "Writer retakes after a fork attempt (at most one per attempt).",
             writes.relocks,
+        ),
+        (
+            "namidb_concurrent_write_room_waits_total",
+            "Statements that found no memory room for a fork and waited for it (3.7, \
+             NAMIDB_CONCURRENT_WRITES_ROOM_WAIT).",
+            room_waits,
+        ),
+        (
+            "namidb_concurrent_write_room_waits_admitted_total",
+            "Room waits that ended with room for the fork.",
+            room_admitted,
         ),
         (
             "namidb_concurrent_write_relock_deadline_total",
