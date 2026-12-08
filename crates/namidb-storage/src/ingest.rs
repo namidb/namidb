@@ -3409,6 +3409,7 @@ impl WriterSession {
             self.start_idle_search_generations().await?;
         }
         let frozen = self.memtable.freeze();
+        let _in_flight = FlushRowsInFlight::hold(frozen.bytes_estimate());
         let mut restore = FrozenMemtableRestoreGuard::new(
             &mut self.memtable,
             &mut self.published_memtable,
@@ -3545,10 +3546,13 @@ impl WriterSession {
             return Ok(None);
         }
         self.fence.assert_alive(self.current.manifest.epoch)?;
+        let frozen = self.memtable.checkpoint();
+        let in_flight = FlushRowsInFlight::hold(frozen.bytes_estimate());
         Ok(Some(BackgroundFlush {
             manifest_store: self.manifest_store.clone(),
             base: self.current.clone(),
-            frozen: self.memtable.checkpoint(),
+            frozen,
+            in_flight,
             schema,
             lineage: self.flush_lineage,
             retired_wal_seq: self
@@ -3575,6 +3579,7 @@ impl WriterSession {
             lineage,
             retired_wal_seq,
             uploaded,
+            in_flight: _in_flight,
         } = built;
         if lineage != self.flush_lineage {
             return Ok(BackgroundFlushInstall::Superseded);
@@ -5090,6 +5095,9 @@ pub struct BackgroundFlush {
     schema: Schema,
     lineage: u64,
     retired_wal_seq: Option<u64>,
+    /// The rows this flush covers, counted in [`flush_rows_in_flight_bytes`]
+    /// until the flush is installed or dropped.
+    in_flight: FlushRowsInFlight,
 }
 
 impl BackgroundFlush {
@@ -5118,6 +5126,7 @@ impl BackgroundFlush {
             lineage: self.lineage,
             retired_wal_seq: self.retired_wal_seq,
             uploaded,
+            in_flight: self.in_flight,
         })
     }
 }
@@ -5131,6 +5140,40 @@ pub struct BuiltBackgroundFlush {
     lineage: u64,
     retired_wal_seq: Option<u64>,
     uploaded: crate::flush::UploadedFlush,
+    in_flight: FlushRowsInFlight,
+}
+
+/// Bytes of memtable rows that a flush in flight covers, in every namespace
+/// of the process (see [`flush_rows_in_flight_bytes`]).
+static FLUSH_ROWS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 3.7: the memtable rows that flushes in flight cover, process-wide, in
+/// bytes. While a flush runs, its rows are copied into the SSTs it builds,
+/// and a read that started before the flush was installed (a
+/// concurrent-write fork among them) keeps reading them after they leave the
+/// live memtable, so [`WriterSession::memtable_bytes`] alone understates what
+/// the buffered rows hold in memory. Counted from the flush cut until the
+/// flush is installed, superseded or dropped.
+pub fn flush_rows_in_flight_bytes() -> usize {
+    FLUSH_ROWS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One flush's share of [`flush_rows_in_flight_bytes`], released on drop.
+#[derive(Debug)]
+struct FlushRowsInFlight(usize);
+
+impl FlushRowsInFlight {
+    fn hold(bytes: usize) -> Self {
+        FLUSH_ROWS_IN_FLIGHT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for FlushRowsInFlight {
+    fn drop(&mut self) {
+        FLUSH_ROWS_IN_FLIGHT.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Outcome of [`WriterSession::install_background_flush`].
@@ -7971,6 +8014,59 @@ mod tests {
         crate::property_index::set_claimant_build_charge_for_tests(None);
         assert_eq!(answered.unwrap(), expected);
         assert!(small.peak.load(std::sync::atomic::Ordering::SeqCst) < entry * 2_000);
+    }
+
+    /// The rows a flush in flight covers count in
+    /// `flush_rows_in_flight_bytes` from the cut until the flush is
+    /// installed (or dropped), so fork admission can leave room for the
+    /// copies the flush makes and for the reads that still hold them.
+    #[tokio::test]
+    async fn a_background_flush_counts_its_rows_until_it_is_installed_or_dropped() {
+        let mut session = WriterSession::open(make_store(), make_paths("ingest-flush-in-flight"))
+            .await
+            .unwrap();
+        for i in 0..500u128 {
+            let id = NodeId::from_uuid(Uuid::from_u128(1_000 + i));
+            session
+                .upsert_node("Person", id, &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        let rows = session.memtable_bytes();
+        assert!(rows > 0);
+        // Other tests of this process may flush at the same moment: compare
+        // with what this flush adds and removes.
+        let before = flush_rows_in_flight_bytes();
+        let flush = session.begin_background_flush().await.unwrap().unwrap();
+        assert!(flush_rows_in_flight_bytes() >= before + rows);
+        let built = flush.build().await.unwrap();
+        assert!(
+            flush_rows_in_flight_bytes() >= before + rows,
+            "still held while built"
+        );
+        let held = flush_rows_in_flight_bytes();
+        assert!(matches!(
+            session.install_background_flush(built).await.unwrap(),
+            BackgroundFlushInstall::Installed(_)
+        ));
+        assert!(
+            flush_rows_in_flight_bytes() <= held - rows,
+            "released once installed"
+        );
+
+        // A flush that is dropped (a cancelled build) releases them too.
+        for i in 0..500u128 {
+            let id = NodeId::from_uuid(Uuid::from_u128(9_000 + i));
+            session
+                .upsert_node("Person", id, &node_record(&format!("q{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        let rows = session.memtable_bytes();
+        let flush = session.begin_background_flush().await.unwrap().unwrap();
+        let held = flush_rows_in_flight_bytes();
+        drop(flush);
+        assert!(flush_rows_in_flight_bytes() <= held - rows);
     }
 
     /// Batched writers pinned to the same committed memtable used to build

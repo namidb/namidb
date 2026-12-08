@@ -181,6 +181,7 @@ pub use ingest::{
 // 3.6 fmw: concurrent write statements.
 pub use clock_probe::{probe_store_clock, ClockProbe, DEFAULT_MAX_CLOCK_SKEW};
 pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};
+pub use ingest::flush_rows_in_flight_bytes;
 pub use ingest::ForkOutcome;
 pub use janitor::{
     descriptor_mandatory_paths, descriptor_object_paths, manifest_object_paths, sweep_orphans,
