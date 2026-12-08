@@ -94,6 +94,9 @@ pub fn projected_read_rented() -> u64 {
 /// it once, after spending about as much on whole reads.
 const BUILD_DEMAND_DIVISOR: u64 = 16;
 
+/// SSTs whose demand is counted at once (see [`demand_reached`]).
+const DEMAND_KEYS_MAX: usize = 4096;
+
 /// Add `demand` ids to `key`'s running total; whether it reached the
 /// threshold for an SST of `rows` rows.
 fn demand_reached(key: &Key, rows: u64, demand: usize) -> bool {
@@ -101,6 +104,12 @@ fn demand_reached(key: &Key, rows: u64, demand: usize) -> bool {
     let Ok(mut map) = DEMAND.get_or_init(Default::default).lock() else {
         return false;
     };
+    // An SST that never reaches its threshold (compacted away, or read
+    // only a little) would keep its entry for the life of the process;
+    // starting the counts over only delays some index builds.
+    if map.len() >= DEMAND_KEYS_MAX && !map.contains_key(key) {
+        map.clear();
+    }
     let total = map.entry(key.clone()).or_insert(0);
     *total = total.saturating_add(demand as u64);
     if total.saturating_mul(BUILD_DEMAND_DIVISOR) >= rows {
