@@ -1821,6 +1821,14 @@ under **Known differences**.
   deprecated. `/v0/health` carries the namespace's stamp as
   `namespace_storage_format` too, on single-tenant and multi-tenant servers
   and on replicas (the stamp of the version the replica serves).
+- **Equality lookups during writes kept about 1.6 KB per buffered node.**
+  A statement that finds nodes by an indexed or unique property while rows
+  are buffered (`MATCH (n:L {key: $k})`, `MERGE`, a `CREATE` checked against
+  a unique constraint) builds a map from each value to the buffered nodes
+  that hold it. A value held by one node, which is every value of a unique
+  key, still got a 64-slot persistent set, about 1.6 KB, so the map over
+  300,000 buffered nodes took about 500 MB. One node is now stored inline
+  (16 bytes). `NAMIDB_CLAIMANT_INLINE=0` restores the set.
 
 ### Known differences
 
@@ -2007,6 +2015,7 @@ under **Known differences**.
   | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
   | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
+  | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

@@ -2004,7 +2004,7 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        let mut index: HashMap<String, imbl::OrdSet<NodeId>> = HashMap::new();
+        let mut index: HashMap<String, crate::property_index::ClaimantIds> = HashMap::new();
         let mut rows_examined = 0usize;
         for (mk, entry) in self.node_entries() {
             let MemKey::Node { id } = mk else {
@@ -16124,14 +16124,19 @@ enum EqualityNodePostingCursor {
 
 impl EqualityNodePostingCursor {
     fn memtable(map: Arc<crate::property_index::MemtableClaimantIndex>, key: String) -> Self {
-        let current = map.get(&key).and_then(imbl::OrdSet::get_min).copied();
+        let current = map
+            .get(&key)
+            .and_then(crate::property_index::ClaimantIds::get_min)
+            .copied();
         Self::Memtable { map, key, current }
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Owned { ids, .. } => ids.len(),
-            Self::Memtable { map, key, .. } => map.get(key).map_or(0, imbl::OrdSet::len),
+            Self::Memtable { map, key, .. } => map
+                .get(key)
+                .map_or(0, crate::property_index::ClaimantIds::len),
             Self::Sidecar { map, key, .. } => map.get(key).map_or(0, Vec::len),
         }
     }
@@ -16156,14 +16161,7 @@ impl EqualityNodePostingCursor {
                 let Some(frontier) = *current else {
                     return;
                 };
-                *current = map.get(key).and_then(|ids| {
-                    ids.range((
-                        std::ops::Bound::Excluded(frontier),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next()
-                    .copied()
-                });
+                *current = map.get(key).and_then(|ids| ids.first_after(frontier));
             }
         }
     }

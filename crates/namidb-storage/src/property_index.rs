@@ -44,10 +44,156 @@ type GlobalPropertyIndices = HashMap<(u64, String), Arc<HashMap<String, Vec<Node
 /// One immutable-by-convention claimant posting map. Both levels are
 /// persistent: carrying a populated map across an auto-commit is O(1), while
 /// inserting/removing one changed node copies only the affected HAMT/B-tree
-/// paths. `OrdSet` keeps postings in NodeId order for the bounded equality
-/// cursor without a corpus-sized sort or linear removal for low-cardinality
-/// values such as Bool.
-pub(crate) type MemtableClaimantIndex = PersistentHashMap<String, OrdSet<NodeId>>;
+/// paths. [`ClaimantIds`] keeps postings in NodeId order for the bounded
+/// equality cursor without a corpus-sized sort or linear removal for
+/// low-cardinality values such as Bool.
+pub(crate) type MemtableClaimantIndex = PersistentHashMap<String, ClaimantIds>;
+
+/// `NAMIDB_CLAIMANT_INLINE` (default on): a property value with one
+/// memtable claimant stores it inline (see [`ClaimantIds`]); `0` gives every
+/// value its own persistent set again.
+pub(crate) const CLAIMANT_INLINE_ENV: &str = "NAMIDB_CLAIMANT_INLINE";
+
+fn claimant_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_INLINE_ENV))
+}
+
+/// The memtable nodes that claim one property value, in NodeId order.
+///
+/// Almost every value of an equality-looked-up property has exactly one
+/// claimant (a unique key always does), and an `imbl::OrdSet` allocates a
+/// whole 64-key B-tree node, about 1.6 KB, even for a single id: a claimant
+/// map over a few hundred thousand buffered rows took hundreds of MB, once
+/// per build. A single claimant is therefore stored inline, and only a value
+/// with several claimants gets the persistent set. The representation is
+/// canonical (`One` for one id, `Many` only for two or more; with
+/// `NAMIDB_CLAIMANT_INLINE=0`, `Many` for every non-empty value), so equality
+/// compares contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClaimantIds {
+    #[default]
+    Empty,
+    One(NodeId),
+    Many(OrdSet<NodeId>),
+}
+
+impl ClaimantIds {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(ids) => ids.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The smallest claimant.
+    pub(crate) fn get_min(&self) -> Option<&NodeId> {
+        match self {
+            Self::Empty => None,
+            Self::One(id) => Some(id),
+            Self::Many(ids) => ids.get_min(),
+        }
+    }
+
+    /// The smallest claimant strictly above `frontier`.
+    pub(crate) fn first_after(&self, frontier: NodeId) -> Option<NodeId> {
+        match self {
+            Self::Empty => None,
+            Self::One(id) => (*id > frontier).then_some(*id),
+            Self::Many(ids) => ids
+                .range((
+                    std::ops::Bound::Excluded(frontier),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .copied(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: NodeId) {
+        match self {
+            Self::Empty if claimant_inline() => *self = Self::One(id),
+            Self::Empty => *self = Self::Many(OrdSet::unit(id)),
+            Self::One(existing) if *existing == id => {}
+            Self::One(existing) => {
+                let existing = *existing;
+                *self = Self::Many(OrdSet::from_iter([existing, id]));
+            }
+            Self::Many(ids) => {
+                ids.insert(id);
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: &NodeId) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if existing == id {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(ids) => {
+                ids.remove(id);
+                if ids.is_empty() {
+                    *self = Self::Empty;
+                } else if ids.len() == 1 && claimant_inline() {
+                    let only = *ids.get_min().expect("one id left");
+                    *self = Self::One(only);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn iter(&self) -> ClaimantIdsIter<'_> {
+        match self {
+            Self::Empty => ClaimantIdsIter::One(None),
+            Self::One(id) => ClaimantIdsIter::One(Some(id)),
+            Self::Many(ids) => ClaimantIdsIter::Many(ids.iter()),
+        }
+    }
+}
+
+impl FromIterator<NodeId> for ClaimantIds {
+    fn from_iter<I: IntoIterator<Item = NodeId>>(iter: I) -> Self {
+        let mut ids = Self::Empty;
+        for id in iter {
+            ids.insert(id);
+        }
+        ids
+    }
+}
+
+/// Iterator over [`ClaimantIds`], in NodeId order.
+pub(crate) enum ClaimantIdsIter<'a> {
+    One(Option<&'a NodeId>),
+    Many(imbl::ordset::Iter<'a, NodeId>),
+}
+
+impl<'a> Iterator for ClaimantIdsIter<'a> {
+    type Item = &'a NodeId;
+
+    fn next(&mut self) -> Option<&'a NodeId> {
+        match self {
+            Self::One(id) => id.take(),
+            Self::Many(ids) => ids.next(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a ClaimantIds {
+    type Item = &'a NodeId;
+    type IntoIter = ClaimantIdsIter<'a>;
+
+    fn into_iter(self) -> ClaimantIdsIter<'a> {
+        self.iter()
+    }
+}
 type MemtableClaimantIndices = PersistentHashMap<(String, String), Arc<MemtableClaimantIndex>>;
 
 /// Snapshot-pinned generation of committed-memtable claimant maps.
@@ -1764,10 +1910,56 @@ mod tests {
         NodeId::from_uuid(Uuid::from_bytes([byte; 16]))
     }
 
+    /// A value with one claimant (every unique key) is stored inline: an
+    /// `imbl::OrdSet` allocated a 64-key B-tree node (about 1.6 KB) for it.
+    #[test]
+    fn claimant_ids_keep_a_single_claimant_inline_and_stay_canonical() {
+        let mut ids = ClaimantIds::default();
+        assert!(ids.is_empty());
+        assert_eq!(ids.get_min(), None);
+        ids.insert(node(5));
+        assert_eq!(ids, ClaimantIds::One(node(5)));
+        ids.insert(node(5));
+        assert_eq!(
+            ids,
+            ClaimantIds::One(node(5)),
+            "a repeated id is one claimant"
+        );
+        ids.insert(node(2));
+        ids.insert(node(9));
+        assert!(matches!(ids, ClaimantIds::Many(_)));
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            ids.iter().copied().collect::<Vec<_>>(),
+            vec![node(2), node(5), node(9)]
+        );
+        assert_eq!(ids.get_min(), Some(&node(2)));
+        assert_eq!(ids.first_after(node(2)), Some(node(5)));
+        assert_eq!(ids.first_after(node(9)), None);
+        ids.remove(&node(2));
+        ids.remove(&node(9));
+        assert_eq!(
+            ids,
+            ClaimantIds::One(node(5)),
+            "back to one claimant: inline again"
+        );
+        assert_eq!(ids.first_after(node(4)), Some(node(5)));
+        assert_eq!(ids.first_after(node(5)), None);
+        ids.remove(&node(7));
+        assert_eq!(ids.len(), 1);
+        ids.remove(&node(5));
+        assert!(ids.is_empty());
+        assert_eq!(ClaimantIds::from_iter([node(3), node(1), node(3)]).len(), 2);
+        assert!(
+            std::mem::size_of::<ClaimantIds>() <= 32,
+            "a single claimant must not need a heap allocation"
+        );
+    }
+
     fn claimant_index(value: &str, ids: &[NodeId]) -> Arc<MemtableClaimantIndex> {
         Arc::new(PersistentHashMap::from_iter([(
             value.to_string(),
-            OrdSet::from_iter(ids.iter().copied()),
+            ClaimantIds::from_iter(ids.iter().copied()),
         )]))
     }
 
@@ -1871,7 +2063,7 @@ mod tests {
                 .get_memtable_claimants(&current_claimants, "Doc", "key")
                 .unwrap()
                 .get("fresh"),
-            Some(&OrdSet::from_iter([node(3)]))
+            Some(&ClaimantIds::from_iter([node(3)]))
         );
         assert_eq!(
             cache
@@ -2185,7 +2377,7 @@ mod tests {
 
         let a_key = claimant_index("old-a", &[deleted]);
         let mut a_key_values = a_key.as_ref().clone();
-        a_key_values.insert("move".into(), OrdSet::from_iter([relabelled]));
+        a_key_values.insert("move".into(), ClaimantIds::from_iter([relabelled]));
         let a_key = Arc::new(a_key_values);
         let b_key = Arc::new(MemtableClaimantIndex::new());
         let global_key = Arc::clone(&a_key);
@@ -2238,15 +2430,21 @@ mod tests {
         let a = cache.get_memtable_claimants(&current, "A", "key").unwrap();
         assert!(a.get("old-a").is_none());
         assert!(a.get("move").is_none());
-        assert_eq!(a.get("new-a"), Some(&OrdSet::from_iter([created])));
+        assert_eq!(a.get("new-a"), Some(&ClaimantIds::from_iter([created])));
 
         let b = cache.get_memtable_claimants(&current, "B", "key").unwrap();
-        assert_eq!(b.get("move"), Some(&OrdSet::from_iter([relabelled])));
+        assert_eq!(b.get("move"), Some(&ClaimantIds::from_iter([relabelled])));
 
         let global = cache.get_memtable_claimants(&current, "", "key").unwrap();
         assert!(global.get("old-a").is_none());
-        assert_eq!(global.get("move"), Some(&OrdSet::from_iter([relabelled])));
-        assert_eq!(global.get("new-a"), Some(&OrdSet::from_iter([created])));
+        assert_eq!(
+            global.get("move"),
+            Some(&ClaimantIds::from_iter([relabelled]))
+        );
+        assert_eq!(
+            global.get("new-a"),
+            Some(&ClaimantIds::from_iter([created]))
+        );
 
         let carried_irrelevant = cache
             .get_memtable_claimants(&current, "Other", "other")
