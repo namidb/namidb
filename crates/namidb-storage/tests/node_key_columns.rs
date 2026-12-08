@@ -162,7 +162,7 @@ async fn check(snap: &Snapshot<'_>, model: &Model, rng: &mut Rng, nodes: u64, ro
         }
         let mut whole = snap.batch_lookup_nodes("", &ids).await.unwrap();
         for view in whole.iter_mut().flatten() {
-            view.properties.retain(|name, _| keep.contains(name));
+            std::sync::Arc::make_mut(&mut view.properties).retain(|name, _| keep.contains(name));
         }
         for reads in [true, false] {
             set_key_column_reads_for_tests(Some(reads));
