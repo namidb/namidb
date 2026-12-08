@@ -4638,7 +4638,7 @@ struct VersionResponse {
 /// A namespace's storage format stamp (`namidb_storage::StorageFormat`), as
 /// `/v0/version` and `/v0/health` report it.
 #[derive(Serialize)]
-struct StorageFormatStamp {
+pub(crate) struct StorageFormatStamp {
     /// Format the writer of the latest manifest wrote with.
     version: u32,
     /// Oldest format a reader must support to read the namespace.
@@ -4650,7 +4650,7 @@ struct StorageFormatStamp {
 }
 
 impl StorageFormatStamp {
-    fn of(manifest: &Manifest) -> Option<Self> {
+    pub(crate) fn of(manifest: &Manifest) -> Option<Self> {
         manifest.storage_format.as_ref().map(|stamp| Self {
             version: stamp.version,
             min_reader_version: stamp.min_reader_version,

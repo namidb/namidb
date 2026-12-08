@@ -984,6 +984,9 @@ pub(crate) async fn health_response(
     };
     let memory_pressure = memory.over_limit();
     let ready = fresh && !memory_pressure;
+    // 3.7: the stamp of the version this replica serves.
+    let storage_format =
+        crate::StorageFormatStamp::of(&link.follower.snapshot().manifest().manifest);
     let body = serde_json::json!({
         "status": if ready { "ok" } else { "degraded" },
         "role": "replica",
@@ -995,6 +998,7 @@ pub(crate) async fn health_response(
         "memory_resident_bytes": memory.resident_bytes(),
         "memory_max_bytes": memory.max_bytes(),
         "memory_pressure": memory_pressure,
+        "namespace_storage_format": storage_format,
     });
     let code = if ready {
         StatusCode::OK

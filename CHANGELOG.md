@@ -1648,8 +1648,8 @@ under **Known differences**.
   and `build_base_storage_format` (2). `storage_format` and
   `newest_storage_format` keep their values for older clients and are
   deprecated. `/v0/health` carries the namespace's stamp as
-  `namespace_storage_format` too, on the single-tenant and the multi-tenant
-  server.
+  `namespace_storage_format` too, on single-tenant and multi-tenant servers
+  and on replicas (the stamp of the version the replica serves).
 
 ### Known differences
 
