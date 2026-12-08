@@ -808,12 +808,33 @@ fn main() -> anyhow::Result<()> {
         // holding the pool's queue lock; keep idle threads around longer.
         .thread_keep_alive(std::time::Duration::from_secs(60))
         .build()?;
-    rt.block_on(namidb_server::run_with_memory_limits(
+    let served = rt.block_on(namidb_server::run_with_memory_limits(
         config,
         memory_max_bytes,
         query_memory_max_bytes,
-    ))
+    ));
+    // The drains have run by now. Dropping the runtime instead waits without
+    // bound for its threads, and one can never finish: a read still running
+    // when shutdown starts asks the object-range cache for a miss, the cache
+    // spawns the fetch while it holds that shard's lock, the closed runtime
+    // drops the new task on the spot, and the drop takes the same lock. The
+    // process then left only when the supervisor's grace ran out and SIGKILL
+    // came. Bound the wait; work still running is abandoned exactly as a
+    // crash would leave it, which recovery already handles.
+    let stopping = std::time::Instant::now();
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    if stopping.elapsed() >= RUNTIME_SHUTDOWN_GRACE {
+        tracing::warn!(
+            grace_secs = RUNTIME_SHUTDOWN_GRACE.as_secs(),
+            "runtime tasks still running after the shutdown grace; exiting without them"
+        );
+    }
+    served
 }
+
+/// How long `main` waits, after the server's own drains, for the runtime's
+/// remaining tasks and blocking threads before it exits anyway.
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests {
