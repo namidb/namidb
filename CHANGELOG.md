@@ -891,9 +891,24 @@ under **Known differences**.
     commit that leaves none lowers the stamp to what the rest needs
     (format 2, or 3 when a 3.6 feature is in use; `NAMIDB_STORAGE_FORMAT_RELAX=0`
     keeps the raise), and 3.6.x opens the database again with the same
-    answers. A restore point (or a backup) from before the first SST with
-    key columns stays readable by 3.6.x as it is. Running 3.7.0 with
+    answers. Relationship-index sidecars left by a dropped index keep it
+    at format 3 (3.6.x opens it, 3.5.x does not). Set
+    `NAMIDB_NODE_KEY_COLUMNS=0` on every 3.7.0 process that may still
+    write to the database before you run the command: a flush or
+    compaction with key columns on writes them again and raises the format
+    back to 4. A restore point (or a backup) from before the first SST with
+    key columns stays readable by 3.6.x as it is; one taken while the
+    database was in format 4 needs 3.7.0 to restore (3.6.x refuses it). A
+    3.6.1 sweep leaves those older restore points intact. Running 3.7.0 with
     `NAMIDB_NODE_KEY_COLUMNS=0` from the start never raises the format.
+  - **Upgrade every process before the first SST with key columns.**
+    Replicas, other writers, the CLI and the Python package that open the
+    same bucket must run 3.7.0 before a 3.7.0 writer with key columns on
+    flushes or compacts. A 3.6.x replica cannot load the format-4 manifest:
+    it keeps answering from its last version until its staleness bound,
+    then fails. To upgrade a fleet gradually, start the 3.7.0 writer with
+    `NAMIDB_NODE_KEY_COLUMNS=0` and turn key columns on once nothing older
+    reads the bucket.
 - **Everything else keeps the 3.6 formats.** Without key columns, 3.7.0
   writes the manifest, WAL, SST and pointer formats of 3.6.x. A database in
   storage format 2 still rolls back to 3.5.5, and one in format 3 to 3.6.0

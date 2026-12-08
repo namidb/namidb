@@ -203,7 +203,8 @@ it reads any column.
 - **The way back.** When a commit leaves no SST with key columns (every SST
   rewritten with `NAMIDB_NODE_KEY_COLUMNS=0`), an exact `4/4/4` stamp is
   lowered to what the remaining contents need (format 2, or 3 if a format-3
-  feature is in use), so 3.6.x opens the namespace again.
+  feature is in use or relationship-index or parallel-relationship sidecars
+  outlive their feature), so 3.6.x opens the namespace again.
   `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps the raise. Older manifest versions
   keep their own stamps: a restore point taken before the first key-column
   SST stays readable by 3.6.x.
