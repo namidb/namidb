@@ -1513,16 +1513,27 @@ pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize) {
     if !allocator_pressure_return() {
         return;
     }
+    // Fast path: no crossing for this sample.
+    let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
+    if allocator_pressure_next(current, max_bytes, resident) == current {
+        return;
+    }
+    // Samples are published from several paths (admission, watchdog,
+    // reclaim). Decide and apply a crossing under one lock, so two
+    // concurrent crossings cannot leave the mode and the allocator's
+    // setting disagreeing (mode off with the delay at zero, or mode on with
+    // the long delay) until the next crossing.
+    static TRANSITION: Mutex<()> = Mutex::new(());
+    let _transition = TRANSITION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
     let next = allocator_pressure_next(current, max_bytes, resident);
-    if next != current
-        && ALLOCATOR_PRESSURE
-            .compare_exchange(current, next, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    {
+    if next != current {
         if let Some(hook) = ALLOCATOR_PRESSURE_HOOK.get() {
             hook(next);
         }
+        ALLOCATOR_PRESSURE.store(next, Ordering::Release);
         tracing::debug!(prompt_return = next, resident, max_bytes, "allocator mode");
     }
 }
