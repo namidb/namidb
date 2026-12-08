@@ -7843,6 +7843,136 @@ mod tests {
         );
     }
 
+    /// A memtable claimant map grows with the buffered rows. Its build now
+    /// charges the map to the statement's memory budget as it goes, so a
+    /// budget that cannot take it stops the build mid-way with
+    /// `MemoryLimit` (everything it charged released), instead of the map
+    /// growing where no budget sees it. With
+    /// `NAMIDB_CLAIMANT_BUILD_CHARGE=0` the same budget never hears of it.
+    #[tokio::test]
+    async fn a_claimant_map_build_is_charged_to_the_statement_and_stopped_by_it() {
+        struct Budget {
+            limit: usize,
+            held: std::sync::atomic::AtomicUsize,
+            peak: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::cancel::MemoryHook for Budget {
+            fn retain(&self, bytes: usize) -> bool {
+                let held = self
+                    .held
+                    .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst)
+                    + bytes;
+                self.peak
+                    .fetch_max(held, std::sync::atomic::Ordering::SeqCst);
+                held <= self.limit
+            }
+            fn probe(&self) -> bool {
+                true
+            }
+            fn release(&self, bytes: usize) {
+                self.held
+                    .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let budget = |limit| {
+            Arc::new(Budget {
+                limit,
+                held: Default::default(),
+                peak: Default::default(),
+            })
+        };
+        async fn lookup(session: &WriterSession, hook: Arc<Budget>) -> Result<Vec<Option<NodeId>>> {
+            let snapshot = session.snapshot();
+            let values = vec!["p7".to_string(), "missing".to_string()];
+            crate::cancel::with_memory_hook(
+                Some(hook as Arc<dyn crate::cancel::MemoryHook>),
+                async {
+                    snapshot
+                        .batch_lookup_nodes_by_property("Person", "name", &values)
+                        .await
+                        .map(|views| {
+                            views
+                                .iter()
+                                .map(|view| view.as_ref().map(|view| view.id))
+                                .collect::<Vec<_>>()
+                        })
+                },
+            )
+            .await
+        }
+        let open = |name: &'static str| async move {
+            let mut session = WriterSession::open_with_caches(
+                make_store(),
+                make_paths(name),
+                SessionCaches {
+                    sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                    ..SessionCaches::none()
+                },
+            )
+            .await
+            .unwrap();
+            session
+                .upsert_node("Person", sorted_node_id(1), &node_record("Alice", Some(30)))
+                .unwrap();
+            session.flush(unique_name_schema()).await.unwrap();
+            for i in 0..20_000u128 {
+                let id = NodeId::from_uuid(Uuid::from_u128(1_000_000 + i));
+                session
+                    .upsert_node("Person", id, &node_record(&format!("p{i}"), Some(1)))
+                    .unwrap();
+            }
+            session.commit_batch().await.unwrap();
+            session
+        };
+        let expected = vec![Some(NodeId::from_uuid(Uuid::from_u128(1_000_007))), None];
+        let entry = crate::property_index::CLAIMANT_ENTRY_BYTES;
+
+        crate::property_index::set_claimant_build_charge_for_tests(Some(true));
+        // A budget far smaller than the map: the build stops mid-way.
+        let session = open("ingest-claimant-charge-stop").await;
+        let (stops, _) = crate::property_index::claimant_build_stats();
+        let small = budget(entry * 2_000);
+        let refused = lookup(&session, Arc::clone(&small)).await;
+        assert!(
+            matches!(refused, Err(Error::MemoryLimit)),
+            "the budget stopped the build: {refused:?}"
+        );
+        assert!(crate::property_index::claimant_build_stats().0 > stops);
+        assert_eq!(
+            small.held.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a stopped build releases what it charged"
+        );
+        assert!(
+            small.peak.load(std::sync::atomic::Ordering::SeqCst) < entry * 4_000,
+            "it stopped close to the limit, not after the whole map"
+        );
+        // A budget that holds the map: it is charged while it is built and
+        // released when the finished map goes to the shared cache.
+        let large = budget(usize::MAX / 2);
+        assert_eq!(
+            lookup(&session, Arc::clone(&large)).await.unwrap(),
+            expected
+        );
+        assert!(
+            large.peak.load(std::sync::atomic::Ordering::SeqCst) >= entry * 15_000,
+            "the buffered rows' entries were charged"
+        );
+        assert!(
+            large.held.load(std::sync::atomic::Ordering::SeqCst) < entry * 100,
+            "only the answer's rows stay charged, not the map"
+        );
+
+        // NAMIDB_CLAIMANT_BUILD_CHARGE=0: the small budget never hears of it.
+        crate::property_index::set_claimant_build_charge_for_tests(Some(false));
+        let session = open("ingest-claimant-charge-off").await;
+        let small = budget(entry * 2_000);
+        let answered = lookup(&session, Arc::clone(&small)).await;
+        crate::property_index::set_claimant_build_charge_for_tests(None);
+        assert_eq!(answered.unwrap(), expected);
+        assert!(small.peak.load(std::sync::atomic::Ordering::SeqCst) < entry * 2_000);
+    }
+
     /// Batched writers pinned to the same committed memtable used to build
     /// one claimant map each at the same moment: 16 copies of a map over
     /// every buffered node row, which is what filled a 2 GiB process during

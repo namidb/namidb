@@ -80,6 +80,119 @@ fn claimant_build_single_flight() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_BUILD_SINGLE_FLIGHT_ENV))
 }
 
+/// `NAMIDB_CLAIMANT_BUILD_CHARGE` (default on): a memtable claimant map
+/// build charges the map it grows to the statement's memory budget (the
+/// storage [`crate::cancel::MemoryHook`] in scope) as it goes, and runs the
+/// statement's cooperative checks every [`crate::cancel::CHECK_STRIDE`]
+/// rows, so the per-statement limit, the shared query pool and the process
+/// ceiling can stop a build that is still growing. Before, a build decoded
+/// every buffered row into a map no budget saw: many concurrent statements
+/// that each passed admission could take the process past its container
+/// limit together while the query pool showed almost nothing. `0` builds
+/// unmetered (3.6).
+pub(crate) const CLAIMANT_BUILD_CHARGE_ENV: &str = "NAMIDB_CLAIMANT_BUILD_CHARGE";
+
+/// Test override of [`CLAIMANT_BUILD_CHARGE_ENV`]: 0 = the env, 1 on, 2 off.
+static CLAIMANT_BUILD_CHARGE_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+static CLAIMANT_BUILD_STOPS: AtomicU64 = AtomicU64::new(0);
+static CLAIMANT_BUILD_CHARGED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes one claimant-map entry is charged on top of its value's text: the
+/// build's transient map slot plus the persistent map's slot and its share
+/// of trie nodes.
+pub(crate) const CLAIMANT_ENTRY_BYTES: usize = 160;
+
+fn claimant_build_charge_enabled() -> bool {
+    match CLAIMANT_BUILD_CHARGE_OVERRIDE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_BUILD_CHARGE_ENV))
+        }
+    }
+}
+
+/// Test hook: force [`CLAIMANT_BUILD_CHARGE_ENV`] on or off (`None` restores
+/// the environment). Process-wide.
+#[doc(hidden)]
+pub fn set_claimant_build_charge_for_tests(enabled: Option<bool>) {
+    CLAIMANT_BUILD_CHARGE_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Claimant-map builds stopped by the statement's memory budget, a
+/// deadline or a cancel since process start, and the bytes builds charged.
+pub fn claimant_build_stats() -> (u64, u64) {
+    (
+        CLAIMANT_BUILD_STOPS.load(Ordering::Relaxed),
+        CLAIMANT_BUILD_CHARGED.load(Ordering::Relaxed),
+    )
+}
+
+/// What one claimant-map build charged to the statement's budget (see
+/// [`CLAIMANT_BUILD_CHARGE_ENV`]). Released when the build ends: a finished
+/// map belongs to the shared property cache, which a commit or a flush
+/// replaces.
+pub(crate) struct ClaimantBuildCharge {
+    charge: Option<crate::cancel::TransientCharge>,
+    pending: usize,
+    rows: usize,
+}
+
+impl ClaimantBuildCharge {
+    /// Bytes gathered before they are reported to the budget.
+    const FLUSH_BYTES: usize = 256 * 1024;
+
+    pub(crate) fn start() -> Self {
+        let charge = (claimant_build_charge_enabled() && crate::cancel::TransientCharge::active())
+            .then(|| crate::cancel::TransientCharge::new(0).ok())
+            .flatten();
+        Self {
+            charge,
+            pending: 0,
+            rows: 0,
+        }
+    }
+
+    /// One buffered row examined; `entry_bytes` it added to the map (0 when
+    /// it added nothing).
+    pub(crate) fn row(&mut self, entry_bytes: usize) -> crate::error::Result<()> {
+        let Some(charge) = self.charge.as_mut() else {
+            return Ok(());
+        };
+        self.pending = self.pending.saturating_add(entry_bytes);
+        self.rows = self.rows.wrapping_add(1);
+        if self.pending >= Self::FLUSH_BYTES {
+            let pending = std::mem::take(&mut self.pending);
+            CLAIMANT_BUILD_CHARGED.fetch_add(pending as u64, Ordering::Relaxed);
+            if let Err(error) = charge.grow(pending) {
+                CLAIMANT_BUILD_STOPS.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        if self.rows.is_multiple_of(crate::cancel::CHECK_STRIDE) {
+            if let Err(error) = crate::cancel::check() {
+                CLAIMANT_BUILD_STOPS.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this build charges anything.
+    pub(crate) fn active(&self) -> bool {
+        self.charge.is_some()
+    }
+}
+
 /// `NAMIDB_CLAIMANT_INLINE` (default on): a property value with one
 /// memtable claimant stores it inline (see [`ClaimantIds`]); `0` gives every
 /// value its own persistent set again.

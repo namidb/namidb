@@ -2040,6 +2040,12 @@ impl<'mt> Snapshot<'mt> {
             cache.claimant_base(label, property, generation, label_id)
         });
         let mut rows_examined = 0usize;
+        // The map grows with the buffered rows: charge it to the statement
+        // as it grows, so its budget and the process ceiling can stop a
+        // build no admission check could foresee.
+        let mut charge = crate::property_index::ClaimantBuildCharge::start();
+        let entry_bytes =
+            |value: &str| crate::property_index::CLAIMANT_ENTRY_BYTES.saturating_add(value.len());
         let index = match base {
             Some(base) => {
                 let mut index = (*base.index).clone();
@@ -2053,9 +2059,14 @@ impl<'mt> Snapshot<'mt> {
                             }
                         }
                     }
+                    let mut added = 0;
                     if let Some(value) = self.claimant_value(new, label, property)? {
+                        if charge.active() {
+                            added = entry_bytes(&value);
+                        }
                         index.entry(value).or_default().insert(id);
                     }
+                    charge.row(added)?;
                 }
                 index
             }
@@ -2066,13 +2077,19 @@ impl<'mt> Snapshot<'mt> {
                         continue;
                     };
                     rows_examined = rows_examined.saturating_add(1);
+                    let mut added = 0;
                     if let Some(value) = self.claimant_value(Some(entry), label, property)? {
+                        if charge.active() {
+                            added = entry_bytes(&value);
+                        }
                         index.entry(value).or_default().insert(*id);
                     }
+                    charge.row(added)?;
                 }
                 index.into_iter().collect()
             }
         };
+        drop(charge);
         let index: Arc<crate::property_index::MemtableClaimantIndex> = Arc::new(index);
         if let (Some(cache), Some(cell)) =
             (&self.property_index_cache, &self.memtable_claimant_cell)
