@@ -267,10 +267,9 @@ impl QueryMemoryPool {
 /// the process is at or above its ceiling, `None` otherwise.
 pub type MemoryProbe = Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>;
 
-/// Whether the process has room to start work it cannot charge to a
-/// statement budget as it goes (a concurrent-write fork, see
-/// [`QueryMemoryBudget::with_fork_room`]), given the bytes that work may
-/// still take.
+/// Whether the process has room to start a concurrent-write fork (see
+/// [`QueryMemoryBudget::with_fork_room`]), given the bytes the forks in
+/// flight and this one may still take beyond what resident memory shows.
 pub type ForkRoom = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// One query's working-memory account. Create one per statement, scope it
@@ -349,16 +348,16 @@ impl QueryMemoryBudget {
     }
 
     /// Ask `room` before a statement starts a concurrent-write fork: a fork
-    /// does lookup work over the buffered rows that it does not charge as
-    /// it goes, so a process near its ceiling runs the statement on the
-    /// writer instead.
+    /// charges its work as it goes, but admission must also leave room for
+    /// what the forks already running will still take, so a process near
+    /// its ceiling runs the statement on the writer instead.
     pub fn with_fork_room(mut self, room: ForkRoom) -> Self {
         self.fork_room = Some(room);
         self
     }
 
-    /// Whether a concurrent-write fork that may still take `uncharged_bytes`
-    /// it does not charge as it goes can start now
+    /// Whether a concurrent-write fork can start now, with `uncharged_bytes`
+    /// the forks in flight and this one may still take
     /// ([`Self::with_fork_room`]; `true` without a check).
     pub fn fork_has_room(&self, uncharged_bytes: usize) -> bool {
         self.fork_room

@@ -4930,13 +4930,24 @@ fn render_c_write(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
-    let gauges: [(&str, &str, u64); 5] = [
+    let (fork_reserved, fork_next) = crate::concurrent_write::fork_ledger_bytes();
+    let gauges: [(&str, &str, u64); 7] = [
         (
             "namidb_flush_rows_in_flight_bytes",
             "Bytes of memtable rows a flush took out of the live memtable that are still held \
              (by a flush under the writer lock, or by concurrent-write forks that started \
              before the flush installed), process-wide.",
             namidb_storage::flush_rows_in_flight_bytes() as u64,
+        ),
+        (
+            "namidb_concurrent_write_fork_reserved_bytes",
+            "Bytes the concurrent-write forks in flight reserved at admission, process-wide.",
+            fork_reserved as u64,
+        ),
+        (
+            "namidb_concurrent_write_fork_expected_bytes",
+            "Bytes the next concurrent-write fork reserves: the working set recent forks reached.",
+            fork_next as u64,
         ),
         (
             "namidb_concurrent_write_log_keys",

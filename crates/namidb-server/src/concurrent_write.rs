@@ -48,19 +48,21 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` (default on): before a
+/// `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE=1` (default off): before a
 /// fork starts, every fork in flight and the new one are each assumed to
-/// take up to the buffered rows' bytes in lookups (a fork decodes the
-/// buffered rows of the labels it checks), and the fork starts only when
-/// that still leaves the process below its reclaim threshold. Measured: 64
-/// forks started below the threshold right after 500-row batches had filled
-/// the memtable, then took the process from 4.7 to 6.8 GB in two seconds and
-/// past its container limit. `0` checks the threshold alone.
+/// take up to the buffered rows' bytes in lookups, and the fork starts only
+/// when that still leaves the process below its reclaim threshold. It was
+/// the guard while a fork's write-lookup map builds were charged to nothing
+/// (each fork built its own, uncharged); now those builds are shared and
+/// charged to the statement as they grow, and the ledger
+/// ([`fork_ledger`]) counts what the forks in flight take. Measured with
+/// the guard on: about half the forks of 64 one-row writers held back and
+/// a third less throughput, with no kill avoided.
 fn fork_memtable_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE")
-            .map_or(true, |value| value.trim() != "0")
+            .is_ok_and(|value| value.trim() == "1")
     })
 }
 
@@ -76,6 +78,10 @@ fn fork_uncharged_estimate(live_forks: usize, memtable_bytes: usize) -> usize {
     if !fork_memtable_share() {
         return 0;
     }
+    memtable_share_bytes(live_forks, memtable_bytes)
+}
+
+fn memtable_share_bytes(live_forks: usize, memtable_bytes: usize) -> usize {
     let flushing = if fork_flush_rows() {
         namidb_storage::flush_rows_in_flight_bytes()
     } else {
@@ -84,6 +90,90 @@ fn fork_uncharged_estimate(live_forks: usize, memtable_bytes: usize) -> usize {
     live_forks
         .saturating_add(1)
         .saturating_mul(memtable_bytes.saturating_add(flushing))
+}
+
+/// `NAMIDB_CONCURRENT_WRITES_FORK_LEDGER` (default on): fork admission
+/// counts what the forks already admitted may still take. Each fork reserves
+/// the working set recent forks reached (their statement budgets' peak,
+/// which includes everything a fork charges as it grows: staged rows, read
+/// set, decoded rows and write-lookup map builds; at least
+/// [`FORK_RESERVATION_FLOOR`]) from its start until it ends, and a fork
+/// starts only if resident memory plus every reservation in flight plus its
+/// own stays below the reclaim threshold. The estimate follows a larger peak
+/// at once and decays over about 16 smaller ones. `0` leaves the forks in
+/// flight out of the check.
+fn fork_ledger() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_CONCURRENT_WRITES_FORK_LEDGER")
+            .map_or(true, |value| value.trim() != "0")
+    })
+}
+
+/// Smallest reservation a fork takes in the ledger.
+const FORK_RESERVATION_FLOOR: usize = 1 << 20;
+
+/// Bytes the forks in flight reserved, process-wide (see [`fork_ledger`]).
+static FORK_RESERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Working set recent forks reached (decaying maximum of their peaks).
+static FORK_EXPECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The ledger's reservations in flight and the next fork's reservation.
+pub(crate) fn fork_ledger_bytes() -> (usize, usize) {
+    (
+        FORK_RESERVED.load(Ordering::Relaxed),
+        FORK_EXPECTED
+            .load(Ordering::Relaxed)
+            .max(FORK_RESERVATION_FLOOR),
+    )
+}
+
+/// A finished fork reached `peak` bytes: a larger peak becomes the estimate
+/// at once, a smaller one moves it down by a sixteenth of the gap.
+fn note_fork_peak(peak: usize) {
+    let mut old = FORK_EXPECTED.load(Ordering::Relaxed);
+    while let Err(actual) = FORK_EXPECTED.compare_exchange_weak(
+        old,
+        next_fork_expected(old, peak),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        old = actual;
+    }
+}
+
+fn next_fork_expected(old: usize, peak: usize) -> usize {
+    if peak >= old {
+        peak
+    } else {
+        old - (old - peak) / 16
+    }
+}
+
+/// One fork's reservation in the ledger, returned when it is dropped.
+struct ForkReservation(usize);
+
+impl ForkReservation {
+    fn take(bytes: usize) -> Self {
+        FORK_RESERVED.fetch_add(bytes, Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for ForkReservation {
+    fn drop(&mut self) {
+        FORK_RESERVED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// What the ledger adds to the next fork's admission check, and what that
+/// fork reserves: `(0, 0)` with [`fork_ledger`] off.
+fn fork_ledger_estimate() -> (usize, usize) {
+    if !fork_ledger() {
+        return (0, 0);
+    }
+    let (reserved, next) = fork_ledger_bytes();
+    (reserved.saturating_add(next), next)
 }
 
 fn fork_flush_rows() -> bool {
@@ -620,14 +710,18 @@ where
         // shared pool without room for one more statement sends this one to
         // the writer instead of starting a fork that buffers a write set.
         // 3.7: so does a process at its reclaim threshold, whatever the pool
-        // holds (a fork's lookups are not charged to it as they grow), and
-        // one that would reach it if every fork in flight plus this one took
-        // the buffered rows' worth of lookups (`fork_uncharged_estimate`).
+        // holds (the pool shows what forks charged so far, not what they
+        // will still take), and one that would reach it with the working set
+        // of every fork in flight plus this one (`fork_ledger`), or, when
+        // turned on, the buffered rows' worth of lookups per fork
+        // (`fork_uncharged_estimate`).
         let budget = new_budget();
+        let (ledger, reserve) = fork_ledger_estimate();
         let uncharged = fork_uncharged_estimate(
             writer.concurrent_log().live_forks(),
             writer.memtable_bytes(),
-        );
+        )
+        .saturating_add(ledger);
         if budget
             .as_deref()
             .is_some_and(|budget| !budget.pool_has_room() || !budget.fork_has_room(uncharged))
@@ -644,6 +738,7 @@ where
         drop(writer);
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
+        let reservation = ForkReservation::take(reserve);
         let (returned_plan, returned_params, run) = {
             let _in_flight = InFlight::enter();
             crate::statement::run_write_off_runtime({
@@ -660,6 +755,10 @@ where
             .await
         };
         drop(pin);
+        if let Some(budget) = budget.as_deref() {
+            note_fork_peak(budget.peak_bytes());
+        }
+        drop(reservation);
         let took = started.elapsed();
         plan = returned_plan;
         params = returned_params;
@@ -811,23 +910,51 @@ mod tests {
         let memtable = writer.memtable_bytes();
         assert!(memtable > 0);
         let fork = writer.fork_for_concurrent_write().unwrap();
-        let before = fork_uncharged_estimate(3, memtable);
+        let before = memtable_share_bytes(3, memtable);
         let flush = writer.begin_background_flush().await.unwrap().unwrap();
         let built = flush.build().await.unwrap();
         assert_eq!(
-            fork_uncharged_estimate(3, memtable),
+            memtable_share_bytes(3, memtable),
             before,
             "the cut rows are still live: not counted twice"
         );
         writer.install_background_flush(built).await.unwrap();
         assert_eq!(writer.memtable_bytes(), 0);
-        let after = fork_uncharged_estimate(3, 0);
+        let after = memtable_share_bytes(3, 0);
         assert!(
             after >= before,
             "four forks each leave room for the rows the fork still holds: {before} -> {after}"
         );
         drop(fork);
-        assert!(fork_uncharged_estimate(3, 0) <= after - 4 * memtable);
+        assert!(memtable_share_bytes(3, 0) <= after - 4 * memtable);
+    }
+
+    /// The ledger: a fork reserves the working set recent forks reached
+    /// until it ends, so the next admission sees every fork in flight; a
+    /// larger peak raises the estimate at once and smaller ones lower it
+    /// slowly.
+    #[test]
+    fn the_fork_ledger_reserves_what_recent_forks_took() {
+        assert!(fork_ledger(), "the default");
+        assert_eq!(next_fork_expected(1 << 20, 64 << 20), 64 << 20);
+        assert_eq!(next_fork_expected(64 << 20, 0), 60 << 20);
+        assert_eq!(next_fork_expected(64 << 20, 32 << 20), 62 << 20);
+        note_fork_peak(64 << 20);
+        let next = fork_ledger_estimate().1;
+        assert!(next >= FORK_RESERVATION_FLOOR);
+        // Other tests of this process may run forks meanwhile: compare with
+        // what these two reservations add and return.
+        let first = ForkReservation::take(next);
+        let second = ForkReservation::take(next);
+        let in_flight = fork_ledger_bytes().0;
+        assert!(in_flight >= 2 * next);
+        assert!(fork_ledger_estimate().0 >= in_flight);
+        drop(first);
+        drop(second);
+        assert!(
+            fork_ledger_bytes().0 <= in_flight - 2 * next,
+            "returned when the forks end"
+        );
     }
 
     #[test]

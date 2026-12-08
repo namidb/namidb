@@ -4356,7 +4356,7 @@ mod tests {
 
     /// Bolt auto-commit writes against a small memory limit: while the
     /// process sits at the reclaim threshold, below the ceiling, or so close
-    /// to it that a memtable's worth of lookups would cross it, every
+    /// to it that a fork's reservation in the ledger would cross it, every
     /// statement is admitted and runs queued on the writer instead of
     /// starting a concurrent-write fork whose lookups are not charged as they
     /// grow; with headroom back they fork again. 64 sessions writing at once
@@ -4423,14 +4423,14 @@ mod tests {
         );
         assert_eq!(governor.rejected_queries(), 0);
 
-        // Just below the threshold, with those rows in the memtable: a fork
-        // that may take a memtable's worth of lookups would cross it.
+        // Just below the threshold: the working set a fork reserves in the
+        // ledger (at least 1 MiB) would cross it.
         RESIDENT.store(MAX / 10 * 9 - 64, Ordering::Relaxed);
         let before = memory_fallbacks();
         write_all(500).await;
         assert!(
             memory_fallbacks() - before >= 64,
-            "a memtable share per fork kept every write on the writer: {} of 64",
+            "the ledger's reservation kept every write on the writer: {} of 64",
             memory_fallbacks() - before
         );
 
