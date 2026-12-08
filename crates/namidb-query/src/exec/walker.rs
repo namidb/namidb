@@ -17,7 +17,7 @@ use futures::FutureExt;
 use namidb_core::id::NodeId;
 use namidb_core::value::Value as CoreValue;
 use namidb_storage::sst::predicates::eval_against_value;
-use namidb_storage::{EdgeDirection, EdgeView, Snapshot};
+use namidb_storage::{EdgeDirection, EdgeView, NeighbourIds, Snapshot};
 
 use super::expr::{evaluate, is_equal, order_for_sort, EvalError, Params};
 use super::factor::{factorize_enabled, FactorArena, FactorIdx, FactorRowSet, Slot};
@@ -15280,6 +15280,143 @@ async fn neighbours_of_many(
     }
 }
 
+/// The partner of `edge` seen from `node`: the other end, or `node` itself
+/// for a self-loop.
+#[cfg_attr(not(test), allow(dead_code))]
+fn partner_from(node: NodeId, edge: &EdgeView) -> NodeId {
+    if edge.src == node {
+        edge.dst
+    } else {
+        edge.src
+    }
+}
+
+/// 3.7: [`read_level_neighbours`] as partner ids: node `i`'s ids are the
+/// partner ([`partner_from`]) of each relationship that call returns for
+/// `nodes[i]`, in the same order and with the same multiplicity. A topology
+/// read answered by a resident CSR builds no [`EdgeView`] (see
+/// [`Snapshot::batch_neighbour_ids`]). For callers that only follow the
+/// partners (no relationship value, no relationship property).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn read_level_neighbour_ids(
+    snapshot: &Snapshot<'_>,
+    edge_types: &[String],
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+) -> Result<NeighbourIds, ExecError> {
+    use futures::stream::{self, StreamExt};
+    let concurrency = crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY);
+    let mut per_type: Vec<NeighbourIds> = Vec::with_capacity(edge_types.len());
+    for edge_type in edge_types {
+        let mut ids = NeighbourIds::with_keys(nodes.len());
+        if batched_neighbours(snapshot, edge_type, nodes.len(), mode) {
+            for chunk in nodes.chunks(EDGE_BATCH_KEYS) {
+                crate::exec::limits::check_deadline()?;
+                let read =
+                    neighbour_ids_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                ids.extend_keys(&read);
+            }
+        } else {
+            let mut reads = stream::iter(nodes.iter().copied())
+                .map(|node| async move {
+                    neighbours_of(snapshot, edge_type, direction, node, mode)
+                        .await
+                        .map(|edges| (node, edges))
+                })
+                .buffered(concurrency);
+            while let Some(read) = reads.next().await {
+                crate::exec::limits::check_deadline()?;
+                let (node, edges) = read?;
+                ids.ids
+                    .extend(edges.iter().map(|edge| partner_from(node, edge)));
+                ids.close_key();
+            }
+        }
+        per_type.push(ids);
+    }
+    if per_type.len() == 1 {
+        return Ok(per_type.pop().expect("one type"));
+    }
+    // Type order within each node, as `read_level_neighbours`.
+    let mut out = NeighbourIds::with_keys(nodes.len());
+    for i in 0..nodes.len() {
+        for ids in &per_type {
+            out.ids.extend_from_slice(ids.of(i));
+        }
+        out.close_key();
+    }
+    Ok(out)
+}
+
+/// 3.7: [`neighbours_of_many`] as partner ids ([`partner_from`] of each
+/// relationship, same order and multiplicity), for the modes
+/// [`batched_neighbours`] admits.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn neighbour_ids_of_many(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+) -> Result<NeighbourIds, ExecError> {
+    let read = |dir: EdgeDirection| async move {
+        let ids = match mode {
+            EdgeReadMode::SparseIdentity => {
+                let mut ids = NeighbourIds::with_keys(nodes.len());
+                for partners in snapshot
+                    .batch_sorted_partners_via_sst(edge_type, nodes, dir)
+                    .await?
+                {
+                    ids.ids.extend(partners);
+                    ids.close_key();
+                }
+                ids
+            }
+            EdgeReadMode::Properties => {
+                let mut ids = NeighbourIds::with_keys(nodes.len());
+                for (view, node) in snapshot
+                    .batch_edge_lookup_via_sst(edge_type, nodes, dir)
+                    .await?
+                    .into_iter()
+                    .zip(nodes)
+                {
+                    ids.ids
+                        .extend(view.edges.iter().map(|edge| partner_from(*node, edge)));
+                    ids.close_key();
+                }
+                ids
+            }
+            EdgeReadMode::Topology => snapshot.batch_neighbour_ids(edge_type, nodes, dir).await?,
+        };
+        Ok::<_, ExecError>(ids)
+    };
+    match direction {
+        RelationshipDirection::Right => read(EdgeDirection::Forward).await,
+        RelationshipDirection::Left => read(EdgeDirection::Inverse).await,
+        // Self-loops are dropped from the in half, as in `neighbours_of_many`.
+        RelationshipDirection::Both => {
+            let (outgoing, incoming) = if crate::exec::traversal_work::enabled(
+                crate::exec::traversal_work::Switch::TraversalBatch,
+            ) {
+                futures::try_join!(read(EdgeDirection::Forward), read(EdgeDirection::Inverse))?
+            } else {
+                let outgoing = read(EdgeDirection::Forward).await?;
+                (outgoing, read(EdgeDirection::Inverse).await?)
+            };
+            let mut out = NeighbourIds::with_keys(nodes.len());
+            out.ids.reserve(outgoing.ids.len() + incoming.ids.len());
+            for (i, node) in nodes.iter().enumerate() {
+                out.ids.extend_from_slice(outgoing.of(i));
+                out.ids
+                    .extend(incoming.of(i).iter().filter(|partner| *partner != node));
+                out.close_key();
+            }
+            Ok(out)
+        }
+    }
+}
+
 async fn neighbours_of_any(
     snapshot: &Snapshot<'_>,
     edge_types: &[String],
@@ -23398,6 +23535,155 @@ mod identity_only_tests {
                 r.identity_only_aliases,
                 r.referenced_aliases
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod neighbour_id_tests {
+    use super::*;
+    use namidb_core::id::{NamespaceId, NodeId};
+    use namidb_core::schema::{EdgeTypeDef, LabelDef, SchemaBuilder};
+    use namidb_storage::{
+        AdjacencyCache, EdgeWriteRecord, NamespacePaths, SessionCaches, WriterSession,
+    };
+    use object_store::memory::InMemory;
+    use object_store::ObjectStore;
+    use std::sync::Arc;
+
+    fn node(i: u16) -> NodeId {
+        let mut b = [0u8; 16];
+        b[..2].copy_from_slice(&i.to_be_bytes());
+        b[15] = 3;
+        NodeId::from_uuid(uuid::Uuid::from_bytes(b))
+    }
+
+    /// The id siblings return the partner of every relationship the view
+    /// reads return, in the same order and multiplicity (self-loops once for
+    /// an undirected read), over files, a resident CSR, the memtable and
+    /// every mode, with the CSR fast path on and off.
+    #[tokio::test]
+    async fn neighbour_ids_are_the_partners_of_the_neighbour_views() {
+        let mut caches = SessionCaches::none();
+        caches.adjacency_cache = Some(Arc::new(AdjacencyCache::new(64 * 1024 * 1024)));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = NamespacePaths::new("tenants", NamespaceId::new("neighbour-ids").unwrap());
+        let mut writer = WriterSession::open_with_caches(store, paths, caches)
+            .await
+            .unwrap();
+        let mut schema = SchemaBuilder::new()
+            .label(LabelDef {
+                name: "P".into(),
+                properties: vec![],
+            })
+            .unwrap();
+        for et in ["A", "B"] {
+            schema = schema
+                .edge_type(EdgeTypeDef {
+                    name: et.into(),
+                    src_label: "P".into(),
+                    dst_label: "P".into(),
+                    properties: vec![],
+                })
+                .unwrap();
+        }
+        let schema = schema.build();
+        let mut state = 0x51_7cc1_b727_220a_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        const N: u64 = 30;
+        for round in 0..3 {
+            for _ in 0..90 {
+                let et = ["A", "B"][next(2) as usize];
+                let src = node(next(N) as u16);
+                // Some self-loops.
+                let dst = if next(9) == 0 {
+                    src
+                } else {
+                    node(next(N) as u16)
+                };
+                if round > 0 && next(4) == 0 {
+                    writer.tombstone_edge(et, src, dst).unwrap();
+                } else {
+                    writer
+                        .upsert_edge(et, src, dst, &EdgeWriteRecord::default())
+                        .unwrap();
+                }
+            }
+            writer.commit_batch().await.unwrap();
+            // The last round stays in the memtable.
+            if round < 2 {
+                writer.flush(schema.clone()).await.unwrap();
+            }
+        }
+        let snapshot = writer.snapshot();
+        // Make both CSRs of both types resident.
+        for et in ["A", "B"] {
+            snapshot.out_edges_via_csr(et, node(0)).await.unwrap();
+            snapshot.in_edges_via_csr(et, node(0)).await.unwrap();
+        }
+        let mut nodes: Vec<NodeId> = (0..N as u16 + 2).map(node).collect();
+        nodes.extend([node(4), node(4), node(1)]);
+        let both = vec!["A".to_string(), "B".to_string()];
+        let one = vec!["B".to_string()];
+        for edge_types in [&both, &one] {
+            for direction in [
+                RelationshipDirection::Right,
+                RelationshipDirection::Left,
+                RelationshipDirection::Both,
+            ] {
+                for mode in [
+                    EdgeReadMode::Topology,
+                    EdgeReadMode::SparseIdentity,
+                    EdgeReadMode::Properties,
+                ] {
+                    let mut previous: Option<(Vec<Vec<EdgeView>>, NeighbourIds)> = None;
+                    for fast in [true, false] {
+                        namidb_storage::set_csr_fast_partners_for_tests(Some(fast));
+                        let views =
+                            read_level_neighbours(&snapshot, edge_types, direction, &nodes, mode)
+                                .await
+                                .unwrap();
+                        let ids = read_level_neighbour_ids(
+                            &snapshot, edge_types, direction, &nodes, mode,
+                        )
+                        .await
+                        .unwrap();
+                        let one_node = read_level_neighbour_ids(
+                            &snapshot,
+                            edge_types,
+                            direction,
+                            &nodes[3..4],
+                            mode,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(ids.keys(), nodes.len());
+                        for (i, node) in nodes.iter().enumerate() {
+                            let want: Vec<NodeId> = views[i]
+                                .iter()
+                                .map(|edge| partner_from(*node, edge))
+                                .collect();
+                            assert_eq!(
+                                ids.of(i),
+                                want.as_slice(),
+                                "{edge_types:?} {direction:?} {mode:?} fast {fast} node {i}"
+                            );
+                        }
+                        assert_eq!(one_node.of(0), ids.of(3));
+                        if let Some((views_on, ids_on)) = previous.take() {
+                            assert_eq!(views, views_on, "{direction:?} {mode:?}");
+                            assert_eq!(ids, ids_on, "{direction:?} {mode:?}");
+                        }
+                        previous = Some((views, ids));
+                    }
+                    namidb_storage::set_csr_fast_partners_for_tests(None);
+                }
+            }
         }
     }
 }
