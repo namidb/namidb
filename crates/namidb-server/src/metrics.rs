@@ -4072,7 +4072,7 @@ fn render_concurrent_writes(out: &mut String) {
 // ([`crate::statement`]).
 fn render_statement_lifecycle(out: &mut String) {
     use std::fmt::Write as _;
-    let counters: [(&str, &str, u64); 7] = [
+    let counters: [(&str, &str, u64); 8] = [
         (
             "namidb_writes_cancelled_on_disconnect_total",
             "HTTP writes cancelled because their client left before they finished; none of \
@@ -4107,6 +4107,12 @@ fn render_statement_lifecycle(out: &mut String) {
             "Anchored reads that recently ran short, admitted on the short-read lane because every \
              read slot was taken (NAMIDB_SHORT_READ_SLOTS, NAMIDB_SHORT_READ_MS).",
             crate::short_reads::short_reads_on_lane(),
+        ),
+        (
+            "namidb_http_inline_reads_total",
+            "HTTP reads whose recent runs were very short, run on the connection's runtime worker \
+             instead of a thread of their own (NAMIDB_HTTP_INLINE_READ_US).",
+            crate::inline_reads::inline_reads(),
         ),
         (
             "namidb_packed_vector_params_total",

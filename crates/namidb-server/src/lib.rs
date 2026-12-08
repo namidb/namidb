@@ -16,6 +16,8 @@ pub mod bolt_timeout;
 mod build_sweep;
 // 3.6 fcy: CALL { } IN TRANSACTIONS and multi-statement requests.
 mod in_transactions;
+// 3.7: short HTTP reads on the runtime worker.
+mod inline_reads;
 // 3.6 fddl
 mod drop_constraint;
 // 3.6 fmw: concurrent auto-commit write statements.
@@ -6536,10 +6538,11 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // actually stopped, so disconnect churn cannot run more reads than
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(state.query_timeout));
+        let statement_key = short_reads::statement_key(&req.query);
         let admission = Arc::new(
             match acquire_read_admission_for_statement(
                 &plan,
-                Some(short_reads::statement_key(&req.query)),
+                Some(statement_key),
                 state.query_gate.as_ref(),
                 Some(&state.memory),
                 request.deadline,
@@ -6557,7 +6560,10 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // On a thread of its own: a client that disconnects (or the request
         // timeout) drops this future, which cancels the query.
         let hints = namidb_query::AutoIndexHints::new();
-        let result = isolate::run_read_isolated({
+        // 3.7 (`inline_reads`): a statement whose recent runs were very
+        // short runs on this worker; every other read on its own thread.
+        let inline = inline_reads::try_inline(&plan, statement_key);
+        let read = {
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
@@ -6572,6 +6578,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             let body_on_thread = read_body::on_query_thread();
             async move {
                 let _admission = admission;
+                let timing = inline_reads::Timing::start(&plan, statement_key);
                 let rows = {
                     let snap = owned.borrow();
                     namidb_query::with_auto_index_hints(
@@ -6589,10 +6596,16 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 // query's thread (`read_body`).
                 let output =
                     rows.and_then(|rows| read_body::ReadOutput::build(&plan, rows, body_on_thread));
+                if let Some(timing) = timing {
+                    timing.finish();
+                }
                 (elapsed, output)
             }
-        })
-        .await;
+        };
+        let result = match inline {
+            Some(_slot) => read.await,
+            None => isolate::run_read_isolated(read).await,
+        };
         auto_index::offer(&state.auto_index_target(), hints.take());
         let (elapsed, result) = result;
         match result {

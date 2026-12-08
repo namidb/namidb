@@ -1130,6 +1130,28 @@ format 2). See **Upgrade and rollback**.
   prediction is it adds at most that many reads to the read slots. Answers
   do not change; `namidb_short_reads_on_lane_total` counts the reads it
   admitted.
+- **Very short HTTP reads run on the connection's worker.** Every HTTP
+  read executes on a thread of its own, so that a CPU-bound query shares
+  the CPUs instead of pinning a runtime worker. For a read of a few hundred
+  microseconds the move cost about as much as the read: two thread
+  wake-ups and context switches per request. The server now learns per
+  statement text whether recent executions were very short: after four
+  consecutive executions each within `NAMIDB_HTTP_INLINE_READ_US` (default
+  1000 microseconds, from the start of execution to the end of the response
+  body), a read whose every start is a lookup by id or by an indexed
+  property runs on the worker that serves its connection. One execution
+  over the budget, or an abandoned one past it, takes the statement back to
+  its own thread, and at most half the runtime workers (at least one) run
+  such a read at once, so a wrong prediction never holds every worker. The
+  read keeps its deadline, row cap, memory budget, admission permits and
+  cancel flag, and a client that goes away stops it at once. Answers and
+  response bytes do not change (the bodies of every statement of an
+  interactive social-network workload compared byte for byte, before and
+  after a statement earns it); `namidb_http_inline_reads_total` counts
+  them. On the social-network dataset (eight cores, one connection) a person,
+  a message or a message's author by key took 0.15 to 0.3 ms instead of 0.2
+  to 0.45 ms, with 0.05 to 0.1 ms less server CPU per request.
+  `NAMIDB_HTTP_INLINE_READ_US=0` runs every read on its own thread.
 - **Batched label checks read a tree level's pages concurrently.** A batch
   of label-membership checks (the label proof of an expansion's targets)
   read each level of the label tree in batches of 16 pages, one batch
@@ -1737,6 +1759,7 @@ under **Known differences**.
   | `NAMIDB_ID_BFS` | on | `shortestPath` for one pair reads partner ids and builds only the returned path's relationships; `0` reads relationship values at every level. |
   | `NAMIDB_ROUTING_CACHE` | on | A cached plan's analysis is reused across executions; `0` analyses every execution. |
   | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
+  | `NAMIDB_HTTP_INLINE_READ_US` | `1000` | An anchored HTTP read whose last four runs each took at most this many microseconds runs on the connection's runtime worker (at most half the workers at once); `0` runs every read on its own thread. |
   | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
   | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
   | `NAMIDB_LATE_EXPAND_TOPN` | on | A streamed top-k feeds its last hop in growing chunks so its cut prunes the later endpoint reads; `0` sends every row through at once. |
