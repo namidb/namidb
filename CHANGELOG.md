@@ -1991,6 +1991,49 @@ under **Known differences**.
   up after 10 s, as the TLS listener always has, logs a warning, and the
   server exits; an abandoned compaction or backup is left as a crash would
   leave it. Also in 3.6.1.
+- **Batched concurrent writes in a small container.** After a burst of
+  relationship writes (500-row statements matching both endpoints by key,
+  16 connections) resident memory stayed about 1.3 GB above the caches in a
+  2 GiB container, with an empty memtable and no statement running: the
+  allocator kept what the statements had freed in the heaps of the many
+  blocking threads they had run on, and the governor's reclaim collected only
+  on its own thread. Resident memory sat past the reclaim threshold, so the
+  node batches that followed went to the writer one at a time (14-22
+  statements/s instead of about 60), statements were refused, and a third of
+  the runs were killed by the kernel. Three changes:
+  - From 80% of `NAMIDB_MEMORY_MAX_BYTES` until resident memory is back under
+    75%, the allocator returns freed memory at once, and a statement that
+    ends on a blocking thread (a concurrent-write fork, an isolated read)
+    hands that thread's free pages back. New gauges
+    `namidb_allocator_prompt_return` and
+    `namidb_allocator_thread_returns_total`;
+    `NAMIDB_ALLOCATOR_PRESSURE_RETURN=0` restores the 3.6 behaviour.
+  - A write that finds no memory room for a fork releases the writer and
+    waits for room once, at most `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT`
+    milliseconds (default 500, never past its deadline; a cancel answers at
+    once), then forks or runs on the writer as before. Forks still start
+    only when they fit. New counters
+    `namidb_concurrent_write_room_waits_total` and
+    `namidb_concurrent_write_room_waits_admitted_total`; `0` turns the wait
+    off.
+  - An unset `NAMIDB_CACHE_MAX_BYTES` is now 1 GiB or a quarter of the
+    resolved `NAMIDB_MEMORY_MAX_BYTES`, whichever is smaller, so the caches
+    and the statements' working memory (whose pool may reserve 75% of the
+    ceiling) fit under the ceiling together. An explicit value is kept;
+    `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING=0` restores the fixed 1 GiB.
+
+  Measured with the cache at 3/8 of the container and the ceiling at 90%:
+  in a 2 GiB container no run was killed (0 of 6 without a
+  unique key on the batched label, 0 of 6 with one; before: 2 of 6 and 0 of
+  6), and the node batches after the relationship burst ran at a median 44
+  statements/s without the key and 36 with it (before: 16 and 8, with
+  refused and failed statements). At 3, 4 and 8 GiB no run was killed
+  before or after, and the node batches after the burst were as fast or
+  faster (medians 54/38 at 3 GiB, 81/65 at 4 GiB, 107/63 at 8 GiB). With
+  no burst before them they run at about 120 statements/s at 2 and 3 GiB,
+  before and after. **2 GiB is the memory floor for this write load as
+  measured**; smaller containers were not measured and are not supported
+  for it.
 
 ### Known differences
 
