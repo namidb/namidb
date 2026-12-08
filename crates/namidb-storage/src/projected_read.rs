@@ -39,6 +39,12 @@
 //! nothing instead of falling back, for a caller with a whole-read plan of
 //! its own. Property pages are fetched a few at a time.
 //! `NAMIDB_PROJECTED_NODE_READS=0` takes the fallback always.
+//!
+//! 3.7 node directory: each structural index also holds an id hash table
+//! ([`node_directory::IdTable`]), and a chunk reconciles versions by input
+//! position instead of a map per chunk, reads key columns once per row and
+//! lets a filter decide on typed cells ([`ProjectedNodeFilter::decide`])
+//! before any value is built. `NAMIDB_NODE_DIRECTORY=0` reads as before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,12 +63,73 @@ use super::{
 use crate::error::{Error, Result};
 use crate::manifest::SstDescriptor;
 use crate::memtable::MemOp;
-use crate::sst::nodes::key_columns::KeyColumn;
+use crate::sst::nodes::key_columns::{KeyCell, KeyColumn};
 use crate::sst::nodes::property_pages::{NodePropertyPageReader, PropertyCell, PropertyPageSpan};
 use crate::sst::nodes::{COL_LABELS, COL_LSN, COL_NODE_ID, COL_TOMBSTONE, SCHEMA_VERSION};
 
+#[path = "node_directory.rs"]
+mod node_directory;
+
 /// Environment switch; `0` / `off` / `false` always takes the fallback.
 pub const PROJECTED_NODE_READS_ENV: &str = "NAMIDB_PROJECTED_NODE_READS";
+
+/// Environment switch of the node directory (3.7); `0` / `off` / `false`
+/// finds rows by binary search and reconciles each chunk through a hash map,
+/// as the first 3.7 projected reads did.
+pub const NODE_DIRECTORY_ENV: &str = "NAMIDB_NODE_DIRECTORY";
+
+static NODE_DIRECTORY_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TYPED_DECISIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Force the node directory on or off for the whole process (`None` =
+/// environment). For tests and benchmarks.
+pub fn set_node_directory_for_tests(enabled: Option<bool>) {
+    NODE_DIRECTORY_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether projected reads use the node directory.
+pub fn node_directory_enabled() -> bool {
+    match NODE_DIRECTORY_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(NODE_DIRECTORY_ENV))
+}
+
+/// Rows a [`ProjectedNodeFilter`] decided through
+/// [`ProjectedNodeFilter::decide`] (typed cells, no value built) since
+/// process start.
+pub fn projected_read_typed_decisions() -> u64 {
+    TYPED_DECISIONS.load(Ordering::Relaxed)
+}
+
+/// One node's value of one filter property, as the projected read holds
+/// it: a key column's typed cell, or a decoded page's value (`None` when
+/// the node lacks the property).
+#[derive(Debug, Clone, Copy)]
+pub enum FilterCell<'a> {
+    Key(KeyCell<'a>),
+    Value(Option<&'a Value>),
+}
+
+impl FilterCell<'_> {
+    /// The cell as [`ProjectedNodeFilter::accepts`] receives it.
+    pub fn to_value(self) -> Option<Value> {
+        match self {
+            FilterCell::Key(cell) => cell.to_value(),
+            FilterCell::Value(value) => value.cloned(),
+        }
+    }
+}
 /// Byte budget of the projected-read cache, in MiB.
 pub use crate::cache_budget::PROJECTED_READ_CACHE_MIB_ENV;
 
@@ -146,6 +213,15 @@ pub trait ProjectedNodeFilter: Send + Sync {
     /// it. Always `true` is correct.
     fn range_may_pass(&self, _slot: usize, _min: &Value, _max: &Value) -> bool {
         true
+    }
+
+    /// 3.7 node directory: [`Self::accepts`] on typed cells, without
+    /// building values: `Some(verdict)` only when it is exactly what
+    /// `accepts` answers for the same node, `None` to have `accepts` decide.
+    /// `cells[i]` is the node's cell of `properties()[i]`. Always `None` is
+    /// correct.
+    fn decide(&self, _cells: &[FilterCell<'_>]) -> Option<bool> {
+        None
     }
 }
 
@@ -253,6 +329,9 @@ enum SchemaVersions {
 #[derive(Debug)]
 pub(crate) struct StructuralIndex {
     ids: Vec<[u8; 16]>,
+    /// 3.7 node directory: id to row without a binary search (absent when
+    /// the switch is off or the rows do not fit).
+    directory: Option<node_directory::IdTable>,
     lsns: Vec<u64>,
     /// Bit per row; empty when the SST holds no tombstone.
     tombstones: Vec<u64>,
@@ -264,7 +343,18 @@ pub(crate) struct StructuralIndex {
 
 impl StructuralIndex {
     fn row_of(&self, id: &[u8; 16]) -> Option<usize> {
-        self.ids.binary_search(id).ok()
+        match &self.directory {
+            Some(table) => table.find(&self.ids, id),
+            None => self.ids.binary_search(id).ok(),
+        }
+    }
+
+    /// [`Self::row_of`] for many ids, appended to `out` in order.
+    fn rows_of(&self, keys: &[&[u8; 16]], out: &mut Vec<Option<usize>>) {
+        match &self.directory {
+            Some(table) => table.find_batch(&self.ids, keys, out),
+            None => out.extend(keys.iter().map(|key| self.ids.binary_search(key).ok())),
+        }
     }
 
     fn is_tombstone(&self, row: usize) -> bool {
@@ -281,7 +371,10 @@ impl StructuralIndex {
     }
 
     fn weight(&self) -> usize {
-        self.ids.capacity() * 16
+        self.directory
+            .as_ref()
+            .map_or(0, node_directory::IdTable::bytes)
+            + self.ids.capacity() * 16
             + self.lsns.capacity() * 8
             + self.tombstones.capacity() * 8
             + self.row_label_set.capacity() * 4
@@ -299,9 +392,15 @@ impl StructuralIndex {
     /// Bytes a structural index of `rows` rows takes when its schema version
     /// is one for the whole SST (the usual case).
     fn estimate(rows: u64) -> usize {
+        let directory = if node_directory_enabled() {
+            node_directory::IdTable::estimate(rows)
+        } else {
+            0
+        };
         usize::try_from(rows)
             .unwrap_or(usize::MAX)
             .saturating_mul(16 + 8 + 4 + 1)
+            .saturating_add(directory)
     }
 }
 
@@ -596,7 +695,7 @@ enum KeyColumnSource {
 
 /// The `(page, first, end)` runs of `rows` (ascending by row) each page of
 /// `spans` covers; rows between pages lack the property.
-fn page_runs(spans: &[PropertyPageSpan], rows: &[(usize, [u8; 16])]) -> Vec<PageRun> {
+fn page_runs<T>(spans: &[PropertyPageSpan], rows: &[(usize, T)]) -> Vec<PageRun> {
     let mut pages = Vec::new();
     let mut at = 0;
     while at < rows.len() {
@@ -726,7 +825,12 @@ impl<'a> Snapshot<'a> {
         keep: &BTreeSet<String>,
         filter: Option<&dyn ProjectedNodeFilter>,
     ) -> Result<Option<Vec<Option<NodeView>>>> {
-        Ok(match self.projected_chunk(ids, keep, filter).await? {
+        let chunk = if node_directory_enabled() {
+            self.projected_chunk_directory(ids, keep, filter).await?
+        } else {
+            self.projected_chunk(ids, keep, filter).await?
+        };
+        Ok(match chunk {
             Ok(views) => {
                 SERVED.fetch_add(1, Ordering::Relaxed);
                 Some(views)
@@ -1132,15 +1236,458 @@ impl<'a> Snapshot<'a> {
         Ok(Ok(out))
     }
 
+    /// [`Self::projected_chunk`] through the node directory (3.7): each
+    /// id's row is found through its SSTs' id tables, versions are
+    /// reconciled by input position (no map per chunk; a repeated id
+    /// resolves to the same version each time), rows are sorted only when a
+    /// property is read from its pages, a key column is read once per row,
+    /// and a filter decides on typed cells
+    /// ([`ProjectedNodeFilter::decide`]) before any value is built. The
+    /// answer is the same as [`Self::projected_chunk`]'s.
+    async fn projected_chunk_directory(
+        &self,
+        ids: &[NodeId],
+        keep: &BTreeSet<String>,
+        filter: Option<&dyn ProjectedNodeFilter>,
+    ) -> Result<std::result::Result<Vec<Option<NodeView>>, Miss>> {
+        // A filter reading a property the read does not keep is ignored.
+        let filter = filter.filter(|filter| {
+            !filter.properties().is_empty()
+                && filter
+                    .properties()
+                    .iter()
+                    .all(|property| keep.contains(property))
+        });
+        let dict = &self.manifest.manifest.label_dict;
+
+        /// The winning version of one input position.
+        #[derive(Clone, Copy)]
+        enum Won {
+            Nothing,
+            /// `views[at]` of the memtable's versions.
+            Memtable {
+                lsn: u64,
+                at: u32,
+            },
+            Sst {
+                lsn: u64,
+                slot: u32,
+                row: u32,
+            },
+        }
+        impl Won {
+            fn lsn(self) -> Option<u64> {
+                match self {
+                    Won::Nothing => None,
+                    Won::Memtable { lsn, .. } | Won::Sst { lsn, .. } => Some(lsn),
+                }
+            }
+        }
+
+        // Memtable first, as in `batch_lookup_nodes_chunk`.
+        let mut winners = vec![Won::Nothing; ids.len()];
+        let mut memtable_views: Vec<Option<NodeView>> = Vec::new();
+        let memtable_empty =
+            self.memtable.is_empty() && self.overlay.as_ref().is_none_or(|o| o.is_empty());
+        if !memtable_empty {
+            for (position, id) in ids.iter().enumerate() {
+                if let Some(entry) = self.node_mem_entry(*id) {
+                    let view = match &entry.op {
+                        MemOp::Tombstone => None,
+                        MemOp::Upsert(payload) => Some(project_view(
+                            node_view_from_payload(*id, entry.lsn, payload, dict, "")?,
+                            keep,
+                        )),
+                    };
+                    let at = u32::try_from(memtable_views.len())
+                        .map_err(|_| Error::invariant("projected chunk exceeds u32"))?;
+                    memtable_views.push(view);
+                    winners[position] = Won::Memtable { lsn: entry.lsn, at };
+                }
+            }
+        }
+
+        // The structural index of every SST the ids overlap (the demand of
+        // each is counted even when another one is missing).
+        let Some(low) = ids.iter().map(|id| *id.as_bytes()).min() else {
+            return Ok(Ok(Vec::new()));
+        };
+        let high = ids.iter().map(|id| *id.as_bytes()).max().unwrap_or(low);
+        let mut overlapping: Vec<(usize, Arc<StructuralIndex>)> = Vec::new();
+        let mut miss = None;
+        for idx in self.manifest.index.node_descriptors() {
+            let desc = &self.manifest.manifest.ssts[idx];
+            if desc.max_key < low || desc.min_key > high {
+                continue;
+            }
+            let demand = ids
+                .iter()
+                .filter(|id| {
+                    let id = id.as_bytes();
+                    *id >= desc.min_key && *id <= desc.max_key
+                })
+                .count();
+            if demand == 0 {
+                continue;
+            }
+            match self.structural_index(desc, demand).await? {
+                Ok(index) => overlapping.push((idx, index)),
+                Err(reason) => miss = miss.or(Some(reason)),
+            }
+        }
+        if let Some(reason) = miss {
+            return Ok(Err(reason));
+        }
+        // Node SSTs in descriptor order; a strictly newer LSN replaces.
+        let mut positions: Vec<usize> = Vec::with_capacity(ids.len());
+        let mut keys: Vec<&[u8; 16]> = Vec::with_capacity(ids.len());
+        let mut found: Vec<Option<usize>> = Vec::with_capacity(ids.len());
+        for (slot, (idx, index)) in overlapping.iter().enumerate() {
+            let desc = &self.manifest.manifest.ssts[*idx];
+            let slot = slot as u32;
+            positions.clear();
+            keys.clear();
+            found.clear();
+            for (position, id) in ids.iter().enumerate() {
+                let id = id.as_bytes();
+                if *id >= desc.min_key && *id <= desc.max_key {
+                    positions.push(position);
+                    keys.push(id);
+                }
+            }
+            index.rows_of(&keys, &mut found);
+            for (&position, row) in positions.iter().zip(&found) {
+                let Some(row) = *row else {
+                    continue;
+                };
+                let lsn = index.lsns[row];
+                if winners[position]
+                    .lsn()
+                    .is_some_and(|existing| existing >= lsn)
+                {
+                    continue;
+                }
+                let row =
+                    u32::try_from(row).map_err(|_| Error::invariant("node SST row exceeds u32"))?;
+                winners[position] = Won::Sst { lsn, slot, row };
+            }
+        }
+
+        // Live SST winners, grouped by SST: `(row, input position)`.
+        let mut by_slot: Vec<Vec<(usize, u32)>> = vec![Vec::new(); overlapping.len()];
+        let mut out: Vec<Option<NodeView>> = vec![None; ids.len()];
+        for (position, won) in winners.iter().enumerate() {
+            match *won {
+                Won::Nothing => {}
+                Won::Memtable { at, .. } => {
+                    out[position] = memtable_views[at as usize].take();
+                }
+                Won::Sst { slot, row, .. } => {
+                    if !overlapping[slot as usize].1.is_tombstone(row as usize) {
+                        by_slot[slot as usize].push((row as usize, position as u32));
+                    }
+                }
+            }
+        }
+        for (slot, mut rows) in by_slot.into_iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            crate::cancel::check()?;
+            let (idx, index) = &overlapping[slot];
+            let desc = &self.manifest.manifest.ssts[*idx];
+            let Some(reader) = self.node_property_reader(desc).await? else {
+                return Ok(Err(Miss::Decline));
+            };
+            if reader.node_count() != desc.row_count {
+                return Ok(Err(Miss::Decline));
+            }
+            let path = self.sst_cache_path(desc);
+            // A property with a key column (`.npp` format 2) is read from
+            // it; the others from their pages, which need the rows in order.
+            let mut undecoded_bytes = 0u64;
+            let mut columns: Vec<(&String, KeyColumnSource)> = Vec::new();
+            let mut paged: Vec<(&String, Arc<Vec<PropertyPageSpan>>)> = Vec::new();
+            for property in keep {
+                if let Some(source) = self.key_column_source(&reader, desc, property) {
+                    if let KeyColumnSource::Unloaded(bytes) = &source {
+                        undecoded_bytes = undecoded_bytes.saturating_add(*bytes);
+                    }
+                    columns.push((property, source));
+                    continue;
+                }
+                let Some(spans) = self.property_spans(&reader, desc, property).await? else {
+                    return Ok(Err(Miss::Decline));
+                };
+                // `None`: no row of this SST has the property.
+                if let Some(spans) = spans {
+                    paged.push((property, spans));
+                }
+            }
+            let mut sorted = false;
+            let mut plans: Vec<(&String, Vec<PageRun>)> = Vec::new();
+            if !paged.is_empty() {
+                rows.sort_unstable();
+                sorted = true;
+                for (property, spans) in &paged {
+                    let pages = page_runs(spans, &rows);
+                    for &(page, _, _) in &pages {
+                        let cached = cache_contains(&Key::Page(
+                            path.clone(),
+                            desc.id,
+                            (*property).clone(),
+                            page as u32,
+                        ));
+                        if !cached {
+                            undecoded_bytes =
+                                undecoded_bytes.saturating_add(spans[page].decoded_len);
+                        }
+                    }
+                    plans.push((*property, pages));
+                }
+            }
+            if sparse_read_is_cheaper(desc, rows.len(), undecoded_bytes) {
+                return Ok(Err(Miss::Decline));
+            }
+            // Key columns: each loads once per SST (or is cached); one that
+            // fails to load hands its property back to the pages.
+            let mut column_plans: Vec<(&String, Vec<PageRun>)> = Vec::new();
+            let mut loaded: Vec<(&String, Arc<KeyColumn>)> = Vec::new();
+            for (property, source) in columns {
+                let column = match source {
+                    KeyColumnSource::Cached(column) => Some(column),
+                    KeyColumnSource::Unloaded(_) => {
+                        self.key_column(&reader, desc, property).await?
+                    }
+                };
+                match column {
+                    Some(column) => loaded.push((property, column)),
+                    None => {
+                        let Some(spans) = self.property_spans(&reader, desc, property).await?
+                        else {
+                            return Ok(Err(Miss::Decline));
+                        };
+                        let Some(spans) = spans else {
+                            continue;
+                        };
+                        if !sorted {
+                            // No property was planned by row yet.
+                            rows.sort_unstable();
+                            sorted = true;
+                        }
+                        column_plans.push((property, page_runs(&spans, &rows)));
+                    }
+                }
+            }
+            let is_filtered = |property: &String| {
+                filter.is_some_and(|filter| filter.properties().contains(property))
+            };
+            let (first, second): (Vec<_>, Vec<_>) = plans
+                .iter()
+                .chain(column_plans.iter())
+                .partition(|(property, _)| filter.is_none() || is_filtered(property));
+            let (first_columns, second_columns): (Vec<_>, Vec<_>) = loaded
+                .into_iter()
+                .partition(|(property, _)| filter.is_none() || is_filtered(property));
+            let mut properties: Vec<BTreeMap<String, Value>> = vec![BTreeMap::new(); rows.len()];
+            let mut pass: Option<Vec<bool>> = None;
+            if let Some(filter) = filter {
+                let slots = filter.properties();
+                let width = slots.len();
+                // The filter's page values go to one flat array; key-column
+                // cells are read in place.
+                let mut values: Vec<Option<Value>> = vec![None; rows.len() * width];
+                let filled = self
+                    .fill_planned(
+                        &reader,
+                        desc,
+                        &rows,
+                        &first,
+                        None,
+                        |position, property, value| {
+                            if let Some(slot) = slots.iter().position(|name| name == property) {
+                                values[position * width + slot] = Some(value);
+                            }
+                        },
+                    )
+                    .await?;
+                if !filled {
+                    return Ok(Err(Miss::Decline));
+                }
+                let slot_columns: Vec<Option<&KeyColumn>> = slots
+                    .iter()
+                    .map(|name| {
+                        first_columns
+                            .iter()
+                            .find(|(property, _)| *property == name)
+                            .map(|(_, column)| column.as_ref())
+                    })
+                    .collect();
+                let ranges = key_column_ranges_enabled();
+                // Per slot and block window, whether its range may pass
+                // (judged once per chunk: rows arrive in any order).
+                let mut windows: Vec<Vec<Option<bool>>> = vec![Vec::new(); width];
+                let mut cells: Vec<FilterCell<'_>> = Vec::with_capacity(width);
+                let mut scratch: Vec<Option<Value>> = Vec::with_capacity(width);
+                let mut verdicts = Vec::with_capacity(rows.len());
+                let (mut dropped, mut by_range, mut typed) = (0u64, 0u64, 0u64);
+                for (position, (row, _)) in rows.iter().enumerate() {
+                    let ordinal = *row as u64;
+                    cells.clear();
+                    // A row whose value of a filter property lies in its
+                    // key-column block's range, a range the filter refuses
+                    // as a whole (`ProjectedNodeFilter::range_may_pass`), is
+                    // refused without evaluating the filter.
+                    let mut refused = false;
+                    for (slot, column) in slot_columns.iter().enumerate() {
+                        let cell = match column {
+                            Some(column) => {
+                                let cell = column.get(ordinal);
+                                let ranged = match cell {
+                                    KeyCell::Bool(_)
+                                    | KeyCell::I64(_)
+                                    | KeyCell::Date(_)
+                                    | KeyCell::DateTime(_) => true,
+                                    KeyCell::F64(value) => !value.is_nan(),
+                                    KeyCell::Absent | KeyCell::Null | KeyCell::Str(_) => false,
+                                };
+                                if ranges && ranged && !refused {
+                                    let window = column.window_of(ordinal) as usize;
+                                    let judged = &mut windows[slot];
+                                    if judged.len() <= window {
+                                        judged.resize(window + 1, None);
+                                    }
+                                    let may_pass = match judged[window] {
+                                        Some(may_pass) => may_pass,
+                                        None => {
+                                            let may_pass = column.block_range(ordinal).is_none_or(
+                                                |(min, max)| {
+                                                    filter.range_may_pass(slot, &min, &max)
+                                                },
+                                            );
+                                            judged[window] = Some(may_pass);
+                                            may_pass
+                                        }
+                                    };
+                                    refused = !may_pass;
+                                }
+                                FilterCell::Key(cell)
+                            }
+                            None => FilterCell::Value(values[position * width + slot].as_ref()),
+                        };
+                        cells.push(cell);
+                    }
+                    let accepted = if refused {
+                        by_range += 1;
+                        false
+                    } else {
+                        match filter.decide(&cells) {
+                            Some(verdict) => {
+                                typed += 1;
+                                verdict
+                            }
+                            None => {
+                                scratch.clear();
+                                scratch.extend(cells.iter().map(|cell| cell.to_value()));
+                                filter.accepts(&scratch)
+                            }
+                        }
+                    };
+                    if accepted {
+                        for (slot, cell) in cells.iter().enumerate() {
+                            if let Some(value) = cell.to_value() {
+                                properties[position].insert(slots[slot].clone(), value);
+                            }
+                        }
+                    } else {
+                        dropped += 1;
+                    }
+                    verdicts.push(accepted);
+                }
+                FILTERED.fetch_add(dropped, Ordering::Relaxed);
+                RANGE_REFUSED.fetch_add(by_range, Ordering::Relaxed);
+                TYPED_DECISIONS.fetch_add(typed, Ordering::Relaxed);
+                pass = Some(verdicts);
+            } else if !self
+                .fill_planned(
+                    &reader,
+                    desc,
+                    &rows,
+                    &first,
+                    None,
+                    |position, property, value| {
+                        properties[position].insert(property.clone(), value);
+                    },
+                )
+                .await?
+            {
+                return Ok(Err(Miss::Decline));
+            }
+            let columns_left = if filter.is_none() {
+                first_columns
+            } else {
+                second_columns
+            };
+            for (property, column) in &columns_left {
+                for (position, (row, _)) in rows.iter().enumerate() {
+                    if pass.as_ref().is_some_and(|pass| !pass[position]) {
+                        continue;
+                    }
+                    if let Some(value) = column.get(*row as u64).to_value() {
+                        properties[position].insert((*property).clone(), value);
+                    }
+                }
+            }
+            if !self
+                .fill_planned(
+                    &reader,
+                    desc,
+                    &rows,
+                    &second,
+                    pass.as_deref(),
+                    |position, property, value| {
+                        properties[position].insert(property.clone(), value);
+                    },
+                )
+                .await?
+            {
+                return Ok(Err(Miss::Decline));
+            }
+            let mut label_names: HashMap<u32, crate::read::LabelSet> = HashMap::new();
+            for (at, ((row, position), properties)) in rows.into_iter().zip(properties).enumerate()
+            {
+                if pass.as_ref().is_some_and(|pass| !pass[at]) {
+                    // Refused by the filter: answered as `None`.
+                    continue;
+                }
+                let set = index.row_label_set[row];
+                let labels = label_names
+                    .entry(set)
+                    .or_insert_with(|| {
+                        labels_from_ids(&index.label_sets[set as usize], dict, &desc.scope)
+                    })
+                    .clone();
+                out[position as usize] = Some(NodeView {
+                    id: ids[position as usize],
+                    labels,
+                    properties: properties.into(),
+                    lsn: index.lsns[row],
+                    schema_version: index.schema_version(row),
+                });
+            }
+        }
+        Ok(Ok(out))
+    }
+
     /// Decode the planned pages of `plans` (a few at a time) and fill their
     /// values to `put` (by position in `rows`). With `pass`, only rows it
     /// marks are filled and a page none of them needs is not read. `false`
     /// when a page is unavailable (the chunk declines).
-    async fn fill_planned(
+    async fn fill_planned<T>(
         &self,
         reader: &NodePropertyPageReader,
         desc: &SstDescriptor,
-        rows: &[(usize, [u8; 16])],
+        rows: &[(usize, T)],
         plans: &[&(&String, Vec<PageRun>)],
         pass: Option<&[bool]>,
         mut put: impl FnMut(usize, &String, Value),
@@ -1541,8 +2088,14 @@ impl StructuralBuild {
             None => SchemaVersions::Constant(0),
             Some(_) => SchemaVersions::PerRow(versions),
         };
+        let directory = if node_directory_enabled() {
+            node_directory::IdTable::build(&ids)
+        } else {
+            None
+        };
         Ok(Some(StructuralIndex {
             ids,
+            directory,
             lsns,
             tombstones,
             row_label_set,
@@ -1566,6 +2119,33 @@ mod tests {
 
     fn key(n: u32) -> Key {
         Key::Page("p".into(), Uuid::nil(), "x".into(), n)
+    }
+
+    #[test]
+    fn the_node_directory_is_weighed_with_its_structural_index() {
+        let ids: Vec<[u8; 16]> = (0..10_000u128)
+            .map(|i| ((i + 1) << 64 | 0x5a5a).to_be_bytes())
+            .collect();
+        let index = |directory| StructuralIndex {
+            directory,
+            lsns: vec![1; ids.len()],
+            tombstones: Vec::new(),
+            row_label_set: vec![0; ids.len()],
+            label_sets: vec![Vec::new()],
+            schema_versions: SchemaVersions::Constant(0),
+            ids: ids.clone(),
+        };
+        let plain = index(None);
+        let table = node_directory::IdTable::build(&ids).expect("fits");
+        let table_bytes = table.bytes();
+        let with = index(Some(table));
+        assert_eq!(with.weight(), plain.weight() + table_bytes);
+        assert!(table_bytes <= node_directory::IdTable::estimate(ids.len() as u64));
+        for (row, id) in ids.iter().enumerate() {
+            assert_eq!(with.row_of(id), Some(row));
+            assert_eq!(plain.row_of(id), Some(row));
+        }
+        assert_eq!(with.row_of(&[0xff; 16]), None);
     }
 
     #[test]

@@ -123,16 +123,18 @@ mod incident_batch_read;
 // 3.7: projected node point reads.
 #[path = "projected_read.rs"]
 mod projected_read;
+pub use crate::sst::nodes::key_columns::KeyCell;
 pub use incident_batch_read::{incident_batch_stats, IncidentBatchStats};
 pub use overlap_prefix_read::NodeScanCursor;
 pub use projected_read::{
-    clear_projected_read_cache, key_column_loads, projected_background_index_builds,
-    projected_node_reads_enabled, projected_read_cache_bytes, projected_read_counts,
-    projected_read_filtered, projected_read_range_refused, projected_read_rented,
-    set_key_column_ranges_for_tests, set_key_column_reads_for_tests,
-    set_projected_node_reads_for_tests, ProjectedNodeFilter, KEY_COLUMN_RANGES_ENV,
-    KEY_COLUMN_READS_ENV, PROJECTED_BACKGROUND_INDEX_ENV, PROJECTED_NODE_READS_ENV,
-    PROJECTED_READ_CACHE_MIB_ENV,
+    clear_projected_read_cache, key_column_loads, node_directory_enabled,
+    projected_background_index_builds, projected_node_reads_enabled, projected_read_cache_bytes,
+    projected_read_counts, projected_read_filtered, projected_read_range_refused,
+    projected_read_rented, projected_read_typed_decisions, set_key_column_ranges_for_tests,
+    set_key_column_reads_for_tests, set_node_directory_for_tests,
+    set_projected_node_reads_for_tests, FilterCell, ProjectedNodeFilter, KEY_COLUMN_RANGES_ENV,
+    KEY_COLUMN_READS_ENV, NODE_DIRECTORY_ENV, PROJECTED_BACKGROUND_INDEX_ENV,
+    PROJECTED_NODE_READS_ENV, PROJECTED_READ_CACHE_MIB_ENV,
 };
 // 3.6 fddl: live-count schema name listings (field item B4).
 #[path = "schema_listing.rs"]
