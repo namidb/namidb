@@ -1496,6 +1496,7 @@ impl ServerBackend {
                     self.state.query_gate.as_ref(),
                     Some(&self.state.memory),
                     request.deadline,
+                    Some(&catalog),
                 ) => admission,
                 _ = cancellation.cancelled() => {
                     return disconnected_observation(started, Some(QueryKind::Read));
@@ -1625,6 +1626,7 @@ impl ServerBackend {
                 }
                 let read = itx::OuterRead {
                     owned,
+                    catalog: Some(Arc::clone(&catalog)),
                     gate: self.state.query_gate.as_ref(),
                     memory: &self.state.memory,
                     query_timeout: timeouts.query,
@@ -2033,11 +2035,14 @@ impl ServerBackend {
                 };
             }
             let admission = tokio::select! {
-                admission = crate::acquire_read_admission_until(
+                admission = crate::acquire_read_admission_for_statement(
                     &plan,
+                    None,
                     self.state.query_gate.as_ref(),
+                    None,
                     tokio::time::Instant::now() + self.admission_window(),
-                ) => admission,
+                    Some(&catalog),
+                ) => admission.map_err(crate::AdmissionRefused::knob),
                 _ = cancellation.cancelled() => {
                     return disconnected_observation(started, Some(QueryKind::Read));
                 }

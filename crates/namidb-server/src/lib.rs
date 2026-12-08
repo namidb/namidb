@@ -2864,6 +2864,10 @@ fn plan_error_response(e: &namidb_query::LowerError) -> Response {
 ///
 /// `NAMIDB_MAX_CONCURRENT_SCANS` overrides the default of 4; `0` disables
 /// the gate.
+///
+/// Since 3.7 only a scan that can hold a large working set takes a permit
+/// ([`scan_needs_permit`]): a scan of a label the statistics catalog counts
+/// below `NAMIDB_SCAN_GATE_MIN_ROWS` nodes passes free.
 fn scan_gate() -> Option<&'static tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Option<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
@@ -2882,6 +2886,76 @@ fn scan_gate() -> Option<&'static tokio::sync::Semaphore> {
 pub(crate) fn plan_contains_node_scan(plan: &namidb_query::LogicalPlan) -> bool {
     matches!(plan, namidb_query::LogicalPlan::NodeScan { .. })
         || plan.children().into_iter().any(plan_contains_node_scan)
+}
+
+/// Env knob: the smallest scan, in nodes of the scanned label, that takes a
+/// permit of the scan gate ([`scan_gate`]).
+const SCAN_GATE_MIN_ROWS_ENV: &str = "NAMIDB_SCAN_GATE_MIN_ROWS";
+
+/// Default of [`SCAN_GATE_MIN_ROWS_ENV`]. The gate exists for scans of
+/// about a million rows (several of them at once collapsed a server); a
+/// label a tenth of that size holds tens of MiB at most, which the read
+/// admission gate and the memory governor already bound, while metering it
+/// queued small lookups (a few thousand tags or countries) behind each
+/// other for no protection at all.
+const DEFAULT_SCAN_GATE_MIN_ROWS: u64 = 100_000;
+
+/// [`SCAN_GATE_MIN_ROWS_ENV`], read once. `0` meters every scan, as before
+/// 3.7.
+fn scan_gate_min_rows() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var(SCAN_GATE_MIN_ROWS_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SCAN_GATE_MIN_ROWS)
+    })
+}
+
+/// The node count of the largest label the plan scans (subplans included),
+/// from the statistics catalog: `Some(0)` when the plan has no `NodeScan`,
+/// `None` when a scanned label is unknown to the catalog (no flushed node
+/// of that label yet, or no catalog at all), which the caller must treat as
+/// large. A scan without a label counts every node.
+///
+/// The catalog counts flushed nodes only. What it misses is the unflushed
+/// memtable, which `NAMIDB_MEMTABLE_FLUSH_BYTES` and the write stall bound
+/// on their own.
+pub(crate) fn largest_scanned_label(
+    plan: &namidb_query::LogicalPlan,
+    catalog: Option<&StatsCatalog>,
+) -> Option<u64> {
+    let own = match plan {
+        namidb_query::LogicalPlan::NodeScan { label, .. } => {
+            let catalog = catalog?;
+            match label {
+                Some(label) => catalog.label(label)?.node_count,
+                None if catalog.label_names().next().is_none() => return None,
+                None => catalog.total_nodes(),
+            }
+        }
+        _ => 0,
+    };
+    plan.children().into_iter().try_fold(own, |largest, child| {
+        Some(largest.max(largest_scanned_label(child, catalog)?))
+    })
+}
+
+/// Whether a read with this plan takes a scan permit: it scans a label of
+/// at least `min_rows` nodes, or a label the catalog cannot size. With
+/// `min_rows == 0` every plan holding a `NodeScan` does.
+pub(crate) fn scan_needs_permit(
+    plan: &namidb_query::LogicalPlan,
+    catalog: Option<&StatsCatalog>,
+    min_rows: u64,
+) -> bool {
+    if !plan_contains_node_scan(plan) {
+        return false;
+    }
+    if min_rows == 0 {
+        return true;
+    }
+    largest_scanned_label(plan, catalog).is_none_or(|rows| rows >= min_rows)
 }
 
 /// Process-wide bound on CONCURRENT READ EXECUTION (fourth field report,
@@ -3110,6 +3184,14 @@ pub struct ReadAdmission {
     _short: Option<short_reads::Ticket>,
 }
 
+impl ReadAdmission {
+    /// Whether this read holds a permit of the scan gate.
+    #[doc(hidden)]
+    pub fn holds_scan_permit(&self) -> bool {
+        self._scan.is_some()
+    }
+}
+
 /// Admit one read: bounded wait on the namespace's own gate (when one is
 /// configured) and then the process-wide concurrency gate, then the scan
 /// gate when the plan needs it. `Err` = the admission window elapsed; it
@@ -3137,10 +3219,7 @@ pub async fn acquire_read_admission_until(
 ) -> Result<ReadAdmission, &'static str> {
     acquire_read_admission_with_memory(plan, namespace_gate, None, deadline)
         .await
-        .map_err(|refusal| match refusal {
-            AdmissionRefused::Queue(gate) => gate,
-            AdmissionRefused::Memory(_) => "NAMIDB_MEMORY_MAX_BYTES",
-        })
+        .map_err(AdmissionRefused::knob)
 }
 
 /// Why a read left the admission queue without a slot.
@@ -3151,6 +3230,17 @@ pub enum AdmissionRefused {
     Queue(&'static str),
     /// A slot, but no memory headroom within the window.
     Memory(memory::MemoryPressure),
+}
+
+impl AdmissionRefused {
+    /// The knob of the gate that turned the read away.
+    #[doc(hidden)]
+    pub fn knob(self) -> &'static str {
+        match self {
+            AdmissionRefused::Queue(gate) => gate,
+            AdmissionRefused::Memory(_) => "NAMIDB_MEMORY_MAX_BYTES",
+        }
+    }
 }
 
 /// [`acquire_read_admission_until`] that also waits, holding its slot, for
@@ -3165,13 +3255,16 @@ pub async fn acquire_read_admission_with_memory(
     memory: Option<&Arc<memory::MemoryGovernor>>,
     deadline: tokio::time::Instant,
 ) -> Result<ReadAdmission, AdmissionRefused> {
-    acquire_read_admission_for_statement(plan, None, namespace_gate, memory, deadline).await
+    acquire_read_admission_for_statement(plan, None, namespace_gate, memory, deadline, None).await
 }
 
 /// [`acquire_read_admission_with_memory`] for a statement whose text is
 /// known: `statement_key` ([`short_reads::statement_key`]) lets an anchored
 /// read that has run short recently take the short-read lane
-/// ([`short_reads`]) while every read slot is taken.
+/// ([`short_reads`]) while every read slot is taken. `catalog` is the
+/// statistics catalog the plan was optimized against: with it, a scan of a
+/// small label takes no scan permit ([`scan_needs_permit`]); without it,
+/// every scan does.
 #[doc(hidden)]
 pub async fn acquire_read_admission_for_statement(
     plan: &namidb_query::LogicalPlan,
@@ -3179,8 +3272,9 @@ pub async fn acquire_read_admission_for_statement(
     namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
     memory: Option<&Arc<memory::MemoryGovernor>>,
     deadline: tokio::time::Instant,
+    catalog: Option<&StatsCatalog>,
 ) -> Result<ReadAdmission, AdmissionRefused> {
-    let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline)
+    let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
         .await
         .map_err(AdmissionRefused::Queue)?;
     if let Some(memory) = memory {
@@ -3197,6 +3291,7 @@ async fn acquire_read_slots(
     statement_key: Option<u64>,
     namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
     deadline: tokio::time::Instant,
+    catalog: Option<&StatsCatalog>,
 ) -> Result<ReadAdmission, &'static str> {
     // A storage-free read never waits for a slot behind heavy reads.
     if let Some(trivial) = statement::try_trivial_admission(plan) {
@@ -3298,7 +3393,7 @@ async fn acquire_read_slots(
             },
         },
     };
-    let scan = acquire_scan_permit(plan).await;
+    let scan = acquire_scan_permit(plan, catalog).await;
     if let Some(short) = short.as_mut() {
         short.admitted(on_short_lane);
     }
@@ -3357,13 +3452,15 @@ pub(crate) fn admission_exhausted_observation(
     }
 }
 
-/// Acquire a scan permit when the plan needs one. Holding the returned
-/// guard for the duration of execution is the whole contract.
+/// Acquire a scan permit when the plan needs one ([`scan_needs_permit`]).
+/// Holding the returned guard for the duration of execution is the whole
+/// contract.
 pub(crate) async fn acquire_scan_permit(
     plan: &namidb_query::LogicalPlan,
+    catalog: Option<&StatsCatalog>,
 ) -> Option<tokio::sync::SemaphorePermit<'static>> {
     let gate = scan_gate()?;
-    if !plan_contains_node_scan(plan) {
+    if !scan_needs_permit(plan, catalog, scan_gate_min_rows()) {
         return None;
     }
     // The semaphore is never closed, so acquire cannot fail.
@@ -6446,6 +6543,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 state.query_gate.as_ref(),
                 Some(&state.memory),
                 request.deadline,
+                Some(&catalog),
             )
             .await
             {
@@ -8963,6 +9061,7 @@ async fn run_cypher_multi(
                 ns_state.query_gate.as_ref(),
                 Some(&shared.memory),
                 request.deadline,
+                Some(&catalog),
             )
             .await
             {

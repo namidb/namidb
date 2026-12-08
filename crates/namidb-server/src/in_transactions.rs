@@ -539,6 +539,9 @@ pub(crate) fn http_bad_request(msg: String) -> Response {
 /// Shared by the HTTP paths: the phase-1 read of the driving query.
 pub(crate) struct OuterRead<'a> {
     pub owned: namidb_storage::PinnedSnapshot,
+    /// The statistics catalog the driving query was planned against; it
+    /// sizes the scan gate's charge ([`crate::scan_needs_permit`]).
+    pub catalog: Option<Arc<StatsCatalog>>,
     pub gate: Option<&'a Arc<tokio::sync::Semaphore>>,
     pub memory: &'a Arc<crate::memory::MemoryGovernor>,
     pub query_timeout: Duration,
@@ -574,11 +577,13 @@ pub(crate) async fn read_outer(
     let request =
         crate::RequestAdmission::current_or_now(crate::admission_window(read.query_timeout));
     let admission = Arc::new(
-        crate::acquire_read_admission_with_memory(
+        crate::acquire_read_admission_for_statement(
             &plan,
+            None,
             read.gate,
             Some(read.memory),
             request.deadline,
+            read.catalog.as_deref(),
         )
         .await
         .map_err(OuterError::Refused)?,
@@ -744,8 +749,10 @@ impl HttpHost for crate::AppState {
         self.catalog_for(&owned.manifest().manifest)
     }
     fn outer_read(&self, owned: namidb_storage::PinnedSnapshot) -> OuterRead<'_> {
+        let catalog = self.catalog(&owned);
         OuterRead {
             owned,
+            catalog: Some(catalog),
             gate: self.query_gate.as_ref(),
             memory: &self.memory,
             query_timeout: self.query_timeout,
@@ -830,8 +837,10 @@ impl HttpHost for MultiHost<'_> {
         self.ns.catalog_for(&owned.manifest().manifest)
     }
     fn outer_read(&self, owned: namidb_storage::PinnedSnapshot) -> OuterRead<'_> {
+        let catalog = self.catalog(&owned);
         OuterRead {
             owned,
+            catalog: Some(catalog),
             gate: self.ns.query_gate.as_ref(),
             memory: &self.shared.memory,
             query_timeout: self.shared.query_timeout,

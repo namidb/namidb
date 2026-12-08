@@ -259,6 +259,19 @@ format 2). See **Upgrade and rollback**.
 
 ### Changed
 
+- **The scan gate only meters large scans.** `NAMIDB_MAX_CONCURRENT_SCANS`
+  (default 4) gave a permit to every read whose plan held a label scan,
+  whatever the label's size, so a few concurrent scans of a few thousand
+  tags or countries queued behind each other: at 16 connections such
+  statements waited up to 30 times their own run time, while the gate
+  exists for scans of about a million rows. A read now takes a permit only
+  when the largest label its plan scans (subplans included) has at least
+  `NAMIDB_SCAN_GATE_MIN_ROWS` nodes (default 100,000) in the statistics
+  catalog, or when the catalog cannot size it (a label with no flushed
+  node yet, a scan without a catalog). `NAMIDB_SCAN_GATE_MIN_ROWS=0` meters
+  every scan as 3.6 did; `NAMIDB_MAX_CONCURRENT_SCANS=0` still turns the
+  gate off. The read admission gate, the memory governor, the row cap and
+  the deadlines are unchanged.
 - **Flushes start earlier.** A committed write starts a flush once the
   memtable reaches `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB, unchanged)
   and now at the latest at half of the memtable hard bound (twice
@@ -1496,6 +1509,7 @@ under **Known differences**.
   | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
   | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
   | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
+  | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

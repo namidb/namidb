@@ -95,6 +95,7 @@ async fn short_reads_take_the_lane_once_they_have_run_short() {
         None,
         None,
         tokio::time::Instant::now() + Duration::from_secs(5),
+        None,
     )
     .await
     .expect("the lane slot is free");
