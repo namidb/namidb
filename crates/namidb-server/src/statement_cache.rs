@@ -36,6 +36,13 @@ const MAX_STATEMENT_BYTES: usize = 16 * 1024;
 /// Entries kept per map. A full map gives up one arbitrary entry per insert.
 const MAX_ENTRIES: usize = 1024;
 
+/// Statement text kept per map, in bytes. A statement's parse and plan grow
+/// with its text (a literal list costs far more as a syntax tree than as
+/// text), so the entry count alone let a client that sends many distinct
+/// statements near [`MAX_STATEMENT_BYTES`] (inlined id lists) hold hundreds
+/// of MiB per namespace that no cache budget or memory-guard reclaim sees.
+const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
 static PARSE_HITS: AtomicU64 = AtomicU64::new(0);
 static PLAN_HITS: AtomicU64 = AtomicU64::new(0);
 
@@ -69,24 +76,68 @@ struct Plans {
     /// address cannot be reused by another catalog while the plans live.
     catalog: Option<Arc<StatsCatalog>>,
     version: u64,
-    by_text: HashMap<String, Arc<LogicalPlan>>,
+    by_text: Bounded<Arc<LogicalPlan>>,
 }
 
 /// One namespace's statement cache. Shared by the cloned `AppState`s of a
 /// namespace, HTTP and Bolt alike.
 #[derive(Default)]
 pub struct StatementCache {
-    parsed: Mutex<HashMap<String, Arc<Query>>>,
+    parsed: Mutex<Bounded<Arc<Query>>>,
     plans: Mutex<Plans>,
 }
 
-fn insert_bounded<V>(map: &mut HashMap<String, V>, text: &str, value: V) {
-    if map.len() >= MAX_ENTRIES && !map.contains_key(text) {
-        if let Some(evict) = map.keys().next().cloned() {
-            map.remove(&evict);
+/// A map by statement text, bounded by entries ([`MAX_ENTRIES`]) and by the
+/// bytes of text it keeps ([`MAX_TEXT_BYTES`]).
+struct Bounded<V> {
+    map: HashMap<String, V>,
+    text_bytes: usize,
+}
+
+impl<V> Default for Bounded<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            text_bytes: 0,
         }
     }
-    map.insert(text.to_owned(), value);
+}
+
+impl<V> Bounded<V> {
+    fn get(&self, text: &str) -> Option<&V> {
+        self.map.get(text)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, text: &str) -> bool {
+        self.map.contains_key(text)
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.text_bytes = 0;
+    }
+
+    /// Keep `value` for `text`, giving up arbitrary other entries until both
+    /// bounds hold again.
+    fn insert(&mut self, text: &str, value: V) {
+        if self.map.insert(text.to_owned(), value).is_some() {
+            return;
+        }
+        self.text_bytes = self.text_bytes.saturating_add(text.len());
+        while self.map.len() > MAX_ENTRIES || self.text_bytes > MAX_TEXT_BYTES {
+            let Some(evict) = self.map.keys().find(|key| key.as_str() != text).cloned() else {
+                break;
+            };
+            self.map.remove(&evict);
+            self.text_bytes = self.text_bytes.saturating_sub(evict.len());
+        }
+    }
 }
 
 impl StatementCache {
@@ -106,14 +157,10 @@ impl StatementCache {
             return Ok(hit);
         }
         let parsed = Arc::new(namidb_query::parse(text)?);
-        insert_bounded(
-            &mut self
-                .parsed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            text,
-            Arc::clone(&parsed),
-        );
+        self.parsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(text, Arc::clone(&parsed));
         Ok(parsed)
     }
 
@@ -166,7 +213,7 @@ impl StatementCache {
             plans.version = version;
             plans.by_text.clear();
         }
-        insert_bounded(&mut plans.by_text, text, Arc::clone(&plan));
+        plans.by_text.insert(text, Arc::clone(&plan));
         Ok(plan)
     }
 }
@@ -229,5 +276,37 @@ mod tests {
         let q = cache.parse(&long).unwrap();
         cache.plan(&long, &q, 1, &catalog).unwrap();
         assert!(!cache.parsed.lock().unwrap().contains_key(&long));
+    }
+
+    #[test]
+    fn the_maps_stay_within_their_text_budget() {
+        let cache = StatementCache::default();
+        let catalog = Arc::new(StatsCatalog::default());
+        // Distinct statements just under the per-statement limit, as a client
+        // that inlines id lists sends them.
+        let list = |i: usize| {
+            let mut text = format!("RETURN {i} AS i, [");
+            while text.len() < MAX_STATEMENT_BYTES - 16 {
+                text.push_str("12345, ");
+            }
+            text.push_str("0] AS ids");
+            text
+        };
+        for i in 0..400 {
+            let text = list(i);
+            let q = cache.parse(&text).unwrap();
+            cache.plan(&text, &q, 1, &catalog).unwrap();
+            let parsed = cache.parsed.lock().unwrap();
+            assert!(parsed.text_bytes <= MAX_TEXT_BYTES, "{}", parsed.text_bytes);
+            assert!(parsed.contains_key(&text), "the newest statement is kept");
+            let plans = cache.plans.lock().unwrap();
+            assert!(plans.by_text.text_bytes <= MAX_TEXT_BYTES);
+        }
+        let parsed = cache.parsed.lock().unwrap();
+        assert!(parsed.len() <= MAX_TEXT_BYTES / (MAX_STATEMENT_BYTES - 16));
+        assert_eq!(
+            parsed.text_bytes,
+            parsed.map.keys().map(String::len).sum::<usize>()
+        );
     }
 }
