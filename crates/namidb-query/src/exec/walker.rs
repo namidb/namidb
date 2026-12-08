@@ -28,6 +28,7 @@ use super::value::{NodeValue, RelValue, RuntimeValue};
 pub mod all_shortest;
 pub mod lower_bound;
 pub mod node_similarity;
+pub mod shortest_topology;
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection, SourceSpan};
 use crate::plan::logical::{
     AggregateExpr, EdgeConstraint, LogicalPlan, NodeBinding, OrderKey, ProcNodeProjection,
@@ -5626,114 +5627,134 @@ async fn bidirectional_first_path(
     materialise_trail: bool,
     src_value: Option<RuntimeValue>,
     dst_value: Option<NodeValue>,
+    fill_rels: bool,
 ) -> Result<Option<(Vec<RuntimeValue>, Vec<RuntimeValue>)>, ExecError> {
     use std::collections::{HashMap, HashSet};
-
-    // A path only runs through nodes that exist: an edge whose far end was
-    // deleted (a dangling edge left by older data or the embedded
-    // `tombstone_node` API) is not a step. Proving every frontier node
-    // would cost one existence read per reached node; instead the search
-    // proves the interior of the path it returns (a handful of ids, read
-    // in one batch — and read anyway when the trail is materialised). A
-    // dead interior node is excluded and the search re-run, so the answer
-    // is the shortest path over live nodes; each re-run excludes at least
-    // one more node, and the common case runs once.
-    let mut dead: HashSet<NodeId> = HashSet::new();
-    let (nodes, edges, mut hydrated) = loop {
-        let Some((nodes, edges)) = bidirectional_search(
-            snapshot,
-            edge_types,
-            direction,
-            src,
-            dst,
-            max,
-            edge_read_mode,
-            &dead,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        // A shortest walk is simple: the interior never holds src or dst.
-        let interior: Vec<NodeId> = nodes[1..nodes.len() - 1].to_vec();
-        let mut hydrated: HashMap<NodeId, namidb_storage::NodeView> = HashMap::new();
-        let mut newly_dead = Vec::new();
-        if materialise_trail {
-            // One batched read through the shared node tier rather than
-            // one uncached point read per node. 3.6.1: the bound target is
-            // read whole with it, as the unidirectional search reads every
-            // node it reaches: the row's value of a target bound by an
-            // earlier MATCH carries only the properties that statement
-            // reads elsewhere (projection pushdown keeps the source whole
-            // for `nodes(p)`, not the target), so `nodes(p)` ended on a node
-            // without its properties.
-            let mut wanted = interior.clone();
-            wanted.push(dst);
-            let views = snapshot.batch_lookup_nodes("", &wanted).await?;
-            for (id, view) in wanted.iter().zip(views) {
-                match view {
-                    Some(view) => {
-                        hydrated.insert(*id, view);
-                    }
-                    // A bound target that reads as absent keeps its row
-                    // value; only the interior proves liveness here.
-                    None if *id == dst => {}
-                    None => newly_dead.push(*id),
-                }
-            }
-        } else if !interior.is_empty() {
-            match prepare_expand_targets(snapshot, &[], &interior, true, false, false, None).await?
-            {
-                ExpandTargets::Membership(live) => {
-                    newly_dead.extend(
-                        interior
-                            .iter()
-                            .copied()
-                            .filter(|id| !live.get(id).copied().unwrap_or(false)),
-                    );
-                }
-                _ => {
-                    return Err(ExecError::Runtime(
-                        "shortest path existence proof returned materialised views".into(),
-                    ))
-                }
-            }
-        }
-        if newly_dead.is_empty() {
-            break (nodes, edges, hydrated);
-        }
-        dead.extend(newly_dead);
-    };
-
-    let rel_values: Vec<RuntimeValue> = edges
-        .into_iter()
-        .map(|edge| RuntimeValue::Rel(Box::new(RelValue::from(edge))))
-        .collect();
-    let trail = if materialise_trail {
-        let mut trail = Vec::with_capacity(nodes.len() * 2 - 1);
-        for (index, node) in nodes.iter().enumerate() {
-            if index > 0 {
-                trail.push(rel_values[index - 1].clone());
-            }
-            let value = if *node == src {
-                src_value.clone()
-            } else if *node == dst {
-                match hydrated.remove(node) {
-                    Some(view) => Some(RuntimeValue::Node(Arc::new(NodeValue::from(view)))),
-                    None => dst_value.clone().map(|nv| RuntimeValue::Node(Arc::new(nv))),
-                }
-            } else {
-                hydrated
-                    .remove(node)
-                    .map(|view| RuntimeValue::Node(Arc::new(NodeValue::from(view))))
+    // 3.7 (`shortest_topology`): with `fill_rels` the search runs in
+    // `edge_read_mode` (topology) and only the returned path's
+    // relationships are read whole; a lookup that misses repeats the
+    // search reading properties.
+    let mut edge_read_mode = edge_read_mode;
+    let mut fill_rels = fill_rels;
+    if fill_rels {
+        shortest_topology::note_search();
+    }
+    'mode: loop {
+        // A path only runs through nodes that exist: an edge whose far end was
+        // deleted (a dangling edge left by older data or the embedded
+        // `tombstone_node` API) is not a step. Proving every frontier node
+        // would cost one existence read per reached node; instead the search
+        // proves the interior of the path it returns (a handful of ids, read
+        // in one batch — and read anyway when the trail is materialised). A
+        // dead interior node is excluded and the search re-run, so the answer
+        // is the shortest path over live nodes; each re-run excludes at least
+        // one more node, and the common case runs once.
+        let mut dead: HashSet<NodeId> = HashSet::new();
+        let (nodes, edges, mut hydrated) = loop {
+            let Some((nodes, edges)) = bidirectional_search(
+                snapshot,
+                edge_types,
+                direction,
+                src,
+                dst,
+                max,
+                edge_read_mode,
+                &dead,
+            )
+            .await?
+            else {
+                return Ok(None);
             };
-            trail.push(value.unwrap_or(RuntimeValue::Null));
+            // A shortest walk is simple: the interior never holds src or dst.
+            let interior: Vec<NodeId> = nodes[1..nodes.len() - 1].to_vec();
+            let mut hydrated: HashMap<NodeId, namidb_storage::NodeView> = HashMap::new();
+            let mut newly_dead = Vec::new();
+            if materialise_trail {
+                // One batched read through the shared node tier rather than
+                // one uncached point read per node. 3.6.1: the bound target is
+                // read whole with it, as the unidirectional search reads every
+                // node it reaches: the row's value of a target bound by an
+                // earlier MATCH carries only the properties that statement
+                // reads elsewhere (projection pushdown keeps the source whole
+                // for `nodes(p)`, not the target), so `nodes(p)` ended on a node
+                // without its properties.
+                let mut wanted = interior.clone();
+                wanted.push(dst);
+                let views = snapshot.batch_lookup_nodes("", &wanted).await?;
+                for (id, view) in wanted.iter().zip(views) {
+                    match view {
+                        Some(view) => {
+                            hydrated.insert(*id, view);
+                        }
+                        // A bound target that reads as absent keeps its row
+                        // value; only the interior proves liveness here.
+                        None if *id == dst => {}
+                        None => newly_dead.push(*id),
+                    }
+                }
+            } else if !interior.is_empty() {
+                match prepare_expand_targets(snapshot, &[], &interior, true, false, false, None)
+                    .await?
+                {
+                    ExpandTargets::Membership(live) => {
+                        newly_dead.extend(
+                            interior
+                                .iter()
+                                .copied()
+                                .filter(|id| !live.get(id).copied().unwrap_or(false)),
+                        );
+                    }
+                    _ => {
+                        return Err(ExecError::Runtime(
+                            "shortest path existence proof returned materialised views".into(),
+                        ))
+                    }
+                }
+            }
+            if newly_dead.is_empty() {
+                break (nodes, edges, hydrated);
+            }
+            dead.extend(newly_dead);
+        };
+
+        let mut rel_values: Vec<RuntimeValue> = edges
+            .into_iter()
+            .map(|edge| RuntimeValue::Rel(Box::new(RelValue::from(edge))))
+            .collect();
+        if fill_rels
+            && !shortest_topology::fill_relationships(snapshot, vec![&mut rel_values]).await?
+        {
+            shortest_topology::note_fallback();
+            edge_read_mode = EdgeReadMode::Properties;
+            fill_rels = false;
+            continue 'mode;
         }
-        trail
-    } else {
-        Vec::new()
-    };
-    Ok(Some((trail, rel_values)))
+        let trail = if materialise_trail {
+            let mut trail = Vec::with_capacity(nodes.len() * 2 - 1);
+            for (index, node) in nodes.iter().enumerate() {
+                if index > 0 {
+                    trail.push(rel_values[index - 1].clone());
+                }
+                let value = if *node == src {
+                    src_value.clone()
+                } else if *node == dst {
+                    match hydrated.remove(node) {
+                        Some(view) => Some(RuntimeValue::Node(Arc::new(NodeValue::from(view)))),
+                        None => dst_value.clone().map(|nv| RuntimeValue::Node(Arc::new(nv))),
+                    }
+                } else {
+                    hydrated
+                        .remove(node)
+                        .map(|view| RuntimeValue::Node(Arc::new(NodeValue::from(view))))
+                };
+                trail.push(value.unwrap_or(RuntimeValue::Null));
+            }
+            trail
+        } else {
+            Vec::new()
+        };
+        return Ok(Some((trail, rel_values)));
+    }
 }
 
 /// One meet-in-the-middle search for [`bidirectional_first_path`], never
@@ -5953,6 +5974,15 @@ async fn execute_expand_shortest_grouped(
     let mut node_cache: HashMap<NodeId, RuntimeValue> = HashMap::new();
     let mut out: Vec<Row> = Vec::new();
     let mut meter = crate::exec::memory::GrowthMeter::new();
+    // 3.7 (`shortest_topology`): a search whose paths or relationship lists
+    // are read as values walks the topology; only the relationships of the
+    // paths it returns are read whole.
+    let fill_rels = edge_read_mode == EdgeReadMode::Properties && shortest_topology::enabled();
+    let topology_mode = if fill_rels {
+        EdgeReadMode::Topology
+    } else {
+        edge_read_mode
+    };
     let mut i = 0usize;
     while i < rows.len() {
         crate::exec::limits::check_deadline()?;
@@ -6059,10 +6089,11 @@ async fn execute_expand_shortest_grouped(
                     starting,
                     target,
                     max,
-                    edge_read_mode,
+                    topology_mode,
                     materialise_trail,
                     src_value,
                     dst_value,
+                    fill_rels,
                 )
                 .await?
                 {
@@ -6108,6 +6139,13 @@ async fn execute_expand_shortest_grouped(
         // least one more node, and the common case runs once.
         let mut dead: HashSet<NodeId> = HashSet::new();
         let run_targets = remaining.clone();
+        // The read mode of this run's search: topology while the returned
+        // relationships are filled in afterwards, properties again if a
+        // fill misses.
+        let mut run_mode = topology_mode;
+        if fill_rels && !run_targets.is_empty() {
+            shortest_topology::note_search();
+        }
         loop {
             remaining.clone_from(&run_targets);
             pending.clear();
@@ -6164,7 +6202,7 @@ async fn execute_expand_shortest_grouped(
                     starting,
                     target,
                     max,
-                    edge_read_mode,
+                    run_mode,
                     &dead,
                     keep_rel_values,
                     out.len(),
@@ -6231,7 +6269,7 @@ async fn execute_expand_shortest_grouped(
                             std::slice::from_ref(edge_type),
                             flipped,
                             &targets,
-                            edge_read_mode,
+                            run_mode,
                         )
                         .await?;
                         for (target, list) in targets.iter().copied().zip(lists) {
@@ -6285,14 +6323,9 @@ async fn execute_expand_shortest_grouped(
                     // `buffered` keeps frontier order, so emission order is
                     // unchanged.
                     let tails: Vec<NodeId> = frontier.iter().map(|state| state.tail).collect();
-                    let lists = read_level_neighbours(
-                        snapshot,
-                        edge_types,
-                        direction,
-                        &tails,
-                        edge_read_mode,
-                    )
-                    .await?;
+                    let lists =
+                        read_level_neighbours(snapshot, edge_types, direction, &tails, run_mode)
+                            .await?;
                     step_neighbours.extend(frontier.drain(..).zip(lists));
                 }
                 for (state, neighbours) in step_neighbours {
@@ -6491,6 +6524,23 @@ async fn execute_expand_shortest_grouped(
                 if lengths.is_empty() {
                     break;
                 }
+                continue;
+            }
+            if run_mode != edge_read_mode
+                && keep_rel_values
+                && !shortest_topology::fill_relationships(
+                    snapshot,
+                    shortest_topology::pending_rel_lists(&mut pending),
+                )
+                .await?
+            {
+                // The topology listed a relationship the exact lookup did
+                // not find: search again reading properties.
+                shortest_topology::note_fallback();
+                run_mode = edge_read_mode;
+                pending.clear();
+                probing = all_lower;
+                keyed_cap = exact_lower.then_some(lower_bound::FIRST_CAP);
                 continue;
             }
             break;
