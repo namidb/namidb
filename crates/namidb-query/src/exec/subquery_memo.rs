@@ -111,23 +111,43 @@ pub(crate) struct StatementMemo {
     entries: Mutex<HashMap<(usize, MemoKind, u64), Vec<(Vec<Option<RuntimeValue>>, Memoised)>>>,
     bytes: AtomicUsize,
     ends: Mutex<HashMap<EndKey, BoundEnd>>,
-    /// 3.7 (`exec::id_chain`): per chain signature hash and start node, the
-    /// signature and the start's walk.
-    #[allow(clippy::type_complexity)]
-    chains: Mutex<HashMap<(u64, NodeId), (Arc<str>, Arc<super::id_chain::Walked>)>>,
+    /// 3.7 (`exec::id_chain`): per chain signature, each start node's walk.
+    chains: Mutex<Interned<Arc<super::id_chain::Walked>>>,
     /// 3.7 (`exec::id_chain`): what the statement proved about single
-    /// nodes, per interned question (a label set, an endpoint projection):
-    /// `Proof::Member` answers, `Proof::Value` bindings (`None`: the node
-    /// does not qualify).
-    proofs: Mutex<NodeProofs>,
+    /// nodes, per question: label membership, and endpoint bindings for a
+    /// projection (`None`: the node does not qualify).
+    members: Mutex<Interned<bool>>,
+    values: Mutex<Interned<Option<RuntimeValue>>>,
 }
 
-/// Per-node answers the id-only chains share within a statement.
-#[derive(Default)]
-struct NodeProofs {
+/// Per-node answers keyed by an interned question (a chain signature, a
+/// label set, an endpoint projection): a statement asks only a few.
+struct Interned<V> {
     questions: Vec<Arc<str>>,
-    members: HashMap<(u32, NodeId), bool>,
-    values: HashMap<(u32, NodeId), Option<RuntimeValue>>,
+    answers: Vec<super::id_hash::IdMap<V>>,
+}
+
+impl<V> Default for Interned<V> {
+    fn default() -> Self {
+        Self {
+            questions: Vec::new(),
+            answers: Vec::new(),
+        }
+    }
+}
+
+impl<V> Interned<V> {
+    fn of(&mut self, question: &str) -> &mut super::id_hash::IdMap<V> {
+        let at = match self.questions.iter().position(|q| &**q == question) {
+            Some(at) => at,
+            None => {
+                self.questions.push(question.into());
+                self.answers.push(super::id_hash::id_map(0));
+                self.questions.len() - 1
+            }
+        };
+        &mut self.answers[at]
+    }
 }
 
 tokio::task_local! {
@@ -218,8 +238,9 @@ pub(crate) async fn scope<F: std::future::Future>(snapshot: &Snapshot<'_>, fut: 
         entries: Mutex::new(HashMap::new()),
         bytes: AtomicUsize::new(0),
         ends: Mutex::new(HashMap::new()),
-        chains: Mutex::new(HashMap::new()),
-        proofs: Mutex::new(NodeProofs::default()),
+        chains: Mutex::new(Interned::default()),
+        members: Mutex::new(Interned::default()),
+        values: Mutex::new(Interned::default()),
     });
     MEMO.scope(memo, fut).await
 }
@@ -489,32 +510,25 @@ pub(crate) fn volatile_expression(expr: &crate::parser::Expression) -> bool {
 
 // ─── id-only chain walks (3.7, `exec::id_chain`) ────────────────────────
 
-fn signature_hash(signature: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    signature.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// The statement's walk of the chain `signature` from `start`, if kept.
 pub(crate) fn chain_lookup(
     snapshot: &Snapshot<'_>,
-    signature: &Arc<str>,
+    signature: &str,
     start: NodeId,
 ) -> Option<Arc<super::id_chain::Walked>> {
     if !switches().0 {
         return None;
     }
     let memo = current(snapshot)?;
-    let chains = memo.chains.lock().ok()?;
-    let (kept, walked) = chains.get(&(signature_hash(signature), start))?;
-    (**kept == **signature).then(|| Arc::clone(walked))
+    let mut chains = memo.chains.lock().ok()?;
+    chains.of(signature).get(&start).cloned()
 }
 
 /// Keep the walk of the chain `signature` from `start` while the memo has
 /// room.
 pub(crate) fn chain_store(
     snapshot: &Snapshot<'_>,
-    signature: &Arc<str>,
+    signature: &str,
     start: NodeId,
     walked: Arc<super::id_chain::Walked>,
 ) {
@@ -524,22 +538,12 @@ pub(crate) fn chain_store(
     let Some(memo) = current(snapshot) else {
         return;
     };
-    if !memo.admit(walked.bytes().saturating_add(signature.len())) {
+    if !memo.admit(walked.bytes().saturating_add(32)) {
         return;
     }
     if let Ok(mut chains) = memo.chains.lock() {
-        chains
-            .entry((signature_hash(signature), start))
-            .or_insert_with(|| (Arc::clone(signature), walked));
+        chains.of(signature).entry(start).or_insert(walked);
     };
-}
-
-fn question_id(proofs: &mut NodeProofs, question: &str) -> u32 {
-    if let Some(at) = proofs.questions.iter().position(|q| &**q == question) {
-        return at as u32;
-    }
-    proofs.questions.push(question.into());
-    (proofs.questions.len() - 1) as u32
 }
 
 /// The statement's earlier answers to `question` (label membership) for
@@ -553,13 +557,9 @@ pub(crate) fn members_lookup(
         return None;
     }
     let memo = current(snapshot)?;
-    let mut proofs = memo.proofs.lock().ok()?;
-    let q = question_id(&mut proofs, question);
-    Some(
-        ids.iter()
-            .map(|id| proofs.members.get(&(q, *id)).copied())
-            .collect(),
-    )
+    let mut members = memo.members.lock().ok()?;
+    let known = members.of(question);
+    Some(ids.iter().map(|id| known.get(id).copied()).collect())
 }
 
 /// Keep label-membership answers to `question` while the memo has room.
@@ -570,14 +570,11 @@ pub(crate) fn members_store(snapshot: &Snapshot<'_>, question: &str, answers: &[
     let Some(memo) = current(snapshot) else {
         return;
     };
-    if !memo.admit(answers.len().saturating_mul(48)) {
+    if !memo.admit(answers.len().saturating_mul(32)) {
         return;
     }
-    if let Ok(mut proofs) = memo.proofs.lock() {
-        let q = question_id(&mut proofs, question);
-        for (id, member) in answers {
-            proofs.members.insert((q, *id), *member);
-        }
+    if let Ok(mut members) = memo.members.lock() {
+        members.of(question).extend(answers.iter().copied());
     };
 }
 
@@ -593,13 +590,9 @@ pub(crate) fn values_lookup(
         return None;
     }
     let memo = current(snapshot)?;
-    let mut proofs = memo.proofs.lock().ok()?;
-    let q = question_id(&mut proofs, question);
-    Some(
-        ids.iter()
-            .map(|id| proofs.values.get(&(q, *id)).cloned())
-            .collect(),
-    )
+    let mut values = memo.values.lock().ok()?;
+    let known = values.of(question);
+    Some(ids.iter().map(|id| known.get(id).cloned()).collect())
 }
 
 /// Keep endpoint bindings for `question` while the memo has room.
@@ -616,16 +609,13 @@ pub(crate) fn values_store(
     };
     let bytes: usize = values
         .iter()
-        .map(|(_, v)| 64 + v.as_ref().map_or(0, super::memory::estimate_value_bytes))
+        .map(|(_, v)| 48 + v.as_ref().map_or(0, super::memory::estimate_value_bytes))
         .sum();
     if !memo.admit(bytes) {
         return;
     }
-    if let Ok(mut proofs) = memo.proofs.lock() {
-        let q = question_id(&mut proofs, question);
-        for (id, value) in values {
-            proofs.values.insert((q, id), value);
-        }
+    if let Ok(mut kept) = memo.values.lock() {
+        kept.of(question).extend(values);
     };
 }
 

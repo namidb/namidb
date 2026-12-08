@@ -294,7 +294,6 @@ pub(crate) async fn walk(
     if !prove_last {
         key.push_str("unproved");
     }
-    let key: Arc<str> = key.into();
     let mut out: Vec<Option<Arc<Walked>>> = Vec::with_capacity(starts.len());
     let mut todo: Vec<NodeId> = Vec::new();
     let mut todo_at: HashMap<NodeId, usize> = HashMap::new();
