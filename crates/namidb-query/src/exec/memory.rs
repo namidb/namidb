@@ -817,6 +817,123 @@ pub(crate) fn settle(base: usize, rows: &Vec<Row>, kind: OutputKind) -> Result<(
     settle_with(base, kind, || estimate_row_vec_bytes(rows))
 }
 
+/// [`settle`] at an operator boundary: when the operator `plan` handed its
+/// growth meter's tally of exactly these rows over ([`hand_off`]), that
+/// tally is the estimate instead of a second walk over every row (3.7).
+/// Whatever was handed over is consumed here, used or not.
+pub(crate) fn settle_operator(
+    base: usize,
+    rows: &Vec<Row>,
+    kind: OutputKind,
+    plan: *const (),
+) -> Result<(), ExecError> {
+    let handed = take_handed();
+    settle_with(base, kind, || {
+        match handed.filter(|(owner, tally)| *owner == plan as usize && tally.describes(rows)) {
+            Some((_, tally)) => {
+                let bytes = tally.vec_bytes();
+                debug_assert_eq!(
+                    bytes,
+                    estimate_row_vec_bytes(rows),
+                    "a handed-over meter tally must equal the rows' estimate"
+                );
+                record_tally_used();
+                bytes
+            }
+            None => estimate_row_vec_bytes(rows),
+        }
+    })
+}
+
+// ─────────────────────── meter tallies (3.7) ────────────────────────
+
+/// The heap of a finished row vector as the [`GrowthMeter`] that built it
+/// counted it, row by row as the rows were pushed. Only a meter makes one
+/// ([`GrowthMeter::tally`]), and only for the vector it observed; the
+/// operator that returns that vector hands it to its boundary
+/// ([`hand_off`]), which then charges the tally instead of estimating every
+/// row again. The vector's address, length and capacity are recorded, so a
+/// tally never describes another vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowsTally {
+    ptr: usize,
+    len: usize,
+    cap: usize,
+    heap: usize,
+}
+
+impl RowsTally {
+    fn describes(&self, rows: &Vec<Row>) -> bool {
+        self.ptr == rows.as_ptr() as usize && self.len == rows.len() && self.cap == rows.capacity()
+    }
+
+    /// [`estimate_row_vec_bytes`] of the rows it describes.
+    fn vec_bytes(&self) -> usize {
+        alloc(self.cap.saturating_mul(std::mem::size_of::<Row>())).saturating_add(self.heap)
+    }
+}
+
+thread_local! {
+    /// The tally an operator handed to its boundary: the operator's plan
+    /// node (by address) and the tally. Set as the operator returns and
+    /// taken by the boundary in the same poll, with no await in between;
+    /// cleared at every operator start, so nothing older is ever read.
+    static HANDED: std::cell::Cell<Option<(usize, RowsTally)>> =
+        const { std::cell::Cell::new(None) };
+    static CARRY_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `NAMIDB_METER_CARRY=0` estimates every operator's output again at its
+/// boundary and every expansion window's rows again when they are kept, as
+/// before 3.7 (same numbers, slower).
+pub(crate) fn meter_carry_enabled() -> bool {
+    if let Some(forced) = CARRY_FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_METER_CARRY"))
+}
+
+/// Force [`meter_carry_enabled`] for the calling thread (`None` restores the
+/// process setting); differential tests.
+#[doc(hidden)]
+pub fn set_meter_carry_for_tests(on: Option<bool>) {
+    CARRY_FORCED.with(|cell| cell.set(on));
+}
+
+static TALLIES_USED: AtomicU64 = AtomicU64::new(0);
+
+fn record_tally_used() {
+    TALLIES_USED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Operator boundaries that charged their meter's tally instead of
+/// estimating their rows again, since start (metrics and tests).
+pub fn meter_tallies_used() -> u64 {
+    TALLIES_USED.load(Ordering::Relaxed)
+}
+
+/// Hand `tally` (the meter's count of `rows`) to the boundary of the
+/// operator `plan`, which is about to return `rows` unchanged. Call it last,
+/// right before the operator returns.
+pub(crate) fn hand_off(plan: *const (), rows: &Vec<Row>, tally: Option<RowsTally>) {
+    let handed = tally
+        .filter(|tally| tally.describes(rows) && meter_carry_enabled())
+        .map(|tally| (plan as usize, tally));
+    HANDED.with(|cell| cell.set(handed));
+}
+
+/// Drop whatever was handed over and not consumed (an operator starting, or
+/// one that failed).
+#[inline]
+pub(crate) fn clear_handed() {
+    HANDED.with(|cell| cell.set(None));
+}
+
+fn take_handed() -> Option<(usize, RowsTally)> {
+    HANDED.with(std::cell::Cell::take)
+}
+
 /// [`settle`] for a factorised operator's output: the whole arena it owns
 /// (inherited input nodes included) plus its leaf list.
 pub(crate) fn settle_factor(
@@ -904,6 +1021,9 @@ pub(crate) struct GrowthMeter {
     buffer: usize,
     bytes: usize,
     checked: usize,
+    /// 3.7: heap of the observed rows `[..upto]` alone (no buffer, no other
+    /// state): what [`Self::tally`] hands to the operator boundary.
+    rows_heap: usize,
 }
 
 thread_local! {
@@ -1010,6 +1130,7 @@ impl GrowthMeter {
             buffer: 0,
             bytes: 0,
             checked: 0,
+            rows_heap: 0,
         }
     }
 
@@ -1022,9 +1143,11 @@ impl GrowthMeter {
         if rows.len() < self.upto {
             // The caller drained or replaced the vector; start over.
             self.upto = 0;
+            self.rows_heap = 0;
         }
         let fresh = estimate_rows_heap(&rows[self.upto..]);
         self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(fresh);
         // A doubling `Vec` holds up to twice its length in slots.
         let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
         self.bytes = self.bytes.saturating_sub(self.buffer);
@@ -1066,9 +1189,11 @@ impl GrowthMeter {
         }
         if rows.len() < self.upto {
             self.upto = 0;
+            self.rows_heap = 0;
         }
         let fresh = estimate_rows_heap(&rows[self.upto..]);
         self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(fresh);
         let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
         self.bytes = self.bytes.saturating_sub(self.buffer);
         self.checked = self.checked.min(self.bytes);
@@ -1076,6 +1201,48 @@ impl GrowthMeter {
         let offset = fresh.min(*credit);
         *credit -= offset;
         self.add((fresh - offset).saturating_add(buffer))
+    }
+
+    /// Account rows appended to `rows` since the last observation whose
+    /// heap the producer already estimated (`heap`, exactly
+    /// [`estimate_row_bytes`] summed over them) as it built them, so they
+    /// are not walked again (3.7). Nothing is checked here: the producer's
+    /// next [`Self::observe`] checks them, at the point where it would have
+    /// estimated them. Without a budget, or with `NAMIDB_METER_CARRY=0`,
+    /// this does nothing and that observation estimates them as before.
+    pub(crate) fn adopt(&mut self, rows: &[Row], heap: usize) {
+        if !self.active || rows.len() < self.upto || !meter_carry_enabled() {
+            return;
+        }
+        debug_assert_eq!(
+            heap,
+            estimate_rows_heap(&rows[self.upto..]),
+            "adopted rows must carry their exact estimate"
+        );
+        self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(heap);
+        self.bytes = self.bytes.saturating_add(heap);
+    }
+
+    /// The tally of `rows` (the vector this meter observed) for the
+    /// operator boundary ([`hand_off`]): rows pushed after the last
+    /// observation are estimated now, without a budget check, so the
+    /// boundary checks exactly what it would have checked. `None` without a
+    /// budget, or when the meter lost track of the vector. The caller
+    /// returns `rows` unchanged.
+    pub(crate) fn tally(&mut self, rows: &Vec<Row>) -> Option<RowsTally> {
+        if !self.active || rows.len() < self.upto || !meter_carry_enabled() {
+            return None;
+        }
+        let fresh = estimate_rows_heap(&rows[self.upto..]);
+        self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(fresh);
+        Some(RowsTally {
+            ptr: rows.as_ptr() as usize,
+            len: rows.len(),
+            cap: rows.capacity(),
+            heap: self.rows_heap,
+        })
     }
 
     /// Account `bytes` of operator state.
@@ -1497,7 +1664,7 @@ pub fn estimate_row_bytes(row: &Row) -> usize {
 }
 
 /// [`estimate_row_bytes`] summed over `rows`, sizing each shared node once.
-fn estimate_rows_heap(rows: &[Row]) -> usize {
+pub(crate) fn estimate_rows_heap(rows: &[Row]) -> usize {
     let mut memo = SharedNodeHeaps::default();
     rows.iter()
         .map(|row| map_heap_in(&row.bindings, &mut memo))

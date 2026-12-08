@@ -341,6 +341,7 @@ fn run_stages<'a>(
                     prefilter
                         .as_ref()
                         .map(|filter| filter as &dyn ProjectedNodeFilter),
+                    None,
                 );
                 expanded.await?
             };

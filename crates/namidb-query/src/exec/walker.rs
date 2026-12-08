@@ -290,6 +290,9 @@ pub(crate) fn execute_inner_with_routing<'a>(
         // same collector to attribute stats per operator.
         let profile_start = crate::profile::collector_present().then(std::time::Instant::now);
         let mem_base = crate::exec::memory::frame_base();
+        // 3.7: nothing an earlier operator handed over can reach this
+        // boundary; only what this operator hands over as it returns.
+        crate::exec::memory::clear_handed();
         // 3.6 fpl: a memory stop names the operator it happened in.
         let result = execute_operator(plan, snapshot, params, outer, routing)
             .await
@@ -300,7 +303,10 @@ pub(crate) fn execute_inner_with_routing<'a>(
         // fast before fully materialising (see CrossProduct's pre-check and
         // the Expand accumulation loop).
         if let Ok(rows) = &result {
-            crate::exec::limits::check_row_cap(rows.len())?;
+            if let Err(e) = crate::exec::limits::check_row_cap(rows.len()) {
+                crate::exec::memory::clear_handed();
+                return Err(e);
+            }
             // Working-memory guard (#203): charge the finished output and
             // release the inputs it was built from. Growth meters inside the
             // big producers already failed fast if the operator outgrew the
@@ -310,11 +316,18 @@ pub(crate) fn execute_inner_with_routing<'a>(
                 // read (set where it folds them), not the groups it built.
                 let produced =
                     (!matches!(plan, LogicalPlan::Aggregate { .. })).then_some(rows.len());
-                crate::exec::memory::settle(base, rows, operator_output_kind(plan)).map_err(
-                    |e| crate::exec::memory::attribute(e, plan.operator_name(), produced),
-                )?;
+                // 3.7: an operator whose meter counted its rows as it built
+                // them handed that tally over; it replaces the estimate.
+                crate::exec::memory::settle_operator(
+                    base,
+                    rows,
+                    operator_output_kind(plan),
+                    plan as *const LogicalPlan as *const (),
+                )
+                .map_err(|e| crate::exec::memory::attribute(e, plan.operator_name(), produced))?;
             }
         }
+        crate::exec::memory::clear_handed();
         if let Some(start) = profile_start {
             if let Ok(rows) = &result {
                 crate::profile::record_op(plan, start.elapsed(), rows.len() as u64);
@@ -976,14 +989,22 @@ fn execute_operator<'a>(
                 }
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                let projected = if crate::exec::pipeline::row_pipeline_enabled() {
-                    project_rows_owned(rows, items, *discard_input_bindings, params)?
+                let (projected, tally) = if crate::exec::pipeline::row_pipeline_enabled() {
+                    project_rows_owned_tallied(rows, items, *discard_input_bindings, params)?
                 } else {
-                    project_rows(&rows, items, *discard_input_bindings, params)?
+                    (
+                        project_rows(&rows, items, *discard_input_bindings, params)?,
+                        None,
+                    )
                 };
                 if *distinct {
                     dedup_rows(projected)
                 } else {
+                    crate::exec::memory::hand_off(
+                        plan as *const LogicalPlan as *const (),
+                        &projected,
+                        tally,
+                    );
                     Ok(projected)
                 }
             }
@@ -1463,7 +1484,10 @@ fn execute_operator<'a>(
                     }
                 }
                 let length = resolve_length(length, params)?;
-                execute_expand_projected(
+                // 3.7: the expansion's meter hands its tally of the rows to
+                // this operator's boundary.
+                let mut tally = None;
+                let rows = execute_expand_projected_into(
                     rows,
                     source,
                     edge_type.as_deref(),
@@ -1490,8 +1514,16 @@ fn execute_operator<'a>(
                     false,
                     routing.target_projection(target_alias, path_binding.as_deref()),
                     None,
+                    None,
+                    Some(&mut tally),
                 )
-                .await
+                .await?;
+                crate::exec::memory::hand_off(
+                    plan as *const LogicalPlan as *const (),
+                    &rows,
+                    tally,
+                );
+                Ok(rows)
             }
 
             LogicalPlan::Aggregate {
@@ -1520,7 +1552,7 @@ fn execute_operator<'a>(
                         .await?
                 {
                     Ok(rows)
-                } else if let Some(rows) = try_fused_expand_aggregate(
+                } else if let Some((rows, tally)) = try_fused_expand_aggregate(
                     input,
                     group_by,
                     aggregations,
@@ -1531,6 +1563,12 @@ fn execute_operator<'a>(
                 )
                 .await?
                 {
+                    // 3.7: the fold's meter counted the groups' rows.
+                    crate::exec::memory::hand_off(
+                        plan as *const LogicalPlan as *const (),
+                        &rows,
+                        tally,
+                    );
                     Ok(rows)
                 } else if let Some(rows) = super::stream_pipe::try_streamed_aggregate(
                     input,
@@ -1552,7 +1590,21 @@ fn execute_operator<'a>(
                     // 3.6 fpl: the input was charged at its operator
                     // boundary, and this operator settles its own output.
                     if aggregations_stream(aggregations) || aggregations_fold(aggregations) {
-                        execute_aggregate_streaming(rows, group_by, aggregations, params, true)
+                        execute_aggregate_streaming_tallied(
+                            rows,
+                            group_by,
+                            aggregations,
+                            params,
+                            true,
+                        )
+                        .map(|(rows, tally)| {
+                            crate::exec::memory::hand_off(
+                                plan as *const LogicalPlan as *const (),
+                                &rows,
+                                tally,
+                            );
+                            rows
+                        })
                     } else {
                         execute_aggregate(rows, group_by, aggregations, params)
                     }
@@ -3186,6 +3238,7 @@ pub(crate) async fn execute_expand_projected_into(
     semi: Option<&SemiProbe<'_>>,
     mut sink: Option<&mut ExpandSink<'_>>,
     prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
+    tally_out: Option<&mut Option<crate::exec::memory::RowsTally>>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
     // The label set every id-only endpoint stub of this hop carries,
@@ -3274,6 +3327,7 @@ pub(crate) async fn execute_expand_projected_into(
             skip_target_materialize,
             projection,
             semi,
+            tally_out,
         )
         .await;
     }
@@ -4376,6 +4430,9 @@ pub(crate) async fn execute_expand_projected_into(
             }
         }
     }
+    if let Some(tally_out) = tally_out {
+        *tally_out = meter.tally(&out);
+    }
     Ok(out)
 }
 
@@ -4494,6 +4551,7 @@ async fn execute_expand_level_window(
     skip_target_materialize: bool,
     projection: Option<&BTreeSet<String>>,
     semi: Option<&SemiProbe<'_>>,
+    tally_out: Option<&mut Option<crate::exec::memory::RowsTally>>,
 ) -> Result<Vec<Row>, ExecError> {
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
@@ -4998,19 +5056,29 @@ async fn execute_expand_level_window(
         meter.release(frontier_bytes);
         meter.release(results_bytes);
 
+        // 3.7: the kept rows were estimated one by one as they were built
+        // (`results_bytes`); the meter adopts that count instead of walking
+        // them again. Padded rows are estimated as they are added.
+        let mut kept_bytes = results_bytes;
         for seed in seeds {
             if seed.matched_any {
                 out.extend(seed.results);
             } else if optional {
-                out.push(optional_null_row(
+                let padded = optional_null_row(
                     seed.row,
                     rel_alias,
                     target_alias,
                     back_reference,
                     path_binding,
-                ));
+                );
+                if meter.active() {
+                    kept_bytes =
+                        kept_bytes.saturating_add(crate::exec::memory::estimate_row_bytes(&padded));
+                }
+                out.push(padded);
             }
         }
+        meter.adopt(&out, kept_bytes);
         // Adaptive window: a window whose frontier ran wide hands a smaller
         // one to the next seeds.
         if peak_frontier > LEVEL_FRONTIER_SOFT_STEPS {
@@ -5018,6 +5086,9 @@ async fn execute_expand_level_window(
         }
     }
     meter.observe(&out)?;
+    if let Some(tally_out) = tally_out {
+        *tally_out = meter.tally(&out);
+    }
     Ok(out)
 }
 
@@ -16614,6 +16685,17 @@ pub(crate) fn project_rows_owned(
     discard_input_bindings: bool,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
+    project_rows_owned_tallied(rows, items, discard_input_bindings, params).map(|(rows, _)| rows)
+}
+
+/// [`project_rows_owned`] with its meter's tally of the rows, for the
+/// operator boundary (3.7).
+fn project_rows_owned_tallied(
+    rows: Vec<Row>,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    params: &Params,
+) -> Result<(Vec<Row>, Option<crate::exec::memory::RowsTally>), ExecError> {
     namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::OwnedProjection);
     let moves = if discard_input_bindings {
         plan_project_moves(items)
@@ -16630,9 +16712,25 @@ pub(crate) fn project_rows_owned(
     // each list twice.
     let mut freed = 0usize;
     let mut values: Vec<Option<RuntimeValue>> = Vec::with_capacity(items.len());
-    for row in rows {
+    // 3.7: the input rows of each stride are estimated together before it
+    // starts (one walk, each node they share sized once); the credit at
+    // every check is the same sum as estimating them one by one.
+    let batch_credit = meter.active() && crate::exec::memory::meter_carry_enabled();
+    let mut rows = rows.into_iter();
+    let mut index = 0usize;
+    loop {
+        if batch_credit && index.is_multiple_of(METER_STRIDE) {
+            let ahead = rows.as_slice();
+            freed = freed.saturating_add(crate::exec::memory::estimate_rows_heap(
+                &ahead[..ahead.len().min(METER_STRIDE)],
+            ));
+        }
+        let Some(row) = rows.next() else {
+            break;
+        };
+        index += 1;
         guard.tick()?;
-        if meter.active() {
+        if meter.active() && !batch_credit {
             freed = freed.saturating_add(crate::exec::memory::estimate_row_bytes(&row));
         }
         out.push(project_row_owned(
@@ -16648,7 +16746,8 @@ pub(crate) fn project_rows_owned(
         }
     }
     meter.observe_crediting(&out, &mut freed)?;
-    Ok(out)
+    let tally = meter.tally(&out);
+    Ok((out, tally))
 }
 
 /// One row of [`project_rows_owned`]: `moves` from [`plan_project_moves`]
@@ -17779,6 +17878,18 @@ fn execute_aggregate_streaming(
     params: &Params,
     release_input: bool,
 ) -> Result<Vec<Row>, ExecError> {
+    execute_aggregate_streaming_tallied(rows, group_by, aggregations, params, release_input)
+        .map(|(rows, _)| rows)
+}
+
+/// [`execute_aggregate_streaming`] with the fold's tally of its rows (3.7).
+fn execute_aggregate_streaming_tallied(
+    rows: Vec<Row>,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    params: &Params,
+    release_input: bool,
+) -> Result<(Vec<Row>, Option<crate::exec::memory::RowsTally>), ExecError> {
     let mut fold = StreamFold::new(group_by, aggregations, params);
     // 3.6 fpl: each folded row is dropped right away; stop charging it, so a
     // `collect()` is not held to input plus output at once. Only where the
@@ -17798,7 +17909,7 @@ fn execute_aggregate_streaming(
         crate::exec::memory::exchange(consumed, 0)?;
         crate::exec::plan_routes::record_aggregate_input_released();
     }
-    fold.finish()
+    fold.finish_tallied()
 }
 
 /// Whether every aggregation folds one row at a time (non-distinct `count`
@@ -17912,13 +18023,21 @@ impl<'a> StreamFold<'a> {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<Vec<Row>, ExecError> {
+    pub(crate) fn finish(self) -> Result<Vec<Row>, ExecError> {
+        self.finish_tallied().map(|(rows, _)| rows)
+    }
+
+    /// [`Self::finish`] with the meter's tally of the groups' rows, for the
+    /// operator boundary (3.7).
+    pub(crate) fn finish_tallied(
+        mut self,
+    ) -> Result<(Vec<Row>, Option<crate::exec::memory::RowsTally>), ExecError> {
         if self.groups.is_empty() && self.group_by.is_empty() {
             let mut row = Row::new();
             for (alias, agg) in self.aggregations {
                 row.set(alias.clone(), aggregate_over(&[], agg, self.params)?);
             }
-            return Ok(vec![row]);
+            return Ok((vec![row], None));
         }
         let mut out = Vec::with_capacity(self.groups.len());
         for (_, (key_vals, accs)) in std::mem::take(&mut self.groups) {
@@ -17939,7 +18058,8 @@ impl<'a> StreamFold<'a> {
             self.meter.release(state);
         }
         self.meter.observe(&out)?;
-        Ok(out)
+        let tally = self.meter.tally(&out);
+        Ok((out, tally))
     }
 }
 
@@ -18026,7 +18146,7 @@ async fn try_fused_expand_aggregate(
     params: &Params,
     outer: Option<&Row>,
     routing: &PlanRouting,
-) -> Result<Option<Vec<Row>>, ExecError> {
+) -> Result<Option<(Vec<Row>, Option<crate::exec::memory::RowsTally>)>, ExecError> {
     if !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::ExpandAggregateStream)
         || !aggregate_accounting_enabled()
         || !(aggregations_stream(aggregations) || aggregations_fold(aggregations))
@@ -18142,6 +18262,7 @@ async fn try_fused_expand_aggregate(
             prefilter
                 .as_ref()
                 .map(|filter| filter as &dyn namidb_storage::read::ProjectedNodeFilter),
+            None,
         )
         .await
     };
@@ -18158,7 +18279,7 @@ async fn try_fused_expand_aggregate(
     // `finish` accounts the groups once, as output (and the operator
     // boundary checks them against the row cap).
     crate::exec::memory::exchange(charged, 0)?;
-    fold.finish().map(Some)
+    fold.finish_tallied().map(Some)
 }
 
 /// `NAMIDB_FUSED_SCAN_VISIT=1`: a fused scan aggregate with no pushed
