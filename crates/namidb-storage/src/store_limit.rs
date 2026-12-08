@@ -122,6 +122,23 @@ pub fn foreground_lane_reads() -> u64 {
     FOREGROUND_LANE_READS.load(Ordering::Relaxed)
 }
 
+/// 3.7 o-replica: environment variable sizing the follower-only read lane
+/// ([`StoreLimits::with_follower_reads`]); `0`: a follower's reads wait for
+/// the shared read permits like any other request.
+pub const STORE_FOLLOWER_READS_ENV: &str = "NAMIDB_STORE_FOLLOWER_READS";
+
+/// Default follower-only read permits.
+pub const DEFAULT_STORE_FOLLOWER_READS: usize = 4;
+
+/// Follower reads served by the follower-only lane because every shared
+/// read permit was held.
+static FOLLOWER_LANE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// How many follower reads took a follower-only permit (3.7 o-replica).
+pub fn follower_lane_reads() -> u64 {
+    FOLLOWER_LANE_READS.load(Ordering::Relaxed)
+}
+
 /// Permits of both classes; `None` is unbounded.
 #[derive(Clone, Default)]
 pub struct StoreLimits {
@@ -135,6 +152,11 @@ pub struct StoreLimits {
     /// exhausted (see [`STORE_FOREGROUND_READS_ENV`]).
     foreground_reads: Option<Arc<Semaphore>>,
     foreground_read_limit: usize,
+    /// 3.7 o-replica: read permits only a read replica's follower (head
+    /// checks, applies, leases: [`crate::replica_liveness::as_probe`])
+    /// takes, once `reads` is exhausted.
+    follower_reads: Option<Arc<Semaphore>>,
+    follower_read_limit: usize,
 }
 
 impl fmt::Debug for StoreLimits {
@@ -144,6 +166,7 @@ impl fmt::Debug for StoreLimits {
             .field("writes", &self.write_limit)
             .field("small_put_bypass_bytes", &self.small_put_bypass_bytes)
             .field("foreground_reads", &self.foreground_read_limit)
+            .field("follower_reads", &self.follower_read_limit)
             .finish()
     }
 }
@@ -160,6 +183,8 @@ impl StoreLimits {
             small_put_bypass_bytes: 0,
             foreground_reads: None,
             foreground_read_limit: 0,
+            follower_reads: None,
+            follower_read_limit: 0,
         }
     }
 
@@ -173,6 +198,22 @@ impl StoreLimits {
         if self.reads.is_some() && permits > 0 {
             self.foreground_reads = Some(Arc::new(Semaphore::new(permits)));
             self.foreground_read_limit = permits;
+        }
+        self
+    }
+
+    /// 3.7 o-replica: `permits` more read permits that only a read replica's
+    /// follower takes, and only once the shared read permits are all held.
+    /// Under a read flood the statements' reads hold every shared permit
+    /// and queue for more; the follower's head check and the reads that
+    /// apply a new version then wait behind them, and the head goes
+    /// unconfirmed for as long as the queue is. `0`: none. No effect when
+    /// reads are unbounded. A primary never takes them (it runs no
+    /// follower).
+    pub fn with_follower_reads(mut self, permits: usize) -> Self {
+        if self.reads.is_some() && permits > 0 {
+            self.follower_reads = Some(Arc::new(Semaphore::new(permits)));
+            self.follower_read_limit = permits;
         }
         self
     }
@@ -204,16 +245,20 @@ impl StoreLimits {
                 .unwrap_or(DEFAULT_STORE_SMALL_PUT_BYPASS_BYTES);
             let foreground = env_limit(STORE_FOREGROUND_READS_ENV)
                 .unwrap_or_else(|| default_foreground_reads(reads));
+            let follower =
+                env_limit(STORE_FOLLOWER_READS_ENV).unwrap_or(DEFAULT_STORE_FOLLOWER_READS);
             tracing::info!(
                 store_max_inflight_reads = reads,
                 store_max_inflight_writes = writes,
                 store_small_put_bypass_bytes = small_puts,
                 store_foreground_reads = foreground,
+                store_follower_reads = follower,
                 "object-store request limits"
             );
             StoreLimits::new(reads, writes)
                 .with_small_put_bypass(small_puts)
                 .with_foreground_reads(foreground)
+                .with_follower_reads(follower)
         })
     }
 
@@ -269,6 +314,20 @@ impl StoreLimits {
                 return Ok(Some(ClassPermit::new(class, permit)));
             }
         }
+        // 3.7 o-replica: a read replica's follower whose shared permits are
+        // all held takes one of its own instead of queueing behind the
+        // statements (it holds at most a few at once: one refresh per
+        // namespace at a time).
+        let follower = match (class, &self.follower_reads) {
+            (StoreClass::Read, Some(lane)) if crate::replica_liveness::is_probe() => Some(lane),
+            _ => None,
+        };
+        if let Some(lane) = follower {
+            if let Ok(permit) = lane.clone().try_acquire_owned() {
+                FOLLOWER_LANE_READS.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(ClassPermit::new(class, permit)));
+            }
+        }
         let started = Instant::now();
         STATS.waits[class.index()].fetch_add(1, Ordering::Relaxed);
         let record_wait = || {
@@ -279,6 +338,23 @@ impl StoreLimits {
         };
         let acquire = semaphore.clone().acquire_owned();
         tokio::pin!(acquire);
+        if let Some(lane) = follower {
+            // Whichever frees a permit first: a shared one or the lane's.
+            tokio::select! {
+                biased;
+                permit = &mut acquire => {
+                    record_wait();
+                    let permit = permit.expect("store limit semaphore is never closed");
+                    return Ok(Some(ClassPermit::new(class, permit)));
+                }
+                permit = lane.clone().acquire_owned() => {
+                    record_wait();
+                    FOLLOWER_LANE_READS.fetch_add(1, Ordering::Relaxed);
+                    let permit = permit.expect("store limit semaphore is never closed");
+                    return Ok(Some(ClassPermit::new(class, permit)));
+                }
+            }
+        }
         if !cancel::guarded() {
             let permit = acquire
                 .await
@@ -1041,6 +1117,70 @@ mod tests {
         assert!(StoreLimits::new(0, 1)
             .with_foreground_reads(8)
             .foreground_reads
+            .is_none());
+    }
+
+    /// 3.7 o-replica: statement reads holding every shared read permit (and
+    /// queueing for more) do not hold up a read replica's follower, which
+    /// takes a follower-only permit; a statement never takes it, and
+    /// without the lane the follower waits behind them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn follower_reads_skip_shared_permits_held_by_statement_reads() {
+        let slow = SlowPeakStore::new(Duration::ZERO, Duration::from_millis(900));
+        let location = seeded(&slow).await;
+        for (lane, follower_waits) in [(1, false), (0, true)] {
+            let limits = StoreLimits::new(2, 1).with_follower_reads(lane);
+            let store: Arc<dyn ObjectStore> = Arc::new(LimitedStore::new(slow.clone(), limits));
+            let statement = |store: Arc<dyn ObjectStore>, location: Path| {
+                tokio::spawn(async move {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    cancel::with_deadline(Some(deadline), async {
+                        store.get(&location).await.unwrap().bytes().await
+                    })
+                    .await
+                })
+            };
+            let running: Vec<_> = (0..2)
+                .map(|_| statement(store.clone(), location.clone()))
+                .collect();
+            while slow.inflight.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // A third statement read queues for a shared permit; it never
+            // takes the follower lane.
+            let queued = statement(store.clone(), location.clone());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let lane_before = follower_lane_reads();
+            let started = Instant::now();
+            let read = crate::replica_liveness::as_probe(async {
+                store.get_range(&location, 0..16).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(read.len(), 16);
+            // The read itself takes 900 ms; a wait for a shared permit as
+            // long again.
+            let waited = started.elapsed() >= Duration::from_millis(1500);
+            assert_eq!(
+                waited,
+                follower_waits,
+                "lane {lane}: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(follower_lane_reads() > lane_before, !follower_waits);
+            for read in running {
+                read.await.unwrap().unwrap();
+            }
+            queued.await.unwrap().unwrap();
+        }
+        let peak = slow.peak.load(Ordering::SeqCst);
+        assert!(
+            peak <= 3,
+            "two shared permits and one follower permit: peak {peak}"
+        );
+        assert!(StoreLimits::new(0, 1)
+            .with_follower_reads(4)
+            .follower_reads
             .is_none());
     }
 

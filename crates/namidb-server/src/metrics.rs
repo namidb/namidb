@@ -4587,6 +4587,19 @@ fn render_c_cold(out: &mut String) {
         "namidb_store_foreground_lane_reads_total {}",
         namidb_storage::store_limit::foreground_lane_reads()
     );
+    // 3.7 o-replica
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_follower_lane_reads_total Read replica follower reads (head checks, \
+         version applies, leases) that took a follower-only object-store permit because every \
+         shared read permit was held."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_follower_lane_reads_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_store_follower_lane_reads_total {}",
+        namidb_storage::store_limit::follower_lane_reads()
+    );
     let sidecars = namidb_storage::read::warm_sidecars::stats();
     let _ = writeln!(
         out,

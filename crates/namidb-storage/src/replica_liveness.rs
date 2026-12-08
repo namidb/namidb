@@ -72,7 +72,7 @@ pub async fn as_probe<F: Future>(fut: F) -> F::Output {
     PROBE.scope((), fut).await
 }
 
-fn is_probe() -> bool {
+pub(crate) fn is_probe() -> bool {
     PROBE.try_with(|_| ()).is_ok()
 }
 
