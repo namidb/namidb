@@ -5771,23 +5771,25 @@ async fn bidirectional_search(
     edge_read_mode: EdgeReadMode,
     dead: &std::collections::HashSet<NodeId>,
 ) -> Result<Option<(Vec<NodeId>, Vec<EdgeView>)>, ExecError> {
-    use std::collections::HashMap;
+    use crate::exec::id_hash::{id_map, IdMap};
     struct Side {
         depth: u32,
         frontier: Vec<NodeId>,
-        visited: HashMap<NodeId, u32>,
-        parents: HashMap<NodeId, (NodeId, EdgeView)>,
+        visited: IdMap<u32>,
+        parents: IdMap<(NodeId, EdgeView)>,
         /// Partner reads per expanded node on this side's last level: the
         /// estimate of what expanding the next level costs.
         edges_per_node: f64,
     }
     impl Side {
         fn new(start: NodeId) -> Self {
+            let mut visited = id_map(1);
+            visited.insert(start, 0);
             Side {
                 depth: 0,
                 frontier: vec![start],
-                visited: HashMap::from([(start, 0)]),
-                parents: HashMap::new(),
+                visited,
+                parents: id_map(0),
                 edges_per_node: 1.0,
             }
         }
@@ -5821,10 +5823,15 @@ async fn bidirectional_search(
             edges_read += neighbours.len();
             for edge in neighbours {
                 let partner = partner_id(&edge, dir, node);
-                if side.visited.contains_key(&partner) || dead.contains(&partner) {
+                if dead.contains(&partner) {
                     continue;
                 }
-                side.visited.insert(partner, new_depth);
+                match side.visited.entry(partner) {
+                    std::collections::hash_map::Entry::Occupied(_) => continue,
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(new_depth);
+                    }
+                }
                 side.parents.insert(partner, (node, edge));
                 if let Some(&other_depth) = other.visited.get(&partner) {
                     let total = new_depth + other_depth;

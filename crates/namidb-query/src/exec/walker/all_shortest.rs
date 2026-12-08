@@ -32,7 +32,7 @@
 //! `NAMIDB_ALL_SHORTEST_BIDIRECTIONAL=0` keeps the path-state search.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -40,6 +40,7 @@ use namidb_core::id::NodeId;
 use namidb_storage::{EdgeView, Snapshot};
 
 use super::{flip_direction, partner_id, read_level_neighbours, EdgeReadMode, ExecError};
+use crate::exec::id_hash::{id_map, id_set, IdMap, IdSet};
 use crate::exec::value::{RelValue, RuntimeValue};
 use crate::parser::RelationshipDirection;
 
@@ -86,23 +87,25 @@ const EDGE_BYTES: usize = 160;
 struct Side {
     depth: u32,
     frontier: Vec<NodeId>,
-    dist: HashMap<NodeId, u32>,
+    dist: IdMap<u32>,
     /// The nodes of each level, in the order they were reached.
     levels: Vec<Vec<NodeId>>,
     /// Adjacency read per expanded node (kept on the source side only).
-    lists: HashMap<NodeId, Vec<EdgeView>>,
+    lists: IdMap<Vec<EdgeView>>,
     kept_edges: usize,
     edges_per_node: f64,
 }
 
 impl Side {
     fn new(start: NodeId) -> Self {
+        let mut dist = id_map(1);
+        dist.insert(start, 0);
         Side {
             depth: 0,
             frontier: vec![start],
-            dist: HashMap::from([(start, 0)]),
+            dist,
             levels: vec![vec![start]],
-            lists: HashMap::new(),
+            lists: id_map(0),
             kept_edges: 0,
             edges_per_node: 1.0,
         }
@@ -223,17 +226,17 @@ pub(super) async fn all_shortest_paths(
 
     // The shortest-path graph: per node, its relationships onto the next
     // node of some shortest path, in read order.
-    let mut dag: HashMap<NodeId, Vec<(EdgeView, NodeId)>> = HashMap::new();
+    let mut dag: IdMap<Vec<(EdgeView, NodeId)>> = id_map(0);
     // Source side: a node at depth i < f leads on when one of its
     // relationships reaches a node of depth i + 1 that does; at depth f the
     // nodes that lead on are those the target side holds at depth b.
-    let mut leads: HashSet<NodeId> = fwd.levels[f as usize]
+    let mut leads: IdSet = fwd.levels[f as usize]
         .iter()
         .copied()
         .filter(|node| bwd.dist.get(node) == Some(&b))
         .collect();
     for depth in (0..f).rev() {
-        let mut level_leads = HashSet::new();
+        let mut level_leads = id_set(0);
         for node in &fwd.levels[depth as usize] {
             let Some(list) = fwd.lists.get(node) else {
                 continue;
@@ -267,7 +270,7 @@ pub(super) async fn all_shortest_paths(
         let lists =
             read_level_neighbours(snapshot, edge_types, direction, &layer, edge_read_mode).await?;
         let mut next_layer = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = id_set(0);
         for (node, list) in layer.iter().copied().zip(lists) {
             let next: Vec<(EdgeView, NodeId)> = list
                 .into_iter()
