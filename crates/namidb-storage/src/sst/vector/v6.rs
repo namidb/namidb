@@ -2553,6 +2553,142 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn resident_rows_answer_coded_searches_without_reading_pages() {
+        let dim = 48_usize;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+        };
+        let rows = 3_000_u64;
+        for (metric, sst, budget) in [
+            (VectorMetric::Cosine, 21_u128, None),
+            (VectorMetric::Dot, 22, None),
+            (VectorMetric::Euclidean, 23, None),
+            // `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES=0`: pages, as before.
+            (VectorMetric::Cosine, 24, Some(0)),
+        ] {
+            codes::EXACT_ROW_BUDGET_FOR_TESTS.with(|cell| cell.set(budget));
+            let mut descriptor = descriptor(metric);
+            descriptor.dim = dim as u32;
+            let context = VectorV6BuildContext {
+                sst_id: Uuid::from_u128(0x7e57_0000_0000 + sst),
+                event_ranges: vec![SearchEventRange::new(1, rows + 1)],
+                complete_filter_properties: vec!["ley".into()],
+            };
+            let mutations = (1..=rows)
+                .map(|value| VectorV6Mutation {
+                    node_id: node(value),
+                    lsn: value,
+                    before: None,
+                    after: Some(VectorV6Payload {
+                        // Every tenth row is a near-duplicate of the one
+                        // before it, so scores tie and near-tie.
+                        vector: (0..dim)
+                            .map(|_| if value % 10 == 0 { 0.25 } else { next() })
+                            .collect(),
+                        filters: BTreeMap::from([(
+                            "ley".into(),
+                            SearchFilterValue::String(format!("ley-{}", value % 5)),
+                        )]),
+                    }),
+                })
+                .collect();
+            let artifact = build_delta_v6(
+                &state(),
+                &descriptor,
+                context,
+                mutations,
+                VectorV6BuildOptions {
+                    rows_per_page: 64,
+                    compression_level: 1,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let source = Arc::new(MemorySource {
+                body: artifact.body.clone(),
+                ranges: Mutex::new(Vec::new()),
+            });
+            let reader = VectorV6Reader::open(
+                source.clone(),
+                artifact.body.len() as u64,
+                &state(),
+                &artifact.output.segment,
+                &descriptor,
+            )
+            .await
+            .unwrap();
+            let groups = [(
+                "ley".to_owned(),
+                vec![SearchFilterValue::String("ley-2".into())],
+            )];
+            let warm_query = vec![0.5; dim];
+            let warm = reader
+                .search_coded(&warm_query, 10, &[])
+                .await
+                .unwrap()
+                .expect("codes fit the default budget");
+            let exact = reader.search_exact(&warm_query, 10, &[]).await.unwrap();
+            assert_eq!(warm.hits, exact.hits, "{metric:?}: building pass");
+            let served_before = codes::exact_rows_served();
+            for round in 0..12 {
+                let query: Vec<f32> = if round == 0 {
+                    vec![0.25; dim]
+                } else {
+                    (0..dim).map(|_| next()).collect()
+                };
+                let filter: &[(String, Vec<SearchFilterValue>)] =
+                    if round % 3 == 2 { &groups } else { &[] };
+                for k in [1, 10, 100, 4_000] {
+                    let exact = reader.search_exact(&query, k, filter).await.unwrap();
+                    source.ranges.lock().unwrap().clear();
+                    let coded = reader
+                        .search_coded(&query, k, filter)
+                        .await
+                        .unwrap()
+                        .expect("codes fit the default budget");
+                    let page_reads = source
+                        .ranges
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|range| {
+                            reader
+                                .footer
+                                .pages
+                                .iter()
+                                .any(|page| page.wire.range().ok().as_ref() == Some(*range))
+                        })
+                        .count();
+                    assert_eq!(coded.hits, exact.hits, "{metric:?} k={k} round={round}");
+                    assert_eq!(coded.eligible_rows_seen, exact.eligible_rows_seen);
+                    assert_eq!(coded.applied_filter_groups, exact.applied_filter_groups);
+                    assert_eq!(coded.scanned_pages, exact.scanned_pages);
+                    if budget == Some(0) {
+                        if k <= 100 && filter.is_empty() {
+                            assert!(page_reads > 0, "{metric:?} k={k}: no row is resident");
+                        }
+                    } else {
+                        assert_eq!(page_reads, 0, "{metric:?} k={k}: resident rows read pages");
+                    }
+                }
+            }
+            let served = codes::exact_rows_served() - served_before;
+            if budget.is_none() {
+                assert!(
+                    served >= 48,
+                    "{metric:?}: {served} searches from resident rows"
+                );
+                assert!(codes::resident_exact_row_bytes() >= rows as usize * dim * 4);
+            }
+        }
+        codes::EXACT_ROW_BUDGET_FOR_TESTS.with(|cell| cell.set(None));
+    }
+
     #[test]
     fn noops_use_proven_empty_and_invalid_payloads_fail_closed() {
         let same = payload([1.0, 0.0, 0.0], true, "laboral");

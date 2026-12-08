@@ -1525,6 +1525,22 @@ format 2). See **Upgrade and rollback**.
   scores are bit-identical. With the decoded-block cache, on the corpus
   above, searches use about 0.93 instead of 1.2 ms of CPU each at 16
   connections and about 2,200 instead of 1,300 complete per second there.
+- **Vector search over a fresh delta re-scores from resident rows.** A
+  vector index's newest rows sit in unclustered delta segments until they
+  are folded into its clustered base (at 32Ki rows, or after a minute
+  without writes). A query bounds each delta row from a resident int8 code
+  and re-scores exactly only the rows that can reach the top-k, but it read
+  them from their 256-row pages, and the few hundred such rows of a typical
+  query fall on nearly every page: every query decompressed and decoded
+  about the whole delta. A delta whose decoded rows fit a new process-wide
+  budget (`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, default 128 MiB, outside
+  `NAMIDB_CACHE_MAX_BYTES` like the codes' 64 MiB, emptied with them under
+  memory pressure; rows in use are never evicted to admit others) now keeps
+  them next to its codes, built by the first query's exact scan, and its
+  candidates are re-scored from them with the same score and tie order,
+  reading no page. Hits and scores are unchanged. On 20,000 freshly loaded
+  768-dimension rows (3 CPUs), a `k = 10` search went from 120 ms to 2.6 ms;
+  `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES=0` re-scores from the pages again.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -1935,6 +1951,7 @@ under **Known differences**.
   | `NAMIDB_INDEX_PAGE_CACHE` | on, a sixteenth of the range-page tier, inside it | Decoded index pages answer point probes; `0` reads every probe through the range reads. |
   | `NAMIDB_INDEX_VALUE_PAGES` | on | Short index postings are read and warmed by the 4 KiB value page; `0` reads and warms each posting as its own block. |
   | `NAMIDB_TEXT_BLOCK_CACHE` | on, an eighth of the range-page tier, inside it | Full-text searches reuse decoded posting and dictionary blocks; `0` decodes every block on every read. |
+  | `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES` | 128 MiB, in addition to `NAMIDB_CACHE_MAX_BYTES` | Decoded rows of vector delta segments kept next to their codes, so a search re-scores its candidates without reading pages; `0` reads the pages. |
   | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
   | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
   | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |

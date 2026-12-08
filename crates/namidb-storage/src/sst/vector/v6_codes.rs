@@ -14,6 +14,14 @@
 //! scores in f32 only the pages holding rows whose upper bound reaches the
 //! `k`-th best lower bound. The hits are the same rows, with the same exact
 //! scores and tie order, as the full exact scan.
+//!
+//! A page holds 256 rows, so the few hundred rows whose bound still reaches
+//! the top-`k` of a fresh delta fall on nearly every page: re-scoring them
+//! from pages decompressed and decoded about the whole segment per query.
+//! A segment small enough for a second budget
+//! (`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`) also keeps its decoded f32 rows
+//! resident next to the codes, and its candidates are re-scored from them
+//! with the same exact score and in the same order, reading no page.
 
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -46,6 +54,30 @@ struct SegmentCodes {
     dim: u32,
     rows: Vec<CodedRow>,
     bytes: usize,
+    /// The decoded rows, in `rows` order, when the exact-row budget admitted
+    /// them; [`Self::exact_bytes`] is their resident size.
+    exact: Option<ExactRows>,
+    exact_bytes: usize,
+}
+
+/// Every row of a segment as its pages decode it, index-aligned with
+/// [`SegmentCodes::rows`]: what a page read would hand the exact scorer.
+#[derive(Debug, Default)]
+struct ExactRows {
+    node_ids: Vec<[u8; 16]>,
+    lsns: Vec<u64>,
+    payload_fingerprints: Vec<u64>,
+    /// `rows * dim` values, row after row.
+    vectors: Vec<f32>,
+}
+
+impl ExactRows {
+    fn push(&mut self, row: &VectorPageRow) {
+        self.node_ids.push(row.node_id);
+        self.lsns.push(row.lsn);
+        self.payload_fingerprints.push(row.payload_fingerprint);
+        self.vectors.extend_from_slice(&row.vector);
+    }
 }
 
 /// Default process-wide budget for resident VG6 codes: about a quarter of the
@@ -63,6 +95,38 @@ fn code_cache_bytes() -> usize {
     })
 }
 
+/// Default process-wide budget for the decoded f32 rows kept next to the
+/// codes: a whole unclustered tail below the base-rebuild threshold
+/// (32Ki rows) at 1024 dimensions. Shared-cache reclamation under memory
+/// pressure empties it with the codes; `0` keeps no rows (the 3.7 page
+/// re-score).
+const DEFAULT_EXACT_ROW_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+fn exact_row_cache_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = EXACT_ROW_BUDGET_FOR_TESTS.with(std::cell::Cell::get) {
+        return bytes;
+    }
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(DEFAULT_EXACT_ROW_CACHE_BYTES)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXACT_ROW_BUDGET_FOR_TESTS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Resident bytes of one row's decoded copy at `dim` dimensions.
+fn exact_row_bytes(dim: usize) -> usize {
+    16 + 8 + 8 + dim.saturating_mul(std::mem::size_of::<f32>())
+}
+
 /// Codes not used for this long are dropped first: a delta merged away by
 /// compaction is never asked for again.
 const CODE_IDLE: Duration = Duration::from_secs(120);
@@ -71,6 +135,8 @@ const CODE_IDLE: Duration = Duration::from_secs(120);
 struct CodeCache {
     entries: HashMap<Uuid, (Arc<SegmentCodes>, Instant)>,
     bytes: usize,
+    /// Of the entries' [`SegmentCodes::exact_bytes`].
+    exact_bytes: usize,
 }
 
 impl CodeCache {
@@ -87,33 +153,56 @@ impl CodeCache {
     /// query would rebuild codes and none would use them).
     fn admits(&mut self, bytes: usize, budget: usize) -> bool {
         if self.bytes.saturating_add(bytes) > budget {
-            let now = Instant::now();
-            let idle: Vec<Uuid> = self
-                .entries
-                .iter()
-                .filter(|(_, (_, used))| now.duration_since(*used) >= CODE_IDLE)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in idle {
-                if let Some((evicted, _)) = self.entries.remove(&id) {
-                    self.bytes -= evicted.bytes;
-                }
-            }
+            self.evict_idle();
         }
         self.bytes.saturating_add(bytes) <= budget
     }
 
-    fn insert(&mut self, id: Uuid, codes: Arc<SegmentCodes>, budget: usize) {
+    fn evict_idle(&mut self) {
+        let now = Instant::now();
+        let idle: Vec<Uuid> = self
+            .entries
+            .iter()
+            .filter(|(_, (_, used))| now.duration_since(*used) >= CODE_IDLE)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in idle {
+            if let Some((evicted, _)) = self.entries.remove(&id) {
+                self.bytes -= evicted.bytes;
+                self.exact_bytes -= evicted.exact_bytes;
+            }
+        }
+    }
+
+    /// Whether `bytes` more decoded rows fit `budget`, on the same terms as
+    /// [`Self::admits`]: idle entries go first, live ones are never evicted.
+    fn admits_exact(&mut self, bytes: usize, budget: usize) -> bool {
+        if budget == 0 {
+            return false;
+        }
+        if self.exact_bytes.saturating_add(bytes) > budget {
+            self.evict_idle();
+        }
+        self.exact_bytes.saturating_add(bytes) <= budget
+    }
+
+    /// Install `codes`; its decoded rows only when they fit `exact_budget`
+    /// too (the codes alone are kept otherwise).
+    fn insert(&mut self, id: Uuid, mut codes: SegmentCodes, budget: usize, exact_budget: usize) {
+        if let Some((old, _)) = self.entries.remove(&id) {
+            self.bytes -= old.bytes;
+            self.exact_bytes -= old.exact_bytes;
+        }
         if !self.admits(codes.bytes, budget) {
             return;
         }
-        if let Some((old, _)) = self
-            .entries
-            .insert(id, (Arc::clone(&codes), Instant::now()))
-        {
-            self.bytes -= old.bytes;
+        if codes.exact.is_some() && !self.admits_exact(codes.exact_bytes, exact_budget) {
+            codes.exact = None;
+            codes.exact_bytes = 0;
         }
         self.bytes += codes.bytes;
+        self.exact_bytes += codes.exact_bytes;
+        self.entries.insert(id, (Arc::new(codes), Instant::now()));
     }
 }
 
@@ -134,6 +223,7 @@ pub(crate) fn clear_resident_codes() {
     if let Ok(mut cache) = cache().lock() {
         cache.entries.clear();
         cache.bytes = 0;
+        cache.exact_bytes = 0;
     }
 }
 
@@ -211,6 +301,45 @@ impl VectorV6Reader {
         }
         retain_possible_top_k(&mut bounded, k);
         always.extend(bounded.into_iter().map(|(_, _, index)| index));
+        let higher_is_better = self.footer.metric != VectorMetric::Euclidean;
+
+        if let Some(exact) = codes.exact.as_ref() {
+            // The decoded rows are resident: re-score the candidates from
+            // them in row order, which is the page path's order (pages
+            // ascending, rows within a page ascending), with the same score.
+            always.sort_unstable();
+            let dim = self.footer.dim as usize;
+            let mut heap = BinaryHeap::with_capacity(k.saturating_add(1));
+            for index in always {
+                crate::cancel::check()?;
+                let vector = exact
+                    .vectors
+                    .get(index * dim..(index + 1) * dim)
+                    .ok_or_else(|| {
+                        crate::error::Error::invariant("vector v6 resident row out of range")
+                    })?;
+                push_hit(
+                    &mut heap,
+                    k,
+                    higher_is_better,
+                    VectorV6Hit {
+                        node_id: exact.node_ids[index],
+                        lsn: exact.lsns[index],
+                        payload_fingerprint: exact.payload_fingerprints[index],
+                        score: metric_score(self.footer.metric, vector, query),
+                    },
+                );
+            }
+            record_exact_rows_served();
+            return Ok(Some(finish_ranked(
+                heap,
+                higher_is_better,
+                applied_filter_groups,
+                self.footer.pages.len(),
+                eligible_rows_seen,
+                0,
+            )));
+        }
 
         // Rescore the candidates exactly, one read per page that holds any.
         let mut by_page: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
@@ -224,7 +353,6 @@ impl VectorV6Reader {
             .map(|page| self.footer.pages[*page as usize].wire.range())
             .collect::<Result<Vec<_>>>()?;
         let wires = self.source.read_ranges(&ranges).await?;
-        let higher_is_better = self.footer.metric != VectorMetric::Euclidean;
         let mut heap = BinaryHeap::with_capacity(k.saturating_add(1));
         let mut peak_live_bytes = 0_usize;
         for (page, compressed) in pages.iter().zip(wires) {
@@ -272,6 +400,17 @@ impl VectorV6Reader {
         let mut peak_live_bytes = 0_usize;
         let mut rows = Vec::new();
         let mut bytes = 0_usize;
+        // The decoded rows are kept too when the exact-row budget can hold
+        // the whole segment (checked before copying any of them).
+        let exact_estimate = usize::try_from(self.footer.binding.segment.live_payload_count)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(exact_row_bytes(self.footer.dim as usize));
+        let exact_budget = exact_row_cache_bytes();
+        let mut exact = (exact_budget > 0
+            && cache()
+                .lock()
+                .is_ok_and(|mut cache| cache.admits_exact(exact_estimate, exact_budget)))
+        .then(ExactRows::default);
         for (page_index, page) in self.footer.pages.iter().enumerate() {
             crate::cancel::check()?;
             let compressed = self.source.read_range(page.wire.range()?).await?;
@@ -286,6 +425,9 @@ impl VectorV6Reader {
                     page: page_index as u32,
                     code,
                 });
+                if let Some(exact) = exact.as_mut() {
+                    exact.push(&row);
+                }
                 if allowed
                     .as_ref()
                     .is_some_and(|mask| !mask.contains(row.ordinal))
@@ -303,17 +445,23 @@ impl VectorV6Reader {
                 );
             }
         }
-        let codes = Arc::new(SegmentCodes {
+        let exact_bytes = exact.as_ref().map_or(0, |exact| {
+            exact.node_ids.len() * (16 + 8 + 8) + exact.vectors.len() * std::mem::size_of::<f32>()
+        });
+        let codes = SegmentCodes {
             metric: self.footer.metric,
             dim: self.footer.dim,
             rows,
             bytes,
-        });
+            exact,
+            exact_bytes,
+        };
         if let Ok(mut cache) = cache().lock() {
             cache.insert(
                 self.footer.binding.segment.sst_id,
                 codes,
                 code_cache_bytes(),
+                exact_budget,
             );
         }
         Ok(finish_ranked(
@@ -335,18 +483,46 @@ fn push_ranked(
     row: &VectorPageRow,
     query: &[f32],
 ) {
-    heap.push(RankedHit {
-        hit: VectorV6Hit {
+    push_hit(
+        heap,
+        k,
+        higher_is_better,
+        VectorV6Hit {
             node_id: row.node_id,
             lsn: row.lsn,
             payload_fingerprint: row.payload_fingerprint,
             score: metric_score(metric, &row.vector, query),
         },
+    );
+}
+
+fn push_hit(heap: &mut BinaryHeap<RankedHit>, k: usize, higher_is_better: bool, hit: VectorV6Hit) {
+    heap.push(RankedHit {
+        hit,
         higher_is_better,
     });
     if heap.len() > k {
         heap.pop();
     }
+}
+
+/// Coded searches answered from resident decoded rows (no page read).
+static EXACT_ROWS_SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_exact_rows_served() {
+    EXACT_ROWS_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Coded VG6 searches answered from resident decoded rows since start.
+#[cfg(test)]
+pub(crate) fn exact_rows_served() -> u64 {
+    EXACT_ROWS_SERVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Bytes of decoded VG6 rows held resident next to their codes.
+#[cfg(test)]
+pub(crate) fn resident_exact_row_bytes() -> usize {
+    cache().lock().map_or(0, |cache| cache.exact_bytes)
 }
 
 fn finish_ranked(
@@ -376,31 +552,63 @@ fn finish_ranked(
 mod tests {
     use super::*;
 
-    fn codes(bytes: usize) -> Arc<SegmentCodes> {
-        Arc::new(SegmentCodes {
+    fn codes(bytes: usize) -> SegmentCodes {
+        SegmentCodes {
             metric: VectorMetric::Cosine,
             dim: 4,
             rows: Vec::new(),
             bytes,
-        })
+            exact: None,
+            exact_bytes: 0,
+        }
+    }
+
+    fn codes_with_rows(bytes: usize, exact_bytes: usize) -> SegmentCodes {
+        SegmentCodes {
+            exact: Some(ExactRows::default()),
+            exact_bytes,
+            ..codes(bytes)
+        }
+    }
+
+    #[test]
+    fn decoded_rows_stay_only_within_their_own_budget() {
+        let mut cache = CodeCache::default();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        cache.insert(a, codes_with_rows(10, 60), 100, 100);
+        // B's codes fit, its rows do not next to a live A: codes only.
+        cache.insert(b, codes_with_rows(10, 60), 100, 100);
+        assert!(cache.get(&a).unwrap().exact.is_some());
+        let b_codes = cache.get(&b).unwrap();
+        assert!(b_codes.exact.is_none());
+        assert_eq!(b_codes.exact_bytes, 0);
+        assert_eq!((cache.bytes, cache.exact_bytes), (20, 60));
+        // A zero budget keeps no rows at all.
+        let c = Uuid::new_v4();
+        cache.insert(c, codes_with_rows(10, 1), 100, 0);
+        assert!(cache.get(&c).unwrap().exact.is_none());
+        // Idle entries release both budgets.
+        cache.entries.get_mut(&a).unwrap().1 = Instant::now() - CODE_IDLE;
+        cache.evict_idle();
+        assert_eq!((cache.bytes, cache.exact_bytes), (20, 0));
     }
 
     #[test]
     fn live_codes_are_never_evicted_to_admit_others() {
         let mut cache = CodeCache::default();
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        cache.insert(a, codes(60), 100);
+        cache.insert(a, codes(60), 100, 0);
         // B does not fit next to a live A: it is refused, A stays.
-        cache.insert(b, codes(60), 100);
+        cache.insert(b, codes(60), 100, 0);
         assert!(cache.get(&a).is_some());
         assert!(cache.get(&b).is_none());
-        cache.insert(c, codes(40), 100);
+        cache.insert(c, codes(40), 100, 0);
         assert!(cache.get(&c).is_some());
         assert_eq!(cache.bytes, 100);
 
         // Once A goes idle it makes room.
         cache.entries.get_mut(&a).unwrap().1 = Instant::now() - CODE_IDLE;
-        cache.insert(b, codes(60), 100);
+        cache.insert(b, codes(60), 100, 0);
         assert!(cache.get(&a).is_none());
         assert!(cache.get(&b).is_some());
         assert_eq!(cache.bytes, 100);
