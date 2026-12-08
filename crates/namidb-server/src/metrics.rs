@@ -4826,7 +4826,7 @@ fn render_c_write(out: &mut String) {
     let (seeded, declined) = namidb_storage::unique_point_seed_any_type_stats();
     let (claim_waits, claim_wait_timeouts) = crate::claim_wait::stats();
     let (tracking_maps, large_label_seeds) = namidb_storage::unique_staged_tracking_stats();
-    let counters: [(&str, &str, u64); 19] = [
+    let counters: [(&str, &str, u64); 20] = [
         (
             "namidb_concurrent_write_attempts_total",
             "Write statement attempts executed against a fork.",
@@ -4891,6 +4891,11 @@ fn render_c_write(out: &mut String) {
             "namidb_unique_deferred_resets_total",
             "Memory-pressure resets of a unique index that waited for a unique check in flight.",
             namidb_storage::unique_deferred_resets(),
+        ),
+        (
+            "namidb_unique_complete_maps_kept_total",
+            "Complete unique maps a memory-pressure pass kept instead of dropping.",
+            namidb_storage::unique_complete_maps_kept(),
         ),
         (
             "namidb_unique_tracking_maps_total",

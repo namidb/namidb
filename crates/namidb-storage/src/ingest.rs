@@ -1726,7 +1726,8 @@ impl WriterSession {
                     if let Some(key) =
                         crate::unique_index::encode_node_key(&names, &view.properties)
                     {
-                        uncharged = uncharged.saturating_add(unique_key_footprint(&key));
+                        uncharged = uncharged
+                            .saturating_add(crate::unique_index::unique_key_footprint(&key));
                         keys.push((view.id, key));
                         if uncharged >= POPULATION_CHARGE_STEP {
                             charge.grow(std::mem::take(&mut uncharged))?;
@@ -5721,24 +5722,6 @@ fn upsert_property_flags(
     Ok(())
 }
 
-/// 3.7 o-uniq: bytes a populated unique map keeps per node for `key`: the
-/// key's parts (and their heap strings), the node id twice (holder and
-/// reverse entry) and the two hash-table slots.
-fn unique_key_footprint(key: &crate::unique_index::UniqueKey) -> usize {
-    let heap: usize = key
-        .iter()
-        .map(|part| match part {
-            crate::unique_index::UniqueKeyPart::Str(s) => s.len(),
-            crate::unique_index::UniqueKeyPart::Bytes(b) => b.len(),
-            _ => 0,
-        })
-        .sum();
-    2 * key.len() * std::mem::size_of::<crate::unique_index::UniqueKeyPart>()
-        + 2 * heap
-        + 4 * std::mem::size_of::<NodeId>()
-        + 64
-}
-
 /// 3.7 o-uniq: a population scan charges its kept keys in steps this large.
 const POPULATION_CHARGE_STEP: usize = 1 << 20;
 
@@ -6634,13 +6617,24 @@ mod tests {
             property_lookups,
             "diagnostic counters remain monotonic across pressure eviction"
         );
-        assert_eq!(
-            unique.probe("Doc", &names, &key, None),
-            None,
-            "the transactional map must be reconstructed on its next probe"
-        );
+        if crate::unique_index::unique_keep_complete_max_bytes() > 0 {
+            // 3.7 o-uniq: a complete map within its byte budget is kept and
+            // answers (one more answered probe).
+            assert_eq!(
+                unique.probe("Doc", &names, &key, None),
+                Some(UniqueProbe::Conflict(node)),
+                "a complete map survives the pass"
+            );
+            assert_eq!(unique.probes(), unique_probes + 1);
+        } else {
+            assert_eq!(
+                unique.probe("Doc", &names, &key, None),
+                None,
+                "the transactional map must be reconstructed on its next probe"
+            );
+            assert_eq!(unique.probes(), unique_probes);
+        }
         assert_eq!(unique.populate_scans(), unique_scans);
-        assert_eq!(unique.probes(), unique_probes);
 
         drop(property);
         drop(unique);

@@ -1938,13 +1938,18 @@ under **Known differences**.
   budget while it runs, so a label too large for that budget stops the
   statement with a memory error instead of the process. A memory-pressure pass
   that clears the unique index while a check is seeding now waits for that
-  check (a few point reads) instead of sending it to the label scan.
-  Uniqueness is as strict as before. `NAMIDB_UNIQUE_STAGED_TRACKING=0`,
-  `NAMIDB_UNIQUE_SCAN_MAX_ROWS=0` and `NAMIDB_UNIQUE_SCAN_PROJECTION=0`
-  restore each part of the 3.6 behaviour. New counters on `/v0/metrics`:
+  check (a few point reads) instead of sending it to the label scan, and keeps
+  the maps a label scan loaded, up to `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES`
+  (an eighth of the cache limit by default), so the next check does not scan
+  the label again. Uniqueness is as strict as before.
+  `NAMIDB_UNIQUE_STAGED_TRACKING=0`, `NAMIDB_UNIQUE_SCAN_MAX_ROWS=0`,
+  `NAMIDB_UNIQUE_SCAN_PROJECTION=0` and
+  `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES=0` restore each part of the 3.6
+  behaviour. New counters on `/v0/metrics`:
   `namidb_unique_population_scans_total`, `namidb_unique_tracking_maps_total`,
-  `namidb_unique_large_label_seeds_total` and
-  `namidb_unique_deferred_resets_total`.
+  `namidb_unique_large_label_seeds_total`,
+  `namidb_unique_deferred_resets_total` and
+  `namidb_unique_complete_maps_kept_total`.
 
 ### Known differences
 
@@ -2143,6 +2148,7 @@ under **Known differences**.
   | `NAMIDB_UNIQUE_STAGED_TRACKING` | on | The unique map records the keys of staged rows, so a unique check needs no pass over them and no staged-size limit; `0` restores the pass and the 512-row limit. |
   | `NAMIDB_UNIQUE_SCAN_MAX_ROWS` | `65536` | Above this many nodes (an upper bound from the manifest), a unique check never loads its label while the disk index can answer it; `0` removes the limit (3.6). |
   | `NAMIDB_UNIQUE_SCAN_PROJECTION` | on | A unique check that must scan its label reads only the key properties; `0` reads every property. |
+  | `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps complete unique maps (loaded by a label scan) up to this many bytes in all, so the next check does not scan the label again; `0` drops them, as 3.6 did. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

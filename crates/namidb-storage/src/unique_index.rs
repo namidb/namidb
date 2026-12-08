@@ -106,6 +106,48 @@ pub(crate) fn encode_node_key(
         .collect()
 }
 
+/// 3.7 o-uniq: bytes a populated unique map keeps per node for `key`: the
+/// key's parts (and their heap strings), the node id twice (holder and
+/// reverse entry) and the two hash-table slots.
+pub(crate) fn unique_key_footprint(key: &UniqueKey) -> usize {
+    let heap: usize = key
+        .iter()
+        .map(|part| match part {
+            UniqueKeyPart::Str(s) => s.len(),
+            UniqueKeyPart::Bytes(b) => b.len(),
+            _ => 0,
+        })
+        .sum();
+    2 * key.len() * std::mem::size_of::<UniqueKeyPart>()
+        + 2 * heap
+        + 4 * std::mem::size_of::<NodeId>()
+        + 64
+}
+
+/// 3.7 o-uniq: `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` (default an eighth of
+/// `NAMIDB_CACHE_MAX_BYTES`). A memory-pressure pass keeps a writer's
+/// complete unique maps (populated by a label scan) up to this many
+/// estimated bytes in all, instead of dropping them for the next unique
+/// check to scan the label again; partial maps are dropped as before. `0`
+/// drops every map, as 3.6 did.
+pub fn unique_keep_complete_max_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| crate::cache_budget::cache_max_bytes() / 8)
+    })
+}
+
+/// Complete maps a memory-pressure pass kept (every writer of the process).
+static KEPT_COMPLETE: AtomicU64 = AtomicU64::new(0);
+
+/// 3.7 o-uniq: complete unique maps kept through a memory-pressure pass.
+pub fn unique_complete_maps_kept() -> u64 {
+    KEPT_COMPLETE.load(Ordering::Relaxed)
+}
+
 /// One populated `(label, property-set)` constraint map.
 ///
 /// Holder representation optimized for the dominant high-cardinality-index
@@ -210,9 +252,20 @@ struct ConstraintMap {
     /// row. Never set together with `point_postings`, whose upserts leave
     /// unknown keys unfiled.
     tracks_staged: bool,
+    /// 3.7 o-uniq: estimated bytes per node entry of a complete map,
+    /// measured when it was populated (0 for partial maps).
+    entry_bytes: usize,
 }
 
 impl ConstraintMap {
+    /// 3.7 o-uniq: estimated bytes of a complete map.
+    fn approx_bytes(&self) -> usize {
+        self.by_node
+            .len()
+            .saturating_add(self.known_misses.len())
+            .saturating_mul(self.entry_bytes.max(1))
+    }
+
     /// 3.7 o-uniq: every staged claimant of a key is filed here (a complete
     /// map, or a partial one that tracks staged rows).
     fn knows_every_staged_claimant(&self) -> bool {
@@ -364,7 +417,7 @@ impl Drop for CheckGuard<'_> {
         if checks.running == 0 && checks.reset_deferred {
             checks.reset_deferred = false;
             DEFERRED_RESETS.fetch_add(1, Ordering::Relaxed);
-            self.index.reset();
+            self.index.reset_keeping_complete();
         }
     }
 }
@@ -541,6 +594,18 @@ impl UniqueConstraintIndex {
         staged: bool,
     ) {
         map.complete = true;
+        // A sample is enough: the keys of one constraint have one shape.
+        let sample: Vec<usize> = map
+            .by_node
+            .values()
+            .take(1024)
+            .map(unique_key_footprint)
+            .collect();
+        map.entry_bytes = if sample.is_empty() {
+            0
+        } else {
+            sample.iter().sum::<usize>() / sample.len()
+        };
         self.populate_scans.fetch_add(1, Ordering::Relaxed);
         let identity = (label.to_string(), names.to_vec());
         let mut state = self.state.lock().expect("unique index lock");
@@ -1126,7 +1191,54 @@ impl UniqueConstraintIndex {
             checks.reset_deferred = true;
             return;
         }
-        self.reset();
+        self.reset_keeping_complete();
+    }
+
+    /// 3.7 o-uniq: a memory-pressure [`Self::reset`] that keeps complete
+    /// maps, smallest first, up to [`unique_keep_complete_max_bytes`] in
+    /// all, with their rollback journals, so the next unique check on their
+    /// label does not scan it again. Partial maps, which point seeds rebuild
+    /// key by key, are dropped with their journals.
+    pub(crate) fn reset_keeping_complete(&self) {
+        let budget = unique_keep_complete_max_bytes();
+        let mut state = self.state.lock().expect("unique index lock");
+        if budget == 0 || !state.maps.values().any(|map| map.complete) {
+            *state = IndexState::default();
+            return;
+        }
+        let mut complete: Vec<(ConstraintId, ConstraintMap)> = std::mem::take(&mut state.maps)
+            .into_iter()
+            .filter(|(_, map)| map.complete)
+            .collect();
+        complete.sort_by_key(|(_, map)| map.approx_bytes());
+        let mut kept: HashMap<ConstraintId, ConstraintMap> = HashMap::new();
+        let mut used = 0usize;
+        for (identity, map) in complete {
+            let bytes = map.approx_bytes();
+            if used.saturating_add(bytes) > budget {
+                break;
+            }
+            used = used.saturating_add(bytes);
+            kept.insert(identity, map);
+        }
+        if kept.is_empty() {
+            *state = IndexState::default();
+            return;
+        }
+        KEPT_COMPLETE.fetch_add(kept.len() as u64, Ordering::Relaxed);
+        let retain = |journal: &mut HashMap<ConstraintId, ConstraintUndo>| {
+            journal.retain(|identity, _| kept.contains_key(identity));
+            journal.shrink_to_fit();
+        };
+        retain(&mut state.undo);
+        if let Some(request) = state.request_undo.as_mut() {
+            retain(request);
+        }
+        if let Some(sealed) = state.sealed_undo.as_mut() {
+            retain(sealed);
+        }
+        kept.shrink_to_fit();
+        state.maps = kept;
     }
 
     /// Drop every populated map; the next probe repopulates from a scan.

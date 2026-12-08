@@ -167,7 +167,9 @@ pub use ingest::{
     unique_population_scans, unique_scan_max_rows, unique_scan_projection_enabled,
     unique_staged_tracking_enabled, unique_staged_tracking_stats,
 };
-pub use unique_index::unique_deferred_resets;
+pub use unique_index::{
+    unique_complete_maps_kept, unique_deferred_resets, unique_keep_complete_max_bytes,
+};
 // 3.6 cf-writes: staging-cap test hook and counters.
 pub use ingest::{
     flush_parallel_seq_tolerated, set_staging_during_commit_total_cap_for_tests,

@@ -2,7 +2,9 @@
 //! charges the keys it keeps to the statement's memory budget while it
 //! scans. A label too large for the budget stops the statement with a
 //! memory error instead of growing the process past its limit; with room,
-//! the answers are the same as before.
+//! the answers are the same as before. A memory-pressure pass keeps such a
+//! complete map (within its byte budget) and its rollback journal, so the
+//! next check does not scan the label again.
 //!
 //! Single-purpose binary: point seeds are switched off before the first
 //! check reads the switches, so every check here populates by a scan.
@@ -131,4 +133,74 @@ async fn a_population_scan_is_charged_to_the_statement_budget() {
         0,
         "the charge is released"
     );
+}
+
+/// A memory-pressure pass keeps a complete map (within its byte budget) and
+/// its rollback journal: the next check does not scan the label again, and
+/// a rollback after the pass still restores the committed answers.
+#[tokio::test]
+async fn a_complete_map_survives_a_memory_pressure_pass() {
+    std::env::set_var("NAMIDB_UNIQUE_PROBE_POINT_SEED", "0");
+    std::env::set_var("NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE", "0");
+    let paths = NamespacePaths::new("tenants", NamespaceId::new("o-uniq-keep").unwrap());
+    let mut writer = WriterSession::open(Arc::new(InMemory::new()), paths)
+        .await
+        .unwrap();
+    let mut held = NodeId::new();
+    for code in 0..3_000i64 {
+        let id = NodeId::new();
+        if code == 777 {
+            held = id;
+        }
+        writer.upsert_node("Acct", id, &record(code)).unwrap();
+    }
+    writer.commit_batch().await.unwrap();
+    let old = Value::Str("code-00000777".into());
+    let new = Value::Str("code-99999998".into());
+    assert_eq!(
+        writer
+            .unique_probe("Acct", &[("code", &old)], None)
+            .await
+            .unwrap(),
+        UniqueProbe::Conflict(held)
+    );
+    let scans = writer.unique_index().populate_scans();
+    assert!(scans >= 1, "the check populated the map with a scan");
+    // A staged re-key journals into the complete map.
+    let mut rekeyed = record(777);
+    rekeyed
+        .properties
+        .insert("code".into(), Value::Str("code-99999998".into()));
+    writer.upsert_node("Acct", held, &rekeyed).unwrap();
+
+    namidb_storage::clear_shared_caches();
+
+    let keep = namidb_storage::unique_keep_complete_max_bytes() > 0;
+    assert_eq!(
+        probe(&writer, new.clone()).await,
+        UniqueProbe::Conflict(held)
+    );
+    assert_eq!(probe(&writer, old.clone()).await, UniqueProbe::NoConflict);
+    let after_pass = writer.unique_index().populate_scans();
+    if keep {
+        assert_eq!(after_pass, scans, "the pass kept the complete map");
+        assert!(namidb_storage::unique_complete_maps_kept() >= 1);
+    } else {
+        // 3.6: the pass drops it and the next check scans again.
+        assert_eq!(after_pass, scans + 1);
+    }
+    // Rollback after the pass restores the committed holder.
+    writer.discard_batch();
+    assert_eq!(probe(&writer, old).await, UniqueProbe::Conflict(held));
+    assert_eq!(probe(&writer, new).await, UniqueProbe::NoConflict);
+    if keep {
+        assert_eq!(writer.unique_index().populate_scans(), scans);
+    }
+}
+
+async fn probe(writer: &WriterSession, value: Value) -> UniqueProbe {
+    writer
+        .unique_probe("Acct", &[("code", &value)], None)
+        .await
+        .unwrap()
 }
