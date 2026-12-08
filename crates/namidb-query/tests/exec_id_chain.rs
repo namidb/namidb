@@ -300,10 +300,14 @@ async fn run(writer: &WriterSession, query: &str) -> String {
 #[tokio::test]
 async fn id_chains_answer_as_the_row_paths_on_random_graphs() {
     let before = id_chain::counters();
-    // The columnar aggregate (`exec::col_agg`) answers some of the streamed
-    // comprehension shapes before the stream pipe sees them, so each seed
-    // runs with it off (the id-chain tail is taken) and on (as shipped).
+    // Each seed runs with the columnar aggregate (`exec::col_agg`) off and on
+    // (as shipped): with it on, the streamed tails must still be left to the
+    // id-chain route.
+    let mut with_columnar = before;
     for columnar in [false, true] {
+        if columnar {
+            with_columnar = id_chain::counters();
+        }
         namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(Some(columnar));
         for seed in 1..=8u64 {
             let writer = corpus(seed).await;
@@ -325,6 +329,10 @@ async fn id_chains_answer_as_the_row_paths_on_random_graphs() {
     assert!(after.2 > before.2, "no [NOT] EXISTS row took the id route");
     assert!(after.3 > before.3, "no OPTIONAL row took the id route");
     assert!(after.4 > before.4, "no streamed tail took the id route");
+    assert!(
+        after.4 > with_columnar.4,
+        "the columnar aggregate took every streamed tail"
+    );
     assert!(
         after.5 > before.5,
         "no chain declined (repeated relationship)"

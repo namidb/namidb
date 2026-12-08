@@ -201,6 +201,91 @@ pub(crate) fn chain_ok(hops: &[ChainHop<'_>]) -> bool {
     true
 }
 
+/// Whether the streamed aggregate's id-chain tail (`stream_pipe`'s
+/// `id_chain_tail`) can take an aggregate over `input`, as far as the plan
+/// alone decides: (outermost first) per-row Filters and Projects that call
+/// nothing volatile, one Project that discards its input and reads nothing
+/// the chain binds, Filters that read no chain binding but the last
+/// endpoint, then two or more contiguous plain hops that form one chain, with
+/// no further hop below them. The columnar aggregate (`exec::col_agg`)
+/// leaves such a plan to that route, which counts the paths per distinct end
+/// node instead of folding a row per path.
+pub(crate) fn streamed_tail_shape(input: &LogicalPlan) -> bool {
+    use crate::exec::subquery_memo::volatile_expression;
+    // The per-row stages above the chain, outermost first.
+    let mut stack: Vec<&LogicalPlan> = Vec::new();
+    let mut cursor = input;
+    while let LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } = cursor {
+        stack.push(cursor);
+        cursor = input;
+    }
+    let mut filters: Vec<&Expression> = Vec::new();
+    while let Some(&top) = stack.last() {
+        let LogicalPlan::Filter { predicate, .. } = top else {
+            break;
+        };
+        filters.push(predicate);
+        stack.pop();
+    }
+    let Some(LogicalPlan::Project {
+        items,
+        distinct: false,
+        discard_input_bindings: true,
+        ..
+    }) = stack.pop()
+    else {
+        return false;
+    };
+    for stage in &stack {
+        let volatile = match stage {
+            LogicalPlan::Filter { predicate, .. } => volatile_expression(predicate),
+            LogicalPlan::Project {
+                items,
+                distinct: false,
+                ..
+            } => items
+                .iter()
+                .any(|item| volatile_expression(&item.expression)),
+            _ => true,
+        };
+        if volatile {
+            return false;
+        }
+    }
+    let mut hops: Vec<ChainHop<'_>> = Vec::new();
+    while let Some((hop, back_reference, input)) = hop_of(cursor) {
+        if back_reference {
+            return false;
+        }
+        hops.push(hop);
+        cursor = input;
+    }
+    hops.reverse();
+    if hops.len() < 2 || !chain_ok(&hops) {
+        return false;
+    }
+    // No further hop below the chain that a streamed pipe would join to it.
+    loop {
+        match cursor {
+            LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
+                cursor = input;
+            }
+            LogicalPlan::Expand { .. } => return false,
+            _ => break,
+        }
+    }
+    let end_alias = hops[hops.len() - 1].target_alias;
+    let bound = chain_bound(&hops);
+    let mut not_end = bound.clone();
+    not_end.remove(end_alias);
+    filters
+        .iter()
+        .all(|f| reads_none_of(f, &not_end) && !volatile_expression(f))
+        && items.iter().all(|item| {
+            reads_none_of(&item.expression, &bound) && !volatile_expression(&item.expression)
+        })
+}
+
 /// Whether two hops' relationship types can name one relationship.
 fn types_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
     match (a, b) {

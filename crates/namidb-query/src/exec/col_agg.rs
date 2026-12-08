@@ -667,6 +667,11 @@ pub(crate) async fn try_columnar_aggregate(
     {
         return Ok(None);
     }
+    // A chain whose rows leave as constants is counted by id in the streamed
+    // aggregate (`exec::id_chain`), which beats a fold per path.
+    if crate::exec::id_chain::enabled() && crate::exec::id_chain::streamed_tail_shape(input) {
+        return Ok(None);
+    }
     let Some(shape) = shape_of(input, group_by, aggregations, snapshot, routing) else {
         return Ok(None);
     };
