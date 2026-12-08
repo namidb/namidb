@@ -74,6 +74,11 @@ pub struct CacheCapacities {
     pub(crate) range_page_bytes: usize,
     pub(crate) node_view_bytes: usize,
     pub(crate) adjacency_bytes: usize,
+    /// 3.7: the projected-read cache (structural indexes and decoded
+    /// property pages, `read::projected_read`), reserved inside the maximum
+    /// before the other tiers are fitted; see
+    /// [`projected_read_reservation`]. Not one of the proportional tiers.
+    pub(crate) projected_read_bytes: usize,
 }
 
 impl CacheCapacities {
@@ -161,6 +166,7 @@ impl CacheCapacities {
             } else {
                 0
             },
+            projected_read_bytes: 0,
         }
     }
 
@@ -297,6 +303,7 @@ impl CacheCapacities {
             range_page_bytes: values[9],
             node_view_bytes: values[10],
             adjacency_bytes: values[11],
+            projected_read_bytes: 0,
         }
     }
 
@@ -351,11 +358,70 @@ impl CacheCapacities {
         }
     }
 
+    /// Effective projected-read cache ceiling (3.7).
+    pub fn projected_read_capacity_bytes(&self) -> usize {
+        self.projected_read_bytes
+    }
+
     /// Sum of every effective shared-cache ceiling.
     pub fn total_capacity_bytes(&self) -> usize {
         self.as_array()
             .iter()
-            .fold(0usize, |sum, value| sum.saturating_add(*value))
+            .fold(self.projected_read_bytes, |sum, value| {
+                sum.saturating_add(*value)
+            })
+    }
+
+    /// [`Self::scaled_with_reservations`] with `projected_read` bytes
+    /// reserved first (clamped to `max_bytes`): the other tiers, the
+    /// node-view share and the search reservation included, are fitted into
+    /// what it leaves, so the sum stays within `max_bytes`.
+    fn scaled_with_projected_reservation(
+        self,
+        max_bytes: usize,
+        projected_read: usize,
+        search_reservation: Option<usize>,
+        node_reservation: Option<usize>,
+    ) -> Self {
+        let projected_read = projected_read.min(max_bytes);
+        let rest = max_bytes - projected_read;
+        let mut resolved = self.scaled_with_reservations(
+            rest,
+            search_reservation,
+            node_reservation.map(|share| share.min(rest)),
+        );
+        resolved.max_bytes = max_bytes;
+        resolved.projected_read_bytes = projected_read;
+        resolved
+    }
+}
+
+/// Byte budget of the projected-read cache, in MiB (3.7). `0` turns the
+/// cache, and with it the projected route, off.
+pub const PROJECTED_READ_CACHE_MIB_ENV: &str = "NAMIDB_PROJECTED_READ_CACHE_MIB";
+
+/// The projected-read cache's default share of `NAMIDB_CACHE_MAX_BYTES`.
+pub const DEFAULT_PROJECTED_READ_SHARE_DIVISOR: usize = 8;
+
+/// Ceiling of the projected-read cache's default share.
+pub const DEFAULT_PROJECTED_READ_CEILING: usize = 1024 * 1024 * 1024;
+
+/// The projected-read cache's reservation inside `max_bytes`:
+/// `NAMIDB_PROJECTED_READ_CACHE_MIB` when set (clamped to the maximum),
+/// otherwise an eighth of the maximum, at most 1 GiB; `0` when
+/// `NAMIDB_PROJECTED_NODE_READS=0` turns the route off.
+fn projected_read_reservation(max_bytes: usize) -> usize {
+    if crate::background::env_flag_off(crate::read::PROJECTED_NODE_READS_ENV) {
+        return 0;
+    }
+    match std::env::var(PROJECTED_READ_CACHE_MIB_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+    {
+        Some(mib) => mib.saturating_mul(1024 * 1024).min(max_bytes),
+        None => {
+            (max_bytes / DEFAULT_PROJECTED_READ_SHARE_DIVISOR).min(DEFAULT_PROJECTED_READ_CEILING)
+        }
     }
 }
 
@@ -534,11 +600,13 @@ pub fn shared_cache_capacities() -> CacheCapacities {
     static CAPACITIES: OnceLock<CacheCapacities> = OnceLock::new();
     *CAPACITIES.get_or_init(|| {
         let max_bytes = cache_max_bytes();
-        let capacities = CacheCapacities::requested_from_env(max_bytes).scaled_with_reservations(
-            max_bytes,
-            search_index_cache_max_bytes(),
-            default_node_view_reservation(max_bytes),
-        );
+        let capacities = CacheCapacities::requested_from_env(max_bytes)
+            .scaled_with_projected_reservation(
+                max_bytes,
+                projected_read_reservation(max_bytes),
+                search_index_cache_max_bytes(),
+                default_node_view_reservation(max_bytes),
+            );
         tracing::info!(
             cache_max_bytes = capacities.max_bytes,
             cache_assigned_bytes = capacities.total_capacity_bytes(),
@@ -549,6 +617,7 @@ pub fn shared_cache_capacities() -> CacheCapacities {
             node_cache_bytes = capacities.node_view_capacity_bytes(),
             adjacency_cache_bytes = capacities.adjacency_capacity_bytes(),
             label_member_cache_bytes = capacities.label_member_capacity_bytes(),
+            projected_read_cache_bytes = capacities.projected_read_capacity_bytes(),
             "resolved process-wide cache capacities"
         );
         // adjacency_cache_bytes=0 reads like a budget-split bug in the field
@@ -589,6 +658,7 @@ pub fn shared_cache_usage_bytes() -> usize {
         .saturating_add(adjacency)
         .saturating_add(label_members)
         .saturating_add(range_pages)
+        .saturating_add(crate::read::projected_read_cache_bytes())
 }
 
 /// The node-view tier's default reservation (see
@@ -745,6 +815,47 @@ mod tests {
             256 * mib,
             512 * mib,
         ])
+    }
+
+    #[test]
+    fn the_projected_read_share_is_inside_the_maximum() {
+        let mib = 1024 * 1024;
+        for max in [
+            DEFAULT_CACHE_MAX_BYTES,
+            8 * DEFAULT_CACHE_MAX_BYTES,
+            64 * mib,
+            0,
+        ] {
+            let projected =
+                (max / DEFAULT_PROJECTED_READ_SHARE_DIVISOR).min(DEFAULT_PROJECTED_READ_CEILING);
+            let without = default_requests().scaled_with_reservations(
+                max,
+                None,
+                Some(max / DEFAULT_NODE_VIEW_SHARE_DIVISOR),
+            );
+            let plan = default_requests().scaled_with_projected_reservation(
+                max,
+                projected,
+                None,
+                Some(max / DEFAULT_NODE_VIEW_SHARE_DIVISOR),
+            );
+            assert_eq!(plan.projected_read_capacity_bytes(), projected);
+            assert_eq!(plan.max_bytes, max);
+            assert!(
+                plan.total_capacity_bytes() <= max,
+                "{max}: {} assigned",
+                plan.total_capacity_bytes()
+            );
+            // No tier grows to make room.
+            for (new, old) in plan.as_array().iter().zip(without.as_array()) {
+                assert!(*new <= old);
+            }
+        }
+        // An explicit request larger than the maximum is clamped to it.
+        let plan =
+            default_requests().scaled_with_projected_reservation(64 * mib, usize::MAX, None, None);
+        assert_eq!(plan.projected_read_capacity_bytes(), 64 * mib);
+        assert_eq!(plan.total_capacity_bytes(), 64 * mib);
     }
 
     #[test]

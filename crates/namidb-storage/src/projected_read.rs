@@ -24,10 +24,11 @@
 //! memtable first, then the node SSTs in descriptor order, a later source
 //! replacing a winner only with a strictly higher LSN; a tombstone wins like
 //! any version. The structures are immutable per SST (keyed by its path and
-//! id) and shared by every snapshot. They live in one process-wide cache with
-//! its own byte budget, `NAMIDB_PROJECTED_READ_CACHE_MIB` (default a quarter
-//! of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB; `0` turns the cache off and
-//! with it the route). The budget is in addition to `NAMIDB_CACHE_MAX_BYTES`.
+//! id) and shared by every snapshot. They live in one process-wide cache
+//! whose byte budget is a share of `NAMIDB_CACHE_MAX_BYTES`, reserved before
+//! the other cache tiers are fitted: `NAMIDB_PROJECTED_READ_CACHE_MIB`
+//! (default an eighth of the maximum, at most 1 GiB; `0` turns the cache off
+//! and with it the route).
 //! Whenever a structure cannot be used (an SST without property pages, an
 //! SST too large for the budget, a sidecar that fails validation), the call
 //! falls back to `batch_lookup_nodes` and projects its views, so the answer
@@ -63,9 +64,7 @@ use crate::sst::nodes::{COL_LABELS, COL_LSN, COL_NODE_ID, COL_TOMBSTONE, SCHEMA_
 /// Environment switch; `0` / `off` / `false` always takes the fallback.
 pub const PROJECTED_NODE_READS_ENV: &str = "NAMIDB_PROJECTED_NODE_READS";
 /// Byte budget of the projected-read cache, in MiB.
-pub const PROJECTED_READ_CACHE_MIB_ENV: &str = "NAMIDB_PROJECTED_READ_CACHE_MIB";
-/// Ceiling of the default budget.
-const DEFAULT_BUDGET_CEILING: usize = 1024 * 1024 * 1024;
+pub use crate::cache_budget::PROJECTED_READ_CACHE_MIB_ENV;
 
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -156,17 +155,10 @@ pub fn projected_node_reads_enabled() -> bool {
         && budget_bytes() > 0
 }
 
+/// The projected-read cache's share of the shared cache budget (3.7: inside
+/// `NAMIDB_CACHE_MAX_BYTES`, see `cache_budget::projected_read_reservation`).
 fn budget_bytes() -> usize {
-    static BYTES: OnceLock<usize> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        match std::env::var(PROJECTED_READ_CACHE_MIB_ENV)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-        {
-            Some(mib) => mib.saturating_mul(1024 * 1024),
-            None => (crate::cache_budget::cache_max_bytes() / 4).min(DEFAULT_BUDGET_CEILING),
-        }
-    })
+    crate::cache_budget::shared_cache_capacities().projected_read_capacity_bytes()
 }
 
 // ── Structural index ─────────────────────────────────────────────────
@@ -454,9 +446,8 @@ pub fn projected_read_cache_bytes() -> usize {
 
 /// Drop every cached structural index and decoded page. The memory guard's
 /// reclaim calls this with the other shared caches
-/// ([`crate::clear_shared_caches`]): the cache's budget is in addition to
-/// `NAMIDB_CACHE_MAX_BYTES`, so under memory pressure it has to be released
-/// like them. Everything it holds is rebuilt from the SSTs on demand.
+/// ([`crate::clear_shared_caches`]). Everything it holds is rebuilt from the
+/// SSTs on demand.
 pub fn clear_projected_read_cache() {
     if let Ok(mut cache) = cache().lock() {
         *cache = Cache::default();
