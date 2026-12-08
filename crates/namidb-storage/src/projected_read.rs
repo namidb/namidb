@@ -1271,31 +1271,6 @@ impl<'a> Snapshot<'a> {
         Ok(Some(column))
     }
 
-    /// Fill `property` into `out` (parallel to `rows`, ascending by row)
-    /// from `pages`, the `(page, first, end)` runs of `rows` each page
-    /// covers. `None` when a page is unavailable.
-    async fn fill_property(
-        &self,
-        reader: &NodePropertyPageReader,
-        desc: &SstDescriptor,
-        property: &str,
-        rows: &[(usize, [u8; 16])],
-        pages: &[PageRun],
-        out: &mut [BTreeMap<String, Value>],
-    ) -> Result<Option<()>> {
-        for &(page, at, end) in pages {
-            let Some(decoded) = self.decoded_page(reader, desc, property, page).await? else {
-                return Ok(None);
-            };
-            for position in at..end {
-                if let Some(value) = decoded.value_at(rows[position].0 as u64) {
-                    out[position].insert(property.to_string(), value);
-                }
-            }
-        }
-        Ok(Some(()))
-    }
-
     async fn decoded_page(
         &self,
         reader: &NodePropertyPageReader,

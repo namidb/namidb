@@ -398,6 +398,7 @@ fn run_stages<'a>(
                 prefilter
                     .as_ref()
                     .map(|filter| filter as &dyn ProjectedNodeFilter),
+                None,
             )
             .await?;
             let out = produced.len();

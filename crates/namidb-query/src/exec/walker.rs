@@ -1516,6 +1516,7 @@ fn execute_operator<'a>(
                     routing.target_projection(target_alias, path_binding.as_deref()),
                     None,
                     None,
+                    None,
                     Some(&mut tally),
                 )
                 .await?;
@@ -3197,6 +3198,7 @@ pub(crate) async fn execute_expand_projected(
         endpoint_distinct,
         projection,
         semi,
+        None,
         None,
         None,
     )
