@@ -572,3 +572,45 @@ async fn the_row_cap_counts_the_groups_held() {
         "{on:?}"
     );
 }
+
+/// A memoised endpoint filter is decided once per distinct value of the
+/// seed bindings it reads. `-0.0` and `0.0` group together (`=` calls them
+/// equal) but a filter can still tell them apart (`1.0 / x` is -inf or
+/// +inf, `'a' + x` renders the sign), so they must not share decisions.
+#[tokio::test]
+async fn seed_values_that_group_together_keep_their_own_filter_decisions() {
+    let _guard = serial();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = NamespacePaths::new("tenants", NamespaceId::new("colagg-zero").unwrap());
+    let mut w = WriterSession::open(store, paths).await.unwrap();
+    write(
+        &mut w,
+        "CREATE (a:Person {mid: 1}), (b:Msg {mid: 2, score: -5.0, text: 'a-0.0'}), \
+         (c:Msg {mid: 3, score: 5.0, text: 'a0.0'}), (d:Msg {mid: 4, score: 0.0}), \
+         (a)<-[:C]-(b), (a)<-[:C]-(c), (a)<-[:C]-(d), (b)-[:TAGGED]->(c), (c)-[:TAGGED]->(d)",
+    )
+    .await;
+    let g = Graph { writer: w };
+    let queries = [
+        "UNWIND [0.0, -0.0, 2.0] AS x MATCH (p:Person {mid: 1}) MATCH (p)<-[:C]-(m) \
+         WHERE m.score < 1.0 / x RETURN x, count(*) AS c, collect(m.mid) AS ms",
+        "UNWIND [-0.0, 0.0, 2.0] AS x MATCH (p:Person {mid: 1}) MATCH (p)<-[:C]-(m) \
+         WHERE m.score < 1.0 / x RETURN x, count(*) AS c, collect(m.mid) AS ms",
+        "UNWIND [-0.0, 0.0] AS x MATCH (p:Person {mid: 1}) MATCH (p)<-[:C]-(m) \
+         WHERE m.text = 'a' + x RETURN x, count(*) AS c, collect(m.mid) AS ms",
+        "UNWIND [[0.0], [-0.0]] AS x MATCH (p:Person {mid: 1}) MATCH (p)<-[:C]-(m)-[:TAGGED]->(t) \
+         WHERE t.score < 1.0 / x[0] RETURN count(*) AS c, collect(t.mid) AS ts",
+    ];
+    compare(&g, 0, &queries, None).await;
+    // The route answers these, and the row path's answer is the one above.
+    let before = columnar_aggregate_runs();
+    let rows = run(&g, queries[0], true, None).await.unwrap();
+    assert!(columnar_aggregate_runs() > before, "not taken");
+    assert_eq!(
+        rows_text(&rows),
+        vec![
+            "c=Integer(3),ms=[Integer(2),Integer(3),Integer(4)],x=0.0".to_string(),
+            "c=Integer(2),ms=[Integer(2),Integer(4)],x=2.0".to_string(),
+        ]
+    );
+}

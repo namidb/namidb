@@ -1459,7 +1459,7 @@ impl<'a> Run<'a> {
         let mut key = String::new();
         for var in seed_vars {
             match row.get(var) {
-                Some(value) => fingerprint_into(&mut key, value),
+                Some(value) => exact_key_into(&mut key, value),
                 None => key.push('-'),
             }
             key.push('|');
@@ -1568,6 +1568,48 @@ impl<'a> Run<'a> {
             self.charged = self.charged.saturating_add(grown);
         }
         Ok(())
+    }
+}
+
+/// A key for `value` that two values share only when every expression
+/// over them evaluates alike. [`fingerprint_into`] is the grouping identity,
+/// which calls `-0.0` and `0.0` (and TIME values with one instant at
+/// different offsets) the same; a memoised filter can still tell them apart
+/// (`1.0 / x`, `'a' + x`), so the seed class keeps their exact form.
+fn exact_key_into(out: &mut String, value: &RuntimeValue) {
+    use std::fmt::Write;
+    match value {
+        RuntimeValue::Float(f) => {
+            let _ = write!(out, "f{:016x};", f.to_bits());
+        }
+        RuntimeValue::Time { nanos, offset } => {
+            let _ = write!(out, "h{nanos}:{offset:?};");
+        }
+        RuntimeValue::Point(p) => {
+            let _ = write!(
+                out,
+                "g{}:{:016x}:{:016x}:{:?};",
+                p.srid,
+                p.x.to_bits(),
+                p.y.to_bits(),
+                p.z.map(f64::to_bits)
+            );
+        }
+        RuntimeValue::List(items) | RuntimeValue::Path(items) => {
+            let _ = write!(out, "l{}:", items.len());
+            for item in items {
+                exact_key_into(out, item);
+            }
+        }
+        RuntimeValue::Map(map) => {
+            let _ = write!(out, "m{}:", map.len());
+            for (k, item) in map {
+                let _ = write!(out, "{}=", k.len());
+                out.push_str(k);
+                exact_key_into(out, item);
+            }
+        }
+        other => fingerprint_into(out, other),
     }
 }
 
