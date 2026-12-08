@@ -295,8 +295,10 @@ format 2). See **Upgrade and rollback**.
   undirected or multi-type hops, types with parallel relationships, a
   relationship variable read past its own hop and graph reads inside an
   expression keep the row path, and so does everything with
-  `NAMIDB_STREAM_PIPE=0`. `NAMIDB_COLUMNAR_AGGREGATE=0` restores the row
-  path.
+  `NAMIDB_STREAM_PIPE=0`. A chain whose rows leave as constants (a pattern
+  comprehension or `COUNT { }` of constants over two or more hops) is left
+  to the correlated id-chain route below, which counts its paths per end
+  node. `NAMIDB_COLUMNAR_AGGREGATE=0` restores the row path.
 
 ### Changed
 
