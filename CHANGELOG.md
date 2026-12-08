@@ -1870,9 +1870,15 @@ under **Known differences**.
   runs on the writer, queued behind it, instead of forking while the
   process is at or above the reclaim threshold (90% of
   `NAMIDB_MEMORY_MAX_BYTES`); it is admitted and answered as before, and
-  forks resume when memory comes back down. Counted in
+  forks resume when memory comes back down. A fork also starts only when
+  the process would stay below that threshold if every fork in flight and
+  this one each took the live memtable's bytes in lookups: 64 forks that
+  all started below it right after the batches took the process from 4.7 to
+  6.8 GB in two seconds. Counted in
   `namidb_concurrent_write_fallbacks_total{reason="memory"}`.
-  `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE=0` restores the 3.6 check.
+  `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE=0` checks the threshold
+  alone, and `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE=0` restores the 3.6
+  check.
 
 ### Known differences
 
@@ -2060,6 +2066,7 @@ under **Known differences**.
   | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
   | `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` | `1000` | When the population-scan memo of a label expires, one statement probes a fork while the others stay on the writer, until the probe answers or this many milliseconds pass; `0` lets every queued statement fork at once (3.6). |
   | `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE` | on | A statement runs on the writer instead of a concurrent-write fork while resident memory is at or above 90% of `NAMIDB_MEMORY_MAX_BYTES`; `0` restores the 3.6 check (query memory pool only). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` | on | A concurrent-write fork starts only if the process stays below that threshold with one live-memtable's bytes for each fork in flight and for the new one; `0` checks the threshold alone. |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
   | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
   | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |

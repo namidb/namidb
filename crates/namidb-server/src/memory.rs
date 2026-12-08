@@ -578,23 +578,25 @@ impl MemoryGovernor {
             budget = budget.with_probe(Arc::new(move || governor.probe_running_query()));
             if fork_pressure_gate() {
                 let governor = Arc::clone(self);
-                budget = budget.with_fork_room(Arc::new(move || governor.fork_has_room()));
+                budget = budget
+                    .with_fork_room(Arc::new(move |uncharged| governor.fork_has_room(uncharged)));
             }
         }
         Some(Arc::new(budget))
     }
 
-    /// Whether a concurrent-write fork may start: the process is below the
-    /// reclaim threshold ([`RECLAIM_PERCENT`] of the ceiling). A fork's
-    /// lookups over the buffered rows are not charged as they grow, so it
-    /// starts only with that headroom; otherwise the statement runs on the
-    /// writer, queued behind it, where the writer's own index answers it.
-    fn fork_has_room(&self) -> bool {
+    /// Whether a concurrent-write fork may start: the process stays below
+    /// the reclaim threshold ([`RECLAIM_PERCENT`] of the ceiling) with
+    /// `uncharged` more bytes. A fork's lookups over the buffered rows are
+    /// not charged as they grow, so it starts only with that headroom;
+    /// otherwise the statement runs on the writer, queued behind it, where
+    /// the writer's own index answers it.
+    fn fork_has_room(&self, uncharged: usize) -> bool {
         let Some(resident) = (self.resident_sampler)() else {
             return true;
         };
         self.resident_bytes.store(resident, Ordering::Relaxed);
-        resident < self.reclaim_bytes
+        resident.saturating_add(uncharged) < self.reclaim_bytes
     }
 
     /// Resident-memory probe for a running query: `Some((resident, max))`

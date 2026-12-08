@@ -4355,7 +4355,8 @@ mod tests {
     }
 
     /// Bolt auto-commit writes against a small memory limit: while the
-    /// process sits at the reclaim threshold, below the ceiling, every
+    /// process sits at the reclaim threshold, below the ceiling, or so close
+    /// to it that a memtable's worth of lookups would cross it, every
     /// statement is admitted and runs queued on the writer instead of
     /// starting a concurrent-write fork whose lookups are not charged as they
     /// grow; with headroom back they fork again. 64 sessions writing at once
@@ -4422,6 +4423,17 @@ mod tests {
         );
         assert_eq!(governor.rejected_queries(), 0);
 
+        // Just below the threshold, with those rows in the memtable: a fork
+        // that may take a memtable's worth of lookups would cross it.
+        RESIDENT.store(MAX / 10 * 9 - 64, Ordering::Relaxed);
+        let before = memory_fallbacks();
+        write_all(500).await;
+        assert!(
+            memory_fallbacks() - before >= 64,
+            "a memtable share per fork kept every write on the writer: {} of 64",
+            memory_fallbacks() - before
+        );
+
         // Headroom back: the statements fork again.
         RESIDENT.store(MAX / 2, Ordering::Relaxed);
         let before = memory_fallbacks();
@@ -4430,7 +4442,7 @@ mod tests {
         assert!(crate::concurrent_write::metrics().attempts > attempts);
         assert_eq!(memory_fallbacks(), before, "no write was held back");
 
-        assert_eq!(bolt_count(&backend(0), "P").await, 128);
+        assert_eq!(bolt_count(&backend(0), "P").await, 192);
     }
 
     /// BEGIN with access mode `r` (every driver `execute_read`) runs on a

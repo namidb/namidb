@@ -269,8 +269,9 @@ pub type MemoryProbe = Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>;
 
 /// Whether the process has room to start work it cannot charge to a
 /// statement budget as it goes (a concurrent-write fork, see
-/// [`QueryMemoryBudget::with_fork_room`]).
-pub type ForkRoom = Arc<dyn Fn() -> bool + Send + Sync>;
+/// [`QueryMemoryBudget::with_fork_room`]), given the bytes that work may
+/// still take.
+pub type ForkRoom = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// One query's working-memory account. Create one per statement, scope it
 /// with [`with_query_memory`], and keep the `Arc` to charge work done after
@@ -356,10 +357,13 @@ impl QueryMemoryBudget {
         self
     }
 
-    /// Whether a concurrent-write fork may start now ([`Self::with_fork_room`];
-    /// `true` without a check).
-    pub fn fork_has_room(&self) -> bool {
-        self.fork_room.as_ref().is_none_or(|room| room())
+    /// Whether a concurrent-write fork that may still take `uncharged_bytes`
+    /// it does not charge as it goes can start now
+    /// ([`Self::with_fork_room`]; `true` without a check).
+    pub fn fork_has_room(&self, uncharged_bytes: usize) -> bool {
+        self.fork_room
+            .as_ref()
+            .is_none_or(|room| room(uncharged_bytes))
     }
 
     /// The per-query limit in bytes.

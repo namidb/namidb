@@ -50,6 +50,23 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 /// `NAMIDB_CONCURRENT_WRITES` (default on; `0` = 3.5.5 single-writer
 /// execution).
+/// `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` (default on): before a
+/// fork starts, every fork in flight and the new one are each assumed to
+/// take up to the live memtable's bytes in lookups they do not charge (a
+/// fork decodes the buffered rows of the labels it checks), and the fork
+/// starts only when that still leaves the process below its reclaim
+/// threshold. Measured: 64 forks started below the threshold right after
+/// 500-row batches had filled the memtable, then took the process from 4.7
+/// to 6.8 GB in two seconds and past its container limit. `0` checks the
+/// threshold alone.
+fn fork_memtable_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE")
+            .map_or(true, |value| value.trim() != "0")
+    })
+}
+
 pub(crate) fn enabled() -> bool {
     std::env::var("NAMIDB_CONCURRENT_WRITES").map_or(true, |value| value.trim() != "0")
 }
@@ -574,11 +591,18 @@ where
         // shared pool without room for one more statement sends this one to
         // the writer instead of starting a fork that buffers a write set.
         // 3.7: so does a process at its reclaim threshold, whatever the pool
-        // holds (a fork's lookups are not charged to it as they grow).
+        // holds (a fork's lookups are not charged to it as they grow), and
+        // one that would reach it if every fork in flight plus this one took
+        // a memtable's worth of lookups.
         let budget = new_budget();
+        let uncharged = if fork_memtable_share() {
+            (writer.concurrent_log().live_forks() + 1).saturating_mul(writer.memtable_bytes())
+        } else {
+            0
+        };
         if budget
             .as_deref()
-            .is_some_and(|budget| !budget.pool_has_room() || !budget.fork_has_room())
+            .is_some_and(|budget| !budget.pool_has_room() || !budget.fork_has_room(uncharged))
         {
             break Fallback::Memory;
         }
