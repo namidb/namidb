@@ -1134,6 +1134,39 @@ format 2). See **Upgrade and rollback**.
   time and 16 connections are unchanged. The row
   representation has no switch; `NAMIDB_ROW_HEAP_MEMO=0` sizes every row
   and node from scratch at every boundary, as before.
+- **Node values keep their properties in one sorted vector with interned
+  keys.** A node value bound into a row carried its properties as a map from
+  name to value: one allocated string per property key plus the map's tree
+  nodes, built for every node a statement reads and freed with the row,
+  although the keys are the same few names for every node of a statement.
+  On the social-network read set, building and dropping those maps took 11
+  to 25% of the server's time in the reads that bind many nodes (the latest
+  messages of friends and friends of friends, job referrals, recent
+  likers). The
+  properties are now one vector of entries sorted by name, built straight
+  from the stored record with only the properties the statement reads, and
+  each key is a name from a process-wide interner (at most 65,536 names of
+  at most 256 bytes, 4 MiB in all; a name past those bounds keeps its own
+  string), so a key costs no allocation. Iteration, equality, `keys()`,
+  `properties()` and the key order of HTTP, Bolt, Python and MCP results are
+  those of the map, and answers are unchanged (byte-identical on the
+  social-network read set at two sizes and in the generated differentials
+  against the previous build and another graph database). The working-memory
+  accounting weighs the new layout (the entry vector by capacity, each value,
+  and only the keys that own their string), so a node's estimate is smaller,
+  as the node is. On the smaller graph, with this build and the previous
+  one sharing four cores and requests interleaved between them, server CPU
+  per statement fell by 17% for the latest messages of friends and friends
+  of friends, 11 to 15% for the recent messages of friends, 4 to 6% for
+  friend recommendations and job referrals and 2 to 3% for new groups and
+  recent likers; 16 connections running the whole read mix on both at once
+  completed 6 to 8% more statements per second, peak resident memory was
+  11% lower, and the short reads stayed within 3% either way (they spend
+  under 1% of their time on node values). On the larger graph the gains for
+  new groups, friend recommendations and job referrals were of the same
+  order, within the spread of a much noisier run. The representation has no
+  switch; `NAMIDB_PROPERTY_KEY_INTERNING=0` keeps every key as its own
+  string (same answers).
 - **The first row of each group in a sort order is kept without the sort.**
   `WITH ... ORDER BY k WITH g, head(collect(x))` (the latest or earliest `x`
   of each group) sorted every input row and built a list of every `x` per
@@ -1568,6 +1601,7 @@ under **Known differences**.
   | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
   | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
   | `NAMIDB_ROW_HEAP_MEMO` | on | Rows and node values remember their memory estimate; `0` sizes them from scratch at every operator boundary. |
+  | `NAMIDB_PROPERTY_KEY_INTERNING` | on | Node property keys are names from a bounded process-wide interner; `0` keeps every key as its own string (the sorted property vector stays). |
   | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
   | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` or `IS NULL` walks the adjacency; `0` reads it whole. |
   | `NAMIDB_SHORTEST_TOPOLOGY` | on | Shortest-path searches read partner ids and then only the returned relationships whole; `0` reads properties during the search. |
