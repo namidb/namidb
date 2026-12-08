@@ -1027,10 +1027,12 @@ format 2). See **Upgrade and rollback**.
   and `RETURN p` shows them. When the statement reads the path only as
   `length(p)` (for example `min(length(p))` over shortest paths), the hops
   now read the topology alone, through the in-memory adjacency where it
-  exists, like a hop without a path. The paths found, their lengths and the
-  rows are the same. Any other use of the path (returning it, `nodes()`,
-  `relationships()`, `size()`, collecting it) keeps the full read;
-  `NAMIDB_LENGTH_ONLY_PATHS=0` turns this off.
+  exists, like a hop without a path. A test of whether the path matched
+  (`p IS NULL`, `p IS NOT NULL`, as in `CASE p IS NULL WHEN true THEN -1
+  ELSE length(p) END`) counts as such a read too. The paths found, their
+  lengths and the rows are the same. Any other use of the path (returning
+  it, `nodes()`, `relationships()`, `size()`, collecting it) keeps the full
+  read; `NAMIDB_LENGTH_ONLY_PATHS=0` turns this off.
 - **A cached plan is analysed once.** Every execution analysed its plan
   again (which bindings are read, which properties each node needs, which
   bindings each operator carries), about 4% of the CPU of a short read. The
@@ -1432,7 +1434,7 @@ under **Known differences**.
   | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
   | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
   | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
-  | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` walks the adjacency; `0` reads it whole. |
+  | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` or `IS NULL` walks the adjacency; `0` reads it whole. |
   | `NAMIDB_ROUTING_CACHE` | on | A cached plan's analysis is reused across executions; `0` analyses every execution. |
   | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
   | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |

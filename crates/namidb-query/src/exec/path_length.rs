@@ -10,7 +10,8 @@
 //! rows it produces do not change.
 //!
 //! The analysis is conservative: every path name that appears in the plan
-//! anywhere other than as the single argument of `length()` (in the
+//! anywhere other than as the single argument of `length()` or as the
+//! operand of `IS NULL` / `IS NOT NULL` (in the
 //! expressions this module rewrites: projections, filters, aggregates, sort
 //! keys) keeps the full read. `NAMIDB_LENGTH_ONLY_PATHS=0` turns it off.
 
@@ -134,8 +135,15 @@ fn is_path_length(expr: &Expression, paths: &BTreeSet<String>) -> bool {
             if paths.contains(&id.name))
 }
 
+/// `<path> IS NULL` / `<path> IS NOT NULL` on a bare path variable: only
+/// whether the path matched, which the topology read decides the same way.
+fn is_path_null_test(expr: &Expression, paths: &BTreeSet<String>) -> bool {
+    matches!(&expr.kind, ExpressionKind::IsNull { expr: inner, .. }
+        if matches!(&inner.kind, ExpressionKind::Variable(id) if paths.contains(&id.name)))
+}
+
 fn strip(expr: &mut Expression, paths: &BTreeSet<String>) {
-    if is_path_length(expr, paths) {
+    if is_path_length(expr, paths) || is_path_null_test(expr, paths) {
         expr.kind = ExpressionKind::Literal(Literal::Null);
         return;
     }
@@ -210,6 +218,18 @@ mod tests {
             one("MATCH p = (a:P)-[:R*1..2]->(b) WHERE length(p) > 1 RETURN b.k, length(p) + 1"),
             vec!["p".to_string()]
         );
+        // Whether the path matched is not a read of its value.
+        assert_eq!(
+            one(
+                "MATCH (a:P {k: 1}), (b:P {k: 2}) OPTIONAL MATCH p = shortestPath((a)-[:R*]-(b)) \
+                 RETURN CASE p IS NULL WHEN true THEN -1 ELSE length(p) END AS d"
+            ),
+            vec!["p".to_string()]
+        );
+        assert_eq!(
+            one("MATCH p = (a:P)-[:R*1..2]->(b) WHERE p IS NOT NULL RETURN length(p)"),
+            vec!["p".to_string()]
+        );
         for q in [
             "MATCH p = (a:P)-[:R*1..2]->(b) RETURN p",
             "MATCH p = (a:P)-[:R*1..2]->(b) RETURN length(p), relationships(p)",
@@ -217,6 +237,7 @@ mod tests {
             "MATCH p = (a:P)-[:R*1..2]->(b) WITH p RETURN nodes(p)",
             "MATCH p = (a:P)-[:R*1..2]->(b) RETURN collect(p)",
             "MATCH p = (a:P)-[:R*1..2]->(b) RETURN size(p)",
+            "MATCH p = (a:P)-[:R*1..2]->(b) RETURN coalesce(p, 1) IS NULL",
         ] {
             assert!(paths_of(q).is_empty(), "{q}");
         }
