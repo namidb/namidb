@@ -1012,6 +1012,50 @@ format 2). See **Upgrade and rollback**.
   server now keeps that analysis with the cached plan and reuses it while the
   plan is the same (same operators, equal contents).
   `NAMIDB_ROUTING_CACHE=0` analyses every execution, as before.
+- **A label scan tests a parameter comparison before it builds a node.**
+  `MATCH (p:Person) WHERE p.firstName = $name` built every node of the
+  label, each with all its properties, and only then filtered: the plan can
+  hand a scan comparisons with literals, but a parameter's value is known
+  only when the statement runs. The filter now hands the scan directly below
+  it its simple conjuncts on the scanned node's properties (`=`, `<`, `<=`,
+  `>`, `>=`, `IN`, `IS [NOT] NULL` against a parameter or a literal; a
+  parameter that is null, a date, a map or anything but a number, string,
+  boolean or list of them is left to the filter), bound to their values. The
+  scan reads only those properties first (key columns, with their block
+  minimum and maximum, or the decoded property pages), and builds nodes only
+  for the rows that pass; unflushed writes, deletes and relabels apply as
+  before, and the filter still runs above the scan, which still counts as its
+  own operator for the row cap, memory and profiles. A filtered scan of a
+  label whose id array is in memory takes its ids from the array instead of
+  the label sidecar pages. Handed comparisons are not recorded as candidates
+  for automatic indexes. Answers are unchanged (a randomized differential of
+  scans with and without the comparisons over stores mixing SSTs with and
+  without key columns, type changes, nulls, NaN, absent properties,
+  relabels, deletes, compaction and unflushed writes; a statement-level
+  differential over every parameter type; byte-identical answers on an
+  interactive read workload). On a generated social graph, with one
+  connection on four cores, finding people by first name among friends up
+  to three hops away takes about 3 ms instead of 7 to 8 ms at 0.33 million
+  nodes and 12 ms instead of 32 ms at 3.2 million nodes, and 16 connections
+  running it complete about 2.5 times as many statements.
+  `NAMIDB_SCAN_PREDICATE_FIRST=0` restores the previous scan.
+- **Index probes answer from decoded index pages.** A point probe of a
+  paged index sidecar (unique keys and equality indexes) read its header
+  and every page on the search path through the range cache, checked each
+  page's checksum and parsed every entry into owned keys and values, only to
+  search for one key. Pages, headers and
+  small values a probe has checked are now kept decoded, per immutable
+  object, in a cache sized at a sixteenth of the range-page tier and taken
+  out of it; it counts in the shared cache usage and the memory guard's
+  reclaim releases it. A warm probe then reads nothing, and a missing page
+  is read and checked exactly as before. Answers, posting truncation and the
+  probe statistics' entry counts are unchanged (a differential against the
+  paged probe over several SSTs with deletes and over unique and equality
+  sidecars). On a generated social graph of 0.33 million nodes, the short
+  reads of a person or a message by id execute 25 to 45% fewer instructions
+  per statement, and the reads that also walk a few relationships about 5%
+  fewer. `NAMIDB_INDEX_PAGE_CACHE=0` reads every probe through the range
+  reads again.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -1353,6 +1397,8 @@ under **Known differences**.
   | `NAMIDB_EXPAND_ID_HASH` | on | An expansion's endpoint maps hash node ids with a folded multiply; `0` uses SipHash. |
   | `NAMIDB_LABEL_MEMBERS` | on | Label proofs from in-memory label arrays (an eighth of the adjacency tier); `0` reads the sidecar pages. |
   | `NAMIDB_LABEL_SCAN_POSTINGS` | on | Projected scans of a small label read its rows by id; `0` keeps the structural pass. |
+  | `NAMIDB_SCAN_PREDICATE_FIRST` | on | A filter hands the label scan below it its comparisons with parameters, and the scan tests them before building nodes; `0` builds every node and filters. |
+  | `NAMIDB_INDEX_PAGE_CACHE` | on, a sixteenth of the range-page tier, inside it | Decoded index pages answer point probes; `0` reads every probe through the range reads. |
   | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
   | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
   | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
