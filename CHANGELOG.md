@@ -1950,6 +1950,16 @@ under **Known differences**.
   `namidb_unique_large_label_seeds_total`,
   `namidb_unique_deferred_resets_total` and
   `namidb_unique_complete_maps_kept_total`.
+- **Concurrent writes taken before the last commits rebuilt the write-lookup
+  map in full.** A concurrent-write statement reads the buffered rows as they
+  were when it started. When the map of buffered values its unique and
+  equality checks use had already been built for a newer state, it could not
+  start from that map and built its own from every buffered row, so statements
+  starting together after a burst of commits could each decode every buffered
+  row and hold their own copy of the map. It now starts from the newer map and
+  applies the rows that differ between the two states backwards, which is
+  exact in either direction. `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER=0` builds
+  such a map from every buffered row, as before.
 
 ### Known differences
 
@@ -2149,6 +2159,7 @@ under **Known differences**.
   | `NAMIDB_UNIQUE_SCAN_MAX_ROWS` | `65536` | Above this many nodes (an upper bound from the manifest), a unique check never loads its label while the disk index can answer it; `0` removes the limit (3.6). |
   | `NAMIDB_UNIQUE_SCAN_PROJECTION` | on | A unique check that must scan its label reads only the key properties; `0` reads every property. |
   | `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps complete unique maps (loaded by a label scan) up to this many bytes in all, so the next check does not scan the label again; `0` drops them, as 3.6 did. |
+  | `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` | on | A concurrent write taken before the last commits starts its write-lookup map from the newer one; `0` builds it from every buffered row. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point

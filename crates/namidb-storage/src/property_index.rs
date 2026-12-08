@@ -71,6 +71,20 @@ pub(crate) fn claimant_catch_up_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_CATCH_UP_ENV))
 }
 
+/// 3.7 o-uniq: `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` (default on). A
+/// snapshot pinned to an older generation than the kept claimant map (a
+/// concurrent-write fork taken before the last commits) catches up from that
+/// map too, applying the rows that differ between the two memtables
+/// backwards: the diff is exact in either direction. Before, such a
+/// snapshot built its map from every buffered row, so many forks started
+/// together each built one in full. `0` uses only an older or equal map.
+pub(crate) const CLAIMANT_CATCH_UP_FROM_NEWER_ENV: &str = "NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER";
+
+pub(crate) fn claimant_catch_up_from_newer_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_CATCH_UP_FROM_NEWER_ENV))
+}
+
 /// `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` (default on): one build of a
 /// memtable claimant map per committed memtable at a time.
 pub(crate) const CLAIMANT_BUILD_SINGLE_FLIGHT_ENV: &str = "NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT";
@@ -1498,7 +1512,8 @@ impl PropertyIndexCache {
     }
 
     /// The last completed claimant map of `(label, property)`, when it was
-    /// built at `generation` or earlier with the label resolved to
+    /// built at `generation` or earlier (or at any generation, see
+    /// [`claimant_catch_up_from_newer_enabled`]) with the label resolved to
     /// `label_id`.
     pub(crate) fn claimant_base(
         &self,
@@ -1514,7 +1529,10 @@ impl PropertyIndexCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(label.to_string(), property.to_string()))
-            .filter(|base| base.generation <= generation && base.label_id == label_id)
+            .filter(|base| {
+                (base.generation <= generation || claimant_catch_up_from_newer_enabled())
+                    && base.label_id == label_id
+            })
             .cloned()
     }
 

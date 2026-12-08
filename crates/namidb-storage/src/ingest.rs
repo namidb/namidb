@@ -8380,6 +8380,112 @@ mod tests {
         assert_eq!(lookup(&session, values).await, caught_up);
     }
 
+    /// 3.7 o-uniq: a concurrent-write fork pinned to a generation older than
+    /// the kept claimant map catches up from that newer map (the rows that
+    /// differ, applied backwards) instead of building its own from every
+    /// buffered row, and answers for its own, older state.
+    #[tokio::test]
+    async fn a_fork_older_than_the_kept_claimant_map_catches_up_from_it() {
+        let mut session = WriterSession::open_with_caches(
+            make_store(),
+            make_paths("ingest-claimant-catch-up-newer"),
+            SessionCaches {
+                sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                ..SessionCaches::none()
+            },
+        )
+        .await
+        .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        session.flush(unique_name_schema()).await.unwrap();
+        let id = |i: u128| NodeId::from_uuid(Uuid::from_u128(2_000_000 + i));
+        for i in 0..2_000u128 {
+            session
+                .upsert_node("Person", id(i), &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        async fn lookup(session: &WriterSession, values: &[String]) -> Vec<Option<NodeId>> {
+            session
+                .snapshot()
+                .batch_lookup_nodes_by_property("Person", "name", values)
+                .await
+                .unwrap()
+                .iter()
+                .map(|view| view.as_ref().map(|view| view.id))
+                .collect()
+        }
+        // The fork is taken before any claimant map exists.
+        let fork = session.fork_for_concurrent_write().unwrap();
+        // The writer moves on: a rename, a delete, a relabel and a new row,
+        // committed; then it builds the map of its newer state.
+        session
+            .upsert_node("Person", id(5), &node_record("renamed", Some(1)))
+            .unwrap();
+        session.tombstone_node("Person", id(6)).unwrap();
+        let mut moved = node_record("p7", Some(1));
+        moved.labels.clear();
+        session.upsert_node("Robot", id(7), &moved).unwrap();
+        session
+            .upsert_node("Person", id(9_999), &node_record("p9999", Some(1)))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        let values: Vec<String> = ["p5", "renamed", "p6", "p7", "p8", "p9999", "Alice", "p1999"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![
+                None,
+                Some(id(5)),
+                None,
+                None,
+                Some(id(8)),
+                Some(id(9_999)),
+                Some(alice),
+                Some(id(1_999)),
+            ]
+        );
+        let cache = session.property_index_cache().clone();
+        assert_eq!(cache.claimant_base_count(), 1);
+
+        // The fork answers for the state it was taken from.
+        let rows = cache.memtable_population_rows();
+        let older = lookup(&fork, &values).await;
+        assert_eq!(
+            older,
+            vec![
+                Some(id(5)),
+                None,
+                Some(id(6)),
+                Some(id(7)),
+                Some(id(8)),
+                None,
+                Some(alice),
+                Some(id(1_999)),
+            ]
+        );
+        let examined = cache.memtable_population_rows() - rows;
+        if crate::property_index::claimant_catch_up_enabled()
+            && crate::property_index::claimant_catch_up_from_newer_enabled()
+        {
+            assert!(
+                examined <= 8,
+                "the fork must catch up from the newer map, not read all 2,000 rows: read {examined}"
+            );
+        } else {
+            // Only an older or equal map: the fork builds its own in full.
+            assert!(examined >= 2_000, "read {examined}");
+        }
+        // The newer map stays the kept one.
+        assert_eq!(cache.claimant_base_count(), 1);
+        assert_eq!(lookup(&session, &values[..1]).await, vec![None]);
+    }
+
     #[tokio::test]
     async fn memtable_claimants_carry_incrementally_across_existing_node_auto_commits() {
         const NODE_COUNT: u64 = 2_000;
