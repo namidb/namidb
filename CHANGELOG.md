@@ -384,6 +384,33 @@ format 2). See **Upgrade and rollback**.
   the 16-connection mix completed about 10 to 20 percent more statements
   per second at both scale factors.
   One-connection latencies were unchanged or a few percent lower.
+
+- **Small reads come back from the NVMe tier after a restart or an
+  eviction.** The NVMe tier stores only entries of at least
+  `NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES` (64 KiB), so the exact small reads
+  of the read path (a node record from a node locator, a 4 KiB label-index
+  page, an equality-index leaf) lived in the RAM tier alone. After a
+  restart, or once a small container's RAM tier evicted them, each one was
+  an object-store GET again: on an S3-compatible store a restarted server
+  sent about 1,850 GETs for the first run of 80 interactive reads (16
+  query kinds, 5 parameter sets each, scale factor 0.1), against 2 for the
+  same reads warm. A small read that misses in RAM now reads the
+  device-sized span around it (the read widened to 64 KiB boundaries, at
+  most two of them) from the device, or fetches that span once, shared by
+  every small read of it in flight, writes it to the device only, and
+  copies the small read out of it (a copy, so RAM holds only what it
+  accounts). Measured in a container of 3 CPUs and 4 GiB on an
+  S3-compatible store: the first run after a restart sent 48 to 230 GETs
+  instead of about 1,850 to 1,930, the reads right after a bulk load sent
+  5,965 instead of 19,111, and the timed mixes that followed 37 instead of
+  477; answers are unchanged. Warm statements were already served from RAM
+  and are not changed; the latencies measured on a shared machine did not
+  move beyond its noise. Any failure on the span path falls back
+  to the exact read. Nothing changes without an NVMe tier.
+  `NAMIDB_NVME_CACHE_SMALL_READ_SPANS=0` restores the exact small GETs;
+  `namidb_range_cache_nvme_small_read_spans_total{outcome="hit"|"fetch"}`
+  counts small reads served from a device span and the spans fetched for
+  them.
 - **The scan gate only meters large scans.** `NAMIDB_MAX_CONCURRENT_SCANS`
   (default 4) gave a permit to every read whose plan held a label scan,
   whatever the label's size, so a few concurrent scans of a few thousand
@@ -1855,6 +1882,7 @@ under **Known differences**.
   | `NAMIDB_LATE_EXPAND_TOPN` | on | A streamed top-k feeds its last hop in growing chunks so its cut prunes the later endpoint reads; `0` sends every row through at once. |
   | `NAMIDB_TOPN_BELOW_EXPAND` | on | A top-k whose keys are bound before a trailing hop ranks the hop's input first; `0` expands every input row. |
   | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
+  | `NAMIDB_NVME_CACHE_SMALL_READ_SPANS` | on | A small read that misses in RAM is served from, or fetched as, the 64 KiB device span around it; `0` fetches exactly the small range, as 3.6 did. |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
