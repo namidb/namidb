@@ -1837,7 +1837,7 @@ under **Known differences**.
   Statements that started on the same committed rows built it at the same
   moment, one copy each, so 16 connections writing batches held 16 copies.
   The map of a committed state is now built once; the other statements wait
-  for it and share it. `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0` restores one
+  for it (each within its own deadline and cancel) and share it. `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0` restores one
   build per statement.
 - **Under steady batched writes the map was rebuilt from every buffered
   row after each commit.** A commit that lands while the map is being built

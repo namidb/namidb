@@ -2003,7 +2003,7 @@ impl<'mt> Snapshot<'mt> {
                 }
                 // One build per committed memtable: a caller that waited for
                 // a concurrent build of the same map takes its result.
-                let guard = cache.claimant_build_guard(cell);
+                let guard = cache.claimant_build_guard(cell)?;
                 if let Some(index) = cache.get_memtable_claimants(cell, label, property) {
                     return Ok(index);
                 }

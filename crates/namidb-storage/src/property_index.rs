@@ -1549,18 +1549,32 @@ impl PropertyIndexCache {
     /// Serialize claimant-map builds of `cell` (see
     /// [`MemtableClaimantCell::claimant_build`]). `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0`
     /// lets every caller build its own copy again.
+    ///
+    /// A caller waiting for another statement's build keeps its own
+    /// deadline, cancel flag and memory hook ([`crate::cancel::check`]): it
+    /// stops waiting with that error instead of blocking until the build it
+    /// waits for ends (which only that statement's guards bound).
     pub(crate) fn claimant_build_guard<'a>(
         &self,
         cell: &'a MemtableClaimantCell,
-    ) -> Option<std::sync::MutexGuard<'a, ()>> {
+    ) -> crate::error::Result<Option<std::sync::MutexGuard<'a, ()>>> {
         if !claimant_build_single_flight() {
-            return None;
+            return Ok(None);
         }
-        Some(
-            cell.claimant_build
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        let mut pause = std::time::Duration::from_micros(200);
+        loop {
+            match cell.claimant_build.try_lock() {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(Some(poisoned.into_inner()))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    crate::cancel::check()?;
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(5));
+                }
+            }
+        }
     }
 
     /// The last completed claimant map of `(label, property)`, when it was
@@ -2318,6 +2332,45 @@ mod tests {
 
     fn node(byte: u8) -> NodeId {
         NodeId::from_uuid(Uuid::from_bytes([byte; 16]))
+    }
+
+    /// A statement waiting for another statement's build of the same cell's
+    /// claimant map stops at its own cancel or deadline instead of waiting
+    /// for that build to end, and takes the guard once the build is done.
+    #[tokio::test]
+    // The held guard stands for another statement's build in progress.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_claimant_build_waiter_stops_at_its_own_cancel_and_deadline() {
+        let cache = PropertyIndexCache::new();
+        let cell = MemtableClaimantCell::default();
+        let held = cell.claimant_build.lock().unwrap();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancelled = crate::cancel::with_cancel_flag(flag, async {
+            cache
+                .claimant_build_guard(&cell)
+                .map(|guard| guard.is_some())
+        })
+        .await;
+        assert!(
+            matches!(cancelled, Err(crate::error::Error::Cancelled)),
+            "{cancelled:?}"
+        );
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(50);
+        let timed_out = crate::cancel::with_deadline(Some(deadline), async {
+            cache
+                .claimant_build_guard(&cell)
+                .map(|guard| guard.is_some())
+        })
+        .await;
+        assert!(
+            matches!(timed_out, Err(crate::error::Error::Timeout)),
+            "{timed_out:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Without an interrupt it takes the guard once the build is done.
+        drop(held);
+        assert!(matches!(cache.claimant_build_guard(&cell), Ok(Some(_))));
     }
 
     /// A value with one claimant (every unique key) is stored inline: an
