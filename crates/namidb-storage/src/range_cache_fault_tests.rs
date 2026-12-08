@@ -750,3 +750,107 @@ async fn a_reserved_device_serves_and_survives_a_restart() {
     );
     cache.close().await.unwrap();
 }
+
+/// Exact small reads (node records, index pages) are smaller than a device
+/// entry, so they live in the RAM tier only. Backed by device spans, a read
+/// evicted from RAM, or read again after a restart, is served from the
+/// device; without spans each one goes back to the object store.
+async fn small_reads(
+    fixture: &Fixture,
+    cache: &ImmutableRangeCache,
+    reads: &[Range<u64>],
+) -> (u64, u64) {
+    let mut remote = 0;
+    let mut remote_bytes = 0;
+    for (location, body) in &fixture.bodies {
+        let meta = fixture.store.head(location).await.unwrap();
+        let source = PinnedObjectRangeSource::from_meta_with_cache(
+            fixture.store.clone(),
+            meta,
+            Some(cache.clone()),
+        )
+        .unwrap();
+        let got = futures::future::join_all(
+            reads
+                .iter()
+                .map(|range| source.read_range_as(range.clone(), ReadGranularity::Block)),
+        )
+        .await;
+        for (range, got) in reads.iter().zip(got) {
+            assert_eq!(
+                got.unwrap(),
+                body.slice(range.start as usize..range.end as usize),
+                "{location} {range:?}"
+            );
+        }
+        remote += source.stats().remote_requests;
+        remote_bytes += source.stats().remote_bytes;
+        // One object at a time: a burst larger than the submit queue drops
+        // device writes by design (see `Fixture::read_all`).
+        device_wait(cache).await;
+    }
+    (remote, remote_bytes)
+}
+
+fn small_read_ranges() -> Vec<Range<u64>> {
+    // 24 reads of 235 bytes, three to a 16 KiB device unit, one crossing a
+    // unit boundary.
+    let mut reads: Vec<Range<u64>> = (0..8u64)
+        .flat_map(|unit| (0..3u64).map(move |i| unit * PAGE + 1_000 + i * 4_000))
+        .map(|start| start..start + 235)
+        .collect();
+    reads.push(3 * PAGE - 100..3 * PAGE + 135);
+    reads
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_reads_come_back_from_the_device_after_eviction_and_restart() {
+    let dir = disk_tempdir();
+    let fixture = Fixture::new().await;
+    let reads = small_read_ranges();
+    let cache = ImmutableRangeCache::open(fault_config(dir.path()))
+        .await
+        .unwrap();
+    // First pass: GETs of 16 KiB spans (8 units, plus the crossing read's
+    // own two-unit span), shared by the reads in flight, not one per read.
+    let (first, bytes) = small_reads(&fixture, &cache, &reads).await;
+    assert!(
+        first < (OBJECTS * reads.len()) as u64 / 2,
+        "{first} GETs for {} small reads",
+        OBJECTS * reads.len()
+    );
+    assert!(bytes >= OBJECTS as u64 * 8 * PAGE);
+    assert!(cache.device_stats().small_read_span_fetches >= OBJECTS as u64 * 9);
+    // The RAM tier forgets everything: the device spans answer.
+    cache.clear_memory();
+    let (evicted, _) = small_reads(&fixture, &cache, &reads).await;
+    assert_eq!(
+        evicted, 0,
+        "small reads went back to the store after eviction"
+    );
+    assert!(cache.device_stats().small_read_span_hits > 0);
+    // A restart: the device recovers the spans.
+    let cache = reopened(dir.path(), cache).await;
+    let (restarted, _) = small_reads(&fixture, &cache, &reads).await;
+    assert_eq!(
+        restarted, 0,
+        "small reads went back to the store after a restart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_small_read_spans_every_small_read_is_its_own_get() {
+    let dir = disk_tempdir();
+    let fixture = Fixture::new().await;
+    let reads = small_read_ranges();
+    let mut config = fault_config(dir.path());
+    config.device.small_read_spans = false;
+    let cache = ImmutableRangeCache::open(config).await.unwrap();
+    let (first, bytes) = small_reads(&fixture, &cache, &reads).await;
+    assert_eq!(first, (OBJECTS * reads.len()) as u64);
+    assert_eq!(bytes, (OBJECTS * reads.len() * 235) as u64);
+    cache.clear_memory();
+    let (evicted, _) = small_reads(&fixture, &cache, &reads).await;
+    assert_eq!(evicted, (OBJECTS * reads.len()) as u64);
+    assert_eq!(cache.device_stats().small_read_span_hits, 0);
+}
