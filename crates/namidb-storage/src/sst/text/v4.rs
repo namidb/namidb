@@ -10,7 +10,7 @@
 //! the already-authenticated posting metadata.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::io::{Cursor, Seek, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -2711,9 +2711,17 @@ impl TextV4Reader {
         let mut pending: Vec<MaxScoreCandidate> = Vec::new();
         let mut fetch_limit = MAXSCORE_FETCH_BLOCKS;
         let mut matched = Vec::with_capacity(terms);
+        // The current document's known term frequencies; copied into a
+        // pending candidate only when it is queued.
+        let mut scratch_tfs: Vec<(usize, u32)> = Vec::with_capacity(terms);
+        let mut essential_bits = essential_mask(&essential);
         let mut documents_evaluated = 0usize;
         let mut partition_dirty = true;
         let mut peak_bytes = 0usize;
+        // The modeled live bytes grow only when blocks load, the pending
+        // queue reallocates or the batch cache changes; between those the
+        // maximum cannot move, so it is evaluated only then.
+        let mut modeled_inputs: Option<(usize, usize)> = None;
 
         loop {
             if partition_dirty && top_k.len() == retained_k {
@@ -2746,6 +2754,7 @@ impl TextV4Reader {
                     break;
                 }
                 if moved {
+                    essential_bits = essential_mask(&essential);
                     merge_heap.clear();
                     for (index, cursor) in cursors.iter().enumerate() {
                         if essential[index] {
@@ -2760,7 +2769,7 @@ impl TextV4Reader {
                 }
             }
 
-            let (transient, _) = self
+            let (transient, loaded) = self
                 .load_block_max_heads(
                     cursors,
                     Some(&essential),
@@ -2769,12 +2778,16 @@ impl TextV4Reader {
                     posting_blocks_fetched,
                 )
                 .await?;
-            peak_bytes = peak_bytes.max(
-                cursor_live_bytes(cursors)
-                    .saturating_add(transient)
-                    .saturating_add(state.cache_bytes)
-                    .saturating_add(maxscore_pending_bytes(&pending, terms)),
-            );
+            let inputs = (pending.capacity(), state.cache_bytes);
+            if loaded || modeled_inputs != Some(inputs) {
+                modeled_inputs = Some(inputs);
+                peak_bytes = peak_bytes.max(
+                    cursor_live_bytes(cursors)
+                        .saturating_add(transient)
+                        .saturating_add(state.cache_bytes)
+                        .saturating_add(maxscore_pending_bytes(&pending, terms)),
+                );
+            }
             let Some(head) = merge_heap.pop() else {
                 break;
             };
@@ -2799,7 +2812,7 @@ impl TextV4Reader {
                 .current()
                 .ok_or_else(|| Error::invariant("text v4 MaxScore head lost its posting"))?
                 .doc_len;
-            let mut tfs = Vec::with_capacity(matched.len());
+            scratch_tfs.clear();
             for &index in &matched {
                 let posting = cursors[index]
                     .current()
@@ -2809,7 +2822,7 @@ impl TextV4Reader {
                         "text v4 postings disagree on a document length",
                     ));
                 }
-                tfs.push((index, posting.tf));
+                scratch_tfs.push((index, posting.tf));
             }
             for &index in &matched {
                 let cursor = &mut cursors[index];
@@ -2827,35 +2840,36 @@ impl TextV4Reader {
             if allowed.is_some_and(|mask| !mask.contains(doc)) {
                 continue;
             }
-            let known = essential
-                .iter()
-                .enumerate()
-                .filter(|(_, essential)| **essential)
-                .fold(0u64, |bits, (term, _)| bits | (1u64 << term));
-            let candidate = MaxScoreCandidate {
-                doc,
-                doc_len,
-                known,
-                tfs,
-            };
             if non_essential == 0 {
                 let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
                 push_ranked(
                     top_k,
                     retained_k,
                     doc,
-                    candidate.score(cursors, corpus_avg_len),
+                    score_tfs(&scratch_tfs, cursors, doc_len, corpus_avg_len),
                 );
                 partition_dirty |= previous != top_k.peek().map(|ranked| ranked.score.to_bits());
                 continue;
             }
             let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
-            let bound =
-                candidate.upper_bound(cursors, &essential, &mut queue_hints, corpus_avg_len)?;
+            let bound = maxscore_upper_bound(
+                doc,
+                partial_bound_tfs(&scratch_tfs, cursors, doc_len, corpus_avg_len)?,
+                essential_bits,
+                cursors,
+                &essential,
+                &mut queue_hints,
+            )?;
             if top_k.len() == retained_k && maxscore_margin(bound) < theta {
                 continue;
             }
-            pending.push(candidate);
+            pending.push(MaxScoreCandidate {
+                doc,
+                doc_len,
+                known: essential_bits,
+                tfs: scratch_tfs.clone(),
+                upper_bound: bound,
+            });
             if pending.len() >= fetch_limit * MAXSCORE_PENDING_PER_FETCH_BLOCK {
                 let frontier = essential_frontier(cursors, &essential);
                 let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
@@ -2925,14 +2939,23 @@ impl TextV4Reader {
             let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
             let full = top_k.len() == retained_k;
             let mut needed: Vec<(usize, usize)> = Vec::new();
-            let mut needed_set: HashSet<(usize, usize)> = HashSet::new();
+            // Candidates come in document order, so the blocks one term
+            // needs never go back: the last one needed per term is the set.
+            let mut last_needed: Vec<Option<usize>> = vec![None; cursors.len()];
             let mut needed_bytes = 0usize;
             let mut end = start;
             let mut hints = state.fetch_hints.clone();
+            let mut wanted = Vec::new();
             while end < pending.len() {
                 let candidate = &pending[end];
-                let mut wanted = Vec::new();
-                let mut bound = candidate.partial_bound(cursors, corpus_avg_len)?;
+                // The bound the candidate was queued with: the same known
+                // terms and the same covering blocks of the same terms.
+                let bound = candidate.upper_bound;
+                if full && maxscore_margin(bound) < theta {
+                    end += 1;
+                    continue;
+                }
+                wanted.clear();
                 for (term, cursor) in cursors.iter().enumerate() {
                     if essential[term] || candidate.has(term) {
                         continue;
@@ -2940,22 +2963,14 @@ impl TextV4Reader {
                     if let Some(block) =
                         block_covering(&cursor.blocks, &mut hints[term], candidate.doc)
                     {
-                        bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
-                            .ok_or_else(|| {
-                                Error::invariant("text v4 MaxScore bound became non-finite")
-                            })?;
                         if !state.cache.contains_key(&(term, block)) {
                             wanted.push((term, block));
                         }
                     }
                 }
-                if full && maxscore_margin(bound) < theta {
-                    end += 1;
-                    continue;
-                }
                 let (fresh, fresh_bytes) = wanted
                     .iter()
-                    .filter(|key| !needed_set.contains(key))
+                    .filter(|(term, block)| last_needed[*term] != Some(*block))
                     .fold((0usize, 0usize), |(count, bytes), (term, block)| {
                         (
                             count + 1,
@@ -2971,19 +2986,21 @@ impl TextV4Reader {
                     break;
                 }
                 needed_bytes = needed_bytes.saturating_add(fresh_bytes);
-                for key in wanted {
-                    if needed_set.insert(key) {
-                        needed.push(key);
+                for &(term, block) in &wanted {
+                    if last_needed[term] != Some(block) {
+                        last_needed[term] = Some(block);
+                        needed.push((term, block));
                     }
                 }
                 end += 1;
             }
             self.fetch_maxscore_blocks(cursors, &needed, state, postings_decoded)
                 .await?;
+            let mut fetched_tfs: Vec<(usize, u32)> = Vec::with_capacity(cursors.len());
             for candidate in &pending[start..end] {
                 let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
-                let mut bound = candidate.partial_bound(cursors, corpus_avg_len)?;
-                let mut tfs = candidate.tfs.clone();
+                let bound = candidate.upper_bound;
+                fetched_tfs.clear();
                 let mut missing = false;
                 for (term, cursor) in cursors.iter().enumerate() {
                     if essential[term] || candidate.has(term) {
@@ -2994,10 +3011,6 @@ impl TextV4Reader {
                     else {
                         continue;
                     };
-                    bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
-                        .ok_or_else(|| {
-                            Error::invariant("text v4 MaxScore bound became non-finite")
-                        })?;
                     let Some(postings) = state.cache.get(&(term, block)) else {
                         // Not fetched: this round's threshold already ruled the
                         // candidate out (checked again below).
@@ -3012,7 +3025,7 @@ impl TextV4Reader {
                                 "text v4 postings disagree on a document length",
                             ));
                         }
-                        tfs.push((term, postings[position].tf));
+                        fetched_tfs.push((term, postings[position].tf));
                     }
                 }
                 // Blocks are fetched only for candidates that could still
@@ -3025,18 +3038,17 @@ impl TextV4Reader {
                         "text v4 MaxScore candidate lost a non-essential block",
                     ));
                 }
-                tfs.sort_unstable_by_key(|(term, _)| *term);
-                let scored = MaxScoreCandidate {
-                    doc: candidate.doc,
-                    doc_len: candidate.doc_len,
-                    known: u64::MAX,
-                    tfs,
-                };
                 push_ranked(
                     top_k,
                     retained_k,
                     candidate.doc,
-                    scored.score(cursors, corpus_avg_len),
+                    score_merged_tfs(
+                        &candidate.tfs,
+                        &fetched_tfs,
+                        cursors,
+                        candidate.doc_len,
+                        corpus_avg_len,
+                    ),
                 );
             }
             // Later candidates have larger ordinals: blocks that end before
@@ -5591,63 +5603,96 @@ struct MaxScoreCandidate {
     /// document was reached (bit `i` is term `i`).
     known: u64,
     tfs: Vec<(usize, u32)>,
+    /// The upper bound it was queued with ([`maxscore_upper_bound`]): its
+    /// known contributions plus the covering block bounds of the terms not
+    /// known for it. Those terms stay non-essential, so it never changes.
+    upper_bound: f64,
+}
+
+/// Bit `i` set for every essential term `i`.
+fn essential_mask(essential: &[bool]) -> u64 {
+    essential
+        .iter()
+        .enumerate()
+        .filter(|(_, essential)| **essential)
+        .fold(0u64, |bits, (term, _)| bits | (1u64 << term))
+}
+
+/// Exact score of `tfs` (in term order), summed like the other scorers.
+fn score_tfs(tfs: &[(usize, u32)], cursors: &[PostingCursor], doc_len: u32, avg: f64) -> f64 {
+    let mut score = 0.0f64;
+    for (term, tf) in tfs {
+        score += bm25_term_score(cursors[*term].idf, *tf, doc_len as usize, avg);
+    }
+    score
+}
+
+/// [`score_tfs`] of the union of two disjoint lists each in term order,
+/// summed in term order (the order sorting their concatenation gives).
+fn score_merged_tfs(
+    left: &[(usize, u32)],
+    right: &[(usize, u32)],
+    cursors: &[PostingCursor],
+    doc_len: u32,
+    avg: f64,
+) -> f64 {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut score = 0.0f64;
+    while i < left.len() || j < right.len() {
+        let (term, tf) = if j == right.len() || (i < left.len() && left[i].0 < right[j].0) {
+            i += 1;
+            left[i - 1]
+        } else {
+            j += 1;
+            right[j - 1]
+        };
+        score += bm25_term_score(cursors[term].idf, tf, doc_len as usize, avg);
+    }
+    score
+}
+
+/// Conservative upper bound of the contributions of `tfs`.
+fn partial_bound_tfs(
+    tfs: &[(usize, u32)],
+    cursors: &[PostingCursor],
+    doc_len: u32,
+    avg: f64,
+) -> Result<f64> {
+    let mut bound = 0.0f64;
+    for (term, tf) in tfs {
+        let value = bm25_term_score(cursors[*term].idf, *tf, doc_len as usize, avg);
+        bound = next_up_nonnegative(bound + value.max(0.0))
+            .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
+    }
+    Ok(bound)
+}
+
+/// `partial` plus the block bounds of every non-essential term not in
+/// `known` whose block covers `doc`.
+fn maxscore_upper_bound(
+    doc: u64,
+    partial: f64,
+    known: u64,
+    cursors: &[PostingCursor],
+    essential: &[bool],
+    hints: &mut [usize],
+) -> Result<f64> {
+    let mut bound = partial;
+    for (term, cursor) in cursors.iter().enumerate() {
+        if essential[term] || known & (1u64 << term) != 0 {
+            continue;
+        }
+        if let Some(block) = block_covering(&cursor.blocks, &mut hints[term], doc) {
+            bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
+                .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
+        }
+    }
+    Ok(bound)
 }
 
 impl MaxScoreCandidate {
     fn has(&self, term: usize) -> bool {
         self.known & (1u64 << term) != 0
-    }
-
-    /// Exact score, summed in term (lexical) order like the other scorers.
-    fn score(&self, cursors: &[PostingCursor], corpus_avg_len: f64) -> f64 {
-        let mut score = 0.0f64;
-        for (term, tf) in &self.tfs {
-            score += bm25_term_score(
-                cursors[*term].idf,
-                *tf,
-                self.doc_len as usize,
-                corpus_avg_len,
-            );
-        }
-        score
-    }
-
-    /// Conservative upper bound of the known terms' contributions.
-    fn partial_bound(&self, cursors: &[PostingCursor], corpus_avg_len: f64) -> Result<f64> {
-        let mut bound = 0.0f64;
-        for (term, tf) in &self.tfs {
-            let value = bm25_term_score(
-                cursors[*term].idf,
-                *tf,
-                self.doc_len as usize,
-                corpus_avg_len,
-            );
-            bound = next_up_nonnegative(bound + value.max(0.0))
-                .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
-        }
-        Ok(bound)
-    }
-
-    /// Known contributions plus the block bounds of every non-essential term
-    /// whose block covers this document.
-    fn upper_bound(
-        &self,
-        cursors: &[PostingCursor],
-        essential: &[bool],
-        hints: &mut [usize],
-        corpus_avg_len: f64,
-    ) -> Result<f64> {
-        let mut bound = self.partial_bound(cursors, corpus_avg_len)?;
-        for (term, cursor) in cursors.iter().enumerate() {
-            if essential[term] || self.has(term) {
-                continue;
-            }
-            if let Some(block) = block_covering(&cursor.blocks, &mut hints[term], self.doc) {
-                bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
-                    .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
-            }
-        }
-        Ok(bound)
     }
 }
 
@@ -6927,6 +6972,53 @@ mod tests {
             fetched.1 < fetched.0,
             "MaxScore must read fewer blocks than the exhaustive scorer: {fetched:?}"
         );
+    }
+
+    /// MaxScore's merged scoring sums the known and the fetched term
+    /// frequencies in term order, exactly as sorting their concatenation
+    /// and summing did (bit for bit). The MaxScore-against-exhaustive tests
+    /// above check the whole scorer bit for bit.
+    #[test]
+    fn maxscore_merged_scores_equal_the_sorted_concatenation() {
+        let cursors = (0..12u32)
+            .map(|term| PostingCursor {
+                term: format!("t{term}"),
+                idf: 0.1 + f64::from(term).sqrt() * 1.37,
+                blocks: Vec::new(),
+                block_upper_bounds: Vec::new(),
+                next_block: 0,
+                postings: empty_postings(),
+                positions_bytes: 0,
+                keep_positions: false,
+                prefetched: VecDeque::new(),
+                prefetched_bytes: 0,
+                readahead_bytes: 0,
+                next_posting: 0,
+                skip_through: None,
+            })
+            .collect::<Vec<_>>();
+        for case in 0..2_000u64 {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            for term in 0..12usize {
+                let pick = (case.wrapping_mul(2_654_435_761) >> (term * 2)) & 3;
+                let tf = 1 + ((case >> term) % 7) as u32;
+                match pick {
+                    1 => left.push((term, tf)),
+                    2 => right.push((term, tf)),
+                    _ => {}
+                }
+            }
+            let doc_len = 5 + (case % 90) as u32;
+            let mut sorted = left.iter().chain(&right).copied().collect::<Vec<_>>();
+            sorted.sort_unstable_by_key(|(term, _)| *term);
+            assert_eq!(
+                score_merged_tfs(&left, &right, &cursors, doc_len, 41.5).to_bits(),
+                score_tfs(&sorted, &cursors, doc_len, 41.5).to_bits()
+            );
+        }
+        let essential = [true, false, true, true, false];
+        assert_eq!(essential_mask(&essential), 0b01101);
     }
 
     /// The decoded-block cache (`v4_block_cache.rs`): a repeated search is
