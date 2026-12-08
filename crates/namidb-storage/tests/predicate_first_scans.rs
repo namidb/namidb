@@ -242,18 +242,21 @@ async fn scans(snap: &Snapshot<'_>) -> Vec<String> {
 }
 
 /// The same scans with predicate-first on (three times: the projected
-/// structures are built on demand) and off.
+/// structures are built on demand; the last with the label ids paged from
+/// the sidecar instead of the in-memory label arrays) and off.
 async fn compare_scans(snap: &Snapshot<'_>) {
     set_scan_predicate_first_for_tests(Some(false));
     let whole = scans(snap).await;
     set_scan_predicate_first_for_tests(Some(true));
     for round in 0..3 {
+        namidb_storage::label_members::set_label_members_for_tests(Some(round < 2));
         let first = scans(snap).await;
         assert_eq!(whole.len(), first.len());
         for (a, b) in whole.iter().zip(first.iter()) {
             assert_eq!(a, b, "predicate-first scan differs (round {round})");
         }
     }
+    namidb_storage::label_members::set_label_members_for_tests(None);
 }
 
 /// Every index probe shape over random keys, as comparable strings.

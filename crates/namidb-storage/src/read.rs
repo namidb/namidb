@@ -8654,8 +8654,30 @@ impl<'mt> Snapshot<'mt> {
             {
                 continue;
             }
-            let Some(mut cursor) = self.label_posting_cursor(idx, label_id, after).await? else {
-                return Ok(None);
+            // 3.7: a filtered scan takes the label's ids from the in-memory
+            // label array when it is resident (or small enough to load now),
+            // a batch at a time from the last id taken, instead of paging the
+            // sidecar; the array was checked against the manifest's count
+            // when it was loaded.
+            let mut members = None;
+            if filter.is_some() {
+                let desc = &self.manifest.manifest.ssts[idx];
+                if let Some(source) = self.label_membership_source(desc).await? {
+                    // An empty array takes the cursor, whose missing count
+                    // sends the scan to its fallback.
+                    members = self
+                        .label_members_for(desc, &source, label_id.get())
+                        .await?
+                        .filter(|members| !members.is_empty());
+                }
+            }
+            let mut members_after = after.map(|id| *id.as_bytes());
+            let mut cursor = match members {
+                Some(_) => None,
+                None => match self.label_posting_cursor(idx, label_id, after).await? {
+                    Some(cursor) => Some(cursor),
+                    None => return Ok(None),
+                },
             };
             loop {
                 // A bare LIMIT never needs more candidates than rows it still
@@ -8665,8 +8687,26 @@ impl<'mt> Snapshot<'mt> {
                 } else {
                     CANDIDATE_BATCH
                 };
-                let Some(ids) = self.next_label_postings(&mut cursor, page_limit).await? else {
-                    return Ok(None);
+                let ids = match (&members, cursor.as_mut()) {
+                    (Some(members), _) => {
+                        let ids: Vec<NodeId> = members
+                            .ids_after(members_after)
+                            .take(page_limit)
+                            .map(|id| NodeId::from_uuid(Uuid::from_bytes(id)))
+                            .collect();
+                        if let Some(last) = ids.last() {
+                            members_after = Some(*last.as_bytes());
+                        }
+                        crate::cancel::check()?;
+                        ids
+                    }
+                    (None, Some(cursor)) => {
+                        let Some(ids) = self.next_label_postings(cursor, page_limit).await? else {
+                            return Ok(None);
+                        };
+                        ids
+                    }
+                    (None, None) => return Ok(None),
                 };
                 if ids.is_empty() {
                     break;
