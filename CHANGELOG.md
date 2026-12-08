@@ -265,6 +265,49 @@ format 2). See **Upgrade and rollback**.
 
 ### Changed
 
+- **Concurrent reads share fewer cache lines.** At 16 connections a
+  two-hop aggregate spent a fifth of the server's CPU in atomic
+  reference-count updates and a tenth waiting on one process-wide lock,
+  because every node read touched memory that every thread shares:
+  - The profiler's direct calls on the node lookup path (one per
+    node-cache hit) took its process-wide mutex even with profiling off.
+    They now return after one cached flag check unless
+    `NAMIDB_PROFILE_DUMP=1`.
+  - Node label sets are interned process-wide: a node's label set is a
+    one-pointer handle to a set in an append-only table (at most 4,096
+    sets and 1 MiB, never freed), so copying a node view, a cache hit or
+    a query value no longer updates a reference count shared by every
+    node with those labels. A new set past the table's bound falls back to
+    the reference-counted form. Equality, ordering and output are
+    unchanged. `NAMIDB_INTERN_LABEL_SETS=0` keeps every set
+    reference-counted.
+  - A node-cache entry keeps the view's size and its query-memory
+    estimate, computed once when the view first enters a cache; a hit
+    hands both back, so neither the cache's budget nor the query's memory
+    account weighs a cached view again (the numbers are the same). A
+    batch probe takes each cache shard's lock and counters once for all
+    of its keys (`NAMIDB_NODE_CACHE_GROUPED_PROBES=0` probes key by key),
+    and a view found in the shared cache is no longer also copied into
+    the statement's own cache (`NAMIDB_NODE_CACHE_L1_PROMOTE=1` copies it,
+    as before).
+  - A deadline probe reads the coarse monotonic clock first (8 ns against
+    35 ns for the precise clock on an arm64 host) and the precise clock only
+    within the last two clock ticks before the deadline, so a statement
+    timeout fires exactly when it did. `NAMIDB_COARSE_DEADLINE_CLOCK=0`
+    reads the precise clock on every probe.
+
+  The memory limit, row cap, deadlines and admission are unchanged, and the
+  caches stay inside their budgets. Answers are byte-identical to the
+  previous build on the interactive benchmark set at both scales.
+  Measured on the social-network dataset of the interactive set with the
+  previous build and this one up side by side on the same 16 CPUs of a
+  shared, heavily loaded host, alternated round by round (median of the
+  per-round ratios, so the spread is wide): at 16 connections the two-hop
+  forum aggregate took about 20 percent less time at scale factors 0.1 and
+  1, the friends-of-friends tag and company reads 8 to 15 percent less, and
+  the 16-connection mix completed about 10 to 20 percent more statements
+  per second at both scale factors.
+  One-connection latencies were unchanged or a few percent lower.
 - **The scan gate only meters large scans.** `NAMIDB_MAX_CONCURRENT_SCANS`
   (default 4) gave a permit to every read whose plan held a label scan,
   whatever the label's size, so a few concurrent scans of a few thousand
@@ -1508,6 +1551,10 @@ under **Known differences**.
   | `NAMIDB_KEY_COLUMN_RANGES` | on | A key-column block whose minimum and maximum a pushed endpoint filter refuses skips the filter; `0` evaluates every row. |
   | `NAMIDB_NODE_DIRECTORY` | on | Projected reads find rows through an in-memory id table per node SST and decide pushed endpoint filters on typed values; `0` uses binary search and evaluates every filter as an expression. |
   | `NAMIDB_SHARED_LABEL_SETS` | on | Decoded nodes share label sets; `0` gives every node its own. |
+  | `NAMIDB_INTERN_LABEL_SETS` | on | Label sets interned process-wide (at most 4,096 sets, 1 MiB); `0` keeps them reference-counted. |
+  | `NAMIDB_NODE_CACHE_GROUPED_PROBES` | on | A batch node-cache probe locks and counts each shard once; `0` probes key by key. |
+  | `NAMIDB_NODE_CACHE_L1_PROMOTE` | off | `1` also copies a view found in the shared node cache into the statement's own cache, as before 3.7. |
+  | `NAMIDB_COARSE_DEADLINE_CLOCK` | on | Deadline probes read the coarse clock first; `0` reads the precise clock on every probe. |
   | `NAMIDB_SHARED_ENDPOINT_VALUES` | on | A projected single hop shares one row value per endpoint; `0` builds one per row. |
   | `NAMIDB_EXPAND_ID_HASH` | on | An expansion's endpoint maps hash node ids with a folded multiply; `0` uses SipHash. |
   | `NAMIDB_LABEL_MEMBERS` | on | Label proofs from in-memory label arrays (an eighth of the adjacency tier); `0` reads the sidecar pages. |
