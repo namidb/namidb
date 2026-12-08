@@ -1308,6 +1308,25 @@ format 2). See **Upgrade and rollback**.
   per statement, and the reads that also walk a few relationships about 5%
   fewer. `NAMIDB_INDEX_PAGE_CACHE=0` reads every probe through the range
   reads again.
+- **A streamed top-k prunes every chunk of its last hop.** A top-k over
+  a chain of hops whose sort keys read the last hop's endpoint (`MATCH
+  (a)-[:KNOWS]-(f)<-[:HAS_CREATOR]-(m) WHERE m.date < $d RETURN ... ORDER
+  BY m.date DESC LIMIT 20`) hands the endpoint read a running cut: an
+  endpoint whose keys cannot enter the full heap is refused on its typed
+  cells, before a value is built. The hop resolved the endpoints of all its
+  input rows before the first row reached the heap, so the cut was still
+  empty while every endpoint was read and bound. The rows now enter that hop
+  in chunks that double from 4 to 1,024 input rows: the heap fills on the
+  first chunk, and every later chunk is read under the cut the earlier ones
+  set. The rows and their order, ties included, are those of one call (each
+  input row's rows are emitted together, in input order). On a generated
+  social graph of 0.33 million nodes, with one connection, the recent
+  messages of friends and friends of friends bind about 27,000 messages
+  instead of 117,000 and take 55 to 65 ms instead of 155 to 180 ms (560 to
+  580 ms instead of 700 to 800 ms at 3.2 million nodes), and those of
+  direct friends 4.4 to 5 ms instead of 7.6 to 9 ms (16 to 20 ms instead of
+  28 to 34 ms).
+  `NAMIDB_LATE_EXPAND_TOPN=0` sends every input row through the hop at once.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a
@@ -1673,6 +1692,7 @@ under **Known differences**.
   | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
   | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
   | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
+  | `NAMIDB_LATE_EXPAND_TOPN` | on | A streamed top-k feeds its last hop in growing chunks so its cut prunes the later endpoint reads; `0` sends every row through at once. |
   | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
 

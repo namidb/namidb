@@ -503,49 +503,58 @@ fn run_stages<'a>(
                 Ok(())
             };
             let borrowed = crate::exec::id_pipe::enabled();
-            let leftover = {
-                // 3.7 (`exec::id_pipe`): the stages above and the consumer
-                // only read the hop's rows.
-                let mut owned;
-                let emit = if borrowed {
-                    let forward: &mut ExpandSinkRef<'_> = &mut forward;
-                    ExpandEmit::Borrowed(forward)
-                } else {
-                    owned = |row: Row| forward(&row);
-                    let owned: &mut ExpandSink<'_> = &mut owned;
-                    ExpandEmit::Owned(owned)
+            // 3.7 (`exec::late_expand`): under a top-k's cut the rows enter
+            // the hop in growing chunks, so the cut the heap set on the
+            // earlier chunks prunes the endpoint reads of the later ones.
+            let mut chunks = super::late_expand::CutChunks::new(rows, last.cut.is_some());
+            let mut first = true;
+            while let Some(rows) = chunks.next_chunk(first) {
+                first = false;
+                crate::exec::limits::check_deadline()?;
+                let leftover = {
+                    // 3.7 (`exec::id_pipe`): the stages above and the consumer
+                    // only read the hop's rows.
+                    let mut owned;
+                    let emit = if borrowed {
+                        let forward: &mut ExpandSinkRef<'_> = &mut forward;
+                        ExpandEmit::Borrowed(forward)
+                    } else {
+                        owned = |row: Row| forward(&row);
+                        let owned: &mut ExpandSink<'_> = &mut owned;
+                        ExpandEmit::Owned(owned)
+                    };
+                    let expanded = execute_expand_projected_into(
+                        rows,
+                        expand.source,
+                        expand.edge_type,
+                        expand.direction,
+                        expand.rel_alias,
+                        expand.target_alias,
+                        expand.target_labels,
+                        None,
+                        expand.optional,
+                        false,
+                        ShortestMode::None,
+                        None,
+                        expand.unique_rels,
+                        snapshot,
+                        routing.edge_read_mode(expand.rel_alias, None),
+                        last.skip_materialize,
+                        None,
+                        false,
+                        last.projection,
+                        None,
+                        Some(emit),
+                        prefilter
+                            .as_ref()
+                            .map(|filter| filter as &dyn ProjectedNodeFilter),
+                        None,
+                    );
+                    expanded.await?
                 };
-                let expanded = execute_expand_projected_into(
-                    rows,
-                    expand.source,
-                    expand.edge_type,
-                    expand.direction,
-                    expand.rel_alias,
-                    expand.target_alias,
-                    expand.target_labels,
-                    None,
-                    expand.optional,
-                    false,
-                    ShortestMode::None,
-                    None,
-                    expand.unique_rels,
-                    snapshot,
-                    routing.edge_read_mode(expand.rel_alias, None),
-                    last.skip_materialize,
-                    None,
-                    false,
-                    last.projection,
-                    None,
-                    Some(emit),
-                    prefilter
-                        .as_ref()
-                        .map(|filter| filter as &dyn ProjectedNodeFilter),
-                    None,
-                );
-                expanded.await?
-            };
-            for row in &leftover {
-                forward(row)?;
+                for row in &leftover {
+                    forward(row)?;
+                }
             }
             return Ok(());
         }
