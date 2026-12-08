@@ -1511,6 +1511,20 @@ format 2). See **Upgrade and rollback**.
   searches went from about 240 to about 640 statements per second at one
   connection and from about 640 to about 1,720 at 16.
   `NAMIDB_TEXT_BLOCK_CACHE=0` decodes every block on every read again.
+- **Full-text scoring does less work per candidate.** The MaxScore scorer
+  of `search.bm25` recomputed each queued document's upper bound twice more
+  while completing it, looked each of its remaining terms up in an ordered
+  map and binary-searched that term's block for it, cloned and re-sorted
+  its term frequencies to score it, and checked each document's bound only
+  after reading its remaining terms. A queued document now keeps the bound
+  it was queued with (the same value: its remaining terms stay
+  non-essential), a document the risen threshold rules out is skipped
+  before any read, each remaining term's block is walked forward once for
+  the documents of a round, frequencies live in one list per queue, and the
+  score sums the same frequencies in the same term order, so rankings and
+  scores are bit-identical. With the decoded-block cache, on the corpus
+  above, searches use about 0.93 instead of 1.2 ms of CPU each at 16
+  connections and about 2,200 instead of 1,300 complete per second there.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a

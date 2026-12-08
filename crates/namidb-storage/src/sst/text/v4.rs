@@ -2714,6 +2714,8 @@ impl TextV4Reader {
         // The current document's known term frequencies; copied into a
         // pending candidate only when it is queued.
         let mut scratch_tfs: Vec<(usize, u32)> = Vec::with_capacity(terms);
+        // The known term frequencies of every queued candidate, back to back.
+        let mut pending_tfs: Vec<(usize, u32)> = Vec::new();
         let mut essential_bits = essential_mask(&essential);
         let mut documents_evaluated = 0usize;
         let mut partition_dirty = true;
@@ -2863,13 +2865,21 @@ impl TextV4Reader {
             if top_k.len() == retained_k && maxscore_margin(bound) < theta {
                 continue;
             }
+            let tfs_start = pending_tfs.len();
             pending.push(MaxScoreCandidate {
                 doc,
                 doc_len,
                 known: essential_bits,
-                tfs: scratch_tfs.clone(),
+                tfs: tfs_start..tfs_start + scratch_tfs.len(),
                 upper_bound: bound,
             });
+            // At most `terms` frequencies per queued candidate: sized with
+            // the queue, so the modeled pending bytes stay exact.
+            let wanted = pending.capacity().saturating_mul(terms);
+            if pending_tfs.capacity() < wanted {
+                pending_tfs.reserve_exact(wanted - pending_tfs.len());
+            }
+            pending_tfs.extend_from_slice(&scratch_tfs);
             if pending.len() >= fetch_limit * MAXSCORE_PENDING_PER_FETCH_BLOCK {
                 let frontier = essential_frontier(cursors, &essential);
                 let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
@@ -2877,6 +2887,7 @@ impl TextV4Reader {
                     cursors,
                     &essential,
                     &mut pending,
+                    &mut pending_tfs,
                     &mut state,
                     frontier,
                     fetch_limit,
@@ -2894,6 +2905,7 @@ impl TextV4Reader {
             cursors,
             &essential,
             &mut pending,
+            &mut pending_tfs,
             &mut state,
             None,
             fetch_limit,
@@ -2924,6 +2936,7 @@ impl TextV4Reader {
         cursors: &[PostingCursor],
         essential: &[bool],
         pending: &mut Vec<MaxScoreCandidate>,
+        pending_tfs: &mut Vec<(usize, u32)>,
         state: &mut MaxScoreState,
         frontier: Option<u64>,
         fetch_limit: usize,
@@ -2946,6 +2959,9 @@ impl TextV4Reader {
             let mut end = start;
             let mut hints = state.fetch_hints.clone();
             let mut wanted = Vec::new();
+            // Per term, the last block looked up and whether this round's
+            // batch cache holds it (the cache does not change while planning).
+            let mut held: Vec<Option<(usize, bool)>> = vec![None; cursors.len()];
             while end < pending.len() {
                 let candidate = &pending[end];
                 // The bound the candidate was queued with: the same known
@@ -2963,7 +2979,15 @@ impl TextV4Reader {
                     if let Some(block) =
                         block_covering(&cursor.blocks, &mut hints[term], candidate.doc)
                     {
-                        if !state.cache.contains_key(&(term, block)) {
+                        let present = match held[term] {
+                            Some((known, present)) if known == block => present,
+                            _ => {
+                                let present = state.cache.contains_key(&(term, block));
+                                held[term] = Some((block, present));
+                                present
+                            }
+                        };
+                        if !present {
                             wanted.push((term, block));
                         }
                     }
@@ -2997,9 +3021,18 @@ impl TextV4Reader {
             self.fetch_maxscore_blocks(cursors, &needed, state, postings_decoded)
                 .await?;
             let mut fetched_tfs: Vec<(usize, u32)> = Vec::with_capacity(cursors.len());
+            // Per term, the block the last candidate read and the position
+            // after the postings before it: candidates come in document
+            // order, so each block is walked forward once.
+            let mut current: Vec<Option<WalkedBlock>> = vec![None; cursors.len()];
             for candidate in &pending[start..end] {
                 let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
                 let bound = candidate.upper_bound;
+                // Blocks are fetched only for candidates that could still
+                // enter when the round was planned; the threshold only rises.
+                if top_k.len() == retained_k && maxscore_margin(bound) < theta {
+                    continue;
+                }
                 fetched_tfs.clear();
                 let mut missing = false;
                 for (term, cursor) in cursors.iter().enumerate() {
@@ -3011,27 +3044,31 @@ impl TextV4Reader {
                     else {
                         continue;
                     };
-                    let Some(postings) = state.cache.get(&(term, block)) else {
-                        // Not fetched: this round's threshold already ruled the
-                        // candidate out (checked again below).
+                    let slot = &mut current[term];
+                    if slot.as_ref().map(|(known, _, _)| *known) != Some(block) {
+                        *slot = state
+                            .cache
+                            .get(&(term, block))
+                            .map(|postings| (block, postings.clone(), 0));
+                    }
+                    let Some((_, postings, position)) = slot.as_mut() else {
                         missing = true;
                         continue;
                     };
-                    if let Ok(position) =
-                        postings.binary_search_by(|posting| posting.doc.cmp(&candidate.doc))
+                    while *position < postings.len() && postings[*position].doc < candidate.doc {
+                        *position += 1;
+                    }
+                    if let Some(posting) = postings
+                        .get(*position)
+                        .filter(|posting| posting.doc == candidate.doc)
                     {
-                        if postings[position].doc_len != candidate.doc_len {
+                        if posting.doc_len != candidate.doc_len {
                             return Err(Error::invariant(
                                 "text v4 postings disagree on a document length",
                             ));
                         }
-                        fetched_tfs.push((term, postings[position].tf));
+                        fetched_tfs.push((term, posting.tf));
                     }
-                }
-                // Blocks are fetched only for candidates that could still
-                // enter when the round was planned; the threshold only rises.
-                if top_k.len() == retained_k && maxscore_margin(bound) < theta {
-                    continue;
                 }
                 if missing {
                     return Err(Error::invariant(
@@ -3043,7 +3080,7 @@ impl TextV4Reader {
                     retained_k,
                     candidate.doc,
                     score_merged_tfs(
-                        &candidate.tfs,
+                        candidate.tfs(pending_tfs),
                         &fetched_tfs,
                         cursors,
                         candidate.doc_len,
@@ -3058,6 +3095,7 @@ impl TextV4Reader {
             start = end;
         }
         pending.clear();
+        pending_tfs.clear();
         Ok(())
     }
 
@@ -5602,7 +5640,9 @@ struct MaxScoreCandidate {
     /// Terms whose occurrence in `doc` is known: the essential terms when the
     /// document was reached (bit `i` is term `i`).
     known: u64,
-    tfs: Vec<(usize, u32)>,
+    /// Its known term frequencies: this range of the pending queue's
+    /// frequency list.
+    tfs: Range<usize>,
     /// The upper bound it was queued with ([`maxscore_upper_bound`]): its
     /// known contributions plus the covering block bounds of the terms not
     /// known for it. Those terms stay non-essential, so it never changes.
@@ -5694,7 +5734,15 @@ impl MaxScoreCandidate {
     fn has(&self, term: usize) -> bool {
         self.known & (1u64 << term) != 0
     }
+
+    fn tfs<'a>(&self, pending_tfs: &'a [(usize, u32)]) -> &'a [(usize, u32)] {
+        &pending_tfs[self.tfs.clone()]
+    }
 }
+
+/// A non-essential block MaxScore is completing candidates from: its index,
+/// its postings and the position after the postings already passed.
+type WalkedBlock = (usize, Arc<Vec<Posting>>, usize);
 
 /// Decoded non-essential blocks, keyed by `(term, block)`.
 struct MaxScoreState {
@@ -5730,6 +5778,8 @@ impl MaxScoreState {
     }
 }
 
+/// The pending queue's bytes: each queued candidate and room for `terms`
+/// frequencies of it (the frequency list is sized with the queue).
 fn maxscore_pending_bytes(pending: &Vec<MaxScoreCandidate>, terms: usize) -> usize {
     pending.capacity().saturating_mul(
         std::mem::size_of::<MaxScoreCandidate>()

@@ -97,7 +97,7 @@ pub fn clear_text_block_cache() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let freed = shard.bytes;
-        shard.entries = HashMap::new();
+        shard.entries = KeyMap::default();
         shard.bytes = 0;
         BYTES.fetch_sub(freed, Ordering::Relaxed);
     }
@@ -142,9 +142,51 @@ struct Entry {
     referenced: AtomicBool,
 }
 
+/// A multiply-rotate hasher for the cache's keys (segment ids, lengths and
+/// offsets the engine wrote, never client input): SipHash was a visible
+/// share of a warm search, which looks blocks up by the hundred.
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.write_u64(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type KeyMap<V> = HashMap<(BlockObject, Slot), V, std::hash::BuildHasherDefault<KeyHasher>>;
+
 #[derive(Default)]
 struct Shard {
-    entries: HashMap<(BlockObject, Slot), Entry>,
+    entries: KeyMap<Entry>,
     bytes: usize,
 }
 
