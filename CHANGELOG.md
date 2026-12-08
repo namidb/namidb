@@ -1786,11 +1786,11 @@ under **Known differences**.
     `NAMIDB_REPLICA_PIN_AFTER_ADMISSION=0` restores the 3.6 behaviour. The
     new metric is `namidb_replica_reads_repinned_total`.
   - A replica read that the read admission turned away (no slot or no
-    memory headroom within its window) is answered as that refusal (503
-    `overloaded` or `memory_pressure`). It becomes `replica_stale` only when
-    the store was declared unreachable while the read waited. Before, any
-    such refusal became `replica_stale` whenever the head was past the
-    bound. `NAMIDB_REPLICA_OVERLOAD_AS_STALE=1` restores the 3.6 answer.
+    memory headroom within its window) still answers `replica_stale` when
+    the head is past the bound, so a gateway falls back to the primary
+    instead of retrying a replica that cannot vouch for its data; while the
+    head is within the bound it answers `overloaded` or `memory_pressure`,
+    as in 3.6.
   - A replica's follower (head checks, the reads that apply a new version,
     leases) takes one of `NAMIDB_STORE_FOLLOWER_READS` (4) follower-only
     object-store read permits when statement reads hold every shared one.
@@ -2005,7 +2005,6 @@ under **Known differences**.
   | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
   | `NAMIDB_NVME_CACHE_SMALL_READ_SPANS` | on | A small read that misses in RAM is served from, or fetched as, the 64 KiB device span around it; `0` fetches exactly the small range, as 3.6 did. |
   | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
-  | `NAMIDB_REPLICA_OVERLOAD_AS_STALE` | off | `1`: a replica read turned away by the read admission answers `replica_stale` whenever the head is past the bound (3.6). |
   | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
 
