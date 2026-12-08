@@ -43,6 +43,7 @@ pub mod subquery_memo; // 3.7
 pub mod procedure_writes;
 pub mod rel_index;
 pub(crate) mod rel_page;
+pub mod routing_cache; // 3.7
 pub mod row;
 pub mod show;
 pub mod spatial;

@@ -881,6 +881,12 @@ format 2). See **Upgrade and rollback**.
   rows are the same. Any other use of the path (returning it, `nodes()`,
   `relationships()`, `size()`, collecting it) keeps the full read;
   `NAMIDB_LENGTH_ONLY_PATHS=0` turns this off.
+- **A cached plan is analysed once.** Every execution analysed its plan
+  again (which bindings are read, which properties each node needs, which
+  bindings each operator carries), about 4% of the CPU of a short read. The
+  server now keeps that analysis with the cached plan and reuses it while the
+  plan is the same (same operators, equal contents).
+  `NAMIDB_ROUTING_CACHE=0` analyses every execution, as before.
 ### Fixed
 
 Query correctness. A differential pass of about 400 queries against a

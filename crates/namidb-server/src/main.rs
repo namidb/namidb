@@ -655,6 +655,9 @@ fn main() -> anyhow::Result<()> {
     // ends the process, and this records why (see `NAMIDB_PANIC_LOG`).
     namidb_server::panic_log::install_from_env();
     raise_open_file_limit();
+    // 3.7: each cached plan is analysed once, not per execution
+    // (`NAMIDB_ROUTING_CACHE=0` analyses every execution).
+    namidb_query::exec::routing_cache::enable_from_env();
 
     let cli = Cli::parse();
     namidb_server::configure_sweep_guards(namidb_server::SweepGuards {

@@ -245,7 +245,7 @@ pub async fn execute_flat_path(
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    let routing = PlanRouting::analyze(plan);
+    let routing = crate::exec::routing_cache::routing(plan);
     execute_inner_with_routing(plan, snapshot, params, None, &routing).await
 }
 
@@ -257,7 +257,7 @@ pub async fn execute_factor_path(
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    let routing = PlanRouting::analyze(plan);
+    let routing = crate::exec::routing_cache::routing(plan);
     let mem_base = crate::exec::memory::frame_base();
     let set = execute_factor_inner_with_routing(plan, snapshot, params, None, &routing).await?;
     crate::exec::limits::check_row_cap(set.cardinality())?;
