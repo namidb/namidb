@@ -352,6 +352,31 @@ format 2). See **Upgrade and rollback**.
   less. Most of what remains of such a query is decoding each endpoint's
   whole record to read its sort key: a node-view cache large enough for the
   working set (`NAMIDB_NODE_CACHE_BUDGET_MIB`) removes most of it when warm.
+- **Streamed expansions build rows only for what they keep.** The last hop
+  of a streamed top-k or aggregate (and of the fused single-hop aggregate)
+  copied its input row once per relationship, bound the relationship and the
+  endpoint into the copy and handed it over by value, even though the heap
+  kept a handful of those rows and the fold one value per group. The hop now
+  binds each relationship of an input row into one working row in place and
+  lends it: a fold copies only the values a group keeps, a top-k copies a row
+  only when it enters the heap, Filters right after an inner hop of a
+  pipeline are evaluated before the row is copied (only survivors are), and a
+  single hop moves an input row into its last result instead of copying it
+  again. A single hop whose rows are collected binds one shared value per
+  endpoint instead of one per row (at most 65,536 per hop, counted against
+  the query memory budget), endpoint membership uses the hop's integer-keyed
+  hash, a seed whose whole relationship list the seed window resolved skips
+  the per-row coverage check, and a fused aggregate over a chain the streamed
+  pipeline runs leaves it to that pipeline. Rows, their order, groups,
+  `OPTIONAL MATCH` nulls, parallel relationships and the row cap, deadline
+  and memory checks are unchanged; `NAMIDB_ID_PIPELINES=0` restores the
+  copy per relationship. With one connection and warm caches, server CPU
+  time per query fell 6 to 14% on IC3, IC5, IC6, IC9, IC10, IC12 and IC14
+  at LDBC SNB scale factor 0.1 (3 to 9% fewer instructions) and 2 to 9%
+  fewer instructions at scale factor 1 (IC6 about 28% less CPU time); the
+  short reads are unchanged. Most of what remains of these queries is
+  outside the hop: reading endpoint records, joins over the expanded rows
+  and per-row memory accounting.
 - **A streamed single-hop aggregate counts what it holds against the row
   cap.** `MATCH (a)-[:R]->(b) RETURN a.k, count(*)` (any aggregate with a
   streamed fold, over one hop and its filters) folds each expanded row as the
@@ -1376,6 +1401,7 @@ under **Known differences**.
   | `NAMIDB_PROJECTED_READ_CACHE_MIB` | an eighth of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, inside it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
   | `NAMIDB_LOCAL_PAGE_CACHE_READS` | on (Linux) | Page-cache hits of `file://` range reads on the calling thread; `0` sends every read to the I/O threads. |
   | `NAMIDB_STREAM_PIPE` | on | Top-k and aggregates stream through expansions; `0` restores the materialising path. |
+  | `NAMIDB_ID_PIPELINES` | on | Streamed expansions lend their rows to the consumer and copy only what is kept; `0` restores the copy per relationship. |
   | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
   | `NAMIDB_EXPAND_INTO_SET`, `NAMIDB_SEMI_APPLY_BATCH` | on | Bound-end sets and batched `[NOT] EXISTS`; `0` restores the per-row paths. |
   | `NAMIDB_ANCHOR_SELECTIVITY` / `NAMIDB_ANCHOR_SCAN_PREDICATES` | on / on | Chains toward a bound node walk from it (also with a filtered first node); `0` keeps the written plan. |
