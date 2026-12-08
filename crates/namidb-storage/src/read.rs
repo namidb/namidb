@@ -8358,9 +8358,6 @@ impl<'mt> Snapshot<'mt> {
         Some(total)
     }
 
-    /// Validate the additive metadata attached to one node SST and return its
-    /// live physical row count. Empty `per_label_counts` is the legacy marker:
-    /// it can still answer the global count, but never a label count.
     /// 3.7 o-uniq: an upper bound, from manifest metadata alone (no I/O), on
     /// the nodes labelled `label` this snapshot can hold: every node SST's
     /// per-label count (its whole row count when it has none) plus every
@@ -8396,6 +8393,9 @@ impl<'mt> Snapshot<'mt> {
         total
     }
 
+    /// Validate the additive metadata attached to one node SST and return its
+    /// live physical row count. Empty `per_label_counts` is the legacy marker:
+    /// it can still answer the global count, but never a label count.
     fn validated_node_descriptor_live_count(&self, desc: &SstDescriptor) -> Option<u64> {
         let tombstones = match &desc.kind_specific {
             crate::manifest::KindSpecificStats::Nodes { tombstone_count } => *tombstone_count,

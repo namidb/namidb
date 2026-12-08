@@ -1918,28 +1918,30 @@ under **Known differences**.
   `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS=0` leaves them out.
 - **A unique check on a large label loaded the whole label.** A `CREATE`,
   `MERGE` or `SET` of a unique key that the writer's unique index could not
-  answer yet was seeded from the equality index on disk only while the
-  writer had at most 512 staged rows and the batch had taken fewer than 64
-  such seeds; past either limit it read every node of the label into memory
-  and kept one entry per node. With 16 connections writing batches into a
-  label of four million nodes the staged rows were always past the limit,
-  so the checks loaded the label again after each memory-pressure pass, and
-  the process ran out of memory (concurrent writes refused that scan and
-  waited for the writer). The unique map now records the key of every
-  staged node of its label (one pass over the staged rows when it is
-  created, then each staged write), so a seed checks only the stored
-  candidates of the requested keys against their staged versions, one point
-  read each, at any number of staged rows; and on a label that may hold more
-  than `NAMIDB_UNIQUE_SCAN_MAX_ROWS` nodes (default 65,536, from the
-  manifest) a check keeps seeding past the 64-seed limit instead of loading
-  the label. A label scan remains only for keys the disk index cannot answer
-  (an SST written before numeric keys were indexed, a composite key without
-  an index); it now reads only the key properties and keeps only their
-  values. A memory-pressure pass that clears the unique index while a check
-  is seeding now waits for that check (a few point reads) instead of sending
-  it to the label scan. Uniqueness is as strict as before. `NAMIDB_UNIQUE_STAGED_TRACKING=0`,
+  answer yet was seeded from the equality index on disk only while the writer
+  had at most 512 staged rows and the batch had taken fewer than 64 such
+  seeds; past either limit it read every node of the label into memory and
+  kept one entry per node. With 16 connections writing batches into a label of
+  four million nodes the staged rows were always past the limit, so the checks
+  loaded the label again after each memory-pressure pass, and the process ran
+  out of memory (concurrent writes refused that scan and waited for the
+  writer). The unique map now records the key of every staged node of its
+  label (one pass over the staged rows when it is created, then each staged
+  write), so a seed checks only the stored candidates of the requested keys
+  against their staged versions, one point read each, at any number of staged
+  rows; and on a label that may hold more than `NAMIDB_UNIQUE_SCAN_MAX_ROWS`
+  nodes (default 65,536, from the manifest) a check keeps seeding past the
+  64-seed limit instead of loading the label. A label scan remains only for
+  keys the disk index cannot answer (an SST written before numeric keys were
+  indexed, a composite key without an index); it now reads only the key
+  properties and keeps only their values, charged to the statement's memory
+  budget while it runs, so a label too large for that budget stops the
+  statement with a memory error instead of the process. A memory-pressure pass
+  that clears the unique index while a check is seeding now waits for that
+  check (a few point reads) instead of sending it to the label scan.
+  Uniqueness is as strict as before. `NAMIDB_UNIQUE_STAGED_TRACKING=0`,
   `NAMIDB_UNIQUE_SCAN_MAX_ROWS=0` and `NAMIDB_UNIQUE_SCAN_PROJECTION=0`
-  restore each part of the 3.6 behaviour. New counters on `/metrics`:
+  restore each part of the 3.6 behaviour. New counters on `/v0/metrics`:
   `namidb_unique_population_scans_total`, `namidb_unique_tracking_maps_total`,
   `namidb_unique_large_label_seeds_total` and
   `namidb_unique_deferred_resets_total`.

@@ -1714,19 +1714,30 @@ impl WriterSession {
         let staged = self.pending_has_node_mutations();
         unique_seed::POPULATION_SCANS.fetch_add(1, Ordering::Relaxed);
         if unique_scan_projection_enabled() {
+            // The decoded rows and the keys kept so far are charged to the
+            // statement's memory budget while the scan runs, so a label too
+            // large for it stops the statement with a memory error instead
+            // of growing the process past its limit.
             let mut keys: Vec<(NodeId, crate::unique_index::UniqueKey)> = Vec::new();
+            let mut charge = crate::cancel::TransientCharge::new(0)?;
+            let mut uncharged = 0usize;
             self.overlay_snapshot()
-                .visit_label_with_projection(label, &names, |view| -> Result<()> {
+                .visit_label_with_projection_charged(label, &names, |view| -> Result<()> {
                     if let Some(key) =
                         crate::unique_index::encode_node_key(&names, &view.properties)
                     {
+                        uncharged = uncharged.saturating_add(unique_key_footprint(&key));
                         keys.push((view.id, key));
+                        if uncharged >= POPULATION_CHARGE_STEP {
+                            charge.grow(std::mem::take(&mut uncharged))?;
+                        }
                     }
                     Ok(())
                 })
                 .await?;
             self.unique_index
                 .populate_keys(label, &names, keys.into_iter(), staged);
+            drop(charge);
         } else {
             let views = self.overlay_snapshot().scan_label(label).await?;
             if staged {
@@ -5709,6 +5720,27 @@ fn upsert_property_flags(
     }
     Ok(())
 }
+
+/// 3.7 o-uniq: bytes a populated unique map keeps per node for `key`: the
+/// key's parts (and their heap strings), the node id twice (holder and
+/// reverse entry) and the two hash-table slots.
+fn unique_key_footprint(key: &crate::unique_index::UniqueKey) -> usize {
+    let heap: usize = key
+        .iter()
+        .map(|part| match part {
+            crate::unique_index::UniqueKeyPart::Str(s) => s.len(),
+            crate::unique_index::UniqueKeyPart::Bytes(b) => b.len(),
+            _ => 0,
+        })
+        .sum();
+    2 * key.len() * std::mem::size_of::<crate::unique_index::UniqueKeyPart>()
+        + 2 * heap
+        + 4 * std::mem::size_of::<NodeId>()
+        + 64
+}
+
+/// 3.7 o-uniq: a population scan charges its kept keys in steps this large.
+const POPULATION_CHARGE_STEP: usize = 1 << 20;
 
 #[cfg(test)]
 mod tests {
