@@ -2031,9 +2031,15 @@ under **Known differences**.
   before or after, and the node batches after the burst were as fast or
   faster (medians 54/38 at 3 GiB, 81/65 at 4 GiB, 107/63 at 8 GiB). With
   no burst before them they run at about 120 statements/s at 2 and 3 GiB,
-  before and after. **2 GiB is the memory floor for this write load as
-  measured**; smaller containers were not measured and are not supported
-  for it.
+  before and after. A second, independent run of the same probe (eight
+  probes at once on one host) killed no run of this build at 2, 3, 4 or
+  8 GiB, with or without the unique key, including with the derived default
+  cache maximum at 2 GiB; at 2 GiB, 40 relationship statements followed by
+  600 node statements finished in 16 to 27 seconds. After a relationship
+  burst the node batches that follow are slower than without one, at every
+  container size, because the burst's flush and compaction work runs beside
+  them. **2 GiB is the memory floor for this write load as measured**;
+  smaller containers were not measured and are not supported for it.
 
 ### Known differences
 
@@ -2235,6 +2241,9 @@ under **Known differences**.
   | `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps complete unique maps (loaded by a label scan) up to this many bytes in all, so the next check does not scan the label again; `0` drops them, as 3.6 did. |
   | `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` | on | A concurrent write taken before the last commits starts its write-lookup map from the newer one; `0` builds it from every buffered row. |
   | `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps the write-lookup maps of the buffered rows up to this many bytes; `0` drops them, as before. |
+  | `NAMIDB_ALLOCATOR_PRESSURE_RETURN` | on | From 80% of `NAMIDB_MEMORY_MAX_BYTES` until resident memory is back under 75%, freed memory goes back to the operating system at once and a statement ending on a blocking thread returns that thread's free pages; `0` keeps the normal purge delay (3.6). Needs a memory ceiling. |
+  | `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT` | `500` ms | A write that finds no memory room for a concurrent-write fork releases the writer and waits for room once, at most this long and never past its deadline, before it forks or runs on the writer; `0` goes straight to the writer (3.6). |
+  | `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING` | on | An unset `NAMIDB_CACHE_MAX_BYTES` is 1 GiB or a quarter of the resolved `NAMIDB_MEMORY_MAX_BYTES`, whichever is smaller; `0` keeps 1 GiB whatever the ceiling (3.6). An explicit `NAMIDB_CACHE_MAX_BYTES` is always kept. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
