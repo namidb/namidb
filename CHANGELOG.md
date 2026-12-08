@@ -30,7 +30,13 @@ as a hash join, endpoints are read only for the properties a query uses,
 relationships are read a frontier at a time, rows share their node values,
 and the node-view cache survives scans and no longer serialises readers.
 Short reads reuse the plan of a repeated statement and no longer queue
-behind long reads. **The node storage layout changes (storage format 4):**
+behind long reads, and only scans of large labels take a scan permit. Label
+scans test their predicates before building nodes, projected reads find
+rows through an in-memory id table, index probes and relationship property
+pages are held decoded (the latter as typed columns), neighbour lists come
+straight from the in-memory adjacency, shortest-path searches walk the
+topology alone, and streamed expansions and rows copy and size less.
+**The node storage layout changes (storage format 4):**
 node SSTs gain typed key columns for small properties, which projected reads
 answer from. A database written by any earlier release opens, reads and
 writes with no conversion step and gains key columns as it compacts (or at
