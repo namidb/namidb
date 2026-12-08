@@ -234,6 +234,11 @@ const KEPT: &[&str] = &[
     // last() is not head().
     "MATCH (b:P)-[l:L]->(m:M) WITH b, m ORDER BY m.k \
      WITH b, last(collect(m.k)) AS h RETURN b.k AS b, h ORDER BY b",
+    // A WHERE between the sort and the grouping, under a key that can fail:
+    // the sort evaluated it on the rows the WHERE drops too (same error).
+    "MATCH (b:P)-[l:L]->(m:M) WITH b, m ORDER BY 10 / (m.k - 7) WHERE m.k <> 7 \
+     WITH b, head(collect(m.k)) AS h RETURN b.k AS b, h ORDER BY b",
+    "MATCH (m:M) WITH m ORDER BY m.k / 0 WHERE m.k < 0 RETURN head(collect(m.k)) AS v",
 ];
 
 #[tokio::test]

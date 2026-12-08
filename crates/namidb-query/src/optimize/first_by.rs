@@ -42,7 +42,9 @@
 //!   are all null yields an empty list, whose `head()` is null, as before;
 //! * the keys are evaluated for every row, as the sort did, and the
 //!   collected argument for every row unless it cannot fail
-//!   ([`arg_cannot_fail`]), so the same errors are raised.
+//!   ([`arg_cannot_fail`]), so the same errors are raised; a Filter between
+//!   the sort and the grouping is allowed only when no key can fail, since
+//!   the sort also evaluated its keys on the rows that Filter drops.
 //!
 //! The keys are evaluated where the sort evaluated them: when Projects sit
 //! between the sort and the aggregate, the lowest one also computes each key
@@ -101,6 +103,15 @@ pub fn arg_cannot_fail(expr: &Expression) -> bool {
         ExpressionKind::List(items) => items.iter().all(arg_cannot_fail),
         ExpressionKind::Map(map) => map.entries.iter().all(|(_, v)| arg_cannot_fail(v)),
         _ => false,
+    }
+}
+
+/// [`arg_cannot_fail`], plus property reads of such an expression (a
+/// property of a non-map value reads as null; it never raises).
+fn key_cannot_fail(expr: &Expression) -> bool {
+    match &expr.kind {
+        ExpressionKind::Property(access) => key_cannot_fail(&access.target),
+        _ => arg_cannot_fail(expr),
     }
 }
 
@@ -181,20 +192,34 @@ fn rewrite(plan: &mut LogicalPlan) {
     }
     // Down to the sort through row-wise operators only.
     let mut cur: &LogicalPlan = agg_input;
+    let mut filtered = false;
     loop {
         match cur {
             LogicalPlan::Project {
                 input,
                 distinct: false,
                 ..
+            } => cur = input,
+            LogicalPlan::Filter { input, .. } => {
+                filtered = true;
+                cur = input;
             }
-            | LogicalPlan::Filter { input, .. } => cur = input,
             LogicalPlan::TopN {
                 keys,
                 skip: RowCount::Const(0),
                 limit: RowCount::Const(u64::MAX),
                 ..
-            } if !keys.is_empty() => break,
+            } if !keys.is_empty() => {
+                // The sort evaluated its keys on every row, including the
+                // rows a Filter above it then drops; once folded, the keys
+                // are evaluated only on the rows that pass. So a Filter in
+                // between is allowed only when no key can fail, or a key
+                // that raised an error on a dropped row would now answer.
+                if filtered && !keys.iter().all(|key| key_cannot_fail(&key.expression)) {
+                    return;
+                }
+                break;
+            }
             _ => return,
         }
     }
