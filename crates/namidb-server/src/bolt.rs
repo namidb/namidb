@@ -1539,7 +1539,12 @@ impl ServerBackend {
                         manifest.version,
                         &catalog,
                     ) {
-                        Ok(replanned) if !replanned.contains_write() => {
+                        // A re-planned read is authorized again (see the
+                        // HTTP `run_cypher`).
+                        Ok(replanned)
+                            if !replanned.contains_write()
+                                && self.authz_denied(&replanned).await.is_none() =>
+                        {
                             // The planned snapshot is let go at once.
                             drop(owned);
                             (newer.commit(), replanned)

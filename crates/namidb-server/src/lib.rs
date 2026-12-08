@@ -6632,7 +6632,17 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                     .statement_cache
                     .plan(&req.query, &parsed, manifest.version, &catalog)
                 {
-                    Ok(replanned) if !replanned.contains_write() => {
+                    // The plan it runs is the one the authorization hook
+                    // judged: a re-planned read is checked again, and keeps
+                    // its first plan if the hook does not allow it.
+                    Ok(replanned)
+                        if !replanned.contains_write()
+                            && state
+                                .authz
+                                .check(principal, &state.namespace, &replanned)
+                                .await
+                                .is_ok() =>
+                    {
                         // The planned snapshot is let go at once.
                         drop(owned);
                         (newer.commit(), replanned)
@@ -9188,7 +9198,16 @@ async fn run_cypher_multi(
                     .statement_cache
                     .plan(&req.query, &parsed, manifest.version, &catalog)
                 {
-                    Ok(replanned) if !replanned.contains_write() => {
+                    // A re-planned read is authorized again (see
+                    // `run_cypher`).
+                    Ok(replanned)
+                        if !replanned.contains_write()
+                            && shared
+                                .authz
+                                .check(principal, &ns_state.namespace, &replanned)
+                                .await
+                                .is_ok() =>
+                    {
                         // The planned snapshot is let go at once.
                         drop(owned);
                         (newer.commit(), replanned)
