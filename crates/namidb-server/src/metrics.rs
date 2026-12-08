@@ -2902,6 +2902,42 @@ fn render_graph_routes(out: &mut String) {
             "namidb_projected_read_chunks_total{{route=\"{route}\"}} {value}"
         );
     }
+    // 3.7: decoded relationship property pages, also outside
+    // NAMIDB_CACHE_MAX_BYTES.
+    let _ = writeln!(
+        out,
+        "# HELP namidb_edge_property_page_cache_bytes Bytes held by the decoded relationship \
+         property-page cache (budget NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES, in addition to \
+         NAMIDB_CACHE_MAX_BYTES)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_edge_property_page_cache_bytes gauge");
+    let _ = writeln!(
+        out,
+        "namidb_edge_property_page_cache_bytes {}",
+        namidb_storage::edge_property_pages::edge_property_page_cache_usage_bytes()
+    );
+    let (page_hits, page_misses) =
+        namidb_storage::edge_property_pages::edge_property_page_cache_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_edge_property_page_reads_total Relationship property-page reads: answered \
+         from the decoded-page cache (hit), decoded into it (miss), or answered by another \
+         reader's decode of the same page (wait)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_edge_property_page_reads_total counter");
+    for (result, value) in [
+        ("hit", page_hits),
+        ("miss", page_misses),
+        (
+            "wait",
+            namidb_storage::edge_property_pages::edge_property_page_cache_waits(),
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_edge_property_page_reads_total{{result=\"{result}\"}} {value}"
+        );
+    }
     let _ = writeln!(
         out,
         "# HELP namidb_existence_proof_total Node existence proofs over more than 8 labels \
@@ -3344,6 +3380,8 @@ mod tests {
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"pool\"} 0"));
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"process\"} 0"));
         assert!(with_memory.contains("namidb_range_cache_enabled "));
+        assert!(with_memory.contains("namidb_edge_property_page_cache_bytes "));
+        assert!(with_memory.contains("namidb_edge_property_page_reads_total{result=\"wait\"} "));
         assert!(with_memory.contains("namidb_range_cache_bytes{tier=\"ram\",kind=\"usage\"} "));
         assert!(with_memory.contains("namidb_range_cache_lookups_total{outcome=\"memory_hit\"} "));
         assert!(with_memory.contains("namidb_range_cache_remote_fetches_total "));
