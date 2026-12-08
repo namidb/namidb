@@ -735,10 +735,12 @@ where
         // The fork reads the objects of this manifest: keep them from the
         // janitor until it is done.
         let pin = snapshot.pin_version(writer.manifest_version());
+        // Reserve before the writer is released: every admission check runs
+        // under the writer, so the next one already sees this fork.
+        let reservation = ForkReservation::take(reserve);
         drop(writer);
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
-        let reservation = ForkReservation::take(reserve);
         let (returned_plan, returned_params, run) = {
             let _in_flight = InFlight::enter();
             crate::statement::run_write_off_runtime({
