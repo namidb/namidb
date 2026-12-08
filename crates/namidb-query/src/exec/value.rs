@@ -11,6 +11,8 @@ use namidb_core::id::NodeId;
 use namidb_core::value::Value as CoreValue;
 use namidb_storage::{EdgeView, NodeView};
 
+pub use super::node_props::{NodeProps, PropKey};
+
 /// 3.7: how a JSON transport spells a non-finite float, which JSON numbers
 /// cannot hold: `"NaN"`, `"Infinity"` or `"-Infinity"` (the strings Neo4j's
 /// HTTP API and Jackson write). `None` for a finite float, and for every
@@ -137,7 +139,10 @@ pub struct NodeValue {
     /// Shared with the storage view it was read from (see
     /// [`namidb_storage::LabelSet`]).
     pub labels: namidb_storage::LabelSet,
-    pub properties: BTreeMap<String, RuntimeValue>,
+    /// 3.7: one vector of entries sorted by key string, keys interned (see
+    /// [`NodeProps`]); behaves as the `BTreeMap<String, RuntimeValue>` it
+    /// replaces.
+    pub properties: NodeProps,
     /// 3.7: the node's heap estimate, computed once by the working-memory
     /// accounting (`exec::memory`) instead of walking its properties for
     /// every row and every operator that holds it. A copy starts unknown;
@@ -253,17 +258,14 @@ impl RelValue {
 
 impl From<NodeView> for NodeValue {
     fn from(v: NodeView) -> Self {
-        NodeValue::from_owned_filtered(v, |_| true)
+        let room = v.properties.len();
+        NodeValue::from_owned_kept(v, |_| true, Some(room))
     }
 }
 
 impl NodeValue {
     /// A node value (its heap estimate not yet computed).
-    pub fn new(
-        id: NodeId,
-        labels: namidb_storage::LabelSet,
-        properties: BTreeMap<String, RuntimeValue>,
-    ) -> Self {
+    pub fn new(id: NodeId, labels: namidb_storage::LabelSet, properties: NodeProps) -> Self {
         NodeValue {
             id,
             labels,
@@ -275,39 +277,39 @@ impl NodeValue {
     /// The properties, to change in place: the remembered heap estimate is
     /// dropped.
     #[inline]
-    pub fn properties_mut(&mut self) -> &mut BTreeMap<String, RuntimeValue> {
+    pub fn properties_mut(&mut self) -> &mut NodeProps {
         self.heap.forget();
         &mut self.properties
     }
 
     /// A node value carrying only the properties in `keep` (all of them
     /// with `None`). Id and labels are always whole (the label set is
-    /// shared, not copied). Only the kept values are cloned and converted.
+    /// shared, not copied). Only the kept values are cloned and converted,
+    /// into one vector in key order (both sources are sorted).
     pub fn from_view_projected(view: &NodeView, keep: Option<&BTreeSet<String>>) -> Self {
-        match keep {
-            None => NodeValue {
-                heap: Default::default(),
-                id: view.id,
-                labels: view.labels.clone(),
-                properties: view
-                    .properties
-                    .iter()
-                    .map(|(key, value)| (key.clone(), RuntimeValue::from(value.clone())))
-                    .collect(),
-            },
-            Some(keep) => NodeValue {
-                heap: Default::default(),
-                id: view.id,
-                labels: view.labels.clone(),
-                properties: keep
-                    .iter()
-                    .filter_map(|key| {
-                        view.properties
-                            .get(key)
-                            .map(|value| (key.clone(), RuntimeValue::from(value.clone())))
-                    })
-                    .collect(),
-            },
+        let properties = match keep {
+            None => {
+                let mut props = NodeProps::with_capacity(view.properties.len());
+                for (key, value) in view.properties.iter() {
+                    props.push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                }
+                props
+            }
+            Some(keep) => {
+                let mut props = NodeProps::with_capacity(keep.len().min(view.properties.len()));
+                for key in keep {
+                    if let Some(value) = view.properties.get(key) {
+                        props.push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                    }
+                }
+                props
+            }
+        };
+        NodeValue {
+            heap: Default::default(),
+            id: view.id,
+            labels: view.labels.clone(),
+            properties,
         }
     }
 
@@ -322,24 +324,41 @@ impl NodeValue {
                 // A few of many: look them up instead of walking the map.
                 NodeValue::from_view_projected(&view, Some(keep))
             }
-            Some(keep) => NodeValue::from_owned_filtered(view, |key| keep.contains(key)),
+            Some(keep) => {
+                let room = keep.len().min(view.properties.len());
+                NodeValue::from_owned_kept(view, |key| keep.contains(key), Some(room))
+            }
         }
     }
 
     /// The node value of `view` with the properties `keep` accepts.
     pub fn from_owned_filtered(view: NodeView, keep: impl Fn(&str) -> bool) -> Self {
-        let properties = match std::sync::Arc::try_unwrap(view.properties) {
-            Ok(owned) => owned
-                .into_iter()
-                .filter(|(key, _)| keep(key))
-                .map(|(key, value)| (key, RuntimeValue::from(value)))
-                .collect(),
-            Err(shared) => shared
-                .iter()
-                .filter(|(key, _)| keep(key))
-                .map(|(key, value)| (key.clone(), RuntimeValue::from(value.clone())))
-                .collect(),
-        };
+        NodeValue::from_owned_kept(view, keep, None)
+    }
+
+    /// [`Self::from_owned_filtered`], with room for `room` entries reserved
+    /// up front when the caller knows how many at most are kept (otherwise
+    /// the vector grows as entries are kept).
+    fn from_owned_kept(view: NodeView, keep: impl Fn(&str) -> bool, room: Option<usize>) -> Self {
+        let mut properties = NodeProps::with_capacity(room.unwrap_or(0));
+        match std::sync::Arc::try_unwrap(view.properties) {
+            Ok(owned) => {
+                for (key, value) in owned {
+                    if keep(&key) {
+                        properties
+                            .push_sorted(PropKey::from_string(key), RuntimeValue::from(value));
+                    }
+                }
+            }
+            Err(shared) => {
+                for (key, value) in shared.iter() {
+                    if keep(key) {
+                        properties
+                            .push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                    }
+                }
+            }
+        }
         NodeValue {
             heap: Default::default(),
             id: view.id,

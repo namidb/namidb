@@ -19,7 +19,7 @@
 
 #![warn(rust_2018_idioms)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -1572,11 +1572,13 @@ fn row_to_json(row: &Row) -> Value {
     Value::Object(obj)
 }
 
-fn props_to_json(props: &BTreeMap<String, RuntimeValue>) -> Value {
+fn props_to_json<'a, K: AsRef<str>>(
+    props: impl IntoIterator<Item = (K, &'a RuntimeValue)>,
+) -> Value {
     Value::Object(
         props
-            .iter()
-            .map(|(k, v)| (k.clone(), rv_to_json(v)))
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_owned(), rv_to_json(v)))
             .collect(),
     )
 }

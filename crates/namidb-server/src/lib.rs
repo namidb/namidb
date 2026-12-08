@@ -9471,7 +9471,7 @@ fn runtime_to_json(v: &RuntimeValue) -> serde_json::Value {
             let props: serde_json::Map<String, J> = n
                 .properties
                 .iter()
-                .map(|(k, v)| (k.clone(), runtime_to_json(v)))
+                .map(|(k, v)| (k.to_owned(), runtime_to_json(v)))
                 .collect();
             o.insert("properties".into(), J::Object(props));
             J::Object(o)

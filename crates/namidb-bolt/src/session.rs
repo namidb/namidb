@@ -4661,7 +4661,7 @@ mod tests {
             labels: std::iter::once("X".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         };
     }
 

@@ -4591,7 +4591,7 @@ pub(crate) async fn execute_expand_projected_into(
                                     heap: Default::default(),
                                     id: target_id,
                                     labels: stub_labels.clone(),
-                                    properties: std::collections::BTreeMap::new(),
+                                    properties: Default::default(),
                                 })
                             } else {
                                 None
@@ -5378,7 +5378,7 @@ async fn execute_expand_level_window(
                                 heap: Default::default(),
                                 id: target_id,
                                 labels: stub_labels.clone(),
-                                properties: std::collections::BTreeMap::new(),
+                                properties: Default::default(),
                             };
                             let mut trail = Vec::new();
                             if materialise_trail {
@@ -7207,7 +7207,7 @@ async fn db_schema_procedure(
                         heap: Default::default(),
                         id: virtual_schema_node_id(&label),
                         labels: BTreeSet::from([label]).into(),
-                        properties,
+                        properties: properties.into(),
                     }))
                 })
                 .collect();
@@ -7750,7 +7750,7 @@ async fn hydrate_ranked(
                                 heap: Default::default(),
                                 id: *id,
                                 labels: BTreeSet::from([label.to_string()]).into(),
-                                properties: std::collections::BTreeMap::new(),
+                                properties: Default::default(),
                             }));
                         }
                     }
@@ -10703,7 +10703,8 @@ async fn hybrid_search_procedure(
                 node = Arc::unwrap_or_clone(checked);
             }
             if let Some(keys) = kept_keys.as_ref() {
-                node.properties_mut().retain(|name, _| keys.contains(name));
+                node.properties_mut()
+                    .retain(|name, _| keys.iter().any(|key| key == name));
             }
             raw.push(vec![
                 RuntimeValue::Node(Arc::new(node)),
@@ -10735,7 +10736,7 @@ fn node_runtime(id: NodeId) -> RuntimeValue {
         heap: Default::default(),
         id,
         labels: BTreeSet::new().into(),
-        properties: std::collections::BTreeMap::new(),
+        properties: Default::default(),
     }))
 }
 
@@ -17819,7 +17820,7 @@ async fn try_indexed_ordered_node_prefix(
         let rows: Vec<Row> = window
             .iter()
             .map(|(value, id)| {
-                let mut properties = std::collections::BTreeMap::new();
+                let mut properties = super::value::NodeProps::new();
                 if keep_key {
                     properties.insert(property.to_string(), RuntimeValue::String(value.clone()));
                 }
@@ -21603,7 +21604,7 @@ async fn execute_expand_factor(
                                 heap: Default::default(),
                                 id: target_id,
                                 labels: stub_labels.clone(),
-                                properties: std::collections::BTreeMap::new(),
+                                properties: Default::default(),
                             })),
                         });
                     }
@@ -23557,7 +23558,7 @@ mod tests {
             heap: Default::default(),
             id,
             labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         }));
         let mut fat_props = BTreeMap::new();
         fat_props.insert(
@@ -23568,14 +23569,14 @@ mod tests {
             heap: Default::default(),
             id,
             labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
-            properties: fat_props,
+            properties: fat_props.into(),
         }));
         assert_eq!(fingerprint_value(&slim), fingerprint_value(&fat));
         let other = RuntimeValue::Node(Arc::new(NodeValue {
             heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
             labels: std::collections::BTreeSet::new().into(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         }));
         assert_ne!(fingerprint_value(&slim), fingerprint_value(&other));
     }

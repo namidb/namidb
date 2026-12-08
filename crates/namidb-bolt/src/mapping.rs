@@ -210,7 +210,7 @@ fn node_to_bolt(n: &NodeValue, mode: ElementIdMode) -> Value {
     let properties: BTreeMap<String, Value> = n
         .properties
         .iter()
-        .map(|(k, v)| (k.clone(), runtime_to_bolt(v, mode)))
+        .map(|(k, v)| (k.to_owned(), runtime_to_bolt(v, mode)))
         .collect();
     let node = Node {
         id: legacy_id,
@@ -726,7 +726,7 @@ mod tests {
             properties: {
                 let mut m = BTreeMap::new();
                 m.insert("name".into(), RuntimeValue::String("Alice".into()));
-                m
+                m.into()
             },
         };
         let rt = RuntimeValue::Node(Arc::new(node));
@@ -749,7 +749,7 @@ mod tests {
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         };
         let rt = RuntimeValue::Node(Arc::new(node));
         let bolt = runtime_to_bolt(&rt, ElementIdMode::None);

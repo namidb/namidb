@@ -351,22 +351,19 @@ fn eval_map_projection(
     let [target, include_all, RuntimeValue::Map(entries)] = args else {
         return Err(EvalError::new("malformed map projection", span));
     };
-    let base = match target {
+    let include = matches!(include_all, RuntimeValue::Bool(true));
+    let mut out: BTreeMap<String, RuntimeValue> = match target {
         RuntimeValue::Null => return Ok(RuntimeValue::Null),
-        RuntimeValue::Node(n) => &n.properties,
-        RuntimeValue::Rel(r) => &r.properties,
-        RuntimeValue::Map(m) => m,
+        RuntimeValue::Node(n) if include => n.properties.to_btree_map(),
+        RuntimeValue::Rel(r) if include => r.properties.clone(),
+        RuntimeValue::Map(m) if include => m.clone(),
+        RuntimeValue::Node(_) | RuntimeValue::Rel(_) | RuntimeValue::Map(_) => Default::default(),
         _ => {
             return Err(EvalError::new(
                 "a map projection needs a node, relationship or map",
                 span,
             ))
         }
-    };
-    let mut out = if matches!(include_all, RuntimeValue::Bool(true)) {
-        base.clone()
-    } else {
-        Default::default()
     };
     for (key, value) in entries {
         out.insert(key.clone(), value.clone());
@@ -1292,7 +1289,7 @@ fn call_scalar_function(
         }),
         "keys" => single_arg(name, args, span).map(|v| {
             let keys: Vec<String> = match v {
-                RuntimeValue::Node(n) => n.properties.keys().cloned().collect(),
+                RuntimeValue::Node(n) => n.properties.keys().map(str::to_owned).collect(),
                 RuntimeValue::Rel(r) => r.properties.keys().cloned().collect(),
                 RuntimeValue::Map(m) => m.keys().cloned().collect(),
                 _ => return RuntimeValue::Null,
@@ -1304,7 +1301,7 @@ fn call_scalar_function(
             )
         }),
         "properties" => single_arg(name, args, span).map(|v| match v {
-            RuntimeValue::Node(n) => RuntimeValue::Map(n.properties.clone()),
+            RuntimeValue::Node(n) => RuntimeValue::Map(n.properties.to_btree_map()),
             RuntimeValue::Rel(r) => RuntimeValue::Map(r.properties.clone()),
             RuntimeValue::Map(m) => RuntimeValue::Map(m.clone()),
             _ => RuntimeValue::Null,
@@ -2852,7 +2849,7 @@ mod tests {
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),
-            properties: props,
+            properties: props.into(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a.name", &row, &Params::new());
@@ -3460,7 +3457,7 @@ mod tests {
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a._id", &row, &Params::new());
@@ -3481,7 +3478,7 @@ mod tests {
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),
-            properties: props,
+            properties: props.into(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a.id", &row, &Params::new());
@@ -3498,7 +3495,7 @@ mod tests {
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a.id", &row, &Params::new());
@@ -3513,7 +3510,7 @@ mod tests {
             labels: std::iter::once("Person".to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         }));
         let row = row_with(&[("a", node)]);
         let q = parse("RETURN __label_eq(a, 'Person') AS r").unwrap();

@@ -523,7 +523,7 @@ impl<'a> EndpointPrefilter<'a> {
             heap: Default::default(),
             id: NodeId::from_uuid(uuid::Uuid::nil()),
             labels: Default::default(),
-            properties: BTreeMap::new(),
+            properties: Default::default(),
         };
         let properties: Vec<String> = keys.into_iter().collect();
         let compiled = if typed_decisions_enabled() {
@@ -888,7 +888,8 @@ impl EndpointPrefilter<'_> {
             heap: Default::default(),
             id: NodeId::from_uuid(uuid::Uuid::nil()),
             labels: Default::default(),
-            properties: BTreeMap::from([(key.to_string(), RuntimeValue::from(probe.clone()))]),
+            properties: BTreeMap::from([(key.to_string(), RuntimeValue::from(probe.clone()))])
+                .into(),
         };
         row.set(self.alias.clone(), RuntimeValue::Node(Arc::new(node)));
         !matches!(

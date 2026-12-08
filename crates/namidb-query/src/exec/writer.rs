@@ -3139,7 +3139,7 @@ async fn apply_create(
                         .cloned()
                         .collect::<std::collections::BTreeSet<_>>()
                         .into(),
-                    properties: runtime_props,
+                    properties: runtime_props.into(),
                 };
                 row.set(alias.clone(), RuntimeValue::Node(Arc::new(node_value)));
             }
@@ -3615,15 +3615,18 @@ async fn apply_set(
 /// {..}`) starts from an empty set; otherwise (`SET x += {..}`) it starts from
 /// the current properties and merges. A `null` value removes its key in both
 /// forms (openCypher property-removal semantics).
-fn merged_props(
+fn merged_props<'a, K: AsRef<str>>(
     replace: bool,
-    current: &BTreeMap<String, RuntimeValue>,
+    current: impl IntoIterator<Item = (K, &'a RuntimeValue)>,
     incoming: &[(String, RuntimeValue)],
 ) -> BTreeMap<String, RuntimeValue> {
     let mut out = if replace {
         BTreeMap::new()
     } else {
-        current.clone()
+        current
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_owned(), v.clone()))
+            .collect()
     };
     for (k, v) in incoming {
         if matches!(v, RuntimeValue::Null) {
@@ -4999,11 +5002,11 @@ fn materialize_merge_rel_properties(
 
 fn materialized_props_match(
     expected: &BTreeMap<String, RuntimeValue>,
-    actual: &BTreeMap<String, RuntimeValue>,
+    actual: &impl super::node_props::PropLookup<RuntimeValue>,
 ) -> bool {
     expected.iter().all(|(key, value)| {
         actual
-            .get(key)
+            .lookup(key)
             .is_some_and(|v| runtime_values_equal(v, value))
     })
 }
@@ -5552,15 +5555,16 @@ pub(crate) fn runtime_to_core(v: &RuntimeValue, expr: &Expression) -> Result<Cor
     }
 }
 
-fn node_runtime_props_to_core(
-    props: &BTreeMap<String, RuntimeValue>,
+fn node_runtime_props_to_core<'a, K: AsRef<str>>(
+    props: impl IntoIterator<Item = (K, &'a RuntimeValue)>,
 ) -> Result<BTreeMap<String, CoreValue>, ExecError> {
     let mut out = BTreeMap::new();
     for (k, v) in props {
+        let k = k.as_ref();
         let core = runtime_value_to_core(v).map_err(|msg| {
             ExecError::Runtime(format!("property `{k}` cannot round-trip: {msg}"))
         })?;
-        out.insert(k.clone(), core);
+        out.insert(k.to_owned(), core);
     }
     Ok(out)
 }

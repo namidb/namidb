@@ -1770,7 +1770,26 @@ pub(crate) fn node_heap(node: &NodeValue) -> usize {
         );
     alloc(std::mem::size_of::<NodeValue>())
         .saturating_add(labels)
-        .saturating_add(map_heap(&node.properties))
+        .saturating_add(node_props_heap(&node.properties))
+}
+
+/// Heap bytes of a node's property map (3.7): its one entry vector (by
+/// capacity), each key that owns its string (an interned key owns none: the
+/// process-wide interner is bounded and shared), and every value's heap.
+fn node_props_heap(props: &super::value::NodeProps) -> usize {
+    let mut memo = SharedNodeHeaps::default();
+    props
+        .entries()
+        .iter()
+        .map(|(k, v)| alloc(k.owned_len()).saturating_add(value_heap_in(v, &mut memo)))
+        .fold(
+            alloc(
+                props
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(super::value::PropKey, RuntimeValue)>()),
+            ),
+            usize::saturating_add,
+        )
 }
 
 fn rel_heap(rel: &RelValue) -> usize {
@@ -1909,10 +1928,13 @@ pub fn estimate_factor_set_bytes(set: &FactorRowSet) -> usize {
 /// counted at twice their length to cover escaping, numbers at their
 /// longest form.
 pub fn estimate_value_text_bytes(value: &RuntimeValue) -> usize {
-    let props = |map: &std::collections::BTreeMap<String, RuntimeValue>| {
-        map.iter()
+    fn entries_text<'a>(entries: impl Iterator<Item = (&'a str, &'a RuntimeValue)>) -> usize {
+        entries
             .map(|(k, v)| (2 * k.len() + 4).saturating_add(estimate_value_text_bytes(v)))
             .fold(2usize, usize::saturating_add)
+    }
+    let props = |map: &std::collections::BTreeMap<String, RuntimeValue>| {
+        entries_text(map.iter().map(|(k, v)| (k.as_str(), v)))
     };
     match value {
         RuntimeValue::Null => 4,
@@ -1938,7 +1960,7 @@ pub fn estimate_value_text_bytes(value: &RuntimeValue) -> usize {
             .iter()
             .map(|l| 2 * l.len() + 3)
             .fold(96usize, usize::saturating_add)
-            .saturating_add(props(&node.properties)),
+            .saturating_add(entries_text(node.properties.iter())),
         RuntimeValue::Rel(rel) => {
             (128 + 2 * rel.edge_type.len()).saturating_add(props(&rel.properties))
         }
