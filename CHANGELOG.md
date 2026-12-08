@@ -1686,6 +1686,47 @@ under **Known differences**.
   other write-path row generator (`UNWIND`, `FOREACH`, the write cross
   product, `SET`, `REMOVE` and `DELETE` over a large match) was checked to
   stop at the deadline and under the budget, and each has a test.
+- **Read replicas refused current reads as `replica_stale` under a read
+  flood.** A replica read planned against the snapshot published when it
+  arrived and then waited for a read slot. While the primary kept
+  committing, that snapshot aged during the wait, and once the wait passed
+  `NAMIDB_REPLICA_MAX_STALENESS` (5 s) the answer-time check refused the
+  read, although the replica had confirmed the head within the bound the
+  whole time. The answers were truly that old, so the cause was the read
+  queue, not the head check: during the flood `/v0/health` showed the head
+  confirmed within 1.3 to 3.4 s, under the bound. In a mixed load (reads at
+  4,096 connections to a 3-CPU replica, 100 writes per second to the
+  primary), every read in four runs was refused, nearly all as
+  `replica_stale` (4,962 to 6,007 a run) and none served.
+  - A replica read now moves to the snapshot published when it gets its
+    read slot, planned again against it, and is judged by that snapshot's
+    age. This covers HTTP and Bolt auto-commit reads; an explicit
+    transaction keeps the snapshot of its `BEGIN`. In the same load the
+    reads were then served, 130 to 780 statements per second on a shared
+    machine, with no `replica_stale`. The only refusals left were
+    `overloaded` (0 to 421 a run). At 1,024 connections throughput was
+    unchanged.
+    `NAMIDB_REPLICA_PIN_AFTER_ADMISSION=0` restores the 3.6 behaviour. The
+    new metric is `namidb_replica_reads_repinned_total`.
+  - A replica read that the read admission turned away (no slot or no
+    memory headroom within its window) is answered as that refusal (503
+    `overloaded` or `memory_pressure`). It becomes `replica_stale` only when
+    the store was declared unreachable while the read waited. Before, any
+    such refusal became `replica_stale` whenever the head was past the
+    bound. `NAMIDB_REPLICA_OVERLOAD_AS_STALE=1` restores the 3.6 answer.
+  - A replica's follower (head checks, the reads that apply a new version,
+    leases) takes one of `NAMIDB_STORE_FOLLOWER_READS` (4) follower-only
+    object-store read permits when statement reads hold every shared one.
+    Before, it queued behind them. In three alternated pairs at 4,096
+    connections, with 8 read permits and small caches, the head's largest
+    age fell from 1.9 to 7.2 s to 0.7 to 2.6 s, and its median from 0.9 to
+    1.4 s to 0.2 to 0.4 s. In the run where it reached 7.2 s, the replica
+    had refused 894 reads as `replica_stale`; with the lane, none. The new
+    metric is `namidb_store_follower_lane_reads_total`.
+
+  The staleness guarantee is unchanged: an answer whose snapshot is older
+  than the bound is still refused, and so is a read that cannot confirm the
+  head within its refresh budget.
 
 - **`/v0/version` named a build constant as if it were the namespace's
   storage format.** Its `storage_format` field was always 2 (the format this
@@ -1883,6 +1924,9 @@ under **Known differences**.
   | `NAMIDB_TOPN_BELOW_EXPAND` | on | A top-k whose keys are bound before a trailing hop ranks the hop's input first; `0` expands every input row. |
   | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
   | `NAMIDB_NVME_CACHE_SMALL_READ_SPANS` | on | A small read that misses in RAM is served from, or fetched as, the 64 KiB device span around it; `0` fetches exactly the small range, as 3.6 did. |
+  | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
+  | `NAMIDB_REPLICA_OVERLOAD_AS_STALE` | off | `1`: a replica read turned away by the read admission answers `replica_stale` whenever the head is past the bound (3.6). |
+  | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
   | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
