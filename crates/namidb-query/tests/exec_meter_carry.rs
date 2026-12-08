@@ -127,6 +127,9 @@ const SHAPES: &[&str] = &[
     // Streamed pipeline: per-row projection between two expansions.
     "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b, b.age AS ba MATCH (b)-[:KNOWS]->(c:Person) WHERE c.age > ba RETURN a.name AS a, count(c) AS n ORDER BY a",
     "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH b.name AS bn, b MATCH (b)<-[:HAS_CREATOR]-(m) RETURN bn, sum(m.length) AS s ORDER BY bn",
+    // Streamed pipeline whose per-row projection builds rows over the
+    // meter's flush size: each is checked against the budget on its own.
+    "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.age < 3 WITH a, b, [x IN range(1, 6000) | toString(x)] AS big MATCH (b)-[:KNOWS]->(c:Person) RETURN a.name AS a, count(c) AS n, sum(size(big)) AS s ORDER BY a",
 ];
 
 #[tokio::test]

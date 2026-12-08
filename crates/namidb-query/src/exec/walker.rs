@@ -16750,6 +16750,50 @@ fn project_rows_owned_tallied(
     Ok((out, tally))
 }
 
+/// One row of a streamed pipeline's per-row projection (3.7): the row is
+/// projected in place, with no copy of it, no one-row vector and no meter.
+/// The row is that of [`project_rows`] over a one-row slice (every item is
+/// evaluated against the input row, in order, before any is bound), and
+/// under a budget a row whose estimate reaches
+/// [`METER_FLUSH_BYTES`](crate::exec::memory::METER_FLUSH_BYTES) is checked
+/// exactly as that one-row meter checked it. `NAMIDB_METER_CARRY=0` runs
+/// [`project_rows`] per row, as before.
+pub(crate) fn project_row_streamed(
+    row: Row,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    params: &Params,
+) -> Result<Row, ExecError> {
+    if !crate::exec::memory::meter_carry_enabled() {
+        return Ok(project_rows(
+            std::slice::from_ref(&row),
+            items,
+            discard_input_bindings,
+            params,
+        )?
+        .pop()
+        .expect("a projection keeps one row per row"));
+    }
+    let mut values = Vec::with_capacity(items.len());
+    let row = project_row_owned(
+        row,
+        items,
+        discard_input_bindings,
+        None,
+        params,
+        &mut values,
+    )?;
+    if crate::exec::memory::memory_scoped() {
+        // The one-row meter: the row's heap plus its one-slot buffer.
+        let bytes = crate::exec::memory::estimate_row_bytes(&row)
+            .saturating_add(crate::exec::memory::alloc_bytes(std::mem::size_of::<Row>()));
+        if bytes >= crate::exec::memory::METER_FLUSH_BYTES {
+            crate::exec::memory::check_transient(bytes)?;
+        }
+    }
+    Ok(row)
+}
+
 /// One row of [`project_rows_owned`]: `moves` from [`plan_project_moves`]
 /// (discarding projections only), `values` a reusable scratch buffer.
 fn project_row_owned(

@@ -51,8 +51,8 @@ use super::row::Row;
 use super::value::RuntimeValue;
 use super::walker::{
     aggregate_accounting_enabled, aggregations_fold, aggregations_stream,
-    execute_expand_projected_into, execute_inner_with_routing, project_rows, projected_node,
-    should_skip_target_materialize, ExecError, ExpandSink, PlanRouting, StreamFold,
+    execute_expand_projected_into, execute_inner_with_routing, project_row_streamed,
+    projected_node, should_skip_target_materialize, ExecError, ExpandSink, PlanRouting, StreamFold,
 };
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection};
 use crate::plan::logical::{AggregateExpr, LogicalPlan, OrderKey, ProjectionItem};
@@ -232,9 +232,7 @@ fn apply_row_stages(
                 }
             }
             Stage::Project { items, discard } => {
-                row = project_rows(std::slice::from_ref(&row), items, *discard, params)?
-                    .pop()
-                    .expect("a projection keeps one row per row");
+                row = project_row_streamed(row, items, *discard, params)?;
             }
             Stage::Expand(_) => unreachable!("only per-row stages are applied row by row"),
         }

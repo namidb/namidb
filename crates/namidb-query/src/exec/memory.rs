@@ -1498,6 +1498,12 @@ fn round_up(value: usize, multiple: usize) -> usize {
     value.div_ceil(multiple).saturating_mul(multiple)
 }
 
+/// [`alloc`] for callers outside this module (3.7).
+#[inline]
+pub(crate) fn alloc_bytes(size: usize) -> usize {
+    alloc(size)
+}
+
 /// Bytes malloc hands out for a request of `size` bytes.
 #[inline]
 fn alloc(size: usize) -> usize {
