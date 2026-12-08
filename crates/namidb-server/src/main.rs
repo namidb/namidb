@@ -602,6 +602,38 @@ fn mimalloc_reclaim() {
     unsafe { libmimalloc_sys::mi_collect(true) }
 }
 
+/// mimalloc's `purge_delay` option (index 15 in mimalloc 2 and 3; the sys
+/// crate names no constant for it).
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+/// How long freed memory stays committed before mimalloc returns it to the
+/// operating system, unless `MIMALLOC_PURGE_DELAY` says otherwise.
+///
+/// mimalloc's own default is one second. A read that runs for longer than
+/// that (a multi-hop aggregate over a few million relationships) frees its
+/// intermediate buffers early, sees them purged, and touches fresh pages
+/// again a moment later: each such page is a kernel page fault plus a
+/// zeroed page. In profiles of second-long reads that was 7 to 10 percent
+/// of the read's time. Ten seconds keeps a statement's working memory
+/// committed between its own phases and between back-to-back statements;
+/// the memory governor's reclaim (`NAMIDB_MEMORY_MAX_BYTES`) still purges
+/// at once when the process nears its ceiling.
+const DEFAULT_PURGE_DELAY_MS: std::os::raw::c_long = 10_000;
+
+/// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
+/// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
+/// allocator's own default).
+fn tune_allocator() {
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+        return;
+    }
+    // SAFETY: `mi_option_set` only stores the option's value; it is read on
+    // the next purge decision.
+    unsafe {
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, DEFAULT_PURGE_DELAY_MS);
+    }
+}
+
 /// Raise the soft open-file limit to the hard limit, as the hard limit
 /// allows without privileges. Container runtimes commonly start processes
 /// with a soft limit of 1024, which the on-disk range cache alone (one open
@@ -644,6 +676,7 @@ fn raise_open_file_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
+    tune_allocator();
     namidb_server::memory::set_allocator_reclaim(mimalloc_reclaim);
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -791,6 +824,25 @@ mod tests {
     /// Both tests parse the environment, so they serialize on one lock —
     /// clap reads the NAMIDB_* vars on every try_parse_from.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Option 15 is mimalloc's purge delay (its own default is one second),
+    /// and the server raises it unless `MIMALLOC_PURGE_DELAY` is set.
+    #[test]
+    fn the_allocator_keeps_freed_memory_committed_longer() {
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            return;
+        }
+        // SAFETY: reading an option has no preconditions.
+        let before = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert!(
+            before == 1000 || before == DEFAULT_PURGE_DELAY_MS,
+            "option 15 is not the purge delay: {before}"
+        );
+        tune_allocator();
+        // SAFETY: as above.
+        let after = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
+    }
 
     /// The three boolean flags accept `1/0/yes/no/on/off` on the CLI and —
     /// the field-report case — through their env vars, while garbage stays

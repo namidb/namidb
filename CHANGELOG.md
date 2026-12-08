@@ -272,6 +272,19 @@ format 2). See **Upgrade and rollback**.
   every scan as 3.6 did; `NAMIDB_MAX_CONCURRENT_SCANS=0` still turns the
   gate off. The read admission gate, the memory governor, the row cap and
   the deadlines are unchanged.
+- **Freed memory stays committed for ten seconds.** The server's allocator
+  (mimalloc) returned freed memory to the operating system after one
+  second, so a read running longer than that (a multi-hop aggregate over
+  millions of relationships) gave back its early buffers and faulted fresh,
+  zeroed pages in again moments later: 7 to 10 percent of such a read went
+  to kernel page faults. The server now sets mimalloc's purge delay to ten
+  seconds; at scale factor 1 of the interactive benchmark set that cut the
+  page faults per statement about tenfold (for one aggregate from about
+  70,000 to 3,000 to 13,000). The memory governor's reclaim still returns
+  free memory at once when the process nears `NAMIDB_MEMORY_MAX_BYTES`.
+  `MIMALLOC_PURGE_DELAY` overrides the delay (`1000` restores mimalloc's
+  default). Read threads already stayed warm (a 60-second keep-alive): the
+  thread count was flat under 16 connections, so they are unchanged.
 - **Flushes start earlier.** A committed write starts a flush once the
   memtable reaches `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB, unchanged)
   and now at the latest at half of the memtable hard bound (twice
@@ -1510,6 +1523,7 @@ under **Known differences**.
   | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
   | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
   | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
+  | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
 
   `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
   asks for it on an engine with thinning off answers `400`. Restore point
