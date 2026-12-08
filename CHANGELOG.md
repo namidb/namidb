@@ -777,6 +777,38 @@ format 2). See **Upgrade and rollback**.
   the person's interests took 75 to 80% less time, and a path weighting that
   runs two 3-hop pattern comprehensions per relationship of every shortest
   path 20 to 25% less.
+- **Correlated chains whose answer needs only identities are walked by
+  id.** Three kinds of correlated subplan used to build a row, with a node
+  value, for every relationship they followed, only for the consumer to
+  keep a count or a yes/no: a `[NOT] EXISTS` (or pattern predicate) over a
+  chain of single hops that ends on a node the outer row binds; an
+  `OPTIONAL MATCH` chain whose `WHERE` only tests `x IN <list>` on the
+  chain's nodes and whose new variables are read later only as `count(x)`
+  or `id(x)`; and a pattern comprehension or `COUNT { }` over a chain of two
+  or more hops whose projection reads nothing the chain binds
+  (`[(a)<-[:R]-(:C)-[:S]->(:M)-[:R]->(b) WHERE b.k = $v | 1.0]`). These now
+  walk the chain on node ids (the in-memory adjacency's id-only partner
+  reads, labels and existence proven in batches), test `IN` against an id
+  set built once per outer row, and evaluate a comprehension's `WHERE` once
+  per distinct end node (bound as the hop binds it) instead of once per
+  path. Within a read statement each start node's walk is kept per chain
+  shape, inside the subquery memo's budget, so a node that many rows reach
+  (both ends of every relationship of every path, say) is walked once.
+  Answers and their order are unchanged: a chain whose two hops could
+  follow the same relationship, a walk over 4 million paths, and any other
+  shape keep the row paths, and a differential over random graphs with
+  unflushed and deleted nodes and relationships, label changes,
+  self-loops, null lists, duplicates and non-node values in lists matched
+  them exactly. `NAMIDB_ID_CHAINS=0` restores the row paths. Nothing written
+  changes. Server CPU time per statement, measured against the previous
+  build on two graph sizes: a path weighting that runs pattern
+  comprehensions of constants per relationship of every shortest path took
+  80 to 90% less (latency down by the same ratio, alone and with 16
+  connections); a forum ranking that counts each forum's posts by people of
+  a friends-of-friends list, about half less on the larger graph (on the
+  smaller one the aggregation ahead of it dominates); a recommendation
+  query with a `NOT EXISTS` toward the person 20 to 45% less. Queries
+  without such a chain run as before.
 - **shortestPath from one start node to many targets.** The search that
   serves every target of one start node now reads the nodes of the paths it
   returns in one batch instead of one storage read after the other, and on
@@ -1600,6 +1632,7 @@ under **Known differences**.
   | `NAMIDB_ID_PIPELINES` | on | Streamed expansions lend their rows to the consumer and copy only what is kept; `0` restores the copy per relationship. |
   | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
   | `NAMIDB_EXPAND_INTO_SET`, `NAMIDB_SEMI_APPLY_BATCH` | on | Bound-end sets and batched `[NOT] EXISTS`; `0` restores the per-row paths. |
+  | `NAMIDB_ID_CHAINS` | on | Correlated chains whose answer needs only identities (`[NOT] EXISTS` toward a bound node, identity-only `OPTIONAL MATCH`, comprehensions of constants) are walked by id; `0` restores the row paths. |
   | `NAMIDB_ANCHOR_SELECTIVITY` / `NAMIDB_ANCHOR_SCAN_PREDICATES` | on / on | Chains toward a bound node walk from it (also with a filtered first node); `0` keeps the written plan. |
   | `NAMIDB_APPLY_HASH_JOIN` | on | Whole-pattern `OPTIONAL MATCH` and correlated chains as a hash join; `0` runs them per row. |
   | `NAMIDB_CARRY_LIVENESS` | on | Hops and subqueries drop variables no later clause reads; `0` keeps every variable. |
