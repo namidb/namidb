@@ -24,6 +24,7 @@ pub mod leapfrog;
 pub mod limits;
 pub mod math_fns;
 pub mod memory;
+pub mod node_props; // 3.7
 pub mod path_count;
 pub mod path_length; // 3.7
 pub mod pipeline;
