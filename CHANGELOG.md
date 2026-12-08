@@ -539,6 +539,33 @@ format 2). See **Upgrade and rollback**.
   budget. Building a CSR no longer holds a decoded and sorted copy of every
   row: the sorted edge SSTs are merged one key at a time, with the same
   last-LSN rule. `NAMIDB_ADJACENCY_COMPACT=0` keeps the previous layout.
+- **Neighbour lists straight from the in-memory adjacency.** A read of a
+  resident CSR rebuilt every node's partner list through a per-partner map:
+  a map entry, a version check and a relationship value per row, a scan of
+  the memtable for the node (for an incoming read, of every buffered
+  relationship of the type), then a sort. A CSR already holds one row per
+  partner in partner order (its build keeps each partner's newest version),
+  so when nothing of that node and type is buffered in the memtable or the
+  writer's staged changes, the list is now the slice's live rows as stored:
+  the same relationships, versions and order. The memtable also indexes its
+  relationships by destination, so that check, and the reconcile of a node
+  that has buffered writes, no longer walk the whole type for an incoming
+  read (the index costs about 80 bytes per buffered relationship, outside the
+  flush trigger's size estimate, which is unchanged). A CSR finds a node
+  through a bucket table of its keys (2 to 4 bytes per key, counted in the
+  adjacency budget) before the binary search. Batched reads can also return
+  bare partner ids, without relationship values. With the setting on and off
+  on the same build, alternated on four pinned cores at scale factor 0.1,
+  friends' tags 207 to 172 ms, a weighted path search 108 to 93 ms, friends
+  in two countries 148 to 126 ms, recent replies 9.1 to 8.2 ms and friends'
+  recent messages 8.7 to 7.9 ms at one connection, and 16 connections ran
+  67.5-68.3 against 72.0-74.9 statements per second; at scale factor 1,
+  friends' tags 1891 to 1678 ms, friends in two countries 1541 to 1391 ms
+  and friends of friends' recent messages 1665 to 1496 ms (two runs each
+  took 0.87 to 0.91 times as long); short anchored reads took 0.91 to 1.02
+  times as long (200 alternated samples each, within noise).
+  `NAMIDB_CSR_FAST_PARTNERS=0` reconciles every node, walks the type and
+  binary-searches all keys, as before. Nothing written changes.
 - **Correlated pattern checks and subqueries reuse their work within a
   statement.** A read statement now keeps, per correlated `[NOT] EXISTS`,
   pattern comprehension and `CALL { WITH … }` subquery, the answer for each
@@ -1270,6 +1297,7 @@ under **Known differences**.
   | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
   | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
   | `NAMIDB_EDGE_EXISTS_CSR` | on | Relationship existence probes answered from the resident adjacency; `0` reads the edge point index. |
+  | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
   | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
   | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
   | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` walks the adjacency; `0` reads it whole. |
