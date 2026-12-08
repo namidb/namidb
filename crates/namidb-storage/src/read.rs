@@ -8707,7 +8707,7 @@ impl<'mt> Snapshot<'mt> {
                 if !node_view_matches_predicates(&view, predicates) {
                     continue;
                 }
-                view.properties
+                std::sync::Arc::make_mut(&mut view.properties)
                     .retain(|property, _| requested.contains(property.as_str()));
                 out.push(view);
             }
