@@ -7533,9 +7533,6 @@ impl<'mt> Snapshot<'mt> {
                         let row_range = row_start..row_start.checked_add(1).ok_or_else(|| {
                             Error::invariant("edge point row range overflows u64")
                         })?;
-                        let overflow = paged_reader
-                            .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
-                            .await?;
                         let declared_property_names: Vec<String> = self
                             .manifest
                             .manifest
@@ -7543,21 +7540,37 @@ impl<'mt> Snapshot<'mt> {
                             .edge_type(edge_type)
                             .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
                             .unwrap_or_default();
-                        let mut declared: Vec<(String, Vec<Option<String>>)> =
-                            Vec::with_capacity(declared_property_names.len());
-                        for name in declared_property_names {
-                            if let Some(values) = paged_reader
-                                .read_property_rows(&name, row_range.clone())
-                                .await?
-                            {
-                                declared.push((name, values));
+                        // 3.7: the winning row from the shared decoded pages
+                        // when they serve this SST, else its strings.
+                        if let Some(typed) = TypedEdgeColumns::load(
+                            &paged_reader,
+                            &edge_object_key(&self.store, &absolute),
+                            &declared_property_names,
+                            std::slice::from_ref(&row_range),
+                        )
+                        .await?
+                        {
+                            typed.properties(row_start)
+                        } else {
+                            let overflow = paged_reader
+                                .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
+                                .await?;
+                            let mut declared: Vec<(String, Vec<Option<String>>)> =
+                                Vec::with_capacity(declared_property_names.len());
+                            for name in declared_property_names {
+                                if let Some(values) = paged_reader
+                                    .read_property_rows(&name, row_range.clone())
+                                    .await?
+                                {
+                                    declared.push((name, values));
+                                }
                             }
+                            decode_edge_properties(
+                                overflow.as_ref().and_then(|values| values.first()),
+                                &declared,
+                                0,
+                            )?
                         }
-                        decode_edge_properties(
-                            overflow.as_ref().and_then(|values| values.first()),
-                            &declared,
-                            0,
-                        )?
                     } else {
                         BTreeMap::new()
                     }
@@ -20976,7 +20989,18 @@ pub(crate) mod tests {
                             .unwrap(),
                     );
                 }
+                // Point lookups of every pair the scan saw, and some absent.
+                let pairs: Vec<(NodeId, NodeId)> = strings
+                    .iter()
+                    .flat_map(|list| list.edges.iter().map(|e| (e.src, e.dst)))
+                    .chain((1..40u64).map(|i| (node(i), node(i * 3))))
+                    .collect();
+                let point_strings = snap
+                    .batch_lookup_edges_via_sst("KNOWS", &pairs)
+                    .await
+                    .unwrap();
                 epp::set_edge_property_page_cache_for_tests(None);
+                let expected_points = format!("{point_strings:?}");
                 let expected = edge_lists_debug(&strings);
                 let expected_one = edge_lists_debug(&one_strings);
                 assert!(
@@ -21013,6 +21037,11 @@ pub(crate) mod tests {
                             );
                         }
                         assert_eq!(edge_lists_debug(&one), expected_one);
+                        let points = snap
+                            .batch_lookup_edges_via_sst("KNOWS", &pairs)
+                            .await
+                            .unwrap();
+                        assert_eq!(format!("{points:?}"), expected_points);
                     }
                     epp::set_edge_property_typed_pages_for_tests(None);
                     epp::set_edge_property_page_budget_for_tests(None);
