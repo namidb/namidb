@@ -48,6 +48,7 @@ pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
+pub mod op_timing; // 3.8 W1
 pub mod parallel_edges;
 pub mod parallel_meta; // 3.6 c-edges
 pub mod parquet_loader;
@@ -137,8 +138,9 @@ pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};
 #[cfg(feature = "text-index")]
 pub use compact::PreparedTextReanalysis;
 pub use compact::{
-    compact_l0_to_l1, compaction_due, install_prepared, prepare_compaction, CompactionBasis,
-    CompactionOutcome, NodeLayoutMigration, PreparedCompaction,
+    compact_l0_to_l1, compaction_due, install_prepared, prepare_compaction,
+    validate_search_lsm_env, CompactionBasis, CompactionOutcome, NodeLayoutMigration,
+    PreparedCompaction,
 };
 pub use error::{Error, Result};
 pub use fence::{Epoch, WriterFence};

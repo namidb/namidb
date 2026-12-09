@@ -319,6 +319,11 @@ impl ProbeMemo {
         if !enabled() || !batch_enabled() || label.is_empty() || self.declined {
             return Ok(prefetched);
         }
+        // 3.8 W1: a write's batched key / endpoint resolution is its
+        // `resolve` phase.
+        let _resolve = namidb_storage::op_timing::PhaseTimer::start(
+            namidb_storage::op_timing::WritePhase::Resolve,
+        );
         let mut keys: Vec<String> = Vec::new();
         let mut cores: Vec<namidb_core::Value> = Vec::new();
         let mut seen = std::collections::HashSet::new();

@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use super::*;
+use crate::op_timing::{timed_commit_io, CommitIoPart};
 use crate::property_index::{MemtableClaimantDelta, NodeCountChanges, NodeCountState};
 
 /// Commits made durable off the writer lock by [`WriterSession::seal_commit`].
@@ -545,10 +546,18 @@ impl DurableIo {
         // the next manifest commit overwrites the reference, and the janitor
         // sweeps the orphan.
         let next = self.next(base_seq);
+        // 3.8 W1: each request of the two round trips is timed
+        // (`namidb_commit_io_seconds`).
         let (wal_result, body_result) = tokio::join!(
-            self.wal_store
-                .append_encoded(base_seq, self.segment.clone()),
-            self.manifest_store.put_body(&self.fence, &self.base, &next),
+            timed_commit_io(
+                CommitIoPart::WalPut,
+                self.wal_store
+                    .append_encoded(base_seq, self.segment.clone()),
+            ),
+            timed_commit_io(
+                CommitIoPart::BodyPut,
+                self.manifest_store.put_body(&self.fence, &self.base, &next),
+            ),
         );
         // Inspect `wal_result` by value WITHOUT `?` so an orphan-WAL
         // `Precondition` routes to the retry instead of propagating.
@@ -581,11 +590,14 @@ impl DurableIo {
                 // version).
                 let owed_advisory = self.manifest_store.publish_pending_advisory_unchecked();
                 let (cas_result, advisory_result) = tokio::join!(
-                    self.manifest_store.cas_pointer_deferring_advisory(
-                        &self.fence,
-                        &self.base,
-                        next,
-                        pointer
+                    timed_commit_io(
+                        CommitIoPart::PointerCas,
+                        self.manifest_store.cas_pointer_deferring_advisory(
+                            &self.fence,
+                            &self.base,
+                            next,
+                            pointer
+                        ),
                     ),
                     owed_advisory,
                 );
@@ -695,20 +707,22 @@ impl DurableIo {
     /// then the WAL segment at `seq`, then the pointer CAS.
     async fn commit_body_first(&mut self, next: Manifest, seq: u64) -> Result<LoadedManifest> {
         let version = next.version;
-        let pointer = match self
-            .manifest_store
-            .put_body(&self.fence, &self.base, &next)
-            .await
+        let pointer = match timed_commit_io(
+            CommitIoPart::BodyPut,
+            self.manifest_store.put_body(&self.fence, &self.base, &next),
+        )
+        .await
         {
             Ok(pointer) => pointer,
             // The body may have landed with its answer lost; without a WAL
             // segment no repair can adopt it, so this stays a plain failure.
             Err(error) => return Err(error),
         };
-        match self
-            .wal_store
-            .append_encoded(seq, self.segment.clone())
-            .await
+        match timed_commit_io(
+            CommitIoPart::WalPut,
+            self.wal_store.append_encoded(seq, self.segment.clone()),
+        )
+        .await
         {
             Ok(_) => {}
             // 3.6 S1: the body landed and the WAL answer was lost: a repair
@@ -722,10 +736,12 @@ impl DurableIo {
             Err(error) => return Err(error),
         }
         let probe = PointerCasProbe::for_manifest(&next);
-        match self
-            .manifest_store
-            .cas_pointer(&self.fence, &self.base, next, pointer)
-            .await
+        match timed_commit_io(
+            CommitIoPart::PointerCas,
+            self.manifest_store
+                .cas_pointer(&self.fence, &self.base, next, pointer),
+        )
+        .await
         {
             Ok(current) => Ok(current),
             Err(err @ (Error::Fenced { .. } | Error::ManifestCommitCas { .. })) => {

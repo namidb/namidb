@@ -146,6 +146,22 @@ mod search_lsm_compact;
 use search_lsm_compact::PreparedSearchCompaction;
 pub(crate) use search_lsm_compact::DEFAULT_SEARCH_LSM_MAX_SEGMENTS;
 
+/// The process's cgroup memory limit, if finite (for sizing defaults).
+pub(crate) fn cgroup_memory_limit_bytes() -> Option<u64> {
+    search_lsm_compact::cgroup_memory_limit_bytes()
+}
+
+/// 3.8 W1 (ingest-stall fix 7): check every `NAMIDB_SEARCH_LSM_*` variable
+/// once, at startup. A malformed or zero value is an error naming the
+/// variable (3.7 only found it inside every compaction pass, and stopped
+/// the Nodes and edge merges with it, so writes stalled for good). Returns
+/// the names of `NAMIDB_SEARCH_LSM_*` variables this engine does not read
+/// (likely typos), for a warning.
+pub fn validate_search_lsm_env() -> Result<Vec<String>> {
+    search_lsm_compact::SearchCompactionPolicy::from_env()?;
+    Ok(search_lsm_compact::unknown_search_lsm_env())
+}
+
 /// Outcome of [`compact_l0_to_l1`].
 #[derive(Debug, Clone)]
 pub struct CompactionOutcome {
@@ -2796,9 +2812,36 @@ async fn prepare_leveled_scoped(
     let mut bloom_count: usize = 0;
     let mut search_build_states = Vec::new();
     let mut node_rewrites = Vec::new();
-    let search_policy = search_lsm_compact::SearchCompactionPolicy::from_env()?;
-    let mut search_selections =
-        scoped_search_selections(&base.manifest, search_policy, scope, protected_search)?;
+    let mut search_selections_disabled = false;
+    // 3.8 W1 (ingest-stall fix 7): a malformed `NAMIDB_SEARCH_LSM_*` value
+    // no longer stops the Nodes and edge merges (and so every write, once L0
+    // is full): those run without the search consolidations, with the error
+    // logged. A pass that only consolidates search fails as before. The
+    // server also refuses to start with such a value
+    // ([`validate_search_lsm_env`]).
+    let search_policy = match search_lsm_compact::SearchCompactionPolicy::from_env() {
+        Ok(policy) => policy,
+        Err(error)
+            if matches!(
+                scope,
+                CompactionScope::Full | CompactionScope::WithoutPhysicalSearch
+            ) =>
+        {
+            tracing::error!(
+                error = %error,
+                "invalid NAMIDB_SEARCH_LSM_* setting: this compaction merges Nodes and \
+                 edges but skips every search-index consolidation until it is fixed"
+            );
+            search_selections_disabled = true;
+            search_lsm_compact::SearchCompactionPolicy::for_scheduling()
+        }
+        Err(error) => return Err(error),
+    };
+    let mut search_selections = if search_selections_disabled {
+        Vec::new()
+    } else {
+        scoped_search_selections(&base.manifest, search_policy, scope, protected_search)?
+    };
 
     // Node tombstone GC needs the merge authoritative for every node key it
     // touches. Nodes are id-primary, so a key can live in any node SST
@@ -2929,6 +2972,14 @@ async fn prepare_leveled_scoped(
         // scope (no other scope can hold the key) AND the output is the
         // bucket's deepest level (no older un-merged level below it).
         let gc = node_gc_safe && plan.is_deepest;
+        // 3.8 W1 (ingest-stall fix 1): per-bucket step timing, logged at INFO.
+        let mut timer = crate::op_timing::BucketTimer::new(
+            crate::op_timing::BucketKind::Nodes,
+            &label,
+            &plan.inputs,
+            plan.target_level,
+        );
+        let fetching = std::time::Instant::now();
         // GET every input body up front as a file-backed mapping. Even small
         // L0 files avoid heap residency because their aggregate fan-in can be
         // large; decoded rows remain bounded by the merge cursor batch size.
@@ -2939,6 +2990,7 @@ async fn prepare_leveled_scoped(
                 min_key: desc.min_key,
             });
         }
+        timer.add(crate::op_timing::BucketStep::Get, fetching.elapsed());
         // Vector/text member collection happens during the winner stream, and
         // is gated on both a stale search generation and an authoritative
         // merge of the FULL corpus: deepest level AND a single node scope
@@ -2999,6 +3051,7 @@ async fn prepare_leveled_scoped(
         let merge_dict = base.manifest.label_dict.clone();
         let merge_scope = label.clone();
         let output_sst_id = Uuid::now_v7();
+        let merging = std::time::Instant::now();
         let out = run_cpu(move || {
             merge_node_sources(
                 bodies,
@@ -3013,6 +3066,8 @@ async fn prepare_leveled_scoped(
             )
         })
         .await??;
+        timer.add(crate::op_timing::BucketStep::Merge, merging.elapsed());
+        let searching = std::time::Instant::now();
         // The highest LSN covered by this authoritative generation. Use the
         // source high-water mark rather than only the surviving winner rows:
         // an all-tombstone merge has no output rows, but it still advances the
@@ -3072,8 +3127,10 @@ async fn prepare_leveled_scoped(
         if rebuild_search_for_bucket {
             search_build_states =
                 catalog_build_states(&base.manifest, finish_max_lsn, &attempted_search_builds);
+            timer.add(crate::op_timing::BucketStep::Search, searching.elapsed());
         }
         if out.finish.stats.row_count == 0 {
+            timer.finish(0);
             if !gc {
                 return Err(Error::invariant(
                     "non-authoritative node compaction produced an empty output",
@@ -3090,6 +3147,7 @@ async fn prepare_leveled_scoped(
             }
             continue;
         }
+        let putting = std::time::Instant::now();
         let (mut descriptor, wrote_bloom) = put_node_sst_leveled(
             store.clone(),
             paths,
@@ -3100,6 +3158,8 @@ async fn prepare_leveled_scoped(
             out.finish,
         )
         .await?;
+        timer.add(crate::op_timing::BucketStep::Put, putting.elapsed());
+        timer.finish(descriptor.size_bytes);
         // The descriptor is also the corpus freshness fence used by the
         // vector/text readers. Preserve the source high-water mark even when
         // the highest-LSN winner was a tombstone removed by authoritative GC;
@@ -4545,10 +4605,22 @@ async fn compact_and_write_edges(
     // GET every source body up front as a file-backed mapping, then k-way
     // stream the merge on the blocking pool — decoded partner blocks and
     // property strings never accumulate beyond the per-source cursor positions.
+    // 3.8 W1 (ingest-stall fix 1): per-bucket step timing, logged at INFO.
+    let mut timer = crate::op_timing::BucketTimer::new(
+        match direction {
+            EdgeDirection::Forward => crate::op_timing::BucketKind::EdgesFwd,
+            EdgeDirection::Inverse => crate::op_timing::BucketKind::EdgesInv,
+        },
+        edge_type,
+        sources,
+        level,
+    );
+    let fetching = std::time::Instant::now();
     let mut bodies: Vec<Bytes> = Vec::with_capacity(sources.len());
     for desc in sources {
         bodies.push(get_sst_body(store.as_ref(), paths, desc).await?);
     }
+    timer.add(crate::op_timing::BucketStep::Get, fetching.elapsed());
     let merge_type = edge_type.to_string();
     let merge_def = edge_def.clone();
     let mut harvest = match direction {
@@ -4565,6 +4637,7 @@ async fn compact_and_write_edges(
         direction,
         par_force,
     );
+    let merging = std::time::Instant::now();
     let (finish, harvest, par) = run_cpu(move || {
         let finish = merge_edge_sources_with(
             bodies,
@@ -4579,10 +4652,13 @@ async fn compact_and_write_edges(
         Ok::<_, Error>((finish, harvest, par))
     })
     .await??;
+    timer.add(crate::op_timing::BucketStep::Merge, merging.elapsed());
     let removed: Vec<Uuid> = sources.iter().map(|d| d.id).collect();
     if finish.stats.edge_count == 0 {
+        timer.finish(0);
         return Ok((None, false, removed));
     }
+    let putting = std::time::Instant::now();
     let (mut descriptor, wrote_bloom) =
         put_edge_sst_leveled(store.clone(), paths, level, edge_type, direction, finish).await?;
     // 3.6 r3-write (FIELD2-5): the sidecar finishes run off the runtime, as
@@ -4616,6 +4692,8 @@ async fn compact_and_write_edges(
         crate::flush::put_sidecar_payload(store.clone(), &path, body.into()).await?;
         descriptor.equality_property_indices.push(index);
     }
+    timer.add(crate::op_timing::BucketStep::Put, putting.elapsed());
+    timer.finish(descriptor.size_bytes);
     Ok((Some(descriptor), wrote_bloom, removed))
 }
 

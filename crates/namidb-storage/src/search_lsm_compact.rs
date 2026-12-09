@@ -181,6 +181,53 @@ impl SearchCompactionPolicy {
     }
 }
 
+/// Every `NAMIDB_SEARCH_LSM_*` variable this engine reads.
+const KNOWN_SEARCH_LSM_ENV: [&str; 7] = [
+    SEARCH_LSM_MAX_SEGMENTS_ENV,
+    SEARCH_LSM_COMPACT_SEGMENTS_ENV,
+    SEARCH_LSM_BASE_COMPACT_BYTES_ENV,
+    SEARCH_LSM_BASE_STALE_PERCENT_ENV,
+    SEARCH_LSM_FORCE_BASE_COMPACTION_ENV,
+    SEARCH_LSM_VECTOR_BASE_DELTA_ROWS_ENV,
+    SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV,
+];
+
+/// 3.8 W1: names of set `NAMIDB_SEARCH_LSM_*` variables the engine does not
+/// read (a typo in a name is otherwise silently ignored).
+pub(super) fn unknown_search_lsm_env() -> Vec<String> {
+    unknown_search_lsm_names(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()))
+}
+
+fn unknown_search_lsm_names(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut unknown: Vec<String> = names
+        .filter(|name| {
+            name.starts_with("NAMIDB_SEARCH_LSM_") && !KNOWN_SEARCH_LSM_ENV.contains(&name.as_str())
+        })
+        .collect();
+    unknown.sort();
+    unknown
+}
+
+#[cfg(test)]
+mod env_validation_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_search_lsm_names_are_reported_known_ones_are_not() {
+        let names = [
+            "NAMIDB_SEARCH_LSM_MAX_SEGMENTS",
+            "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROW",
+            "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS",
+            "NAMIDB_OTHER",
+        ]
+        .map(String::from);
+        assert_eq!(
+            unknown_search_lsm_names(names.into_iter()),
+            vec!["NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROW".to_string()]
+        );
+    }
+}
+
 fn default_delta_trigger(hard_segment_cap: usize) -> usize {
     hard_segment_cap
         .saturating_sub(2)
@@ -260,7 +307,7 @@ fn default_vector_base_max_input_bytes() -> u64 {
 }
 
 /// Finite cgroup v2 (then v1) memory limit of this process, if any.
-fn cgroup_memory_limit_bytes() -> Option<u64> {
+pub(crate) fn cgroup_memory_limit_bytes() -> Option<u64> {
     let own = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|groups| {
@@ -3104,6 +3151,10 @@ async fn prepare_search_compactions_with(
     } else {
         Some(BASE_REBUILD_GATE.lock().await)
     };
+    // 3.8 W1: the gate wait is the build's first timed phase.
+    if let Some(progress) = &progress {
+        progress.gate_passed();
+    }
     // A full-text base over FT4 segments folds by merging postings and a
     // vector base over VG5/VG6 segments by merging their rows; only the rest
     // (legacy or shadow bases, Building generations) scan the node corpus.
@@ -3273,10 +3324,15 @@ async fn prepare_search_compactions_with(
                 skip,
             )
         });
+        let fetch_progress = progress.clone();
         let producer_result: Result<()> = async {
             for ordinal in fetch_order {
+                let fetching = Instant::now();
                 let body =
                     super::get_sst_body(store.as_ref(), paths, &descriptors[ordinal]).await?;
+                if let Some(progress) = &fetch_progress {
+                    progress.add_time("fetch", fetching.elapsed());
+                }
                 if sender.send((ordinal, body)).await.is_err() {
                     // The builder hung up early; its own error surfaces below.
                     return Ok(());
@@ -3339,6 +3395,7 @@ async fn prepare_search_compactions_with(
 
     let mut prepared = Vec::with_capacity(built.len());
     for built in built {
+        let mut upload_ms = 0u64;
         validate_built_compaction(manifest, &built.prepared)?;
         if let Some(file) = built.file {
             let output = built.prepared.output.as_ref().ok_or_else(|| {
@@ -3351,12 +3408,14 @@ async fn prepare_search_compactions_with(
                 ));
             }
             let absolute = descriptor_path(paths, &output.descriptor);
+            let uploading = Instant::now();
             crate::spooled_object::put_spooled_object(
                 store.clone(),
                 &absolute,
                 crate::spooled_object::SpooledObject::from_file(file, file_len),
             )
             .await?;
+            upload_ms = elapsed_millis(uploading);
         } else if built.prepared.output.is_some() {
             return Err(Error::invariant(
                 "Search-LSM compaction output is missing its immutable artifact",
@@ -3376,6 +3435,7 @@ async fn prepare_search_compactions_with(
             scratch_bytes = built.prepared.metrics.scratch_bytes,
             spill_bytes = built.prepared.metrics.spill_bytes,
             prepare_millis = built.prepared.metrics.prepare_millis,
+            upload_ms,
             empty = built.prepared.output.is_none(),
             "prepared and uploaded bounded Search-LSM compaction"
         );
@@ -5628,6 +5688,7 @@ fn checkpoint_at_boundary(
     last_id: Option<[u8; 16]>,
     rows_scanned: u64,
     scan_complete: bool,
+    progress: &crate::search_progress::BuildGuard,
 ) -> Result<()> {
     let (Some(setup), Some(work)) = (checkpoint.as_mut(), works.first_mut()) else {
         return Ok(());
@@ -5635,15 +5696,22 @@ fn checkpoint_at_boundary(
     if last_id.is_some() && setup.session.stop_requested() {
         return Err(Error::Cancelled);
     }
+    // 3.8 W1: durable checkpoints are timed as the build's `checkpoint` part.
     if scan_complete {
-        return work.checkpoint(&mut setup.session, last_id, rows_scanned, true);
+        let writing = Instant::now();
+        let result = work.checkpoint(&mut setup.session, last_id, rows_scanned, true);
+        progress.add_time("checkpoint", writing.elapsed());
+        return result;
     }
     if last_id.is_some()
         && setup
             .session
             .due(work.pending_checkpoint_bytes(&setup.session))
     {
-        work.checkpoint(&mut setup.session, last_id, rows_scanned, false)?;
+        let writing = Instant::now();
+        let result = work.checkpoint(&mut setup.session, last_id, rows_scanned, false);
+        progress.add_time("checkpoint", writing.elapsed());
+        result?;
     }
     setup.session.observed_id();
     Ok(())
@@ -5958,7 +6026,14 @@ fn build_search_compactions_blocking(
         let consumed = resume_after.is_some_and(|after| entry.id <= after);
         if !consumed && last_id != Some(entry.id) {
             // Every version of `last_id` is consumed: a clean boundary.
-            checkpoint_at_boundary(&mut checkpoint, &mut works, last_id, rows_scanned, false)?;
+            checkpoint_at_boundary(
+                &mut checkpoint,
+                &mut works,
+                last_id,
+                rows_scanned,
+                false,
+                progress,
+            )?;
         }
         if !consumed {
             rows_scanned = rows_scanned.saturating_add(1);
@@ -6012,6 +6087,7 @@ fn build_search_compactions_blocking(
             last_id.or(resume_after),
             rows_scanned,
             true,
+            progress,
         )?;
     }
     progress.scan_finished();

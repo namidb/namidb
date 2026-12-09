@@ -293,6 +293,8 @@ impl ProtoMetrics {
 struct WriterLockMetrics {
     wait: Histogram,
     timeouts: AtomicU64,
+    /// 3.8 W1: how long the writer was held once acquired.
+    hold: Histogram,
 }
 
 impl WriterLockMetrics {
@@ -300,6 +302,7 @@ impl WriterLockMetrics {
         Self {
             wait: Histogram::new(),
             timeouts: AtomicU64::new(0),
+            hold: Histogram::new(),
         }
     }
 }
@@ -495,6 +498,52 @@ impl Metrics {
         elapsed: Duration,
         query: &str,
     ) {
+        self.observe_query_traced(protocol, kind, ok, elapsed, query, None);
+    }
+
+    /// [`Self::observe_query`] with the statement's trace (3.8 W1): a write
+    /// records its phases (`namidb_write_phase_seconds`, and its staging
+    /// under the writer in `namidb_writer_lock_hold_seconds`), logs them at
+    /// DEBUG (`namidb::write_timing`), and the slow-query line carries them
+    /// and the statement's full-text posting rounds.
+    pub fn observe_query_traced(
+        &self,
+        protocol: Protocol,
+        kind: Option<QueryKind>,
+        ok: bool,
+        elapsed: Duration,
+        query: &str,
+        trace: Option<&namidb_storage::op_timing::StatementTrace>,
+    ) {
+        use namidb_storage::op_timing::{TraceProtocol, WritePhase};
+        let mut phases = String::new();
+        let mut search_rounds = 0;
+        if let Some(trace) = trace {
+            search_rounds = trace.search_rounds();
+            if kind == Some(QueryKind::Write) && trace.has_write_phases() {
+                let (trace_protocol, hold_kind) = match protocol {
+                    Protocol::Http => (TraceProtocol::Http, WriterLockKind::Http),
+                    Protocol::Bolt => (TraceProtocol::Bolt, WriterLockKind::Bolt),
+                };
+                trace.observe_write_phases(trace_protocol);
+                let held = trace.phase(WritePhase::ForkApply).unwrap_or_default()
+                    + trace.phase(WritePhase::Stage).unwrap_or_default();
+                if trace.phase(WritePhase::ForkApply).is_some()
+                    || trace.phase(WritePhase::Stage).is_some()
+                {
+                    self.observe_writer_hold(hold_kind, held);
+                }
+                phases = trace.phase_summary();
+                tracing::debug!(
+                    target: "namidb::write_timing",
+                    protocol = protocol.as_str(),
+                    status = if ok { "ok" } else { "error" },
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    phases = %phases,
+                    "write statement phases"
+                );
+            }
+        }
         let p = self.proto(protocol);
         if ok {
             p.ok.fetch_add(1, Ordering::Relaxed);
@@ -514,6 +563,8 @@ impl Metrics {
                 kind = kind.map(QueryKind::as_str).unwrap_or("unknown"),
                 status = if ok { "ok" } else { "error" },
                 elapsed_ms = elapsed.as_millis() as u64,
+                phases = %phases,
+                search_rounds,
                 query = %sanitize_query(query),
                 "slow query",
             );
@@ -529,6 +580,22 @@ impl Metrics {
         metrics.wait.observe(wait);
         if !acquired {
             metrics.timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 3.8 W1: record how long the writer was held by `kind` once acquired
+    /// (`namidb_writer_lock_hold_seconds`).
+    pub fn observe_writer_hold(&self, kind: WriterLockKind, held: Duration) {
+        self.writer_locks[kind as usize].hold.observe(held);
+    }
+
+    /// 3.8 W1: a timer of one writer hold by `kind`, recorded when dropped
+    /// (drop it where the writer guard is dropped).
+    pub fn writer_hold(&self, kind: WriterLockKind) -> WriterHold<'_> {
+        WriterHold {
+            metrics: self,
+            kind,
+            started: Instant::now(),
         }
     }
 
@@ -814,6 +881,21 @@ impl Metrics {
             self.writer_locks[kind as usize].wait.render_into(
                 &mut out,
                 "namidb_writer_lock_wait_seconds",
+                &format!("purpose=\"{}\"", kind.as_str()),
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP namidb_writer_lock_hold_seconds Time the namespace writer mutex was held once \
+             acquired: by a write statement, its staging under the writer (fork_apply + stage); \
+             by a flush, its locked sections; by a compaction, its basis capture and its install."
+        );
+        let _ = writeln!(out, "# TYPE namidb_writer_lock_hold_seconds histogram");
+        for kind in WriterLockKind::ALL {
+            self.writer_locks[kind as usize].hold.render_into(
+                &mut out,
+                "namidb_writer_lock_hold_seconds",
                 &format!("purpose=\"{}\"", kind.as_str()),
             );
         }
@@ -1562,6 +1644,8 @@ impl Metrics {
         render_follower_and_version_tokens(&mut out);
         // 3.6 fw1
         render_commit_path(&mut out);
+        // 3.8 W1
+        render_w1_timing(&mut out);
         // 3.6 fw2
         render_statement_lifecycle(&mut out);
         // 3.6 fd
@@ -2633,6 +2717,7 @@ impl QueryRegistry {
         RegisteredQuery {
             registry: Arc::clone(self),
             id,
+            trace: namidb_storage::op_timing::register_statement(&cancel),
             cancel,
             _foreground: namidb_storage::background::Foreground::new(),
         }
@@ -2689,6 +2774,9 @@ pub struct RegisteredQuery {
     registry: Arc<QueryRegistry>,
     id: u64,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// 3.8 W1: the statement's write phases and search rounds, recorded
+    /// under its cancel flag.
+    trace: namidb_storage::op_timing::TraceGuard,
     /// Background builds yield while a statement runs.
     _foreground: namidb_storage::background::Foreground,
 }
@@ -2696,6 +2784,11 @@ pub struct RegisteredQuery {
 impl RegisteredQuery {
     pub fn cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    /// 3.8 W1: the statement's trace, readable after the registration ends.
+    pub fn trace(&self) -> Arc<namidb_storage::op_timing::StatementTrace> {
+        self.trace.shared()
     }
 }
 
@@ -2706,6 +2799,20 @@ impl Drop for RegisteredQuery {
             .lock()
             .expect("query registry lock")
             .remove(&self.id);
+    }
+}
+
+/// 3.8 W1: see [`Metrics::writer_hold`].
+pub struct WriterHold<'m> {
+    metrics: &'m Metrics,
+    kind: WriterLockKind,
+    started: Instant,
+}
+
+impl Drop for WriterHold<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .observe_writer_hold(self.kind, self.started.elapsed());
     }
 }
 
@@ -4167,6 +4274,130 @@ fn render_follower_and_version_tokens(out: &mut String) {
 
 // 3.6 fw1
 /// Commit pipeline, unique point seeds and concurrent sidecar probes.
+/// 3.8 W1: commit I/O, object-store request, write-phase, compaction-bucket
+/// and search-build latency histograms, and the equality confirmations.
+fn render_w1_timing(out: &mut String) {
+    use namidb_storage::op_timing as t;
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_io_seconds Each object-store request of a commit's durable round \
+         trips: the WAL segment PUT and the manifest body PUT (in parallel), then the pointer CAS."
+    );
+    let _ = writeln!(out, "# TYPE namidb_commit_io_seconds histogram");
+    for part in t::CommitIoPart::ALL {
+        t::commit_io(part).render_into(
+            out,
+            "namidb_commit_io_seconds",
+            &format!("part=\"{}\"", part.as_str()),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_request_seconds Remote object-store requests, from the request \
+         (after any limiter wait) to the end of its body. size: small <= 64 KiB, medium <= 1 MiB, \
+         large, unsized (whole-object GETs, HEADs, copies, deletes, multipart completion)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_request_seconds histogram");
+    for (read, class) in [(true, "read"), (false, "write")] {
+        for size in t::RequestSize::ALL {
+            t::store_request(read, size).render_into(
+                out,
+                "namidb_store_request_seconds",
+                &format!("class=\"{class}\",size=\"{}\"", size.as_str()),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_write_phase_seconds Where write statements spend their time: resolve (batched \
+         key and endpoint lookups, part of execute or stage), execute (the plan on a fork, without \
+         the writer), fork_apply and stage (under the writer), commit_wait (durability)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_write_phase_seconds histogram");
+    for protocol in t::TraceProtocol::ALL {
+        for phase in t::WritePhase::ALL {
+            t::write_phase(protocol, phase).render_into(
+                out,
+                "namidb_write_phase_seconds",
+                &format!(
+                    "protocol=\"{}\",phase=\"{}\"",
+                    protocol.as_str(),
+                    phase.as_str()
+                ),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_compaction_bucket_seconds One compaction bucket merge, by step: input GETs, \
+         the merge, the search rebuild from merged rows (Nodes), output PUTs."
+    );
+    let _ = writeln!(out, "# TYPE namidb_compaction_bucket_seconds histogram");
+    for kind in t::BucketKind::ALL {
+        for step in t::BucketStep::ALL {
+            t::compaction_bucket(kind, step).render_into(
+                out,
+                "namidb_compaction_bucket_seconds",
+                &format!("kind=\"{}\",step=\"{}\"", kind.as_str(), step.as_str()),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_build_start_delay_seconds From CREATE FULLTEXT / VECTOR INDEX to \
+         the start of its first base build in this process."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_search_build_start_delay_seconds histogram"
+    );
+    t::search_build_start_delay().render_into(
+        out,
+        "namidb_search_build_start_delay_seconds",
+        "scope=\"process\"",
+    );
+    let (waits, waited) = t::object_cap_waits();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_object_cap_waits_total Reads that waited for a per-object permit \
+         of a pinned SST source (16 page-range or 128 small reads per object)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_object_cap_waits_total counter");
+    let _ = writeln!(out, "namidb_store_object_cap_waits_total {waits}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_object_cap_wait_seconds_total Time reads waited for a per-object permit."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_store_object_cap_wait_seconds_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_store_object_cap_wait_seconds_total {waited:.6}"
+    );
+    let eq = t::equality_confirmations();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_equality_confirmations_total Candidates labelled equality lookups read \
+         back to confirm: confirmed, other_label (no live node of the label: the value belongs \
+         to another label), other_value (another value or a filter)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_equality_confirmations_total counter");
+    for (outcome, value) in [
+        ("candidates", eq.candidates),
+        ("confirmed", eq.confirmed),
+        ("other_label", eq.other_label),
+        ("other_value", eq.other_value),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_equality_confirmations_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+}
+
 fn render_commit_path(out: &mut String) {
     use std::fmt::Write as _;
     let counters: [(&str, &str, u64); 6] = [

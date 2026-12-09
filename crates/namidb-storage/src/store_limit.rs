@@ -13,7 +13,9 @@
 //! compaction upload:
 //!
 //! * reads: `get_opts` (ranged and whole GETs, HEADs) and `get_ranges`;
-//!   `NAMIDB_STORE_MAX_INFLIGHT_READS`, default `clamp(32 * cpus, 64, 1024)`;
+//!   `NAMIDB_STORE_MAX_INFLIGHT_READS`, default `clamp(32 * cpus, 256, 1024)`
+//!   (3.8; 3.7: at least 64), lowered to one per 2 MiB of the memory limit
+//!   but never below 64;
 //! * writes: puts, multipart parts, copies, renames and deletes;
 //!   `NAMIDB_STORE_MAX_INFLIGHT_WRITES`, default 64.
 //!
@@ -95,9 +97,56 @@ impl StoreClass {
     }
 }
 
-/// Default read cap for `cpus` CPUs: 32 per CPU, at least 64, at most 1024.
+/// 3.8 W1: floor of the default read cap, whatever the CPU count.
+///
+/// A read waits on the network, not on a CPU: on a 2-CPU engine the 3.7
+/// floor of 64 turned a cold full-text query's ~2,600 page GETs into ~41
+/// dependent waves. Each permit is one connection and at most one GET body
+/// in flight, so the floor is also bounded by memory
+/// ([`READ_PERMIT_MEMORY_BYTES`]).
+pub const DEFAULT_STORE_MIN_INFLIGHT_READS: usize = 256;
+
+/// Memory set aside per default read permit when the process has a memory
+/// limit: a 512 MiB engine gets 256 permits, a 128 MiB one 64.
+pub const READ_PERMIT_MEMORY_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Smallest default read cap (the 3.7 floor), however little memory.
+const MIN_DEFAULT_INFLIGHT_READS: usize = 64;
+
+/// Default read cap for `cpus` CPUs without a memory limit: 32 per CPU, at
+/// least [`DEFAULT_STORE_MIN_INFLIGHT_READS`], at most 1024.
 pub fn default_max_inflight_reads(cpus: usize) -> usize {
-    cpus.saturating_mul(32).clamp(64, 1024)
+    default_max_inflight_reads_for(cpus, None)
+}
+
+/// Default read cap for `cpus` CPUs and a process memory limit of
+/// `memory_limit` bytes: [`default_max_inflight_reads`], lowered to one
+/// permit per [`READ_PERMIT_MEMORY_BYTES`] (never below 64, the 3.7 floor).
+pub fn default_max_inflight_reads_for(cpus: usize, memory_limit: Option<u64>) -> usize {
+    let by_cpu = cpus
+        .saturating_mul(32)
+        .clamp(DEFAULT_STORE_MIN_INFLIGHT_READS, 1024);
+    match memory_limit {
+        Some(limit) => {
+            let by_memory = usize::try_from(limit / READ_PERMIT_MEMORY_BYTES).unwrap_or(usize::MAX);
+            by_cpu.min(by_memory.max(MIN_DEFAULT_INFLIGHT_READS))
+        }
+        None => by_cpu,
+    }
+}
+
+/// The process's memory limit for sizing defaults: `NAMIDB_MEMORY_MAX_BYTES`
+/// when set, else the cgroup limit, the smaller of both.
+fn process_memory_limit() -> Option<u64> {
+    let configured = std::env::var("NAMIDB_MEMORY_MAX_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|bytes| *bytes > 0);
+    let cgroup = crate::compact::cgroup_memory_limit_bytes();
+    match (configured, cgroup) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// 3.6 c-cold: environment variable sizing the statement-only read lane
@@ -238,7 +287,7 @@ impl StoreLimits {
         LIMITS.get_or_init(|| {
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
             let reads = env_limit(STORE_MAX_INFLIGHT_READS_ENV)
-                .unwrap_or_else(|| default_max_inflight_reads(cpus));
+                .unwrap_or_else(|| default_max_inflight_reads_for(cpus, process_memory_limit()));
             let writes = env_limit(STORE_MAX_INFLIGHT_WRITES_ENV)
                 .unwrap_or(DEFAULT_STORE_MAX_INFLIGHT_WRITES);
             let small_puts = env_limit(STORE_SMALL_PUT_BYPASS_ENV)
@@ -596,15 +645,15 @@ impl Drop for ClassPermit {
     }
 }
 
-/// Wrap a remote store with the process-wide limits, unless both classes
-/// are unbounded (then the store itself is returned).
+/// Wrap a remote store with the process-wide limits (and the request
+/// timing of [`crate::op_timing::store_request`]).
 pub fn limit_remote_store(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
     // 3.6 fcold: keep the client's pooled connections warm while in use.
     crate::store_keepalive::spawn_for(&store);
     let limits = StoreLimits::process();
-    if !limits.is_bounded() {
-        return store;
-    }
+    // 3.8 W1: wrapped even when both classes are unbounded, so every remote
+    // request is timed (`namidb_store_request_seconds`); an unbounded class
+    // takes no permit.
     let _ = PROCESS_LIMITS_USED.set(limits);
     Arc::new(LimitedStore::new(store, limits.clone()))
 }
@@ -652,6 +701,10 @@ impl ObjectStore for LimitedStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        let _timer = crate::op_timing::RequestTimer::start(
+            false,
+            crate::op_timing::RequestSize::of(payload.content_length() as u64),
+        );
         let _permit = if self.limits.bypasses_put(payload.content_length()) {
             let i = StoreClass::Write.index();
             STATS.requests[i].fetch_add(1, Ordering::Relaxed);
@@ -670,6 +723,10 @@ impl ObjectStore for LimitedStore {
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         let upload = {
             let _permit = self.limits.acquire(StoreClass::Write).await?;
+            let _timer = crate::op_timing::RequestTimer::start(
+                false,
+                crate::op_timing::RequestSize::Unsized,
+            );
             self.inner.put_multipart_opts(location, opts).await?
         };
         Ok(Box::new(LimitedUpload {
@@ -684,11 +741,16 @@ impl ObjectStore for LimitedStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let permit = self.limits.acquire(StoreClass::Read).await?;
+        // 3.8 W1: `namidb_store_request_seconds`, from the permit to the
+        // end of the body (how long the request held its connection).
+        let size = get_request_size(&options);
+        crate::op_timing::note_store_read(match size {
+            (_, Some(bytes)) => bytes,
+            _ => 0,
+        });
+        let timer = crate::op_timing::RequestTimer::start(true, size.0);
         let result = self.inner.get_opts(location, options).await?;
-        Ok(match permit {
-            Some(permit) => hold_until_read(result, permit),
-            None => result,
-        })
+        Ok(hold_until_read(result, permit, timer))
     }
 
     async fn get_ranges(
@@ -697,6 +759,10 @@ impl ObjectStore for LimitedStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         let _permit = self.limits.acquire(StoreClass::Read).await?;
+        let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        crate::op_timing::note_store_read(bytes);
+        let _timer =
+            crate::op_timing::RequestTimer::start(true, crate::op_timing::RequestSize::of(bytes));
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -711,6 +777,10 @@ impl ObjectStore for LimitedStore {
                 Ok(permit) => PermitStream {
                     inner: inner.delete_stream(locations),
                     permit,
+                    timer: Some(crate::op_timing::RequestTimer::start(
+                        false,
+                        crate::op_timing::RequestSize::Unsized,
+                    )),
                 }
                 .boxed(),
                 Err(error) => futures::stream::once(async move { Err(error) }).boxed(),
@@ -744,6 +814,8 @@ impl ObjectStore for LimitedStore {
         options: CopyOptions,
     ) -> object_store::Result<()> {
         let _permit = self.limits.acquire(StoreClass::Write).await?;
+        let _timer =
+            crate::op_timing::RequestTimer::start(false, crate::op_timing::RequestSize::Unsized);
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -754,17 +826,36 @@ impl ObjectStore for LimitedStore {
         options: RenameOptions,
     ) -> object_store::Result<()> {
         let _permit = self.limits.acquire(StoreClass::Write).await?;
+        let _timer =
+            crate::op_timing::RequestTimer::start(false, crate::op_timing::RequestSize::Unsized);
         self.inner.rename_opts(from, to, options).await
     }
 }
 
-/// Keep `permit` until the GET's body stream is consumed or dropped.
-fn hold_until_read(result: GetResult, permit: ClassPermit) -> GetResult {
+/// The size class of a GET (and its bytes when the range is bounded).
+fn get_request_size(options: &GetOptions) -> (crate::op_timing::RequestSize, Option<u64>) {
+    match &options.range {
+        Some(object_store::GetRange::Bounded(range)) if !options.head => {
+            let bytes = range.end.saturating_sub(range.start);
+            (crate::op_timing::RequestSize::of(bytes), Some(bytes))
+        }
+        _ => (crate::op_timing::RequestSize::Unsized, None),
+    }
+}
+
+/// Keep `permit` (and the request's timer) until the GET's body stream is
+/// consumed or dropped.
+fn hold_until_read(
+    result: GetResult,
+    permit: Option<ClassPermit>,
+    timer: crate::op_timing::RequestTimer,
+) -> GetResult {
     let payload = match result.payload {
         GetResultPayload::Stream(stream) => GetResultPayload::Stream(
             PermitStream {
                 inner: stream,
-                permit: Some(permit),
+                permit,
+                timer: Some(timer),
             }
             .boxed(),
         ),
@@ -777,6 +868,8 @@ fn hold_until_read(result: GetResult, permit: ClassPermit) -> GetResult {
 struct PermitStream<S> {
     inner: S,
     permit: Option<ClassPermit>,
+    /// 3.8 W1: records the request when the body is complete or dropped.
+    timer: Option<crate::op_timing::RequestTimer>,
 }
 
 impl<S: Stream + Unpin> Stream for PermitStream<S> {
@@ -787,6 +880,7 @@ impl<S: Stream + Unpin> Stream for PermitStream<S> {
         if let Poll::Ready(None) = polled {
             // The body is complete: free the slot before the stream is dropped.
             self.permit = None;
+            self.timer = None;
         }
         polled
     }
@@ -806,16 +900,20 @@ struct LimitedUpload {
 #[async_trait]
 impl MultipartUpload for LimitedUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        let size = crate::op_timing::RequestSize::of(data.content_length() as u64);
         let part = self.upload.put_part(data);
         let limits = self.limits.clone();
         Box::pin(async move {
             let _permit = limits.acquire(StoreClass::Write).await?;
+            let _timer = crate::op_timing::RequestTimer::start(false, size);
             part.await
         })
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
         let _permit = self.limits.acquire(StoreClass::Write).await?;
+        let _timer =
+            crate::op_timing::RequestTimer::start(false, crate::op_timing::RequestSize::Unsized);
         self.upload.complete().await
     }
 
@@ -1331,14 +1429,65 @@ mod tests {
         assert_eq!(interrupt_in_chain(&other), None);
     }
 
+    /// 3.8 W1: every request through the wrapper is timed by class and
+    /// size, bounded or not, a GET once its body was read.
+    #[tokio::test]
+    async fn requests_are_timed_by_class_and_size() {
+        use crate::op_timing::{store_request, RequestSize};
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for limits in [StoreLimits::new(0, 0), StoreLimits::new(4, 4)] {
+            let store = LimitedStore::new(inner.clone(), limits);
+            let path = Path::from("w1/timed");
+            let puts = store_request(false, RequestSize::Small).count();
+            store
+                .put(&path, PutPayload::from(vec![7u8; 1000]))
+                .await
+                .unwrap();
+            assert!(store_request(false, RequestSize::Small).count() > puts);
+
+            let ranged = store_request(true, RequestSize::Small).count();
+            let (reads, _) = crate::op_timing::store_reads();
+            let result = store
+                .get_opts(
+                    &path,
+                    GetOptions {
+                        range: Some((0..100).into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            // Recorded when the body is read, not when the headers arrive.
+            assert_eq!(result.bytes().await.unwrap().len(), 100);
+            assert!(store_request(true, RequestSize::Small).count() > ranged);
+            assert!(crate::op_timing::store_reads().0 > reads);
+
+            let whole = store_request(true, RequestSize::Unsized).count();
+            store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert!(store_request(true, RequestSize::Unsized).count() > whole);
+
+            let small = store_request(true, RequestSize::Small).count();
+            store.get_ranges(&path, &[0..10, 10..20]).await.unwrap();
+            assert!(store_request(true, RequestSize::Small).count() > small);
+        }
+    }
+
     #[test]
     fn the_wrapper_keeps_the_inner_identity_and_limits_default_by_cpu() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let limited = LimitedStore::new(inner.clone(), StoreLimits::new(1, 1));
         assert_eq!(limited.to_string(), inner.to_string());
-        assert_eq!(default_max_inflight_reads(1), 64);
-        assert_eq!(default_max_inflight_reads(8), 256);
+        // 3.8 W1: at least 256 whatever the CPUs, bounded by memory.
+        assert_eq!(default_max_inflight_reads(1), 256);
+        assert_eq!(default_max_inflight_reads(2), 256);
+        assert_eq!(default_max_inflight_reads(16), 512);
         assert_eq!(default_max_inflight_reads(64), 1024);
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(default_max_inflight_reads_for(2, Some(6 * gib)), 256);
+        assert_eq!(default_max_inflight_reads_for(2, Some(gib / 4)), 128);
+        assert_eq!(default_max_inflight_reads_for(2, Some(1024 * 1024)), 64);
+        assert_eq!(default_max_inflight_reads_for(64, Some(gib)), 512);
+        assert_eq!(default_foreground_reads(256), 64);
         assert!(!StoreLimits::new(0, 0).is_bounded());
         assert_eq!(StoreLimits::new(0, 5).limit(StoreClass::Write), 5);
     }

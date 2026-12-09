@@ -913,6 +913,31 @@ A read inside a Bolt explicit transaction borrows the transaction and runs
 on its connection's worker, which hands its other connections to the rest
 of the runtime for the duration; it is stopped by the same limits.
 
+### Where the time goes
+
+`/v0/metrics` splits a write statement into phases,
+`namidb_write_phase_seconds{protocol,phase}`: `resolve` (looking up the
+endpoints and unique keys it matches; part of the next two), `execute` (the
+plan on a private fork), `stage` (the plan on the writer), `fork_apply`
+(applying a fork's writes to the writer) and `commit_wait` (waiting for the
+durable commit, alone or in a group). `namidb_commit_io_seconds{part}` splits
+each commit into its write-ahead-log PUT, manifest body PUT and pointer
+compare-and-swap; `namidb_writer_lock_hold_seconds{purpose}` is how long
+statements, flushes and compactions hold the single writer;
+`namidb_store_request_seconds{class,size}` is the latency of every
+object-store request (a GET until its body is read). Compaction logs one
+`compaction bucket merged` line per merged bucket with its GET, merge and
+PUT time, and a full-text or vector index build logs each of its phases and
+how long it waited after its `CREATE ... INDEX`. With
+`RUST_LOG=info,namidb::search_timing=debug` every BM25 stage logs its time
+and object-store reads; with `namidb::write_timing=debug` every write logs
+its phases. The slow-query warning (`--slow-query-threshold`) carries both.
+
+`NAMIDB_STORE_MAX_INFLIGHT_READS` caps concurrent object-store reads. The
+default is `clamp(32 x CPUs, 256, 1024)`, lowered to one read per 2 MiB of the
+memory limit, never below 64. A malformed `NAMIDB_SEARCH_LSM_*` setting stops
+the server at start-up with the variable's name.
+
 <br />
 
 ## Repository layout

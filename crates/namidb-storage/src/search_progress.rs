@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -43,6 +43,59 @@ struct BuildProgress {
     /// Highest tenth of the scan already logged.
     logged_tenths: AtomicU64,
     started: Instant,
+    /// 3.8 W1: the phase running now and when it started, and the time of
+    /// every ended phase and accumulated part (fetch, checkpoint), in order.
+    phase: Mutex<(&'static str, Instant)>,
+    timings: Mutex<Vec<(&'static str, Duration)>>,
+}
+
+impl BuildProgress {
+    fn add_timing(&self, part: &'static str, elapsed: Duration) {
+        let mut timings = self
+            .timings
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match timings.iter_mut().find(|(name, _)| *name == part) {
+            Some((_, total)) => *total += elapsed,
+            None => timings.push((part, elapsed)),
+        }
+    }
+
+    /// End the running phase (logged at INFO) and start `next`.
+    fn mark_phase(&self, next: &'static str) {
+        let (ended, since) = {
+            let mut phase = self
+                .phase
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            std::mem::replace(&mut *phase, (next, Instant::now()))
+        };
+        let elapsed = since.elapsed();
+        self.add_timing(ended, elapsed);
+        tracing::info!(
+            indexes = %self.indexes.join(","),
+            phase = ended,
+            phase_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            next,
+            "search index base build phase"
+        );
+    }
+
+    fn timing_summary(&self) -> String {
+        use std::fmt::Write as _;
+        let timings = self
+            .timings
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut out = String::new();
+        for (name, elapsed) in timings.iter() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "{name}={}ms", elapsed.as_millis());
+        }
+        out
+    }
 }
 
 impl BuildProgress {
@@ -152,7 +205,22 @@ impl BuildGuard {
 
     /// The corpus scan is over; the build's finishing phase runs next.
     pub fn scan_finished(&self) {
-        self.progress.scan_done.store(true, Ordering::Relaxed);
+        if !self.progress.scan_done.swap(true, Ordering::Relaxed) {
+            self.progress.mark_phase("finish");
+        }
+    }
+
+    /// 3.8 W1: the base gate (one base build per process) was passed: the
+    /// scan (or segment merge) starts.
+    pub fn gate_passed(&self) {
+        self.progress.mark_phase("scan");
+    }
+
+    /// 3.8 W1: add `elapsed` to an accumulated part of the build (`fetch`:
+    /// input GETs, overlapped with the scan; `checkpoint`: durable
+    /// checkpoints, inside the scan), logged with the build's summary.
+    pub fn add_time(&self, part: &'static str, elapsed: Duration) {
+        self.progress.add_timing(part, elapsed);
     }
 
     /// The build produced its output (uploading and installing it are the
@@ -160,10 +228,12 @@ impl BuildGuard {
     /// Without this, dropping the guard logs an abandoned build.
     pub fn finished(&self) {
         if !self.finished.swap(true, Ordering::Relaxed) {
+            self.progress.mark_phase("upload_install");
             tracing::info!(
                 indexes = %self.progress.indexes.join(","),
                 scanned_rows = self.progress.scanned.load(Ordering::Relaxed),
                 elapsed_ms = elapsed_ms(self.progress.started),
+                phases = %self.progress.timing_summary(),
                 "search index base build done"
             );
         }
@@ -184,9 +254,15 @@ impl Drop for BuildGuard {
                 "search index base build ended without output; it is planned again"
             );
         } else {
+            let upload_install_ms = self
+                .progress
+                .phase
+                .lock()
+                .map_or(0, |phase| elapsed_ms(phase.1));
             tracing::info!(
                 indexes = %self.progress.indexes.join(","),
                 elapsed_ms = elapsed_ms(self.progress.started),
+                upload_install_ms,
                 "search index base build no longer in flight (installed or discarded)"
             );
         }
@@ -211,9 +287,18 @@ pub fn begin_build(
     let (generations, mut indexes): (Vec<Uuid>, Vec<String>) = generations.into_iter().unzip();
     indexes.sort();
     indexes.dedup();
+    // 3.8 W1: the wait from the index's DDL to its first base build.
+    let ddl_delay = indexes
+        .iter()
+        .filter_map(|name| take_index_created(name))
+        .max();
+    if let Some(delay) = ddl_delay {
+        crate::op_timing::search_build_start_delay().observe(delay);
+    }
     tracing::info!(
         indexes = %indexes.join(","),
         total_rows,
+        ddl_to_start_ms = ddl_delay.map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
         "search index base build started"
     );
     let progress = Arc::new(BuildProgress {
@@ -223,6 +308,8 @@ pub fn begin_build(
         indexes,
         logged_tenths: AtomicU64::new(0),
         started: Instant::now(),
+        phase: Mutex::new(("gate_wait", Instant::now())),
+        timings: Mutex::new(Vec::new()),
     });
     let mut map = builds().lock().unwrap_or_else(|poison| poison.into_inner());
     for generation in &generations {
@@ -235,6 +322,59 @@ pub fn begin_build(
         durable_jobs: Mutex::new(Vec::new()),
         resumed: AtomicBool::new(false),
     }
+}
+
+/// Index DDLs whose first base build has not started yet in this process:
+/// index name to the DDL instants (oldest first). Index names are unique per
+/// namespace, not per process, so with several namespaces the oldest DDL of
+/// that name is matched: a diagnostic, not an exact attribution.
+fn created_indexes() -> &'static Mutex<HashMap<String, Vec<Instant>>> {
+    static CREATED: OnceLock<Mutex<HashMap<String, Vec<Instant>>>> = OnceLock::new();
+    CREATED.get_or_init(Default::default)
+}
+
+/// Entries kept at most (a namespace dropped before its first build leaves
+/// its DDL behind; the oldest go first).
+const MAX_CREATED_INDEXES: usize = 1024;
+
+/// 3.8 W1: a `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` named `name`
+/// committed now; its first base build reports the wait
+/// (`namidb_search_build_start_delay_seconds`).
+pub fn note_index_created(name: &str) {
+    let mut map = created_indexes()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if map.values().map(Vec::len).sum::<usize>() >= MAX_CREATED_INDEXES {
+        if let Some(oldest) = map
+            .iter()
+            .filter_map(|(name, at)| at.first().map(|first| (name.clone(), *first)))
+            .min_by_key(|(_, first)| *first)
+            .map(|(name, _)| name)
+        {
+            if let Some(at) = map.get_mut(&oldest) {
+                at.remove(0);
+                if at.is_empty() {
+                    map.remove(&oldest);
+                }
+            }
+        }
+    }
+    map.entry(name.to_string())
+        .or_default()
+        .push(Instant::now());
+}
+
+/// The time since the oldest unmatched DDL of `name`, consuming it.
+fn take_index_created(name: &str) -> Option<Duration> {
+    let mut map = created_indexes()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let at = map.get_mut(name)?;
+    let first = at.remove(0);
+    if at.is_empty() {
+        map.remove(name);
+    }
+    Some(first.elapsed())
 }
 
 /// Percent complete (0..100) of the base build running for `generation`, or
@@ -461,5 +601,46 @@ mod tests {
         assert!(!builds_in_flight_detail()
             .iter()
             .any(|build| build.indexes == ["doc_ft"]));
+    }
+
+    #[test]
+    fn a_build_times_its_phases_and_its_wait_since_the_ddl() {
+        let name = format!("w1_phases_{}", Uuid::now_v7().simple());
+        let delays = crate::op_timing::search_build_start_delay().count();
+        note_index_created(&name);
+        std::thread::sleep(Duration::from_millis(5));
+        let guard = begin_build([(Uuid::now_v7(), name.clone())], 10);
+        // The DDL was matched once and is gone.
+        assert!(crate::op_timing::search_build_start_delay().count() > delays);
+        assert!(take_index_created(&name).is_none());
+        guard.gate_passed();
+        guard.add_time("fetch", Duration::from_millis(3));
+        guard.add_time("fetch", Duration::from_millis(4));
+        guard.scan_finished();
+        guard.scan_finished(); // idempotent: one `finish` phase
+        guard.finished();
+        let summary = guard.progress.timing_summary();
+        let names: Vec<&str> = summary
+            .split(' ')
+            .map(|part| part.split('=').next().unwrap())
+            .collect();
+        // In the order they were recorded: `fetch` is a part of the scan,
+        // summed while it runs, and the scan phase ends after it.
+        assert_eq!(names, ["gate_wait", "fetch", "scan", "finish"], "{summary}");
+        assert!(summary.contains("fetch=7ms"), "{summary}");
+    }
+
+    #[test]
+    fn created_index_memory_is_bounded() {
+        for i in 0..(MAX_CREATED_INDEXES + 10) {
+            note_index_created(&format!("w1_bound_{i}"));
+        }
+        let total: usize = created_indexes()
+            .lock()
+            .unwrap()
+            .values()
+            .map(Vec::len)
+            .sum();
+        assert!(total <= MAX_CREATED_INDEXES);
     }
 }

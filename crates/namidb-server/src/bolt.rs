@@ -2238,17 +2238,19 @@ impl ServerBackend {
             )))),
         )
         .await;
+        let trace = registered.trace();
         drop(registered);
         if let (Some(link), Some(ticket)) = (&self.state.replica, ticket.get()) {
             let ticket = repin.ticket(ticket);
             obs.result = crate::replica_answer::answer_bolt(obs.result, link, &ticket);
         }
-        self.state.metrics.observe_query(
+        self.state.metrics.observe_query_traced(
             Protocol::Bolt,
             obs.kind,
             obs.result.is_ok(),
             obs.elapsed,
             cypher,
+            Some(&trace),
         );
         obs.result
     }
@@ -2299,13 +2301,15 @@ impl ServerBackend {
             Box::pin(self.run_query_in_tx(cypher, params, &cancellation)),
         )
         .await;
+        let trace = registered.trace();
         drop(registered);
-        self.state.metrics.observe_query(
+        self.state.metrics.observe_query_traced(
             Protocol::Bolt,
             obs.kind,
             obs.result.is_ok(),
             obs.elapsed,
             cypher,
+            Some(&trace),
         );
         obs.result
     }

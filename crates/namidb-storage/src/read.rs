@@ -2615,6 +2615,8 @@ impl<'mt> Snapshot<'mt> {
             }
             self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, &batch).await?;
+            let (candidates, kept_before) = (batch.len(), confirmed.len());
+            let other_label = views.iter().filter(|view| view.is_none()).count();
             for (id, view) in batch.into_iter().zip(views) {
                 // Cypher equality with any of the values (see the
                 // single-value lookup).
@@ -2624,6 +2626,11 @@ impl<'mt> Snapshot<'mt> {
                     confirmed.push(id);
                 }
             }
+            crate::op_timing::note_equality_confirmations(
+                candidates,
+                confirmed.len() - kept_before,
+                other_label,
+            );
         }
         if truncated_source_without_cursor || truncated_suffix {
             return Ok(None);
@@ -2930,6 +2937,8 @@ impl<'mt> Snapshot<'mt> {
             }
             self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, batch).await?;
+            let kept_before = confirmed.len();
+            let other_label = views.iter().filter(|view| view.is_none()).count();
             for view in views.into_iter().flatten() {
                 let value = view.properties.get(property);
                 if predicates
@@ -2939,6 +2948,11 @@ impl<'mt> Snapshot<'mt> {
                     confirmed.push(view);
                 }
             }
+            crate::op_timing::note_equality_confirmations(
+                batch.len(),
+                confirmed.len() - kept_before,
+                other_label,
+            );
         }
         confirmed.truncate(limit);
         crate::route_telemetry::record_property(true);
@@ -3645,6 +3659,11 @@ impl<'mt> Snapshot<'mt> {
             }
             self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, &batch).await?;
+            // 3.8 W1: candidates against what they confirmed (the batch is
+            // counted whole even when `target` stops it early).
+            let candidates = batch.len();
+            let kept_before = confirmed.len();
+            let other_label = views.iter().filter(|view| view.is_none()).count();
             for (id, view) in batch.into_iter().zip(views) {
                 // Cypher equality, not `==`. The canonical numeric key makes
                 // `I64(5)` and `F64(5.0)` share a posting BECAUSE they are the
@@ -3664,6 +3683,11 @@ impl<'mt> Snapshot<'mt> {
                     }
                 }
             }
+            crate::op_timing::note_equality_confirmations(
+                candidates,
+                confirmed.len() - kept_before,
+                other_label,
+            );
         }
         let truncated_suffix_may_change_result = if confirmed.len() < target {
             truncated_source_without_cursor

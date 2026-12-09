@@ -837,6 +837,8 @@ impl NamespaceRegistry {
                             lock_started.elapsed(),
                             true,
                         );
+                        // 3.8 W1: each locked section of the flush.
+                        let mut hold = Some(metrics.writer_hold(WriterLockKind::Flush));
                         // Eviction marks retirement before it cancels this
                         // task. If the flush worker was already queued on the
                         // writer, abort without touching the old incarnation
@@ -878,6 +880,7 @@ impl NamespaceRegistry {
                             match w.begin_background_flush().await {
                                 Ok(None) => Ok(None),
                                 Ok(Some(ticket)) => {
+                                    drop(hold.take());
                                     drop(w);
                                     match ticket.build().await {
                                         Ok(built) => {
@@ -888,6 +891,8 @@ impl NamespaceRegistry {
                                                 lock_started.elapsed(),
                                                 true,
                                             );
+                                            let _ = hold
+                                                .insert(metrics.writer_hold(WriterLockKind::Flush));
                                             if s.is_retired() {
                                                 drop(w);
                                                 return;

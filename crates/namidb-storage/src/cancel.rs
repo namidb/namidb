@@ -216,6 +216,14 @@ pub fn current_cancel_flag() -> Option<Arc<AtomicBool>> {
     CTX.try_with(|ctx| ctx.cancel.clone()).ok().flatten()
 }
 
+/// 3.8 W1: the identity (address) of the cancel flag in scope, without
+/// cloning it ([`crate::op_timing`] keys a statement's trace by it).
+pub fn current_cancel_flag_key() -> Option<usize> {
+    CTX.try_with(|ctx| ctx.cancel.as_ref().map(|flag| Arc::as_ptr(flag) as usize))
+        .ok()
+        .flatten()
+}
+
 /// The active interrupt, if any. Operator cancel wins over the clock so the
 /// surfaced error names the actual cause; the memory hook is asked last.
 #[inline]

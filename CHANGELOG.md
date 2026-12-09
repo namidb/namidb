@@ -15,6 +15,59 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.8.0] - Unreleased
+
+### Added
+
+- **Where a write's time goes (W1).** `/v0/metrics` gains
+  `namidb_write_phase_seconds{protocol,phase}` (phases `resolve`: endpoint
+  and unique-key lookups, `execute`: the plan on a fork, `fork_apply`:
+  applying a fork's write set to the writer, `stage`: running the plan on the
+  writer, `commit_wait`: waiting for the statement's durable commit),
+  `namidb_commit_io_seconds{part=wal_put|body_put|pointer_cas}`,
+  `namidb_writer_lock_hold_seconds{purpose}` (statements, flushes, the
+  compaction basis and install), `namidb_compaction_bucket_seconds{kind,step}`,
+  `namidb_store_request_seconds{class,size}` (every object-store request,
+  GETs until their body is read, by `small` <= 64 KiB, `medium` <= 1 MiB,
+  `large`, `unsized`), `namidb_search_build_start_delay_seconds` (from a
+  `CREATE FULLTEXT/VECTOR INDEX` to the start of its first base build) and
+  `namidb_equality_confirmations_total{outcome=candidates|confirmed|other_label|other_value}`.
+  Phases nest: `resolve` is part of `execute` or `stage`. The slow-query
+  warning carries the statement's phases and its count of dependent search
+  rounds; `RUST_LOG=namidb::write_timing=debug` logs every write statement's
+  phases.
+- **Search stage timings.** `RUST_LOG=namidb::search_timing=debug` logs one
+  `search stage` event per BM25 stage (`open_generation`, `shadowed`,
+  `expand`, `df_stats`, `member_masks`, `segment_search`, `reconcile`,
+  `score`, `hydrate`) with its elapsed time, object-store reads and bytes, and
+  the `first_round` / `maxscore_batch` posting rounds now carry `fetch_ms`.
+- **Compaction and index-build logs.** Every merged compaction bucket logs one
+  INFO line (`compaction bucket merged`: kind, scope, tiered or leveled,
+  inputs, input and output bytes, GET / merge / search rebuild / PUT ms), and
+  a full-text or vector base build logs each phase (gate wait, scan, finish,
+  upload and install) with fetch and checkpoint time and the wait since the
+  index's DDL.
+
+### Changed
+
+- **A malformed `NAMIDB_SEARCH_LSM_*` value stops the start-up, naming the
+  variable** (ingest-stall fix 7). In 3.7 the value failed every compaction
+  pass instead, so the Nodes and edge merges stopped too, L0 grew and writes
+  eventually stalled for good. An unknown `NAMIDB_SEARCH_LSM_*` name is
+  warned about. If a value still fails to parse at run time, a full
+  compaction pass now merges the node and edge buckets and skips only the
+  search consolidations (logged as an error).
+- **Object-store read limit on small machines.** The default of
+  `NAMIDB_STORE_MAX_INFLIGHT_READS` is now `clamp(32 x CPUs, 256, 1024)`
+  (was `clamp(32 x CPUs, 64, 1024)`), lowered to one read per 2 MiB of the
+  process memory limit (`NAMIDB_MEMORY_MAX_BYTES` or the cgroup limit, the
+  smaller), never below 64. On 2 CPUs a cold BM25 query with many terms waited
+  for read slots behind a 64-wide cap (16 for the foreground lane) on a
+  store with round-trip latency. Set the variable to keep the old value.
+- Object-store requests are now always routed through the limiter's wrapper,
+  also when every limit is off, so they are timed; with the limits off it
+  admits every request at once, as before.
+
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take

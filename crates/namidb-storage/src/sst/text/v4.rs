@@ -3137,13 +3137,17 @@ impl TextV4Reader {
             .iter()
             .map(|(term, block)| cursors[*term].blocks[*block].wire.range())
             .collect::<Result<Vec<_>>>()?;
+        // 3.8 W1: a dependent round of the statement, timed.
+        crate::op_timing::note_search_round();
+        let fetching = std::time::Instant::now();
+        let fetched = self.source.read_blocks_coalesced(&ranges).await?;
         tracing::debug!(
             target: "namidb::search_timing",
             kind = "maxscore_batch",
             blocks = ranges.len(),
+            fetch_ms = format_args!("{:.2}", fetching.elapsed().as_secs_f64() * 1e3),
             "text posting round"
         );
-        let fetched = self.source.read_blocks_coalesced(&ranges).await?;
         if fetched.len() != ranges.len() {
             return Err(Error::invariant(
                 "text v4 source returned wrong posting block count",
@@ -3207,6 +3211,8 @@ impl TextV4Reader {
             .iter()
             .map(|(cursor, block)| cursors[*cursor].blocks[*block].wire.range())
             .collect::<Result<Vec<_>>>()?;
+        crate::op_timing::note_search_round();
+        let fetching = std::time::Instant::now();
         let fetched = self.source.read_blocks_coalesced(&ranges).await?;
         if fetched.len() != ranges.len() {
             return Err(Error::invariant(
@@ -3218,6 +3224,7 @@ impl TextV4Reader {
             kind = "first_round",
             blocks = ranges.len(),
             bytes = plan.bytes,
+            fetch_ms = format_args!("{:.2}", fetching.elapsed().as_secs_f64() * 1e3),
             "text posting round"
         );
         for ((cursor, block), bytes) in plan.blocks.into_iter().zip(fetched) {
@@ -3809,6 +3816,7 @@ impl TextV4Reader {
         let fetched = if ranges.is_empty() {
             Vec::new()
         } else {
+            crate::op_timing::note_search_round();
             tracing::debug!(
                 target: "namidb::search_timing",
                 kind = "cursor_window",

@@ -3157,11 +3157,20 @@ impl WriterSession {
     /// this method as "drop the session and reopen". No data is lost: the
     /// memtable is untouched until the pointer CAS lands, so a failed
     /// commit never ACKs records it did not make durable and referenced.
+    pub async fn commit_batch(&mut self) -> Result<CommitOutcome> {
+        // 3.8 W1: a statement's own commit is its `commit_wait` phase.
+        crate::op_timing::timed_phase(
+            crate::op_timing::WritePhase::CommitWait,
+            self.commit_batch_untimed(),
+        )
+        .await
+    }
+
     #[instrument(skip(self), fields(
  manifest_version = self.current.manifest.version,
  pending = self.pending.records.len(),
  ))]
-    pub async fn commit_batch(&mut self) -> Result<CommitOutcome> {
+    async fn commit_batch_untimed(&mut self) -> Result<CommitOutcome> {
         self.ensure_claimed().await?;
         // A batch a group committer sealed is installed first (3.6 fw1): the
         // next manifest must build on it.
@@ -3988,11 +3997,14 @@ impl WriterSession {
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         next.search_index_builds
             .retain(|state| state.kind != SstKind::VectorGraph || state.name != desc.name);
+        let name = desc.name.clone();
         next.vector_indexes.push(desc);
         let committed = self
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
+        // 3.8 W1: the wait until its first base build is measured.
+        crate::search_progress::note_index_created(&name);
         let version = committed.manifest.version;
         self.install_current(committed);
         self.refresh_published();
@@ -4053,6 +4065,7 @@ impl WriterSession {
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         next.search_index_builds
             .retain(|state| state.kind != SstKind::TextIndex || state.name != desc.name);
+        let name = desc.name.clone();
         next.text_indexes.push(desc);
         // A language analyzer needs a 3.6 reader: raise the stamp in the same
         // commit that makes the index visible.
@@ -4061,6 +4074,8 @@ impl WriterSession {
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
+        // 3.8 W1: the wait until its first base build is measured.
+        crate::search_progress::note_index_created(&name);
         let version = committed.manifest.version;
         self.install_current(committed);
         self.refresh_published();

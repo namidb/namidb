@@ -51,6 +51,19 @@ const CACHE_KEY_FORMAT: &[u8] = b"namidb-immutable-range-v1";
 const STORAGE_ENTRY_HEADROOM_BYTES: usize = PAGE_BYTES;
 const STORAGE_KEY_BYTES: usize = 102;
 const MAX_PARALLEL_PAGE_FETCHES: usize = 16;
+
+/// A per-object read permit; a read that had to wait for one is counted
+/// (3.8 W1: `namidb_store_object_cap_waits_total`), so whether the 16/128
+/// per-object caps bind is measured.
+async fn object_permit(limit: &Arc<Semaphore>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if let Ok(permit) = limit.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    let started = std::time::Instant::now();
+    let permit = limit.clone().acquire_owned().await.ok();
+    crate::op_timing::note_object_cap_wait(started.elapsed());
+    permit
+}
 const MEMORY_CACHE_SHARDS: usize = 8;
 
 /// Maximum number of authoritative range GETs issued concurrently by one
@@ -1881,8 +1894,7 @@ impl ImmutableRangeCache {
                                 }
                                 let _permit = match remote_limit {
                                     Some(limit) => Some(
-                                        limit
-                                            .acquire_owned()
+                                        object_permit(&limit)
                                             .await
                                             .expect("pinned range semaphore is never closed"),
                                     ),
@@ -2113,7 +2125,7 @@ impl ImmutableRangeCache {
                 Some(bytes) => bytes,
                 None => {
                     let _permit = match remote_limit {
-                        Some(limit) => Some(limit.acquire_owned().await.ok()?),
+                        Some(limit) => Some(object_permit(&limit).await?),
                         None => None,
                     };
                     if let Some(counters) = counters.as_ref() {
@@ -3187,9 +3199,7 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .small_remote_limit
-            .acquire()
+        let _permit = object_permit(&self.small_remote_limit)
             .await
             .expect("pinned range semaphore is never closed");
         self.counters
@@ -3628,9 +3638,7 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .remote_limit
-            .acquire()
+        let _permit = object_permit(&self.remote_limit)
             .await
             .expect("pinned range semaphore is never closed");
         self.counters

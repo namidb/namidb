@@ -180,6 +180,11 @@ pub(crate) async fn resolve_unique<'v>(
         return Ok(answers);
     }
 
+    // 3.8 W1: the `resolve` phase (the other branch's prefetch times
+    // itself).
+    let _resolve = namidb_storage::op_timing::PhaseTimer::start(
+        namidb_storage::op_timing::WritePhase::Resolve,
+    );
     // RYOW: seed the writer's unique index for the whole batch (one batched
     // sidecar probe, the staged overlay applied on top), so each row's
     // probe below is an index hit rather than a point seed or a label scan.

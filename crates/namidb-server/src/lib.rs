@@ -1378,6 +1378,15 @@ pub async fn run_with_memory_limits(
     query_memory_max_bytes: usize,
 ) -> anyhow::Result<()> {
     namidb_storage::validate_cache_configuration().map_err(anyhow::Error::msg)?;
+    // 3.8 W1 (ingest-stall fix 7): a malformed NAMIDB_SEARCH_LSM_* value
+    // stops the boot here, naming the variable, instead of failing every
+    // compaction pass (3.7 stopped the Nodes/edge merges with it, and so
+    // every write once L0 was full). An unknown name is only warned about.
+    for name in namidb_storage::validate_search_lsm_env()
+        .map_err(|error| anyhow::anyhow!("invalid search index compaction setting: {error}"))?
+    {
+        warn!(env = %name, "unknown NAMIDB_SEARCH_LSM_* variable ignored (a typo?)");
+    }
     let (flush_bytes, stall_bytes) = memtable_thresholds_within(
         config.memtable_flush_bytes,
         config.memtable_stall_bytes,
@@ -1920,6 +1929,8 @@ pub async fn run_with_memory_limits(
                         lock_started.elapsed(),
                         true,
                     );
+                    // 3.8 W1: each locked section of the flush.
+                    let mut hold = Some(state_for_flush.metrics.writer_hold(WriterLockKind::Flush));
                     // `flush` commits a staged group batch first; settle it
                     // through the group so its waiters are ACKed now. On a
                     // failed group commit every waiter has its error and the
@@ -1957,6 +1968,7 @@ pub async fn run_with_memory_limits(
                         match w.begin_background_flush().await {
                             Ok(None) => Ok(None),
                             Ok(Some(ticket)) => {
+                                drop(hold.take());
                                 drop(w);
                                 // Writes keep committing while it builds;
                                 // the memtable's hard bound (not the writer
@@ -1969,6 +1981,11 @@ pub async fn run_with_memory_limits(
                                             WriterLockKind::Flush,
                                             lock_started.elapsed(),
                                             true,
+                                        );
+                                        let _ = hold.insert(
+                                            state_for_flush
+                                                .metrics
+                                                .writer_hold(WriterLockKind::Flush),
                                         );
                                         // Writes grouped while the flush was
                                         // built are answered through the group
@@ -3934,6 +3951,10 @@ pub(crate) async fn bounded_group_ack(
     ack: tokio::sync::oneshot::Receiver<Result<(), SharedCommitError>>,
     deadline: Option<std::time::Instant>,
 ) -> GroupAck {
+    // 3.8 W1: waiting for the group's commit is the `commit_wait` phase.
+    let _commit_wait = namidb_storage::op_timing::PhaseTimer::start(
+        namidb_storage::op_timing::WritePhase::CommitWait,
+    );
     let wait = async move {
         match ack.await {
             Ok(Ok(())) => GroupAck::Committed,
@@ -5962,10 +5983,16 @@ async fn cypher_one(
         repin.scope(run_cypher(state, &req, principal)),
     )
     .await;
+    let trace = registered.trace();
     drop(registered);
-    state
-        .metrics
-        .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    state.metrics.observe_query_traced(
+        Protocol::Http,
+        obs.kind,
+        obs.ok,
+        obs.elapsed,
+        &req.query,
+        Some(&trace),
+    );
     let ticket = ticket.map(|admitted| repin.ticket(admitted));
     // Read after the statement finished: at or above the version a write
     // committed or a read served.
@@ -8447,10 +8474,16 @@ async fn dispatch_cypher_multi(
         repin.scope(run_cypher_multi(&ns_state, shared, &req, principal)),
     )
     .await;
+    let trace = registered.trace();
     drop(registered);
-    shared
-        .metrics
-        .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    shared.metrics.observe_query_traced(
+        Protocol::Http,
+        obs.kind,
+        obs.ok,
+        obs.elapsed,
+        &req.query,
+        Some(&trace),
+    );
     let ticket = ticket.map(|admitted| repin.ticket(&admitted));
     replica::stamp_read(
         version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version()),

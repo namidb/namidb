@@ -1736,6 +1736,7 @@ async fn run_scoped_pass(
             wait_started.elapsed(),
             true,
         );
+        let _hold = metrics.writer_hold(WriterLockKind::CompactionBasis);
         if is_cancelled(cancel) {
             metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
             return Ok(CompactionPass::Cancelled);
@@ -1915,6 +1916,7 @@ async fn run_scoped_pass(
     let install_wait = install_wait_started.elapsed();
     metrics.observe_writer_lock(WriterLockKind::CompactionInstall, install_wait, true);
     metrics.observe_compaction_phase(trigger, CompactionPhase::InstallWait, install_wait);
+    let install_hold = metrics.writer_hold(WriterLockKind::CompactionInstall);
     if is_cancelled(cancel) {
         metrics.observe_compaction_result(
             trigger,
@@ -2027,6 +2029,7 @@ async fn run_scoped_pass(
             Err(error)
         }
     };
+    drop(install_hold);
     drop(writer);
     // Still under this pass's compaction guard, so the janitor is not
     // listing concurrently; the deletes run off the writer lock.

@@ -340,9 +340,13 @@ pub async fn run_in_fork_reporting(
     // 3.6 c-write (FMW-7): route counters bumped by this attempt are
     // buffered with its write set and count only if the writer applies it.
     let deferred = std::sync::Arc::new(namidb_storage::deferred_counters::Deferred::default());
-    namidb_storage::deferred_counters::scope(
-        deferred,
-        run_in_fork_scoped(plan, fork, params, deadline),
+    // 3.8 W1: the plan run on a fork is the statement's `execute` phase.
+    namidb_storage::op_timing::timed_phase(
+        namidb_storage::op_timing::WritePhase::Execute,
+        namidb_storage::deferred_counters::scope(
+            deferred,
+            run_in_fork_scoped(plan, fork, params, deadline),
+        ),
     )
     .await
 }
@@ -413,7 +417,15 @@ pub async fn stage_write_prepared(
     deadline: Option<Instant>,
 ) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
     if let Some(Prepared { outcome, set }) = prepared {
-        match writer.apply_concurrent_write_set(&set) {
+        // 3.8 W1: re-validating and staging a fork's write set under the
+        // writer is the statement's `fork_apply` phase.
+        let applying = Instant::now();
+        let applied = writer.apply_concurrent_write_set(&set);
+        namidb_storage::op_timing::add_phase(
+            namidb_storage::op_timing::WritePhase::ForkApply,
+            applying.elapsed(),
+        );
+        match applied {
             Ok(Ok(_)) => {
                 PREPARED_APPLIED.fetch_add(1, Ordering::Relaxed);
                 return Ok(outcome);
@@ -434,7 +446,12 @@ pub async fn stage_write_prepared(
             Err(e) => return Err((ExecError::from(e), WriteProgress::of(&outcome))),
         }
     }
-    execute_write_staged_reporting(plan, writer, params, deadline).await
+    // 3.8 W1: running the plan on the writer is the `stage` phase.
+    namidb_storage::op_timing::timed_phase(
+        namidb_storage::op_timing::WritePhase::Stage,
+        execute_write_staged_reporting(plan, writer, params, deadline),
+    )
+    .await
 }
 
 /// `NAMIDB_CONCURRENT_WRITES_SELFTEST=1`: the library's auto-commit write
