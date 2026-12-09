@@ -65,6 +65,11 @@ pub struct RabitqEvalConfig {
     /// corpus). The RaBitQ column is then the partial member probe and the
     /// int8 column the exhaustive member scan. 0 is off.
     pub member_permille: u32,
+    /// Run the RaBitQ path only.
+    pub skip_int8: bool,
+    /// Probe widths (rows) to sweep in place of the engine policy; empty
+    /// runs the engine policy.
+    pub probe_rows: Vec<usize>,
 }
 
 /// Whether row `row` belongs to the member set of `permille` rows per
@@ -114,6 +119,8 @@ pub struct PathReport {
 #[derive(Debug, Serialize)]
 pub struct EfReport {
     pub ef: usize,
+    /// The swept probe width in rows (`None`: the engine policy).
+    pub probe_rows: Option<usize>,
     pub epsilon: f32,
     pub nprobe: usize,
     pub int8: PathReport,
@@ -749,6 +756,9 @@ async fn run_path(
         probed_pages += result.probed_pages;
     }
     let mut warm_us = Vec::with_capacity(queries.len());
+    // `NAMIDB_PROFILE_DUMP=1`: stage timings of the timed warm pass only.
+    namidb_core::profile::reset();
+    namidb_core::profile::resume();
     for query in queries {
         let started = Instant::now();
         search(warm.clone(), query.clone())
@@ -756,6 +766,7 @@ async fn run_path(
             .map_err(|e| anyhow!("search: {e}"))?;
         warm_us.push(started.elapsed().as_micros() as u64);
     }
+    namidb_core::profile::pause();
     // Cold: a fresh reader and empty cache per query, simulated store.
     let mut cold_ms = Vec::new();
     let mut cold_bytes = Vec::new();
@@ -901,11 +912,31 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
         .collect();
     let stats = probe.rabitq_stats();
     let mut results = Vec::new();
-    for &ef in &config.efs {
+    let widths: Vec<Option<usize>> = if config.probe_rows.is_empty() {
+        vec![None]
+    } else {
+        config.probe_rows.iter().copied().map(Some).collect()
+    };
+    for (&ef, width) in config
+        .efs
+        .iter()
+        .flat_map(|ef| widths.iter().map(move |width| (ef, *width)))
+    {
         // The engine's own policy, so the benchmark cannot drift from it.
         // The walker asks for `ef >= k`.
-        let options = VectorV5SearchOptions::engine(&probe, ef.max(config.k));
-        let int8 = run_path(&config, &queries, &truth, options, false).await?;
+        let mut options = VectorV5SearchOptions::engine(&probe, ef.max(config.k));
+        if let Some(rows) = width {
+            options.nprobe = 1;
+            options.max_nprobe = options.max_nprobe.max(1);
+            options.min_probe_rows = rows;
+            options.max_probe_rows = options.max_probe_rows.max(rows);
+        }
+        namidb_core::profile::reset();
+        let int8 = if config.skip_int8 {
+            PathReport::default()
+        } else {
+            run_path(&config, &queries, &truth, options, false).await?
+        };
         for &epsilon in &config.epsilons {
             namidb_storage::sst::vector::v5::override_rabitq_epsilon_for_benchmarks(epsilon);
             let rabitq = if probe.has_rabitq() {
@@ -933,8 +964,13 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
             rabitq.cold_requests_mean,
             rabitq.cold_round_trips_mean,
         );
+            if namidb_core::profile::enabled() {
+                eprintln!("{}", namidb_core::profile::dump_table());
+                namidb_core::profile::reset();
+            }
             results.push(EfReport {
                 ef,
+                probe_rows: width,
                 epsilon,
                 nprobe: options.nprobe,
                 int8: int8.clone(),

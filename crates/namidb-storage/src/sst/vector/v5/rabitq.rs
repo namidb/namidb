@@ -1364,6 +1364,34 @@ const MAX_RERANK_WAVE_PAGES: usize = 256;
 
 /// Largest `k` whose first re-rank wave is still `k * rerank_factor`.
 const RERANK_SMALL_K: usize = 128;
+/// First exact re-rank wave of a search with `k <= 128` (3.7: `rerank_k`,
+/// the best `8k` estimates), to which [`super::RerankFirstWave::Half`] and
+/// [`super::RerankFirstWave::Bound`] add every candidate whose upper bound
+/// reaches the `k`-th best estimate.
+///
+/// Later waves read only rows whose upper bound still reaches the `k`-th
+/// exact score, so a smaller first wave changes no answer the bound covers;
+/// it lets the `k`-th exact score prune the rest before they are read. The
+/// code bound is probabilistic, though (`epsilon` 1.9: a few rows in a
+/// hundred fall outside it), and the rows of the first wave are read whether
+/// or not their bound holds, which is what 3.7's `8k` buys. Measured (3.8
+/// S1): `2k` lost 0.1-0.5% recall@k on test corpora and 768-d sets, and at
+/// `k = 10` every first wave below `8k` lost some; `4k` for `k >= 32` lost
+/// less but not nothing. Both are opt-in.
+fn small_k_first_wave(mode: super::RerankFirstWave, k: usize, rerank_k: usize) -> usize {
+    match mode {
+        super::RerankFirstWave::Legacy => rerank_k,
+        super::RerankFirstWave::Half if k < RERANK_HALF_FIRST_WAVE_MIN_K => rerank_k,
+        super::RerankFirstWave::Half => (rerank_k / 2).max(k.saturating_add(16)),
+        super::RerankFirstWave::Bound => k.saturating_mul(2).max(k.saturating_add(16)),
+    }
+    .min(rerank_k)
+}
+
+/// Smallest `k` whose [`super::RerankFirstWave::Half`] first wave is half of
+/// `rerank_k`.
+const RERANK_HALF_FIRST_WAVE_MIN_K: usize = 32;
+
 /// Smallest later re-rank wave (and the margin of a large `k`'s first).
 const RERANK_WAVE_STEP_MIN: usize = 1024;
 /// Exact rows one search may re-rank beyond `k`, unless `4k` is more.
@@ -1809,7 +1837,10 @@ impl VectorV5Reader {
                 for (&page, wires) in batch.iter().zip(blocks.chunks_exact(per_page)) {
                     let entry = &index.directory.pages[page as usize];
                     let rows = self.footer.pages[page as usize].row_count as usize;
-                    let block = verify_block(&wires[0], &entry.codes, "code block")?;
+                    let block = {
+                        namidb_core::profile_scope!("v5.rabitq.verify");
+                        verify_block(&wires[0], &entry.codes, "code block")?
+                    };
                     let filters = if filtered {
                         Some(decode_filters(&wires[1], &entry.filters, rows)?)
                     } else {
@@ -1821,8 +1852,11 @@ impl VectorV5Reader {
                         }
                         None => None,
                     };
-                    index.center(&self.footer, page as usize, &mut center);
-                    scorer.prepare_page(&index.rotation, &center);
+                    {
+                        namidb_core::profile_scope!("v5.rabitq.prepare");
+                        index.center(&self.footer, page as usize, &mut center);
+                        scorer.prepare_page(&index.rotation, &center);
+                    }
                     let factor_base = rows * code_bytes;
                     let mut admitted = 0u32;
                     let mut improved = 0u32;
@@ -1936,6 +1970,11 @@ impl VectorV5Reader {
         }
         crate::vector_telemetry::record_probe(self.probed_rows(&leaf_order, fetched), extended);
 
+        let _rerank_profile = if namidb_core::profile::enabled() {
+            Some(namidb_core::profile::ProfileGuard::new("v5.rabitq.rerank"))
+        } else {
+            None
+        };
         let candidates = selector.finish();
         let mut exact_hits = BoundedExactHits::new(final_k);
         let mut kth = KthQuality::new(final_k);
@@ -1979,7 +2018,8 @@ impl VectorV5Reader {
     /// Re-rank the candidates exactly in bound-pruned waves of the best
     /// remaining estimates, and return how many rows were re-ranked.
     ///
-    /// The first wave is `rerank_k` rows for `k <= 128` (as 3.5.4) and
+    /// The first wave is `rerank_k` rows for `k <= 128` (as 3.5.4; smaller
+    /// with `NAMIDB_VECTOR_RERANK_FIRST`, see [`small_k_first_wave`]) and
     /// `k + max(k / 2, 1024)` (at most `rerank_k`) above: a multiple of a
     /// large `k` re-ranked
     /// tens of thousands of rows to settle a few thousand. Every wave's
@@ -2022,7 +2062,11 @@ impl VectorV5Reader {
         if unsplit {
             crate::search_tiers::record_rerank_unsplit();
         }
-        let mut wave = if k <= RERANK_SMALL_K || unsplit {
+        let first_wave = super::rerank_first_wave();
+        let small_first = small_k_first_wave(first_wave, k, rerank_k);
+        let mut wave = if k <= RERANK_SMALL_K {
+            small_first
+        } else if unsplit {
             rerank_k
         } else {
             split
@@ -2052,6 +2096,30 @@ impl VectorV5Reader {
         };
         // Best estimates last, so each wave pops them off the end.
         candidates.sort_unstable_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        if k <= RERANK_SMALL_K
+            && first_wave != super::RerankFirstWave::Legacy
+            && wave < rerank_k
+            && candidates.len() > wave
+        {
+            // The first wave also takes every candidate whose upper bound
+            // reaches the `k`-th best estimate: the `k`-th exact score lands
+            // near it, so those are the rows a second wave would most likely
+            // still have to read.
+            let kth_estimate = candidates[candidates.len() - k.min(candidates.len())].estimate;
+            let head_len = candidates.len() - wave;
+            let head = &mut candidates[..head_len];
+            let mut reach = 0usize;
+            for index in (0..head.len()).rev() {
+                if head[index].upper >= kth_estimate {
+                    reach += 1;
+                    head.swap(index, head.len() - reach);
+                }
+            }
+            // Keep the estimate order of the rest for later waves.
+            let rest = candidates.len() - wave - reach;
+            candidates[..rest].sort_unstable_by(|a, b| a.estimate.total_cmp(&b.estimate));
+            wave += reach;
+        }
         let mut taken = 0usize;
         let mut waves = 0usize;
         let mut io_waves = 0usize;
@@ -3761,10 +3829,16 @@ mod tests {
                     let reader = &reader;
                     async move {
                         super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(Some(waves)));
+                        // 3.7's first wave: the waves against the two-wave
+                        // pass (3.8's bound-sized first wave is checked in
+                        // its own test).
+                        super::super::RERANK_FIRST_OVERRIDE
+                            .with(|cell| cell.set(Some(super::super::RerankFirstWave::Legacy)));
                         let result = reader
                             .search_filter_groups(query, k, options, &[])
                             .await
                             .unwrap();
+                        super::super::RERANK_FIRST_OVERRIDE.with(|cell| cell.set(None));
                         super::super::RERANK_WAVES_OVERRIDE.with(|cell| cell.set(None));
                         result
                     }
@@ -4389,6 +4463,158 @@ mod tests {
         assert!(adaptive_found as f64 / wanted as f64 >= 0.95);
         assert_eq!(super::super::adaptive_step_need(10), 1);
         assert_eq!(super::super::adaptive_step_need(5_000), 50);
+    }
+
+    /// 3.8 S1: the default first exact re-rank wave stays 3.7's (`8k` for
+    /// `k <= 128`). The opt-in smaller first waves (`half`: `4k` for
+    /// `k >= 32`; `bound`: `max(2k, k + 16)`, both plus every candidate whose
+    /// upper bound reaches the `k`-th best estimate) re-rank no more rows,
+    /// return exact scores, and keep recall against the exact top-`k` within
+    /// what the probabilistic code bound gives up (they are opt-in because
+    /// they give up some).
+    #[tokio::test]
+    async fn smaller_first_waves_rerank_fewer_rows_and_stay_opt_in() {
+        use super::super::RerankFirstWave;
+        assert_eq!(super::super::rerank_first_wave(), RerankFirstWave::Legacy);
+        let members = clustered(12_000, 32, 24, 41);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let options = all_pages(&reader, 8);
+        for k in [1usize, 10, 50, 100] {
+            let (mut wanted, mut found_old, mut rows_old) = (0usize, 0usize, 0usize);
+            let (mut found, mut rows) = ([0usize; 2], [0usize; 2]);
+            for (_, query) in members.iter().step_by(1_499) {
+                let run = |mode: RerankFirstWave| {
+                    let reader = &reader;
+                    async move {
+                        super::super::RERANK_FIRST_OVERRIDE.with(|cell| cell.set(Some(mode)));
+                        let result = reader
+                            .search_filter_groups(query, k, options, &[])
+                            .await
+                            .unwrap();
+                        super::super::RERANK_FIRST_OVERRIDE.with(|cell| cell.set(None));
+                        result
+                    }
+                };
+                let truth: HashSet<[u8; 16]> = exact_top(&reader, query, k, |_| true)
+                    .await
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let scores: std::collections::HashMap<[u8; 16], f32> =
+                    exact_top(&reader, query, members.len(), |_| true)
+                        .await
+                        .into_iter()
+                        .collect();
+                let count = |hits: &[([u8; 16], f32)]| {
+                    hits.iter().filter(|(id, _)| truth.contains(id)).count()
+                };
+                let old = run(RerankFirstWave::Legacy).await;
+                found_old += count(&old.hits);
+                rows_old += old.reranked_rows;
+                wanted += k;
+                for (slot, mode) in [RerankFirstWave::Half, RerankFirstWave::Bound]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let new = run(mode).await;
+                    assert_eq!(new.hits.len(), k, "k={k} {mode:?}");
+                    assert!(new.hits.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+                    for (id, score) in &new.hits {
+                        assert!((scores[id] - score).abs() < 1e-5);
+                    }
+                    if mode == RerankFirstWave::Half && k < RERANK_HALF_FIRST_WAVE_MIN_K {
+                        assert_eq!(new.hits, old.hits, "k={k}: 3.7's first wave");
+                        assert_eq!(new.reranked_rows, old.reranked_rows, "k={k}");
+                    }
+                    found[slot] += count(&new.hits);
+                    rows[slot] += new.reranked_rows;
+                }
+            }
+            let recall_old = found_old as f64 / wanted as f64;
+            for (slot, mode) in ["half", "bound"].into_iter().enumerate() {
+                let recall = found[slot] as f64 / wanted as f64;
+                assert!(
+                    recall + 0.01 >= recall_old && recall >= 0.98,
+                    "k={k} {mode}: recall {recall} (3.7 first wave {recall_old})"
+                );
+                assert!(
+                    rows[slot] <= rows_old,
+                    "k={k} {mode}: re-ranked {} rows, 3.7 first wave {rows_old}",
+                    rows[slot]
+                );
+            }
+            if k >= RERANK_HALF_FIRST_WAVE_MIN_K {
+                assert!(
+                    rows[0] < rows_old && rows[1] < rows[0],
+                    "k={k}: {rows:?} vs {rows_old}"
+                );
+            }
+        }
+    }
+
+    /// 3.8 S1: `ef` below the default 64 narrows the probe floor in
+    /// proportion; at 64 and above the width is 3.7's (the floor up to
+    /// `ef = 512`, `ef / 4` pages beyond), so a large `k` never probes wider
+    /// than it did. A row floor replaces the page floor when set.
+    #[tokio::test]
+    async fn the_ef_dial_narrows_below_64_and_keeps_the_3_7_width_above() {
+        let rows = clustered(40_000, 8, 32, 73);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let pages = reader.page_count();
+        assert!(pages > 300, "{pages} pages");
+        let at = |ef| VectorV5SearchOptions::engine(&reader, ef);
+        // 3.7's width at ef >= 64: max(ef / 4, 128) pages.
+        for ef in [64usize, 100, 400, 512, 513, 1_000, 4_000] {
+            assert_eq!(at(ef).nprobe, ef.div_ceil(4).max(128).min(pages), "ef={ef}");
+            assert_eq!(at(ef).min_probe_rows, 0, "ef={ef}");
+        }
+        // Below 64 the floor scales with ef.
+        assert_eq!(at(32).nprobe, 64);
+        assert_eq!(at(16).nprobe, 32);
+        assert_eq!(at(8).nprobe, 16);
+        assert_eq!(at(1).nprobe, 2);
+        let mut last = usize::MAX;
+        let query = &rows[5].1;
+        for ef in [64usize, 32, 16, 8] {
+            let result = reader
+                .search_filter_groups(query, 8.min(ef), at(ef), &[])
+                .await
+                .unwrap();
+            assert_eq!(result.hits.len(), 8.min(ef));
+            assert!(
+                result.eligible_rows_seen < last,
+                "ef={ef} probes fewer rows"
+            );
+            last = result.eligible_rows_seen;
+        }
+        // A row floor: ef / 4 pages and at least that many rows.
+        super::super::PROBE_FLOOR_ROWS_OVERRIDE.with(|cell| cell.set(Some(4_096)));
+        let options = at(64);
+        assert_eq!(options.nprobe, 16);
+        assert_eq!(options.min_probe_rows, 4_096);
+        assert_eq!(options.max_probe_rows, 4_096 * 8);
+        assert_eq!(at(16).min_probe_rows, 1_024);
+        assert_eq!(at(2_000).nprobe, 500);
+        let floored = reader
+            .search_filter_groups(query, 10, options, &[])
+            .await
+            .unwrap();
+        assert!(floored.eligible_rows_seen >= 4_096);
+        assert_eq!(floored.hits.len(), 10);
+        super::super::PROBE_FLOOR_ROWS_OVERRIDE.with(|cell| cell.set(None));
+        assert_eq!(at(64).nprobe, 128);
     }
 
     #[tokio::test]

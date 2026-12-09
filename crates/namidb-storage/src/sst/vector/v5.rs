@@ -107,6 +107,46 @@ pub(crate) fn rerank_waves_enabled() -> bool {
     })
 }
 
+/// How the first exact re-rank wave of a `k <= 128` search is sized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RerankFirstWave {
+    /// The best `k * rerank_factor` estimates (3.7; the default).
+    Legacy,
+    /// For `k >= 32`, the best `4k` estimates plus every candidate whose
+    /// upper bound reaches the `k`-th best estimate; below, 3.7's.
+    Half,
+    /// The best `max(2k, k + 16)` estimates plus every candidate whose upper
+    /// bound reaches the `k`-th best estimate.
+    Bound,
+}
+
+/// `NAMIDB_VECTOR_RERANK_FIRST` = `legacy` (default) | `half` | `bound`:
+/// how the first exact re-rank wave of a `k <= 128` search is sized. The
+/// smaller waves re-rank fewer rows but give up the rows of 3.7's wider
+/// first wave whose probabilistic code bound failed: measured 0.1-0.5%
+/// recall@k on test corpora (3.8 S1), so they are opt-in.
+pub(crate) fn rerank_first_wave() -> RerankFirstWave {
+    #[cfg(test)]
+    if let Some(mode) = RERANK_FIRST_OVERRIDE.with(|cell| cell.get()) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<RerankFirstWave> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("NAMIDB_VECTOR_RERANK_FIRST").as_deref() {
+            Ok("half") => RerankFirstWave::Half,
+            Ok("bound") => RerankFirstWave::Bound,
+            _ => RerankFirstWave::Legacy,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: force the first re-rank wave sizing on this thread.
+    pub(crate) static RERANK_FIRST_OVERRIDE: std::cell::Cell<Option<RerankFirstWave>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// 3.6 gatefix2 (ab2-02): `NAMIDB_VECTOR_RERANK_BUDGET=1` caps the rows the
 /// re-rank waves read at `max(4k, k + 16384)` (3.6.0-rc2), cutting the
 /// near-ties of the `k`-th estimate left at the cap. Off by default: the cut
@@ -256,6 +296,9 @@ const PROBE_FLOOR_ROWS_PER_PAGE: usize = 256;
 /// over its whole range on any layout (a page budget of `ef / 4` sat under
 /// the 128-page floor for every `ef` up to 512).
 const DEFAULT_PROBE_ROWS_PER_EF: usize = 512;
+/// The `ef` an unparameterised search uses; below it `ef` narrows the
+/// probe floor in proportion.
+const DEFAULT_EF: usize = 64;
 /// Filtered widening may reach this multiple of the initial row width.
 const PROBE_MAX_ROWS_FACTOR: usize = 8;
 
@@ -265,7 +308,9 @@ impl VectorV5SearchOptions {
     ///
     /// `nprobe = max(ef / 4, floor)` pages (floor 128 with RaBitQ codes,
     /// 64 without), widened to 8x for selective native filters, as in
-    /// 3.5.4; plus a row budget: at least `floor * 256` rows and `ef * 512`
+    /// 3.5.4; below `ef = 64` the floor shrinks in proportion (3.8:
+    /// `ef = 16` probes a quarter of it). `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`
+    /// replaces the page floor with a floor in rows. Plus a row budget: at least `floor * 256` rows and `ef * 512`
     /// (RaBitQ; 256 int8) rows, widening to 8x that, only with
     /// `NAMIDB_VECTOR_PROBE_ROWS=1` (default: 3.5.4's pages only);
     /// `NAMIDB_VECTOR_PROBE_ROWS_PER_EF` overrides the rows per `ef`.
@@ -287,7 +332,20 @@ impl VectorV5SearchOptions {
         } else {
             MIN_VECTOR_V5_NPROBE
         });
-        let nprobe = ef.div_ceil(4).max(floor).min(page_count);
+        // 3.8: `ef` below the default 64 narrows the floor in proportion
+        // (`ef = 16` probes a quarter of it): the documented way to trade
+        // recall for latency, which the floor used to swallow. `ef >= 64`
+        // keeps 3.7's width exactly: the floor up to `ef = 512`, `ef / 4`
+        // pages above, so a large `k` (whose `ef` follows it) never probes
+        // wider than 3.7 did.
+        let narrow = ef.clamp(1, DEFAULT_EF);
+        let row_floor = probe_floor_rows_override();
+        let floor_pages = if row_floor.is_some() {
+            1
+        } else {
+            floor.saturating_mul(narrow).div_ceil(DEFAULT_EF).max(1)
+        };
+        let nprobe = ef.div_ceil(4).max(floor_pages).min(page_count);
         let mut options = Self {
             nprobe,
             max_nprobe: nprobe.saturating_mul(8).max(nprobe).min(page_count),
@@ -296,17 +354,32 @@ impl VectorV5SearchOptions {
             max_probe_rows: 0,
             step_rows: 0,
         };
+        if let Some(rows) = row_floor {
+            // A row floor in place of the page floor: the same share of the
+            // corpus on any leaf size (pages hold ~200-370 rows depending
+            // on the build), narrowed by `ef` below 64 like the page floor.
+            let points = usize::try_from(reader.point_count()).unwrap_or(usize::MAX);
+            let wanted = rows.saturating_mul(narrow).div_ceil(DEFAULT_EF).max(1);
+            options.min_probe_rows = wanted.min(points);
+            options.max_probe_rows = wanted.saturating_mul(PROBE_MAX_ROWS_FACTOR).min(points);
+        }
         if probe_rows_enabled() {
             let points = usize::try_from(reader.point_count()).unwrap_or(usize::MAX);
             if reader.has_rabitq() && adaptive_probe_enabled() {
                 options.step_rows = ef.saturating_mul(8).max(ADAPTIVE_STEP_ROWS_MIN).min(points);
             }
-            let floor_rows = floor * PROBE_FLOOR_ROWS_PER_PAGE;
+            let floor_rows = (floor * PROBE_FLOOR_ROWS_PER_PAGE)
+                .saturating_mul(narrow)
+                .div_ceil(DEFAULT_EF);
             let per_ef = probe_rows_per_ef(reader.has_rabitq());
             let wanted = ef.saturating_mul(per_ef);
-            options.min_probe_rows = floor_rows.max(wanted).min(points);
+            options.min_probe_rows = floor_rows
+                .max(wanted)
+                .max(options.min_probe_rows)
+                .min(points);
             options.max_probe_rows = options
                 .min_probe_rows
+                .max(options.max_probe_rows)
                 .max(wanted.saturating_mul(PROBE_MAX_ROWS_FACTOR))
                 .min(points);
         }
@@ -409,6 +482,33 @@ fn min_nprobe_override() -> Option<usize> {
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .filter(|floor| *floor > 0)
     })
+}
+
+/// `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`: a floor in rows in place of the page
+/// floor (`NAMIDB_VECTOR_MIN_NPROBE` and the 128/64 default): every
+/// clustered-base probe at `ef >= 64` covers at least this many rows of the
+/// leaves nearest the query, whatever the leaf size. Unset (the default)
+/// keeps the page floor. It is the setting to calibrate a narrower default
+/// on a real corpus: recall at a given width depends on the data.
+fn probe_floor_rows_override() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(rows) = PROBE_FLOOR_ROWS_OVERRIDE.with(|cell| cell.get()) {
+        return Some(rows);
+    }
+    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_PROBE_FLOOR_ROWS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|rows| *rows > 0)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the row floor on this thread.
+    pub(crate) static PROBE_FLOOR_ROWS_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

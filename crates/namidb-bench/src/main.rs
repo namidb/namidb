@@ -285,6 +285,14 @@ enum Cmd {
         /// vs exhaustive member scan); 0 is off.
         #[arg(long, default_value_t = 0)]
         member_permille: u32,
+        /// Skip the int8 navigation path (RaBitQ only).
+        #[arg(long)]
+        skip_int8: bool,
+        /// Comma-separated probe widths in rows to sweep in place of the
+        /// engine policy (each probes at least that many rows, one page
+        /// minimum); empty uses the engine policy.
+        #[arg(long, default_value = "")]
+        probe_rows: String,
     },
     /// Gate V5/FT3, incremental VG6/FT4 and paged forward/inverse graph SSTs.
     ///
@@ -825,7 +833,14 @@ async fn main() -> Result<()> {
             clusters,
             seed,
             member_permille,
+            skip_int8,
+            probe_rows,
         } => {
+            let probe_rows = probe_rows
+                .split(',')
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| value.trim().parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()?;
             let epsilons = epsilons
                 .split(',')
                 .map(|value| value.trim().parse::<f32>())
@@ -855,6 +870,8 @@ async fn main() -> Result<()> {
                 clusters,
                 seed,
                 member_permille,
+                skip_int8,
+                probe_rows,
             })
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);

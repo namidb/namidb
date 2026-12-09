@@ -15,6 +15,26 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.8.0] - Unreleased
+
+### Changed
+
+- Vector search (S1): `NAMIDB_VECTOR_RERANK_FIRST=half|bound` (opt-in)
+  re-ranks a smaller first exact wave for `k <= 128` (`half`: `4k` rows for
+  `k >= 32`; `bound`: `max(2k, k + 16)`; both plus every candidate whose
+  code bound reaches the `k`-th best estimate) instead of 3.7's `8k`. They
+  re-rank fewer rows (`bound` at `k = 100` on a 200k x 768 set: 425 instead
+  of 799) but give up the rows of the wider wave whose probabilistic code
+  bound failed (0.1-0.5% recall@k measured), so the default stays 3.7's.
+- Vector search (S1): `ef` below the default 64 now narrows the probe in
+  proportion (`ef: 16` probes a quarter of the 128-leaf floor), as the
+  procedure documentation always allowed; before, the floor hid every `ef`
+  up to 512. `ef` 64 and above probe exactly what 3.7 probed, so the default
+  answers and a large `k` are unchanged.
+- Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
+  in rows instead of leaf pages (unset keeps the 128-page floor), the setting
+  to calibrate a narrower default on a real corpus.
+
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take

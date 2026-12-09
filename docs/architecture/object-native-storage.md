@@ -93,13 +93,21 @@ filter blocks that only filtered queries read.
 The re-rank runs in two waves. The best `rerank_factor · k` estimates (80
 for `k = 10`) are re-ranked first; their exact scores give a `k`-th best
 quality far tighter than `τ`, and a remaining candidate is read only while
-its upper bound still reaches it (the same bound that admitted it). A page
+its upper bound still reaches it (the same bound that admitted it). The
+first wave is also a safety net: the code bound is probabilistic (a few rows
+in a hundred fall outside it at `ε0 = 1.9`), and a row of the first wave is
+read whether or not its bound holds. 3.8 measured smaller first waves
+(`NAMIDB_VECTOR_RERANK_FIRST=half|bound`, opt-in): at `k = 100` on a
+200k × 768 set `bound` re-ranks 425 rows instead of 799, but recall@k drops
+by 0.1-0.5%, so the default stays `8k`. A page
 stored at exactly the raw-frame length of its rows is read as raw without
 first reading its frame header; every row is checked against its code, and
 a page whose rows do not check out is re-read whole.
 
 A base with the section probes at least 128 leaf pages (`ef / 4` above
-that), twice the int8 floor, because a probed page costs a 140-byte code row
+that; 3.8: below `ef = 64` the floor shrinks in proportion, so `ef: 16`
+probes 32 pages, and `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` replaces the page floor
+with a floor in rows), twice the int8 floor, because a probed page costs a 140-byte code row
 per row instead of a 1,044-byte int8 row. Measured under a simulated 30 ms
 object store, 200 queries, `k = 10`:
 
