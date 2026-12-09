@@ -23,6 +23,12 @@ use namidb_storage::{NamespacePaths, NodeWriteRecord, UniqueProbe, WriterSession
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
+/// Every test of this binary holds this for its whole body: the unique-index
+/// resets of `clear_shared_caches` (one test runs them on a loop) reach every
+/// writer in the process, and the staged-row scan counter another test asserts
+/// counts the walks those resets cause.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Labels above this many rows are "large" for this binary.
 const SCAN_MAX_ROWS: &str = "200";
 
@@ -102,6 +108,7 @@ fn probed_codes() -> Vec<i64> {
 
 #[tokio::test]
 async fn a_busy_writer_answers_unique_checks_on_a_large_label_without_a_scan() {
+    let _serial = SERIAL.lock().await;
     limit_scans();
     if !namidb_storage::unique_point_seed_any_type_enabled()
         || !namidb_storage::unique_point_seed_enabled()
@@ -236,6 +243,7 @@ async fn a_busy_writer_answers_unique_checks_on_a_large_label_without_a_scan() {
 /// Batch priming a busy writer: more staged rows than the prime's cap.
 #[tokio::test]
 async fn a_batch_prime_on_a_busy_writer_seeds_every_key() {
+    let _serial = SERIAL.lock().await;
     limit_scans();
     if !namidb_storage::unique_point_seed_any_type_enabled()
         || !namidb_storage::unique_point_seed_enabled()
@@ -289,6 +297,7 @@ async fn a_batch_prime_on_a_busy_writer_seeds_every_key() {
 /// the answers stay exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_pressure_resets_never_turn_a_unique_check_into_a_label_scan() {
+    let _serial = SERIAL.lock().await;
     limit_scans();
     if !namidb_storage::unique_point_seed_any_type_enabled()
         || !namidb_storage::unique_point_seed_enabled()

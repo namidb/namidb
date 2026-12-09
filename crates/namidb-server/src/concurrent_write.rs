@@ -997,6 +997,14 @@ mod tests {
     /// are not counted twice.
     #[tokio::test]
     async fn fork_admission_counts_the_rows_a_flush_released_under_a_fork() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "fork_admission_counts_the_rows_a_flush_released_under_a_fork",
+        ) {
+            return;
+        }
         assert!(fork_flush_rows(), "the default");
         let writer_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let mut writer = open(writer_store, "fork-admission-flush").await;

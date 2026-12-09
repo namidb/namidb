@@ -59,6 +59,8 @@ pub mod shared;
 pub mod short_reads;
 mod single_tenant_warm;
 pub mod statement_cache;
+#[cfg(test)]
+pub(crate) mod test_process;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
 // on disconnect, per-request timeouts, inline group commit, trivial reads,
 // packed vector parameters).

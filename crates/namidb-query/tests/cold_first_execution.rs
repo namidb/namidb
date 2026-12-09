@@ -29,6 +29,12 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
+/// Every test of this binary holds this for its whole body:
+/// `clear_shared_caches`, the projected-read switch and the process-wide read
+/// caches decide how many requests a cold or warm read makes, and each test
+/// clears or switches them and counts those requests.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const LATENCY: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone)]
@@ -470,6 +476,7 @@ async fn scenario(
 /// a later flush published, after an idle period.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_first_execution_is_a_few_concurrent_rounds() {
+    let _serial = SERIAL.lock().await;
     for (name, flushes, compact) in [("cold-compacted", 6, true), ("cold-deep", 12, false)] {
         let (cold, warm, bm25_cold, bm25_warm, published) = scenario(name, flushes, compact).await;
         eprintln!(
@@ -533,6 +540,7 @@ async fn cold_first_execution_is_a_few_concurrent_rounds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cold_point_read_costs_no_more_with_projected_reads() {
     use namidb_storage::read::set_projected_node_reads_for_tests;
+    let _serial = SERIAL.lock().await;
     let mut measured = Vec::new();
     for on in [false, true] {
         set_projected_node_reads_for_tests(Some(on));

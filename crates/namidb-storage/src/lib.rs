@@ -74,6 +74,8 @@ pub mod sst;
 pub mod store_keepalive; // 3.6 fcold
 pub mod store_limit;
 #[cfg(test)]
+pub(crate) mod test_process;
+#[cfg(test)]
 pub(crate) mod test_support;
 pub mod text;
 pub mod unique_index;

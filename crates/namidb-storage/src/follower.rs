@@ -2484,6 +2484,14 @@ mod tests {
     /// fresh full replay reads.
     #[tokio::test]
     async fn read_caches_carry_across_steps_that_change_no_node() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "read_caches_carry_across_steps_that_change_no_node",
+        ) {
+            return;
+        }
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let paths = paths("follow-carry");
         let mut writer = WriterSession::open(store.clone(), paths.clone())

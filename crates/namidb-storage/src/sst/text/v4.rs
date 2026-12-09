@@ -7077,6 +7077,14 @@ mod tests {
     /// exceeded; with the cache off every search decodes again.
     #[tokio::test]
     async fn decoded_block_cache_answers_repeat_searches_identically_within_budget() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "decoded_block_cache_answers_repeat_searches_identically_within_budget",
+        ) {
+            return;
+        }
         fn mix(mut x: u64) -> u64 {
             x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
             x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

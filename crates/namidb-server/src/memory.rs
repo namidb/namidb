@@ -1692,6 +1692,14 @@ mod tests {
     /// once per crossing, not once per sample.
     #[test]
     fn governor_samples_switch_the_allocator_mode_on_crossings_only() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "governor_samples_switch_the_allocator_mode_on_crossings_only",
+        ) {
+            return;
+        }
         set_allocator_pressure_hook(record_hook);
         let governor = MemoryGovernor::new(1_000);
         governor.publish_pressure(500);

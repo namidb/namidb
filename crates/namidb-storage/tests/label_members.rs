@@ -26,6 +26,12 @@ use namidb_storage::read::{
 use namidb_storage::sst::{ScanPredicate, StatScalar};
 use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
 
+/// Every test of this binary holds this for its whole body: the label-member
+/// and label-scan switches, the label-member cache and its counters, and
+/// `clear_shared_caches` are process-wide, and each test sets, clears or counts
+/// them.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Rng(u64);
 
 impl Rng {
@@ -227,6 +233,7 @@ async fn compare_routes(snap: &Snapshot<'_>, seed: u64, nodes: u64) {
 
 #[tokio::test]
 async fn label_routes_match_the_paged_and_whole_reads_on_random_graphs() {
+    let _serial = SERIAL.lock().await;
     let hits_before = label_member_stats().hits;
     let served_before = label_scan_postings_served();
     for seed in 1..=10u64 {
@@ -309,6 +316,7 @@ async fn label_routes_match_the_paged_and_whole_reads_on_random_graphs() {
 /// first proofs read pages, later ones answer from memory, identically.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_label_is_loaded_in_the_background() {
+    let _serial = SERIAL.lock().await;
     set_label_members_for_tests(Some(true));
     clear_label_members();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
