@@ -31,6 +31,11 @@ use object_store::ObjectStore;
 
 use namidb_query::{execute, lower, optimize, parse, Params, Row, RuntimeValue, StatsCatalog};
 
+/// Both tests hold this for their whole body: they read the process-wide
+/// route counters before and after their own queries, and one asserts the
+/// counter did not move, which the other test's indexed queries would break.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const ROWS: i64 = 3_000;
 
 fn thing(idx: i64, tag: &str) -> NodeWriteRecord {
@@ -167,6 +172,7 @@ fn shapes() -> Vec<(&'static str, &'static str)> {
 
 #[tokio::test]
 async fn numeric_ranges_agree_with_the_scan_and_use_the_index() {
+    let _serial = SERIAL.lock().await;
     let writer = corpus("range-route").await;
 
     let mut served = 0_usize;
@@ -215,6 +221,7 @@ async fn numeric_ranges_agree_with_the_scan_and_use_the_index() {
 /// than read every posting AND hydrate every row.
 #[tokio::test]
 async fn a_range_matching_most_of_the_label_stays_on_the_scan() {
+    let _serial = SERIAL.lock().await;
     let writer = corpus("range-wide").await;
 
     let before = route_telemetry::snapshot();
