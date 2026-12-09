@@ -81,6 +81,22 @@ pub(crate) struct MemoKey {
     values: Vec<Option<RuntimeValue>>,
 }
 
+impl MemoKey {
+    /// The key's hash (equal keys share it; confirm with [`Self::same`]).
+    pub(crate) fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// Whether two keys name the same subplan and equal imported values,
+    /// by the equality the memo itself uses.
+    pub(crate) fn same(&self, other: &MemoKey) -> bool {
+        self.plan == other.plan
+            && self.kind == other.kind
+            && self.hash == other.hash
+            && self.values == other.values
+    }
+}
+
 enum BoundEnd {
     Counting(u32),
     Loading,
@@ -171,6 +187,41 @@ pub fn counters() -> (u64, u64, u64, u64, u64) {
         END_SKIPS.load(Ordering::Relaxed),
         BATCHED_ROWS.load(Ordering::Relaxed),
     )
+}
+
+/// Correlated `Apply` subplan runs (3.8), by path and outcome:
+/// `[concurrent run, concurrent reused, serial run, serial reused]`. A
+/// reused row took the answer of an earlier row with equal imported values
+/// (the statement memo, or a run already in flight).
+static APPLY_RUNS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Which per-row loop of a correlated `Apply` answered a row (3.8).
+#[derive(Clone, Copy)]
+pub(crate) enum ApplyPath {
+    Concurrent = 0,
+    Serial = 2,
+}
+
+/// Count one row of a correlated `Apply`: `reused` when it took an earlier
+/// row's answer instead of a run of its own.
+pub(crate) fn record_apply_row(path: ApplyPath, reused: bool) {
+    APPLY_RUNS[path as usize + usize::from(reused)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `[concurrent runs, concurrent rows reused, serial runs, serial rows
+/// reused]` of correlated `Apply` subplans since the process started (3.8).
+pub fn apply_run_counters() -> [u64; 4] {
+    [
+        APPLY_RUNS[0].load(Ordering::Relaxed),
+        APPLY_RUNS[1].load(Ordering::Relaxed),
+        APPLY_RUNS[2].load(Ordering::Relaxed),
+        APPLY_RUNS[3].load(Ordering::Relaxed),
+    ]
 }
 
 /// Count `rows` outer rows answered by one batched `[NOT] EXISTS` run.
@@ -351,6 +402,21 @@ pub(crate) fn lookup(snapshot: &Snapshot<'_>, key: &MemoKey) -> Option<Memoised>
         }
     }
     found
+}
+
+/// Count a row that took the answer of a run already in flight for an
+/// equal key (3.8): a hit for the hit-rate probation, like a memo hit.
+pub(crate) fn record_shared(snapshot: &Snapshot<'_>, key: &MemoKey) {
+    let Some(memo) = current(snapshot) else {
+        return;
+    };
+    MEMO_HITS.fetch_add(1, Ordering::Relaxed);
+    let plans = memo.plans.lock();
+    if let Ok(mut plans) = plans {
+        if let Some(plan) = plans.get_mut(&key.plan) {
+            plan.hits = plan.hits.saturating_add(1);
+        }
+    }
 }
 
 /// Keep `answer` for `key` while the memo has room.

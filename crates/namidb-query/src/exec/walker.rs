@@ -2029,6 +2029,15 @@ pub(crate) async fn apply_rows(
     .await
 }
 
+/// Which batch routes an Apply may take (3.8): the id-only chain walk and
+/// the hash join. The join's own per-row fallback takes neither, so it
+/// cannot re-enter the join on the window it hands back.
+#[derive(Clone, Copy)]
+struct ApplyRoutes {
+    id_chain: bool,
+    join: bool,
+}
+
 /// [`apply_rows`] whose output rows carry only `keep` (the bindings read
 /// above the Apply, see `PlanRouting::carry_keep`; `None` = every binding).
 #[allow(clippy::too_many_arguments)]
@@ -2042,37 +2051,113 @@ pub(crate) async fn apply_rows_keep(
     cap: Option<usize>,
     keep: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
-    // 3.6 fpl: rows with equal procedure arguments share one invocation.
-    if optional.is_none() && crate::exec::procedure_apply::is_row_procedure(subplan) {
-        return crate::exec::procedure_apply::apply_procedure_rows(
-            rows, subplan, snapshot, params, routing, cap,
-        )
-        .await;
-    }
-    // 3.7 (`exec::id_chain`): an OPTIONAL chain read above by identity
-    // only is walked by id.
-    let rows = match optional {
-        Some(pad) if cap.is_none() => {
-            match crate::exec::id_chain::optional_apply(
-                rows, subplan, pad, snapshot, params, routing, keep,
-            )
-            .await?
-            {
-                Ok(out) => return Ok(out),
-                Err(rows) => rows,
-            }
-        }
-        _ => rows,
-    };
-    // 3.7: a chain of hops answers many rows as one hash join.
-    if cap.is_none() && rows.len() > 1 && crate::exec::apply_join::enabled() {
-        if let Some(shape) = crate::exec::apply_join::shape(subplan) {
-            return crate::exec::apply_join::apply_hash_join(
-                rows, subplan, &shape, optional, snapshot, params, routing, keep,
+    apply_rows_routed(
+        rows,
+        subplan,
+        optional,
+        snapshot,
+        params,
+        routing,
+        cap,
+        keep,
+        ApplyRoutes {
+            id_chain: true,
+            join: true,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rows_routed<'a>(
+    rows: Vec<Row>,
+    subplan: &'a LogicalPlan,
+    optional: Option<&'a [String]>,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    routing: &'a PlanRouting,
+    cap: Option<usize>,
+    keep: Option<&'a BTreeSet<String>>,
+    routes: ApplyRoutes,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        // 3.6 fpl: rows with equal procedure arguments share one invocation.
+        if optional.is_none() && crate::exec::procedure_apply::is_row_procedure(subplan) {
+            return crate::exec::procedure_apply::apply_procedure_rows(
+                rows, subplan, snapshot, params, routing, cap,
             )
             .await;
         }
+        // 3.7 (`exec::id_chain`): an OPTIONAL chain read above by identity
+        // only is walked by id (3.8: under a LIMIT too).
+        let rows = match optional {
+            Some(pad) if routes.id_chain => {
+                use crate::exec::id_chain::OptionalOutcome;
+                match crate::exec::id_chain::optional_apply(
+                    rows, subplan, pad, snapshot, params, routing, keep, cap,
+                )
+                .await?
+                {
+                    OptionalOutcome::Answered(out) => return Ok(out),
+                    OptionalOutcome::Declined(rows) => rows,
+                    OptionalOutcome::Partial { mut out, rest } => {
+                        // A later window declined: the rest goes the other
+                        // ways, under the cap that is left.
+                        let left = cap.map(|cap| cap.saturating_sub(out.len()));
+                        let more = apply_rows_routed(
+                            rest,
+                            subplan,
+                            optional,
+                            snapshot,
+                            params,
+                            routing,
+                            left,
+                            keep,
+                            ApplyRoutes {
+                                id_chain: false,
+                                ..routes
+                            },
+                        )
+                        .await?;
+                        out.extend(more);
+                        return Ok(out);
+                    }
+                }
+            }
+            _ => rows,
+        };
+        // 3.7: a chain of hops answers many rows as one hash join (3.8:
+        // under a LIMIT too).
+        if routes.join && rows.len() > 1 && crate::exec::apply_join::enabled() {
+            if let Some(shape) = crate::exec::apply_join::shape(subplan) {
+                return crate::exec::apply_join::apply_hash_join(
+                    rows, subplan, &shape, optional, snapshot, params, routing, keep, cap,
+                )
+                .await;
+            }
+        }
+        apply_rows_loops(
+            rows, subplan, optional, snapshot, params, routing, cap, keep,
+        )
+        .await
     }
+    .boxed()
+}
+
+/// The per-row loops of an Apply: concurrent runs for a bounded correlated
+/// subplan, else one run after the other (both reuse the answer of rows
+/// whose imported values repeat, through the statement memo).
+#[allow(clippy::too_many_arguments)]
+async fn apply_rows_loops(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    optional: Option<&[String]>,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+    cap: Option<usize>,
+    keep: Option<&BTreeSet<String>>,
+) -> Result<Vec<Row>, ExecError> {
     let correlated = reads_outer_row(subplan);
     let concurrency = apply_concurrency();
     if correlated && concurrency > 1 && rows.len() > 1 && bounded_per_row(subplan) {
@@ -2118,8 +2203,16 @@ pub(crate) async fn apply_rows_keep(
                 .as_ref()
                 .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
             fresh = if let Some(crate::exec::subquery_memo::Memoised::Rows(rows)) = memoised {
+                crate::exec::subquery_memo::record_apply_row(
+                    crate::exec::subquery_memo::ApplyPath::Serial,
+                    true,
+                );
                 rows
             } else {
+                crate::exec::subquery_memo::record_apply_row(
+                    crate::exec::subquery_memo::ApplyPath::Serial,
+                    false,
+                );
                 let rows = Arc::new(
                     execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
                         .await?,
@@ -2170,9 +2263,9 @@ pub(crate) async fn apply_rows_keep(
     Ok(out)
 }
 
-/// [`apply_rows`] with one subplan run per row (never the 3.7 hash join):
-/// the answer for a window the join hands back. A cap no output reaches
-/// keeps the join out.
+/// [`apply_rows`] with one subplan run per row (never the 3.7 hash join or
+/// the id-chain walk): the answer for a window the join hands back, under
+/// the cap that is left (`None`: no cap).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_rows_per_row<'a>(
     rows: Vec<Row>,
@@ -2182,18 +2275,22 @@ pub(crate) fn apply_rows_per_row<'a>(
     params: &'a Params,
     routing: &'a PlanRouting,
     keep: Option<&'a BTreeSet<String>>,
+    cap: Option<usize>,
 ) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
-    apply_rows_keep(
+    apply_rows_routed(
         rows,
         subplan,
         optional,
         snapshot,
         params,
         routing,
-        Some(usize::MAX),
+        cap,
         keep,
+        ApplyRoutes {
+            id_chain: false,
+            join: false,
+        },
     )
-    .boxed()
 }
 
 /// Whether an Apply or Expand output keeps binding `name`: everything
@@ -2835,6 +2932,16 @@ fn bounded_per_row(plan: &LogicalPlan) -> bool {
 /// CALL { WITH n MATCH (n)-[r]->(m) ... LIMIT k }` paid every row's reads in
 /// sequence). Output order is the input order, exactly as the serial loop
 /// produces it.
+///
+/// 3.8: rows whose imported values repeat share one run, as in the serial
+/// loop. Each row's statement-memo key is looked up first; a row whose key
+/// equals one already started in this segment takes that run's answer; only
+/// the remaining rows start a run, and a finished run's answer is stored in
+/// the memo for later segments. The answers are consumed in input order and
+/// the cap is checked before each row, so a row past the cap never surfaces
+/// its error, and the first row of a key (the one whose run it is) is
+/// consumed before any row that shares it, so an error surfaces at the row
+/// where the per-row path would raise it.
 #[allow(clippy::too_many_arguments)]
 async fn apply_rows_concurrent(
     rows: Vec<Row>,
@@ -2847,13 +2954,22 @@ async fn apply_rows_concurrent(
     concurrency: usize,
     keep: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
+    use crate::exec::subquery_memo::{self as memo, ApplyPath, MemoKey, MemoKind, Memoised};
     use futures::stream::{FuturesOrdered, StreamExt};
+
+    /// Where one input row's answer comes from.
+    enum Source {
+        /// A memoised answer.
+        Memo(Arc<Vec<Row>>),
+        /// The run with this index (in start order) within the segment.
+        Run(usize),
+    }
 
     let mut out = Vec::with_capacity(rows.len());
     let mark = crate::exec::memory::frame_base();
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut guard = crate::exec::limits::DeadlineProbe::new();
-    // A sliding window: a finished row's slot is refilled at once, so one
+    // A sliding window: a finished run's slot is refilled at once, so one
     // slow row (a cold read chain) does not hold the other slots idle the
     // way a fixed chunk does. The rows are merged in input order. Every
     // `segment` rows the window drains and the transient memory charges of
@@ -2870,11 +2986,44 @@ async fn apply_rows_concurrent(
         let end = next.saturating_add(segment).min(rows.len());
         let mut window: FuturesOrdered<BoxFuture<'_, Result<Vec<Row>, ExecError>>> =
             FuturesOrdered::new();
+        // Per row of the segment (by offset from `next`) its answer's source.
+        let mut sources: Vec<Source> = Vec::with_capacity(end - next);
+        // The memo key of each run started in this segment (by run index),
+        // and the runs started per key hash.
+        let mut run_keys: Vec<Option<MemoKey>> = Vec::new();
+        let mut runs_by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+        // Finished runs' answers (by run index): `Err` holds a run's error
+        // until the row that owns the run is consumed.
+        let mut answers: Vec<Option<Result<Arc<Vec<Row>>, ExecError>>> = Vec::new();
+        let mut awaited = 0usize;
         let mut started = next;
         let mut consumed = next;
         while consumed < end {
             let capped = cap.is_some_and(|cap| out.len() >= cap);
-            while !capped && started < end && started - consumed < concurrency {
+            // Assign sources ahead of consumption while run slots are free.
+            while !capped && started < end && run_keys.len() - awaited < concurrency {
+                let row = &rows[started];
+                let key = memo::key_for(snapshot, subplan, MemoKind::Rows, row, None);
+                if let Some(key) = &key {
+                    if let Some(Memoised::Rows(answer)) = memo::lookup(snapshot, key) {
+                        memo::record_apply_row(ApplyPath::Concurrent, true);
+                        sources.push(Source::Memo(answer));
+                        started += 1;
+                        continue;
+                    }
+                    let shared = runs_by_hash.get(&key.hash()).and_then(|runs| {
+                        runs.iter()
+                            .copied()
+                            .find(|&run| run_keys[run].as_ref().is_some_and(|k| k.same(key)))
+                    });
+                    if let Some(run) = shared {
+                        memo::record_shared(snapshot, key);
+                        memo::record_apply_row(ApplyPath::Concurrent, true);
+                        sources.push(Source::Run(run));
+                        started += 1;
+                        continue;
+                    }
+                }
                 // 3.6 c-plan (PCSB-5): the runs share the budget's storage
                 // counter; a streamed wave in one must not release another's.
                 window.push_back(
@@ -2882,22 +3031,62 @@ async fn apply_rows_concurrent(
                         subplan,
                         snapshot,
                         params,
-                        Some(&rows[started]),
+                        Some(row),
                         routing,
                     ))
                     .boxed(),
                 );
+                memo::record_apply_row(ApplyPath::Concurrent, false);
+                let run = run_keys.len();
+                if let Some(key) = &key {
+                    runs_by_hash.entry(key.hash()).or_default().push(run);
+                }
+                run_keys.push(key);
+                answers.push(None);
+                sources.push(Source::Run(run));
                 started += 1;
             }
-            let Some(sub_rows) = window.next().await else {
+            if consumed == started {
+                // Capped before this row got a source: nothing more to emit.
                 break;
-            };
+            }
             let row = &rows[consumed];
+            let source = &sources[consumed - next];
             consumed += 1;
             if cap.is_some_and(|cap| out.len() >= cap) {
                 continue;
             }
-            let sub_rows = sub_rows?;
+            let sub_rows: Arc<Vec<Row>> = match source {
+                Source::Memo(answer) => Arc::clone(answer),
+                Source::Run(run) => {
+                    // Runs finish in start order; a row's run started no
+                    // later than the row, so it is the next one or done.
+                    while awaited <= *run {
+                        let Some(result) = window.next().await else {
+                            return Err(ExecError::Runtime(
+                                "a correlated subquery run went missing".into(),
+                            ));
+                        };
+                        let result = result.map(Arc::new);
+                        if let (Ok(answer), Some(key)) = (&result, run_keys[awaited].take()) {
+                            memo::store(snapshot, key, Memoised::Rows(Arc::clone(answer)));
+                        }
+                        answers[awaited] = Some(result);
+                        awaited += 1;
+                    }
+                    if let Some(Ok(answer)) = &answers[*run] {
+                        Arc::clone(answer)
+                    } else {
+                        // The row that owns the run: its error is this row's.
+                        return Err(match answers[*run].take() {
+                            Some(Err(e)) => e,
+                            _ => ExecError::Runtime(
+                                "a correlated subquery answer went missing".into(),
+                            ),
+                        });
+                    }
+                }
+            };
             if sub_rows.is_empty() {
                 if let Some(pad) = optional {
                     let mut padded = carry_clone(row, keep);
@@ -2908,11 +3097,14 @@ async fn apply_rows_concurrent(
                 }
                 continue;
             }
-            for s in &sub_rows {
+            for s in sub_rows.iter() {
                 guard.tick()?;
                 out.push(carry_merge(row, s, keep));
             }
         }
+        // Runs still in flight belong to rows past the cap: let them finish
+        // (their answers and errors are dropped), as before 3.8.
+        while window.next().await.is_some() {}
         next = end;
     }
     Ok(out)

@@ -829,8 +829,25 @@ fn in_tests<'p>(
     }
 }
 
+/// Input rows walked per window when a cap (a LIMIT above) may stop the
+/// Apply early (3.8): no start past the window that reaches the cap is read.
+const CAPPED_WINDOW_ROWS: usize = 1024;
+
+/// What [`optional_apply`] made of its rows.
+pub(crate) enum OptionalOutcome {
+    /// The per-row path's output.
+    Answered(Vec<Row>),
+    /// The id route declined; every row is handed back, in order.
+    Declined(Vec<Row>),
+    /// Under a cap, a later window declined: `out` answers the rows before
+    /// `rest`, which the caller answers another way (3.8).
+    Partial { out: Vec<Row>, rest: Vec<Row> },
+}
+
 /// `OPTIONAL MATCH` (an optional `Apply`) over an id-only chain: the output
-/// of the per-row path, or `Err(rows)` when the id route declines.
+/// of the per-row path, or the rows back when the id route declines. `cap`
+/// stops before the next input row once that many rows are out, as the
+/// per-row loop does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn optional_apply(
     rows: Vec<Row>,
@@ -840,12 +857,14 @@ pub(crate) async fn optional_apply(
     params: &Params,
     routing: &PlanRouting,
     keep: Option<&BTreeSet<String>>,
-) -> Result<Result<Vec<Row>, Vec<Row>>, ExecError> {
+    cap: Option<usize>,
+) -> Result<OptionalOutcome, ExecError> {
+    use OptionalOutcome::{Answered, Declined, Partial};
     if !enabled() || rows.len() < 2 {
-        return Ok(Err(rows));
+        return Ok(Declined(rows));
     }
     let Some(keep) = keep else {
-        return Ok(Err(rows));
+        return Ok(Declined(rows));
     };
     // Filters over single hops over one Argument.
     let mut filters: Vec<&Expression> = Vec::new();
@@ -860,10 +879,10 @@ pub(crate) async fn optional_apply(
             LogicalPlan::Argument { bindings } => break bindings,
             other => {
                 let Some((hop, back_reference, input)) = hop_of(other) else {
-                    return Ok(Err(rows));
+                    return Ok(Declined(rows));
                 };
                 if back_reference {
-                    return Ok(Err(rows));
+                    return Ok(Declined(rows));
                 }
                 hops.push(hop);
                 node = input;
@@ -872,17 +891,17 @@ pub(crate) async fn optional_apply(
     };
     hops.reverse();
     if !chain_ok(&hops) || !bindings.iter().any(|b| b == hops[0].source) {
-        return Ok(Err(rows));
+        return Ok(Declined(rows));
     }
     let bound = chain_bound(&hops);
     if bindings.iter().any(|b| bound.contains(b.as_str())) {
-        return Ok(Err(rows));
+        return Ok(Declined(rows));
     }
     // What the rows above read of the chain: stubs only, no relationships.
     let mut stubs: Vec<(usize, &str)> = Vec::new();
     for (k, hop) in hops.iter().enumerate() {
         if hop.rel_alias.is_some_and(|rel| keep.contains(rel)) {
-            return Ok(Err(rows));
+            return Ok(Declined(rows));
         }
         if keep.contains(hop.target_alias) {
             if !super::walker::should_skip_target_materialize(
@@ -892,7 +911,7 @@ pub(crate) async fn optional_apply(
                 None,
                 false,
             ) {
-                return Ok(Err(rows));
+                return Ok(Declined(rows));
             }
             stubs.push((k, hop.target_alias));
         }
@@ -902,84 +921,113 @@ pub(crate) async fn optional_apply(
         .iter()
         .all(|filter| in_tests(filter, &hops, &bound, &mut tests))
     {
-        return Ok(Err(rows));
+        return Ok(Declined(rows));
     }
-    let mut starts: Vec<Option<NodeId>> = Vec::with_capacity(rows.len());
-    for row in &rows {
-        match bound_id(row.get(hops[0].source)) {
-            Ok(start) => starts.push(start),
-            Err(()) => return Ok(Err(rows)),
-        }
-    }
-    let present: Vec<NodeId> = starts.iter().flatten().copied().collect();
-    let Some(walks) = walk(snapshot, &hops, &present, true).await? else {
-        return Ok(Err(rows));
+    // Without a cap every start is walked at once; under one, a window of
+    // rows at a time, so the walk stops with the rows (3.8).
+    let window = if cap.is_some() {
+        CAPPED_WINDOW_ROWS
+    } else {
+        usize::MAX
     };
-    OPTIONAL_ROWS.fetch_add(rows.len() as u64, Ordering::Relaxed);
-    let mut walks = walks.into_iter();
-    let mut out: Vec<Row> = Vec::with_capacity(rows.len());
+    let capped = |out: &Vec<Row>| cap.is_some_and(|cap| out.len() >= cap);
+    let mut pending = rows;
+    let mut answered_any = false;
+    let mut out: Vec<Row> = Vec::with_capacity(pending.len().min(window));
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut probe = crate::exec::limits::DeadlineProbe::new();
-    for (row, start) in rows.into_iter().zip(starts) {
-        probe.tick()?;
-        meter.observe(&out)?;
-        let walked = match start {
-            Some(_) => walks.next().expect("one walk per present start"),
-            None => Arc::new(Walked {
-                width: hops.len(),
-                ids: Vec::new(),
-                ends: Vec::new(),
-            }),
-        };
-        // Each list is read once per outer row, and only when a path
-        // reaches its test (as the per-path Filter would).
-        let mut sets: Vec<Option<crate::exec::id_hash::IdSet>> =
-            (0..tests.len()).map(|_| None).collect();
-        let mut base: Option<Row> = None;
-        let mut matched = false;
-        for p in 0..walked.paths() {
-            probe.tick()?;
-            let path = walked.path(p);
-            let mut holds = true;
-            for (t, test) in tests.iter().enumerate() {
-                if sets[t].is_none() {
-                    let list = evaluate(test.list, &row, params)?;
-                    sets[t] = Some(node_ids_in(&list));
-                }
-                if !sets[t]
-                    .as_ref()
-                    .is_some_and(|s| s.contains(&path[test.hop]))
-                {
-                    holds = false;
-                    break;
-                }
-            }
-            if !holds {
-                continue;
-            }
-            matched = true;
-            let base = base.get_or_insert_with(|| {
-                let mut kept = row.clone();
-                super::walker::carry_retain(&mut kept, Some(keep));
-                kept
-            });
-            let mut merged = base.clone();
-            for (k, alias) in &stubs {
-                merged.set(*alias, stub_node(path[*k], hops[*k].target_labels));
-            }
-            out.push(merged);
+    let hand_back = |answered_any: bool, out: Vec<Row>, rest: Vec<Row>| {
+        if answered_any {
+            Partial { out, rest }
+        } else {
+            Declined(rest)
         }
-        if !matched {
-            let mut padded = row;
-            super::walker::carry_retain(&mut padded, Some(keep));
-            for name in pad {
-                padded.set(name.clone(), RuntimeValue::Null);
+    };
+    while !pending.is_empty() {
+        if capped(&out) {
+            return Ok(Answered(out));
+        }
+        let take = pending.len().min(window);
+        let mut starts: Vec<Option<NodeId>> = Vec::with_capacity(take);
+        for row in &pending[..take] {
+            match bound_id(row.get(hops[0].source)) {
+                Ok(start) => starts.push(start),
+                Err(()) => return Ok(hand_back(answered_any, out, pending)),
             }
-            out.push(padded);
+        }
+        let present: Vec<NodeId> = starts.iter().flatten().copied().collect();
+        let Some(walks) = walk(snapshot, &hops, &present, true).await? else {
+            return Ok(hand_back(answered_any, out, pending));
+        };
+        answered_any = true;
+        let rest = pending.split_off(take);
+        let window_rows = std::mem::replace(&mut pending, rest);
+        let mut walks = walks.into_iter();
+        for (row, start) in window_rows.into_iter().zip(starts) {
+            if capped(&out) {
+                return Ok(Answered(out));
+            }
+            OPTIONAL_ROWS.fetch_add(1, Ordering::Relaxed);
+            probe.tick()?;
+            meter.observe(&out)?;
+            let walked = match start {
+                Some(_) => walks.next().expect("one walk per present start"),
+                None => Arc::new(Walked {
+                    width: hops.len(),
+                    ids: Vec::new(),
+                    ends: Vec::new(),
+                }),
+            };
+            // Each list is read once per outer row, and only when a path
+            // reaches its test (as the per-path Filter would).
+            let mut sets: Vec<Option<crate::exec::id_hash::IdSet>> =
+                (0..tests.len()).map(|_| None).collect();
+            let mut base: Option<Row> = None;
+            let mut matched = false;
+            for p in 0..walked.paths() {
+                probe.tick()?;
+                let path = walked.path(p);
+                let mut holds = true;
+                for (t, test) in tests.iter().enumerate() {
+                    if sets[t].is_none() {
+                        let list = evaluate(test.list, &row, params)?;
+                        sets[t] = Some(node_ids_in(&list));
+                    }
+                    if !sets[t]
+                        .as_ref()
+                        .is_some_and(|s| s.contains(&path[test.hop]))
+                    {
+                        holds = false;
+                        break;
+                    }
+                }
+                if !holds {
+                    continue;
+                }
+                matched = true;
+                let base = base.get_or_insert_with(|| {
+                    let mut kept = row.clone();
+                    super::walker::carry_retain(&mut kept, Some(keep));
+                    kept
+                });
+                let mut merged = base.clone();
+                for (k, alias) in &stubs {
+                    merged.set(*alias, stub_node(path[*k], hops[*k].target_labels));
+                }
+                out.push(merged);
+            }
+            if !matched {
+                let mut padded = row;
+                super::walker::carry_retain(&mut padded, Some(keep));
+                for name in pad {
+                    padded.set(name.clone(), RuntimeValue::Null);
+                }
+                out.push(padded);
+            }
         }
     }
     meter.observe(&out)?;
-    Ok(Ok(out))
+    Ok(Answered(out))
 }
 
 /// The ids of the nodes a list holds; empty for anything that is not a

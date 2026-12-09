@@ -762,11 +762,22 @@ fn lower_match(
         // yields nothing.
         let outer: Vec<String> = ctx.bindings.iter().cloned().collect();
         // A pattern that names no outer variable gets an empty Argument,
-        // which `apply_rows` reads as "run once for every row".
+        // which `apply_rows` reads as "run once for every row". 3.8: the
+        // Argument imports only the outer variables the pattern and its
+        // WHERE name (all of them when a subquery body there is not
+        // analysed), so rows that differ only in a variable the pattern
+        // never reads share one subplan answer (the statement memo keys on
+        // the imported values).
         let named = crate::optimize::match_clause_aliases(&patterns, m.where_.as_ref());
+        let opaque = named.contains(crate::optimize::OPAQUE_ALIAS);
+        let imported: Vec<String> = outer
+            .iter()
+            .filter(|b| opaque || named.contains(*b))
+            .cloned()
+            .collect();
         let argument = LogicalPlan::Argument {
             bindings: if outer.iter().any(|b| named.contains(b)) {
-                outer.clone()
+                imported
             } else {
                 Vec::new()
             },

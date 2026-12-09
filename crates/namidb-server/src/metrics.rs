@@ -1551,6 +1551,8 @@ impl Metrics {
         render_ftxt(&mut out);
         // 3.6 fpl
         render_plan_routes(&mut out);
+        // 3.8 Q1
+        render_correlated_reuse(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
         render_label_members(&mut out);
@@ -3925,6 +3927,79 @@ fn render_plan_routes(out: &mut String) {
         ("correlated_batched", c.correlated_batched),
     ] {
         let _ = writeln!(out, "namidb_plan_route_total{{route=\"{route}\"}} {value}");
+    }
+}
+
+// 3.8 Q1
+/// Which batch route answered correlated subqueries and OPTIONAL MATCH
+/// (the 3.7 hash join, id-chain walks and statement memo), and how many
+/// correlated `Apply` rows ran their subplan or reused an earlier answer.
+fn render_correlated_reuse(out: &mut String) {
+    use std::fmt::Write as _;
+    let (rows, build, probe) = namidb_query::exec::apply_join::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_apply_join_total Correlated Apply hash join (3.7): rows = input rows          answered through the join; build_evaluations = WHERE predicates evaluated once per          chain row on the build side; probe_evaluations = WHERE predicates evaluated per          probed (input row, chain row) pair."
+    );
+    let _ = writeln!(out, "# TYPE namidb_apply_join_total counter");
+    for (event, value) in [
+        ("rows", rows),
+        ("build_evaluations", build),
+        ("probe_evaluations", probe),
+    ] {
+        let _ = writeln!(out, "namidb_apply_join_total{{event=\"{event}\"}} {value}");
+    }
+    let (hits, stores, end_sets, end_skips, batched) =
+        namidb_query::exec::subquery_memo::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_subquery_memo_total Statement-scoped reuse (3.7): hits / stores =          correlated subquery answers reused / kept; end_sets / end_skips = bound-end          partner sets read / pair probes answered from them; batched_rows = outer rows          answered by a batched [NOT] EXISTS run."
+    );
+    let _ = writeln!(out, "# TYPE namidb_subquery_memo_total counter");
+    for (event, value) in [
+        ("hits", hits),
+        ("stores", stores),
+        ("end_sets", end_sets),
+        ("end_skips", end_skips),
+        ("batched_rows", batched),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_subquery_memo_total{{event=\"{event}\"}} {value}"
+        );
+    }
+    let (walked, reused, semi, optional, tail, declined) = namidb_query::exec::id_chain::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_id_chain_total Id-only chain walks (3.7): walked / reused = start          nodes walked / walks reused from the statement memo; semi_rows, optional_rows,          tail_rows = outer rows answered by the [NOT] EXISTS, OPTIONAL MATCH and streamed          tail routes; declined = chains the id route declined."
+    );
+    let _ = writeln!(out, "# TYPE namidb_id_chain_total counter");
+    for (event, value) in [
+        ("walked", walked),
+        ("reused", reused),
+        ("semi_rows", semi),
+        ("optional_rows", optional),
+        ("tail_rows", tail),
+        ("declined", declined),
+    ] {
+        let _ = writeln!(out, "namidb_id_chain_total{{event=\"{event}\"}} {value}");
+    }
+    let runs = namidb_query::exec::subquery_memo::apply_run_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_apply_subplan_runs_total Input rows of correlated Apply subplans          (CALL subqueries, COUNT/COLLECT, hoisted pattern comprehensions, OPTIONAL MATCH)          answered by the per-row loops: outcome run = the row ran the subplan, reused = it          took the answer of an earlier row with equal imported values (3.8)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_apply_subplan_runs_total counter");
+    for (path, outcome, value) in [
+        ("concurrent", "run", runs[0]),
+        ("concurrent", "reused", runs[1]),
+        ("serial", "run", runs[2]),
+        ("serial", "reused", runs[3]),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_apply_subplan_runs_total{{path=\"{path}\",outcome=\"{outcome}\"}} {value}"
+        );
     }
 }
 

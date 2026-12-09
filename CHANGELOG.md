@@ -15,6 +15,42 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.8.0] - Unreleased
+
+### Changed
+
+- **Correlated subqueries and `OPTIONAL MATCH` do repeated work once (Q1).**
+  - The hash join that answers a whole-pattern `OPTIONAL MATCH` evaluates
+    the leading `WHERE` predicates that read only the pattern's own
+    variables (and parameters) once per matched row on its build side,
+    instead of once per (input row x matched row) pair. Two chained
+    `OPTIONAL MATCH` over the same 700 neighbours with a filtered second
+    one (`... OPTIONAL MATCH (l)-[:T]->(b) WHERE b.num <= 2`) no longer
+    evaluates the filter 490,000 times. A predicate that errors on a
+    matched row still raises the error of the row-by-row path.
+  - Correlated `CALL (x) { ... }` subqueries, `COUNT { }`, `COLLECT { }`,
+    pattern comprehensions moved out of expressions and whole-pattern
+    `OPTIONAL MATCH` subplans that run concurrently
+    (`NAMIDB_APPLY_CONCURRENCY` > 1, the default) now run once per distinct
+    value of the variables they import and reuse that answer for the other
+    rows, as the one-at-a-time loop already did through the statement memo
+    (`NAMIDB_SUBQUERY_MEMO=0` turns the reuse off). Rows are returned in
+    the same order, and a row past a `LIMIT` never raises an error.
+  - A whole-pattern `OPTIONAL MATCH` imports only the outer variables its
+    pattern and `WHERE` name, so rows that differ only in a variable the
+    pattern never reads share one answer.
+  - The hash join and the id-only chain walk of `OPTIONAL MATCH` also run
+    under a `LIMIT` (they stop at the limit, like the row-by-row path).
+
+### Added
+
+- Metrics for the correlated-subquery routes (they were not exported):
+  `namidb_apply_join_total{event="rows"|"build_evaluations"|"probe_evaluations"}`,
+  `namidb_subquery_memo_total{event="hits"|"stores"|"end_sets"|"end_skips"|"batched_rows"}`,
+  `namidb_id_chain_total{event="walked"|"reused"|"semi_rows"|"optional_rows"|"tail_rows"|"declined"}`
+  and `namidb_apply_subplan_runs_total{path="concurrent"|"serial",outcome="run"|"reused"}`.
+  See `docs/architecture/correlated-subqueries.md`.
+
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take
