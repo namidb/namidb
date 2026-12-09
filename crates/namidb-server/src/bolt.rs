@@ -17,8 +17,8 @@ use namidb_bolt::{
     Value, DEFAULT_MESSAGE_MEMORY_BUDGET_BYTES, MESSAGE_MEMORY_BYTES_PER_WIRE_BYTE,
 };
 use namidb_query::{
-    execute_with_limits, execute_write_staged_reporting, parse as cypher_parse, plan as build_plan,
-    ExecError, LowerError, Params, ParseError, Row, WriteOutcome,
+    execute_with_limits, execute_write_staged_reporting, ExecError, LowerError, Params, ParseError,
+    Row, WriteOutcome,
 };
 use namidb_storage::{PinnedSnapshot, WriterSession};
 use tokio::net::TcpListener;
@@ -923,7 +923,7 @@ impl ServerBackend {
             return disconnected_observation(started, None);
         }
 
-        let parsed = match cypher_parse(cypher) {
+        let parsed = match self.state.statement_cache.parse(cypher) {
             Ok(p) => p,
             Err(errs) => {
                 let first = &errs[0];
@@ -1052,7 +1052,12 @@ impl ServerBackend {
         // Plan against the latest published snapshot — no writer lock.
         let owned = self.state.snapshot.load();
         let catalog = self.state.catalog_for(&owned.manifest().manifest);
-        let plan = match build_plan(&parsed, &catalog).map_err(map_lower_err) {
+        let plan = match self
+            .state
+            .statement_cache
+            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
+            .map_err(map_lower_err)
+        {
             Ok(p) => p,
             Err(e) => {
                 return RunObservation {
@@ -1163,7 +1168,7 @@ impl ServerBackend {
                     Arc::clone(&flag),
                     crate::concurrent_write::prepare(
                         writer,
-                        plan.clone(),
+                        (*plan).clone(),
                         params,
                         timeouts.write_deadline(),
                         &self.state.snapshot,
@@ -1485,11 +1490,13 @@ impl ServerBackend {
             // timeout counts from the RUN's arrival.
             let request = crate::RequestAdmission::current_or_now(self.admission_window());
             let admission = tokio::select! {
-                admission = crate::acquire_read_admission_with_memory(
+                admission = crate::acquire_read_admission_for_statement(
                     &plan,
+                    Some(crate::short_reads::statement_key(cypher)),
                     self.state.query_gate.as_ref(),
                     Some(&self.state.memory),
                     request.deadline,
+                    Some(&catalog),
                 ) => admission,
                 _ = cancellation.cancelled() => {
                     return disconnected_observation(started, Some(QueryKind::Read));
@@ -1516,6 +1523,37 @@ impl ServerBackend {
                     };
                 }
             });
+            // 3.7 o-replica: a replica read that waited for its slot moves to
+            // the snapshot published now (`replica_answer::newer_snapshot`).
+            let (owned, plan) = match crate::replica_answer::newer_snapshot(
+                self.state.replica.as_ref(),
+                &self.state.snapshot,
+                owned.manifest().manifest.version,
+            ) {
+                Some(newer) => {
+                    let manifest = &newer.snapshot().manifest().manifest;
+                    let catalog = self.state.catalog_for(manifest);
+                    match self.state.statement_cache.plan(
+                        cypher,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                    ) {
+                        // A re-planned read is authorized again (see the
+                        // HTTP `run_cypher`).
+                        Ok(replanned)
+                            if !replanned.contains_write()
+                                && self.authz_denied(&replanned).await.is_none() =>
+                        {
+                            // The planned snapshot is let go at once.
+                            drop(owned);
+                            (newer.commit(), replanned)
+                        }
+                        _ => (owned, plan),
+                    }
+                }
+                None => (owned, plan),
+            };
             // Working-memory budget (#203). The finished rows are handed to
             // the session and streamed record by record on PULL; the budget
             // goes with them, so its shared-pool reservation keeps counting
@@ -1619,6 +1657,7 @@ impl ServerBackend {
                 }
                 let read = itx::OuterRead {
                     owned,
+                    catalog: Some(Arc::clone(&catalog)),
                     gate: self.state.query_gate.as_ref(),
                     memory: &self.state.memory,
                     query_timeout: timeouts.query,
@@ -1727,7 +1766,7 @@ impl ServerBackend {
             return disconnected_observation(started, None);
         }
 
-        let parsed = match cypher_parse(cypher) {
+        let parsed = match self.state.statement_cache.parse(cypher) {
             Ok(p) => p,
             Err(errs) => {
                 let first = &errs[0];
@@ -1816,7 +1855,12 @@ impl ServerBackend {
         }
         let owned = self.state.snapshot.load();
         let catalog = self.state.catalog_for(&owned.manifest().manifest);
-        let plan = match build_plan(&parsed, &catalog).map_err(map_lower_err) {
+        let plan = match self
+            .state
+            .statement_cache
+            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
+            .map_err(map_lower_err)
+        {
             Ok(p) => p,
             Err(e) => {
                 return RunObservation {
@@ -2022,11 +2066,14 @@ impl ServerBackend {
                 };
             }
             let admission = tokio::select! {
-                admission = crate::acquire_read_admission_until(
+                admission = crate::acquire_read_admission_for_statement(
                     &plan,
+                    None,
                     self.state.query_gate.as_ref(),
+                    None,
                     tokio::time::Instant::now() + self.admission_window(),
-                ) => admission,
+                    Some(&catalog),
+                ) => admission.map_err(crate::AdmissionRefused::knob),
                 _ = cancellation.cancelled() => {
                     return disconnected_observation(started, Some(QueryKind::Read));
                 }
@@ -2174,23 +2221,27 @@ impl ServerBackend {
         );
         // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
         let ticket = std::sync::OnceLock::new();
+        let repin = crate::replica_answer::RepinSlot::default();
         let mut obs = namidb_storage::cancel::with_cancel_flag(
             registered.cancel_flag(),
             // 3.6 c-int2: boxed, so the RUN future (and every caller's
             // frame that moves it) stays a pointer, not the whole statement
             // state: the merged 3.6 statement path overflowed a 2 MiB stack.
-            request.scope(Box::pin(self.run_query(
+            // 3.7 o-replica: with the slot a replica read records the
+            // snapshot it moves to once it has its read slot.
+            request.scope(repin.scope(Box::pin(self.run_query(
                 cypher,
                 params,
                 &cancellation,
                 timeouts,
                 &ticket,
-            ))),
+            )))),
         )
         .await;
         drop(registered);
         if let (Some(link), Some(ticket)) = (&self.state.replica, ticket.get()) {
-            obs.result = crate::replica_answer::answer_bolt(obs.result, link, ticket);
+            let ticket = repin.ticket(ticket);
+            obs.result = crate::replica_answer::answer_bolt(obs.result, link, &ticket);
         }
         self.state.metrics.observe_query(
             Protocol::Bolt,
@@ -4301,6 +4352,97 @@ mod tests {
         let started = Instant::now();
         assert!(backend.admit_request_decode(64).await.is_err());
         assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+
+    /// Bolt auto-commit writes against a small memory limit: while the
+    /// process sits at the reclaim threshold, below the ceiling, or so close
+    /// to it that a fork's reservation in the ledger would cross it, every
+    /// statement is admitted and runs queued on the writer instead of
+    /// starting a concurrent-write fork whose lookups are not charged as they
+    /// grow; with headroom back they fork again. 64 sessions writing at once
+    /// all complete either way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bolt_writes_under_memory_pressure_queue_on_the_writer() {
+        use std::sync::atomic::AtomicUsize;
+        static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+        const MAX: usize = 1 << 30;
+        let memory_fallbacks = || {
+            crate::concurrent_write::metrics()
+                .fallbacks
+                .iter()
+                .find(|(reason, _)| *reason == "memory")
+                .map_or(0, |(_, count)| *count)
+        };
+        let (store, paths) = namidb_storage::parse_uri("memory://bolt-write-pressure").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let governor = Arc::new(
+            crate::memory::MemoryGovernor::new(MAX)
+                .with_resident_sampler(|| Some(RESIDENT.load(Ordering::Relaxed))),
+        );
+        let state = AppState::new(writer, None, "bolt-write-pressure".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let backend = |_| {
+            Arc::new(ServerBackend::new(
+                state.clone(),
+                Arc::new(std::sync::Mutex::new(None)),
+            ))
+        };
+        let write_all = |base: i64| {
+            let sessions: Vec<_> = (0..64).map(backend).collect();
+            async move {
+                let runs = sessions.into_iter().enumerate().map(|(i, session)| {
+                    tokio::spawn(async move {
+                        let mut params = Params::new();
+                        params.insert(
+                            "id".into(),
+                            namidb_query::RuntimeValue::Integer(base + i as i64),
+                        );
+                        session
+                            .run("CREATE (:P {id: $id})", params)
+                            .await
+                            .map(|_| ())
+                    })
+                });
+                for run in futures::future::join_all(runs).await {
+                    run.unwrap().expect("admitted and written");
+                }
+            }
+        };
+
+        // 95% of the ceiling: past the reclaim threshold (90%), still
+        // admitted at statement start.
+        RESIDENT.store(MAX / 100 * 95, Ordering::Relaxed);
+        let before = memory_fallbacks();
+        write_all(0).await;
+        assert!(
+            memory_fallbacks() - before >= 64,
+            "every write ran on the writer: {} of 64",
+            memory_fallbacks() - before
+        );
+        assert_eq!(governor.rejected_queries(), 0);
+
+        // Just below the threshold: the working set a fork reserves in the
+        // ledger (at least 1 MiB) would cross it.
+        RESIDENT.store(MAX / 10 * 9 - 64, Ordering::Relaxed);
+        let before = memory_fallbacks();
+        write_all(500).await;
+        assert!(
+            memory_fallbacks() - before >= 64,
+            "the ledger's reservation kept every write on the writer: {} of 64",
+            memory_fallbacks() - before
+        );
+
+        // Headroom back: the statements fork again.
+        RESIDENT.store(MAX / 2, Ordering::Relaxed);
+        let before = memory_fallbacks();
+        let attempts = crate::concurrent_write::metrics().attempts;
+        write_all(1_000).await;
+        assert!(crate::concurrent_write::metrics().attempts > attempts);
+        assert_eq!(memory_fallbacks(), before, "no write was held back");
+
+        assert_eq!(bolt_count(&backend(0), "P").await, 192);
     }
 
     /// BEGIN with access mode `r` (every driver `execute_read`) runs on a

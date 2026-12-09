@@ -50,6 +50,10 @@ const MAX_EXPRESSION_DEPTH: usize = 128;
 /// long list of small expressions (`[-1.5, -2.5, ...]`) is not affected.
 const MAX_EXPRESSION_TREE_DEPTH: usize = 2_048;
 
+/// Binding power above every binary operator: parsing at it reads one
+/// operand (a unary `-`/`+` operand), recursion-guarded like any other.
+const UNARY_OPERAND_BP: u8 = 17;
+
 /// Optional Vamana build overrides from `CREATE VECTOR INDEX … WITH {…}`:
 /// `(r, l_build, alpha)`, each `None` when the key was omitted.
 type VectorBuildOverrides = (
@@ -72,6 +76,9 @@ struct Parser<'src> {
     /// Outcome and end position of every node-like `(` parsed so far, keyed
     /// by `(token position, depth)`; see [`Self::parse_node_like_paren`].
     node_paren_memo: NodeParenMemo,
+    /// Numbers the hidden variables comparison chains bind (see
+    /// [`build_comparison_chain`]).
+    chain_counter: usize,
 }
 
 /// Outcome, end position and tree depth (see [`Parser::frame_depths`]) of a
@@ -90,6 +97,7 @@ impl<'src> Parser<'src> {
             depth: 0,
             frame_depths: Vec::new(),
             node_paren_memo: NodeParenMemo::new(),
+            chain_counter: 0,
         }
     }
 
@@ -2565,33 +2573,43 @@ impl<'src> Parser<'src> {
 
     /// Parse one Pratt level; also returns how many binary operators this
     /// level chained, each of which deepens the tree by one.
+    ///
+    /// Binding powers follow the openCypher grammar, loosest first: `OR`,
+    /// `XOR`, `AND`, (`NOT`), the comparisons `= <> < > <= >=`, the
+    /// string / list / null predicates (`IN`, `IS [NOT] NULL`, `STARTS WITH`,
+    /// `ENDS WITH`, `CONTAINS`, `=~`), `+ -`, `* / %`, `^` (left
+    /// associative), then unary `+ -`. Consecutive comparisons form a chain:
+    /// `a < b <= c` means `a < b AND b <= c` (see [`build_comparison_chain`]).
     fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Result<(Expression, usize), ParseError> {
         let mut lhs = self.parse_unary()?;
         let mut operators = 0usize;
+        // Operands and operators of a comparison chain being read at this
+        // level; folded into `lhs` before any other operator applies.
+        let mut chain: Option<(Vec<Expression>, Vec<BinaryOp>)> = None;
 
         loop {
             let op_info = match self.peek() {
                 Some(Token::Or) => Some((1, 2, BinOpKind::Bin(BinaryOp::Or))),
                 Some(Token::Xor) => Some((3, 4, BinOpKind::Bin(BinaryOp::Xor))),
                 Some(Token::And) => Some((5, 6, BinOpKind::Bin(BinaryOp::And))),
-                Some(Token::Eq) => Some((7, 8, BinOpKind::Bin(BinaryOp::Eq))),
-                Some(Token::Ne) => Some((7, 8, BinOpKind::Bin(BinaryOp::Ne))),
-                Some(Token::Lt) => Some((7, 8, BinOpKind::Bin(BinaryOp::Lt))),
-                Some(Token::Gt) => Some((7, 8, BinOpKind::Bin(BinaryOp::Gt))),
-                Some(Token::Le) => Some((7, 8, BinOpKind::Bin(BinaryOp::Le))),
-                Some(Token::Ge) => Some((7, 8, BinOpKind::Bin(BinaryOp::Ge))),
-                Some(Token::RegexMatch) => Some((7, 8, BinOpKind::Bin(BinaryOp::RegexMatch))),
-                Some(Token::In) => Some((7, 8, BinOpKind::In)),
-                Some(Token::Is) => Some((7, 8, BinOpKind::IsNull)),
-                Some(Token::StartsKw) => Some((7, 8, BinOpKind::StringOp(StringOp::StartsWith))),
-                Some(Token::EndsKw) => Some((7, 8, BinOpKind::StringOp(StringOp::EndsWith))),
-                Some(Token::Contains) => Some((7, 8, BinOpKind::StringOp(StringOp::Contains))),
-                Some(Token::Plus) => Some((9, 10, BinOpKind::Bin(BinaryOp::Add))),
-                Some(Token::Minus) => Some((9, 10, BinOpKind::Bin(BinaryOp::Sub))),
-                Some(Token::Star) => Some((11, 12, BinOpKind::Bin(BinaryOp::Mul))),
-                Some(Token::Slash) => Some((11, 12, BinOpKind::Bin(BinaryOp::Div))),
-                Some(Token::Percent) => Some((11, 12, BinOpKind::Bin(BinaryOp::Mod))),
-                Some(Token::Caret) => Some((14, 13, BinOpKind::Bin(BinaryOp::Pow))),
+                Some(Token::Eq) => Some((7, 8, BinOpKind::Cmp(BinaryOp::Eq))),
+                Some(Token::Ne) => Some((7, 8, BinOpKind::Cmp(BinaryOp::Ne))),
+                Some(Token::Lt) => Some((7, 8, BinOpKind::Cmp(BinaryOp::Lt))),
+                Some(Token::Gt) => Some((7, 8, BinOpKind::Cmp(BinaryOp::Gt))),
+                Some(Token::Le) => Some((7, 8, BinOpKind::Cmp(BinaryOp::Le))),
+                Some(Token::Ge) => Some((7, 8, BinOpKind::Cmp(BinaryOp::Ge))),
+                Some(Token::RegexMatch) => Some((9, 10, BinOpKind::Bin(BinaryOp::RegexMatch))),
+                Some(Token::In) => Some((9, 10, BinOpKind::In)),
+                Some(Token::Is) => Some((9, 10, BinOpKind::IsNull)),
+                Some(Token::StartsKw) => Some((9, 10, BinOpKind::StringOp(StringOp::StartsWith))),
+                Some(Token::EndsKw) => Some((9, 10, BinOpKind::StringOp(StringOp::EndsWith))),
+                Some(Token::Contains) => Some((9, 10, BinOpKind::StringOp(StringOp::Contains))),
+                Some(Token::Plus) => Some((11, 12, BinOpKind::Bin(BinaryOp::Add))),
+                Some(Token::Minus) => Some((11, 12, BinOpKind::Bin(BinaryOp::Sub))),
+                Some(Token::Star) => Some((13, 14, BinOpKind::Bin(BinaryOp::Mul))),
+                Some(Token::Slash) => Some((13, 14, BinOpKind::Bin(BinaryOp::Div))),
+                Some(Token::Percent) => Some((13, 14, BinOpKind::Bin(BinaryOp::Mod))),
+                Some(Token::Caret) => Some((15, 16, BinOpKind::Bin(BinaryOp::Pow))),
                 _ => None,
             };
 
@@ -2609,8 +2627,30 @@ impl<'src> Parser<'src> {
                 return Err(self.tree_depth_error(self.peek_span()));
             }
 
+            if let BinOpKind::Cmp(op) = kind {
+                self.bump();
+                // The right operand stops before the next comparison, which
+                // extends this chain instead of comparing its boolean.
+                let rhs = self.parse_expr_bp(rbp)?;
+                match chain.as_mut() {
+                    Some((operands, ops)) => {
+                        operands.push(rhs);
+                        ops.push(op);
+                    }
+                    None => {
+                        let first = std::mem::replace(&mut lhs, placeholder_expr());
+                        chain = Some((vec![first, rhs], vec![op]));
+                    }
+                }
+                continue;
+            }
+            if let Some((operands, ops)) = chain.take() {
+                lhs = build_comparison_chain(operands, ops, &mut self.chain_counter);
+            }
+
             // Consume the operator token (special cases handle their own tokens).
             match kind {
+                BinOpKind::Cmp(_) => unreachable!("comparisons are handled above"),
                 BinOpKind::Bin(op) => {
                     self.bump();
                     let rhs = self.parse_expr_bp(rbp)?;
@@ -2668,6 +2708,9 @@ impl<'src> Parser<'src> {
                 }
             }
         }
+        if let Some((operands, ops)) = chain.take() {
+            lhs = build_comparison_chain(operands, ops, &mut self.chain_counter);
+        }
         Ok((lhs, operators))
     }
 
@@ -2697,7 +2740,18 @@ impl<'src> Parser<'src> {
             Some(Token::Minus) => {
                 let start = self.peek_span().start;
                 self.bump();
-                let inner = self.parse_expr_bp(13)?;
+                if let Some(Token::Integer(i64::MIN)) = self.peek() {
+                    // `-9223372036854775808`: the smallest integer literal.
+                    let t = self.bump().expect("peeked");
+                    return Ok(Expression {
+                        kind: ExpressionKind::Literal(Literal::Integer(i64::MIN)),
+                        span: SourceSpan::new(start, t.span.end),
+                    });
+                }
+                // Unary minus binds tighter than every binary operator,
+                // `^` included: `-2^2` is `(-2)^2` (openCypher). The binding
+                // power above all of them parses just the operand.
+                let inner = self.parse_expr_bp(UNARY_OPERAND_BP)?;
                 let end = inner.span.end;
                 Ok(Expression {
                     kind: ExpressionKind::Unary {
@@ -2706,6 +2760,14 @@ impl<'src> Parser<'src> {
                     },
                     span: SourceSpan::new(start, end),
                 })
+            }
+            Some(Token::Plus) => {
+                // Unary plus: the operand itself.
+                let start = self.peek_span().start;
+                self.bump();
+                let mut inner = self.parse_expr_bp(UNARY_OPERAND_BP)?;
+                inner.span = SourceSpan::new(start, inner.span.end);
+                Ok(inner)
             }
             _ => self.parse_postfix(),
         }
@@ -2850,6 +2912,11 @@ impl<'src> Parser<'src> {
                     ))
                 }
             }
+            Some(Token::Integer(i64::MIN)) => Err(ParseError::new(
+                ErrorCode::InvalidNumber,
+                "`9223372036854775808` overflows i64 or is not an integer",
+                self.peek_span(),
+            )),
             Some(Token::Integer(n)) => {
                 let t = self.bump().unwrap();
                 Ok(Expression {
@@ -3102,6 +3169,23 @@ impl<'src> Parser<'src> {
             }
             let rparen = self.expect_in(&Token::RParen, "function call arguments")?;
             let span = SourceSpan::new(span_start, rparen.span.end);
+            // `normalize(s, NFD)`: the normal form is a keyword, not a
+            // variable.
+            if qname.segments.len() == 1
+                && qname.segments[0].name.eq_ignore_ascii_case("normalize")
+                && args.len() == 2
+            {
+                if let ExpressionKind::Variable(form) = &args[1].kind {
+                    if ["NFC", "NFD", "NFKC", "NFKD"]
+                        .iter()
+                        .any(|f| form.name.eq_ignore_ascii_case(f))
+                    {
+                        args[1].kind = ExpressionKind::Literal(Literal::String(
+                            form.name.to_ascii_uppercase(),
+                        ));
+                    }
+                }
+            }
             return Ok(Expression {
                 kind: ExpressionKind::FunctionCall {
                     name: qname,
@@ -3462,9 +3546,135 @@ fn is_map_projection_call(expr: &Expression) -> bool {
 
 enum BinOpKind {
     Bin(BinaryOp),
+    /// A comparison (`= <> < > <= >=`): consecutive ones chain.
+    Cmp(BinaryOp),
     In,
     IsNull,
     StringOp(StringOp),
+}
+
+/// Stand-in moved into `lhs` while its value sits in a comparison chain.
+fn placeholder_expr() -> Expression {
+    Expression {
+        kind: ExpressionKind::Literal(Literal::Null),
+        span: SourceSpan::point(0),
+    }
+}
+
+fn binary_expr(op: BinaryOp, left: Expression, right: Expression) -> Expression {
+    let span = left.span.merge(right.span);
+    Expression {
+        kind: ExpressionKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        span,
+    }
+}
+
+/// Prefix of the hidden variable a comparison chain binds its volatile or
+/// costly middle operand to. The leading space keeps it out of reach of user
+/// identifiers.
+pub(crate) const CHAIN_VARIABLE_PREFIX: &str = " cmp";
+
+/// Fold a comparison chain `o0 op0 o1 op1 o2 …` into openCypher semantics:
+/// `o0 op0 o1 AND o1 op1 o2 AND …`, every operand evaluated once.
+///
+/// A middle operand appears in two comparisons. When it is a plain value
+/// (literal, parameter, variable, property, arithmetic or a deterministic
+/// function of those, or an aggregate) it is simply repeated: evaluating it
+/// twice gives the same value, and the planner keeps seeing ordinary range
+/// conjuncts such as `$lo <= n.v AND n.v < $hi`, which index seeks use.
+/// A middle operand whose value may differ between evaluations (`rand()`)
+/// or that is costly (a subquery or pattern expression) is bound once
+/// instead: `any(v IN [o1] WHERE o0 op0 v AND v op1 o2)`, which over a
+/// one-element list is exactly the predicate's three-valued result.
+fn build_comparison_chain(
+    mut operands: Vec<Expression>,
+    ops: Vec<BinaryOp>,
+    counter: &mut usize,
+) -> Expression {
+    debug_assert_eq!(operands.len(), ops.len() + 1);
+    if ops.len() == 1 {
+        let right = operands.pop().expect("two operands");
+        let left = operands.pop().expect("two operands");
+        return binary_expr(ops[0], left, right);
+    }
+    let span = operands[0].span.merge(operands[operands.len() - 1].span);
+    let bind_at = (1..operands.len() - 1).find(|&i| chain_operand_needs_binding(&operands[i]));
+    let Some(k) = bind_at else {
+        let mut acc: Option<Expression> = None;
+        for (i, op) in ops.iter().enumerate() {
+            let term = binary_expr(*op, operands[i].clone(), operands[i + 1].clone());
+            acc = Some(match acc {
+                None => term,
+                Some(prev) => binary_expr(BinaryOp::And, prev, term),
+            });
+        }
+        let mut out = acc.expect("at least one comparison");
+        out.span = span;
+        return out;
+    };
+    let name = format!("{CHAIN_VARIABLE_PREFIX}{}", *counter);
+    *counter += 1;
+    let bound = operands[k].clone();
+    let var = Expression {
+        kind: ExpressionKind::Variable(Identifier::new(name.clone(), bound.span)),
+        span: bound.span,
+    };
+    // Left part `o0 … o(k-1) op v`, right part `v op … on`.
+    let mut left_operands: Vec<Expression> = operands[..k].to_vec();
+    left_operands.push(var.clone());
+    let left = build_comparison_chain(left_operands, ops[..k].to_vec(), counter);
+    let mut right_operands = vec![var];
+    right_operands.extend(operands[k + 1..].iter().cloned());
+    let right = build_comparison_chain(right_operands, ops[k..].to_vec(), counter);
+    Expression {
+        kind: ExpressionKind::Quantifier(Box::new(Quantifier {
+            kind: QuantifierKind::Any,
+            variable: Identifier::new(name, bound.span),
+            list: Expression {
+                kind: ExpressionKind::List(vec![bound.clone()]),
+                span: bound.span,
+            },
+            predicate: binary_expr(BinaryOp::And, left, right),
+            span,
+        })),
+        span,
+    }
+}
+
+/// `true` when a chain's middle operand must be evaluated once and bound
+/// rather than repeated (see [`build_comparison_chain`]): it calls a
+/// function whose result varies between calls, or holds a subquery or
+/// pattern expression, and holds no aggregate (an aggregate is computed
+/// once per group however often it is named, and cannot move inside a
+/// quantifier).
+fn chain_operand_needs_binding(expr: &Expression) -> bool {
+    let mut volatile = false;
+    let mut aggregate = false;
+    visit_expression_tree(expr, &mut |e| match &e.kind {
+        ExpressionKind::FunctionCall { name, args, .. } => {
+            let n = name.joined().to_ascii_lowercase();
+            match n.as_str() {
+                "rand" | "randomuuid" => volatile = true,
+                "date" | "datetime" | "localdatetime" | "time" | "localtime" if args.is_empty() => {
+                    volatile = true
+                }
+                "count" | "sum" | "avg" | "min" | "max" | "collect" | "stdev" | "stdevp"
+                | "percentilecont" | "percentiledisc" => aggregate = true,
+                _ if n.ends_with(".realtime") => volatile = true,
+                _ => {}
+            }
+        }
+        ExpressionKind::Exists(_)
+        | ExpressionKind::ExistsSubquery(_)
+        | ExpressionKind::Subquery(_)
+        | ExpressionKind::PatternComprehension(_) => volatile = true,
+        _ => {}
+    });
+    volatile && !aggregate
 }
 
 /// Variant-only equality (ignores embedded data like `Token::Ident("a") == Token::Ident("b")`).

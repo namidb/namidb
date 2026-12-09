@@ -244,6 +244,43 @@ struct Cli {
     #[arg(long, env = "NAMIDB_SWEEP_PIN_RECHECK_EVERY", default_value_t = 1000)]
     sweep_pin_recheck_every: usize,
 
+    /// Thin restore points: inside the restore point window, delete the
+    /// optional range accelerators (`.nloc2`, `.nloc`, `.npp`, `.epidx`, and
+    /// a paged `.pidx` whose `.bin` sits beside it) of SSTs no live reader,
+    /// lease or index build uses. Each is first marked under
+    /// `<namespace>/gc/marks/` and deleted by a later sweep once the mark is
+    /// `--sweep-thin-grace` old and it is still eligible. Restores and clones
+    /// of those points stay exact and read them from the SST bodies (slower
+    /// until a compaction rewrites them). Off by default.
+    #[arg(
+        long,
+        env = "NAMIDB_SWEEP_THIN_ACCELERATORS",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    sweep_thin_accelerators: bool,
+
+    /// How long a thinning mark waits before its accelerators are deleted
+    /// (floored at 15 minutes).
+    #[arg(
+        long,
+        env = "NAMIDB_SWEEP_THIN_GRACE",
+        default_value = "1h",
+        value_parser = humantime::parse_duration,
+    )]
+    sweep_thin_grace: Duration,
+
+    /// Most accelerators one sweep pass deletes by thinning; the rest wait
+    /// for the next pass.
+    #[arg(
+        long,
+        env = "NAMIDB_SWEEP_MAX_THIN_DELETES",
+        default_value_t = 50_000,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    sweep_max_thin_deletes: u64,
+
     /// How long every committed version of the namespace stays restorable
     /// for a point-in-time backup (`as_of` on `POST /v0/admin/backup`, listed
     /// by `GET /v0/admin/restore-points`), e.g. `24h` or `7d`. The sweep keeps
@@ -565,6 +602,60 @@ fn mimalloc_reclaim() {
     unsafe { libmimalloc_sys::mi_collect(true) }
 }
 
+/// mimalloc's `purge_delay` option (index 15 in mimalloc 2 and 3; the sys
+/// crate names no constant for it).
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+/// How long freed memory stays committed before mimalloc returns it to the
+/// operating system, unless `MIMALLOC_PURGE_DELAY` says otherwise.
+///
+/// mimalloc's own default is one second. A read that runs for longer than
+/// that (a multi-hop aggregate over a few million relationships) frees its
+/// intermediate buffers early, sees them purged, and touches fresh pages
+/// again a moment later: each such page is a kernel page fault plus a
+/// zeroed page. In profiles of second-long reads that was 7 to 10 percent
+/// of the read's time. Ten seconds keeps a statement's working memory
+/// committed between its own phases and between back-to-back statements;
+/// the memory governor's reclaim (`NAMIDB_MEMORY_MAX_BYTES`) still purges
+/// at once when the process nears its ceiling.
+const DEFAULT_PURGE_DELAY_MS: std::os::raw::c_long = 10_000;
+
+/// The purge delay in effect outside prompt-return mode (what
+/// [`tune_allocator`] or `MIMALLOC_PURGE_DELAY` set).
+static NORMAL_PURGE_DELAY_MS: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(DEFAULT_PURGE_DELAY_MS as isize);
+
+/// 3.7 memory governor hook (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`): near the
+/// ceiling, purge freed memory at once; otherwise back to the normal delay.
+fn mimalloc_pressure(prompt: bool) {
+    let delay = if prompt {
+        0
+    } else {
+        NORMAL_PURGE_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) as std::os::raw::c_long
+    };
+    // SAFETY: `mi_option_set` only stores the option's value; mimalloc reads
+    // it at its next purge decision.
+    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, delay) }
+}
+
+/// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
+/// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
+/// allocator's own default).
+fn tune_allocator() {
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+        // SAFETY: `mi_option_get` only reads the option (mimalloc parses the
+        // environment variable on first read).
+        let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: `mi_option_set` only stores the option's value; it is read on
+    // the next purge decision.
+    unsafe {
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, DEFAULT_PURGE_DELAY_MS);
+    }
+}
+
 /// Raise the soft open-file limit to the hard limit, as the hard limit
 /// allows without privileges. Container runtimes commonly start processes
 /// with a soft limit of 1024, which the on-disk range cache alone (one open
@@ -607,7 +698,9 @@ fn raise_open_file_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
+    tune_allocator();
     namidb_server::memory::set_allocator_reclaim(mimalloc_reclaim);
+    namidb_server::memory::set_allocator_pressure_hook(mimalloc_pressure);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -618,12 +711,28 @@ fn main() -> anyhow::Result<()> {
     // ends the process, and this records why (see `NAMIDB_PANIC_LOG`).
     namidb_server::panic_log::install_from_env();
     raise_open_file_limit();
+    // 3.7: each cached plan is analysed once, not per execution
+    // (`NAMIDB_ROUTING_CACHE=0` analyses every execution).
+    namidb_query::exec::routing_cache::enable_from_env();
 
     let cli = Cli::parse();
     namidb_server::configure_sweep_guards(namidb_server::SweepGuards {
         max_clock_skew: cli.sweep_max_clock_skew,
         every_ticks: cli.sweep_every_ticks,
         pin_recheck_every: cli.sweep_pin_recheck_every,
+        thin: cli.sweep_thin_accelerators.then(|| {
+            if cli.sweep_thin_grace < namidb_storage::MIN_THIN_GRACE {
+                tracing::warn!(
+                    requested_secs = cli.sweep_thin_grace.as_secs(),
+                    floor_secs = namidb_storage::MIN_THIN_GRACE.as_secs(),
+                    "--sweep-thin-grace below its floor; using the floor"
+                );
+            }
+            namidb_storage::ThinOptions {
+                grace: cli.sweep_thin_grace.max(namidb_storage::MIN_THIN_GRACE),
+                max_deletes: usize::try_from(cli.sweep_max_thin_deletes).unwrap_or(usize::MAX),
+            }
+        }),
     });
     // 3.6 c-replica
     {
@@ -699,6 +808,8 @@ fn main() -> anyhow::Result<()> {
 
     let memory_max_bytes = namidb_server::memory::resolve_memory_max_bytes(&cli.memory_max_bytes)
         .map_err(anyhow::Error::msg)?;
+    // 3.7: an unset NAMIDB_CACHE_MAX_BYTES is derived from the ceiling.
+    namidb_storage::set_memory_ceiling_bytes(memory_max_bytes);
     let query_memory_max_bytes = namidb_server::memory::resolve_query_memory_max_bytes(
         &cli.query_memory_max_bytes,
         memory_max_bytes,
@@ -722,12 +833,33 @@ fn main() -> anyhow::Result<()> {
         // holding the pool's queue lock; keep idle threads around longer.
         .thread_keep_alive(std::time::Duration::from_secs(60))
         .build()?;
-    rt.block_on(namidb_server::run_with_memory_limits(
+    let served = rt.block_on(namidb_server::run_with_memory_limits(
         config,
         memory_max_bytes,
         query_memory_max_bytes,
-    ))
+    ));
+    // The drains have run by now. Dropping the runtime instead waits without
+    // bound for its threads, and one can never finish: a read still running
+    // when shutdown starts asks the object-range cache for a miss, the cache
+    // spawns the fetch while it holds that shard's lock, the closed runtime
+    // drops the new task on the spot, and the drop takes the same lock. The
+    // process then left only when the supervisor's grace ran out and SIGKILL
+    // came. Bound the wait; work still running is abandoned exactly as a
+    // crash would leave it, which recovery already handles.
+    let stopping = std::time::Instant::now();
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    if stopping.elapsed() >= RUNTIME_SHUTDOWN_GRACE {
+        tracing::warn!(
+            grace_secs = RUNTIME_SHUTDOWN_GRACE.as_secs(),
+            "runtime tasks still running after the shutdown grace; exiting without them"
+        );
+    }
+    served
 }
+
+/// How long `main` waits, after the server's own drains, for the runtime's
+/// remaining tasks and blocking threads before it exits anyway.
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests {
@@ -738,6 +870,34 @@ mod tests {
     /// Both tests parse the environment, so they serialize on one lock —
     /// clap reads the NAMIDB_* vars on every try_parse_from.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Option 15 is mimalloc's purge delay (its own default is one second),
+    /// and the server raises it unless `MIMALLOC_PURGE_DELAY` is set.
+    #[test]
+    fn the_allocator_keeps_freed_memory_committed_longer() {
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            return;
+        }
+        // SAFETY: reading an option has no preconditions.
+        let before = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert!(
+            before == 1000 || before == DEFAULT_PURGE_DELAY_MS,
+            "option 15 is not the purge delay: {before}"
+        );
+        tune_allocator();
+        // SAFETY: as above.
+        let after = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
+        // 3.7: near the ceiling the delay is zero, then back to normal.
+        mimalloc_pressure(true);
+        // SAFETY: as above.
+        let prompt = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(prompt, 0);
+        mimalloc_pressure(false);
+        // SAFETY: as above.
+        let normal = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(normal, DEFAULT_PURGE_DELAY_MS);
+    }
 
     /// The three boolean flags accept `1/0/yes/no/on/off` on the CLI and —
     /// the field-report case — through their env vars, while garbage stays

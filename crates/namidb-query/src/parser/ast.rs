@@ -1156,3 +1156,86 @@ impl QualifiedName {
             .join(".")
     }
 }
+
+/// Pre-order walk over `expr` and the sub-expressions written inside it
+/// (not into the bodies of nested subqueries or patterns).
+pub fn visit_expression_tree(expr: &Expression, f: &mut dyn FnMut(&Expression)) {
+    use ExpressionKind as K;
+    f(expr);
+    match &expr.kind {
+        K::Property(p) => visit_expression_tree(&p.target, f),
+        K::Index { target, index } => {
+            visit_expression_tree(target, f);
+            visit_expression_tree(index, f);
+        }
+        K::Range { target, from, to } => {
+            visit_expression_tree(target, f);
+            for e in [from, to].into_iter().flatten() {
+                visit_expression_tree(e, f);
+            }
+        }
+        K::Unary { expr, .. } | K::IsNull { expr, .. } => visit_expression_tree(expr, f),
+        K::Binary { left, right, .. } => {
+            visit_expression_tree(left, f);
+            visit_expression_tree(right, f);
+        }
+        K::In { item, list } => {
+            visit_expression_tree(item, f);
+            visit_expression_tree(list, f);
+        }
+        K::StringTest {
+            target, pattern, ..
+        } => {
+            visit_expression_tree(target, f);
+            visit_expression_tree(pattern, f);
+        }
+        K::FunctionCall { args, .. } => args.iter().for_each(|a| visit_expression_tree(a, f)),
+        K::Case {
+            scrutinee,
+            branches,
+            otherwise,
+        } => {
+            if let Some(s) = scrutinee {
+                visit_expression_tree(s, f);
+            }
+            for b in branches {
+                visit_expression_tree(&b.when, f);
+                visit_expression_tree(&b.then, f);
+            }
+            if let Some(o) = otherwise {
+                visit_expression_tree(o, f);
+            }
+        }
+        K::List(items) => items.iter().for_each(|e| visit_expression_tree(e, f)),
+        K::Map(m) => m
+            .entries
+            .iter()
+            .for_each(|(_, v)| visit_expression_tree(v, f)),
+        K::ListComprehension(lc) => {
+            visit_expression_tree(&lc.list, f);
+            if let Some(p) = &lc.predicate {
+                visit_expression_tree(p, f);
+            }
+            if let Some(p) = &lc.projection {
+                visit_expression_tree(p, f);
+            }
+        }
+        K::Quantifier(q) => {
+            visit_expression_tree(&q.list, f);
+            visit_expression_tree(&q.predicate, f);
+        }
+        K::Reduce(r) => {
+            visit_expression_tree(&r.init, f);
+            visit_expression_tree(&r.list, f);
+            visit_expression_tree(&r.expression, f);
+        }
+        K::Exists(_)
+        | K::ExistsSubquery(_)
+        | K::Subquery(_)
+        | K::PatternComprehension(_)
+        | K::Variable(_)
+        | K::Parameter(_)
+        | K::Literal(_)
+        | K::Star => {}
+    }
+}

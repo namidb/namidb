@@ -286,8 +286,10 @@ async fn pruning_routes_are_taken() {
         read(&w, query, false, 256 * MIB).await.unwrap();
         assert!(row(route) > before, "{query}: {route:?} not taken");
     }
-    // An UNWIND under a correlated subquery cannot prune, and the 3.5.4
-    // switch turns every route off.
+    // An UNWIND under a correlated subquery cannot prune without the 3.7
+    // liveness through Apply (which keeps what the subquery imports), and
+    // the 3.5.4 switch turns every route off.
+    namidb_query::exec::apply_join::set_carry_for_tests(Some(false));
     let before = row(RowRoute::UnwindPruned);
     read(
         &w,
@@ -297,6 +299,7 @@ async fn pruning_routes_are_taken() {
     )
     .await
     .unwrap();
+    namidb_query::exec::apply_join::set_carry_for_tests(None);
     assert_eq!(
         row(RowRoute::UnwindPruned),
         before,

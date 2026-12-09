@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "namidb"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "namidb-core",
  "namidb-graph",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-ann"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "namidb-core",
  "rand 0.8.6",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-bench"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2285,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-bolt"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-cli"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-core"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-graph"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-markdown"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-mcp"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-py"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-query"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2446,13 +2446,14 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
+ "unicode-normalization",
  "uuid",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "namidb-server"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2494,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "namidb-storage"
-version = "3.6.1"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "arrow",

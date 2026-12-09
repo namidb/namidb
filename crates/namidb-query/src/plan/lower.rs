@@ -24,6 +24,7 @@ use crate::parser::{
 // 3.6 fcy: COUNT { } / COLLECT { } subquery expressions and the
 // CALL { } IN TRANSACTIONS batch plan.
 mod subquery_expr;
+pub use subquery_expr::set_endpoint_value_hoist_for_tests;
 pub use subquery_expr::{
     in_transactions_imports, lower_in_transactions_batch, InTransactionsImport,
     IN_TRANSACTIONS_ROWS_PARAM,
@@ -753,7 +754,8 @@ fn lower_match(
     // driven by an UNWIND `row`) are lifted ABOVE the join and stay bound.
     // A part whose head re-uses an already-bound alias reuses that binding
     // instead of emitting a new scan (see `lower_node_pattern_head`).
-    let patterns = ctx.name_unique_rels(&m.patterns);
+    let patterns = split_shortest_path_endpoints(&m.patterns, ctx);
+    let patterns = ctx.name_unique_rels(&patterns);
     if m.optional && !optional_per_hop(m, &patterns, ctx) {
         // The pattern matches as a whole or not at all: lower it as a plain
         // MATCH over the outer row and keep the row with NULLs when it
@@ -785,6 +787,74 @@ fn lower_match(
     lower_match_body(m, &patterns, input, m.optional, ctx)
 }
 
+/// `p = shortestPath((a:L {k: 1})-[*]-(b:L {k: 2}))` declares its endpoints
+/// inline; the shortest-path operator needs them bound beforehand. Split
+/// each endpoint that carries labels or properties, is anonymous, or is not
+/// bound yet into its own pattern part ahead of the path, and leave the
+/// path naming the variables: `(a:L {k: 1}), (b:L {k: 2}), p =
+/// shortestPath((a)-[*]-(b))`, which is the same match.
+fn split_shortest_path_endpoints(parts: &[PatternPart], ctx: &mut LowerCtx) -> Vec<PatternPart> {
+    if !parts.iter().any(|p| p.shortest_path.is_some()) {
+        return parts.to_vec();
+    }
+    let mut bound: BTreeSet<String> = ctx.bindings.clone();
+    let mut out = Vec::with_capacity(parts.len() + 2);
+    for part in parts {
+        if part.shortest_path.is_none() || part.element.chain.len() != 1 {
+            bound.extend(crate::optimize::match_clause_aliases(
+                std::slice::from_ref(part),
+                None,
+            ));
+            out.push(part.clone());
+            continue;
+        }
+        let mut part = part.clone();
+        let (_, target) = &mut part.element.chain[0];
+        for node in [&mut part.element.head, target] {
+            let needs_split = node.binding.is_none()
+                || !node.labels.is_empty()
+                || node.properties.is_some()
+                || node
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| !bound.contains(&b.name));
+            if !needs_split {
+                continue;
+            }
+            let binding = match &node.binding {
+                Some(b) => b.clone(),
+                None => ctx.fresh_anon(node.span),
+            };
+            let mut declared = node.clone();
+            declared.binding = Some(binding.clone());
+            bound.insert(binding.name.clone());
+            out.push(PatternPart {
+                binding: None,
+                element: PatternElement {
+                    head: declared,
+                    chain: Vec::new(),
+                    span: node.span,
+                },
+                span: node.span,
+                shortest_path: None,
+            });
+            *node = NodePattern {
+                binding: Some(binding),
+                labels: Vec::new(),
+                label_disjunction: false,
+                properties: None,
+                span: node.span,
+            };
+        }
+        bound.extend(crate::optimize::match_clause_aliases(
+            std::slice::from_ref(&part),
+            None,
+        ));
+        out.push(part);
+    }
+    out
+}
+
 fn lower_match_body(
     m: &MatchClause,
     patterns: &[PatternPart],
@@ -794,16 +864,176 @@ fn lower_match_body(
 ) -> Result<LogicalPlan, LowerError> {
     let outer_rels = ctx.clause_rels.replace(Vec::new());
     let mut plan = input;
+    let mut where_ = m.where_.clone();
+    if let Some(w) = where_.as_mut() {
+        let introduced: BTreeSet<String> = crate::optimize::match_clause_aliases(patterns, None)
+            .into_iter()
+            .filter(|a| !ctx.bindings.contains(a))
+            .collect();
+        add_implied_in_lists(w, &introduced);
+    }
+    // Columns the endpoint hoist adds for this `WHERE` only.
+    let mut hoisted_endpoints = Vec::new();
+    if let Some(w) = where_.as_mut() {
+        if let Some(p) = plan.take() {
+            plan = Some(subquery_expr::hoist_bound_endpoints(
+                w,
+                p,
+                ctx,
+                &mut hoisted_endpoints,
+            )?);
+        }
+    }
     for part in patterns {
-        plan = Some(lower_pattern_part(part, plan, optional, ctx)?);
+        for part in anchor_at_bound_node(part, where_.as_ref(), ctx) {
+            plan = Some(lower_pattern_part(&part, plan, optional, ctx)?);
+        }
     }
     ctx.clause_rels = outer_rels;
     let mut plan = plan.expect("MATCH must have ≥ 1 pattern part");
-    if let Some(pred) = &m.where_ {
+    if let Some(pred) = &where_ {
         check_expression_bindings(pred, ctx)?;
         plan = attach_where(plan, pred, ctx)?;
     }
+    for name in hoisted_endpoints {
+        ctx.bindings.remove(&name);
+    }
     Ok(plan)
+}
+
+/// `(a)-[:R]->(b)<-[:S]-(c)` with `a` new and unlabelled and `b` already
+/// bound starts at `a`: lowering scans every node for every input row and
+/// keeps the ones that reach `b`, which is a cross product of the input with
+/// the whole graph. Start at the first bound node
+/// instead: walk back to the head with each hop inverted, then continue
+/// forward from the bound node, as two parts of the same `MATCH`
+/// (`(b)<-[:R]-(a), (b)<-[:S]-(c)`). The matches are the same and each
+/// relationship keeps its stored endpoints, so the rows are the same; only
+/// their order can differ.
+///
+/// Only for a head without labels, which would scan every node (a labelled
+/// head is left to the cost-based `anchor_choice` pass). Also left alone: a
+/// named path or shortest path (the path is built head first), a
+/// variable-length hop on the inverted side (its relationship list is in
+/// pattern order), and a head with inline properties or a `WHERE` pin on
+/// its id, which a point seek serves better than the walk.
+fn anchor_at_bound_node(
+    part: &PatternPart,
+    where_: Option<&ast::Expression>,
+    ctx: &LowerCtx,
+) -> Vec<PatternPart> {
+    let unchanged = || vec![part.clone()];
+    if part.binding.is_some() || part.shortest_path.is_some() {
+        return unchanged();
+    }
+    let elem = &part.element;
+    let head = &elem.head;
+    let head_bound = head
+        .binding
+        .as_ref()
+        .is_some_and(|b| ctx.bindings.contains(&b.name));
+    // A labelled head is a label scan; whether walking from the bound node
+    // reads less depends on degrees, which `anchor_choice` weighs with
+    // statistics for a single hop. An unlabelled head reads every node, and
+    // the walk always wins.
+    if head_bound || head.properties.is_some() || !head.labels.is_empty() {
+        return unchanged();
+    }
+    if let Some(name) = head.binding.as_ref().map(|b| b.name.as_str()) {
+        if where_.is_some_and(|w| where_pins_id_of(w, name)) {
+            return unchanged();
+        }
+    }
+    let Some(k) = elem.chain.iter().position(|(_, node)| {
+        node.binding
+            .as_ref()
+            .is_some_and(|b| ctx.bindings.contains(&b.name))
+    }) else {
+        return unchanged();
+    };
+    // Hops `0..=k` lead from the head to the bound node `chain[k].1`.
+    if elem.chain[..=k].iter().any(|(rel, _)| rel.length.is_some()) {
+        return unchanged();
+    }
+    let anchor = elem.chain[k].1.clone();
+    let mut back = Vec::with_capacity(k + 1);
+    for i in (0..=k).rev() {
+        let mut rel = elem.chain[i].0.clone();
+        rel.direction = match rel.direction {
+            ast::RelationshipDirection::Right => ast::RelationshipDirection::Left,
+            ast::RelationshipDirection::Left => ast::RelationshipDirection::Right,
+            ast::RelationshipDirection::Both => ast::RelationshipDirection::Both,
+        };
+        let node = if i == 0 {
+            head.clone()
+        } else {
+            elem.chain[i - 1].1.clone()
+        };
+        back.push((rel, node));
+    }
+    let mut out = vec![PatternPart {
+        binding: None,
+        element: PatternElement {
+            head: anchor.clone(),
+            chain: back,
+            span: elem.span,
+        },
+        span: part.span,
+        shortest_path: None,
+    }];
+    if k + 1 < elem.chain.len() {
+        out.push(PatternPart {
+            binding: None,
+            element: PatternElement {
+                head: NodePattern {
+                    binding: anchor.binding.clone(),
+                    labels: Vec::new(),
+                    label_disjunction: false,
+                    properties: None,
+                    span: anchor.span,
+                },
+                chain: elem.chain[k + 1..].to_vec(),
+                span: elem.span,
+            },
+            span: part.span,
+            shortest_path: None,
+        });
+    }
+    out
+}
+
+/// Whether a top-level conjunct of `where_` pins the id of `name`
+/// (`id(n) = x`, `elementId(n) IN xs`), which a point seek serves better
+/// than a walk. (A property comparison cannot anchor an unlabelled node.)
+fn where_pins_id_of(where_: &ast::Expression, name: &str) -> bool {
+    use ast::ExpressionKind as K;
+    let reads = |e: &ast::Expression| match &e.kind {
+        K::FunctionCall { name: f, args, .. } => {
+            f.segments.len() == 1
+                && matches!(
+                    f.segments[0].name.to_ascii_lowercase().as_str(),
+                    "id" | "elementid"
+                )
+                && args
+                    .first()
+                    .is_some_and(|a| matches!(&a.kind, K::Variable(v) if v.name == name))
+        }
+        _ => false,
+    };
+    match &where_.kind {
+        K::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => where_pins_id_of(left, name) || where_pins_id_of(right, name),
+        K::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } => reads(left) || reads(right),
+        K::In { item, .. } => reads(item),
+        _ => false,
+    }
 }
 
 /// Whether an `OPTIONAL MATCH` can run as optional Expands, each padding
@@ -887,6 +1117,142 @@ fn attach_where(
     Ok(plan)
 }
 
+/// `WHERE (a.id = $x AND b.id = $y) OR (a.id = $y AND b.id = $x)` keeps
+/// only rows whose `a.id` is `$x` or `$y`, but no single conjunct says so, so
+/// nothing anchors `a` and the whole pattern is enumerated before the `OR`
+/// filters it (the pattern comprehensions of IC14). For every property of a
+/// variable this `MATCH` introduces that each disjunct of a top-level `OR`
+/// pins with an equality, add the implied `a.id IN [$x, $y]` as one more
+/// conjunct, which the lookup rules can anchor on. The `OR` stays: the new
+/// conjunct holds whenever it does, so the rows kept are the same. Only
+/// equalities with a stable right side (literals, parameters, variables,
+/// property reads, `id`, `elementId`, `startNode`, `endNode`) are used.
+fn add_implied_in_lists(where_: &mut Expression, introduced: &BTreeSet<String>) {
+    fn or_terms(expr: &Expression, out: &mut Vec<Expression>) {
+        match &expr.kind {
+            ExpressionKind::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+            } => {
+                or_terms(left, out);
+                or_terms(right, out);
+            }
+            _ => out.push(expr.clone()),
+        }
+    }
+    fn stable(expr: &Expression) -> bool {
+        match &expr.kind {
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Parameter(_)
+            | ExpressionKind::Variable(_) => true,
+            ExpressionKind::Property(p) => stable(&p.target),
+            ExpressionKind::FunctionCall {
+                name,
+                args,
+                distinct: false,
+            } => {
+                name.segments.len() == 1
+                    && matches!(
+                        name.segments[0].name.to_ascii_lowercase().as_str(),
+                        "id" | "elementid" | "startnode" | "endnode"
+                    )
+                    && args.iter().all(stable)
+            }
+            _ => false,
+        }
+    }
+    // `(variable, key) -> value` for each `v.k = value` conjunct.
+    fn pins(
+        disjunct: &Expression,
+        introduced: &BTreeSet<String>,
+    ) -> BTreeMap<(String, String), Expression> {
+        let mut out = BTreeMap::new();
+        for term in collect_and_terms(disjunct) {
+            let ExpressionKind::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } = &term.kind
+            else {
+                continue;
+            };
+            for (side, value) in [(left, right), (right, left)] {
+                let ExpressionKind::Property(p) = &side.kind else {
+                    continue;
+                };
+                let ExpressionKind::Variable(v) = &p.target.kind else {
+                    continue;
+                };
+                if !introduced.contains(&v.name)
+                    || !stable(value)
+                    || crate::optimize::expression_aliases(value).contains(&v.name)
+                {
+                    continue;
+                }
+                out.entry((v.name.clone(), p.key.name.clone()))
+                    .or_insert_with(|| (**value).clone());
+            }
+        }
+        out
+    }
+    const MAX_DISJUNCTS: usize = 16;
+    let mut implied = Vec::new();
+    for term in collect_and_terms(where_) {
+        let mut disjuncts = Vec::new();
+        or_terms(&term, &mut disjuncts);
+        if disjuncts.len() < 2 || disjuncts.len() > MAX_DISJUNCTS {
+            continue;
+        }
+        let per: Vec<_> = disjuncts.iter().map(|d| pins(d, introduced)).collect();
+        for ((var, key), first) in &per[0] {
+            let k = (var.clone(), key.clone());
+            let mut values = vec![first.clone()];
+            if !per[1..].iter().all(|m| match m.get(&k) {
+                Some(v) => {
+                    values.push(v.clone());
+                    true
+                }
+                None => false,
+            }) {
+                continue;
+            }
+            let span = term.span;
+            implied.push(Expression {
+                kind: ExpressionKind::In {
+                    item: Box::new(Expression {
+                        kind: ExpressionKind::Property(Box::new(ast::PropertyAccess {
+                            target: Expression {
+                                kind: ExpressionKind::Variable(ast::Identifier::new(
+                                    var.clone(),
+                                    span,
+                                )),
+                                span,
+                            },
+                            key: ast::Identifier::new(key.clone(), span),
+                            span,
+                        })),
+                        span,
+                    }),
+                    list: Box::new(Expression {
+                        kind: ExpressionKind::List(values),
+                        span,
+                    }),
+                },
+                span,
+            });
+        }
+    }
+    if implied.is_empty() {
+        return;
+    }
+    let mut terms = implied;
+    terms.extend(collect_and_terms(where_));
+    if let Some(rebuilt) = rebuild_and_chain(terms) {
+        *where_ = rebuilt;
+    }
+}
+
 fn collect_and_terms(expr: &Expression) -> Vec<Expression> {
     match &expr.kind {
         ExpressionKind::Binary {
@@ -953,11 +1319,46 @@ fn lower_exists_subplan(
     lower_unique_element(elem, &mut sub)
 }
 
+/// Make the correlation `Argument` of a subplan carry every outer variable
+/// the subplan names, not only the one it starts from. A pattern predicate
+/// lowers to `Argument[a] -> Expand(a -> b)`, and when `b` is bound outside
+/// too the Expand checks the edge against the row's `b` (a back-reference);
+/// an Argument that copied only `a` left `b` unbound, so `WHERE NOT
+/// (a)--(b)` with both ends bound failed with an internal error. The names
+/// are added after lowering, so the Argument's first binding stays the
+/// pattern's source.
+fn widen_argument(plan: &mut LogicalPlan, outer: &BTreeSet<String>, named: &BTreeSet<String>) {
+    if let LogicalPlan::Argument { bindings } = plan {
+        if !bindings.is_empty() {
+            for name in named.iter().filter(|n| outer.contains(*n)) {
+                if !bindings.contains(name) {
+                    bindings.push(name.clone());
+                }
+            }
+        }
+        return;
+    }
+    for child in plan.children_mut() {
+        widen_argument(child, outer, named);
+    }
+}
+
 /// Lower a lone pattern element (a WHERE pattern predicate, `EXISTS(...)`,
 /// a pattern comprehension) with relationship uniqueness across its hops,
 /// as `lower_match` gives a MATCH clause.
 fn lower_unique_element(
     elem: &PatternElement,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
+    lower_unique_element_reading(elem, &BTreeSet::new(), ctx)
+}
+
+/// [`lower_unique_element`] for a subplan whose rows must also carry the
+/// outer variables in `reads` (a pattern comprehension's `WHERE` and
+/// projection read them from the subplan's rows).
+fn lower_unique_element_reading(
+    elem: &PatternElement,
+    reads: &BTreeSet<String>,
     ctx: &mut LowerCtx,
 ) -> Result<LogicalPlan, LowerError> {
     let part = PatternPart {
@@ -968,9 +1369,44 @@ fn lower_unique_element(
     };
     let part = ctx.name_unique_rels(&[part]).remove(0);
     let outer_rels = ctx.clause_rels.replace(Vec::new());
-    let plan = lower_pattern_element(&part.element, None, false, ShortestMode::None, ctx);
+    let outer = ctx.bindings.clone();
+    let mut named = crate::optimize::match_clause_aliases(std::slice::from_ref(&part), None);
+    named.extend(reads.iter().cloned());
+    let input = outer_seed(&part.element.head, &outer, &named);
+    let plan = lower_pattern_element(&part.element, input, false, ShortestMode::None, ctx);
     ctx.clause_rels = outer_rels;
-    plan
+    let mut plan = plan?;
+    widen_argument(&mut plan, &outer, &named);
+    Ok(plan)
+}
+
+/// 3.7: the correlation `Argument` for a subplan whose first node is new
+/// but which names outer variables further on (`exists((:A)-->(b))`,
+/// `[(m)-->(b) | m]`, `EXISTS { MATCH (m)-->(x) WHERE m.k = b.k }`). Such a
+/// subplan started from a bare scan whose rows held only its own
+/// variables, so the walk's back-reference to `b`, or a `WHERE` reading
+/// it, failed with an internal error. It now starts from the outer row
+/// crossed with the scan, as a whole-pattern `OPTIONAL MATCH` does. `None`
+/// when the first node is bound (its `Argument` is widened instead) or
+/// nothing outer is named.
+fn outer_seed(
+    head: &NodePattern,
+    outer: &BTreeSet<String>,
+    named: &BTreeSet<String>,
+) -> Option<LogicalPlan> {
+    if head
+        .binding
+        .as_ref()
+        .is_some_and(|b| outer.contains(&b.name))
+    {
+        return None;
+    }
+    let bindings: Vec<String> = outer
+        .iter()
+        .filter(|b| named.contains(*b))
+        .cloned()
+        .collect();
+    (!bindings.is_empty()).then_some(LogicalPlan::Argument { bindings })
 }
 
 /// Lower an `EXISTS { MATCH … }` subquery block. Outer bindings are seeded so
@@ -983,7 +1419,14 @@ fn lower_exists_subquery_block(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
-    lower_match(mc, None, &mut sub)
+    let named = crate::optimize::match_clause_aliases(&mc.patterns, mc.where_.as_ref());
+    let input = mc
+        .patterns
+        .first()
+        .and_then(|part| outer_seed(&part.element.head, &outer_ctx.bindings, &named));
+    let mut plan = lower_match(mc, input, &mut sub)?;
+    widen_argument(&mut plan, &outer_ctx.bindings, &named);
+    Ok(plan)
 }
 
 /// Lower the subplan of a pattern comprehension. Like `lower_exists_subplan`
@@ -995,7 +1438,13 @@ fn lower_pattern_comprehension_subplan(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
-    let mut plan = lower_unique_element(&pc.pattern, &mut sub)?;
+    // The WHERE and the projection run on the subplan's rows: the outer
+    // variables they read travel in its Argument.
+    let mut reads = crate::optimize::expression_aliases(&pc.projection);
+    if let Some(pred) = &pc.predicate {
+        reads.extend(crate::optimize::expression_aliases(pred));
+    }
+    let mut plan = lower_unique_element_reading(&pc.pattern, &reads, &mut sub)?;
     if let Some(pred) = &pc.predicate {
         plan = LogicalPlan::Filter {
             input: Box::new(plan),
@@ -1007,10 +1456,10 @@ fn lower_pattern_comprehension_subplan(
 
 /// Hoist top-level `PatternComprehension` items into a chain of
 /// `PatternList` operators wrapping `input`. Each hoisted comprehension
-/// is replaced in the projection by a synthetic `__pcN` variable. Nested
-/// `PatternComprehension` (e.g. as an operand inside a binary expression)
-/// is rejected with `UnsupportedFeature` — RFC-008 hoisting only covers
-/// top-level projection items in v0.
+/// is replaced in the projection by a synthetic `__pcN` variable. A nested
+/// `PatternComprehension` (an operand, a function argument) is left to
+/// `subquery_expr::hoist_in_projection`, which plans it as a correlated
+/// `COLLECT { … }`.
 fn hoist_pattern_comprehensions(
     items: Vec<AstProjectionItem>,
     mut plan: LogicalPlan,
@@ -1022,8 +1471,23 @@ fn hoist_pattern_comprehensions(
         .iter()
         .filter(|b| b.starts_with("__pc"))
         .count();
+    // 3.7: a comprehension whose `WHERE` or projection reads the graph
+    // itself (a pattern predicate, `EXISTS`, `COUNT { }`, a nested
+    // comprehension, `startNode()`) was refused: a `PatternList`
+    // evaluates both row by row. It now takes the nested path below.
+    let row_by_row = |pc: &ast::PatternComprehension| {
+        !subquery_expr::contains_hoistable_subquery(&pc.projection)
+            && !pc
+                .predicate
+                .as_ref()
+                .is_some_and(subquery_expr::contains_hoistable_subquery)
+    };
     for item in items {
-        if let ExpressionKind::PatternComprehension(pc) = &item.expression.kind {
+        let hoisted = match &item.expression.kind {
+            ExpressionKind::PatternComprehension(pc) if row_by_row(pc) => Some(pc),
+            _ => None,
+        };
+        if let Some(pc) = hoisted {
             let alias = format!("__pc{}", counter);
             counter += 1;
             let subplan = lower_pattern_comprehension_subplan(pc, ctx)?;
@@ -1044,113 +1508,12 @@ fn hoist_pattern_comprehensions(
                 span: item.span,
             });
         } else {
-            reject_nested_pattern_comprehension(&item.expression)?;
+            // A nested one is hoisted with the subquery expressions
+            // (`subquery_expr::hoist_in_projection`).
             new_items.push(item);
         }
     }
     Ok((new_items, plan))
-}
-
-fn reject_nested_pattern_comprehension(expr: &Expression) -> Result<(), LowerError> {
-    match &expr.kind {
-        ExpressionKind::PatternComprehension(_) => Err(LowerError::new(
-            LowerErrorKind::UnsupportedFeature,
-            "pattern comprehensions are only supported as top-level projection items in v0",
-            expr.span,
-        )),
-        ExpressionKind::Property(p) => reject_nested_pattern_comprehension(&p.target),
-        ExpressionKind::Index { target, index } => {
-            reject_nested_pattern_comprehension(target)?;
-            reject_nested_pattern_comprehension(index)
-        }
-        ExpressionKind::Range { target, from, to } => {
-            reject_nested_pattern_comprehension(target)?;
-            if let Some(e) = from {
-                reject_nested_pattern_comprehension(e)?;
-            }
-            if let Some(e) = to {
-                reject_nested_pattern_comprehension(e)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Unary { expr, .. } => reject_nested_pattern_comprehension(expr),
-        ExpressionKind::Binary { left, right, .. } => {
-            reject_nested_pattern_comprehension(left)?;
-            reject_nested_pattern_comprehension(right)
-        }
-        ExpressionKind::In { item, list } => {
-            reject_nested_pattern_comprehension(item)?;
-            reject_nested_pattern_comprehension(list)
-        }
-        ExpressionKind::StringTest {
-            target, pattern, ..
-        } => {
-            reject_nested_pattern_comprehension(target)?;
-            reject_nested_pattern_comprehension(pattern)
-        }
-        ExpressionKind::IsNull { expr, .. } => reject_nested_pattern_comprehension(expr),
-        ExpressionKind::FunctionCall { args, .. } => {
-            for a in args {
-                reject_nested_pattern_comprehension(a)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Case {
-            scrutinee,
-            branches,
-            otherwise,
-        } => {
-            if let Some(s) = scrutinee {
-                reject_nested_pattern_comprehension(s)?;
-            }
-            for b in branches {
-                reject_nested_pattern_comprehension(&b.when)?;
-                reject_nested_pattern_comprehension(&b.then)?;
-            }
-            if let Some(e) = otherwise {
-                reject_nested_pattern_comprehension(e)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::List(items) => {
-            for it in items {
-                reject_nested_pattern_comprehension(it)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Map(m) => {
-            for (_, v) in &m.entries {
-                reject_nested_pattern_comprehension(v)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::ListComprehension(lc) => {
-            reject_nested_pattern_comprehension(&lc.list)?;
-            if let Some(p) = &lc.predicate {
-                reject_nested_pattern_comprehension(p)?;
-            }
-            if let Some(p) = &lc.projection {
-                reject_nested_pattern_comprehension(p)?;
-            }
-            Ok(())
-        }
-        ExpressionKind::Quantifier(q) => {
-            reject_nested_pattern_comprehension(&q.list)?;
-            reject_nested_pattern_comprehension(&q.predicate)
-        }
-        ExpressionKind::Reduce(r) => {
-            reject_nested_pattern_comprehension(&r.init)?;
-            reject_nested_pattern_comprehension(&r.list)?;
-            reject_nested_pattern_comprehension(&r.expression)
-        }
-        ExpressionKind::Exists(_)
-        | ExpressionKind::ExistsSubquery(_)
-        | ExpressionKind::Subquery(_)
-        | ExpressionKind::Star
-        | ExpressionKind::Variable(_)
-        | ExpressionKind::Parameter(_)
-        | ExpressionKind::Literal(_) => Ok(()),
-    }
 }
 
 fn lower_pattern_part(
@@ -1276,15 +1639,26 @@ fn validate_shortest_path_pattern_v0(
         ));
     }
     let (rel, target) = &elem.chain[0];
-    // 3. Finite upper bound — `*..N` or `*min..N` or fixed `*N`. A parameterised
-    //    or open (`*`, `*N..`) upper bound is not statically finite.
+    // 3. A variable-length relationship. An open upper bound (`*`, `*0..`,
+    //    `*1..`) searches breadth-first until the target is reached or the
+    //    reachable graph is exhausted (each node is expanded once), under the
+    //    query's deadline and memory limit; with a lower bound of 2 or more
+    //    it is capped at `UNBOUNDED_VAR_LENGTH_CAP` hops like any open
+    //    variable-length pattern.
     match &rel.length {
-        Some(l) if l.max_param.is_none() && l.max < u32::MAX => {}
-        _ => {
+        Some(l) if l.max_param.is_none() => {}
+        Some(_) => {
             return Err(LowerError::new(
                 LowerErrorKind::UnsupportedFeature,
-                "shortestPath requires a finite upper bound \
-                 (e.g. `*..15` or `*1..5`); unbounded `*` is rejected",
+                "shortestPath does not take a parameter as its upper bound; \
+                 write the bound as a number or leave it open (`*`)",
+                rel.span,
+            ));
+        }
+        None => {
+            return Err(LowerError::new(
+                LowerErrorKind::UnsupportedFeature,
+                "shortestPath needs a variable-length relationship (e.g. `-[*]-` or `-[*..15]-`)",
                 rel.span,
             ));
         }
@@ -2330,6 +2704,31 @@ fn walk_extract_agg(expr: &Expression, aggs: &mut Aggregations) -> Result<Expres
                 .map(|it| walk_extract_agg(it, aggs))
                 .collect::<Result<_, _>>()?,
         ),
+        Map(m) => Map(ast::MapLiteral {
+            entries: m
+                .entries
+                .iter()
+                .map(|(k, v)| Ok::<_, LowerError>((k.clone(), walk_extract_agg(v, aggs)?)))
+                .collect::<Result<_, _>>()?,
+            ..m.clone()
+        }),
+        // The list of a comprehension, quantifier or reduce is evaluated in
+        // the projection's scope, so an aggregate there (`[x IN collect(v)
+        // WHERE x > 0]`) is the projection's own; the bodies bind their own
+        // variable and are left alone.
+        ListComprehension(lc) => ListComprehension(Box::new(ast::ListComprehension {
+            list: walk_extract_agg(&lc.list, aggs)?,
+            ..(**lc).clone()
+        })),
+        Quantifier(q) => Quantifier(Box::new(ast::Quantifier {
+            list: walk_extract_agg(&q.list, aggs)?,
+            ..(**q).clone()
+        })),
+        Reduce(r) => Reduce(Box::new(ast::Reduce {
+            init: walk_extract_agg(&r.init, aggs)?,
+            list: walk_extract_agg(&r.list, aggs)?,
+            ..(**r).clone()
+        })),
         _ => return Ok(expr.clone()),
     };
     Ok(Expression {
@@ -2375,6 +2774,11 @@ fn contains_agg_variable(expr: &Expression) -> bool {
         }
         ExpressionKind::List(items) => items.iter().any(contains_agg_variable),
         ExpressionKind::Map(m) => m.entries.iter().any(|(_, v)| contains_agg_variable(v)),
+        ExpressionKind::ListComprehension(lc) => contains_agg_variable(&lc.list),
+        ExpressionKind::Quantifier(q) => contains_agg_variable(&q.list),
+        ExpressionKind::Reduce(r) => {
+            contains_agg_variable(&r.init) || contains_agg_variable(&r.list)
+        }
         _ => false,
     }
 }
@@ -3691,10 +4095,15 @@ mod tests {
     }
 
     #[test]
-    fn nested_pattern_comprehension_errors() {
-        let kind = err("MATCH (a:Person) \
+    fn nested_pattern_comprehension_lowers_to_apply() {
+        // A pattern comprehension inside another expression is hoisted into
+        // a correlated Apply like a top-level one (it used to be refused).
+        let p = lp("MATCH (a:Person) \
  RETURN size([(a)-[:KNOWS]->(b:Person) | b.name]) AS friend_count");
-        assert_eq!(kind, LowerErrorKind::UnsupportedFeature);
+        let LogicalPlan::Project { input, .. } = p else {
+            panic!("expected Project, got {p:?}");
+        };
+        assert!(matches!(*input, LogicalPlan::Apply { .. }), "{input:?}");
     }
 
     #[test]

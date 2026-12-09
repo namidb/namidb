@@ -221,6 +221,40 @@ impl DirectIoMode {
 /// Environment variable selecting [`DirectIoMode`].
 pub const NVME_CACHE_DIRECT_IO_ENV: &str = "NAMIDB_NVME_CACHE_DIRECT_IO";
 
+/// Switch for [`DeviceTierOptions::small_read_spans`].
+pub const NVME_CACHE_SMALL_READ_SPANS_ENV: &str = "NAMIDB_NVME_CACHE_SMALL_READ_SPANS";
+
+/// Small-read spans in flight at once, process-wide. Above it a small read
+/// fetches its span without joining the single-flight map (still correct,
+/// only possibly a duplicate GET).
+const MAX_SMALL_READ_SPAN_FLIGHTS: usize = 4096;
+
+type SpanFlight = futures::future::Shared<futures::future::BoxFuture<'static, Option<Bytes>>>;
+
+/// What a small read's device-span fetch needs (see
+/// [`ImmutableRangeCache::small_read_from_span`]).
+struct SpanRead {
+    store: Arc<dyn ObjectStore>,
+    location: ObjectPath,
+    generation: PinnedObjectGeneration,
+    object_size: u64,
+    span: Range<u64>,
+    path: String,
+    token: String,
+    remote_limit: Option<Arc<Semaphore>>,
+    counters: Option<Arc<PinnedObjectRangeCounters>>,
+}
+
+/// In-flight device-span fetches by storage key, so concurrent small reads
+/// that miss inside one span share one GET of it.
+fn small_read_span_flights(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, SpanFlight>> {
+    static FLIGHTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, SpanFlight>>,
+    > = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(Default::default)
+}
+
 /// Device-tier behaviour of a hybrid cache. Every switch defaults to the 3.6
 /// behaviour; turning one off restores what 3.5.4 did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +291,15 @@ pub struct DeviceTierOptions {
     /// for space; a device that does not fit is lowered to the space there
     /// is, or served from RAM.
     pub preallocate: bool,
+    /// Back a small read (one too small for the device, such as an exact
+    /// node record or a 4 KiB index page) with the device-sized span that
+    /// holds it: a miss reads the span from the device, or fetches the span
+    /// once and writes it to the device only, and the small read is sliced
+    /// from it. Small entries live in the RAM tier alone, so without this a
+    /// restart, or an eviction from a small RAM tier, sends every one of
+    /// them back to the object store (`NAMIDB_NVME_CACHE_SMALL_READ_SPANS=0`
+    /// fetches exactly the small range, as before 3.7).
+    pub small_read_spans: bool,
 }
 
 impl Default for DeviceTierOptions {
@@ -268,6 +311,7 @@ impl Default for DeviceTierOptions {
             sized_buffers: true,
             recover_concurrency: DEFAULT_NVME_CACHE_RECOVER_CONCURRENCY,
             preallocate: true,
+            small_read_spans: true,
         }
     }
 }
@@ -282,6 +326,7 @@ impl DeviceTierOptions {
             sized_buffers: false,
             recover_concurrency: 4,
             preallocate: false,
+            small_read_spans: false,
         }
     }
 
@@ -305,6 +350,9 @@ impl DeviceTierOptions {
         }
         if let Some(value) = optional_switch_env("NAMIDB_NVME_CACHE_PREALLOCATE")? {
             options.preallocate = value;
+        }
+        if let Some(value) = optional_switch_env(NVME_CACHE_SMALL_READ_SPANS_ENV)? {
+            options.small_read_spans = value;
         }
         if let Some(value) = optional_usize_env("NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY")? {
             options.recover_concurrency = value.clamp(1, 1024);
@@ -1030,6 +1078,10 @@ struct RangeCacheCounters {
     memory_first_hits: AtomicU64,
     /// Entries written to the device without a RAM copy (warm-up spans).
     disk_only_inserts: AtomicU64,
+    /// Small reads served from a device span (no object-store request).
+    small_read_span_hits: AtomicU64,
+    /// Device spans fetched from the store to serve a small read.
+    small_read_span_fetches: AtomicU64,
 }
 
 /// Stable counter snapshot for diagnostics and tests.
@@ -1074,6 +1126,11 @@ pub struct DeviceTierStats {
     pub disk_eligible_bytes: u64,
     pub memory_first_hits: u64,
     pub disk_only_inserts: u64,
+    /// Small reads served from a device span instead of the store (see
+    /// [`DeviceTierOptions::small_read_spans`]).
+    pub small_read_span_hits: u64,
+    /// Device spans fetched from the store to serve a small read.
+    pub small_read_span_fetches: u64,
     /// Whether the device was opened with direct I/O.
     pub direct_io: bool,
 }
@@ -1639,6 +1696,11 @@ impl ImmutableRangeCache {
             disk_eligible_bytes: self.counters.disk_eligible_bytes.load(Ordering::Relaxed),
             memory_first_hits: self.counters.memory_first_hits.load(Ordering::Relaxed),
             disk_only_inserts: self.counters.disk_only_inserts.load(Ordering::Relaxed),
+            small_read_span_hits: self.counters.small_read_span_hits.load(Ordering::Relaxed),
+            small_read_span_fetches: self
+                .counters
+                .small_read_span_fetches
+                .load(Ordering::Relaxed),
             direct_io: self.direct_io(),
         }
     }
@@ -1768,12 +1830,44 @@ impl ImmutableRangeCache {
                 let source_counters = source_counters.clone();
                 async move {
                     let fetch_page = page.clone();
+                    // A page too small for the device is backed by the
+                    // device-sized span around it (see
+                    // `DeviceTierOptions::small_read_spans`).
+                    let span_backing = cache.small_read_span(&page, object_size).map(|span| {
+                        (
+                            cache.clone(),
+                            span,
+                            path_string.clone(),
+                            generation_token.clone(),
+                        )
+                    });
                     let value = cache
                         .get_or_fetch(
                             &path_string,
                             &generation_token,
                             page.clone(),
                             move || async move {
+                                if let Some((span_cache, span, path, token)) = span_backing {
+                                    if let Some(bytes) = span_cache
+                                        .small_read_from_span(
+                                            SpanRead {
+                                                store: store.clone(),
+                                                location: location.clone(),
+                                                generation: generation.clone(),
+                                                object_size,
+                                                span,
+                                                path,
+                                                token,
+                                                remote_limit: remote_limit.clone(),
+                                                counters: source_counters.clone(),
+                                            },
+                                            &fetch_page,
+                                        )
+                                        .await
+                                    {
+                                        return Ok(bytes);
+                                    }
+                                }
                                 // 3.6 r4-uniq: an object this process just
                                 // uploaded is read back from its body.
                                 if let Some(bytes) = crate::fresh_objects::read(
@@ -1884,6 +1978,172 @@ impl ImmutableRangeCache {
             )));
         }
         Ok(output.freeze())
+    }
+
+    /// The device-sized span that backs a small read of `page` (see
+    /// [`DeviceTierOptions::small_read_spans`]): `page` widened to the
+    /// device's smallest entry on both sides, clipped to the object. `None`
+    /// when the option is off, the cache has no device, `page` is itself
+    /// device-sized, or the span would not be a device entry (too small an
+    /// object, or larger than two smallest entries or the largest one).
+    fn small_read_span(&self, page: &Range<u64>, object_size: u64) -> Option<Range<u64>> {
+        let config = self.config();
+        if !config.device.small_read_spans || !self.is_hybrid() || page.is_empty() {
+            return None;
+        }
+        let unit = config.disk_min_entry_bytes();
+        let len = usize::try_from(page.end - page.start).ok()?;
+        if len >= unit {
+            return None;
+        }
+        let unit = unit as u64;
+        let start = page.start / unit * unit;
+        let end = page
+            .end
+            .div_ceil(unit)
+            .saturating_mul(unit)
+            .min(object_size);
+        let span_len = usize::try_from(end.checked_sub(start)?).ok()?;
+        if span_len < config.disk_min_entry_bytes()
+            || span_len > config.disk_max_entry_bytes()
+            || span_len > 2 * config.disk_min_entry_bytes()
+            || span_len > config.max_entry_bytes
+        {
+            return None;
+        }
+        Some(start..end)
+    }
+
+    /// Serve the small read `page` from its device span `read.span`: the
+    /// device copy when there is one, else one GET of the span (shared by
+    /// every small read of that span in flight) that is written to the
+    /// device only. `None` on any failure: the caller then fetches `page`
+    /// itself, so a span problem only costs the old exact read.
+    async fn small_read_from_span(&self, read: SpanRead, page: &Range<u64>) -> Option<Bytes> {
+        let span = read.span.clone();
+        let key = ImmutableRangeKey::new(&read.path, &read.token, span.clone()).ok()?;
+        let storage_key = self.storage_key(&key);
+        let span_len = usize::try_from(span.end - span.start).ok()?;
+        let resident = match self.cache.get(&storage_key, false).await {
+            Ok(Some((bytes, _))) if bytes.len() == span_len => {
+                // The span is the device's copy; the RAM tier keeps only the
+                // small entries read from it.
+                if self.config().device.span_disk_only {
+                    self.cache.evict_memory(&storage_key);
+                }
+                self.counters
+                    .small_read_span_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(bytes)
+            }
+            Ok(Some(_)) => {
+                self.cache.remove(&storage_key);
+                self.counters
+                    .corrupt_entries
+                    .fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            _ => None,
+        };
+        let wire = match resident {
+            Some(bytes) => bytes,
+            None => {
+                let cache = self.clone();
+                let fetch = async move { cache.fetch_small_read_span(read).await }
+                    .boxed()
+                    .shared();
+                let flight = {
+                    let mut flights = small_read_span_flights().lock().unwrap();
+                    if flights.len() >= MAX_SMALL_READ_SPAN_FLIGHTS
+                        && !flights.contains_key(&storage_key)
+                    {
+                        None
+                    } else {
+                        Some(
+                            flights
+                                .entry(storage_key.clone())
+                                .or_insert(fetch.clone())
+                                .clone(),
+                        )
+                    }
+                };
+                match flight {
+                    Some(flight) => {
+                        let result = flight.clone().await;
+                        let mut flights = small_read_span_flights().lock().unwrap();
+                        if flights
+                            .get(&storage_key)
+                            .is_some_and(|current| current.ptr_eq(&flight))
+                        {
+                            flights.remove(&storage_key);
+                        }
+                        result?
+                    }
+                    None => fetch.await?,
+                }
+            }
+        };
+        if wire.len() != span_len || page.start < span.start || page.end > span.end {
+            return None;
+        }
+        let start = usize::try_from(page.start - span.start).ok()?;
+        let end = usize::try_from(page.end - span.start).ok()?;
+        // A copy, not a slice: the small entry is accounted at its own
+        // length, and a slice would keep the whole span alive in RAM.
+        Some(Bytes::copy_from_slice(&wire[start..end]))
+    }
+
+    /// One authoritative GET of a small read's device span, validated as an
+    /// exact read is, then written to the device only.
+    async fn fetch_small_read_span(&self, read: SpanRead) -> Option<Bytes> {
+        let SpanRead {
+            store,
+            location,
+            generation,
+            object_size,
+            span,
+            path,
+            token,
+            remote_limit,
+            counters,
+        } = read;
+        let expected = usize::try_from(span.end - span.start).ok()?;
+        let bytes =
+            match crate::fresh_objects::read(&store, &location, &generation, object_size, &span) {
+                Some(bytes) => bytes,
+                None => {
+                    let _permit = match remote_limit {
+                        Some(limit) => Some(limit.acquire_owned().await.ok()?),
+                        None => None,
+                    };
+                    if let Some(counters) = counters.as_ref() {
+                        counters.remote_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let options = generation.get_options(span.clone());
+                    let result = store.get_opts(&location, options).await.ok()?;
+                    validate_get_result(&result, &location, &generation, object_size, &span)
+                        .ok()?;
+                    let bytes = result.bytes().await.ok()?;
+                    if bytes.len() != expected {
+                        return None;
+                    }
+                    if let Some(counters) = counters.as_ref() {
+                        counters
+                            .remote_bytes
+                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
+                    record_object_store_read(ObjectReadKind::Range, bytes.len());
+                    self.counters
+                        .small_read_span_fetches
+                        .fetch_add(1, Ordering::Relaxed);
+                    bytes
+                }
+            };
+        if bytes.len() != expected {
+            return None;
+        }
+        self.persist_span(&path, &token, span, bytes.clone());
+        Some(bytes)
     }
 
     /// Read one generation-pinned range.
@@ -2168,7 +2428,9 @@ impl ImmutableRangeCache {
         if self.is_hybrid() && !self.memory_only(len) {
             return true;
         }
-        self.storage_key(key).len().saturating_add(len) <= self.memory_capacity_bytes()
+        // Every storage key has the same length (`storage_key`), so the
+        // fit is decided without hashing the key a second time per lookup.
+        STORAGE_KEY_BYTES.saturating_add(len) <= self.memory_capacity_bytes()
     }
 
     /// Whether an entry of `len` bytes stays in memory. The persistent index
@@ -2203,6 +2465,12 @@ impl ImmutableRangeCache {
     }
 
     fn storage_key(&self, key: &ImmutableRangeKey) -> String {
+        let storage_key = self.storage_key_unchecked(key);
+        debug_assert_eq!(storage_key.len(), STORAGE_KEY_BYTES);
+        storage_key
+    }
+
+    fn storage_key_unchecked(&self, key: &ImmutableRangeKey) -> String {
         let mut hasher = blake3::Hasher::new();
         hash_part(&mut hasher, CACHE_KEY_FORMAT);
         hash_part(&mut hasher, self.config.key_namespace.as_bytes());
@@ -2516,6 +2784,13 @@ impl PinnedObjectRangeSource {
     /// it does not read what it could not keep.
     pub(crate) fn has_range_cache(&self) -> bool {
         self.range_cache.is_some()
+    }
+
+    /// The store scope a process-wide cache keyed by this object's location
+    /// must add ([`cache_store_token`]): generations are unique only within
+    /// one store.
+    pub(crate) fn store_scope(&self) -> String {
+        cache_store_token(&self.store)
     }
 
     pub fn stats(&self) -> PinnedObjectRangeStats {
@@ -4001,7 +4276,7 @@ async fn open_memory_fallback(ram_budget_bytes: usize) -> (Option<ImmutableRange
 
 /// Synchronous usage probe for the aggregate cache-budget reporter. It never
 /// initializes the async range cache as a side effect.
-pub(crate) fn shared_range_cache_usage_bytes() -> usize {
+pub fn shared_range_cache_usage_bytes() -> usize {
     SHARED_RANGE_CACHE
         .get()
         .and_then(Option::as_ref)

@@ -26,6 +26,56 @@ use crate::sst::paged_index::create_spool_file;
 const HEADER_MAGIC: [u8; 8] = *b"NAMINPP1";
 const FOOTER_MAGIC: [u8; 8] = *b"NPPFTR01";
 pub const NODE_PROPERTY_PAGES_FORMAT_VERSION: u16 = 1;
+/// Format 2 (3.7): format 1 plus a typed key-column section
+/// ([`super::key_columns`]) between the payload and the footer. Readers accept
+/// both; [`node_key_columns_enabled`] decides which one new objects use.
+pub const NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION: u16 = 2;
+
+/// `NAMIDB_NODE_KEY_COLUMNS` (default on): `0` / `off` / `false` writes node
+/// property pages in format 1, the layout 3.6.x reads, and keeps the
+/// namespace's storage format below 4.
+pub const NODE_KEY_COLUMNS_ENV: &str = "NAMIDB_NODE_KEY_COLUMNS";
+
+static KEY_COLUMNS_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Force the written format for the whole process (`None` = environment).
+/// For tests and tools.
+pub fn set_node_key_columns_for_tests(enabled: Option<bool>) {
+    KEY_COLUMNS_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// Whether new node property pages carry key columns (format 2).
+pub fn node_key_columns_enabled() -> bool {
+    match KEY_COLUMNS_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(NODE_KEY_COLUMNS_ENV))
+}
+
+/// The node-property page format new objects are written in.
+pub fn node_property_pages_write_version() -> u16 {
+    if node_key_columns_enabled() && !super::format1_pages_forced() {
+        NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION
+    } else {
+        NODE_PROPERTY_PAGES_FORMAT_VERSION
+    }
+}
+
+/// Whether this build reads node-property pages of `version`.
+pub fn node_property_pages_version_supported(version: u16) -> bool {
+    version == NODE_PROPERTY_PAGES_FORMAT_VERSION
+        || version == NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION
+}
 const HEADER_LEN: usize = 192;
 const FOOTER_LEN: usize = 80;
 const INDEX_ENTRY_LEN: usize = 100;
@@ -37,6 +87,11 @@ const PAGE_ROW_FIXED_LEN: usize = 32;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const VALUE_STREAM_BUFFER_BYTES: usize = 16 * 1024;
 const RUN_FAN_IN: usize = 32;
+/// Scratch IO buffers (3.7): sort runs and spools are written and read
+/// record by record, so unbuffered they cost one or two syscalls per cell.
+const SPOOL_WRITE_BUFFER_BYTES: usize = 16 * 1024;
+const RUN_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+const RUN_READ_BUFFER_BYTES: usize = 8 * 1024;
 const FLAG_COMPLETE: u32 = 1;
 const CODEC_RAW: u8 = 0;
 const CODEC_ZSTD: u8 = 1;
@@ -68,6 +123,8 @@ pub struct NodePropertyPageConfig {
     pub max_index_query_bytes: usize,
     pub max_query_rows: usize,
     pub compress_pages: bool,
+    /// Build key columns (format 2). Defaults to [`node_key_columns_enabled`].
+    pub key_columns: bool,
 }
 
 impl Default for NodePropertyPageConfig {
@@ -85,6 +142,7 @@ impl Default for NodePropertyPageConfig {
             max_index_query_bytes: DEFAULT_NODE_PROPERTY_MAX_INDEX_QUERY_BYTES,
             max_query_rows: DEFAULT_NODE_PROPERTY_MAX_QUERY_ROWS,
             compress_pages: true,
+            key_columns: node_key_columns_enabled() && !super::format1_pages_forced(),
         }
     }
 }
@@ -188,6 +246,9 @@ impl NodePropertyPageConfig {
 #[derive(Debug, Default)]
 struct DiskSpool {
     file: Option<File>,
+    /// `len` counts these bytes too; they reach `file` before any read,
+    /// seek or hand-off of it.
+    pending: Vec<u8>,
     len: u64,
 }
 
@@ -199,12 +260,31 @@ impl DiskSpool {
         Ok(self.file.as_mut().expect("spool file installed"))
     }
 
+    /// Write the buffered bytes out to the file.
+    fn drain(&mut self) -> std::io::Result<()> {
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            self.ensure()?.write_all(&pending)?;
+            self.pending = pending;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    /// The file for reading or seeking, with every written byte in it.
+    fn file_mut(&mut self) -> std::io::Result<Option<&mut File>> {
+        self.drain()?;
+        Ok(self.file.as_mut())
+    }
+
     fn rewind(&mut self) -> std::io::Result<()> {
+        self.drain()?;
         self.ensure()?.seek(SeekFrom::Start(0))?;
         Ok(())
     }
 
     fn into_file(mut self) -> Result<(File, u64)> {
+        self.drain()?;
         self.ensure()?;
         let mut file = self.file.take().expect("spool file installed");
         file.flush()?;
@@ -223,15 +303,24 @@ impl DiskSpool {
 
 impl Write for DiskSpool {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = self.ensure()?.write(bytes)?;
-        self.len = self
+        let len = self
             .len
-            .checked_add(written as u64)
+            .checked_add(bytes.len() as u64)
             .ok_or_else(|| std::io::Error::other("node property spool exceeds u64"))?;
-        Ok(written)
+        if self.pending.len() + bytes.len() > SPOOL_WRITE_BUFFER_BYTES {
+            self.drain()?;
+        }
+        if bytes.len() >= SPOOL_WRITE_BUFFER_BYTES {
+            self.ensure()?.write_all(bytes)?;
+        } else {
+            self.pending.extend_from_slice(bytes);
+        }
+        self.len = len;
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        self.drain()?;
         self.ensure()?.flush()
     }
 }
@@ -242,6 +331,16 @@ pub enum PropertyCell {
     Absent,
     Null,
     Value(Value),
+}
+
+/// Physical-ordinal span of one page of one property
+/// ([`NodePropertyPageReader::property_page_spans`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertyPageSpan {
+    pub first_ordinal: u64,
+    pub last_ordinal: u64,
+    pub row_count: u32,
+    pub decoded_len: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -418,11 +517,14 @@ impl CellSorter {
             return Ok(());
         }
         self.buffered.sort_unstable();
-        let mut file = create_spool_file()?;
+        // Anonymous scratch read back by this process: buffered, and not
+        // fsynced (a crash discards it either way).
+        let mut writer =
+            std::io::BufWriter::with_capacity(RUN_WRITE_BUFFER_BYTES, create_spool_file()?);
         for cell in &self.buffered {
-            write_run_cell(&mut file, cell)?;
+            write_run_cell(&mut writer, cell)?;
         }
-        file.sync_data()?;
+        let mut file = writer.into_inner().map_err(|error| error.into_error())?;
         file.seek(SeekFrom::Start(0))?;
         let run = SortRun {
             file,
@@ -507,7 +609,7 @@ impl PartialOrd for HeapCell {
 
 #[derive(Debug)]
 struct RunCursor {
-    file: File,
+    file: std::io::BufReader<File>,
     remaining: u64,
 }
 
@@ -523,7 +625,7 @@ impl CellMerge {
         let mut cursors: Vec<RunCursor> = runs
             .into_iter()
             .map(|run| RunCursor {
-                file: run.file,
+                file: std::io::BufReader::with_capacity(RUN_READ_BUFFER_BYTES, run.file),
                 remaining: run.count,
             })
             .collect();
@@ -562,11 +664,12 @@ fn merge_runs(runs: Vec<SortRun>) -> Result<SortRun> {
             .ok_or_else(|| Error::invariant("node property run count exceeds u64"))
     })?;
     let mut merge = CellMerge::new(runs)?;
-    let mut output = create_spool_file()?;
+    let mut writer =
+        std::io::BufWriter::with_capacity(RUN_WRITE_BUFFER_BYTES, create_spool_file()?);
     while let Some(cell) = merge.next_cell()? {
-        write_run_cell(&mut output, &cell)?;
+        write_run_cell(&mut writer, &cell)?;
     }
-    output.sync_data()?;
+    let mut output = writer.into_inner().map_err(|error| error.into_error())?;
     output.seek(SeekFrom::Start(0))?;
     Ok(SortRun {
         file: output,
@@ -574,7 +677,7 @@ fn merge_runs(runs: Vec<SortRun>) -> Result<SortRun> {
     })
 }
 
-fn write_run_cell(writer: &mut File, cell: &SortCell) -> Result<()> {
+fn write_run_cell(writer: &mut impl Write, cell: &SortCell) -> Result<()> {
     let property_len = u32::try_from(cell.property.len())
         .map_err(|_| Error::invariant("node property name exceeds u32"))?;
     let mut fixed = [0u8; RUN_RECORD_FIXED_LEN];
@@ -1095,6 +1198,8 @@ impl CatalogEntry {
 
 #[derive(Debug, Clone)]
 struct Header {
+    /// Object format: 1, or 2 with a key-column section.
+    version: u16,
     flags: u32,
     sst_id: [u8; 16],
     node_count: u64,
@@ -1115,13 +1220,20 @@ struct Header {
     catalog_xxh3: u64,
     index_xxh3: u64,
     payload_xxh3: u64,
+    /// Format 2: the key-column section, right after the payload (blocks
+    /// then directory). All zero in format 1.
+    keycol_offset: u64,
+    keycol_len: u64,
+    keycol_dir_len: u32,
+    keycol_dir_crc32: u32,
+    keycol_count: u32,
 }
 
 impl Header {
     fn encode(&self) -> Vec<u8> {
         let mut output = Vec::with_capacity(HEADER_LEN);
         output.extend_from_slice(&HEADER_MAGIC);
-        output.extend_from_slice(&NODE_PROPERTY_PAGES_FORMAT_VERSION.to_le_bytes());
+        output.extend_from_slice(&self.version.to_le_bytes());
         output.extend_from_slice(&(HEADER_LEN as u16).to_le_bytes());
         output.extend_from_slice(&self.flags.to_le_bytes());
         output.extend_from_slice(&self.sst_id);
@@ -1148,6 +1260,13 @@ impl Header {
         output.extend_from_slice(&self.catalog_xxh3.to_le_bytes());
         output.extend_from_slice(&self.index_xxh3.to_le_bytes());
         output.extend_from_slice(&self.payload_xxh3.to_le_bytes());
+        if self.version >= NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION {
+            output.extend_from_slice(&self.keycol_offset.to_le_bytes());
+            output.extend_from_slice(&self.keycol_len.to_le_bytes());
+            output.extend_from_slice(&self.keycol_dir_len.to_le_bytes());
+            output.extend_from_slice(&self.keycol_dir_crc32.to_le_bytes());
+            output.extend_from_slice(&self.keycol_count.to_le_bytes());
+        }
         output.resize(HEADER_LEN - 4, 0);
         let crc = crc32fast::hash(&output);
         output.extend_from_slice(&crc.to_le_bytes());
@@ -1164,7 +1283,7 @@ impl Header {
         }
         let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
         let header_len = u16::from_le_bytes(bytes[10..12].try_into().unwrap()) as usize;
-        if version != NODE_PROPERTY_PAGES_FORMAT_VERSION || header_len != HEADER_LEN {
+        if !node_property_pages_version_supported(version) || header_len != HEADER_LEN {
             return Err(corrupted(format!(
                 "unsupported node property header version={version} len={header_len}"
             )));
@@ -1174,14 +1293,29 @@ impl Header {
             return Err(corrupted("node property header CRC mismatch"));
         }
         let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let keycols = version >= NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION;
         if flags & !FLAG_COMPLETE != 0
             || bytes[132..136].iter().any(|byte| *byte != 0)
-            || bytes[160..HEADER_LEN - 4].iter().any(|byte| *byte != 0)
+            || (!keycols && bytes[160..HEADER_LEN - 4].iter().any(|byte| *byte != 0))
         {
             return Err(corrupted("node property header reserved bytes non-zero"));
         }
+        let payload_offset = u64::from_le_bytes(bytes[88..96].try_into().unwrap());
+        let payload_len = u64::from_le_bytes(bytes[96..104].try_into().unwrap());
         Ok((
             Self {
+                version,
+                // Format 1 has no section: it starts and ends where the
+                // payload ends (geometry validation checks the sum).
+                keycol_offset: if keycols {
+                    u64::from_le_bytes(bytes[160..168].try_into().unwrap())
+                } else {
+                    payload_offset.saturating_add(payload_len)
+                },
+                keycol_len: u64::from_le_bytes(bytes[168..176].try_into().unwrap()),
+                keycol_dir_len: u32::from_le_bytes(bytes[176..180].try_into().unwrap()),
+                keycol_dir_crc32: u32::from_le_bytes(bytes[180..184].try_into().unwrap()),
+                keycol_count: u32::from_le_bytes(bytes[184..188].try_into().unwrap()),
                 flags,
                 sst_id: bytes[16..32].try_into().unwrap(),
                 node_count: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
@@ -1280,6 +1414,10 @@ pub struct NodePropertyBuildStats {
     pub value_spool_bytes: u64,
     pub peak_sort_memory_bytes: usize,
     pub peak_page_memory_bytes: usize,
+    /// Largest in-memory footprint of one key-column builder (one window of
+    /// values and bitmaps plus compressed frames below the spill threshold);
+    /// properties are built one at a time.
+    pub peak_key_column_memory_bytes: usize,
     pub size_bytes: u64,
 }
 
@@ -1292,9 +1430,16 @@ pub struct NodePropertyPageUpload {
     stats: NodePropertyBuildStats,
     sst_id: Uuid,
     content_xxh3: u64,
+    format_version: u16,
 }
 
 impl NodePropertyPageUpload {
+    /// Object format written: [`NODE_PROPERTY_PAGES_FORMAT_VERSION`] or
+    /// [`NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION`].
+    pub fn format_version(&self) -> u16 {
+        self.format_version
+    }
+
     pub fn size_bytes(&self) -> u64 {
         self.size_bytes
     }
@@ -1435,13 +1580,30 @@ impl NodePropertyPageBuilder {
         let mut copy_buffer = vec![0u8; COPY_BUFFER_BYTES];
         let mut peak_page_memory_bytes = copy_buffer.len();
         let mut current: Option<PropertyBuildState> = None;
+        let version = if config.key_columns {
+            NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION
+        } else {
+            NODE_PROPERTY_PAGES_FORMAT_VERSION
+        };
+        let mut keycol_blocks = DiskSpool::default();
+        let mut keycols = super::key_columns::KeyColumnSectionWriter::default();
+        let mut peak_key_column_memory_bytes = 0usize;
 
         while let Some(cell) = cells.next_cell()? {
             let changed = current
                 .as_ref()
                 .is_some_and(|property| property.name.as_bytes() != cell.property);
             if changed {
-                let finished = current.take().expect("property exists when changed");
+                let mut finished = current.take().expect("property exists when changed");
+                if let Some(key) = finished.key.as_ref() {
+                    peak_key_column_memory_bytes =
+                        peak_key_column_memory_bytes.max(key.buffered_bytes());
+                }
+                if let Some(Some(column)) =
+                    finished.key.take().map(|key| key.finish()).transpose()?
+                {
+                    keycols.add(column, &mut keycol_blocks)?;
+                }
                 finish_property(
                     finished,
                     &config,
@@ -1468,7 +1630,12 @@ impl NodePropertyPageBuilder {
                 }
                 let name = String::from_utf8(cell.property.clone())
                     .map_err(|error| corrupted(format!("sorted property is not UTF-8: {error}")))?;
-                current = Some(PropertyBuildState::new(name, property_count - 1, index.len));
+                current = Some(PropertyBuildState::new(
+                    name,
+                    property_count - 1,
+                    index.len,
+                    config.key_columns,
+                ));
             }
             current.as_mut().expect("property installed").push(
                 cell,
@@ -1484,7 +1651,14 @@ impl NodePropertyPageBuilder {
                 &mut peak_page_memory_bytes,
             )?;
         }
-        if let Some(finished) = current {
+        if let Some(mut finished) = current {
+            if let Some(key) = finished.key.as_ref() {
+                peak_key_column_memory_bytes =
+                    peak_key_column_memory_bytes.max(key.buffered_bytes());
+            }
+            if let Some(Some(column)) = finished.key.take().map(|key| key.finish()).transpose()? {
+                keycols.add(column, &mut keycol_blocks)?;
+            }
             finish_property(
                 finished,
                 &config,
@@ -1519,13 +1693,38 @@ impl NodePropertyPageBuilder {
         let payload_offset = index_offset
             .checked_add(index.len)
             .ok_or_else(|| Error::invariant("node property payload offset exceeds u64"))?;
-        let footer_offset = payload_offset
+        let keycol_offset = payload_offset
             .checked_add(payload.len)
+            .ok_or_else(|| Error::invariant("node property key-column offset exceeds u64"))?;
+        let keycol_count = keycols.column_count();
+        let directory = if keycol_count > 0 {
+            keycols.directory()
+        } else {
+            Vec::new()
+        };
+        if keycols.blocks_len() != keycol_blocks.len {
+            return Err(Error::invariant("key-column block accounting mismatch"));
+        }
+        keycol_blocks.write_all(&directory)?;
+        let keycol_dir_crc32 = if keycol_count > 0 {
+            crc32fast::hash(&directory)
+        } else {
+            0
+        };
+        let footer_offset = keycol_offset
+            .checked_add(keycol_blocks.len)
             .ok_or_else(|| Error::invariant("node property footer offset exceeds u64"))?;
         let object_len = footer_offset
             .checked_add(FOOTER_LEN as u64)
             .ok_or_else(|| Error::invariant("node property object length exceeds u64"))?;
         let header = Header {
+            version,
+            keycol_offset,
+            keycol_len: keycol_blocks.len,
+            keycol_dir_len: u32::try_from(directory.len())
+                .map_err(|_| Error::invariant("key-column directory exceeds u32"))?,
+            keycol_dir_crc32,
+            keycol_count,
             flags: FLAG_COMPLETE,
             sst_id: *sst_id.as_bytes(),
             node_count,
@@ -1572,6 +1771,11 @@ impl NodePropertyPageBuilder {
         let (catalog_file, _) = catalog.into_file()?;
         let (index_file, _) = index.into_file()?;
         let (payload_file, _) = payload.into_file()?;
+        let keycol_file = if keycol_blocks.len > 0 {
+            Some(keycol_blocks.into_file()?.0)
+        } else {
+            None
+        };
         let (footer_file, _) = footer_spool.into_file()?;
         let stats = NodePropertyBuildStats {
             node_count,
@@ -1581,20 +1785,20 @@ impl NodePropertyPageBuilder {
             value_spool_bytes,
             peak_sort_memory_bytes,
             peak_page_memory_bytes,
+            peak_key_column_memory_bytes,
             size_bytes: object_len,
         };
         Ok(NodePropertyPageUpload {
-            files: vec![
-                header_file,
-                catalog_file,
-                index_file,
-                payload_file,
-                footer_file,
-            ],
+            files: [header_file, catalog_file, index_file, payload_file]
+                .into_iter()
+                .chain(keycol_file)
+                .chain([footer_file])
+                .collect(),
             size_bytes: object_len,
             stats,
             sst_id,
             content_xxh3: aggregate_xxh3,
+            format_version: version,
         })
     }
 }
@@ -1612,11 +1816,14 @@ struct PropertyBuildState {
     index_crc: crc32fast::Hasher,
     index_hash: Xxh3,
     page: PageBuildState,
+    /// Format 2: this property's key column while it still fits one kind.
+    key: Option<super::key_columns::KeyColumnBuilder>,
 }
 
 impl PropertyBuildState {
-    fn new(name: String, property_id: u32, index_offset: u64) -> Self {
+    fn new(name: String, property_id: u32, index_offset: u64, key_columns: bool) -> Self {
         Self {
+            key: key_columns.then(|| super::key_columns::KeyColumnBuilder::new(property_id)),
             name,
             property_id,
             index_offset,
@@ -1630,6 +1837,25 @@ impl PropertyBuildState {
             index_hash: Xxh3::new(),
             page: PageBuildState::default(),
         }
+    }
+
+    /// Feed the key column the cell [`PageBuildState::push`] just copied:
+    /// its canonical bytes are then the first `len` bytes of `copy_buffer`
+    /// whenever they fit it (always, for a value a key column can hold).
+    fn push_key_cell(&mut self, cell: &SortCell, copy_buffer: &[u8]) -> Result<()> {
+        let Some(key) = self.key.as_mut().filter(|key| key.viable()) else {
+            return Ok(());
+        };
+        let len = cell.value.len as usize;
+        if cell.state == 0 {
+            return key.push(cell.ordinal, None);
+        }
+        if len > super::key_columns::KEY_COLUMN_MAX_CANONICAL_BYTES || len > copy_buffer.len() {
+            // Too long for a key column: an empty slice is never a canonical
+            // value, so this drops the column.
+            return key.push(cell.ordinal, Some(&[]));
+        }
+        key.push(cell.ordinal, Some(&copy_buffer[..len]))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1679,6 +1905,7 @@ impl PropertyBuildState {
             )));
         }
         self.page.push(&cell, values, copy_buffer)?;
+        self.push_key_cell(&cell, copy_buffer)?;
         *peak_page_memory_bytes = (*peak_page_memory_bytes).max(copy_buffer.len());
         self.entry_count = self
             .entry_count
@@ -1754,8 +1981,7 @@ fn copy_value_extent(
         ));
     }
     let reader = source
-        .file
-        .as_mut()
+        .file_mut()?
         .ok_or_else(|| corrupted("node property canonical value spool disappeared"))?;
     reader.seek(SeekFrom::Start(extent.offset))?;
     let mut remaining = u64::from(extent.len);
@@ -1785,6 +2011,8 @@ pub struct NodePropertyPageReader {
     config: NodePropertyPageConfig,
     header: Header,
     catalog: Vec<CatalogEntry>,
+    /// Format 2: the key-column directory, read and validated at open.
+    key_columns: Arc<Vec<Arc<super::key_columns::KeyColumnMeta>>>,
 }
 
 impl NodePropertyPageReader {
@@ -1834,12 +2062,109 @@ impl NodePropertyPageReader {
             return Err(corrupted("node property catalog checksum mismatch"));
         }
         let catalog = decode_catalog(&catalog_bytes, &header, &config)?;
+        let key_columns = if header.keycol_count == 0 {
+            Vec::new()
+        } else {
+            let dir_start = header
+                .footer_offset
+                .checked_sub(u64::from(header.keycol_dir_len))
+                .ok_or_else(|| corrupted("key-column directory starts before the object"))?;
+            let directory = source.read_range(dir_start..header.footer_offset).await?;
+            if crc32fast::hash(&directory) != header.keycol_dir_crc32 {
+                return Err(corrupted("key-column directory checksum mismatch"));
+            }
+            let metas = super::key_columns::decode_directory(
+                &directory,
+                header.keycol_count,
+                header.keycol_len - u64::from(header.keycol_dir_len),
+                header.node_count,
+                header.property_count,
+            )?;
+            for meta in &metas {
+                // A column holds exactly the cells the property's pages hold.
+                let entry = catalog
+                    .get(meta.property_id as usize)
+                    .ok_or_else(|| corrupted("key column names no catalog property"))?;
+                if entry.entry_count != meta.present_count {
+                    return Err(corrupted(format!(
+                        "key column of '{}' has {} cells, its pages {}",
+                        entry.name, meta.present_count, entry.entry_count
+                    )));
+                }
+            }
+            metas.into_iter().map(Arc::new).collect()
+        };
         Ok(Self {
             source,
             config,
             header,
             catalog,
+            key_columns: Arc::new(key_columns),
         })
+    }
+
+    /// Object format: [`NODE_PROPERTY_PAGES_FORMAT_VERSION`] or
+    /// [`NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION`].
+    pub fn format_version(&self) -> u16 {
+        self.header.version
+    }
+
+    /// Names of the properties that have a key column (format 2).
+    pub fn key_column_names(&self) -> impl Iterator<Item = &str> {
+        self.key_columns
+            .iter()
+            .filter_map(|meta| self.catalog.get(meta.property_id as usize))
+            .map(|entry| entry.name.as_str())
+    }
+
+    /// Directory entry of `property`'s key column, when it has one.
+    pub fn key_column_meta(&self, property: &str) -> Option<&super::key_columns::KeyColumnMeta> {
+        let id = self
+            .catalog
+            .binary_search_by(|entry| entry.name.as_str().cmp(property))
+            .ok()? as u32;
+        self.key_columns
+            .binary_search_by(|meta| meta.property_id.cmp(&id))
+            .ok()
+            .map(|index| self.key_columns[index].as_ref())
+    }
+
+    /// Read, checksum and decode `property`'s key column: `None` when the
+    /// object has none for it (format 1, or a property that did not fit one
+    /// kind). One ranged read of the column's blocks.
+    pub async fn load_key_column(
+        &self,
+        property: &str,
+    ) -> Result<Option<super::key_columns::KeyColumn>> {
+        let Some(meta) = self.key_column_meta(property) else {
+            return Ok(None);
+        };
+        let id = meta.property_id;
+        let meta = self
+            .key_columns
+            .iter()
+            .find(|meta| meta.property_id == id)
+            .cloned()
+            .expect("meta found above");
+        let span = meta
+            .span()
+            .ok_or_else(|| corrupted("key column without blocks"))?;
+        let start = self
+            .header
+            .keycol_offset
+            .checked_add(span.start)
+            .ok_or_else(|| corrupted("key-column range overflows"))?;
+        let end = self
+            .header
+            .keycol_offset
+            .checked_add(span.end)
+            .ok_or_else(|| corrupted("key-column range overflows"))?;
+        if end > self.header.footer_offset - u64::from(self.header.keycol_dir_len) {
+            return Err(corrupted("key-column blocks overlap the directory"));
+        }
+        let area = self.source.read_range(start..end).await?;
+        crate::cancel::check()?;
+        super::key_columns::KeyColumn::decode(meta, &area, self.header.node_count).map(Some)
     }
 
     pub fn sst_id(&self) -> Uuid {
@@ -1885,17 +2210,24 @@ impl NodePropertyPageReader {
     }
 
     pub fn resident_metadata_bytes(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(
-            self.catalog
-                .iter()
-                .map(|entry| {
-                    entry
-                        .name
-                        .capacity()
-                        .saturating_add(std::mem::size_of::<CatalogEntry>())
-                })
-                .sum::<usize>(),
-        )
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.catalog
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .name
+                            .capacity()
+                            .saturating_add(std::mem::size_of::<CatalogEntry>())
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                self.key_columns
+                    .iter()
+                    .map(|meta| meta.resident_bytes())
+                    .sum::<usize>(),
+            )
     }
 
     /// Cumulative logical range-I/O issued by this reader. Exposed for
@@ -2497,6 +2829,68 @@ impl NodePropertyPageReader {
         self.source.read_ranges(&ranges).await
     }
 
+    /// The physical-ordinal span of every page of `property`, in page order,
+    /// or `None` when no row of this SST has the property (3.7 projected
+    /// point reads). Reads and validates the property's page index only.
+    pub async fn property_page_spans(
+        &self,
+        property: &str,
+    ) -> Result<Option<Vec<PropertyPageSpan>>> {
+        validate_projection_names(&[property.to_string()], &self.config)?;
+        let Some(catalog) = self.catalog_entry(property) else {
+            return Ok(None);
+        };
+        let pages = self.load_property_index(catalog).await?;
+        Ok(Some(
+            pages
+                .iter()
+                .map(|page| PropertyPageSpan {
+                    first_ordinal: page.first_ordinal,
+                    last_ordinal: page.last_ordinal,
+                    row_count: page.row_count,
+                    decoded_len: page.decoded_len,
+                })
+                .collect(),
+        ))
+    }
+
+    /// Every row of page `page` of `property` as `(ordinal, cell)`, ordinals
+    /// ascending; the page is checksummed and its row order validated as in
+    /// [`Self::project_node_ids`]. Errors when the page does not exist.
+    pub async fn decode_property_page(
+        &self,
+        property: &str,
+        page: usize,
+    ) -> Result<Vec<(u64, PropertyCell)>> {
+        validate_projection_names(&[property.to_string()], &self.config)?;
+        let catalog = self
+            .catalog_entry(property)
+            .ok_or_else(|| Error::invariant("node property page of an absent property"))?;
+        let pages = self.load_property_index(catalog).await?;
+        let entry = pages
+            .get(page)
+            .ok_or_else(|| Error::invariant("node property page index out of range"))?;
+        let encoded = self.read_payload_page(entry).await?;
+        crate::cancel::check()?;
+        let mut rows = Vec::with_capacity(entry.row_count as usize);
+        walk_page_rows(
+            &encoded,
+            entry,
+            self.header.sst_id,
+            &self.config,
+            |_, ordinal, present, value| {
+                let cell = if present {
+                    PropertyCell::Value(decode_top_level_value(value, &self.config)?)
+                } else {
+                    PropertyCell::Null
+                };
+                rows.push((ordinal, cell));
+                Ok(())
+            },
+        )?;
+        Ok(rows)
+    }
+
     fn catalog_entry(&self, property: &str) -> Option<&CatalogEntry> {
         self.catalog
             .binary_search_by(|entry| entry.name.as_str().cmp(property))
@@ -2559,11 +2953,19 @@ fn validate_header_geometry(
                 .index_offset
                 .checked_add(header.index_len)
                 .ok_or_else(|| corrupted("node property index end overflows"))?
-        || header.footer_offset
+        || header.keycol_offset
             != header
                 .payload_offset
                 .checked_add(header.payload_len)
                 .ok_or_else(|| corrupted("node property payload end overflows"))?
+        || header.footer_offset
+            != header
+                .keycol_offset
+                .checked_add(header.keycol_len)
+                .ok_or_else(|| corrupted("node property key-column end overflows"))?
+        || u64::from(header.keycol_dir_len) > header.keycol_len
+        || (header.keycol_len == 0) != (header.keycol_count == 0)
+        || (header.keycol_count == 0 && header.keycol_dir_crc32 != 0)
         || header.footer_len != FOOTER_LEN as u64
         || header
             .footer_offset
@@ -3508,8 +3910,7 @@ fn copy_exact_spool(
 ) -> Result<()> {
     let len = source.len;
     let reader = source
-        .file
-        .as_mut()
+        .file_mut()?
         .ok_or_else(|| Error::invariant("node property source spool disappeared"))?;
     copy_exact_reader(reader, len, destination, buffer)
 }
@@ -3538,8 +3939,7 @@ fn spool_checksums(spool: &mut DiskSpool) -> Result<(u32, u64)> {
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     let len = spool.len;
     let reader = spool
-        .file
-        .as_mut()
+        .file_mut()?
         .ok_or_else(|| Error::invariant("node property checksum spool disappeared"))?;
     let mut remaining = len;
     while remaining > 0 {
@@ -3622,7 +4022,8 @@ mod tests {
         let expected_len = upload.size_bytes();
         let (files, len) = upload.into_files();
         assert_eq!(len, expected_len);
-        assert_eq!(files.len(), 5);
+        // Five sections, six with a key-column section (format 2).
+        assert!((5..=6).contains(&files.len()));
         let mut body = Vec::with_capacity(len as usize);
         for mut file in files {
             file.read_to_end(&mut body).unwrap();
@@ -3669,6 +4070,7 @@ mod tests {
             max_index_query_bytes: 1024 * 1024,
             max_query_rows: 100_000,
             compress_pages: true,
+            key_columns: true,
         }
     }
 

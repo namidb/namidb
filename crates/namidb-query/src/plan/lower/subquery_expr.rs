@@ -10,12 +10,343 @@
 
 use super::*;
 
-/// `true` when `expr` holds a COUNT/COLLECT subquery in a position the
-/// hoist reaches (see [`hoist_subqueries`]).
+/// `true` when `expr` holds something lowering must hoist out of row-by-row
+/// evaluation (see [`hoist_subqueries`]): a COUNT/COLLECT subquery, an
+/// EXISTS or pattern predicate, a pattern comprehension, or a list
+/// comprehension / quantifier whose body holds one of these.
 pub(super) fn contains_hoistable_subquery(expr: &Expression) -> bool {
+    hoistable(expr)
+}
+
+/// A form that reads the graph and so cannot be evaluated row by row.
+fn is_graph_expression(expr: &Expression) -> bool {
+    matches!(
+        expr.kind,
+        ExpressionKind::Subquery(_)
+            | ExpressionKind::Exists(_)
+            | ExpressionKind::ExistsSubquery(_)
+            | ExpressionKind::PatternComprehension(_)
+    ) || endpoint_call(expr).is_some()
+}
+
+/// `startNode(r)` (`Some(true)`) or `endNode(r)` (`Some(false)`). A
+/// relationship value holds its endpoints' ids only, so the node is read
+/// from the graph, by a `NodeById` lookup the call is hoisted into.
+fn endpoint_call(expr: &Expression) -> Option<bool> {
+    let ExpressionKind::FunctionCall {
+        name,
+        args,
+        distinct: false,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if args.len() != 1 || name.segments.len() != 1 {
+        return None;
+    }
+    match name.segments[0].name.to_ascii_lowercase().as_str() {
+        "startnode" => Some(true),
+        "endnode" => Some(false),
+        _ => None,
+    }
+}
+
+/// Hoist every `startNode(x)` / `endNode(x)` in `where_` whose argument
+/// reads only variables bound before the `MATCH` onto `plan`, the `MATCH`'s
+/// input, so each is looked up once per input row instead of once per
+/// pattern match (IC14 compares the ends of a path relationship with the
+/// nodes of a pattern comprehension). The hoisted columns are pushed to
+/// `introduced`: the caller takes them out of scope once the `WHERE` has
+/// read them, so `WITH *` / `RETURN *` do not see them.
+///
+/// 3.7: `startNode(r).key` hoists the property value rather than the node,
+/// so each match row carries a scalar instead of a copy of the node, and
+/// within one `WHERE` the same call on the same variable (`startNode(r)`,
+/// `startNode(r).id`) is looked up once and shared
+/// (`NAMIDB_ENDPOINT_VALUE_HOIST=0` hoists every call as a node, as before).
+pub(super) fn hoist_bound_endpoints(
+    where_: &mut Expression,
+    plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+    introduced: &mut Vec<String>,
+) -> Result<LogicalPlan, LowerError> {
+    let mut shared = Vec::new();
+    hoist_bound_endpoints_shared(where_, plan, ctx, introduced, &mut shared)
+}
+
+thread_local! {
+    static ENDPOINT_VALUE_TEST_SWITCH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override `NAMIDB_ENDPOINT_VALUE_HOIST` on the CURRENT thread (`None`
+/// restores the process setting). For differential tests.
+pub fn set_endpoint_value_hoist_for_tests(on: Option<bool>) {
+    ENDPOINT_VALUE_TEST_SWITCH.with(|cell| cell.set(on));
+}
+
+fn endpoint_value_hoist() -> bool {
+    static PROCESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ENDPOINT_VALUE_TEST_SWITCH
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| {
+            *PROCESS.get_or_init(|| {
+                std::env::var("NAMIDB_ENDPOINT_VALUE_HOIST")
+                    .map(|raw| {
+                        !matches!(
+                            raw.trim().to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        )
+                    })
+                    .unwrap_or(true)
+            })
+        })
+}
+
+/// `startNode(x)` / `endNode(x)` with `x` reading only bound variables:
+/// `Some((start, sharing key))`, the key set when `x` is a plain variable
+/// (the same call then always reads the same value within one `WHERE`).
+fn bound_endpoint_call(expr: &Expression, ctx: &LowerCtx) -> Option<(bool, Option<String>)> {
+    let start = endpoint_call(expr)?;
+    let ExpressionKind::FunctionCall { args, .. } = &expr.kind else {
+        unreachable!("checked")
+    };
+    let bound = !hoistable(&args[0])
+        && crate::optimize::expression_aliases(&args[0])
+            .iter()
+            .all(|a| ctx.bindings.contains(a));
+    if !bound {
+        return None;
+    }
+    let key = match &args[0].kind {
+        ExpressionKind::Variable(v) => {
+            Some(format!("{}({})", if start { "s" } else { "e" }, v.name))
+        }
+        _ => None,
+    };
+    Some((start, key))
+}
+
+fn hoist_bound_endpoints_shared(
+    where_: &mut Expression,
+    mut plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+    introduced: &mut Vec<String>,
+    shared: &mut Vec<(String, String)>,
+) -> Result<LogicalPlan, LowerError> {
+    let value_hoist = endpoint_value_hoist();
+    if value_hoist {
+        if let ExpressionKind::Property(p) = &where_.kind {
+            if let Some((start, key)) = bound_endpoint_call(&p.target, ctx) {
+                let key = key.map(|k| format!("{k}.{}", p.key.name));
+                if let Some((_, alias)) = shared.iter().find(|(k, _)| Some(k) == key.as_ref()) {
+                    *where_ = var(alias, where_.span);
+                    return Ok(plan);
+                }
+                let span = where_.span;
+                let ExpressionKind::FunctionCall { args, .. } = &p.target.kind else {
+                    unreachable!("checked")
+                };
+                let arg = args[0].clone();
+                let property_key = p.key.clone();
+                let imports: Vec<String> = crate::optimize::expression_aliases(&arg)
+                    .into_iter()
+                    .filter(|a| ctx.bindings.contains(a))
+                    .collect();
+                let node_alias = fresh_name(ctx, "end");
+                let value_alias = fresh_name(ctx, "endv");
+                let id_fn = if start { " startnodeid" } else { " endnodeid" };
+                let lookup = LogicalPlan::NodeById {
+                    input: Box::new(LogicalPlan::Argument { bindings: imports }),
+                    label: None,
+                    alias: node_alias.clone(),
+                    id: Expression {
+                        kind: ExpressionKind::FunctionCall {
+                            name: ast::QualifiedName {
+                                segments: vec![ast::Identifier::new(id_fn, span)],
+                                span,
+                            },
+                            args: vec![arg],
+                            distinct: false,
+                        },
+                        span,
+                    },
+                };
+                // Only the value leaves the subplan: the node is read for it
+                // and dropped. A missing node finds no row and pads null, as
+                // `null.key` is null.
+                let subplan = LogicalPlan::Project {
+                    input: Box::new(lookup),
+                    items: vec![ProjectionItem {
+                        expression: Expression {
+                            kind: ExpressionKind::Property(Box::new(ast::PropertyAccess {
+                                target: var(&node_alias, span),
+                                key: property_key,
+                                span,
+                            })),
+                            span,
+                        },
+                        alias: value_alias.clone(),
+                    }],
+                    distinct: false,
+                    discard_input_bindings: true,
+                };
+                plan = LogicalPlan::Apply {
+                    input: Box::new(plan),
+                    subplan: Box::new(subplan),
+                    optional: Some(vec![value_alias.clone()]),
+                };
+                ctx.bindings.insert(value_alias.clone());
+                introduced.push(value_alias.clone());
+                if let Some(key) = key {
+                    shared.push((key, value_alias.clone()));
+                }
+                *where_ = var(&value_alias, span);
+                return Ok(plan);
+            }
+        }
+    }
+    if let Some((_, key)) = bound_endpoint_call(where_, ctx) {
+        if value_hoist {
+            if let Some((_, alias)) = shared.iter().find(|(k, _)| Some(k) == key.as_ref()) {
+                *where_ = var(alias, where_.span);
+                return Ok(plan);
+            }
+        }
+        plan = hoist_subqueries(where_, plan, ctx, introduced)?;
+        if let (true, Some(key), ExpressionKind::Variable(v)) = (value_hoist, key, &where_.kind) {
+            shared.push((key, v.name.clone()));
+        }
+        return Ok(plan);
+    }
+    use ExpressionKind as K;
+    let mut children: Vec<&mut Expression> = Vec::new();
+    match &mut where_.kind {
+        K::Property(p) => children.push(&mut p.target),
+        K::Unary { expr, .. } | K::IsNull { expr, .. } => children.push(expr),
+        K::Binary { left, right, .. } => {
+            children.push(left);
+            children.push(right);
+        }
+        K::In { item, list } => {
+            children.push(item);
+            children.push(list);
+        }
+        K::StringTest {
+            target, pattern, ..
+        } => {
+            children.push(target);
+            children.push(pattern);
+        }
+        K::FunctionCall { args, .. } => children.extend(args.iter_mut()),
+        K::List(items) => children.extend(items.iter_mut()),
+        K::Case {
+            scrutinee,
+            branches,
+            otherwise,
+        } => {
+            if let Some(s) = scrutinee {
+                children.push(s);
+            }
+            for b in branches.iter_mut() {
+                children.push(&mut b.when);
+                children.push(&mut b.then);
+            }
+            if let Some(o) = otherwise {
+                children.push(o);
+            }
+        }
+        _ => {}
+    }
+    for child in children {
+        plan = hoist_bound_endpoints_shared(child, plan, ctx, introduced, shared)?;
+    }
+    Ok(plan)
+}
+
+/// `true` when a graph form occurs anywhere in `expr`, loop bodies
+/// included.
+fn contains_graph_expression(expr: &Expression) -> bool {
     let mut found = false;
-    visit_hoistable(expr, &mut |_| found = true);
+    ast::visit_expression_tree(expr, &mut |e| {
+        found |= is_graph_expression(e);
+    });
     found
+}
+
+/// `true` when `expr` names an aggregate function anywhere.
+fn contains_aggregate(expr: &Expression) -> bool {
+    let mut found = false;
+    ast::visit_expression_tree(expr, &mut |e| {
+        if let ExpressionKind::FunctionCall { name, .. } = &e.kind {
+            found |= matches!(
+                name.joined().to_ascii_lowercase().as_str(),
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "collect"
+                    | "stdev"
+                    | "stdevp"
+                    | "percentilecont"
+                    | "percentiledisc"
+            );
+        }
+    });
+    found
+}
+
+/// A list comprehension whose body reads the graph, rewritten by
+/// [`hoist_comprehension`]. Its list must not aggregate: the rewrite
+/// evaluates the list before the projection's aggregation.
+fn rewritable_comprehension(lc: &ast::ListComprehension) -> bool {
+    let body_reads_graph = lc.predicate.as_ref().is_some_and(contains_graph_expression)
+        || lc
+            .projection
+            .as_ref()
+            .is_some_and(contains_graph_expression);
+    body_reads_graph && !contains_aggregate(&lc.list)
+}
+
+fn rewritable_quantifier(q: &ast::Quantifier) -> bool {
+    contains_graph_expression(&q.predicate) && !contains_aggregate(&q.list)
+}
+
+fn hoistable(expr: &Expression) -> bool {
+    use ExpressionKind as K;
+    match &expr.kind {
+        K::Subquery(_) | K::Exists(_) | K::ExistsSubquery(_) | K::PatternComprehension(_) => true,
+        K::ListComprehension(lc) => hoistable(&lc.list) || rewritable_comprehension(lc),
+        K::Quantifier(q) => hoistable(&q.list) || rewritable_quantifier(q),
+        K::Reduce(r) => hoistable(&r.init) || hoistable(&r.list),
+        K::Property(p) => hoistable(&p.target),
+        K::Index { target, index } => hoistable(target) || hoistable(index),
+        K::Range { target, from, to } => {
+            hoistable(target) || [from, to].into_iter().flatten().any(|e| hoistable(e))
+        }
+        K::Unary { expr, .. } | K::IsNull { expr, .. } => hoistable(expr),
+        K::Binary { left, right, .. } => hoistable(left) || hoistable(right),
+        K::In { item, list } => hoistable(item) || hoistable(list),
+        K::StringTest {
+            target, pattern, ..
+        } => hoistable(target) || hoistable(pattern),
+        K::FunctionCall { args, .. } => endpoint_call(expr).is_some() || args.iter().any(hoistable),
+        K::Case {
+            scrutinee,
+            branches,
+            otherwise,
+        } => {
+            scrutinee.as_deref().is_some_and(hoistable)
+                || branches
+                    .iter()
+                    .any(|b| hoistable(&b.when) || hoistable(&b.then))
+                || otherwise.as_deref().is_some_and(hoistable)
+        }
+        K::List(items) => items.iter().any(hoistable),
+        K::Map(m) => m.entries.iter().any(|(_, v)| hoistable(v)),
+        K::Variable(_) | K::Parameter(_) | K::Literal(_) | K::Star => false,
+    }
 }
 
 fn visit_hoistable(expr: &Expression, f: &mut dyn FnMut(&ast::SubqueryExpression)) {
@@ -97,8 +428,79 @@ pub(super) fn hoist_subqueries(
     introduced: &mut Vec<String>,
 ) -> Result<LogicalPlan, LowerError> {
     use ExpressionKind as K;
-    if let K::Subquery(sq) = &expr.kind {
-        let (subplan, alias, replacement) = lower_subquery_expression(sq, ctx)?;
+    let span = expr.span;
+    let as_subquery = match &expr.kind {
+        K::Subquery(sq) => Some((**sq).clone()),
+        // `EXISTS(pattern)`, a bare pattern predicate and `EXISTS { … }`
+        // outside a WHERE conjunct (`RETURN NOT (a)--(b) AS isNew`,
+        // `WHERE x OR (a)--(b)`): a count of at most one match, compared
+        // with zero.
+        K::Exists(element) => Some(exists_as_count(
+            ast::MatchClause {
+                optional: false,
+                patterns: vec![ast::PatternPart {
+                    binding: None,
+                    element: (**element).clone(),
+                    span: element.span,
+                    shortest_path: None,
+                }],
+                where_: None,
+                span,
+            },
+            span,
+        )),
+        K::ExistsSubquery(mc) => Some(exists_as_count((**mc).clone(), span)),
+        // A pattern comprehension that is not a whole projection item (those
+        // become a `PatternList`): `COLLECT { MATCH p WHERE w RETURN e }`.
+        K::PatternComprehension(pc) => Some(pattern_comprehension_as_collect(pc, ctx)),
+        _ => None,
+    };
+    if let Some(start) = endpoint_call(expr) {
+        // `startNode(r)`: a `NodeById` of `r`'s start node, correlated on
+        // the variables `r` reads; a null or non-relationship argument
+        // finds nothing and pads null.
+        let K::FunctionCall { args, .. } = &mut expr.kind else {
+            unreachable!("checked")
+        };
+        if hoistable(&args[0]) {
+            plan = hoist_subqueries(&mut args[0], plan, ctx, introduced)?;
+        }
+        let arg = args[0].clone();
+        let imports: Vec<String> = crate::optimize::expression_aliases(&arg)
+            .into_iter()
+            .filter(|a| ctx.bindings.contains(a))
+            .collect();
+        let alias = fresh_name(ctx, "end");
+        let id_fn = if start { " startnodeid" } else { " endnodeid" };
+        let subplan = LogicalPlan::NodeById {
+            input: Box::new(LogicalPlan::Argument { bindings: imports }),
+            label: None,
+            alias: alias.clone(),
+            id: Expression {
+                kind: K::FunctionCall {
+                    name: ast::QualifiedName {
+                        segments: vec![ast::Identifier::new(id_fn, span)],
+                        span,
+                    },
+                    args: vec![arg],
+                    distinct: false,
+                },
+                span,
+            },
+        };
+        plan = LogicalPlan::Apply {
+            input: Box::new(plan),
+            subplan: Box::new(subplan),
+            optional: Some(vec![alias.clone()]),
+        };
+        ctx.bindings.insert(alias.clone());
+        introduced.push(alias.clone());
+        *expr = var(&alias, span);
+        return Ok(plan);
+    }
+    if let Some(sq) = as_subquery {
+        let is_exists = matches!(expr.kind, K::Exists(_) | K::ExistsSubquery(_));
+        let (subplan, alias, replacement) = lower_subquery_expression(&sq, ctx)?;
         plan = LogicalPlan::Apply {
             input: Box::new(plan),
             subplan: Box::new(subplan),
@@ -106,8 +508,59 @@ pub(super) fn hoist_subqueries(
         };
         ctx.bindings.insert(alias.clone());
         introduced.push(alias);
-        *expr = replacement;
+        *expr = if is_exists {
+            Expression {
+                kind: K::Binary {
+                    op: BinaryOp::Gt,
+                    left: Box::new(replacement),
+                    right: Box::new(Expression {
+                        kind: K::Literal(Literal::Integer(0)),
+                        span,
+                    }),
+                },
+                span,
+            }
+        } else {
+            replacement
+        };
         return Ok(plan);
+    }
+    if let K::Quantifier(q) = &expr.kind {
+        if rewritable_quantifier(q) {
+            // `kind(x IN L WHERE P)` is `kind(b IN [x IN L | P] WHERE b)`: a
+            // quantifier depends only on its predicate's values, so compute
+            // them with the comprehension rewrite below.
+            let b = fresh_name(ctx, "qb");
+            let rewritten = Expression {
+                kind: K::Quantifier(Box::new(ast::Quantifier {
+                    kind: q.kind,
+                    variable: ast::Identifier::new(b.clone(), span),
+                    list: Expression {
+                        kind: K::ListComprehension(Box::new(ast::ListComprehension {
+                            variable: q.variable.clone(),
+                            list: q.list.clone(),
+                            predicate: None,
+                            projection: Some(q.predicate.clone()),
+                            span,
+                        })),
+                        span,
+                    },
+                    predicate: var(&b, span),
+                    span,
+                })),
+                span,
+            };
+            *expr = rewritten;
+            let K::Quantifier(q) = &mut expr.kind else {
+                unreachable!("just built")
+            };
+            return hoist_subqueries(&mut q.list, plan, ctx, introduced);
+        }
+    }
+    if let K::ListComprehension(lc) = &mut expr.kind {
+        if rewritable_comprehension(lc) {
+            return hoist_comprehension(expr, plan, ctx, introduced);
+        }
     }
     let mut children: Vec<&mut Expression> = Vec::new();
     match &mut expr.kind {
@@ -207,12 +660,242 @@ fn return_to_with(r: &ReturnClause) -> WithClause {
     }
 }
 
+fn single_query(clauses: Vec<Clause>, span: SourceSpan) -> ast::Query {
+    ast::Query {
+        head: ast::SingleQuery { clauses, span },
+        tail: Vec::new(),
+        explain: false,
+        explain_verbose: false,
+        explain_raw: false,
+        span,
+    }
+}
+
+fn return_one(
+    expression: Expression,
+    alias: String,
+    limit: Option<i64>,
+    span: SourceSpan,
+) -> Clause {
+    Clause::Return(ReturnClause {
+        distinct: false,
+        items: vec![AstProjectionItem {
+            expression,
+            alias: Some(ast::Identifier::new(alias, span)),
+            span,
+        }],
+        order_by: Vec::new(),
+        skip: None,
+        limit: limit.map(|n| Expression {
+            kind: ExpressionKind::Literal(Literal::Integer(n)),
+            span,
+        }),
+        span,
+    })
+}
+
+/// `EXISTS { MATCH … }` as `COUNT { MATCH … RETURN 1 LIMIT 1 }`: the count
+/// is 1 when a match exists, and the subquery stops at the first one.
+fn exists_as_count(mc: ast::MatchClause, span: SourceSpan) -> ast::SubqueryExpression {
+    let one = Expression {
+        kind: ExpressionKind::Literal(Literal::Integer(1)),
+        span,
+    };
+    ast::SubqueryExpression {
+        kind: ast::SubqueryKind::Count,
+        query: single_query(
+            vec![
+                Clause::Match(mc),
+                return_one(one, " one".to_string(), Some(1), span),
+            ],
+            span,
+        ),
+        span,
+    }
+}
+
+/// `[p = (a)-->(b) WHERE w | e]` as `COLLECT { MATCH p = (a)-->(b) WHERE w
+/// RETURN e }`: one element per match.
+fn pattern_comprehension_as_collect(
+    pc: &ast::PatternComprehension,
+    ctx: &mut LowerCtx,
+) -> ast::SubqueryExpression {
+    let span = pc.span;
+    let mc = ast::MatchClause {
+        optional: false,
+        patterns: vec![ast::PatternPart {
+            binding: pc.binding.clone(),
+            element: pc.pattern.clone(),
+            span: pc.pattern.span,
+            shortest_path: None,
+        }],
+        where_: pc.predicate.clone(),
+        span,
+    };
+    let value = fresh_name(ctx, "pv");
+    ast::SubqueryExpression {
+        kind: ast::SubqueryKind::Collect,
+        query: single_query(
+            vec![
+                Clause::Match(mc),
+                return_one(pc.projection.clone(), value, None, span),
+            ],
+            span,
+        ),
+        span,
+    }
+}
+
+/// Hoist a list comprehension whose body reads the graph,
+/// `[x IN L WHERE P | E]`, as a correlated subquery over the elements:
+///
+/// ```text
+/// CASE WHEN l IS NULL THEN NULL
+///      ELSE COLLECT { UNWIND l AS x WITH * WHERE P RETURN E } END
+/// ```
+///
+/// where `l` is a fresh column holding `L`, computed once per row. UNWIND
+/// keeps the list's order and duplicates and the subquery keeps its rows'
+/// order, so the result is the comprehension's element for element. The
+/// subquery does not import an outer `x`: the comprehension variable
+/// shadows it.
+fn hoist_comprehension(
+    expr: &mut Expression,
+    mut plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+    introduced: &mut Vec<String>,
+) -> Result<LogicalPlan, LowerError> {
+    use ExpressionKind as K;
+    let span = expr.span;
+    let K::ListComprehension(lc) = &mut expr.kind else {
+        unreachable!("caller checked the kind")
+    };
+    if hoistable(&lc.list) {
+        plan = hoist_subqueries(&mut lc.list, plan, ctx, introduced)?;
+    }
+    let list_column = fresh_name(ctx, "lcl");
+    plan = LogicalPlan::Project {
+        input: Box::new(plan),
+        items: vec![ProjectionItem {
+            expression: lc.list.clone(),
+            alias: list_column.clone(),
+        }],
+        distinct: false,
+        discard_input_bindings: false,
+    };
+    ctx.bindings.insert(list_column.clone());
+    introduced.push(list_column.clone());
+
+    let element = lc.variable.clone();
+    let mut clauses = vec![Clause::Unwind(UnwindClause {
+        list: var(&list_column, span),
+        alias: element.clone(),
+        span,
+    })];
+    if let Some(predicate) = &lc.predicate {
+        clauses.push(Clause::With(WithClause {
+            distinct: false,
+            items: vec![AstProjectionItem {
+                expression: Expression {
+                    kind: K::Star,
+                    span,
+                },
+                alias: None,
+                span,
+            }],
+            order_by: Vec::new(),
+            skip: None,
+            limit: None,
+            where_: Some(predicate.clone()),
+            span,
+        }));
+    }
+    let projection = lc
+        .projection
+        .clone()
+        .unwrap_or_else(|| var(&element.name, span));
+    let value = fresh_name(ctx, "lcv");
+    clauses.push(return_one(projection, value, None, span));
+    let sq = ast::SubqueryExpression {
+        kind: ast::SubqueryKind::Collect,
+        query: single_query(clauses, span),
+        span,
+    };
+    let (mut subplan, column, replacement) =
+        lower_subquery_expression_excluding(&sq, ctx, std::slice::from_ref(&element.name))?;
+    // 3.7: only the UNWIND reads the list column inside the subquery; the
+    // `WITH *` above it must not carry the whole list on every element's
+    // row (quadratic in the list's length), so the UNWIND can take it out.
+    drop_list_column_copy(&mut subplan, &list_column);
+    plan = LogicalPlan::Apply {
+        input: Box::new(plan),
+        subplan: Box::new(subplan),
+        optional: None,
+    };
+    ctx.bindings.insert(column.clone());
+    introduced.push(column);
+    *expr = Expression {
+        kind: K::Case {
+            scrutinee: None,
+            branches: vec![ast::CaseBranch {
+                when: Expression {
+                    kind: K::IsNull {
+                        expr: Box::new(var(&list_column, span)),
+                        negated: false,
+                    },
+                    span,
+                },
+                then: Expression {
+                    kind: K::Literal(Literal::Null),
+                    span,
+                },
+                span,
+            }],
+            otherwise: Some(Box::new(replacement)),
+        },
+        span,
+    };
+    Ok(plan)
+}
+
+/// Remove the `list_column = list_column` item of every row-replacing
+/// projection in `plan`: the hoisted comprehension's `WITH *` copies its
+/// fresh list column, which nothing but the UNWIND below it reads.
+fn drop_list_column_copy(plan: &mut LogicalPlan, list_column: &str) {
+    if let LogicalPlan::Project {
+        items,
+        discard_input_bindings: true,
+        distinct: false,
+        ..
+    } = plan
+    {
+        items.retain(|item| {
+            !(item.alias == list_column
+                && matches!(&item.expression.kind,
+                    ExpressionKind::Variable(ident) if ident.name == list_column))
+        });
+    }
+    for child in plan.children_mut() {
+        drop_list_column_copy(child, list_column);
+    }
+}
+
 /// Lower one subquery expression to `(subplan, column, replacement)`: the
 /// correlated subplan producing exactly one row with `column`, and the
 /// expression that takes the subquery's place in the outer expression.
 fn lower_subquery_expression(
     sq: &ast::SubqueryExpression,
     ctx: &mut LowerCtx,
+) -> Result<(LogicalPlan, String, Expression), LowerError> {
+    lower_subquery_expression_excluding(sq, ctx, &[])
+}
+
+/// [`lower_subquery_expression`] that does not import the outer variables
+/// named in `exclude` (the body binds its own).
+fn lower_subquery_expression_excluding(
+    sq: &ast::SubqueryExpression,
+    ctx: &mut LowerCtx,
+    exclude: &[String],
 ) -> Result<(LogicalPlan, String, Expression), LowerError> {
     let span = sq.span;
     let word = match sq.kind {
@@ -237,6 +920,7 @@ fn lower_subquery_expression(
         .bindings
         .iter()
         .filter(|b| all || named.contains(*b))
+        .filter(|b| !exclude.contains(*b))
         .cloned()
         .collect();
     let column = fresh_name(ctx, "sq");

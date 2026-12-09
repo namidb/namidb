@@ -115,16 +115,31 @@ impl ScanTargetsPlan {
     /// Account endpoints the hop just resolved one batch at a time.
     pub(crate) fn observe(&mut self, targets: &ExpandTargets, count: usize) {
         self.resolved = self.resolved.saturating_add(count as u64);
-        if let ExpandTargets::Views(views, _) = targets {
-            for view in views.values() {
-                if self.sample_views >= SAMPLE_VIEWS {
-                    break;
+        match targets {
+            ExpandTargets::Views(views, _) => {
+                for view in views.values() {
+                    if self.sample_views >= SAMPLE_VIEWS {
+                        break;
+                    }
+                    self.sample_bytes = self
+                        .sample_bytes
+                        .saturating_add(projected_bytes(view, &self.keep));
+                    self.sample_views += 1;
                 }
-                self.sample_bytes = self
-                    .sample_bytes
-                    .saturating_add(projected_bytes(view, &self.keep));
-                self.sample_views += 1;
             }
+            // Already projected to the kept properties.
+            ExpandTargets::Bound(values, _) => {
+                for value in values.values() {
+                    if self.sample_views >= SAMPLE_VIEWS {
+                        break;
+                    }
+                    self.sample_bytes = self
+                        .sample_bytes
+                        .saturating_add(projected_value_bytes(value));
+                    self.sample_views += 1;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -213,7 +228,7 @@ pub(crate) fn targets_from_scan(
     map: &HashMap<NodeId, NodeView>,
     targets: &[NodeId],
 ) -> ExpandTargets {
-    let mut views = HashMap::with_capacity(targets.len());
+    let mut views = crate::exec::id_hash::id_map(targets.len());
     let mut rejected = HashSet::new();
     for id in targets {
         match map.get(id) {
@@ -228,6 +243,12 @@ pub(crate) fn targets_from_scan(
     ExpandTargets::Views(views, rejected)
 }
 
+/// The estimated bytes of an endpoint value already kept to its properties
+/// (the counterpart of [`projected_bytes`] for `ExpandTargets::Bound`).
+fn projected_value_bytes(value: &crate::exec::value::RuntimeValue) -> usize {
+    std::mem::size_of::<NodeView>().saturating_add(crate::exec::memory::estimate_value_bytes(value))
+}
+
 /// Estimated bytes of `view` kept to the `keep` properties.
 fn projected_bytes(view: &NodeView, keep: &BTreeSet<String>) -> usize {
     let projected = NodeView {
@@ -238,7 +259,8 @@ fn projected_bytes(view: &NodeView, keep: &BTreeSet<String>) -> usize {
             .iter()
             .filter(|(key, _)| keep.contains(*key))
             .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into(),
         lsn: view.lsn,
         schema_version: view.schema_version,
     };

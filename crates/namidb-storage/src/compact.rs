@@ -1267,6 +1267,21 @@ impl CompactionBasis {
         Ok(inspection.legacy_node_ssts().cloned().collect())
     }
 
+    /// Node SSTs an explicit migration rewrites: the 2.x layout, or property
+    /// pages not in the format this process writes (see
+    /// [`crate::format::NodeSstLayout::needs_rewrite`]). With key columns on
+    /// (the default) that is every SST without them; with
+    /// `NAMIDB_NODE_KEY_COLUMNS=0`, every SST with them.
+    pub async fn rewrite_node_ssts(&self) -> Result<Vec<crate::format::NodeSstLayout>> {
+        let inspection = crate::format::inspect_storage_format(
+            self.manifest_store.store(),
+            self.manifest_store.paths(),
+            &self.base.manifest,
+        )
+        .await?;
+        Ok(inspection.rewrite_node_ssts().cloned().collect())
+    }
+
     /// Rewrite node SST `sst_id` into the current layout, off the writer
     /// lock: the same rows (every id, LSN and tombstone, nothing merged or
     /// collected) at the same level, with current sidecars. The output is
@@ -1963,9 +1978,12 @@ fn node_descriptor_needs_migration(
 
 fn node_descriptor_has_property_pages(desc: &SstDescriptor) -> bool {
     crate::manifest::node_property_pages_sidecar(desc).is_some_and(|properties| {
-        properties.format_version
-            == crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_FORMAT_VERSION
-            && properties.is_bound_to(desc)
+        // Format 1 and 2 objects are both current: a format-1 object is not
+        // rewritten on its own (3.7 key columns reach it through ordinary
+        // merges or an explicit `namidb migrate`).
+        crate::sst::nodes::property_pages::node_property_pages_version_supported(
+            properties.format_version,
+        ) && properties.is_bound_to(desc)
     })
 }
 
@@ -3471,11 +3489,17 @@ pub(super) fn verify_search_segments_append_only(
         && current.status == captured.status
         && current.base_frontier == captured.base_frontier
         && current.equal_lsn_conflict_count == captured.equal_lsn_conflict_count;
+    // Proven-empty ranges are compared as events, not as a list prefix: a
+    // flush that landed meanwhile may have merged its new event into the
+    // last captured range (3.7 S7). Below the captured frontier the events
+    // must be exactly the captured ones; above it only new events exist.
     let prefix_matches = current.next_event_seq >= captured.next_event_seq
         && current.segments.starts_with(&captured.segments)
-        && current
-            .proven_empty_event_ranges
-            .starts_with(&captured.proven_empty_event_ranges);
+        && crate::manifest_slim::same_events_below(
+            &captured.proven_empty_event_ranges,
+            &current.proven_empty_event_ranges,
+            captured.next_event_seq,
+        );
     if !identity_matches || !prefix_matches {
         return Err(Error::precondition(format!(
             "abandoning prepared compaction: Search-LSM generation '{}' did not advance \
@@ -4023,6 +4047,11 @@ fn prepare_rebased_barrier(
     state: &SearchLsmState,
 ) -> Result<Option<RebasedBarrier>> {
     let mut state = state.clone();
+    // 3.7 S7: merge adjacent proven-empty ranges whenever a compaction
+    // rewrites a state; the new barrier below binds the merged list.
+    if state.compat_barrier_sst_id.is_some() {
+        crate::manifest_slim::merge_if_enabled(&mut state.proven_empty_event_ranges);
+    }
     let Some(old_id) = state.compat_barrier_sst_id else {
         if state.status == SearchLsmStatus::Active {
             return Err(Error::invariant(

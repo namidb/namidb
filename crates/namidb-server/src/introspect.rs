@@ -555,7 +555,7 @@ async fn sample_label(snap: &Snapshot<'_>, label: &str) -> (i64, BTreeMap<String
         Ok(views) => {
             count = views.len() as i64;
             for view in views.iter().take(SAMPLE_NODES) {
-                for (name, value) in &view.properties {
+                for (name, value) in view.properties.iter() {
                     if matches!(value, Value::Null) {
                         continue;
                     }

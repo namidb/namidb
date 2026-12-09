@@ -64,7 +64,7 @@ fn fresh() -> std::sync::MutexGuard<'static, Fresh> {
 }
 
 /// `NAMIDB_FRESH_OBJECT_CACHE_BYTES`; `0` disables the mechanism.
-pub(crate) fn budget_bytes() -> usize {
+pub fn budget_bytes() -> usize {
     let forced = BUDGET_OVERRIDE.load(Ordering::Relaxed);
     if forced != usize::MAX {
         return forced;

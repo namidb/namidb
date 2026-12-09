@@ -716,6 +716,24 @@ async fn health_reports_lag_and_goes_stale_without_the_store() {
         health.body["manifest_version"],
         replica.snapshot.manifest_version()
     );
+    // 3.7: the stamp of the version the replica serves.
+    let stamp = replica
+        .snapshot
+        .load()
+        .manifest()
+        .manifest
+        .storage_format
+        .clone()
+        .expect("a stamped manifest");
+    assert_eq!(
+        health.body["namespace_storage_format"]["min_reader_version"], stamp.min_reader_version,
+        "{:?}",
+        health.body
+    );
+    assert_eq!(
+        health.body["namespace_storage_format"]["version"],
+        stamp.version
+    );
     assert!(health.body["lag_ms"].as_u64().unwrap() < 200);
 
     // The store becomes unreachable: the head cannot be confirmed any more.

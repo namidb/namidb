@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use regex::Regex;
 
@@ -129,7 +130,7 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
         }
         ExpressionKind::Unary { op, expr: inner } => {
             let v = evaluate_ref(inner, row, params)?;
-            Ok(eval_unary(*op, &v))
+            eval_unary(*op, &v, span)
         }
         ExpressionKind::Binary { op, left, right } => {
             let l = evaluate_ref(left, row, params)?;
@@ -311,9 +312,10 @@ fn property_ref<'v>(target: &'v RuntimeValue, key: &str) -> Option<&'v RuntimeVa
 /// [`property_access`] on an owned target: moves the property out.
 pub(crate) fn property_take(target: RuntimeValue, key: &str) -> RuntimeValue {
     match target {
-        RuntimeValue::Node(mut n) if key != "_id" => {
-            n.properties.remove(key).unwrap_or(RuntimeValue::Null)
-        }
+        RuntimeValue::Node(n) if key != "_id" => match Arc::try_unwrap(n) {
+            Ok(mut n) => n.properties.remove(key).unwrap_or(RuntimeValue::Null),
+            Err(n) => n.properties.get(key).cloned().unwrap_or(RuntimeValue::Null),
+        },
         RuntimeValue::Rel(mut r) if key != "_id" => {
             r.properties.remove(key).unwrap_or(RuntimeValue::Null)
         }
@@ -349,22 +351,19 @@ fn eval_map_projection(
     let [target, include_all, RuntimeValue::Map(entries)] = args else {
         return Err(EvalError::new("malformed map projection", span));
     };
-    let base = match target {
+    let include = matches!(include_all, RuntimeValue::Bool(true));
+    let mut out: BTreeMap<String, RuntimeValue> = match target {
         RuntimeValue::Null => return Ok(RuntimeValue::Null),
-        RuntimeValue::Node(n) => &n.properties,
-        RuntimeValue::Rel(r) => &r.properties,
-        RuntimeValue::Map(m) => m,
+        RuntimeValue::Node(n) if include => n.properties.to_btree_map(),
+        RuntimeValue::Rel(r) if include => r.properties.clone(),
+        RuntimeValue::Map(m) if include => m.clone(),
+        RuntimeValue::Node(_) | RuntimeValue::Rel(_) | RuntimeValue::Map(_) => Default::default(),
         _ => {
             return Err(EvalError::new(
                 "a map projection needs a node, relationship or map",
                 span,
             ))
         }
-    };
-    let mut out = if matches!(include_all, RuntimeValue::Bool(true)) {
-        base.clone()
-    } else {
-        Default::default()
     };
     for (key, value) in entries {
         out.insert(key.clone(), value.clone());
@@ -450,6 +449,10 @@ fn range_into(
     from: Option<&RuntimeValue>,
     to: Option<&RuntimeValue>,
 ) -> RuntimeValue {
+    // A null bound makes the slice null, as a null index does.
+    if from.is_some_and(RuntimeValue::is_null) || to.is_some_and(RuntimeValue::is_null) {
+        return RuntimeValue::Null;
+    }
     match target {
         RuntimeValue::List(items) => {
             let len = items.len() as i64;
@@ -477,13 +480,15 @@ fn range_into(
     }
 }
 
-fn eval_unary(op: UnaryOp, v: &RuntimeValue) -> RuntimeValue {
+fn eval_unary(op: UnaryOp, v: &RuntimeValue, span: SourceSpan) -> Result<RuntimeValue, EvalError> {
     if v.is_null() {
-        return RuntimeValue::Null;
+        return Ok(RuntimeValue::Null);
     }
-    match op {
+    Ok(match op {
         UnaryOp::Neg => match v {
-            RuntimeValue::Integer(n) => RuntimeValue::Integer(-*n),
+            RuntimeValue::Integer(n) => {
+                RuntimeValue::Integer(n.checked_neg().ok_or_else(|| integer_overflow(span))?)
+            }
             RuntimeValue::Float(f) => RuntimeValue::Float(-*f),
             other => super::temporal::negate(other).unwrap_or(RuntimeValue::Null),
         },
@@ -491,10 +496,23 @@ fn eval_unary(op: UnaryOp, v: &RuntimeValue) -> RuntimeValue {
             Some(b) => RuntimeValue::Bool(!b),
             None => RuntimeValue::Null,
         },
-    }
+    })
 }
 
-fn eval_binary(
+/// An integer result outside the 64-bit range: an error, as in Neo4j, rather
+/// than a silently wrapped value.
+fn integer_overflow(span: SourceSpan) -> EvalError {
+    EvalError::new(
+        "integer overflow: the result does not fit in a 64-bit integer",
+        span,
+    )
+}
+
+fn division_by_zero(span: SourceSpan) -> EvalError {
+    EvalError::new("division by zero", span)
+}
+
+pub(crate) fn eval_binary(
     op: BinaryOp,
     a: &RuntimeValue,
     b: &RuntimeValue,
@@ -524,16 +542,31 @@ fn eval_binary(
                 return result;
             }
             match op {
-                BinaryOp::Add => arith(a, b, span, "+", |x, y| x + y, |x, y| x + y, true),
-                BinaryOp::Sub => arith(a, b, span, "-", |x, y| x - y, |x, y| x - y, false),
-                BinaryOp::Mul => arith(a, b, span, "*", |x, y| x * y, |x, y| x * y, false),
+                BinaryOp::Add => arith(a, b, span, "+", i64::checked_add, |x, y| x + y, true),
+                BinaryOp::Sub => arith(a, b, span, "-", i64::checked_sub, |x, y| x - y, false),
+                BinaryOp::Mul => arith(a, b, span, "*", i64::checked_mul, |x, y| x * y, false),
                 BinaryOp::Div => arith_div(a, b, span),
-                BinaryOp::Mod => {
-                    arith(a, b, span, "%", |x, y| x.rem_euclid(y), |x, y| x % y, false)
-                }
+                // Truncated remainder (the sign of the dividend), as in
+                // Neo4j: `-7 % 3` is -1. `i64::MIN % -1` is 0.
+                BinaryOp::Mod => match (a, b) {
+                    (RuntimeValue::Integer(_), RuntimeValue::Integer(0)) => {
+                        Err(division_by_zero(span))
+                    }
+                    _ => arith(
+                        a,
+                        b,
+                        span,
+                        "%",
+                        |x, y| Some(x.wrapping_rem(y)),
+                        |x, y| x % y,
+                        false,
+                    ),
+                },
                 BinaryOp::Pow => arith_pow(a, b, span),
-                BinaryOp::Eq => Ok(RuntimeValue::Bool(is_equal(a, b))),
-                BinaryOp::Ne => Ok(RuntimeValue::Bool(!is_equal(a, b))),
+                BinaryOp::Eq => Ok(equals3(a, b).map_or(RuntimeValue::Null, RuntimeValue::Bool)),
+                BinaryOp::Ne => {
+                    Ok(equals3(a, b).map_or(RuntimeValue::Null, |e| RuntimeValue::Bool(!e)))
+                }
                 BinaryOp::Lt => order_cmp(a, b, |o| o == Ordering::Less),
                 BinaryOp::Gt => order_cmp(a, b, |o| o == Ordering::Greater),
                 BinaryOp::Le => order_cmp(a, b, |o| o != Ordering::Greater),
@@ -550,14 +583,14 @@ fn arith(
     b: &RuntimeValue,
     span: SourceSpan,
     op_label: &'static str,
-    f_int: impl Fn(i64, i64) -> i64,
+    f_int: impl Fn(i64, i64) -> Option<i64>,
     f_float: impl Fn(f64, f64) -> f64,
     string_concat: bool,
 ) -> Result<RuntimeValue, EvalError> {
     match (a, b) {
-        (RuntimeValue::Integer(x), RuntimeValue::Integer(y)) => {
-            Ok(RuntimeValue::Integer(f_int(*x, *y)))
-        }
+        (RuntimeValue::Integer(x), RuntimeValue::Integer(y)) => f_int(*x, *y)
+            .map(RuntimeValue::Integer)
+            .ok_or_else(|| integer_overflow(span)),
         (RuntimeValue::Float(x), RuntimeValue::Float(y)) => {
             Ok(RuntimeValue::Float(f_float(*x, *y)))
         }
@@ -635,8 +668,11 @@ fn arith_div(
     span: SourceSpan,
 ) -> Result<RuntimeValue, EvalError> {
     match (a, b) {
-        (_, RuntimeValue::Integer(0)) => Err(EvalError::new("integer division by zero", span)),
-        (RuntimeValue::Integer(x), RuntimeValue::Integer(y)) => Ok(RuntimeValue::Integer(x / y)),
+        (RuntimeValue::Integer(_), RuntimeValue::Integer(0)) => Err(division_by_zero(span)),
+        (RuntimeValue::Integer(x), RuntimeValue::Integer(y)) => x
+            .checked_div(*y)
+            .map(RuntimeValue::Integer)
+            .ok_or_else(|| integer_overflow(span)),
         (RuntimeValue::Float(x), RuntimeValue::Float(y)) => Ok(RuntimeValue::Float(x / y)),
         (RuntimeValue::Integer(x), RuntimeValue::Float(y)) => {
             Ok(RuntimeValue::Float(*x as f64 / *y))
@@ -688,7 +724,7 @@ fn arith_pow(
 fn scalar_to_string(v: &RuntimeValue) -> Option<String> {
     match v {
         RuntimeValue::Integer(n) => Some(n.to_string()),
-        RuntimeValue::Float(f) => Some(f.to_string()),
+        RuntimeValue::Float(f) => Some(float_to_string(*f)),
         RuntimeValue::Bool(b) => Some(b.to_string()),
         RuntimeValue::String(s) => Some(s.clone()),
         RuntimeValue::Date(days) => {
@@ -705,26 +741,127 @@ fn scalar_to_string(v: &RuntimeValue) -> Option<String> {
     }
 }
 
+/// A float as Cypher prints it (`toString`, string concatenation), the way
+/// Neo4j does: always with a fraction (`1.0`), in scientific notation
+/// outside `[1e-3, 1e7)` (`1.0E20`, `1.0E-7`), and `NaN` / `Infinity`.
+pub(crate) fn float_to_string(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".to_string();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    let magnitude = f.abs();
+    if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude) {
+        let plain = f.to_string();
+        if plain.contains('.') {
+            plain
+        } else {
+            format!("{plain}.0")
+        }
+    } else {
+        // Rust's `{:e}` is the shortest round-trip mantissa: `1e20`,
+        // `1.5e-7`.
+        let sci = format!("{f:e}");
+        let (mantissa, exponent) = sci.split_once('e').expect("`{:e}` has an exponent");
+        if mantissa.contains('.') {
+            format!("{mantissa}E{exponent}")
+        } else {
+            format!("{mantissa}.0E{exponent}")
+        }
+    }
+}
+
 /// Cypher value equality after NULL propagation has been handled by the
 /// caller. Kept crate-visible so point-lookup fallbacks can confirm decoded
 /// storage candidates with exactly the same numeric coercion rules as `=`.
 pub(crate) fn is_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
+    equals3(a, b) == Some(true)
+}
+
+/// Cypher `=` in three-valued logic: `None` is null. A null operand gives
+/// null; lists compare element by element and maps key by key, so a null
+/// inside them makes the answer null unless another element already
+/// differs (`[1, null] = [1, null]` is null, `[1, null] = [2, null]` is
+/// false). Numbers compare by value across integer and float, exactly:
+/// `9007199254740993 = 9007199254740992.0` is false.
+pub(crate) fn equals3(a: &RuntimeValue, b: &RuntimeValue) -> Option<bool> {
     match (a, b) {
-        (RuntimeValue::Null, _) | (_, RuntimeValue::Null) => false,
-        (RuntimeValue::Integer(x), RuntimeValue::Integer(y)) => x == y,
-        (RuntimeValue::Float(x), RuntimeValue::Float(y)) => x == y,
+        (RuntimeValue::Null, _) | (_, RuntimeValue::Null) => None,
+        (RuntimeValue::Integer(x), RuntimeValue::Integer(y)) => Some(x == y),
+        (RuntimeValue::Float(x), RuntimeValue::Float(y)) => Some(x == y),
         (RuntimeValue::Integer(x), RuntimeValue::Float(y))
-        | (RuntimeValue::Float(y), RuntimeValue::Integer(x)) => (*x as f64) == *y,
-        (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => x == y,
-        (RuntimeValue::String(x), RuntimeValue::String(y)) => x == y,
-        (RuntimeValue::Bytes(x), RuntimeValue::Bytes(y)) => x == y,
-        (RuntimeValue::List(x), RuntimeValue::List(y)) => x == y,
-        (RuntimeValue::Map(x), RuntimeValue::Map(y)) => x == y,
-        (RuntimeValue::Node(x), RuntimeValue::Node(y)) => x.id == y.id,
-        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => x.same_identity(y),
-        (RuntimeValue::Date(x), RuntimeValue::Date(y)) => x == y,
-        (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => x == y,
-        (x, y) => super::temporal::equals(x, y).unwrap_or(false),
+        | (RuntimeValue::Float(y), RuntimeValue::Integer(x)) => {
+            Some(int_float_cmp(*x, *y) == Some(Ordering::Equal))
+        }
+        (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => Some(x == y),
+        (RuntimeValue::String(x), RuntimeValue::String(y)) => Some(x == y),
+        (RuntimeValue::Bytes(x), RuntimeValue::Bytes(y)) => Some(x == y),
+        (RuntimeValue::List(x), RuntimeValue::List(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            let mut unknown = false;
+            for (p, q) in x.iter().zip(y) {
+                match equals3(p, q) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            (!unknown).then_some(true)
+        }
+        (RuntimeValue::Map(x), RuntimeValue::Map(y)) => {
+            if x.len() != y.len() || x.keys().zip(y.keys()).any(|(p, q)| p != q) {
+                return Some(false);
+            }
+            let mut unknown = false;
+            for (p, q) in x.values().zip(y.values()) {
+                match equals3(p, q) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            (!unknown).then_some(true)
+        }
+        (RuntimeValue::Node(x), RuntimeValue::Node(y)) => Some(x.id == y.id),
+        (RuntimeValue::Rel(x), RuntimeValue::Rel(y)) => Some(x.same_identity(y)),
+        (RuntimeValue::Date(x), RuntimeValue::Date(y)) => Some(x == y),
+        (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => Some(x == y),
+        (x, y) => Some(super::temporal::equals(x, y).unwrap_or(false)),
+    }
+}
+
+/// Exact order of an integer and a float (no rounding of the integer to
+/// f64): `None` when the float is NaN.
+fn int_float_cmp(x: i64, y: f64) -> Option<Ordering> {
+    if y.is_nan() {
+        return None;
+    }
+    // Every i64 lies in [-2^63, 2^63); compare the float against that range
+    // first, then exactly against the integer through i128.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if y >= TWO_63 {
+        return Some(Ordering::Less);
+    }
+    if y < -TWO_63 {
+        return Some(Ordering::Greater);
+    }
+    let t = y.trunc();
+    let ti = t as i64; // exact: |t| < 2^63
+    match x.cmp(&ti) {
+        Ordering::Equal => {
+            let frac = y - t;
+            Some(if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            })
+        }
+        other => Some(other),
     }
 }
 
@@ -733,9 +870,69 @@ fn order_cmp(
     b: &RuntimeValue,
     predicate: impl Fn(Ordering) -> bool,
 ) -> Result<RuntimeValue, EvalError> {
+    Ok(match compare3(a, b) {
+        Comparison::Ordered(o) => RuntimeValue::Bool(predicate(o)),
+        Comparison::False => RuntimeValue::Bool(false),
+        Comparison::Null => RuntimeValue::Null,
+    })
+}
+
+/// Outcome of an ordering comparison (`<`, `<=`, `>`, `>=`).
+enum Comparison {
+    Ordered(Ordering),
+    /// Comparable types without an order between these values: a NaN
+    /// against a number. Every ordering comparison is false.
+    False,
+    /// Incomparable types, or a null: the comparison is null.
+    Null,
+}
+
+fn compare3(a: &RuntimeValue, b: &RuntimeValue) -> Comparison {
+    let is_nan = |v: &RuntimeValue| matches!(v, RuntimeValue::Float(f) if f.is_nan());
+    let is_number =
+        |v: &RuntimeValue| matches!(v, RuntimeValue::Integer(_) | RuntimeValue::Float(_));
+    if (is_nan(a) && is_number(b)) || (is_nan(b) && is_number(a)) {
+        return Comparison::False;
+    }
+    if let (RuntimeValue::List(x), RuntimeValue::List(y)) = (a, b) {
+        // Lexicographic: the first element pair that is not equal decides.
+        for (p, q) in x.iter().zip(y) {
+            match compare3(p, q) {
+                Comparison::Ordered(Ordering::Equal) => {}
+                decided => return nested(decided),
+            }
+        }
+        return Comparison::Ordered(x.len().cmp(&y.len()));
+    }
+    if let (RuntimeValue::Map(x), RuntimeValue::Map(y)) = (a, b) {
+        if map_order_legacy() {
+            return Comparison::Null;
+        }
+        // Neo4j 5: the smaller map first; between maps of one size the
+        // sorted key lists decide, then the values in key order, the first
+        // pair that is not equal deciding as in a list.
+        if x.len() != y.len() {
+            return Comparison::Ordered(x.len().cmp(&y.len()));
+        }
+        if let Some(o) = x
+            .keys()
+            .zip(y.keys())
+            .map(|(p, q)| p.cmp(q))
+            .find(|o| o.is_ne())
+        {
+            return Comparison::Ordered(o);
+        }
+        for (p, q) in x.values().zip(y.values()) {
+            match compare3(p, q) {
+                Comparison::Ordered(Ordering::Equal) => {}
+                decided => return nested(decided),
+            }
+        }
+        return Comparison::Ordered(Ordering::Equal);
+    }
     match compare(a, b) {
-        Some(o) => Ok(RuntimeValue::Bool(predicate(o))),
-        None => Ok(RuntimeValue::Null),
+        Some(o) => Comparison::Ordered(o),
+        None => Comparison::Null,
     }
 }
 
@@ -744,34 +941,142 @@ fn compare(a: &RuntimeValue, b: &RuntimeValue) -> Option<Ordering> {
         (RuntimeValue::Null, _) | (_, RuntimeValue::Null) => None,
         (RuntimeValue::Integer(x), RuntimeValue::Integer(y)) => Some(x.cmp(y)),
         (RuntimeValue::Float(x), RuntimeValue::Float(y)) => x.partial_cmp(y),
-        (RuntimeValue::Integer(x), RuntimeValue::Float(y)) => (*x as f64).partial_cmp(y),
-        (RuntimeValue::Float(x), RuntimeValue::Integer(y)) => x.partial_cmp(&(*y as f64)),
+        (RuntimeValue::Integer(x), RuntimeValue::Float(y)) => int_float_cmp(*x, *y),
+        (RuntimeValue::Float(x), RuntimeValue::Integer(y)) => {
+            int_float_cmp(*y, *x).map(Ordering::reverse)
+        }
         (RuntimeValue::String(x), RuntimeValue::String(y)) => Some(x.cmp(y)),
         (RuntimeValue::Bool(x), RuntimeValue::Bool(y)) => Some(x.cmp(y)),
         (RuntimeValue::Date(x), RuntimeValue::Date(y)) => Some(x.cmp(y)),
         (RuntimeValue::DateTime(x), RuntimeValue::DateTime(y)) => Some(x.cmp(y)),
+        (RuntimeValue::List(_), RuntimeValue::List(_))
+        | (RuntimeValue::Map(_), RuntimeValue::Map(_)) => match compare3(a, b) {
+            Comparison::Ordered(o) => Some(o),
+            _ => None,
+        },
         (x, y) => super::temporal::compare(x, y),
     }
 }
 
-/// Public comparator used by Sort/TopN. Returns `Ordering::Equal` for
-/// uncomparable values to preserve input order (stable sort).
+/// `NAMIDB_MAP_ORDER_LEGACY=1` restores the 3.6 rules: `<` between two
+/// maps is null, a NaN against a number inside a list compares false, and
+/// `ORDER BY` / `min` / `max` order maps key-value pair by pair.
+fn map_order_legacy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_MAP_ORDER_LEGACY").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// An element comparison inside a list or a map: a NaN against a number
+/// there makes the whole comparison null, as in Neo4j 5 (`[0.0/0] < [1]`
+/// is null while `0.0/0 < 1` is false).
+fn nested(decided: Comparison) -> Comparison {
+    match decided {
+        Comparison::False if !map_order_legacy() => Comparison::Null,
+        other => other,
+    }
+}
+
+/// Public comparator used by Sort/TopN: the openCypher global order, a
+/// total order over every value. Values of different types order by type
+/// (map, node, relationship, list, path, datetime, date, time, local time,
+/// duration, point, string, boolean, number, then null), numbers by value
+/// across integer and float (NaN after every other number), lists element
+/// by element. NULL is larger than any value, so it appears LAST in
+/// ascending order and FIRST in descending order.
 pub fn order_for_sort(a: &RuntimeValue, b: &RuntimeValue, direction_desc: bool) -> Ordering {
-    // Cypher orders NULL as larger than any value, so it appears LAST in
-    // ascending order and FIRST in descending order. Fold the null handling
-    // into the base comparison so the direction reversal applies to it
-    // uniformly — previously NULL was forced last in BOTH directions because
-    // the null check ran before the reversal.
-    let base = match (a.is_null(), b.is_null()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => compare(a, b).unwrap_or(Ordering::Equal),
-    };
+    let base = orderability(a, b);
     if direction_desc {
         base.reverse()
     } else {
         base
+    }
+}
+
+fn order_rank(v: &RuntimeValue) -> u8 {
+    match v {
+        RuntimeValue::Map(_) => 0,
+        RuntimeValue::Node(_) => 1,
+        RuntimeValue::Rel(_) => 2,
+        RuntimeValue::List(_) | RuntimeValue::Vector(_) | RuntimeValue::Vector8 { .. } => 3,
+        RuntimeValue::Path(_) => 4,
+        RuntimeValue::DateTime(_) => 5,
+        RuntimeValue::Date(_) => 7,
+        RuntimeValue::Time {
+            offset: Some(_), ..
+        } => 8,
+        RuntimeValue::Time { offset: None, .. } => 9,
+        RuntimeValue::Duration(_) => 10,
+        RuntimeValue::Point(_) => 11,
+        RuntimeValue::String(_) => 12,
+        RuntimeValue::Bool(_) => 13,
+        RuntimeValue::Integer(_) | RuntimeValue::Float(_) => 14,
+        RuntimeValue::Bytes(_) => 15,
+        RuntimeValue::Null => 16,
+    }
+}
+
+/// The global order behind [`order_for_sort`] (ascending).
+pub(crate) fn orderability(a: &RuntimeValue, b: &RuntimeValue) -> Ordering {
+    let (ra, rb) = (order_rank(a), order_rank(b));
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (RuntimeValue::Float(x), RuntimeValue::Float(y)) if x.is_nan() || y.is_nan() => {
+            x.is_nan().cmp(&y.is_nan())
+        }
+        (RuntimeValue::Float(x), _) if x.is_nan() => Ordering::Greater,
+        (_, RuntimeValue::Float(y)) if y.is_nan() => Ordering::Less,
+        (RuntimeValue::List(x), RuntimeValue::List(y)) => {
+            for (p, q) in x.iter().zip(y) {
+                match orderability(p, q) {
+                    Ordering::Equal => {}
+                    decided => return decided,
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (RuntimeValue::Map(x), RuntimeValue::Map(y)) if map_order_legacy() => {
+            for ((kx, vx), (ky, vy)) in x.iter().zip(y) {
+                match kx.cmp(ky).then_with(|| orderability(vx, vy)) {
+                    Ordering::Equal => {}
+                    decided => return decided,
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        // As the `<` of maps (Neo4j 5): size, then the sorted key lists,
+        // then the values in key order.
+        (RuntimeValue::Map(x), RuntimeValue::Map(y)) => x
+            .len()
+            .cmp(&y.len())
+            .then_with(|| x.keys().cmp(y.keys()))
+            .then_with(|| {
+                for (vx, vy) in x.values().zip(y.values()) {
+                    match orderability(vx, vy) {
+                        Ordering::Equal => {}
+                        decided => return decided,
+                    }
+                }
+                Ordering::Equal
+            }),
+        (RuntimeValue::Path(x), RuntimeValue::Path(y)) => {
+            for (p, q) in x.iter().zip(y) {
+                match orderability(p, q) {
+                    Ordering::Equal => {}
+                    decided => return decided,
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        _ => compare(a, b).unwrap_or(Ordering::Equal),
     }
 }
 
@@ -782,7 +1087,7 @@ pub fn order_for_sort(a: &RuntimeValue, b: &RuntimeValue, direction_desc: bool) 
 /// over [`literal_to_runtime`] does; `None` (evaluate the list) for a short
 /// list, a non-literal element or an item that is not a number, string or
 /// boolean.
-fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<RuntimeValue> {
+pub(crate) fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<RuntimeValue> {
     if items.len() < crate::exec::in_sets::MIN_SET_LEN
         || !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::InParamSets)
         || !matches!(
@@ -827,7 +1132,11 @@ fn eval_in_literals(item: &RuntimeValue, items: &[Expression]) -> Option<Runtime
     })
 }
 
-fn eval_in(item: &RuntimeValue, list: &RuntimeValue) -> RuntimeValue {
+pub(crate) fn eval_in(item: &RuntimeValue, list: &RuntimeValue) -> RuntimeValue {
+    // Nothing is in the empty list, null included.
+    if matches!(list, RuntimeValue::List(items) if items.is_empty()) {
+        return RuntimeValue::Bool(false);
+    }
     if item.is_null() || list.is_null() {
         return RuntimeValue::Null;
     }
@@ -835,12 +1144,11 @@ fn eval_in(item: &RuntimeValue, list: &RuntimeValue) -> RuntimeValue {
         RuntimeValue::List(items) => {
             let mut has_null = false;
             for v in items {
-                if v.is_null() {
-                    has_null = true;
-                    continue;
-                }
-                if is_equal(item, v) {
-                    return RuntimeValue::Bool(true);
+                // `[1, null] IN [[1, null]]` is null, not false.
+                match equals3(item, v) {
+                    Some(true) => return RuntimeValue::Bool(true),
+                    Some(false) => {}
+                    None => has_null = true,
                 }
             }
             if has_null {
@@ -950,6 +1258,17 @@ fn call_scalar_function(
         // node/edge fetch and expand) round-trips. Nodes: the UUID;
         // relationships: the synthetic `<type>-<src>-><dst>` form. These
         // mirror `uuid_to_bolt_ids` / `synthetic_edge_id` in namidb-bolt.
+        // Internal (the leading space never appears in a user query): the
+        // id of a relationship's start or end node, which lowering hands to
+        // a `NodeById` lookup to answer `startNode(r)` / `endNode(r)`.
+        " startnodeid" => single_arg(name, args, span).map(|v| match v {
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.src.to_string()),
+            _ => RuntimeValue::Null,
+        }),
+        " endnodeid" => single_arg(name, args, span).map(|v| match v {
+            RuntimeValue::Rel(r) => RuntimeValue::String(r.dst.to_string()),
+            _ => RuntimeValue::Null,
+        }),
         "elementid" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Node(n) => RuntimeValue::String(n.id.to_string()),
             RuntimeValue::Rel(r) => RuntimeValue::String(r.element_id()),
@@ -970,7 +1289,7 @@ fn call_scalar_function(
         }),
         "keys" => single_arg(name, args, span).map(|v| {
             let keys: Vec<String> = match v {
-                RuntimeValue::Node(n) => n.properties.keys().cloned().collect(),
+                RuntimeValue::Node(n) => n.properties.keys().map(str::to_owned).collect(),
                 RuntimeValue::Rel(r) => r.properties.keys().cloned().collect(),
                 RuntimeValue::Map(m) => m.keys().cloned().collect(),
                 _ => return RuntimeValue::Null,
@@ -982,7 +1301,7 @@ fn call_scalar_function(
             )
         }),
         "properties" => single_arg(name, args, span).map(|v| match v {
-            RuntimeValue::Node(n) => RuntimeValue::Map(n.properties.clone()),
+            RuntimeValue::Node(n) => RuntimeValue::Map(n.properties.to_btree_map()),
             RuntimeValue::Rel(r) => RuntimeValue::Map(r.properties.clone()),
             RuntimeValue::Map(m) => RuntimeValue::Map(m.clone()),
             _ => RuntimeValue::Null,
@@ -1064,11 +1383,63 @@ fn call_scalar_function(
         "range" => range_fn(args, span),
 
         // --- String functions
-        "tolower" => single_arg(name, args, span).map(|v| match v {
+        // `lower` / `upper` are the GQL names of `toLower` / `toUpper`.
+        "tolower" | "lower" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::String(s) => RuntimeValue::String(s.to_lowercase()),
             _ => RuntimeValue::Null,
         }),
-        "toupper" => single_arg(name, args, span).map(|v| match v {
+        "normalize" if args.len() == 1 || args.len() == 2 => normalize_fn(args, span),
+        "valuetype" => single_arg(name, args, span)
+            .map(|v| RuntimeValue::String(super::value_type::value_type(v))),
+        "char_length" | "character_length" => single_arg(name, args, span).map(|v| match v {
+            RuntimeValue::String(s) => RuntimeValue::Integer(s.chars().count() as i64),
+            _ => RuntimeValue::Null,
+        }),
+        "isempty" => single_arg(name, args, span).and_then(|v| match v {
+            RuntimeValue::Null => Ok(RuntimeValue::Null),
+            RuntimeValue::String(s) => Ok(RuntimeValue::Bool(s.is_empty())),
+            RuntimeValue::List(items) => Ok(RuntimeValue::Bool(items.is_empty())),
+            RuntimeValue::Map(m) => Ok(RuntimeValue::Bool(m.is_empty())),
+            other => Err(EvalError::new(
+                format!(
+                    "isEmpty() expects a string, list or map, got {}",
+                    other.type_name()
+                ),
+                span,
+            )),
+        }),
+        // `toStringList(list)` and siblings: the element conversion, with
+        // null for an element that does not convert.
+        "tostringlist" | "tointegerlist" | "tofloatlist" | "tobooleanlist" => {
+            let element_fn = &name[..name.len() - "list".len()];
+            single_arg(name, args, span).and_then(|v| match v {
+                RuntimeValue::Null => Ok(RuntimeValue::Null),
+                RuntimeValue::List(items) => Ok(RuntimeValue::List(
+                    items
+                        .iter()
+                        .map(|item| {
+                            call_scalar_function(element_fn, &[item], span)
+                                .unwrap_or(RuntimeValue::Null)
+                        })
+                        .collect(),
+                )),
+                other => Err(EvalError::new(
+                    format!("{name}() expects a list, got {}", other.type_name()),
+                    span,
+                )),
+            })
+        }
+        "btrim" if args.len() == 2 => match (args[0], args[1]) {
+            (RuntimeValue::String(s), RuntimeValue::String(chars)) => Ok(RuntimeValue::String(
+                s.trim_matches(|c| chars.contains(c)).to_string(),
+            )),
+            _ => Ok(RuntimeValue::Null),
+        },
+        "btrim" => single_arg(name, args, span).map(|v| match v {
+            RuntimeValue::String(s) => RuntimeValue::String(s.trim().to_string()),
+            _ => RuntimeValue::Null,
+        }),
+        "toupper" | "upper" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::String(s) => RuntimeValue::String(s.to_uppercase()),
             _ => RuntimeValue::Null,
         }),
@@ -1111,9 +1482,16 @@ fn call_scalar_function(
         "tointeger" => single_arg(name, args, span).map(|v| match v {
             RuntimeValue::Integer(n) => RuntimeValue::Integer(*n),
             RuntimeValue::Float(f) => RuntimeValue::Integer(*f as i64),
+            // A decimal string truncates like the float it spells:
+            // `toInteger('4.7')` is 4.
             RuntimeValue::String(s) => match s.trim().parse::<i64>() {
                 Ok(n) => RuntimeValue::Integer(n),
-                Err(_) => RuntimeValue::Null,
+                Err(_) => match s.trim().parse::<f64>() {
+                    Ok(f) if f.is_finite() && f.abs() < 9.223_372_036_854_776e18 => {
+                        RuntimeValue::Integer(f as i64)
+                    }
+                    _ => RuntimeValue::Null,
+                },
             },
             RuntimeValue::Bool(b) => RuntimeValue::Integer(if *b { 1 } else { 0 }),
             _ => RuntimeValue::Null,
@@ -1142,16 +1520,27 @@ fn call_scalar_function(
         }),
 
         // --- Numeric
-        "abs" => single_arg(name, args, span).map(|v| match v {
-            RuntimeValue::Integer(n) => RuntimeValue::Integer(n.abs()),
-            RuntimeValue::Float(f) => RuntimeValue::Float(f.abs()),
-            _ => RuntimeValue::Null,
+        "abs" => single_arg(name, args, span).and_then(|v| match v {
+            RuntimeValue::Integer(n) => n
+                .checked_abs()
+                .map(RuntimeValue::Integer)
+                .ok_or_else(|| integer_overflow(span)),
+            RuntimeValue::Float(f) => Ok(RuntimeValue::Float(f.abs())),
+            _ => Ok(RuntimeValue::Null),
         }),
         // `round`/`floor`/`ceil`/`sqrt` always return a Float, matching
         // Neo4j; an integer argument is promoted first.
-        "round" if args.len() <= 1 => {
-            single_arg(name, args, span).map(|v| num_to_float(v, f64::round))
-        }
+        // One-argument `round` rounds a half towards positive infinity, as
+        // Neo4j does: `round(-2.5)` is -2.0, `round(2.5)` is 3.0. A zero
+        // result is a positive zero (`round(-0.4)` is 0.0, not -0.0), as the
+        // integer Neo4j rounds to is.
+        "round" if args.len() <= 1 => single_arg(name, args, span).map(|v| {
+            num_to_float(v, |x| {
+                let r = x.round();
+                let r = if (r - x).abs() == 0.5 { x.ceil() } else { r };
+                r + 0.0
+            })
+        }),
         "floor" => single_arg(name, args, span).map(|v| num_to_float(v, f64::floor)),
         "ceil" => single_arg(name, args, span).map(|v| num_to_float(v, f64::ceil)),
         "sqrt" => single_arg(name, args, span).map(|v| num_to_float(v, f64::sqrt)),
@@ -1741,6 +2130,49 @@ fn str_split(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, E
 }
 
 /// `range(start, end[, step])`: an inclusive integer list (Neo4j semantics).
+/// `normalize(s [, form])`: the Unicode normal form of `s`, NFC unless the
+/// second argument names `NFD`, `NFKC` or `NFKD` (the parser turns the bare
+/// keyword into a string). Null in, null out.
+fn normalize_fn(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
+    use unicode_normalization::UnicodeNormalization as _;
+    let form = match args.get(1) {
+        None => "NFC".to_string(),
+        Some(RuntimeValue::String(form)) => form.to_ascii_uppercase(),
+        Some(RuntimeValue::Null) => return Ok(RuntimeValue::Null),
+        Some(other) => {
+            return Err(EvalError::new(
+                format!(
+                    "normalize() expects a normal form (NFC, NFD, NFKC or NFKD), got {}",
+                    other.type_name()
+                ),
+                span,
+            ))
+        }
+    };
+    let s = match args[0] {
+        RuntimeValue::String(s) => s,
+        RuntimeValue::Null => return Ok(RuntimeValue::Null),
+        other => {
+            return Err(EvalError::new(
+                format!("normalize() expects a string, got {}", other.type_name()),
+                span,
+            ))
+        }
+    };
+    Ok(RuntimeValue::String(match form.as_str() {
+        "NFC" => s.nfc().collect(),
+        "NFD" => s.nfd().collect(),
+        "NFKC" => s.nfkc().collect(),
+        "NFKD" => s.nfkd().collect(),
+        _ => {
+            return Err(EvalError::new(
+                format!("normalize(): unknown normal form `{form}` (NFC, NFD, NFKC or NFKD)"),
+                span,
+            ))
+        }
+    }))
+}
+
 fn range_fn(args: &[&RuntimeValue], span: SourceSpan) -> Result<RuntimeValue, EvalError> {
     let (start, end, step) = match args {
         [a, b] => (a, b, None),
@@ -2200,7 +2632,13 @@ fn eval_quantifier(
             }
             false
         }
-        QuantifierKind::Single => true_count == 1,
+        // Exactly one true is only known when no element was null.
+        QuantifierKind::Single => {
+            if any_null {
+                return Ok(RuntimeValue::Null);
+            }
+            true_count == 1
+        }
     };
     Ok(RuntimeValue::Bool(result))
 }
@@ -2217,6 +2655,33 @@ mod tests {
             r.set(*k, v.clone());
         }
         r
+    }
+
+    /// `property_take` on a node another row still holds copies the
+    /// property and leaves the shared node whole; on the only holder it
+    /// moves it out. Both answer the same value.
+    #[test]
+    fn property_take_on_a_shared_node_leaves_it_whole() {
+        let node = Arc::new(NodeValue {
+            heap: Default::default(),
+            id: namidb_core::id::NodeId::new(),
+            labels: Default::default(),
+            properties: [("k".to_string(), RuntimeValue::String("v".into()))]
+                .into_iter()
+                .collect(),
+        });
+        let held = RuntimeValue::Node(node.clone());
+        assert_eq!(
+            property_take(RuntimeValue::Node(node.clone()), "k"),
+            RuntimeValue::String("v".into())
+        );
+        assert_eq!(property_take(held.clone(), "missing"), RuntimeValue::Null);
+        assert_eq!(node.properties.len(), 1);
+        drop(held);
+        assert_eq!(
+            property_take(RuntimeValue::Node(node), "k"),
+            RuntimeValue::String("v".into())
+        );
     }
 
     fn eval_str(src: &str, row: &Row, params: &Params) -> RuntimeValue {
@@ -2378,10 +2843,13 @@ mod tests {
     fn property_access_on_node() {
         let mut props = BTreeMap::new();
         props.insert("name".into(), RuntimeValue::String("Ada".into()));
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("Person".to_string()).collect(),
-            properties: props,
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: props.into(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a.name", &row, &Params::new());
@@ -2396,6 +2864,83 @@ mod tests {
         params.insert("x".into(), RuntimeValue::Integer(7));
         let r = eval_str("$x", &Row::new(), &params);
         assert_eq!(r, RuntimeValue::Integer(7));
+    }
+
+    /// 3.7: `<` between maps and NaN inside containers, as Neo4j 5.26
+    /// answers the same expressions.
+    #[test]
+    fn maps_compare_by_size_keys_then_values() {
+        let cases = [
+            ("{a:1} < {a:2}", RuntimeValue::Bool(true)),
+            ("{a:1} < {b:1}", RuntimeValue::Bool(true)),
+            ("{a:1} < {a:1, b:2}", RuntimeValue::Bool(true)),
+            ("{a:1, b:2} < {a:1}", RuntimeValue::Bool(false)),
+            ("{z:1} < {a:1, b:1}", RuntimeValue::Bool(true)),
+            ("{b:1, c:1} < {a:1, z:1}", RuntimeValue::Bool(false)),
+            ("{a:2, b:1} < {a:1, c:1}", RuntimeValue::Bool(true)),
+            ("{a:1, b:'x'} < {a:2, b:1}", RuntimeValue::Bool(true)),
+            ("{a:1, b:0.0/0} < {a:2, b:1}", RuntimeValue::Bool(true)),
+            ("{a:1} <= {a:1.0}", RuntimeValue::Bool(true)),
+            ("{a:1} < {a:1.0}", RuntimeValue::Bool(false)),
+            ("{} <= {}", RuntimeValue::Bool(true)),
+            ("{a:{x:1}} < {a:{x:2}}", RuntimeValue::Bool(true)),
+            ("[{a:1}] < [{a:2}]", RuntimeValue::Bool(true)),
+            ("{a:'x', b:1} < {a:1, b:2}", RuntimeValue::Null),
+            ("{a:null} < {a:1}", RuntimeValue::Null),
+            ("{a:0.0/0} < {a:1}", RuntimeValue::Null),
+            ("{a:1} < 1", RuntimeValue::Null),
+            ("[0.0/0] < [1]", RuntimeValue::Null),
+            ("[1, 0.0/0] < [2, 1]", RuntimeValue::Bool(true)),
+            ("0.0/0 < 1", RuntimeValue::Bool(false)),
+        ];
+        for (src, want) in cases {
+            assert_eq!(eval_str(src, &Row::new(), &Params::new()), want, "{src}");
+        }
+    }
+
+    /// 3.7: `ORDER BY` / `min` / `max` order maps as `<` does.
+    #[test]
+    fn maps_sort_by_size_keys_then_values() {
+        let none = Params::new();
+        let RuntimeValue::List(mut maps) = eval_str(
+            "[{z:1}, {a:1, b:1}, {a:2}, {b:0}, {}, {a:1, c:0}, {a:1, b:null}]",
+            &Row::new(),
+            &none,
+        ) else {
+            panic!("a list")
+        };
+        maps.sort_by(|a, b| order_for_sort(a, b, false));
+        let want = eval_str(
+            "[{}, {a:2}, {b:0}, {z:1}, {a:1, b:1}, {a:1, b:null}, {a:1, c:0}]",
+            &Row::new(),
+            &none,
+        );
+        assert_eq!(RuntimeValue::List(maps), want);
+    }
+
+    #[test]
+    fn normalize_and_value_type() {
+        let s = |x: &str| RuntimeValue::String(x.into());
+        let cases = [
+            ("normalize('A\u{30A}') = '\u{C5}'", RuntimeValue::Bool(true)),
+            (
+                "normalize('\u{C5}', NFD) = 'A\u{30A}'",
+                RuntimeValue::Bool(true),
+            ),
+            ("normalize('\u{FB01}', nfkc)", s("fi")),
+            ("normalize('\u{FB01}', NFKD)", s("fi")),
+            ("normalize(null)", RuntimeValue::Null),
+            ("valueType(1)", s("INTEGER NOT NULL")),
+            ("valueType(null)", s("NULL")),
+            (
+                "valueType([1, 'a', null])",
+                s("LIST<STRING | INTEGER> NOT NULL"),
+            ),
+        ];
+        for (src, want) in cases {
+            assert_eq!(eval_str(src, &Row::new(), &Params::new()), want, "{src}");
+        }
+        assert!(eval_err("normalize(1)").contains("expects a string"));
     }
 
     #[test]
@@ -2906,10 +3451,13 @@ mod tests {
     #[test]
     fn dot_underscore_id_on_node_returns_uuid_string() {
         let id = namidb_core::id::NodeId::new();
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
-            labels: std::iter::once("Person".to_string()).collect(),
-            properties: BTreeMap::new(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: Default::default(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a._id", &row, &Params::new());
@@ -2924,10 +3472,13 @@ mod tests {
         let id = namidb_core::id::NodeId::new();
         let mut props = BTreeMap::new();
         props.insert("id".into(), RuntimeValue::String("external-42".into()));
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
-            labels: std::iter::once("Person".to_string()).collect(),
-            properties: props,
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: props.into(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a.id", &row, &Params::new());
@@ -2938,10 +3489,13 @@ mod tests {
     fn dot_id_on_node_without_property_returns_null() {
         // No user-defined `id` property → accessor must yield Null, not
         // fall back to the internal NodeId.
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("Person".to_string()).collect(),
-            properties: BTreeMap::new(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: Default::default(),
         }));
         let row = row_with(&[("a", node)]);
         let r = eval_str("a.id", &row, &Params::new());
@@ -2950,10 +3504,13 @@ mod tests {
 
     #[test]
     fn label_eq_internal_function() {
-        let node = RuntimeValue::Node(Box::new(NodeValue {
+        let node = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("Person".to_string()).collect(),
-            properties: BTreeMap::new(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: Default::default(),
         }));
         let row = row_with(&[("a", node)]);
         let q = parse("RETURN __label_eq(a, 'Person') AS r").unwrap();
@@ -3107,6 +3664,23 @@ mod tests {
         assert_eq!(
             s("euclidean_distance([0, 0], [3, 4])"),
             RuntimeValue::Float(5.0)
+        );
+    }
+
+    #[test]
+    fn one_argument_round_never_returns_negative_zero() {
+        for src in ["round(-0.5)", "round(-0.4)", "round(-0.0)", "round(0.4)"] {
+            match eval_str(src, &Row::new(), &Params::new()) {
+                RuntimeValue::Float(f) => {
+                    assert_eq!(f, 0.0, "{src}");
+                    assert!(f.is_sign_positive(), "{src} gave -0.0");
+                }
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            eval_str("round(-2.5)", &Row::new(), &Params::new()),
+            RuntimeValue::Float(-2.0)
         );
     }
 

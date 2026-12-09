@@ -158,60 +158,73 @@ async fn all_shortest_paths_alice_to_dave_returns_minimum_length_only() {
 }
 
 #[tokio::test]
-async fn shortest_path_rejects_unbounded_star() {
-    // Open-ended `*` now parses (capped for ordinary expands), but shortestPath
-    // still requires a finite upper bound, so the lower must reject it.
-    let q = parse(
-        "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'}) \
-         MATCH p = shortestPath((a)-[:KNOWS*]-(b)) \
-         RETURN p",
-    )
-    .expect("open-ended `*` now parses");
-    let err = lower(&q).expect_err("shortestPath requires a finite upper bound");
-    assert!(
-        err.message.to_lowercase().contains("finite")
-            || err.message.to_lowercase().contains("bound"),
-        "error should mention the finite-bound requirement, got: {}",
-        err.message
-    );
+async fn shortest_path_with_an_open_upper_bound() {
+    // An open `*` searches breadth-first until the target is reached (it
+    // used to be refused).
+    let mut writer = WriterSession::open(store(), paths("sp-open"))
+        .await
+        .unwrap();
+    let _ = build_graph(&mut writer).await;
+    let snapshot = writer.snapshot();
+    for (q, hops) in [
+        (
+            "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Dave'}) \
+             MATCH p = shortestPath((a)-[:KNOWS*]-(b)) RETURN length(p) AS hops",
+            2,
+        ),
+        (
+            "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Eve'}) \
+             MATCH p = shortestPath((a)-[:KNOWS*1..]->(b)) RETURN length(p) AS hops",
+            3,
+        ),
+    ] {
+        let plan = lower(&parse(q).unwrap()).unwrap();
+        let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+        assert_eq!(rows.len(), 1, "{q}");
+        assert_eq!(
+            rows[0].get("hops"),
+            Some(&RuntimeValue::Integer(hops)),
+            "{q}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn shortest_path_rejects_unbound_endpoint() {
-    // `b` is not bound by a preceding MATCH and has no unique-key
-    // filter, so the lower must reject the shortestPath call.
+async fn shortest_path_to_a_new_endpoint_is_one_row_per_pair() {
+    // `b` is not bound by a preceding MATCH. Until 2.2.0 this lowered
+    // silently and `First` mode returned ONE arbitrary reachable node per
+    // seed instead of one row per (src, dst) pair (NDB-09), and it was then
+    // refused. The endpoint is now matched first, as its own pattern part,
+    // so the answer is one shortest path per pair.
     let mut writer = WriterSession::open(store(), paths("sp-unbound"))
         .await
         .unwrap();
     let _ = build_graph(&mut writer).await;
-
-    let q = parse(
-        "MATCH (a:Person {name: 'Alice'}) \
-         MATCH p = shortestPath((a)-[:KNOWS*..5]-(b:Person)) \
-         RETURN p",
-    )
-    .unwrap();
-    // `b` does have a binding (`b:Person`), but it's NEW — not in scope.
-    // Until 2.2.0 this lowered silently and `First` mode returned ONE
-    // arbitrary reachable node per seed instead of one row per (src, dst)
-    // pair — an openCypher divergence that read as data loss in the field
-    // (NDB-09). The lower now enforces the v0 previously-bound contract.
-    let err = lower(&q).expect_err("unbound shortestPath endpoint must be rejected");
-    assert!(
-        err.message.contains("must be bound by a previous MATCH"),
-        "error should name the previously-bound rule, got: {}",
-        err.message
-    );
-    assert!(
-        err.message.contains("`b`"),
-        "error should name the offending endpoint, got: {}",
-        err.message
+    let snapshot = writer.snapshot();
+    let q = "MATCH (a:Person {name: 'Alice'}) \
+             MATCH p = shortestPath((a)-[:KNOWS*..5]-(b:Person)) WHERE b <> a \
+             RETURN b.name AS name, length(p) AS hops";
+    let plan = lower(&parse(q).unwrap()).unwrap();
+    let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+    let mut got: Vec<(String, i64)> = rows
+        .iter()
+        .map(|r| match (r.get("name"), r.get("hops")) {
+            (Some(RuntimeValue::String(n)), Some(RuntimeValue::Integer(h))) => (n.clone(), *h),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("Bob".to_string(), 1),
+            ("Carol".to_string(), 1),
+            ("Dave".to_string(), 2),
+            ("Eve".to_string(), 1),
+        ]
     );
 }
 
-/// RFC-023 trail correctness: `nodes(p)` must carry the ACTUAL intermediate
-/// nodes. The back-reference emission used to fill every hop with the
-/// pre-bound endpoint value, so a 2-hop path returned ["n0", "n2", "n2"].
 #[tokio::test]
 async fn shortest_path_trail_carries_intermediate_nodes() {
     let mut writer = WriterSession::open(store(), paths("sp-trail"))
@@ -597,5 +610,177 @@ async fn a_bound_target_ends_the_path_with_all_its_properties() {
                 "the single pair takes the bidirectional route"
             );
         }
+    }
+}
+
+/// A source with many bound targets runs one grouped search, and every
+/// returned path carries the nodes it actually passes with all their
+/// properties, before and after a flush. The graph is a tree below the
+/// source (`s -> m{i} -> t{i}{j}`), so each target has exactly one shortest
+/// path and its node sequence is known.
+#[tokio::test]
+async fn many_targets_of_one_source_return_their_paths_whole() {
+    use namidb_core::schema::{DataType, LabelDef, PropertyDef, SchemaBuilder};
+    use namidb_query::{optimize, StatsCatalog};
+
+    let schema = SchemaBuilder::new()
+        .label(LabelDef {
+            name: "Person".into(),
+            properties: vec![
+                PropertyDef::new("name", DataType::Utf8, true).unwrap(),
+                PropertyDef::new("age", DataType::Int64, true).unwrap(),
+            ],
+        })
+        .unwrap()
+        .build();
+    let mut writer = WriterSession::open(store(), paths("sp-many-targets"))
+        .await
+        .unwrap();
+    let with_age = |name: String, age: i64| {
+        let mut record = person(&name);
+        record.properties.insert("age".into(), CoreValue::I64(age));
+        record
+    };
+    const MID: usize = 6;
+    const LEAVES: usize = 5;
+    let s = NodeId::new();
+    writer
+        .upsert_node("Person", s, &with_age("s".into(), 0))
+        .unwrap();
+    let mut expected: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for i in 0..MID {
+        let m = NodeId::new();
+        let m_age = 100 + i as i64;
+        writer
+            .upsert_node("Person", m, &with_age(format!("m{i}"), m_age))
+            .unwrap();
+        writer.upsert_edge("KNOWS", s, m, &edge()).unwrap();
+        expected.insert(format!("m{i}"), vec![0, m_age]);
+        for j in 0..LEAVES {
+            let t = NodeId::new();
+            let t_age = 1000 + (i * LEAVES + j) as i64;
+            writer
+                .upsert_node("Person", t, &with_age(format!("t{i}_{j}"), t_age))
+                .unwrap();
+            // Undirected pattern below: the leaf points back at its parent.
+            writer.upsert_edge("KNOWS", t, m, &edge()).unwrap();
+            expected.insert(format!("t{i}_{j}"), vec![0, m_age, t_age]);
+        }
+    }
+    // An unreachable target answers no row.
+    let lone = NodeId::new();
+    writer
+        .upsert_node("Person", lone, &with_age("t_lone".into(), -1))
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            writer.flush(schema.clone()).await.unwrap();
+        }
+        let snapshot = writer.snapshot();
+        for (filter, mode) in [
+            ("b.name <> 's'", "shortestPath"),
+            ("b.name STARTS WITH 't'", "shortestPath"),
+            ("b.name STARTS WITH 't'", "allShortestPaths"),
+        ] {
+            let q = parse(&format!(
+                "MATCH (a:Person {{name: 's'}}), (b:Person) WHERE {filter} \
+                 MATCH p = {mode}((a)-[:KNOWS*1..3]-(b)) \
+                 RETURN b.name AS name, [n IN nodes(p) | n.age] AS ages, length(p) AS hops"
+            ))
+            .unwrap();
+            let plan = optimize(lower(&q).unwrap(), &StatsCatalog::empty());
+            let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+            let mut got: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+            for row in &rows {
+                let name = match row.get("name") {
+                    Some(RuntimeValue::String(name)) => name.clone(),
+                    other => panic!("name {other:?}"),
+                };
+                let ages: Vec<i64> = match row.get("ages") {
+                    Some(RuntimeValue::List(items)) => items
+                        .iter()
+                        .map(|v| match v {
+                            RuntimeValue::Integer(age) => *age,
+                            other => panic!("flushed={flushed} {name}: age {other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("ages not a list: {other:?}"),
+                };
+                assert_eq!(
+                    row.get("hops"),
+                    Some(&RuntimeValue::Integer(ages.len() as i64 - 1)),
+                    "flushed={flushed} {mode} {name}"
+                );
+                assert!(
+                    got.insert(name.clone(), ages).is_none(),
+                    "flushed={flushed} {mode}: one path per target, {name} twice"
+                );
+            }
+            let want: BTreeMap<String, Vec<i64>> = expected
+                .iter()
+                .filter(|(name, _)| !filter.contains("'t'") || name.starts_with('t'))
+                .map(|(name, ages)| (name.clone(), ages.clone()))
+                .collect();
+            assert_eq!(got, want, "flushed={flushed} {mode} where {filter}");
+        }
+    }
+}
+
+/// A source that is also one of its own row targets (a cross product of a
+/// node with a set that holds it) has no shortest path of length 1 or more:
+/// the search never steps back onto the source. The last level of a bounded
+/// search, read from the targets' side when they are fewer than the
+/// frontier, keeps that rule: no `s -> m -> s` path comes back.
+#[tokio::test]
+async fn the_source_among_its_own_targets_gets_no_path_back_to_itself() {
+    use namidb_query::{optimize, StatsCatalog};
+
+    let mut writer = WriterSession::open(store(), paths("sp-self-target"))
+        .await
+        .unwrap();
+    let s = NodeId::new();
+    writer.upsert_node("Person", s, &person("s")).unwrap();
+    let far = NodeId::new();
+    writer.upsert_node("Person", far, &person("far")).unwrap();
+    for i in 0..5 {
+        let m = NodeId::new();
+        writer
+            .upsert_node("Person", m, &person(&format!("m{i}")))
+            .unwrap();
+        writer.upsert_edge("KNOWS", s, m, &edge()).unwrap();
+        if i == 0 {
+            writer.upsert_edge("KNOWS", m, far, &edge()).unwrap();
+        }
+    }
+    writer.commit_batch().await.unwrap();
+    let snapshot = writer.snapshot();
+    for (mode, range) in [
+        ("shortestPath", "*1..2"),
+        ("shortestPath", "*..2"),
+        ("allShortestPaths", "*..2"),
+        ("allShortestPaths", "*1..2"),
+    ] {
+        let q = parse(&format!(
+            "MATCH (a:Person {{name: 's'}}), (b:Person) WHERE b.name IN ['s', 'far'] \
+             MATCH p = {mode}((a)-[:KNOWS{range}]-(b)) \
+             RETURN b.name AS name, length(p) AS hops"
+        ))
+        .unwrap();
+        let plan = optimize(lower(&q).unwrap(), &StatsCatalog::empty());
+        let rows = execute(&plan, &snapshot, &Params::new()).await.unwrap();
+        let got: Vec<(Option<RuntimeValue>, Option<RuntimeValue>)> = rows
+            .iter()
+            .map(|row| (row.get("name").cloned(), row.get("hops").cloned()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(
+                Some(RuntimeValue::String("far".into())),
+                Some(RuntimeValue::Integer(2))
+            )],
+            "{mode} {range}"
+        );
     }
 }

@@ -154,6 +154,7 @@ pub(crate) fn bolt_cancel_grace() -> Duration {
 static WRITES_CANCELLED_ON_DISCONNECT: AtomicU64 = AtomicU64::new(0);
 static GROUP_COMMITS_INLINE: AtomicU64 = AtomicU64::new(0);
 static TRIVIAL_READS_BYPASSED: AtomicU64 = AtomicU64::new(0);
+static POINT_READS_ON_LANE: AtomicU64 = AtomicU64::new(0);
 static WRITES_OFF_RUNTIME: AtomicU64 = AtomicU64::new(0);
 static PACKED_VECTOR_PARAMS: AtomicU64 = AtomicU64::new(0);
 static RUNNING_OFF_RUNTIME_WRITES: AtomicUsize = AtomicUsize::new(0);
@@ -171,6 +172,12 @@ pub fn group_commits_inline() -> u64 {
 /// Storage-free reads admitted without a read slot.
 pub fn trivial_reads_bypassed() -> u64 {
     TRIVIAL_READS_BYPASSED.load(Ordering::Relaxed)
+}
+
+/// Point reads admitted on the point-read lane because every read slot
+/// was taken.
+pub fn point_reads_on_lane() -> u64 {
+    POINT_READS_ON_LANE.load(Ordering::Relaxed)
 }
 
 /// Write statements whose apply ran on a blocking-pool thread.
@@ -233,10 +240,13 @@ where
     let running = RunningWrite::enter();
     let worker = tokio::task::spawn_blocking(move || {
         let _running = running;
-        match flag {
+        let output = match flag {
             Some(flag) => handle.block_on(namidb_storage::cancel::with_cancel_flag(flag, fut)),
             None => handle.block_on(fut),
-        }
+        };
+        // 3.7: near the ceiling, hand what this write freed back now.
+        crate::memory::after_blocking_statement();
+        output
     });
     match worker.await {
         Ok(output) => output,
@@ -631,6 +641,138 @@ pub(crate) fn try_trivial_admission(
     Some(permit)
 }
 
+// ─── Bounded point reads ─────────────────────────────────────────────────
+
+/// Single-hop expansions a point read may chain.
+const POINT_MAX_EXPANDS: usize = 3;
+/// Operators (other than lookups and expansions) a point read may have.
+const POINT_MAX_STAGES: usize = 8;
+
+/// True when `plan` is a bounded point read: every leaf is a lookup by node
+/// id or by an indexed property (no label scan), at most
+/// [`POINT_MAX_EXPANDS`] single-hop expansions (no variable-length or
+/// shortest path), and above them only row-wise operators (filter,
+/// projection, top-N, distinct, aggregation), with expressions bounded as
+/// for a trivial read (no loop over a list, no subquery). Such a read costs
+/// about the neighbourhood of a few nodes, so it may take the point-read
+/// lane ([`point_read_lane`]) instead of queueing behind long reads.
+pub(crate) fn plan_is_point_read(plan: &LogicalPlan) -> bool {
+    let (mut expands, mut stages, mut lookups) = (0usize, 0usize, 0usize);
+    if !point_shape(plan, &mut expands, &mut stages, &mut lookups)
+        || lookups == 0
+        || expands > POINT_MAX_EXPANDS
+        || stages > POINT_MAX_STAGES
+    {
+        return false;
+    }
+    match serde_json::to_value(plan) {
+        Ok(tree) => {
+            let mut nodes = 0usize;
+            point_expressions_bounded(&tree, &mut nodes)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Expression nodes a point read may hold in total.
+const POINT_MAX_EXPRESSION_NODES: usize = 256;
+
+fn point_expressions_bounded(value: &serde_json::Value, nodes: &mut usize) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if UNBOUNDED_EXPRESSION_KINDS.contains(&key.as_str()) {
+                    return false;
+                }
+                if key == "FunctionCall" && !function_call_bounded(child) {
+                    return false;
+                }
+                if key == "kind" {
+                    *nodes += 1;
+                    if *nodes > POINT_MAX_EXPRESSION_NODES {
+                        return false;
+                    }
+                }
+                if !point_expressions_bounded(child, nodes) {
+                    return false;
+                }
+            }
+            true
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .all(|item| point_expressions_bounded(item, nodes)),
+        _ => true,
+    }
+}
+
+fn point_shape(
+    plan: &LogicalPlan,
+    expands: &mut usize,
+    stages: &mut usize,
+    lookups: &mut usize,
+) -> bool {
+    match plan {
+        LogicalPlan::Empty | LogicalPlan::Argument { .. } => true,
+        LogicalPlan::NodeById { input, .. }
+        | LogicalPlan::NodeByPropertyValue { input, .. }
+        | LogicalPlan::NodeByPropertyTuple { input, .. } => {
+            *lookups += 1;
+            point_shape(input, expands, stages, lookups)
+        }
+        LogicalPlan::Expand {
+            input,
+            length: None,
+            shortest: namidb_query::plan::ShortestMode::None,
+            ..
+        } => {
+            *expands += 1;
+            point_shape(input, expands, stages, lookups)
+        }
+        LogicalPlan::Project { .. }
+        | LogicalPlan::Filter { .. }
+        | LogicalPlan::Distinct { .. }
+        | LogicalPlan::TopN { .. }
+        | LogicalPlan::Aggregate { .. } => {
+            *stages += 1;
+            plan.children()
+                .into_iter()
+                .all(|child| point_shape(child, expands, stages, lookups))
+        }
+        _ => false,
+    }
+}
+
+/// Concurrent point reads admitted on the point-read lane
+/// (`NAMIDB_POINT_READ_SLOTS`, default one per CPU, at least four; `0`
+/// turns the lane off). The lane is used only while every ordinary read
+/// slot is taken: a point read then runs on a lane slot instead of waiting
+/// in the read queue behind long reads, so short lookups keep their
+/// latency when the server is saturated by heavy ones. The lane is
+/// bounded, so it adds at most that many reads to the read slots.
+pub(crate) fn point_read_lane(plan: &LogicalPlan) -> Option<&'static tokio::sync::Semaphore> {
+    let gate = point_read_gate()?;
+    plan_is_point_read(plan).then_some(gate)
+}
+
+fn point_read_gate() -> Option<&'static tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<Option<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        let default = crate::available_cpus().max(4);
+        let permits = std::env::var("NAMIDB_POINT_READ_SLOTS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(default);
+        (permits > 0).then(|| tokio::sync::Semaphore::new(permits))
+    })
+    .as_ref()
+}
+
+/// Count one read admitted on the point-read lane.
+pub(crate) fn count_point_read_on_lane() {
+    POINT_READS_ON_LANE.fetch_add(1, Ordering::Relaxed);
+}
+
 // ─── Packed vector parameters ────────────────────────────────────────────
 
 /// The one key of a packed vector parameter object.
@@ -725,6 +867,56 @@ mod trivial_tests {
             big.as_str(),
         ] {
             assert!(!trivial(query), "{query} must not be trivial");
+        }
+    }
+}
+
+#[cfg(test)]
+mod point_read_tests {
+    use super::plan_is_point_read;
+
+    fn point(query: &str) -> bool {
+        let parsed = namidb_query::parse(query).unwrap();
+        let plan = namidb_query::plan(&parsed, &namidb_query::StatsCatalog::empty()).unwrap();
+        plan_is_point_read(&plan)
+    }
+
+    /// Lookups by id with a few single hops and row-wise operators above.
+    #[test]
+    fn id_anchored_short_reads_are_point_reads() {
+        for query in [
+            "MATCH (n) WHERE id(n) = $id RETURN n.name AS name",
+            "MATCH (n) WHERE id(n) = $id MATCH (n)-[:KNOWS]->(f) RETURN f.name AS name",
+            "MATCH (n) WHERE id(n) = $id MATCH (n)-[:KNOWS]-(f)-[:LIKES]->(m) \
+             RETURN m.id AS id, count(*) AS c ORDER BY c DESC LIMIT 10",
+            "MATCH (n) WHERE id(n) = $id MATCH (n)<-[:HAS_CREATOR]-(m) \
+             RETURN DISTINCT m.id AS id",
+        ] {
+            assert!(point(query), "{query} should be a point read");
+        }
+    }
+
+    /// Scans, variable-length and shortest paths, long chains, subqueries,
+    /// loops over lists, storage-free statements and writes queue as before.
+    #[test]
+    fn unbounded_reads_are_not_point_reads() {
+        for query in [
+            "MATCH (n) RETURN n",
+            "MATCH (n:Person) RETURN count(n) AS c",
+            "MATCH (n) WHERE id(n) = $id MATCH (n)-[:KNOWS*1..2]-(f) RETURN f.name AS name",
+            "MATCH (a), (b) WHERE id(a) = $a AND id(b) = $b \
+             MATCH p = shortestPath((a)-[:KNOWS*..5]-(b)) RETURN length(p) AS l",
+            "MATCH (n) WHERE id(n) = $id MATCH (n)-[:A]->(b)-[:B]->(c)-[:C]->(d)-[:D]->(e) \
+             RETURN e.id AS id",
+            "MATCH (n) WHERE id(n) = $id RETURN [(n)-[:KNOWS]->(f) | f.name] AS names",
+            "MATCH (n) WHERE id(n) = $id RETURN [x IN range(1, 1000000) | x] AS v",
+            "MATCH (n) WHERE id(n) = $id CALL { WITH n MATCH (n)-[:KNOWS]->(f) RETURN f } \
+             RETURN f.name AS name",
+            "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n.name AS name",
+            "RETURN 1",
+            "MATCH (n) WHERE id(n) = $id SET n.x = 1",
+        ] {
+            assert!(!point(query), "{query} must not be a point read");
         }
     }
 }

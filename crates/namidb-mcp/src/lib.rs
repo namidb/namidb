@@ -19,7 +19,7 @@
 
 #![warn(rust_2018_idioms)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -1567,16 +1567,18 @@ fn tool_specs() -> Vec<Value> {
 fn row_to_json(row: &Row) -> Value {
     let mut obj = serde_json::Map::new();
     for (k, v) in &row.bindings {
-        obj.insert(k.clone(), rv_to_json(v));
+        obj.insert(k.to_string(), rv_to_json(v));
     }
     Value::Object(obj)
 }
 
-fn props_to_json(props: &BTreeMap<String, RuntimeValue>) -> Value {
+fn props_to_json<'a, K: AsRef<str>>(
+    props: impl IntoIterator<Item = (K, &'a RuntimeValue)>,
+) -> Value {
     Value::Object(
         props
-            .iter()
-            .map(|(k, v)| (k.clone(), rv_to_json(v)))
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_owned(), rv_to_json(v)))
             .collect(),
     )
 }
@@ -1586,7 +1588,10 @@ fn rv_to_json(v: &RuntimeValue) -> Value {
         RuntimeValue::Null => Value::Null,
         RuntimeValue::Bool(b) => json!(b),
         RuntimeValue::Integer(i) => json!(i),
-        RuntimeValue::Float(f) => json!(f),
+        RuntimeValue::Float(f) => match namidb_query::exec::value::json_non_finite(*f) {
+            Some(name) => json!(name),
+            None => json!(f),
+        },
         RuntimeValue::String(s) => json!(s),
         RuntimeValue::List(items) | RuntimeValue::Path(items) => {
             Value::Array(items.iter().map(rv_to_json).collect())

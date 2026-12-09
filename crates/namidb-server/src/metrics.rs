@@ -382,6 +382,11 @@ struct SweepGuardMetrics {
     last_skew_secs: AtomicI64,
     pin_aborts: AtomicU64,
     unclaimed_admin_sweeps: AtomicU64,
+    /// Thin restore points (`JanitorReport::thin_*`), summed over passes.
+    thin_marked: AtomicU64,
+    thin_deleted: AtomicU64,
+    thin_bytes_deleted: AtomicU64,
+    thin_skipped_live: AtomicU64,
 }
 
 /// One namespace's object-store footprint as its last sweep listed it.
@@ -430,6 +435,19 @@ impl Metrics {
     /// deleted.
     pub fn count_sweep_pin_abort(&self) {
         self.sweep_guards.pin_aborts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add one deleting sweep pass's thinning counts.
+    pub fn observe_thin(&self, report: &namidb_storage::JanitorReport) {
+        let g = &self.sweep_guards;
+        g.thin_marked
+            .fetch_add(report.thin_marked as u64, Ordering::Relaxed);
+        g.thin_deleted
+            .fetch_add(report.thin_deleted as u64, Ordering::Relaxed);
+        g.thin_bytes_deleted
+            .fetch_add(report.thin_bytes_deleted, Ordering::Relaxed);
+        g.thin_skipped_live
+            .fetch_add(report.thin_skipped_live as u64, Ordering::Relaxed);
     }
 
     /// Count one admin sweep refused because this engine did not hold the
@@ -591,6 +609,13 @@ impl Metrics {
     /// Render the whole registry in the Prometheus text exposition format
     /// (`text/plain; version=0.0.4`).
     pub fn render(&self) -> String {
+        self.render_with_tiers(&namidb_storage::cache_tiers())
+    }
+
+    /// [`Self::render`] with the cache tiers already read, so
+    /// [`Self::render_with_memory`] splits resident memory with the same
+    /// numbers the tier gauges show.
+    fn render_with_tiers(&self, tiers: &[namidb_storage::CacheTierStats]) -> String {
         use std::fmt::Write as _;
         let mut out = String::with_capacity(16_384);
 
@@ -650,6 +675,8 @@ impl Metrics {
             "namidb_cache_resident_bytes {}",
             namidb_storage::shared_cache_usage_bytes()
         );
+        // 3.7: the same, tier by tier.
+        render_cache_tiers(&mut out, tiers);
         #[cfg(any(feature = "vector-index", feature = "text-index"))]
         {
             let _ = writeln!(
@@ -956,6 +983,32 @@ impl Metrics {
             "namidb_admin_sweep_writer_not_claimed_total {}",
             guards.unclaimed_admin_sweeps.load(Ordering::Relaxed)
         );
+        for (name, help, value) in [
+            (
+                "namidb_sweep_thin_marked",
+                "Optional accelerators of restore points marked for thinning.",
+                &guards.thin_marked,
+            ),
+            (
+                "namidb_sweep_thin_deleted",
+                "Optional accelerators of restore points deleted by thinning.",
+                &guards.thin_deleted,
+            ),
+            (
+                "namidb_sweep_thin_bytes_deleted",
+                "Bytes of the optional accelerators deleted by thinning.",
+                &guards.thin_bytes_deleted,
+            ),
+            (
+                "namidb_sweep_thin_skipped_live",
+                "Marked accelerators kept because they were live again when due.",
+                &guards.thin_skipped_live,
+            ),
+        ] {
+            let _ = writeln!(out, "# HELP {name}_total {help}");
+            let _ = writeln!(out, "# TYPE {name}_total counter");
+            let _ = writeln!(out, "{name}_total {}", value.load(Ordering::Relaxed));
+        }
 
         out
     }
@@ -963,7 +1016,8 @@ impl Metrics {
     /// Render query/storage metrics plus the process resident-memory governor.
     pub fn render_with_memory(&self, memory: &crate::memory::MemoryGovernor) -> String {
         use std::fmt::Write as _;
-        let mut out = self.render();
+        let tiers = namidb_storage::cache_tiers();
+        let mut out = self.render_with_tiers(&tiers);
         let _ = writeln!(
             out,
             "# HELP namidb_memory_max_bytes Configured process RSS/working-set admission ceiling; zero disables it."
@@ -980,6 +1034,7 @@ impl Metrics {
             "namidb_memory_resident_bytes {}",
             memory.resident_bytes()
         );
+        render_memory_parts(&mut out, memory.resident_bytes(), &tiers);
         let _ = writeln!(
             out,
             "# HELP namidb_memory_reclaims_total Shared-cache pressure-relief passes triggered near the process memory ceiling."
@@ -1358,6 +1413,7 @@ impl Metrics {
         render_c_int2_counters(&mut out); // 3.6 c-int2
         render_cf_edges_counters(&mut out); // 3.6 cf-edges
         render_cf_writes_counters(&mut out); // 3.6 cf-writes
+        render_flush_build_counters(&mut out); // 3.7 S2
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -1497,6 +1553,7 @@ impl Metrics {
         render_plan_routes(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
+        render_label_members(&mut out);
         // 3.6 fcold
         render_cold_path(&mut out);
         // 3.6 v2
@@ -2367,6 +2424,26 @@ fn render_storage_tier(out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "# HELP namidb_range_cache_nvme_small_read_spans_total Small reads (below the NVMe tier's \
+         smallest entry) backed by a device span: served from the device (hit) or by one GET of \
+         the span (fetch); NAMIDB_NVME_CACHE_SMALL_READ_SPANS."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_nvme_small_read_spans_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_small_read_spans_total{{outcome=\"hit\"}} {}",
+        device.small_read_span_hits
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_nvme_small_read_spans_total{{outcome=\"fetch\"}} {}",
+        device.small_read_span_fetches
+    );
+    let _ = writeln!(
+        out,
         "# HELP namidb_range_cache_nvme_direct_io Whether the NVMe tier's device bypasses the page \
          cache (NAMIDB_NVME_CACHE_DIRECT_IO); 0 without a device."
     );
@@ -2416,6 +2493,21 @@ fn render_storage_tier(out: &mut String) {
             "namidb_object_store_reads_total{{path=\"{path}\"}} {requests}"
         );
     }
+    let (page_cache_reads, io_thread_reads) = namidb_storage::local::ranged_read_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_local_file_reads_total Ranged reads of a local-file store by where they ran: \
+         answered from the page cache on the reading thread, or sent to the I/O threads (Linux)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_local_file_reads_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_local_file_reads_total{{path=\"page_cache\"}} {page_cache_reads}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_local_file_reads_total{{path=\"io_thread\"}} {io_thread_reads}"
+    );
     use namidb_storage::store_limit::{store_class_stats, StoreClass};
     let classes = StoreClass::ALL.map(|class| (class.as_str(), store_class_stats(class)));
     type Family = (
@@ -2736,6 +2828,259 @@ mod search_query_tests {
     }
 }
 
+/// 3.7: capacity, residency and counters of every registered cache tier
+/// ([`namidb_storage::cache_tiers`]), and the projected-read tier by part.
+fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_capacity_bytes Byte ceiling each cache tier enforces \
+         (budget=\"cache_max\": part of NAMIDB_CACHE_MAX_BYTES; budget=\"own\": a budget of its own)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_capacity_bytes gauge");
+    for tier in tiers {
+        let _ = writeln!(
+            out,
+            "namidb_cache_tier_capacity_bytes{{tier=\"{}\",budget=\"{}\"}} {}",
+            tier.name,
+            tier.budget.as_str(),
+            tier.capacity_bytes
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_resident_bytes Bytes each cache tier holds now, as charged \
+         against its ceiling. The budget=\"cache_max\" tiers add up to namidb_cache_resident_bytes."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_resident_bytes gauge");
+    for tier in tiers {
+        let _ = writeln!(
+            out,
+            "namidb_cache_tier_resident_bytes{{tier=\"{}\",budget=\"{}\"}} {}",
+            tier.name,
+            tier.budget.as_str(),
+            tier.resident_bytes
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_lookups_total Cache tier lookups answered (hit) or not (miss), \
+         for the tiers that count both."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_lookups_total counter");
+    for tier in tiers {
+        if let (Some(hits), Some(misses)) = (tier.hits, tier.misses) {
+            let _ = writeln!(
+                out,
+                "namidb_cache_tier_lookups_total{{tier=\"{}\",result=\"hit\"}} {hits}",
+                tier.name
+            );
+            let _ = writeln!(
+                out,
+                "namidb_cache_tier_lookups_total{{tier=\"{}\",result=\"miss\"}} {misses}",
+                tier.name
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_evictions_total Entries a cache tier evicted to stay within its \
+         ceiling, for the tiers that count them."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_evictions_total counter");
+    for tier in tiers {
+        if let Some(evictions) = tier.evictions {
+            let _ = writeln!(
+                out,
+                "namidb_cache_tier_evictions_total{{tier=\"{}\"}} {evictions}",
+                tier.name
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_part_resident_bytes The projected-read tier's resident bytes by \
+         part; the parts add up to the tier."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_part_resident_bytes gauge");
+    for (part, bytes) in namidb_storage::read::PROJECTED_READ_CACHE_PARTS
+        .iter()
+        .zip(namidb_storage::read::projected_read_cache_parts())
+    {
+        let _ = writeln!(
+            out,
+            "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} {bytes}"
+        );
+    }
+}
+
+/// 3.7: the sampled resident memory split into what the cache tiers charge
+/// and the rest (memtables, query working memory, open readers, the
+/// allocator's free pages and everything else).
+fn render_memory_parts(
+    out: &mut String,
+    resident_bytes: usize,
+    tiers: &[namidb_storage::CacheTierStats],
+) {
+    use std::fmt::Write as _;
+    let caches = tiers
+        .iter()
+        .fold(0usize, |sum, tier| sum.saturating_add(tier.resident_bytes));
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_resident_parts_bytes namidb_memory_resident_bytes split into the bytes \
+         every cache tier charges (part=\"caches\", the sum of namidb_cache_tier_resident_bytes) and \
+         the rest (part=\"other\"). Cache bytes are the tiers' own accounting, not pages counted \
+         by the kernel."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_resident_parts_bytes gauge");
+    let _ = writeln!(
+        out,
+        "namidb_memory_resident_parts_bytes{{part=\"caches\"}} {caches}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_memory_resident_parts_bytes{{part=\"other\"}} {}",
+        resident_bytes.saturating_sub(caches)
+    );
+}
+
+#[cfg(test)]
+mod cache_tier_tests {
+    /// Value of the sample line `name{labels}` (or `name` alone) in `text`.
+    fn sample(text: &str, series: &str) -> u64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("{series} missing"))
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn every_tier_is_rendered_with_its_own_numbers() {
+        let tiers = namidb_storage::cache_tiers();
+        assert!(tiers.len() >= 20, "{} tiers", tiers.len());
+        let mut out = String::new();
+        super::render_cache_tiers(&mut out, &tiers);
+        for tier in &tiers {
+            let labels = format!("tier=\"{}\",budget=\"{}\"", tier.name, tier.budget.as_str());
+            assert_eq!(
+                sample(
+                    &out,
+                    &format!("namidb_cache_tier_capacity_bytes{{{labels}}}")
+                ),
+                tier.capacity_bytes as u64
+            );
+            assert_eq!(
+                sample(
+                    &out,
+                    &format!("namidb_cache_tier_resident_bytes{{{labels}}}")
+                ),
+                tier.resident_bytes as u64
+            );
+            let hit = format!(
+                "namidb_cache_tier_lookups_total{{tier=\"{}\",result=\"hit\"}}",
+                tier.name
+            );
+            match (tier.hits, tier.misses) {
+                (Some(hits), Some(misses)) => {
+                    assert_eq!(sample(&out, &hit), hits);
+                    assert_eq!(
+                        sample(
+                            &out,
+                            &format!(
+                                "namidb_cache_tier_lookups_total{{tier=\"{}\",result=\"miss\"}}",
+                                tier.name
+                            )
+                        ),
+                        misses
+                    );
+                }
+                _ => assert!(!out.contains(&hit), "{hit}"),
+            }
+            if let Some(evictions) = tier.evictions {
+                assert_eq!(
+                    sample(
+                        &out,
+                        &format!(
+                            "namidb_cache_tier_evictions_total{{tier=\"{}\"}}",
+                            tier.name
+                        )
+                    ),
+                    evictions
+                );
+            }
+        }
+        for tier in [
+            "node_views",
+            "adjacency",
+            "projected_reads",
+            "range_pages",
+            "edge_property_pages",
+        ] {
+            assert!(
+                tiers.iter().any(|t| t.name == tier),
+                "{tier} not registered"
+            );
+        }
+        for part in namidb_storage::read::PROJECTED_READ_CACHE_PARTS {
+            assert!(out.contains(&format!(
+                "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} "
+            )));
+        }
+    }
+
+    #[test]
+    fn resident_memory_is_split_into_caches_and_the_rest() {
+        let mut tiers = namidb_storage::cache_tiers();
+        for (i, tier) in tiers.iter_mut().enumerate() {
+            tier.resident_bytes = 1000 * (i + 1);
+        }
+        let caches: usize = tiers.iter().map(|t| t.resident_bytes).sum();
+        let mut out = String::new();
+        super::render_memory_parts(&mut out, caches + 12_345, &tiers);
+        assert_eq!(
+            sample(&out, "namidb_memory_resident_parts_bytes{part=\"caches\"}"),
+            caches as u64
+        );
+        assert_eq!(
+            sample(&out, "namidb_memory_resident_parts_bytes{part=\"other\"}"),
+            12_345
+        );
+        // Cache accounting above the sampled resident memory leaves 0 for the
+        // rest, never a wrapped number.
+        let mut out = String::new();
+        super::render_memory_parts(&mut out, caches / 2, &tiers);
+        assert_eq!(
+            sample(&out, "namidb_memory_resident_parts_bytes{part=\"other\"}"),
+            0
+        );
+    }
+
+    #[test]
+    fn the_scrape_carries_the_tiers_and_the_memory_split() {
+        let metrics = super::Metrics::new("0.0.0-test", std::time::Duration::ZERO);
+        let memory = crate::memory::MemoryGovernor::new(0);
+        let text = metrics.render_with_memory(&memory);
+        assert!(text.contains(
+            "namidb_cache_tier_resident_bytes{tier=\"node_views\",budget=\"cache_max\"} "
+        ));
+        let caches = sample(&text, "namidb_memory_resident_parts_bytes{part=\"caches\"}");
+        let rendered: u64 = text
+            .lines()
+            .filter(|line| line.starts_with("namidb_cache_tier_resident_bytes{"))
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+            .sum();
+        // The split uses the very numbers the tier gauges show.
+        assert_eq!(caches, rendered);
+        let resident = sample(&text, "namidb_memory_resident_bytes");
+        assert_eq!(
+            sample(&text, "namidb_memory_resident_parts_bytes{part=\"other\"}"),
+            resident.saturating_sub(caches)
+        );
+    }
+}
+
 // 3.6 g
 /// Graph-expansion and EXISTS route counters from
 /// [`namidb_query::exec::graph_routes`] and the storage existence proofs.
@@ -2798,6 +3143,85 @@ fn render_graph_routes(out: &mut String) {
         "namidb_projected_dropped_properties_total {}",
         g.projected_dropped_properties
     );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_key_column_loads_total Node key columns (property-page format 2) \
+         loaded into the projected-read cache."
+    );
+    let _ = writeln!(out, "# TYPE namidb_key_column_loads_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_key_column_loads_total {}",
+        namidb_storage::read::key_column_loads()
+    );
+    // 3.7: the projected-read cache's budget is reserved inside
+    // NAMIDB_CACHE_MAX_BYTES (see namidb_cache_tier_*{tier="projected_reads"}).
+    let _ = writeln!(
+        out,
+        "# HELP namidb_projected_read_cache_bytes Bytes held by the projected node-read cache \
+         (structural indexes, decoded property pages and key columns; budget \
+         NAMIDB_PROJECTED_READ_CACHE_MIB, reserved inside NAMIDB_CACHE_MAX_BYTES)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_projected_read_cache_bytes gauge");
+    let _ = writeln!(
+        out,
+        "namidb_projected_read_cache_bytes {}",
+        namidb_storage::read::projected_read_cache_bytes()
+    );
+    let (projected_served, projected_fallbacks) = namidb_storage::read::projected_read_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_projected_read_chunks_total Projected node-read chunks by route: answered \
+         from the projected structures, read whole because a structure was unusable, or read \
+         whole while an SST's structural index was not yet worth building."
+    );
+    let _ = writeln!(out, "# TYPE namidb_projected_read_chunks_total counter");
+    for (route, value) in [
+        ("projected", projected_served),
+        ("fallback", projected_fallbacks),
+        ("rented", namidb_storage::read::projected_read_rented()),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_projected_read_chunks_total{{route=\"{route}\"}} {value}"
+        );
+    }
+    // 3.7: decoded relationship property pages, also outside
+    // NAMIDB_CACHE_MAX_BYTES.
+    let _ = writeln!(
+        out,
+        "# HELP namidb_edge_property_page_cache_bytes Bytes held by the decoded relationship \
+         property-page cache (budget NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES, in addition to \
+         NAMIDB_CACHE_MAX_BYTES)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_edge_property_page_cache_bytes gauge");
+    let _ = writeln!(
+        out,
+        "namidb_edge_property_page_cache_bytes {}",
+        namidb_storage::edge_property_pages::edge_property_page_cache_usage_bytes()
+    );
+    let (page_hits, page_misses) =
+        namidb_storage::edge_property_pages::edge_property_page_cache_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_edge_property_page_reads_total Relationship property-page reads: answered \
+         from the decoded-page cache (hit), decoded into it (miss), or answered by another \
+         reader's decode of the same page (wait)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_edge_property_page_reads_total counter");
+    for (result, value) in [
+        ("hit", page_hits),
+        ("miss", page_misses),
+        (
+            "wait",
+            namidb_storage::edge_property_pages::edge_property_page_cache_waits(),
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_edge_property_page_reads_total{{result=\"{result}\"}} {value}"
+        );
+    }
     let _ = writeln!(
         out,
         "# HELP namidb_existence_proof_total Node existence proofs over more than 8 labels \
@@ -3240,10 +3664,16 @@ mod tests {
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"pool\"} 0"));
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"process\"} 0"));
         assert!(with_memory.contains("namidb_range_cache_enabled "));
+        assert!(with_memory.contains("namidb_edge_property_page_cache_bytes "));
+        assert!(with_memory.contains("namidb_edge_property_page_reads_total{result=\"wait\"} "));
         assert!(with_memory.contains("namidb_range_cache_bytes{tier=\"ram\",kind=\"usage\"} "));
         assert!(with_memory.contains("namidb_range_cache_lookups_total{outcome=\"memory_hit\"} "));
         assert!(with_memory.contains("namidb_range_cache_remote_fetches_total "));
         assert!(with_memory.contains("namidb_range_cache_nvme_io_bytes_total{operation=\"read\"} "));
+        assert!(with_memory
+            .contains("namidb_range_cache_nvme_small_read_spans_total{outcome=\"hit\"} "));
+        assert!(with_memory
+            .contains("namidb_range_cache_nvme_small_read_spans_total{outcome=\"fetch\"} "));
         assert!(with_memory.contains("namidb_search_workspace_enabled "));
         assert!(with_memory.contains("namidb_search_workspace_bytes{kind=\"reserved\"} "));
         assert!(with_memory
@@ -3538,6 +3968,74 @@ fn render_traversal_work(out: &mut String) {
             "namidb_page_endpoint_rows_total{{kind=\"{kind}\"}} {value}"
         );
     }
+}
+
+/// In-memory label membership and small-label scans (3.7).
+fn render_label_members(out: &mut String) {
+    use std::fmt::Write as _;
+    let stats = namidb_storage::label_members::label_member_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_probes_total Label-membership probes (one node SST, one \
+         label, a batch of ids) answered from in-memory label arrays instead of the paged \
+         label sidecar."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_probes_total counter");
+    let _ = writeln!(out, "namidb_label_member_probes_total {}", stats.hits);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_ids_total Ids those probes answered."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_ids_total counter");
+    let _ = writeln!(out, "namidb_label_member_ids_total {}", stats.ids_answered);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_loads_total In-memory label arrays loaded \
+         (mode: inline, or background for a large label; failed: a load check failed and \
+         the paged sidecar kept serving)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_loads_total counter");
+    for (mode, value) in [
+        ("inline", stats.loads.saturating_sub(stats.background_loads)),
+        ("background", stats.background_loads),
+        ("failed", stats.load_failures),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_label_member_loads_total{{mode=\"{mode}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_evictions_total Label arrays evicted to stay in budget."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_evictions_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_label_member_evictions_total {}",
+        stats.evictions
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_member_resident_bytes Bytes of label arrays held in memory."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_member_resident_bytes gauge");
+    let _ = writeln!(
+        out,
+        "namidb_label_member_resident_bytes {}",
+        stats.resident_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_label_scan_postings_total Projected scans of a small label answered \
+         by reading its rows by id instead of a structural pass over every node SST."
+    );
+    let _ = writeln!(out, "# TYPE namidb_label_scan_postings_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_label_scan_postings_total {}",
+        namidb_storage::read::label_scan_postings_served()
+    );
 }
 
 // 3.6 v2
@@ -3862,7 +4360,7 @@ fn render_concurrent_writes(out: &mut String) {
 // ([`crate::statement`]).
 fn render_statement_lifecycle(out: &mut String) {
     use std::fmt::Write as _;
-    let counters: [(&str, &str, u64); 5] = [
+    let counters: [(&str, &str, u64); 8] = [
         (
             "namidb_writes_cancelled_on_disconnect_total",
             "HTTP writes cancelled because their client left before they finished; none of \
@@ -3885,6 +4383,24 @@ fn render_statement_lifecycle(out: &mut String) {
             "namidb_trivial_reads_bypassed_total",
             "Storage-free reads (RETURN 1, RETURN $x) admitted without a read slot.",
             crate::statement::trivial_reads_bypassed(),
+        ),
+        (
+            "namidb_point_reads_on_lane_total",
+            "Bounded point reads admitted on the point-read lane because every read slot was \
+             taken (NAMIDB_POINT_READ_SLOTS).",
+            crate::statement::point_reads_on_lane(),
+        ),
+        (
+            "namidb_short_reads_on_lane_total",
+            "Anchored reads that recently ran short, admitted on the short-read lane because every \
+             read slot was taken (NAMIDB_SHORT_READ_SLOTS, NAMIDB_SHORT_READ_MS).",
+            crate::short_reads::short_reads_on_lane(),
+        ),
+        (
+            "namidb_http_inline_reads_total",
+            "HTTP reads whose recent runs were very short, run on the connection's runtime worker \
+             instead of a thread of their own (NAMIDB_HTTP_INLINE_READ_US).",
+            crate::inline_reads::inline_reads(),
         ),
         (
             "namidb_packed_vector_params_total",
@@ -4071,6 +4587,19 @@ fn render_c_cold(out: &mut String) {
         "namidb_store_foreground_lane_reads_total {}",
         namidb_storage::store_limit::foreground_lane_reads()
     );
+    // 3.7 o-replica
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_follower_lane_reads_total Read replica follower reads (head checks, \
+         version applies, leases) that took a follower-only object-store permit because every \
+         shared read permit was held."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_follower_lane_reads_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_store_follower_lane_reads_total {}",
+        namidb_storage::store_limit::follower_lane_reads()
+    );
     let sidecars = namidb_storage::read::warm_sidecars::stats();
     let _ = writeln!(
         out,
@@ -4127,6 +4656,28 @@ fn render_c_cold(out: &mut String) {
     let _ = writeln!(
         out,
         "namidb_memory_reclaim_passes_total{{outcome=\"cleared\"}} {cleared}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_allocator_prompt_return 1 while the allocator returns freed memory at once \
+         (resident memory at 80% of NAMIDB_MEMORY_MAX_BYTES or more, until below 75%)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_allocator_prompt_return gauge");
+    let _ = writeln!(
+        out,
+        "namidb_allocator_prompt_return {}",
+        u8::from(crate::memory::allocator_pressure_mode())
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_allocator_thread_returns_total Statements that handed their blocking \
+         thread's free memory back when they ended, in prompt-return mode."
+    );
+    let _ = writeln!(out, "# TYPE namidb_allocator_thread_returns_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_allocator_thread_returns_total {}",
+        crate::memory::allocator_thread_returns()
     );
 }
 
@@ -4296,7 +4847,9 @@ fn render_c_write(out: &mut String) {
     let memory = namidb_storage::concurrent::memory_stats();
     let (seeded, declined) = namidb_storage::unique_point_seed_any_type_stats();
     let (claim_waits, claim_wait_timeouts) = crate::claim_wait::stats();
-    let counters: [(&str, &str, u64); 14] = [
+    let (tracking_maps, large_label_seeds) = namidb_storage::unique_staged_tracking_stats();
+    let (room_waits, room_admitted) = crate::concurrent_write::room_wait_counts();
+    let counters: [(&str, &str, u64); 23] = [
         (
             "namidb_concurrent_write_attempts_total",
             "Write statement attempts executed against a fork.",
@@ -4306,6 +4859,17 @@ fn render_c_write(out: &mut String) {
             "namidb_concurrent_write_relocks_total",
             "Writer retakes after a fork attempt (at most one per attempt).",
             writes.relocks,
+        ),
+        (
+            "namidb_concurrent_write_room_waits_total",
+            "Statements that found no memory room for a fork and waited for it (3.7, \
+             NAMIDB_CONCURRENT_WRITES_ROOM_WAIT).",
+            room_waits,
+        ),
+        (
+            "namidb_concurrent_write_room_waits_admitted_total",
+            "Room waits that ended with room for the fork.",
+            room_admitted,
         ),
         (
             "namidb_concurrent_write_relock_deadline_total",
@@ -4330,6 +4894,12 @@ fn render_c_write(out: &mut String) {
             memory.scan_memo_expiries,
         ),
         (
+            "namidb_concurrent_write_scan_memo_probes_total",
+            "Probe forks an expired population-scan memo entry let through, one at a time per \
+             label.",
+            memory.scan_memo_probes,
+        ),
+        (
             "namidb_staging_backlog_refusals_total",
             "Write statements refused (retryable) because too much was staged behind a commit \
              in flight.",
@@ -4344,6 +4914,38 @@ fn render_c_write(out: &mut String) {
             "namidb_unique_point_seed_any_type_declines_total",
             "Any-type unique point seeds the sidecars could not answer (label scan instead).",
             declined,
+        ),
+        (
+            "namidb_unique_population_scans_total",
+            "Label scans that loaded a unique map whole because no point seed could answer the \
+             check.",
+            namidb_storage::unique_population_scans(),
+        ),
+        (
+            "namidb_unique_deferred_resets_total",
+            "Memory-pressure resets of a unique index that waited for a unique check in flight.",
+            namidb_storage::unique_deferred_resets(),
+        ),
+        (
+            "namidb_unique_complete_maps_kept_total",
+            "Complete unique maps a memory-pressure pass kept instead of dropping.",
+            namidb_storage::unique_complete_maps_kept(),
+        ),
+        (
+            "namidb_claimant_maps_kept_under_pressure_total",
+            "Memory-pressure passes that kept the write-lookup maps of the buffered rows.",
+            namidb_storage::property_index::claimants_kept_under_pressure(),
+        ),
+        (
+            "namidb_unique_tracking_maps_total",
+            "Unique maps created that record the keys of the staged rows.",
+            tracking_maps,
+        ),
+        (
+            "namidb_unique_large_label_seeds_total",
+            "Unique point seeds taken past the per-batch seed limit because the label is too \
+             large to scan.",
+            large_label_seeds,
         ),
         (
             "namidb_manifest_ndv_sketches_folded_total",
@@ -4376,7 +4978,44 @@ fn render_c_write(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
-    let gauges: [(&str, &str, u64); 4] = [
+    let (claimant_stops, claimant_charged) = namidb_storage::property_index::claimant_build_stats();
+    let counters: [(&str, &str, u64); 2] = [
+        (
+            "namidb_claimant_build_stops_total",
+            "Memtable claimant-map builds stopped mid-way by the statement's memory budget, \
+             the process ceiling, a deadline or a cancel.",
+            claimant_stops,
+        ),
+        (
+            "namidb_claimant_build_charged_bytes_total",
+            "Bytes memtable claimant-map builds charged to their statements' memory budgets.",
+            claimant_charged,
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let (fork_reserved, fork_next) = crate::concurrent_write::fork_ledger_bytes();
+    let gauges: [(&str, &str, u64); 7] = [
+        (
+            "namidb_flush_rows_in_flight_bytes",
+            "Bytes of memtable rows a flush took out of the live memtable that are still held \
+             (by a flush under the writer lock, or by concurrent-write forks that started \
+             before the flush installed), process-wide.",
+            namidb_storage::flush_rows_in_flight_bytes() as u64,
+        ),
+        (
+            "namidb_concurrent_write_fork_reserved_bytes",
+            "Bytes the concurrent-write forks in flight reserved at admission, process-wide.",
+            fork_reserved as u64,
+        ),
+        (
+            "namidb_concurrent_write_fork_expected_bytes",
+            "Bytes the next concurrent-write fork reserves: the working set recent forks reached.",
+            fork_next as u64,
+        ),
         (
             "namidb_concurrent_write_log_keys",
             "Keys every concurrent-write footprint log of the process retains.",
@@ -4473,6 +5112,67 @@ fn render_cf_edges_counters(out: &mut String) {
             out,
             "namidb_parallel_edges_guard_total{{event=\"{event}\"}} {value}"
         );
+    }
+}
+
+// 3.7 S2
+fn render_flush_build_counters(out: &mut String) {
+    use std::fmt::Write as _;
+    let stats = namidb_storage::flush_pool::flush_build_stats();
+    let secs = |micros: u64| micros as f64 / 1_000_000.0;
+    for (name, kind, help, value) in [
+        (
+            "namidb_flush_builds_total",
+            "counter",
+            "Flushes whose SSTs and sidecars were built and uploaded.",
+            stats.builds as f64,
+        ),
+        (
+            "namidb_flush_build_rows_total",
+            "counter",
+            "Memtable rows those flushes covered.",
+            stats.rows as f64,
+        ),
+        (
+            "namidb_flush_build_seconds_total",
+            "counter",
+            "Time flushes spent encoding SSTs and sidecars (the pooled phase).",
+            secs(stats.build_micros),
+        ),
+        (
+            "namidb_flush_search_seconds_total",
+            "counter",
+            "Time flushes spent building search deltas.",
+            secs(stats.search_micros),
+        ),
+        (
+            "namidb_flush_upload_seconds_total",
+            "counter",
+            "Time flushes spent uploading their objects.",
+            secs(stats.upload_micros),
+        ),
+        (
+            "namidb_flush_build_max_seconds",
+            "gauge",
+            "The longest single flush SST/sidecar build phase since start.",
+            secs(stats.max_build_micros),
+        ),
+        (
+            "namidb_flush_build_threads",
+            "gauge",
+            "Threads one flush build may use (NAMIDB_FLUSH_BUILD_THREADS).",
+            namidb_storage::flush_pool::flush_build_threads() as f64,
+        ),
+        (
+            "namidb_flush_build_peak_threads",
+            "gauge",
+            "Most threads one flush build has had running at once since start.",
+            namidb_storage::flush_pool::flush_build_peak_threads() as f64,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
     }
 }
 

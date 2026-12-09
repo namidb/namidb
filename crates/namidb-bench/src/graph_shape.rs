@@ -419,7 +419,7 @@ pub async fn run_query(
                     first_row = json!(r
                         .bindings
                         .iter()
-                        .map(|(k, v)| (k.clone(), format!("{v:?}")))
+                        .map(|(k, v)| (k.to_string(), format!("{v:?}")))
                         .collect::<BTreeMap<_, _>>());
                 }
             }

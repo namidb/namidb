@@ -68,11 +68,13 @@ use uuid::Uuid;
 use namidb_core::{DataType, LabelDef, LabelDictionary, LabelId, NodeId, Value};
 
 use crate::adjacency::{
-    adjacency_enabled, build_adjacency, AdjacencyCache, AdjacencyKey, EdgeAdjacency,
+    adjacency_mode, AdjacencyCache, AdjacencyKey, AdjacencyMode, EdgeAdjacency,
+    ADJACENCY_BUILD_DEMAND_LOOKUPS, ADJACENCY_BUILD_DEMAND_SNAPSHOTS,
 };
 use crate::cache::{
     DecodedNodeRowGroup, EqualityPropertySidecar, NodeRowGroupKey, SstCache, UniquePropertySidecar,
 };
+use crate::edge_property_pages::TypedEdgeColumns;
 use crate::error::{Error, Result};
 use crate::flush::{decode_exact_node_record, EdgeWriteRecord, NodeWriteRecord};
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
@@ -92,11 +94,11 @@ use crate::search_lsm::{
 use crate::sst::bloom::BloomFilter;
 use crate::sst::edges::format::OVERFLOW_JSON_NAME;
 use crate::sst::edges::paged_reader::PagedEdgeReader;
-use crate::sst::edges::reader::EdgeSstReader;
+use crate::sst::edges::reader::{EdgeLookup, EdgeSstReader};
 use crate::sst::edges::EdgeDirection;
 use crate::sst::nodes::property_pages::{
-    NodePropertyPageConfig, NodePropertyPageReader, NodePropertyProjection, PropertyCell,
-    NODE_PROPERTY_PAGES_FORMAT_VERSION,
+    node_property_pages_version_supported, NodePropertyPageConfig, NodePropertyPageReader,
+    NodePropertyProjection, PropertyCell,
 };
 use crate::sst::nodes::{
     decode_node_extra_properties, load_node_sst_metadata_async, parse_node_sst_metadata,
@@ -118,8 +120,23 @@ pub use edge_scan_cursor::EdgeScanCursor;
 // 3.6 fd: batched identity-only incident-edge discovery for DELETE.
 #[path = "incident_batch_read.rs"]
 mod incident_batch_read;
+// 3.7: projected node point reads.
+#[path = "projected_read.rs"]
+mod projected_read;
+pub use crate::sst::nodes::key_columns::KeyCell;
 pub use incident_batch_read::{incident_batch_stats, IncidentBatchStats};
 pub use overlap_prefix_read::NodeScanCursor;
+pub use projected_read::{
+    clear_projected_read_cache, key_column_loads, node_directory_enabled,
+    projected_background_index_builds, projected_node_reads_enabled, projected_read_cache_bytes,
+    projected_read_cache_capacity_bytes, projected_read_cache_counters, projected_read_cache_parts,
+    projected_read_counts, projected_read_filtered, projected_read_range_refused,
+    projected_read_rented, projected_read_typed_decisions, set_key_column_ranges_for_tests,
+    set_key_column_reads_for_tests, set_node_directory_for_tests,
+    set_projected_node_reads_for_tests, FilterCell, ProjectedNodeFilter, KEY_COLUMN_RANGES_ENV,
+    KEY_COLUMN_READS_ENV, NODE_DIRECTORY_ENV, PROJECTED_BACKGROUND_INDEX_ENV,
+    PROJECTED_NODE_READS_ENV, PROJECTED_READ_CACHE_MIB_ENV, PROJECTED_READ_CACHE_PARTS,
+};
 // 3.6 fddl: live-count schema name listings (field item B4).
 #[path = "schema_listing.rs"]
 mod schema_listing;
@@ -156,6 +173,133 @@ const SNAPSHOT_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 /// cut; the row cap's guard (cap + 1, a million by default) is far past it,
 /// so a capped scan of a dense label is not mistaken for a LIMIT.
 const BOUNDED_LIMIT: usize = 4096;
+
+/// A projected scan of a label whose postings are at most this fraction of
+/// the rows of its node SSTs reads the label's rows by id instead of a
+/// structural pass over every row (see
+/// [`Snapshot::try_scan_small_label_projected`]).
+const LABEL_SCAN_SHARE_DIVISOR: u64 = 16;
+
+/// A label visit ([`Snapshot::visit_label_with_projection`]) takes the
+/// posting route only for a label of at most this many ids.
+const LABEL_VISIT_POSTINGS_MAX: u64 = 16 * 1024;
+
+/// Labels of at most this many ids, or of at most
+/// `1 / LABEL_SCAN_WHOLE_READ_DIVISOR` of their SSTs' rows, take the posting
+/// route even when the projected point reads would read whole records: a
+/// whole record costs about as much as a hundred rows of the structural pass.
+const LABEL_SCAN_WHOLE_READ_MAX: u64 = 4096;
+const LABEL_SCAN_WHOLE_READ_DIVISOR: u64 = 128;
+
+/// Environment switch of the posting route for small-label projected scans;
+/// `0` / `off` / `false` / `no` keeps the structural pass.
+pub const LABEL_SCAN_POSTINGS_ENV: &str = "NAMIDB_LABEL_SCAN_POSTINGS";
+
+static LABEL_SCAN_POSTINGS_SERVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LABEL_SCAN_POSTINGS_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Environment switch for predicate-first label scans (3.7); `0` / `off`
+/// / `false` reads every candidate whole before testing a scan predicate.
+pub const SCAN_PREDICATE_FIRST_ENV: &str = "NAMIDB_SCAN_PREDICATE_FIRST";
+
+static SCAN_PREDICATE_FIRST_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Whether label scans test their predicates on the projected property
+/// reads before building a node (3.7), and the query layer hands a scan the
+/// simple conjuncts of the filter above it that compare a property with a
+/// parameter.
+pub fn scan_predicate_first_enabled() -> bool {
+    match SCAN_PREDICATE_FIRST_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| !crate::background::env_flag_off(SCAN_PREDICATE_FIRST_ENV))
+}
+
+/// Force predicate-first label scans on or off for the whole process
+/// (`None` = environment). For tests and benchmarks.
+pub fn set_scan_predicate_first_for_tests(enabled: Option<bool>) {
+    SCAN_PREDICATE_FIRST_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether small-label projected scans may read the label's rows by id.
+pub fn label_scan_postings_enabled() -> bool {
+    match LABEL_SCAN_POSTINGS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| match std::env::var(LABEL_SCAN_POSTINGS_ENV) {
+        Err(_) => true,
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+    })
+}
+
+/// Force the small-label posting route on or off in tests (`None` restores
+/// the environment).
+pub fn set_label_scan_postings_for_tests(enabled: Option<bool>) {
+    let value = match enabled {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    LABEL_SCAN_POSTINGS_OVERRIDE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Projected label scans answered by the posting route since process start.
+pub fn label_scan_postings_served() -> u64 {
+    LABEL_SCAN_POSTINGS_SERVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One `(edge type, direction)` entry of [`Snapshot::adjacency_memo`].
+struct AdjacencyMemo {
+    edge_type: String,
+    direction: EdgeDirection,
+    /// The resolved CSR, or `None` while the paged path serves this type.
+    adjacency: Option<Arc<EdgeAdjacency>>,
+    /// Paged lookups made while `adjacency` is `None`.
+    paged_lookups: u32,
+    /// A background build was requested on behalf of this snapshot.
+    requested: bool,
+}
+
+/// Paged lookups between two re-probes of the shared cache by a snapshot
+/// whose memo says no CSR is resident (a background build may have landed).
+const ADJACENCY_REPROBE_EVERY: u32 = 1024;
+
+/// Edge SSTs one batched adjacency read probes at once.
+const EDGE_BATCH_SST_READS: usize = 4;
+
+/// Whether adjacency reads of many keys go through the batched paged
+/// lookup ([`Snapshot::batch_sorted_partners_via_sst`]). On by default;
+/// `NAMIDB_EDGE_BATCH=0` (read once per process) reads key by key.
+pub fn edge_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_EDGE_BATCH")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "no" | "off")
+        )
+    })
+}
 
 /// Small byte- and count-bounded cache owned by one immutable query snapshot.
 ///
@@ -289,9 +433,12 @@ where
         );
     }
 
-    #[cfg(test)]
     fn used_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
     }
 
     #[cfg(test)]
@@ -321,6 +468,32 @@ fn shared_edge_reader_cache() -> &'static Mutex<SnapshotByteCache<String, Arc<Pa
             SHARED_EDGE_READER_CACHE_MAX_ENTRIES,
         ))
     })
+}
+
+/// `(capacity, resident)` bytes of a process-wide [`SnapshotByteCache`], for
+/// the per-tier cache metrics ([`crate::cache_tiers`]).
+fn process_cache_bytes<K: Eq + Hash + Clone, V: Clone>(
+    cache: &Mutex<SnapshotByteCache<K, V>>,
+) -> (usize, usize) {
+    cache
+        .lock()
+        .map(|cache| (cache.capacity_bytes(), cache.used_bytes()))
+        .unwrap_or((0, 0))
+}
+
+/// `(capacity, resident)` bytes of the shared opened edge-SST reader cache.
+pub fn shared_edge_reader_cache_bytes() -> (usize, usize) {
+    process_cache_bytes(shared_edge_reader_cache())
+}
+
+/// `(capacity, resident)` bytes of the equality posting-length memo.
+pub fn shared_posting_length_cache_bytes() -> (usize, usize) {
+    process_cache_bytes(shared_posting_lengths())
+}
+
+/// `(capacity, resident)` bytes of the property-page catalog-name memo.
+pub fn shared_catalog_name_cache_bytes() -> (usize, usize) {
+    process_cache_bytes(shared_catalog_names())
 }
 
 /// Rows `Snapshot::visit_label_with_projection` hands its visitor between
@@ -532,6 +705,17 @@ fn snapshot_local_cache_max_bytes(name: &str) -> usize {
 /// [`Snapshot::indexed_node_ids_by_property_value_capped_where`].
 pub type IndexedNodeFilter<'a> = dyn Fn(&NodeView) -> bool + Send + Sync + 'a;
 
+/// A node's label set: a handle to a set interned process-wide (or, past
+/// the interner's bound, a reference-counted one), so cloning a view, a
+/// cache hit or a query value built from a view copies a pointer without
+/// touching a counter other threads share. Read it like a
+/// `BTreeSet<String>` (it dereferences to one); change it with
+/// [`LabelSet::make_mut`]. See [`crate::label_set`].
+pub use crate::label_set::LabelSet;
+
+/// A node view's properties, shared by reference count like [`LabelSet`].
+pub type NodeProperties = Arc<BTreeMap<String, Value>>;
+
 /// Projection of a node row materialised by the read path.
 ///
 /// A node carries a *set* of labels. Today the set always has exactly one
@@ -541,8 +725,12 @@ pub type IndexedNodeFilter<'a> = dyn Fn(&NodeView) -> bool + Send + Sync + 'a;
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeView {
     pub id: NodeId,
-    pub labels: BTreeSet<String>,
-    pub properties: BTreeMap<String, Value>,
+    /// Shared: the views of one SST's rows with the same labels, the node
+    /// caches and the query values bound from them all point at one set.
+    pub labels: LabelSet,
+    /// Shared like `labels`: a node-cache hit or a copied view points at the
+    /// same map. Change it with `Arc::make_mut`.
+    pub properties: NodeProperties,
     pub lsn: u64,
     pub schema_version: u64,
 }
@@ -1056,6 +1244,9 @@ pub struct Snapshot<'mt> {
     /// builds, so entries in the process-wide shared caches never collide
     /// across namespaces. `Arc<str>` so per-key clones are pointer-cheap.
     cache_namespace: Arc<str>,
+    /// The `(namespace, label)` scopes of this snapshot's [`NodeCacheKey`]s,
+    /// hashed once per label instead of once per probe.
+    node_key_scopes: crate::node_cache::NodeKeyScopes,
     cache: Option<SstCache>,
     /// Byte-bounded per-snapshot NodeView cache. Many queries access the same node
     /// from multiple sides (e.g., Join probe + reverse Expand, or the
@@ -1091,11 +1282,15 @@ pub struct Snapshot<'mt> {
     ranged_threshold_bytes: u64,
     /// Process-wide CSR cache (RFC-018). Populated via
     /// [`Self::with_adjacency_cache`]. Cross-snapshot reuse keyed by
-    /// `(manifest_version, edge_type, direction)`. Consulted by
-    /// `edge_lookup` only when `NAMIDB_ADJACENCY=1` — guards correctness
-    /// for callers that rely on full `EdgeView.properties` for SST-sourced
-    /// edges (the slim CSR returns empty maps; see the RFC §4 caveat).
+    /// `(edge SST set, edge_type, direction)`. Topology reads consult it
+    /// unless `NAMIDB_ADJACENCY` turns it off; `edge_lookup` (full
+    /// `EdgeView.properties`) only when `NAMIDB_ADJACENCY=1` forces it (the
+    /// slim CSR returns empty maps; see the RFC §4 caveat).
     adjacency_cache: Option<Arc<AdjacencyCache>>,
+    /// Per-snapshot memo of the CSR resolution of each `(edge type,
+    /// direction)`, so a traversal resolves the shared cache once per type
+    /// instead of once per node. See [`Self::resolve_adjacency`].
+    adjacency_memo: Mutex<Vec<AdjacencyMemo>>,
     /// Process-wide cross-snapshot NodeView cache (RFC-019).
     /// Populated via [`Self::with_shared_node_cache`]. Promotion path:
     /// L1 (per-snap `node_cache`) → L2 (this Arc) → L3 (SST walk).
@@ -1237,12 +1432,14 @@ impl<'mt> Snapshot<'mt> {
             memtable,
             store,
             paths,
+            node_key_scopes: crate::node_cache::NodeKeyScopes::new(cache_namespace.clone()),
             cache_namespace,
             cache: None,
             node_cache: NodeViewCache::new(crate::node_cache::snapshot_node_cache_max_bytes()),
             ranged_mode: RangedMode::Auto,
             ranged_threshold_bytes: DEFAULT_RANGED_THRESHOLD_BYTES,
             adjacency_cache: None,
+            adjacency_memo: Mutex::new(Vec::new()),
             shared_node_cache: None,
             persisted_node_generation: None,
             property_index_cache: None,
@@ -1296,11 +1493,11 @@ impl<'mt> Snapshot<'mt> {
         self
     }
 
-    /// Attach a process-wide [`AdjacencyCache`]. When `NAMIDB_ADJACENCY=1`
-    /// is set, `out_edges` / `in_edges` / `edge_lookup` resolve through
-    /// the CSR materialised by that cache (RFC-018). When unset,
-    /// the cache is ignored and the legacy SST-scan path is used —
-    /// preserving full edge-property coverage for tests that need it.
+    /// Attach a process-wide [`AdjacencyCache`] (RFC-018). Topology reads
+    /// (`edge_lookup_topology`, `sorted_partners`) use its CSRs unless
+    /// `NAMIDB_ADJACENCY=0`; `out_edges` / `in_edges` resolve through it only
+    /// when `NAMIDB_ADJACENCY=1` forces the slim route, and otherwise keep
+    /// the SST path and its full edge properties.
     pub fn with_adjacency_cache(mut self, cache: Arc<AdjacencyCache>) -> Self {
         self.adjacency_cache = Some(cache);
         self
@@ -1373,12 +1570,11 @@ impl<'mt> Snapshot<'mt> {
     }
 
     fn node_cache_key(&self, label: &str, node_id: NodeId) -> NodeCacheKey {
-        NodeCacheKey {
-            namespace: self.cache_namespace.clone(),
-            manifest_version: self.node_cache_generation(),
-            label: label.to_string(),
+        NodeCacheKey::with_scope(
+            self.node_key_scopes.scope(label),
+            self.node_cache_generation(),
             node_id,
-        }
+        )
     }
 
     /// Attach the writer-private committed+staged postings index.
@@ -1674,10 +1870,51 @@ impl<'mt> Snapshot<'mt> {
                         .flat_map(move |o| o.iter_out_edges(edge_type, key)),
                 ),
             ),
+            // 3.7: the memtable's per-destination index yields exactly the
+            // entries the filtered type walk below does, in the same order,
+            // without visiting the type's other relationships.
+            EdgeDirection::Inverse if csr_fast_partners_enabled() => Box::new(
+                self.memtable.iter_in_edges(edge_type, key).chain(
+                    self.overlay
+                        .iter()
+                        .flat_map(move |o| o.iter_in_edges(edge_type, key)),
+                ),
+            ),
             EdgeDirection::Inverse => Box::new(
                 self.edge_mem_entries_for_type(edge_type)
                     .filter(move |(mk, _)| matches!(mk, MemKey::Edge { dst, .. } if *dst == key)),
             ),
+        }
+    }
+
+    /// Whether the memtable or the staged overlay buffers any relationship
+    /// of `edge_type`, live or deleted. One ordered probe per map.
+    fn edge_mem_has_type(&self, edge_type: &str) -> bool {
+        self.memtable.has_edge_type(edge_type)
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.has_edge_type(edge_type))
+    }
+
+    /// Whether [`Self::edge_mem_entries_for_key`] of these arguments would
+    /// yield anything. One ordered probe per map.
+    fn edge_mem_has_key(&self, edge_type: &str, key: NodeId, direction: EdgeDirection) -> bool {
+        match direction {
+            EdgeDirection::Forward => {
+                self.memtable.has_out_edges(edge_type, key)
+                    || self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.has_out_edges(edge_type, key))
+            }
+            EdgeDirection::Inverse => {
+                self.memtable.has_in_edges(edge_type, key)
+                    || self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.has_in_edges(edge_type, key))
+            }
         }
     }
 
@@ -1759,40 +1996,101 @@ impl<'mt> Snapshot<'mt> {
         label: &str,
         property: &str,
     ) -> Result<Arc<crate::property_index::MemtableClaimantIndex>> {
-        if let (Some(cache), Some(cell)) =
-            (&self.property_index_cache, &self.memtable_claimant_cell)
-        {
-            if let Some(index) = cache.get_memtable_claimants(cell, label, property) {
-                return Ok(index);
+        let _build_guard = match (&self.property_index_cache, &self.memtable_claimant_cell) {
+            (Some(cache), Some(cell)) => {
+                if let Some(index) = cache.get_memtable_claimants(cell, label, property) {
+                    return Ok(index);
+                }
+                // One build per committed memtable: a caller that waited for
+                // a concurrent build of the same map takes its result.
+                let guard = cache.claimant_build_guard(cell)?;
+                if let Some(index) = cache.get_memtable_claimants(cell, label, property) {
+                    return Ok(index);
+                }
+                guard
             }
-        }
+            _ => None,
+        };
 
-        let mut index: HashMap<String, imbl::OrdSet<NodeId>> = HashMap::new();
+        // A cached snapshot (no staged node rows in its overlay) can start
+        // from the last map built for this pair and apply only the rows that
+        // changed since (`PropertyIndexCache::claimant_bases`).
+        // The label must resolve to the same id for both maps: a row the
+        // last map skipped because its label was not in that snapshot's
+        // dictionary yet would otherwise stay skipped (unchanged rows are not
+        // looked at again).
+        let label_id = self.manifest.manifest.label_dict.id(label);
+        let catch_up = match (
+            &self.property_index_cache,
+            self.property_index_generation,
+            label_id,
+        ) {
+            (Some(cache), Some(generation), Some(label_id))
+                if self.memtable_claimant_cell.is_some()
+                    && self
+                        .overlay
+                        .as_ref()
+                        .is_none_or(|overlay| overlay.iter_nodes().next().is_none()) =>
+            {
+                Some((cache, generation, label_id, cache.claimant_bases_epoch()))
+            }
+            _ => None,
+        };
+        let base = catch_up.and_then(|(cache, generation, label_id, _)| {
+            cache.claimant_base(label, property, generation, label_id)
+        });
         let mut rows_examined = 0usize;
-        for (mk, entry) in self.node_entries() {
-            let MemKey::Node { id } = mk else {
-                continue;
-            };
-            rows_examined = rows_examined.saturating_add(1);
-            let MemOp::Upsert(payload) = &entry.op else {
-                continue;
-            };
-            let record = NodeWriteRecord::decode(payload)?;
-            if !label.is_empty()
-                && !record_carries_label(&record, label, &self.manifest.manifest.label_dict)
-            {
-                continue;
+        // The map grows with the buffered rows: charge it to the statement
+        // as it grows, so its budget and the process ceiling can stop a
+        // build no admission check could foresee.
+        let mut charge = crate::property_index::ClaimantBuildCharge::start();
+        let entry_bytes =
+            |value: &str| crate::property_index::CLAIMANT_ENTRY_BYTES.saturating_add(value.len());
+        let index = match base {
+            Some(base) => {
+                let mut index = (*base.index).clone();
+                for (id, old, new) in base.memtable.node_changes_to(self.memtable) {
+                    rows_examined = rows_examined.saturating_add(1);
+                    if let Some(value) = self.claimant_value(old, label, property)? {
+                        if let Some(ids) = index.get_mut(&value) {
+                            ids.remove(&id);
+                            if ids.is_empty() {
+                                index.remove(&value);
+                            }
+                        }
+                    }
+                    let mut added = 0;
+                    if let Some(value) = self.claimant_value(new, label, property)? {
+                        if charge.active() {
+                            added = entry_bytes(&value);
+                        }
+                        index.entry(value).or_default().insert(id);
+                    }
+                    charge.row(added)?;
+                }
+                index
             }
-            if let Some(value) = record
-                .properties
-                .get(property)
-                .and_then(crate::cache::encode_equality_property_value)
-            {
-                index.entry(value).or_default().insert(*id);
+            None => {
+                let mut index: HashMap<String, crate::property_index::ClaimantIds> = HashMap::new();
+                for (mk, entry) in self.node_entries() {
+                    let MemKey::Node { id } = mk else {
+                        continue;
+                    };
+                    rows_examined = rows_examined.saturating_add(1);
+                    let mut added = 0;
+                    if let Some(value) = self.claimant_value(Some(entry), label, property)? {
+                        if charge.active() {
+                            added = entry_bytes(&value);
+                        }
+                        index.entry(value).or_default().insert(*id);
+                    }
+                    charge.row(added)?;
+                }
+                index.into_iter().collect()
             }
-        }
-        let index: Arc<crate::property_index::MemtableClaimantIndex> =
-            Arc::new(index.into_iter().collect());
+        };
+        drop(charge);
+        let index: Arc<crate::property_index::MemtableClaimantIndex> = Arc::new(index);
         if let (Some(cache), Some(cell)) =
             (&self.property_index_cache, &self.memtable_claimant_cell)
         {
@@ -1803,8 +2101,48 @@ impl<'mt> Snapshot<'mt> {
                 property.to_string(),
                 index.clone(),
             );
+            if let Some((cache, generation, label_id, epoch)) = catch_up {
+                cache.keep_claimant_base(
+                    label,
+                    property,
+                    epoch,
+                    crate::property_index::ClaimantBase {
+                        generation,
+                        label_id,
+                        memtable: self.memtable.clone(),
+                        index: index.clone(),
+                    },
+                );
+            }
         }
         Ok(index)
+    }
+
+    /// The equality key `entry` claims for `(label, property)`: `None` for an
+    /// absent row, a tombstone, another label or a missing/unindexable value.
+    fn claimant_value(
+        &self,
+        entry: Option<&MemEntry>,
+        label: &str,
+        property: &str,
+    ) -> Result<Option<String>> {
+        let Some(MemEntry {
+            op: MemOp::Upsert(payload),
+            ..
+        }) = entry
+        else {
+            return Ok(None);
+        };
+        let record = NodeWriteRecord::decode(payload)?;
+        if !label.is_empty()
+            && !record_carries_label(&record, label, &self.manifest.manifest.label_dict)
+        {
+            return Ok(None);
+        }
+        Ok(record
+            .properties
+            .get(property)
+            .and_then(crate::cache::encode_equality_property_value))
     }
 
     /// Probe (and lazily populate) the writer-private committed+staged
@@ -1847,7 +2185,7 @@ impl<'mt> Snapshot<'mt> {
             self.scan_label_with_predicates_and_projection(label, &[], Some(&names))
                 .await?
         };
-        let entries = views.iter().map(|view| (view.id, &view.properties));
+        let entries = views.iter().map(|view| (view.id, &*view.properties));
         if self.transactional_property_index_staged {
             index.populate_staged(label, &names, entries);
         } else {
@@ -2829,7 +3167,7 @@ impl<'mt> Snapshot<'mt> {
             self.scan_label_with_predicates_and_projection(label, &[], Some(&names))
                 .await?
         };
-        let entries = views.iter().map(|view| (view.id, &view.properties));
+        let entries = views.iter().map(|view| (view.id, &*view.properties));
         if self.transactional_property_index_staged {
             index.populate_staged(label, &names, entries);
         } else {
@@ -3669,7 +4007,7 @@ impl<'mt> Snapshot<'mt> {
     /// The caller is responsible for the uniqueness invariant, matching
     /// [`Self::lookup_node_by_property`]. Legacy/incomplete sidecar stores fall
     /// back to one label scan, never one scan per requested value.
-    #[instrument(skip(self, values), fields(
+    #[instrument(level = "debug", skip(self, values), fields(
         label = label,
         property = property,
         values_len = values.len()
@@ -5006,7 +5344,7 @@ impl<'mt> Snapshot<'mt> {
 
     /// Look up a single node by `(label, id)`. Returns `None` for both
     /// "never inserted" and "winning record is a tombstone" outcomes.
-    #[instrument(skip(self), fields(label = label, id = %id))]
+    #[instrument(level = "debug", skip(self), fields(label = label, id = %id))]
     pub async fn lookup_node(&self, label: &str, id: NodeId) -> Result<Option<NodeView>> {
         namidb_core::profile_scope!("Snapshot::lookup_node");
         // L1: intra-snapshot cache. Same (label, node_id) hit
@@ -5023,11 +5361,15 @@ impl<'mt> Snapshot<'mt> {
         // Slot key uses the logical node generation: an edge-only commit can
         // reuse the view, while a node mutation advances the generation.
         if let Some(shared) = &self.shared_node_cache {
-            if let Some(cached) = shared.get(&cache_key) {
+            if let Some(hit) = shared.get_weighed(&cache_key) {
                 namidb_core::profile::record("Snapshot::lookup_node.l2_hit", 0);
-                // Promote into L1 so subsequent intra-snap calls skip L2.
-                self.node_cache.insert(cache_key.clone(), cached.clone());
-                return Ok(cached);
+                // The L2 serves the next probe as well; copying the view into
+                // L1 too is the pre-3.7 behaviour, behind a switch.
+                if crate::node_cache::l1_promotion_enabled() {
+                    self.node_cache
+                        .insert_weighed_without_eviction(cache_key.clone(), hit.clone());
+                }
+                return Ok(hit.view);
             }
         }
 
@@ -5041,12 +5383,7 @@ impl<'mt> Snapshot<'mt> {
             .lookup_node_by_id(id)
             .await?
             .filter(|v| label.is_empty() || v.labels.contains(label));
-        // Insert into L1.
-        self.node_cache.insert(cache_key.clone(), result.clone());
-        // Insert into L2 if attached.
-        if let Some(shared) = &self.shared_node_cache {
-            shared.insert(cache_key, result.clone());
-        }
+        self.cache_fresh_view(cache_key, &result);
         Ok(result)
     }
 
@@ -5067,9 +5404,12 @@ impl<'mt> Snapshot<'mt> {
             return Ok(cached);
         }
         if let Some(shared) = &self.shared_node_cache {
-            if let Some(cached) = shared.get(&cache_key) {
-                self.node_cache.insert(cache_key.clone(), cached.clone());
-                return Ok(cached);
+            if let Some(hit) = shared.get_weighed(&cache_key) {
+                if crate::node_cache::l1_promotion_enabled() {
+                    self.node_cache
+                        .insert_weighed_without_eviction(cache_key.clone(), hit.clone());
+                }
+                return Ok(hit.view);
             }
         }
         let result = self
@@ -5078,11 +5418,34 @@ impl<'mt> Snapshot<'mt> {
             .pop()
             .flatten()
             .filter(|v| label.is_empty() || v.labels.contains(label));
-        self.node_cache.insert(cache_key.clone(), result.clone());
-        if let Some(shared) = &self.shared_node_cache {
-            shared.insert(cache_key, result.clone());
-        }
+        self.cache_fresh_view(cache_key, &result);
         Ok(result)
+    }
+
+    /// Put a freshly resolved view (or absence) into L1 and, when attached,
+    /// L2, weighing it once for both. Returns its
+    /// [`NodeView::estimated_bytes`] (`0` for an absence).
+    fn cache_fresh_view(
+        &self,
+        cache_key: crate::node_cache::NodeCacheKey,
+        view: &Option<NodeView>,
+    ) -> usize {
+        if self.node_cache.capacity_bytes() == 0 && self.shared_node_cache.is_none() {
+            return view.as_ref().map_or(0, NodeView::estimated_bytes);
+        }
+        let weighed = crate::node_cache::WeighedView::new(view.clone());
+        let retained = weighed.retained_bytes();
+        match &self.shared_node_cache {
+            Some(shared) => {
+                self.node_cache
+                    .insert_weighed_without_eviction(cache_key.clone(), weighed.clone());
+                shared.insert_weighed(cache_key, weighed);
+            }
+            None => self
+                .node_cache
+                .insert_weighed_without_eviction(cache_key, weighed),
+        }
+        retained
     }
 
     /// Labels probed for every id of a descriptor before the wide-schema
@@ -5255,34 +5618,51 @@ impl<'mt> Snapshot<'mt> {
                     break;
                 }
                 let probe_ids: Vec<[u8; 16]> = unproved.iter().map(|(_, id)| *id).collect();
-                let (matches, stats) =
-                    match crate::sst::paged_index::batch_label_contains_from_source(
-                        &source,
-                        *label_id,
-                        &probe_ids,
-                        *descriptor.id.as_bytes(),
-                        &index.per_label_counts,
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(error) if optional_accelerator_fallback(&error) => {
-                            if let Some(cache) = &self.cache {
-                                cache.record_label_membership_fallback();
-                            }
-                            return Ok(None);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                if let Some(cache) = &self.cache {
-                    cache.record_label_membership_probe(probe_ids.len(), stats);
-                }
-                if matches.len() != probe_ids.len() || stats.index_entries != index.posting_count {
+                let matches = if let Some(members) = self
+                    .label_members_for(descriptor, &source, *label_id)
+                    .await?
+                {
+                    crate::label_members::record_hit(probe_ids.len());
                     if let Some(cache) = &self.cache {
-                        cache.record_label_membership_fallback();
+                        cache.record_label_membership_probe(probe_ids.len(), Default::default());
                     }
-                    return Ok(None);
-                }
+                    probe_ids
+                        .iter()
+                        .map(|id| members.contains(id))
+                        .collect::<Vec<bool>>()
+                } else {
+                    let (matches, stats) =
+                        match crate::sst::paged_index::batch_label_contains_from_source(
+                            &source,
+                            *label_id,
+                            &probe_ids,
+                            *descriptor.id.as_bytes(),
+                            &index.per_label_counts,
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(error) if optional_accelerator_fallback(&error) => {
+                                if let Some(cache) = &self.cache {
+                                    cache.record_label_membership_fallback();
+                                }
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                    if let Some(cache) = &self.cache {
+                        cache.record_label_membership_probe(probe_ids.len(), stats);
+                    }
+                    if matches.len() != probe_ids.len()
+                        || stats.index_entries != index.posting_count
+                    {
+                        if let Some(cache) = &self.cache {
+                            cache.record_label_membership_fallback();
+                        }
+                        return Ok(None);
+                    }
+                    matches
+                };
                 let mut still = Vec::with_capacity(unproved.len());
                 for ((position, id), found) in unproved.into_iter().zip(matches) {
                     if found {
@@ -5809,6 +6189,63 @@ impl<'mt> Snapshot<'mt> {
         }
     }
 
+    /// The in-memory array of `label_id`'s ids in the label sidecar of
+    /// `desc` ([`crate::label_members`]): resident, or loaded now when the
+    /// label is small. A larger label starts a background load and answers
+    /// `None` until it lands, as does a disabled route or a sidecar that
+    /// fails a load check; the caller then reads the sidecar pages.
+    async fn label_members_for(
+        &self,
+        desc: &SstDescriptor,
+        source: &crate::range_cache::PinnedObjectRangeSource,
+        label_id: u32,
+    ) -> Result<Option<Arc<crate::label_members::LabelMembers>>> {
+        use crate::label_members as members;
+        if !members::label_members_enabled() {
+            return Ok(None);
+        }
+        let Some(index) = &desc.label_index else {
+            return Ok(None);
+        };
+        let Some(expected) = index
+            .per_label_counts
+            .iter()
+            .find(|(candidate, _)| *candidate == label_id)
+            .map(|(_, count)| *count)
+        else {
+            return Ok(None);
+        };
+        let key = members::MembersKey {
+            sidecar: Arc::from(format!(
+                "{}/{}",
+                self.paths.namespace_prefix().as_ref(),
+                index.path
+            )),
+            sst_id: *desc.id.as_bytes(),
+            label_id,
+        };
+        if let Some(resident) = members::resident(&key) {
+            return Ok(Some(resident));
+        }
+        if members::rejected(&key, expected) {
+            return Ok(None);
+        }
+        let binding = members::LoadBinding {
+            per_label_counts: index.per_label_counts.clone(),
+            posting_count: index.posting_count,
+            expected,
+        };
+        if expected > members::INLINE_LOAD_MAX {
+            members::request_background_load(source.clone(), key, binding);
+            return Ok(None);
+        }
+        match members::load_inline(source, key, &binding).await {
+            Ok(loaded) => Ok(loaded),
+            Err(error) if optional_accelerator_fallback(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Which of `ids` carry `label_id` in the label sidecar of `desc`, in
     /// order. `None` when the sidecar fails its checks.
     async fn probe_label_membership(
@@ -5821,6 +6258,14 @@ impl<'mt> Snapshot<'mt> {
         let Some(index) = &desc.label_index else {
             return Ok(None);
         };
+        if let Some(members) = self.label_members_for(desc, source, label_id).await? {
+            crate::label_members::record_hit(ids.len());
+            if let Some(cache) = &self.cache {
+                // Still a probe of `ids.len()` candidates, with no page read.
+                cache.record_label_membership_probe(ids.len(), Default::default());
+            }
+            return Ok(Some(ids.iter().map(|id| members.contains(id)).collect()));
+        }
         let (matches, stats) = match crate::sst::paged_index::batch_label_contains_from_source(
             source,
             label_id,
@@ -5873,7 +6318,7 @@ impl<'mt> Snapshot<'mt> {
     /// are checked first (L1 intra-snapshot, L2 cross-snapshot when
     /// attached) so already-resolved ids skip the SST scan entirely.
     /// Fresh resolutions populate L1 and L2 on the way out.
-    #[instrument(skip(self, ids), fields(label = label, ids_len = ids.len()))]
+    #[instrument(level = "debug", skip(self, ids), fields(label = label, ids_len = ids.len()))]
     /// Batched point lookups, CHUNKED so peak memory is proportional to the
     /// chunk rather than the whole id list. Every intermediate inside the
     /// inner pass (per-id output map, pending sets, decoded winners, and the
@@ -5897,10 +6342,14 @@ impl<'mt> Snapshot<'mt> {
         // memory account chunk by chunk, so a lookup over a hub's whole
         // neighbourhood stops at the limit instead of after resolving it.
         let mut retained = crate::cancel::RetainMeter::new();
-        let mut charge = |views: &[Option<NodeView>]| -> Result<()> {
+        // Each view's estimate comes from the chunk: a cache hit carries the
+        // one computed when the view entered the cache.
+        let mut charge = |views: &[Option<NodeView>], bytes: &[usize]| -> Result<()> {
             if retained.active() {
-                for view in views.iter().flatten() {
-                    retained.add(view.estimated_bytes())?;
+                for (view, bytes) in views.iter().zip(bytes) {
+                    if view.is_some() {
+                        retained.add(*bytes)?;
+                    }
                 }
             }
             Ok(())
@@ -5909,27 +6358,73 @@ impl<'mt> Snapshot<'mt> {
             let mut out = Vec::with_capacity(ids.len());
             for slice in ids.chunks(chunk) {
                 crate::cancel::check()?;
-                let views = self.batch_lookup_nodes_chunk(label, slice).await?;
-                charge(&views)?;
+                let (views, bytes) = self.batch_lookup_nodes_chunk(label, slice).await?;
+                charge(&views, &bytes)?;
                 out.extend(views);
             }
             return Ok(out);
         }
-        let views = self.batch_lookup_nodes_chunk(label, ids).await?;
-        charge(&views)?;
+        let (views, bytes) = self.batch_lookup_nodes_chunk(label, ids).await?;
+        charge(&views, &bytes)?;
         Ok(views)
     }
 
+    /// The views of `ids` the node caches already hold under the
+    /// unconstrained key [`Self::batch_lookup_nodes`] uses for `label = ""`
+    /// (per-snapshot L1 first, then the shared L2), without reading storage:
+    /// `None` where neither tier holds the id, `Some(None)` for a cached
+    /// absence. Output order and duplicates match `ids`.
+    pub fn cached_node_views(&self, ids: &[NodeId]) -> Vec<Option<Option<NodeView>>> {
+        let keys = ids
+            .iter()
+            .map(|id| self.node_cache_key("", *id))
+            .collect::<Vec<_>>();
+        let mut out = self.node_cache.get_many(&keys);
+        if let Some(shared) = &self.shared_node_cache {
+            let missing = out
+                .iter()
+                .enumerate()
+                .filter_map(|(i, cached)| cached.is_none().then_some(i))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let missing_keys = missing.iter().map(|&i| keys[i].clone()).collect::<Vec<_>>();
+                for (i, cached) in missing.into_iter().zip(shared.get_many(&missing_keys)) {
+                    out[i] = cached;
+                }
+            }
+        }
+        out
+    }
+
+    /// One chunk of [`Self::batch_lookup_nodes`]: the views, and beside
+    /// them each view's [`NodeView::estimated_bytes`] (`0` where absent).
     async fn batch_lookup_nodes_chunk(
         &self,
         label: &str,
         ids: &[NodeId],
-    ) -> Result<Vec<Option<NodeView>>> {
+    ) -> Result<(Vec<Option<NodeView>>, Vec<usize>)> {
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let mut out: Vec<Option<NodeView>> = vec![None; ids.len()];
+        let mut out_bytes: Vec<usize> = vec![0; ids.len()];
+        // Hand `view` to every output slot of one id: copies for all but the
+        // last, which takes the view itself.
+        let place = |out: &mut [Option<NodeView>],
+                     out_bytes: &mut [usize],
+                     outputs: &[usize],
+                     view: Option<NodeView>,
+                     bytes: usize| {
+            if let Some((&last, rest)) = outputs.split_last() {
+                for &i in rest {
+                    out[i] = view.clone();
+                    out_bytes[i] = bytes;
+                }
+                out[last] = view;
+                out_bytes[last] = bytes;
+            }
+        };
 
         // Group output indices by id_bytes so duplicate `ids` map to the
         // same view, and so the L2 / SST passes only do unique work.
@@ -5951,19 +6446,19 @@ impl<'mt> Snapshot<'mt> {
         for ((id_bytes, outputs), cached) in unique_ids
             .iter()
             .map(|id_bytes| (id_bytes, &id_to_outputs[id_bytes]))
-            .zip(self.node_cache.get_many(&l1_keys))
+            .zip(self.node_cache.get_many_weighed(&l1_keys))
         {
-            if let Some(cached) = cached {
+            if let Some(hit) = cached {
                 namidb_core::profile::record("Snapshot::batch_lookup_nodes.l1_hit", 0);
-                for &i in outputs {
-                    out[i] = cached.clone();
-                }
+                let bytes = hit.retained_bytes();
+                place(&mut out, &mut out_bytes, outputs, hit.view, bytes);
                 pending.remove(id_bytes);
             }
         }
 
         // L2 cache pass: same logic against the cross-snapshot cache.
         if let Some(shared) = &self.shared_node_cache {
+            let promote = crate::node_cache::l1_promotion_enabled();
             let pending_ids = pending.iter().copied().collect::<Vec<_>>();
             let pending_keys = pending_ids
                 .iter()
@@ -5974,21 +6469,28 @@ impl<'mt> Snapshot<'mt> {
             for ((id_bytes, key), cached) in pending_ids
                 .iter()
                 .zip(&pending_keys)
-                .zip(shared.get_many(&pending_keys))
+                .zip(shared.get_many_weighed(&pending_keys))
             {
-                if let Some(cached) = cached {
+                if let Some(hit) = cached {
                     namidb_core::profile::record("Snapshot::batch_lookup_nodes.l2_hit", 0);
-                    for &i in &id_to_outputs[id_bytes] {
-                        out[i] = cached.clone();
+                    let bytes = hit.retained_bytes();
+                    let outputs = &id_to_outputs[id_bytes];
+                    // The L2 serves the next probe as well; copying the view
+                    // into L1 too is the pre-3.7 behaviour, behind a switch.
+                    if promote {
+                        place(&mut out, &mut out_bytes, outputs, hit.view.clone(), bytes);
+                        self.node_cache
+                            .insert_weighed_without_eviction(key.clone(), hit);
+                    } else {
+                        place(&mut out, &mut out_bytes, outputs, hit.view, bytes);
                     }
-                    self.node_cache.insert(key.clone(), cached);
                     pending.remove(id_bytes);
                 }
             }
         }
 
         if pending.is_empty() {
-            return Ok(out);
+            return Ok((out, out_bytes));
         }
 
         // Aggregate winners across memtable + every (Nodes, label) SST
@@ -6148,7 +6650,7 @@ impl<'mt> Snapshot<'mt> {
                                                 &self.manifest.manifest.label_dict,
                                                 &desc.scope,
                                             ),
-                                            properties: record.properties,
+                                            properties: record.properties.into(),
                                             lsn,
                                             schema_version: record.schema_version,
                                         });
@@ -6396,25 +6898,25 @@ impl<'mt> Snapshot<'mt> {
 
         // 3. Push every (resolved or negative) outcome into the output
         // vector and populate the cache tiers.
-        let shared = self.shared_node_cache.clone();
         for id_bytes in &pending {
             let view = winners
                 .remove(id_bytes)
                 .map(|(_, v)| v)
                 .unwrap_or(None)
                 .filter(|v| label.is_empty() || v.labels.contains(label));
-            for &i in &id_to_outputs[id_bytes] {
-                out[i] = view.clone();
-            }
             let id = NodeId::from_uuid(Uuid::from_bytes(*id_bytes));
             let cache_key = self.node_cache_key(label, id);
-            self.node_cache.insert(cache_key.clone(), view.clone());
-            if let Some(ref shared) = shared {
-                shared.insert(cache_key, view);
-            }
+            let bytes = self.cache_fresh_view(cache_key, &view);
+            place(
+                &mut out,
+                &mut out_bytes,
+                &id_to_outputs[id_bytes],
+                view,
+                bytes,
+            );
         }
 
-        Ok(out)
+        Ok((out, out_bytes))
     }
 
     /// Force the legacy uncached path. Bypasses both L1 and L2. Used by
@@ -6754,7 +7256,7 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// Forward edges from `src` along `edge_type` (out-edges).
-    #[instrument(skip(self), fields(edge_type = edge_type, src = %src))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, src = %src))]
     pub async fn out_edges(&self, edge_type: &str, src: NodeId) -> Result<EdgeListView> {
         self.edge_lookup(edge_type, src, EdgeDirection::Forward)
             .await
@@ -6777,7 +7279,7 @@ impl<'mt> Snapshot<'mt> {
     /// high-degree partner block the destination is binary-searched in place.
     /// Overlapping L0/L1 versions are reconciled by LSN, and property streams
     /// are decoded only for the final live winner.
-    #[instrument(skip(self), fields(edge_type = edge_type, src = %src, dst = %dst))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, src = %src, dst = %dst))]
     pub async fn lookup_edge_via_sst(
         &self,
         edge_type: &str,
@@ -6887,6 +7389,56 @@ impl<'mt> Snapshot<'mt> {
     /// snapshot; topology-only routes cannot see their multiplicity.
     pub fn edge_type_has_parallel_rows(&self, edge_type: &str) -> bool {
         self.manifest.manifest.has_parallel_edges(edge_type)
+    }
+
+    /// 3.7: [`Self::contains_edge_via_sst`] answered from the resident CSR
+    /// of `edge_type` (forward) plus the memtable and staged overlay, with
+    /// the same last-write-wins rule as the CSR partner lists. `None` when no
+    /// CSR is resident (the caller probes the files), the type may hold
+    /// parallel rows, or `NAMIDB_EDGE_EXISTS_CSR=0`.
+    pub async fn contains_edge_via_csr(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        dst: NodeId,
+    ) -> Result<Option<bool>> {
+        if !edge_exists_csr_enabled() || self.edge_type_has_parallel_rows(edge_type) {
+            return Ok(None);
+        }
+        let Some(adj) = self
+            .topology_adjacency(edge_type, EdgeDirection::Forward)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // (lsn, live) of the winning version, first source winning a tie:
+        // the memtable and staged overlay, then the CSR rows.
+        let mut winner: Option<(u64, bool)> = None;
+        let mut offer = |lsn: u64, live: bool| match winner {
+            Some((existing, _)) if existing >= lsn => {}
+            _ => winner = Some((lsn, live)),
+        };
+        for (mk, entry) in self.edge_mem_entries_for_key(edge_type, src, EdgeDirection::Forward) {
+            let MemKey::Edge {
+                edge_type: et,
+                src: s,
+                dst: d,
+            } = mk
+            else {
+                continue;
+            };
+            if et == edge_type && *s == src && *d == dst {
+                offer(entry.lsn, matches!(entry.op, MemOp::Upsert(_)));
+            }
+        }
+        if let Some(slice) = adj.lookup(src) {
+            for i in 0..slice.len() {
+                if slice.partner(i) == dst {
+                    offer(slice.lsn(i), !slice.tombstone(i));
+                }
+            }
+        }
+        Ok(Some(winner.is_some_and(|(_, live)| live)))
     }
 
     /// Exact relationship existence probe without decoding property streams.
@@ -7200,9 +7752,6 @@ impl<'mt> Snapshot<'mt> {
                         let row_range = row_start..row_start.checked_add(1).ok_or_else(|| {
                             Error::invariant("edge point row range overflows u64")
                         })?;
-                        let overflow = paged_reader
-                            .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
-                            .await?;
                         let declared_property_names: Vec<String> = self
                             .manifest
                             .manifest
@@ -7210,21 +7759,37 @@ impl<'mt> Snapshot<'mt> {
                             .edge_type(edge_type)
                             .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
                             .unwrap_or_default();
-                        let mut declared: Vec<(String, Vec<Option<String>>)> =
-                            Vec::with_capacity(declared_property_names.len());
-                        for name in declared_property_names {
-                            if let Some(values) = paged_reader
-                                .read_property_rows(&name, row_range.clone())
-                                .await?
-                            {
-                                declared.push((name, values));
+                        // 3.7: the winning row from the shared decoded pages
+                        // when they serve this SST, else its strings.
+                        if let Some(typed) = TypedEdgeColumns::load(
+                            &paged_reader,
+                            &edge_object_key(&self.store, &absolute),
+                            &declared_property_names,
+                            std::slice::from_ref(&row_range),
+                        )
+                        .await?
+                        {
+                            typed.properties(row_start)
+                        } else {
+                            let overflow = paged_reader
+                                .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
+                                .await?;
+                            let mut declared: Vec<(String, Vec<Option<String>>)> =
+                                Vec::with_capacity(declared_property_names.len());
+                            for name in declared_property_names {
+                                if let Some(values) = paged_reader
+                                    .read_property_rows(&name, row_range.clone())
+                                    .await?
+                                {
+                                    declared.push((name, values));
+                                }
                             }
+                            decode_edge_properties(
+                                overflow.as_ref().and_then(|values| values.first()),
+                                &declared,
+                                0,
+                            )?
                         }
-                        decode_edge_properties(
-                            overflow.as_ref().and_then(|values| values.first()),
-                            &declared,
-                            0,
-                        )?
                     } else {
                         BTreeMap::new()
                     }
@@ -7296,7 +7861,7 @@ impl<'mt> Snapshot<'mt> {
     /// Empty `predicates` + `projection.is_none()` falls through to the
     /// legacy full scan path. Bloom probes are still intentionally
     /// skipped.
-    #[instrument(skip(self, predicates, projection), fields(label = label, predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
+    #[instrument(level = "debug", skip(self, predicates, projection), fields(label = label, predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
     pub async fn scan_label_with_predicates_and_projection(
         &self,
         label: &str,
@@ -7374,6 +7939,29 @@ impl<'mt> Snapshot<'mt> {
             return Ok(());
         };
 
+        // A small label's rows by id instead of a structural pass over every
+        // SST; the same rows in the same (id) order. The projected point reads
+        // count them as retained for the query, which a visitor does not
+        // need, so only a label of a bounded size takes this route here.
+        if let Some(views) = self
+            .try_scan_small_label_projected(
+                &descriptors,
+                label,
+                &[],
+                projection,
+                Some(LABEL_VISIT_POSTINGS_MAX),
+            )
+            .await
+            .map_err(E::from)?
+        {
+            for (n, view) in views.into_iter().enumerate() {
+                if n % VISIT_YIELD_ROWS == VISIT_YIELD_ROWS - 1 {
+                    crate::cancel::yield_if_slice_spent().await;
+                }
+                visitor(view)?;
+            }
+            return Ok(());
+        }
         let dict = &self.manifest.manifest.label_dict;
         let requested_projection: BTreeSet<&str> = projection.iter().map(String::as_str).collect();
         let idxs: Vec<usize> = descriptors
@@ -7640,7 +8228,7 @@ impl<'mt> Snapshot<'mt> {
     /// included. This is the storage primitive for Cypher `MATCH (n)` and
     /// typeless vector-search fallback; callers must not emulate it by
     /// concatenating one `scan_label` per observed label.
-    #[instrument(skip(self, predicates, projection), fields(predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
+    #[instrument(level = "debug", skip(self, predicates, projection), fields(predicates = predicates.len(), projection = projection.as_ref().map(|p| p.len()).unwrap_or(0)))]
     pub async fn scan_all_nodes_with_predicates_and_projection(
         &self,
         predicates: &[ScanPredicate],
@@ -7768,6 +8356,41 @@ impl<'mt> Snapshot<'mt> {
             }
         }
         Some(total)
+    }
+
+    /// 3.7 o-uniq: an upper bound, from manifest metadata alone (no I/O), on
+    /// the nodes labelled `label` this snapshot can hold: every node SST's
+    /// per-label count (its whole row count when it has none) plus every
+    /// buffered row. Versions of one node in several SSTs are each counted,
+    /// so this over-counts; it never under-counts.
+    pub fn label_rows_upper_bound(&self, label: &str) -> u64 {
+        let manifest = &self.manifest.manifest;
+        let label_id = manifest.label_dict.id(label).map(|id| id.get());
+        let mut total = u64::try_from(self.memtable.len()).unwrap_or(u64::MAX);
+        if let Some(overlay) = &self.overlay {
+            total = total.saturating_add(u64::try_from(overlay.len()).unwrap_or(u64::MAX));
+        }
+        for idx in self.manifest.index.node_descriptors() {
+            if !node_sst_can_contain_label(manifest, idx, label) {
+                continue;
+            }
+            let desc = &manifest.ssts[idx];
+            let rows = desc
+                .label_index
+                .as_ref()
+                .filter(|index| !index.per_label_counts.is_empty() && desc.scope.is_empty())
+                .and_then(|index| {
+                    let id = label_id?;
+                    index
+                        .per_label_counts
+                        .iter()
+                        .find(|(candidate, _)| *candidate == id)
+                        .map(|(_, count)| *count)
+                })
+                .unwrap_or(desc.row_count);
+            total = total.saturating_add(rows);
+        }
+        total
     }
 
     /// Validate the additive metadata attached to one node SST and return its
@@ -8156,7 +8779,7 @@ impl<'mt> Snapshot<'mt> {
                 .await?;
             let mut by_label: HashMap<String, u64> = HashMap::new();
             for row in &rows {
-                for row_label in &row.labels {
+                for row_label in row.labels.iter() {
                     *by_label.entry(row_label.clone()).or_insert(0) += 1;
                 }
             }
@@ -8235,6 +8858,11 @@ impl<'mt> Snapshot<'mt> {
         let result_limit = limit.unwrap_or(usize::MAX);
         let mut out = Vec::with_capacity(result_limit.min(64));
         let mut retained = crate::cancel::RetainMeter::new();
+        let filter = ScanPredicateFilter::new(predicates);
+        let filter_keep = filter
+            .as_ref()
+            .map(ScanPredicateFilter::property_set)
+            .unwrap_or_default();
 
         for &idx in descriptors {
             if !node_sst_can_contain_label(&self.manifest.manifest, idx, label)
@@ -8244,8 +8872,30 @@ impl<'mt> Snapshot<'mt> {
             {
                 continue;
             }
-            let Some(mut cursor) = self.label_posting_cursor(idx, label_id, after).await? else {
-                return Ok(None);
+            // 3.7: a filtered scan takes the label's ids from the in-memory
+            // label array when it is resident (or small enough to load now),
+            // a batch at a time from the last id taken, instead of paging the
+            // sidecar; the array was checked against the manifest's count
+            // when it was loaded.
+            let mut members = None;
+            if filter.is_some() {
+                let desc = &self.manifest.manifest.ssts[idx];
+                if let Some(source) = self.label_membership_source(desc).await? {
+                    // An empty array takes the cursor, whose missing count
+                    // sends the scan to its fallback.
+                    members = self
+                        .label_members_for(desc, &source, label_id.get())
+                        .await?
+                        .filter(|members| !members.is_empty());
+                }
+            }
+            let mut members_after = after.map(|id| *id.as_bytes());
+            let mut cursor = match members {
+                Some(_) => None,
+                None => match self.label_posting_cursor(idx, label_id, after).await? {
+                    Some(cursor) => Some(cursor),
+                    None => return Ok(None),
+                },
             };
             loop {
                 // A bare LIMIT never needs more candidates than rows it still
@@ -8255,11 +8905,60 @@ impl<'mt> Snapshot<'mt> {
                 } else {
                     CANDIDATE_BATCH
                 };
-                let Some(ids) = self.next_label_postings(&mut cursor, page_limit).await? else {
-                    return Ok(None);
+                let ids = match (&members, cursor.as_mut()) {
+                    (Some(members), _) => {
+                        let ids: Vec<NodeId> = members
+                            .ids_after(members_after)
+                            .take(page_limit)
+                            .map(|id| NodeId::from_uuid(Uuid::from_bytes(id)))
+                            .collect();
+                        if let Some(last) = ids.last() {
+                            members_after = Some(*last.as_bytes());
+                        }
+                        crate::cancel::check()?;
+                        ids
+                    }
+                    (None, Some(cursor)) => {
+                        let Some(ids) = self.next_label_postings(cursor, page_limit).await? else {
+                            return Ok(None);
+                        };
+                        ids
+                    }
+                    (None, None) => return Ok(None),
                 };
                 if ids.is_empty() {
                     break;
+                }
+                // 3.7: test the predicates on the projected reads of their
+                // own properties first, and read whole records only for the
+                // candidates that pass. With disjoint SSTs and no node
+                // memtable every posting is its id's only version, so a node
+                // the projected read leaves out fails the predicates.
+                let ids = match &filter {
+                    Some(filter) => match self
+                        .try_batch_lookup_nodes_projected_filtered(
+                            &ids,
+                            &filter_keep,
+                            Some(filter as &dyn ProjectedNodeFilter),
+                        )
+                        .await?
+                    {
+                        Some(views) if views.len() == ids.len() => ids
+                            .into_iter()
+                            .zip(views)
+                            .filter(|(_, view)| {
+                                view.as_ref().is_some_and(|view| {
+                                    node_view_matches_predicates(view, predicates)
+                                })
+                            })
+                            .map(|(id, _)| id)
+                            .collect(),
+                        _ => ids,
+                    },
+                    None => ids,
+                };
+                if ids.is_empty() {
+                    continue;
                 }
                 let resolved = self.batch_lookup_nodes(label, &ids).await?;
                 if resolved.len() != ids.len() {
@@ -8276,7 +8975,7 @@ impl<'mt> Snapshot<'mt> {
                         continue;
                     }
                     if let Some(requested) = &requested_projection {
-                        view.properties
+                        Arc::make_mut(&mut view.properties)
                             .retain(|property, _| requested.contains(property.as_str()));
                     }
                     if retained.active() {
@@ -8290,6 +8989,170 @@ impl<'mt> Snapshot<'mt> {
             }
         }
         Ok(Some(out))
+    }
+
+    /// Projected scan of a small label in the disjoint layout, through its
+    /// label postings instead of a structural pass over every node SST (3.7).
+    ///
+    /// [`Self::try_scan_disjoint_label_sidecars`] leaves projected scans to
+    /// that pass whenever property pages exist, so a 100-node label paid for
+    /// reading the structural columns of every row of the SST. Here, when
+    /// the label's postings are at most `1 / LABEL_SCAN_SHARE_DIVISOR` of the
+    /// rows of the SSTs that hold it, its ids come from the postings (the
+    /// in-memory array when resident, else the sidecar pages) and are read
+    /// through [`Self::try_batch_lookup_nodes_projected`] with the projection
+    /// plus the predicate columns. Predicates are evaluated on those views
+    /// and rows are trimmed to the projection, in id order, as the pass
+    /// returns them. With disjoint SSTs and no node memtable every posting is
+    /// the id's only live version; a posting whose view is missing or lacks
+    /// the label is not, and the whole scan goes back to the pass, as does
+    /// any posting set that cannot prove completeness. When the projected
+    /// route would read whole records instead, only a label of at most
+    /// [`LABEL_SCAN_WHOLE_READ_MAX`] ids or `1 / LABEL_SCAN_WHOLE_READ_DIVISOR`
+    /// of the rows stays here.
+    /// `NAMIDB_LABEL_SCAN_POSTINGS=0` turns the route off.
+    async fn try_scan_small_label_projected(
+        &self,
+        descriptors: &[usize],
+        label: &str,
+        predicates: &[ScanPredicate],
+        projection: &[String],
+        max_postings: Option<u64>,
+    ) -> Result<Option<Vec<NodeView>>> {
+        if !label_scan_postings_enabled() {
+            return Ok(None);
+        }
+        let manifest = &self.manifest.manifest;
+        let Some(label_id) = manifest.label_dict.id(label) else {
+            return Ok(None);
+        };
+        let mut chosen = Vec::new();
+        let mut postings = 0_u64;
+        let mut rows = 0_u64;
+        for &idx in descriptors {
+            if !node_sst_can_contain_label(manifest, idx, label) {
+                continue;
+            }
+            let desc = &manifest.ssts[idx];
+            let Some(count) = desc.label_index.as_ref().and_then(|index| {
+                index
+                    .per_label_counts
+                    .iter()
+                    .find(|(candidate, _)| *candidate == label_id.get())
+                    .map(|(_, count)| *count)
+            }) else {
+                return Ok(None);
+            };
+            postings = postings.saturating_add(count);
+            rows = rows.saturating_add(desc.row_count);
+            chosen.push(idx);
+        }
+        if postings.saturating_mul(LABEL_SCAN_SHARE_DIVISOR) > rows
+            || max_postings.is_some_and(|max| postings > max)
+        {
+            return Ok(None);
+        }
+        let keep: BTreeSet<String> = projection
+            .iter()
+            .cloned()
+            .chain(
+                predicates
+                    .iter()
+                    .map(|predicate| predicate.column().to_string()),
+            )
+            .collect();
+        let requested: BTreeSet<&str> = projection.iter().map(String::as_str).collect();
+        let filter = ScanPredicateFilter::new(predicates);
+        let mut out = Vec::new();
+        for idx in chosen {
+            let Some(ids) = self.label_posting_ids(idx, label_id).await? else {
+                return Ok(None);
+            };
+            crate::cancel::check()?;
+            // 3.7: the predicates are tested on the pages or key columns
+            // first, and a node that fails them gets no view (an empty slot,
+            // skipped below; the postings are this layout's only versions).
+            let filtered = filter.is_some();
+            let views = match self
+                .try_batch_lookup_nodes_projected_filtered(
+                    &ids,
+                    &keep,
+                    filter.as_ref().map(|f| f as &dyn ProjectedNodeFilter),
+                )
+                .await?
+            {
+                Some(views) => views,
+                None if postings
+                    <= LABEL_SCAN_WHOLE_READ_MAX.max(rows / LABEL_SCAN_WHOLE_READ_DIVISOR) =>
+                {
+                    self.batch_lookup_nodes_projected(&ids, &keep).await?
+                }
+                None => return Ok(None),
+            };
+            if views.len() != ids.len() {
+                return Ok(None);
+            }
+            if let Some(cache) = &self.cache {
+                cache.record_label_selected_node_rows(views.len());
+            }
+            for view in views {
+                let Some(mut view) = view else {
+                    if filtered {
+                        continue;
+                    }
+                    return Ok(None);
+                };
+                if !view.labels.contains(label) {
+                    return Ok(None);
+                }
+                if !node_view_matches_predicates(&view, predicates) {
+                    continue;
+                }
+                std::sync::Arc::make_mut(&mut view.properties)
+                    .retain(|property, _| requested.contains(property.as_str()));
+                out.push(view);
+            }
+        }
+        LABEL_SCAN_POSTINGS_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(out))
+    }
+
+    /// Every id node SST `idx` lists under `label_id`, in id order: from the
+    /// in-memory array ([`crate::label_members`]) when it is resident or
+    /// small enough to load now, else from the sidecar pages. `None` when
+    /// the sidecar cannot prove completeness.
+    async fn label_posting_ids(
+        &self,
+        idx: usize,
+        label_id: LabelId,
+    ) -> Result<Option<Vec<NodeId>>> {
+        let desc = &self.manifest.manifest.ssts[idx];
+        if let Some(source) = self.label_membership_source(desc).await? {
+            if let Some(members) = self
+                .label_members_for(desc, &source, label_id.get())
+                .await?
+            {
+                return Ok(Some(
+                    members
+                        .ids_after(None)
+                        .map(|id| NodeId::from_uuid(Uuid::from_bytes(id)))
+                        .collect(),
+                ));
+            }
+        }
+        let Some(mut cursor) = self.label_posting_cursor(idx, label_id, None).await? else {
+            return Ok(None);
+        };
+        let mut ids = Vec::new();
+        loop {
+            let Some(page) = self.next_label_postings(&mut cursor, 4096).await? else {
+                return Ok(None);
+            };
+            if page.is_empty() {
+                return Ok(Some(ids));
+            }
+            ids.extend(page);
+        }
     }
 
     /// Overlap-tolerant twin of [`Self::try_scan_disjoint_label_sidecars`],
@@ -8465,7 +9328,7 @@ impl<'mt> Snapshot<'mt> {
                     continue;
                 };
                 if let Some(requested) = &requested_projection {
-                    view.properties
+                    Arc::make_mut(&mut view.properties)
                         .retain(|property, _| requested.contains(property.as_str()));
                 }
                 if retained.active() {
@@ -8711,7 +9574,7 @@ impl<'mt> Snapshot<'mt> {
             }
             if let Some(requested) = &requested_projection {
                 for row in &mut rows {
-                    row.properties
+                    Arc::make_mut(&mut row.properties)
                         .retain(|property, _| requested.contains(property.as_str()));
                 }
             }
@@ -8735,6 +9598,30 @@ impl<'mt> Snapshot<'mt> {
                     cache.record_limited_node_scan_fast_path();
                 }
                 return Ok(rows);
+            }
+            // A small label's rows by id: the whole label is a few rows, in
+            // the id order the limited scan returns, so `after` and `limit`
+            // cut the same rows from it.
+            if let Some(projection) = projection {
+                if let Some(mut rows) = self
+                    .try_scan_small_label_projected(
+                        &descriptors,
+                        label,
+                        predicates,
+                        projection,
+                        None,
+                    )
+                    .await?
+                {
+                    if let Some(after) = after {
+                        rows.retain(|row| row.id > after);
+                    }
+                    rows.truncate(limit);
+                    if let Some(cache) = &self.cache {
+                        cache.record_limited_node_scan_fast_path();
+                    }
+                    return Ok(rows);
+                }
             }
         }
 
@@ -8850,7 +9737,7 @@ impl<'mt> Snapshot<'mt> {
                                     continue;
                                 }
                                 if let Some(requested) = &requested_projection {
-                                    view.properties.retain(|property, _| {
+                                    Arc::make_mut(&mut view.properties).retain(|property, _| {
                                         requested.contains(property.as_str())
                                     });
                                 }
@@ -9078,8 +9965,7 @@ impl<'mt> Snapshot<'mt> {
         if let Some(requested) = projection {
             let keep: BTreeSet<&str> = requested.iter().map(String::as_str).collect();
             for row in &mut rows {
-                row.properties
-                    .retain(|name, _| keep.contains(name.as_str()));
+                Arc::make_mut(&mut row.properties).retain(|name, _| keep.contains(name.as_str()));
             }
         }
         Ok(Some(rows))
@@ -9183,7 +10069,7 @@ impl<'mt> Snapshot<'mt> {
                             view: NodeView {
                                 id,
                                 labels: decode_node_labels(&batch, row, dict, &desc.scope),
-                                properties: BTreeMap::new(),
+                                properties: BTreeMap::new().into(),
                                 lsn,
                                 schema_version: sv_col.value(row),
                             },
@@ -9261,7 +10147,7 @@ impl<'mt> Snapshot<'mt> {
                 return false;
             }
             if let Some(requested) = requested_projection {
-                view.properties
+                Arc::make_mut(&mut view.properties)
                     .retain(|property, _| requested.contains(property.as_str()));
             }
             true
@@ -9398,7 +10284,7 @@ impl<'mt> Snapshot<'mt> {
                     );
                     return Ok(false);
                 }
-                out[*position].properties = projected_node_properties(property_row);
+                out[*position].properties = projected_node_properties(property_row).into();
                 if retained.active() {
                     retained.add(crate::mem_estimate::map_heap_bytes(
                         &out[*position].properties,
@@ -9457,7 +10343,8 @@ impl<'mt> Snapshot<'mt> {
                         row,
                         &sst_label_def,
                         projection_set.as_ref(),
-                    )?;
+                    )?
+                    .into();
                     if retained.active() {
                         retained.add(crate::mem_estimate::map_heap_bytes(
                             &out[*position].properties,
@@ -9510,15 +10397,28 @@ impl<'mt> Snapshot<'mt> {
 
         if let Some(label) = label {
             let rows = if let Some(descriptors) = self.disjoint_node_descriptors() {
-                self.try_scan_disjoint_label_sidecars(
-                    &descriptors,
-                    label,
-                    predicates,
-                    projection,
-                    None,
-                    None,
-                )
-                .await?
+                let mut rows = self
+                    .try_scan_disjoint_label_sidecars(
+                        &descriptors,
+                        label,
+                        predicates,
+                        projection,
+                        None,
+                        None,
+                    )
+                    .await?;
+                if let (None, Some(projection)) = (&rows, projection) {
+                    rows = self
+                        .try_scan_small_label_projected(
+                            &descriptors,
+                            label,
+                            predicates,
+                            projection,
+                            None,
+                        )
+                        .await?;
+                }
+                rows
             } else {
                 let mut rows = self
                     .try_scan_overlapping_label_sidecars(label, predicates, projection, None, None)
@@ -9670,7 +10570,8 @@ impl<'mt> Snapshot<'mt> {
                             row,
                             &sst_label_def,
                             projection_set.as_ref(),
-                        )?,
+                        )?
+                        .into(),
                         lsn,
                         schema_version: sv_col.value(row),
                     };
@@ -9700,7 +10601,7 @@ impl<'mt> Snapshot<'mt> {
                 continue;
             }
             if let Some(requested) = &requested_projection {
-                view.properties
+                Arc::make_mut(&mut view.properties)
                     .retain(|property, _| requested.contains(property.as_str()));
             }
             out.push(view);
@@ -9782,7 +10683,7 @@ impl<'mt> Snapshot<'mt> {
     /// memtable carries full property maps but SST-sourced edges land with
     /// empty `properties`. The merger consults both sources, so edges
     /// updated in the memtable retain their properties.
-    #[instrument(skip(self), fields(edge_type = edge_type))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type))]
     pub async fn scan_edge_type(&self, edge_type: &str) -> Result<Vec<EdgeView>> {
         let mut latest: BTreeMap<(NodeId, NodeId), (u64, Option<EdgeView>)> = BTreeMap::new();
         let mut retained = crate::cancel::RetainMeter::new();
@@ -9894,7 +10795,7 @@ impl<'mt> Snapshot<'mt> {
     /// property decode and, crucially, no scan over every node. This is the
     /// primitive the query optimizer's edge-type-count pushdown calls in
     /// place of `NodeScan + Expand + Aggregate`.
-    #[instrument(skip(self), fields(edge_type = edge_type))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type))]
     pub async fn count_edge_type(&self, edge_type: &str) -> Result<u64> {
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: rows plus the relationships the multiplicity
@@ -10034,7 +10935,7 @@ impl<'mt> Snapshot<'mt> {
     /// Retained pairs are charged to the query's memory hook (32 bytes each),
     /// so a type larger than the working-memory budget fails the query with
     /// a memory error instead of growing without bound.
-    #[instrument(skip(self), fields(edge_type = edge_type))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type))]
     pub async fn live_edge_pairs(&self, edge_type: &str) -> Result<Vec<(NodeId, NodeId)>> {
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: one pair per relationship from the metadata.
@@ -10150,7 +11051,7 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// Inverse edges into `dst` along `edge_type` (in-edges).
-    #[instrument(skip(self), fields(edge_type = edge_type, dst = %dst))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, dst = %dst))]
     pub async fn in_edges(&self, edge_type: &str, dst: NodeId) -> Result<EdgeListView> {
         self.edge_lookup(edge_type, dst, EdgeDirection::Inverse)
             .await
@@ -10192,7 +11093,7 @@ impl<'mt> Snapshot<'mt> {
     /// flush at a configurable threshold so the second term is
     /// bounded; the first term comes for free from
     /// `EdgeAdjacency::lookup`.
-    #[instrument(skip(self), fields(edge_type = edge_type, key = %key, direction = ?direction))]
+    #[instrument(level = "debug", skip(self), fields(edge_type = edge_type, key = %key, direction = ?direction))]
     pub async fn sorted_partners(
         &self,
         edge_type: &str,
@@ -10264,19 +11165,19 @@ impl<'mt> Snapshot<'mt> {
             }
         }
 
-        // CSR if available + enabled, otherwise SST fallback. Both paths
+        // CSR if resident (or forced), otherwise the paged SST path. Both
         // emit (partner, lsn, is_upsert) triples into the same map.
-        if !force_sst && adjacency_enabled() {
-            if let Some(cache) = self.adjacency_cache.clone() {
-                self.merge_sorted_partners_csr(cache, edge_type, key, direction, &mut latest)
-                    .await?;
-            } else {
-                self.merge_sorted_partners_sst(edge_type, key, direction, &mut latest)
-                    .await?;
-            }
+        let csr = if force_sst {
+            None
         } else {
-            self.merge_sorted_partners_sst(edge_type, key, direction, &mut latest)
-                .await?;
+            self.topology_adjacency(edge_type, direction).await?
+        };
+        match csr {
+            Some(adj) => merge_sorted_partners_csr(&adj, key, &mut latest),
+            None => {
+                self.merge_sorted_partners_sst(edge_type, key, direction, &mut latest)
+                    .await?
+            }
         }
 
         // BTreeMap drains ascending by key. Drop tombstones; rehydrate
@@ -10294,55 +11195,145 @@ impl<'mt> Snapshot<'mt> {
         Ok(partners)
     }
 
-    async fn merge_sorted_partners_csr(
+    /// The CSR a topology read of `(edge_type, direction)` uses, if any:
+    /// `None` when adjacency is off, no cache is attached, or (default
+    /// route) no CSR is resident yet. See [`Self::resolve_adjacency`].
+    async fn topology_adjacency(
         &self,
-        cache: Arc<AdjacencyCache>,
         edge_type: &str,
-        key: NodeId,
         direction: EdgeDirection,
-        latest: &mut BTreeMap<[u8; 16], (u64, bool)>,
-    ) -> Result<()> {
-        let manifest_version = self.manifest.manifest.version;
-        let cache_key = AdjacencyKey::new(
-            self.cache_namespace.clone(),
-            manifest_version,
-            edge_type,
-            direction,
-        );
-        let adj: Arc<EdgeAdjacency> = {
-            let manifest = self.manifest.clone();
-            let store = self.store.clone();
-            let paths = self.paths.clone();
-            let sst_cache = self.cache.clone();
-            let edge_type_owned = edge_type.to_string();
-            cache
-                .get_or_build(cache_key, || async move {
-                    build_adjacency(
-                        &manifest,
-                        store.as_ref(),
-                        &paths,
-                        sst_cache.as_ref(),
-                        &edge_type_owned,
-                        direction,
-                    )
-                    .await
-                })
-                .await?
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        let mode = adjacency_mode();
+        if mode == AdjacencyMode::Off {
+            return Ok(None);
+        }
+        let Some(cache) = self.adjacency_cache.as_ref() else {
+            return Ok(None);
         };
-        if let Some(slice) = adj.lookup(key) {
-            for i in 0..slice.partners.len() {
-                let partner_id = *slice.partners[i].as_bytes();
-                let lsn = slice.lsns[i];
-                let is_upsert = !slice.tombstones[i];
-                match latest.get(&partner_id) {
-                    Some((existing_lsn, _)) if *existing_lsn >= lsn => {}
-                    _ => {
-                        latest.insert(partner_id, (lsn, is_upsert));
+        self.resolve_adjacency(cache, edge_type, direction, mode == AdjacencyMode::Forced)
+            .await
+    }
+
+    /// Resolve the CSR of `(edge_type, direction)` for this snapshot's edge
+    /// SST set. With `wait` a missing CSR is built inline (incrementally from
+    /// a resident subset when there is one). Without it a missing CSR is
+    /// `None` (the caller reads the paged path, which returns the same
+    /// topology) and a background build is requested once the shared cache
+    /// has seen [`ADJACENCY_BUILD_DEMAND_SNAPSHOTS`] snapshots miss it, or
+    /// this snapshot has made [`ADJACENCY_BUILD_DEMAND_LOOKUPS`] paged
+    /// lookups of it. The outcome is memoised per snapshot.
+    async fn resolve_adjacency(
+        &self,
+        cache: &Arc<AdjacencyCache>,
+        edge_type: &str,
+        direction: EdgeDirection,
+        wait: bool,
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        self.resolve_adjacency_counted(cache, edge_type, direction, wait, 1)
+            .await
+    }
+
+    /// [`Self::resolve_adjacency`] on behalf of `lookups` key lookups (a
+    /// batched read counts every key it serves toward the build demand).
+    async fn resolve_adjacency_counted(
+        &self,
+        cache: &Arc<AdjacencyCache>,
+        edge_type: &str,
+        direction: EdgeDirection,
+        wait: bool,
+        lookups: u32,
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        let lookups = lookups.max(1);
+        let mut reprobe = false;
+        {
+            let mut memo = self.adjacency_memo.lock().unwrap();
+            if let Some(entry) = memo
+                .iter_mut()
+                .find(|entry| entry.direction == direction && entry.edge_type == edge_type)
+            {
+                if let Some(adj) = &entry.adjacency {
+                    return Ok(Some(adj.clone()));
+                }
+                if !wait {
+                    let before = entry.paged_lookups;
+                    entry.paged_lookups = entry.paged_lookups.saturating_add(lookups);
+                    let request =
+                        !entry.requested && entry.paged_lookups >= ADJACENCY_BUILD_DEMAND_LOOKUPS;
+                    if request {
+                        entry.requested = true;
+                    }
+                    reprobe = before / ADJACENCY_REPROBE_EVERY
+                        != entry.paged_lookups / ADJACENCY_REPROBE_EVERY;
+                    drop(memo);
+                    if request {
+                        let key = self.adjacency_key(edge_type, direction);
+                        self.request_adjacency_build(cache, key);
+                    }
+                    if !reprobe {
+                        return Ok(None);
                     }
                 }
             }
         }
-        Ok(())
+        let key = self.adjacency_key(edge_type, direction);
+        let adjacency = if wait {
+            Some(
+                cache
+                    .get_or_build_for_manifest(
+                        key,
+                        &self.manifest,
+                        self.store.as_ref(),
+                        &self.paths,
+                        self.cache.as_ref(),
+                    )
+                    .await?,
+            )
+        } else if let Some(hit) = cache.get(&key) {
+            Some(hit)
+        } else {
+            if !reprobe && cache.note_demand(&key) >= ADJACENCY_BUILD_DEMAND_SNAPSHOTS {
+                self.request_adjacency_build(cache, key);
+            }
+            None
+        };
+        let mut memo = self.adjacency_memo.lock().unwrap();
+        match memo
+            .iter_mut()
+            .find(|entry| entry.direction == direction && entry.edge_type == edge_type)
+        {
+            Some(entry) => {
+                if adjacency.is_some() {
+                    entry.adjacency = adjacency.clone();
+                }
+            }
+            None => memo.push(AdjacencyMemo {
+                edge_type: edge_type.to_string(),
+                direction,
+                adjacency: adjacency.clone(),
+                paged_lookups: if adjacency.is_none() { lookups } else { 0 },
+                requested: false,
+            }),
+        }
+        Ok(adjacency)
+    }
+
+    fn adjacency_key(&self, edge_type: &str, direction: EdgeDirection) -> AdjacencyKey {
+        AdjacencyKey::for_manifest(
+            self.cache_namespace.clone(),
+            &self.manifest,
+            edge_type,
+            direction,
+        )
+    }
+
+    fn request_adjacency_build(&self, cache: &Arc<AdjacencyCache>, key: AdjacencyKey) {
+        cache.request_background_build(
+            key,
+            self.manifest.clone(),
+            self.store.clone(),
+            self.paths.clone(),
+            self.cache.clone(),
+        );
     }
 
     async fn merge_sorted_partners_sst(
@@ -10395,7 +11386,7 @@ impl<'mt> Snapshot<'mt> {
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
         // CSR route (RFC-018): when an `AdjacencyCache` is attached AND
-        // `NAMIDB_ADJACENCY` is not "0", resolve via the in-RAM CSR. Slim
+        // `NAMIDB_ADJACENCY=1`, resolve via the in-RAM CSR. Slim
         // CSR means EdgeView.properties is empty for SST-sourced edges —
         // memtable edges still carry their full property maps.
         // plan-aware routing in `namidb_query::exec::walker` calls
@@ -10403,7 +11394,9 @@ impl<'mt> Snapshot<'mt> {
         // `r.prop` downstream, so the caveat is invisible to query
         // callers; storage-level consumers that need full properties
         // should call `edge_lookup_via_sst` directly.
-        if adjacency_enabled() {
+        // Only a forced route (`NAMIDB_ADJACENCY=1`) trades the property
+        // maps for the CSR here; the default route keeps them.
+        if adjacency_mode() == AdjacencyMode::Forced {
             if let Some(cache) = self.adjacency_cache.clone() {
                 return self
                     .edge_lookup_via_csr(cache, edge_type, key, direction)
@@ -10452,12 +11445,8 @@ impl<'mt> Snapshot<'mt> {
         key: NodeId,
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
-        if adjacency_enabled() {
-            if let Some(cache) = self.adjacency_cache.clone() {
-                return self
-                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
-                    .await;
-            }
+        if let Some(adj) = self.topology_adjacency(edge_type, direction).await? {
+            return self.edge_lookup_via_csr_rows(&adj, edge_type, key, direction);
         }
         let partners = self
             .sorted_partners_via_sst(edge_type, key, direction)
@@ -10480,6 +11469,527 @@ impl<'mt> Snapshot<'mt> {
             })
             .collect();
         Ok(EdgeListView { edges })
+    }
+
+    /// The CSR a batched topology read of `keys` keys of `(edge_type,
+    /// direction)` uses, if any (the batch counts every key toward the
+    /// build demand).
+    async fn batch_topology_adjacency(
+        &self,
+        edge_type: &str,
+        keys: usize,
+        direction: EdgeDirection,
+    ) -> Result<Option<Arc<EdgeAdjacency>>> {
+        match (adjacency_mode(), self.adjacency_cache.as_ref()) {
+            (AdjacencyMode::Off, _) | (_, None) => Ok(None),
+            (mode, Some(cache)) => {
+                self.resolve_adjacency_counted(
+                    cache,
+                    edge_type,
+                    direction,
+                    mode == AdjacencyMode::Forced,
+                    u32::try_from(keys).unwrap_or(u32::MAX),
+                )
+                .await
+            }
+        }
+    }
+
+    /// 3.7: the partner ids of [`Self::batch_edge_lookup_topology`], flat:
+    /// for every key, in key order, the partner (the destination for
+    /// [`EdgeDirection::Forward`], the source for
+    /// [`EdgeDirection::Inverse`]) of each view that call returns for it, in
+    /// the same order and with the same multiplicity. No [`EdgeView`] (and no
+    /// relationship type string) is built for a key whose partner list a
+    /// resident CSR answers as stored ([`Self::csr_slice_is_answer`]), nor
+    /// for the batched paged route.
+    pub async fn batch_neighbour_ids(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<NeighbourIds> {
+        namidb_core::profile_scope!("Snapshot::batch_neighbour_ids");
+        let mut out = NeighbourIds::with_keys(keys.len());
+        let partner_of = |view: &EdgeView| match direction {
+            EdgeDirection::Forward => view.dst,
+            EdgeDirection::Inverse => view.src,
+        };
+        if keys.len() < 2 || !edge_batch_enabled() || self.edge_type_has_parallel_rows(edge_type) {
+            for view in self
+                .batch_edge_lookup_topology(edge_type, keys, direction)
+                .await?
+            {
+                out.ids.extend(view.edges.iter().map(partner_of));
+                out.close_key();
+            }
+            return Ok(out);
+        }
+        if let Some(adj) = self
+            .batch_topology_adjacency(edge_type, keys.len(), direction)
+            .await?
+        {
+            let type_buffered = self.edge_mem_has_type(edge_type);
+            for key in keys {
+                if self.csr_slice_is_answer(&adj, edge_type, *key, direction, type_buffered) {
+                    CSR_FAST_PARTNER_READS.with(|count| count.set(count.get() + 1));
+                    if let Some(slice) = adj.lookup(*key) {
+                        slice.live_partners_into(&mut out.ids);
+                    }
+                } else {
+                    let view =
+                        self.csr_rows_for_key(&adj, edge_type, *key, direction, type_buffered)?;
+                    out.ids.extend(view.edges.iter().map(partner_of));
+                }
+                out.close_key();
+            }
+            return Ok(out);
+        }
+        for partners in self
+            .batch_sorted_partners_via_sst(edge_type, keys, direction)
+            .await?
+        {
+            out.ids.extend(partners);
+            out.close_key();
+        }
+        Ok(out)
+    }
+
+    /// [`Self::edge_lookup_topology`] of every key in `keys`, in the same
+    /// order and with the same results. A resident CSR answers each key; the
+    /// paged route reads every key through one
+    /// [`Self::batch_sorted_partners_via_sst`] (each edge SST page read once
+    /// for the batch instead of once per key). Types with parallel rows, and
+    /// `NAMIDB_EDGE_BATCH=0`, read key by key.
+    pub async fn batch_edge_lookup_topology(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<Vec<EdgeListView>> {
+        namidb_core::profile_scope!("Snapshot::batch_edge_lookup_topology");
+        if keys.len() < 2 || !edge_batch_enabled() || self.edge_type_has_parallel_rows(edge_type) {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(
+                    self.edge_lookup_topology(edge_type, *key, direction)
+                        .await?,
+                );
+            }
+            return Ok(out);
+        }
+        let csr = self
+            .batch_topology_adjacency(edge_type, keys.len(), direction)
+            .await?;
+        if let Some(adj) = csr {
+            let type_buffered = self.edge_mem_has_type(edge_type);
+            return keys
+                .iter()
+                .map(|key| self.csr_rows_for_key(&adj, edge_type, *key, direction, type_buffered))
+                .collect();
+        }
+        let partners = self
+            .batch_sorted_partners_via_sst(edge_type, keys, direction)
+            .await?;
+        Ok(keys
+            .iter()
+            .zip(partners)
+            .map(|(key, partners)| EdgeListView {
+                edges: partners
+                    .into_iter()
+                    .map(|partner| {
+                        let (src, dst) = match direction {
+                            EdgeDirection::Forward => (*key, partner),
+                            EdgeDirection::Inverse => (partner, *key),
+                        };
+                        EdgeView {
+                            edge_type: edge_type.to_string(),
+                            src,
+                            dst,
+                            properties: BTreeMap::new(),
+                            lsn: 0,
+                            ordinal: 0,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// [`Self::out_edges_via_sst`] (`Forward`) or [`Self::in_edges_via_sst`]
+    /// (`Inverse`) of every key in `keys`, in the same order and with the same
+    /// views, relationship properties included. The keys each candidate SST
+    /// admits are looked up together ([`PagedEdgeReader::lookup_many`]) and
+    /// their property rows read with each property page decoded once
+    /// ([`PagedEdgeReader::read_property_rows_many`]). `NAMIDB_EDGE_BATCH=0`
+    /// reads key by key.
+    pub async fn batch_edge_lookup_via_sst(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<Vec<EdgeListView>> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        namidb_core::profile_scope!("Snapshot::batch_edge_lookup_via_sst");
+        if keys.len() < 2 || !edge_batch_enabled() {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(self.edge_lookup_via_sst(edge_type, *key, direction).await?);
+            }
+            return Ok(out);
+        }
+        let want_kind = match direction {
+            EdgeDirection::Forward => SstKind::EdgesFwd,
+            EdgeDirection::Inverse => SstKind::EdgesInv,
+        };
+        type Latest = BTreeMap<[u8; 16], (u64, Option<EdgeView>)>;
+        // 1. Memtable, then the writer's staged overlay, per key.
+        let mut latest: Vec<Latest> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let key_bytes = *key.as_bytes();
+            let mut map: Latest = BTreeMap::new();
+            for (mk, entry) in self.edge_mem_entries_for_key(edge_type, *key, direction) {
+                let MemKey::Edge {
+                    edge_type: et,
+                    src: s,
+                    dst: d,
+                } = mk
+                else {
+                    continue;
+                };
+                if et != edge_type {
+                    continue;
+                }
+                let (my_key_id, partner_id) = match direction {
+                    EdgeDirection::Forward => (*s.as_bytes(), *d.as_bytes()),
+                    EdgeDirection::Inverse => (*d.as_bytes(), *s.as_bytes()),
+                };
+                if my_key_id != key_bytes {
+                    continue;
+                }
+                let view = match &entry.op {
+                    MemOp::Tombstone => None,
+                    MemOp::Upsert(payload) => {
+                        let rec = EdgeWriteRecord::decode(payload)?;
+                        Some(EdgeView {
+                            edge_type: edge_type.to_string(),
+                            src: *s,
+                            dst: *d,
+                            properties: rec.properties,
+                            lsn: entry.lsn,
+                            ordinal: 0,
+                        })
+                    }
+                };
+                update_partner_winner(&mut map, partner_id, entry.lsn, view);
+            }
+            latest.push(map);
+        }
+
+        // 2. Candidate SSTs per key (per-key order), keys per SST.
+        let candidates: Vec<Vec<usize>> = keys
+            .iter()
+            .map(|key| {
+                self.manifest.index.lookup_candidates(
+                    &self.manifest.manifest.ssts,
+                    want_kind,
+                    edge_type,
+                    key.as_bytes(),
+                )
+            })
+            .collect();
+        let mut admitted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (key_index, ssts) in candidates.iter().enumerate() {
+            for idx in ssts {
+                admitted.entry(*idx).or_default().push(key_index);
+            }
+        }
+        let mut probes: Vec<(usize, Vec<usize>)> = Vec::with_capacity(admitted.len());
+        for (idx, mut key_indices) in admitted {
+            let desc = &self.manifest.manifest.ssts[idx];
+            if let Some(filter) = self.bloom_filter(desc).await? {
+                key_indices.retain(|key_index| filter.contains(keys[*key_index].as_bytes()));
+            }
+            if key_indices.is_empty() {
+                continue;
+            }
+            key_indices.sort_by_key(|key_index| *keys[*key_index].as_bytes());
+            probes.push((idx, key_indices));
+        }
+        let declared_property_names: Vec<String> = self
+            .manifest
+            .manifest
+            .schema
+            .edge_type(edge_type)
+            .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default();
+        /// One key's rows in one SST: the lookup and its property rows.
+        type Hydrated = (EdgeLookup, EdgeRowProperties);
+        /// One declared property's values, per found key (taken once).
+        type DeclaredColumns = (String, Vec<Option<Vec<Option<String>>>>);
+        let names = &declared_property_names;
+        let looked_up: Vec<Vec<(usize, usize, Hydrated)>> = stream::iter(probes)
+            .map(|(idx, key_indices)| async move {
+                let desc = &self.manifest.manifest.ssts[idx];
+                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
+                let reader = self.fetch_paged_edge_reader(&absolute).await?;
+                let wanted: Vec<[u8; 16]> = key_indices
+                    .iter()
+                    .map(|key_index| *keys[*key_index].as_bytes())
+                    .collect();
+                let lookups = reader.lookup_many(&wanted).await?;
+                let mut found: Vec<(usize, EdgeLookup)> = Vec::new();
+                let mut ranges: Vec<std::ops::Range<u64>> = Vec::new();
+                for (key_index, lookup) in key_indices.into_iter().zip(lookups) {
+                    let Some(lookup) = lookup else { continue };
+                    let row_start = u64::try_from(lookup.edge_offset)
+                        .map_err(|_| Error::invariant("edge lookup offset does not fit u64"))?;
+                    let row_end = row_start
+                        .checked_add(lookup.partners.len() as u64)
+                        .ok_or_else(|| Error::invariant("edge lookup row range overflows u64"))?;
+                    ranges.push(row_start..row_end);
+                    found.push((key_index, lookup));
+                }
+                // 3.7: typed pages from the shared decoded-page cache.
+                if let Some(typed) = TypedEdgeColumns::load(
+                    &reader,
+                    &edge_object_key(&self.store, &absolute),
+                    names,
+                    &ranges,
+                )
+                .await?
+                {
+                    let typed = Arc::new(typed);
+                    return Ok::<_, Error>(
+                        found
+                            .into_iter()
+                            .map(|(key_index, lookup)| {
+                                (
+                                    idx,
+                                    key_index,
+                                    (lookup, EdgeRowProperties::Typed(typed.clone())),
+                                )
+                            })
+                            .collect(),
+                    );
+                }
+                let mut overflow = reader
+                    .read_property_rows_many(OVERFLOW_JSON_NAME, &ranges)
+                    .await?
+                    .map(|values| values.into_iter().map(Some).collect::<Vec<_>>());
+                let mut declared: Vec<DeclaredColumns> = Vec::new();
+                for name in names {
+                    if let Some(values) = reader.read_property_rows_many(name, &ranges).await? {
+                        declared.push((name.clone(), values.into_iter().map(Some).collect()));
+                    }
+                }
+                let mut out = Vec::with_capacity(found.len());
+                for (position, (key_index, lookup)) in found.into_iter().enumerate() {
+                    let key_overflow = overflow.as_mut().and_then(|values| values[position].take());
+                    let key_declared = declared
+                        .iter_mut()
+                        .map(|(name, values)| {
+                            (name.clone(), values[position].take().unwrap_or_default())
+                        })
+                        .collect();
+                    out.push((
+                        idx,
+                        key_index,
+                        (
+                            lookup,
+                            EdgeRowProperties::Strings(key_overflow, key_declared),
+                        ),
+                    ));
+                }
+                Ok::<_, Error>(out)
+            })
+            .buffered(EDGE_BATCH_SST_READS)
+            .try_collect()
+            .await?;
+        let mut found: HashMap<(usize, usize), Hydrated> = HashMap::new();
+        for (idx, key_index, hydrated) in looked_up.into_iter().flatten() {
+            found.insert((idx, key_index), hydrated);
+        }
+
+        // 3. Per key, its SSTs in the per-key order, then materialise.
+        let mut out = Vec::with_capacity(keys.len());
+        for (key_index, (ssts, mut map)) in candidates.iter().zip(latest).enumerate() {
+            let key = keys[key_index];
+            for idx in ssts {
+                let Some((lookup, row_properties)) = found.remove(&(*idx, key_index)) else {
+                    continue;
+                };
+                for (i, partner_id) in lookup.partners.iter().enumerate() {
+                    let lsn = lookup.lsns[i];
+                    let view = if lookup.tombstones[i] {
+                        None
+                    } else {
+                        let partner_node = NodeId::from_uuid(Uuid::from_bytes(*partner_id));
+                        let (src_id, dst_id) = match direction {
+                            EdgeDirection::Forward => (key, partner_node),
+                            EdgeDirection::Inverse => (partner_node, key),
+                        };
+                        let properties = row_properties.properties(lookup.edge_offset, i)?;
+                        Some(EdgeView {
+                            edge_type: edge_type.to_string(),
+                            src: src_id,
+                            dst: dst_id,
+                            properties,
+                            lsn,
+                            ordinal: 0,
+                        })
+                    };
+                    update_partner_winner(&mut map, *partner_id, lsn, view);
+                }
+            }
+            let mut edges: Vec<EdgeView> = map.into_values().filter_map(|(_, view)| view).collect();
+            edges.sort_by(|a, b| match direction {
+                EdgeDirection::Forward => a.dst.cmp(&b.dst),
+                EdgeDirection::Inverse => a.src.cmp(&b.src),
+            });
+            if self.edge_type_has_parallel_rows(edge_type) {
+                edges = crate::parallel_edges::expand_views(edges)?;
+            }
+            out.push(EdgeListView { edges });
+        }
+        Ok(out)
+    }
+
+    /// [`Self::sorted_partners_via_sst`] of every key in `keys`, in the same
+    /// order and with the same results: the memtable and staged overlay
+    /// first, then each key's candidate SSTs in the per-key order, highest
+    /// LSN winning and the first source winning a tie. The keys each SST
+    /// admits are looked up together, in key order, by
+    /// [`PagedEdgeReader::lookup_many`].
+    pub async fn batch_sorted_partners_via_sst(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+    ) -> Result<Vec<Vec<NodeId>>> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        namidb_core::profile_scope!("Snapshot::batch_sorted_partners_via_sst");
+        let want_kind = match direction {
+            EdgeDirection::Forward => SstKind::EdgesFwd,
+            EdgeDirection::Inverse => SstKind::EdgesInv,
+        };
+        // Partner bytes -> (lsn, is_upsert), per key; memtable first.
+        let mut latest: Vec<BTreeMap<[u8; 16], (u64, bool)>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let key_bytes = *key.as_bytes();
+            let mut map: BTreeMap<[u8; 16], (u64, bool)> = BTreeMap::new();
+            for (mk, entry) in self.edge_mem_entries_for_key(edge_type, *key, direction) {
+                let MemKey::Edge {
+                    edge_type: et,
+                    src: s,
+                    dst: d,
+                } = mk
+                else {
+                    continue;
+                };
+                if et != edge_type {
+                    continue;
+                }
+                let (my_key_id, partner_id) = match direction {
+                    EdgeDirection::Forward => (*s.as_bytes(), *d.as_bytes()),
+                    EdgeDirection::Inverse => (*d.as_bytes(), *s.as_bytes()),
+                };
+                if my_key_id != key_bytes {
+                    continue;
+                }
+                let is_upsert = matches!(entry.op, MemOp::Upsert(_));
+                match map.get(&partner_id) {
+                    Some((existing_lsn, _)) if *existing_lsn >= entry.lsn => {}
+                    _ => {
+                        map.insert(partner_id, (entry.lsn, is_upsert));
+                    }
+                }
+            }
+            latest.push(map);
+        }
+
+        // Each key's candidate SSTs (per-key visiting order), and the keys
+        // every SST's bloom filter admits.
+        let candidates: Vec<Vec<usize>> = keys
+            .iter()
+            .map(|key| {
+                self.manifest.index.lookup_candidates(
+                    &self.manifest.manifest.ssts,
+                    want_kind,
+                    edge_type,
+                    key.as_bytes(),
+                )
+            })
+            .collect();
+        let mut admitted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (key_index, ssts) in candidates.iter().enumerate() {
+            for idx in ssts {
+                admitted.entry(*idx).or_default().push(key_index);
+            }
+        }
+        let mut probes: Vec<(usize, Vec<usize>)> = Vec::with_capacity(admitted.len());
+        for (idx, mut key_indices) in admitted {
+            let desc = &self.manifest.manifest.ssts[idx];
+            if let Some(filter) = self.bloom_filter(desc).await? {
+                key_indices.retain(|key_index| filter.contains(keys[*key_index].as_bytes()));
+            }
+            if key_indices.is_empty() {
+                continue;
+            }
+            // Key order shares the most edge SST pages.
+            key_indices.sort_by_key(|key_index| *keys[*key_index].as_bytes());
+            probes.push((idx, key_indices));
+        }
+        let looked_up: Vec<(usize, Vec<usize>, Vec<Option<EdgeLookup>>)> = stream::iter(probes)
+            .map(|(idx, key_indices)| async move {
+                let desc = &self.manifest.manifest.ssts[idx];
+                let absolute = format!("{}/{}", self.paths.namespace_prefix().as_ref(), desc.path);
+                let reader = self.fetch_paged_edge_reader(&absolute).await?;
+                let wanted: Vec<[u8; 16]> = key_indices
+                    .iter()
+                    .map(|key_index| *keys[*key_index].as_bytes())
+                    .collect();
+                let lookups = reader.lookup_many(&wanted).await?;
+                Ok::<_, Error>((idx, key_indices, lookups))
+            })
+            .buffered(EDGE_BATCH_SST_READS)
+            .try_collect()
+            .await?;
+        let mut found: HashMap<(usize, usize), EdgeLookup> = HashMap::new();
+        for (idx, key_indices, lookups) in looked_up {
+            for (key_index, lookup) in key_indices.into_iter().zip(lookups) {
+                if let Some(lookup) = lookup {
+                    found.insert((idx, key_index), lookup);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(keys.len());
+        for (key_index, (ssts, mut map)) in candidates.iter().zip(latest).enumerate() {
+            for idx in ssts {
+                let Some(lookup) = found.remove(&(*idx, key_index)) else {
+                    continue;
+                };
+                for i in 0..lookup.partners.len() {
+                    let partner_id = lookup.partners[i];
+                    let lsn = lookup.lsns[i];
+                    let is_upsert = !lookup.tombstones[i];
+                    match map.get(&partner_id) {
+                        Some((existing_lsn, _)) if *existing_lsn >= lsn => {}
+                        _ => {
+                            map.insert(partner_id, (lsn, is_upsert));
+                        }
+                    }
+                }
+            }
+            out.push(
+                map.into_iter()
+                    .filter(|(_, (_lsn, is_upsert))| *is_upsert)
+                    .map(|(partner_bytes, _)| NodeId::from_uuid(Uuid::from_bytes(partner_bytes)))
+                    .collect(),
+            );
+        }
+        Ok(out)
     }
 
     async fn edge_lookup_via_sst(
@@ -10572,9 +12082,6 @@ impl<'mt> Snapshot<'mt> {
                 ..row_start
                     .checked_add(lookup.partners.len() as u64)
                     .ok_or_else(|| Error::invariant("edge lookup row range overflows u64"))?;
-            let overflow = paged_reader
-                .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
-                .await?;
             let declared_property_names: Vec<String> = self
                 .manifest
                 .manifest
@@ -10582,16 +12089,33 @@ impl<'mt> Snapshot<'mt> {
                 .edge_type(edge_type)
                 .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
                 .unwrap_or_default();
-            let mut declared: Vec<(String, Vec<Option<String>>)> =
-                Vec::with_capacity(declared_property_names.len());
-            for name in declared_property_names {
-                if let Some(values) = paged_reader
-                    .read_property_rows(&name, row_range.clone())
-                    .await?
-                {
-                    declared.push((name, values));
+            // 3.7: typed pages from the shared decoded-page cache.
+            let row_properties = match TypedEdgeColumns::load(
+                &paged_reader,
+                &edge_object_key(&self.store, &absolute),
+                &declared_property_names,
+                std::slice::from_ref(&row_range),
+            )
+            .await?
+            {
+                Some(typed) => EdgeRowProperties::Typed(Arc::new(typed)),
+                None => {
+                    let overflow = paged_reader
+                        .read_property_rows(OVERFLOW_JSON_NAME, row_range.clone())
+                        .await?;
+                    let mut declared: Vec<(String, Vec<Option<String>>)> =
+                        Vec::with_capacity(declared_property_names.len());
+                    for name in declared_property_names {
+                        if let Some(values) = paged_reader
+                            .read_property_rows(&name, row_range.clone())
+                            .await?
+                        {
+                            declared.push((name, values));
+                        }
+                    }
+                    EdgeRowProperties::Strings(overflow, declared)
                 }
-            }
+            };
             for (i, partner_id) in lookup.partners.iter().enumerate() {
                 let lsn = lookup.lsns[i];
                 let tomb = lookup.tombstones[i];
@@ -10603,11 +12127,7 @@ impl<'mt> Snapshot<'mt> {
                         EdgeDirection::Forward => (key, partner_node),
                         EdgeDirection::Inverse => (partner_node, key),
                     };
-                    let properties = decode_edge_properties(
-                        overflow.as_ref().and_then(|values| values.get(i)),
-                        &declared,
-                        i,
-                    )?;
+                    let properties = row_properties.properties(lookup.edge_offset, i)?;
                     Some(EdgeView {
                         edge_type: edge_type.to_string(),
                         src: src_id,
@@ -10653,9 +12173,11 @@ impl<'mt> Snapshot<'mt> {
         if self.edge_type_has_parallel_rows(edge_type) {
             // 3.6 c-edges: the CSR plus the multiplicity metadata.
             if let Some(tables) = self.parallel_tables_narrow(edge_type).await? {
-                let rows = self
-                    .edge_lookup_via_csr_rows(cache, edge_type, key, direction)
-                    .await?;
+                let adj = self
+                    .resolve_adjacency(&cache, edge_type, direction, true)
+                    .await?
+                    .ok_or_else(|| Error::invariant("inline adjacency build returned none"))?;
+                let rows = self.edge_lookup_via_csr_rows(&adj, edge_type, key, direction)?;
                 let edges = self
                     .expand_parallel_topology(edge_type, &tables, rows.edges)
                     .await?;
@@ -10668,53 +12190,80 @@ impl<'mt> Snapshot<'mt> {
             let _ = cache;
             return self.edge_lookup_via_sst(edge_type, key, direction).await;
         }
-        self.edge_lookup_via_csr_rows(cache, edge_type, key, direction)
-            .await
+        let adj = self
+            .resolve_adjacency(&cache, edge_type, direction, true)
+            .await?
+            .ok_or_else(|| Error::invariant("inline adjacency build returned none"))?;
+        self.edge_lookup_via_csr_rows(&adj, edge_type, key, direction)
     }
 
-    /// [`Self::edge_lookup_via_csr`], one view per physical row.
-    async fn edge_lookup_via_csr_rows(
+    /// [`Self::edge_lookup_via_csr`], one view per physical row, from the
+    /// resolved CSR `adj` plus the memtable and staged overlay.
+    fn edge_lookup_via_csr_rows(
         &self,
-        cache: Arc<AdjacencyCache>,
+        adj: &EdgeAdjacency,
         edge_type: &str,
         key: NodeId,
         direction: EdgeDirection,
     ) -> Result<EdgeListView> {
-        let key_bytes = *key.as_bytes();
+        self.csr_rows_for_key(adj, edge_type, key, direction, true)
+    }
 
-        // 1. Resolve (build on miss) the CSR for this (manifest_version,
-        // edge_type, direction).
-        let manifest_version = self.manifest.manifest.version;
-        let cache_key = AdjacencyKey::new(
-            self.cache_namespace.clone(),
-            manifest_version,
-            edge_type,
-            direction,
-        );
-        let adj: Arc<EdgeAdjacency> = {
-            namidb_core::profile_scope!("AdjacencyCache::get_or_build");
-            // Capture state needed by the build closure so the future
-            // doesn't borrow `self` (the closure must be `'static`-ish
-            // friendly across the await point).
-            let manifest = self.manifest.clone();
-            let store = self.store.clone();
-            let paths = self.paths.clone();
-            let sst_cache = self.cache.clone();
-            let edge_type_owned = edge_type.to_string();
-            cache
-                .get_or_build(cache_key, || async move {
-                    build_adjacency(
-                        &manifest,
-                        store.as_ref(),
-                        &paths,
-                        sst_cache.as_ref(),
-                        &edge_type_owned,
-                        direction,
-                    )
-                    .await
-                })
-                .await?
-        };
+    /// Whether `key`'s partner list in `adj` is its slice's live rows as
+    /// stored: the CSR holds one row per partner in ascending order and
+    /// nothing is buffered for the key in the memtable or staged overlay.
+    /// `type_buffered = false` is the caller's proof (one probe per batch)
+    /// that nothing of the whole type is buffered.
+    fn csr_slice_is_answer(
+        &self,
+        adj: &EdgeAdjacency,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+        type_buffered: bool,
+    ) -> bool {
+        csr_fast_partners_enabled()
+            && adj.partners_reconciled()
+            && !(type_buffered && self.edge_mem_has_key(edge_type, key, direction))
+    }
+
+    /// [`Self::edge_lookup_via_csr_rows`]. With
+    /// [`Self::csr_slice_is_answer`] the views come straight from the
+    /// slice's live rows (the same views, in the same order, the reconcile
+    /// below builds: one winner per partner, deletions hidden, ascending
+    /// partner); otherwise the memtable, the staged overlay and the slice
+    /// are reconciled per partner.
+    fn csr_rows_for_key(
+        &self,
+        adj: &EdgeAdjacency,
+        edge_type: &str,
+        key: NodeId,
+        direction: EdgeDirection,
+        type_buffered: bool,
+    ) -> Result<EdgeListView> {
+        if self.csr_slice_is_answer(adj, edge_type, key, direction, type_buffered) {
+            CSR_FAST_PARTNER_READS.with(|count| count.set(count.get() + 1));
+            let Some(slice) = adj.lookup(key) else {
+                return Ok(EdgeListView { edges: Vec::new() });
+            };
+            let mut edges = Vec::with_capacity(slice.len());
+            for (partner, lsn) in slice.live_edges() {
+                let (src, dst) = match direction {
+                    EdgeDirection::Forward => (key, partner),
+                    EdgeDirection::Inverse => (partner, key),
+                };
+                edges.push(EdgeView {
+                    edge_type: edge_type.to_string(),
+                    src,
+                    dst,
+                    properties: BTreeMap::new(),
+                    lsn,
+                    ordinal: 0,
+                });
+            }
+            return Ok(EdgeListView { edges });
+        }
+        let key_bytes = *key.as_bytes();
 
         // 2. Per-partner last-write-wins state. Memtable + CSR feed it.
         let mut latest: BTreeMap<[u8; 16], (u64, Option<EdgeView>)> = BTreeMap::new();
@@ -10762,14 +12311,14 @@ impl<'mt> Snapshot<'mt> {
         // candidate edge. Properties are NOT decoded; callers wishing
         // full property maps must use the SST path (flag off).
         if let Some(slice) = adj.lookup(key) {
-            for i in 0..slice.partners.len() {
-                let partner_id = *slice.partners[i].as_bytes();
-                let lsn = slice.lsns[i];
-                let tomb = slice.tombstones[i];
+            for i in 0..slice.len() {
+                let partner_id = *slice.partner(i).as_bytes();
+                let lsn = slice.lsn(i);
+                let tomb = slice.tombstone(i);
                 let view = if tomb {
                     None
                 } else {
-                    let partner_node = slice.partners[i];
+                    let partner_node = slice.partner(i);
                     let (src_id, dst_id) = match direction {
                         EdgeDirection::Forward => (key, partner_node),
                         EdgeDirection::Inverse => (partner_node, key),
@@ -13590,7 +15139,7 @@ impl<'mt> Snapshot<'mt> {
         let Some(properties) = crate::manifest::node_property_pages_sidecar(desc) else {
             return Ok(None);
         };
-        if properties.format_version != NODE_PROPERTY_PAGES_FORMAT_VERSION
+        if !node_property_pages_version_supported(properties.format_version)
             || !properties.is_bound_to(desc)
         {
             return Ok(None);
@@ -13760,7 +15309,7 @@ impl<'mt> Snapshot<'mt> {
                 Some(NodeView {
                     id: node_id,
                     labels: decode_node_labels(batch, row, dict, &desc.scope),
-                    properties,
+                    properties: properties.into(),
                     lsn,
                     schema_version: schema_version_col.value(row),
                 }),
@@ -13997,7 +15546,7 @@ impl<'mt> Snapshot<'mt> {
                 Some(NodeView {
                     id: node_id,
                     labels: row.labels,
-                    properties: projected_node_properties(property_row),
+                    properties: projected_node_properties(property_row).into(),
                     lsn: row.lsn,
                     schema_version: row.schema_version,
                 }),
@@ -14186,7 +15735,7 @@ struct PendingProjectedRow {
     ordinal: u64,
     lsn: u64,
     schema_version: u64,
-    labels: BTreeSet<String>,
+    labels: LabelSet,
 }
 
 /// Phase-1 winner of a two-phase label scan: the structural view, plus the
@@ -14324,7 +15873,7 @@ fn append_limited_node_batch(
         let mut view = NodeView {
             id: NodeId::from_uuid(Uuid::from_bytes(row_id_bytes)),
             labels,
-            properties,
+            properties: properties.into(),
             lsn: lsn_col.value(row),
             schema_version: schema_version_col.value(row),
         };
@@ -14332,7 +15881,7 @@ fn append_limited_node_batch(
             continue;
         }
         if let Some(requested) = requested_projection {
-            view.properties
+            Arc::make_mut(&mut view.properties)
                 .retain(|property, _| requested.contains(property.as_str()));
         }
         if retained.active() {
@@ -14392,6 +15941,29 @@ fn update_edge_point_winner(
     }
 }
 
+/// Fold the CSR rows of `key` into the identity-only partner map of
+/// [`Snapshot::sorted_partners`]: an LSN strictly above the current winner's
+/// replaces it, the same rule as the paged SST merge.
+fn merge_sorted_partners_csr(
+    adj: &EdgeAdjacency,
+    key: NodeId,
+    latest: &mut BTreeMap<[u8; 16], (u64, bool)>,
+) {
+    if let Some(slice) = adj.lookup(key) {
+        for i in 0..slice.len() {
+            let partner_id = *slice.partner(i).as_bytes();
+            let lsn = slice.lsn(i);
+            let is_upsert = !slice.tombstone(i);
+            match latest.get(&partner_id) {
+                Some((existing_lsn, _)) if *existing_lsn >= lsn => {}
+                _ => {
+                    latest.insert(partner_id, (lsn, is_upsert));
+                }
+            }
+        }
+    }
+}
+
 fn update_partner_winner(
     map: &mut BTreeMap<[u8; 16], (u64, Option<EdgeView>)>,
     partner: [u8; 16],
@@ -14443,6 +16015,147 @@ fn decode_overflow_props(slot: Option<&Option<String>>) -> Result<BTreeMap<Strin
 /// collision in the wire data is anomalous and most likely the result
 /// of a legacy SST. Order: overflow first, then declared (so the
 /// declared values shadow).
+/// 3.7: one partner list's property rows in one edge SST: the decoded
+/// strings of the string path, or the SST's typed pages from the shared
+/// decoded-page cache (`crate::edge_property_pages`). Both give the same map.
+enum EdgeRowProperties {
+    Strings(
+        Option<Vec<Option<String>>>,
+        Vec<(String, Vec<Option<String>>)>,
+    ),
+    Typed(Arc<TypedEdgeColumns>),
+}
+
+impl EdgeRowProperties {
+    /// The property map of the list's `i`-th row; the list starts at SST
+    /// row `edge_offset`.
+    fn properties(&self, edge_offset: usize, i: usize) -> Result<BTreeMap<String, Value>> {
+        match self {
+            Self::Strings(overflow, declared) => decode_edge_properties(
+                overflow.as_ref().and_then(|values| values.get(i)),
+                declared,
+                i,
+            ),
+            Self::Typed(typed) => Ok(typed.properties((edge_offset + i) as u64)),
+        }
+    }
+}
+
+/// Partner ids of many keys, flat: key `i`'s partners are
+/// `ids[offsets[i]..offsets[i + 1]]` ([`Self::of`]). Built by
+/// [`Snapshot::batch_neighbour_ids`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NeighbourIds {
+    /// Every key's partners, one key after the other.
+    pub ids: Vec<NodeId>,
+    /// `offsets[i]..offsets[i + 1]` bounds key `i`'s partners in `ids`;
+    /// one more entry than keys, starting at 0.
+    pub offsets: Vec<usize>,
+}
+
+impl NeighbourIds {
+    /// Empty, with room for `keys` keys.
+    pub fn with_keys(keys: usize) -> Self {
+        let mut offsets = Vec::with_capacity(keys + 1);
+        offsets.push(0);
+        Self {
+            ids: Vec::new(),
+            offsets,
+        }
+    }
+
+    /// End the current key: the ids pushed since the previous call are its
+    /// partners.
+    pub fn close_key(&mut self) {
+        self.offsets.push(self.ids.len());
+    }
+
+    /// Number of keys.
+    pub fn keys(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// Partners of key `i`.
+    pub fn of(&self, i: usize) -> &[NodeId] {
+        &self.ids[self.offsets[i]..self.offsets[i + 1]]
+    }
+
+    /// Append every key of `other` after this one's keys.
+    pub fn extend_keys(&mut self, other: &NeighbourIds) {
+        for i in 0..other.keys() {
+            self.ids.extend_from_slice(other.of(i));
+            self.close_key();
+        }
+    }
+}
+
+/// Whether a CSR partner list with nothing buffered for its key is read
+/// straight from the slice ([`Snapshot::csr_slice_is_answer`]), inverse
+/// memtable probes use the memtable's per-destination index, and CSRs built
+/// meanwhile get a key table for their lookups. On by default;
+/// `NAMIDB_CSR_FAST_PARTNERS=0` (read once per process) reconciles every
+/// key through the per-partner map, walks the type for inverse probes and
+/// binary-searches all keys, as before 3.7. Answers are the same either way.
+pub fn csr_fast_partners_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = CSR_FAST_PARTNERS_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_CSR_FAST_PARTNERS"))
+}
+
+thread_local! {
+    static CSR_FAST_PARTNERS_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Force [`csr_fast_partners_enabled`] on the CURRENT thread (`Some`), or
+/// restore the process setting (`None`). For tests.
+pub fn set_csr_fast_partners_for_tests(on: Option<bool>) {
+    CSR_FAST_PARTNERS_TEST_OVERRIDE.with(|cell| cell.set(on));
+}
+
+thread_local! {
+    /// CSR partner lists answered straight from the slice on this thread (a
+    /// thread-local, so the hot path never shares a cache line).
+    static CSR_FAST_PARTNER_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many CSR partner lists the CURRENT thread read straight from the
+/// slice (no reconcile). For tests.
+pub fn csr_fast_partner_reads_on_this_thread() -> u64 {
+    CSR_FAST_PARTNER_READS.with(std::cell::Cell::get)
+}
+
+/// Whether a relationship existence probe may answer from the resident CSR
+/// (`NAMIDB_EDGE_EXISTS_CSR`, default on).
+fn edge_exists_csr_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if EDGE_EXISTS_CSR_TEST_OVERRIDE.with(std::cell::Cell::get) == Some(false) {
+        return false;
+    }
+    *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_EDGE_EXISTS_CSR"))
+}
+
+thread_local! {
+    static EDGE_EXISTS_CSR_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Turn [`Snapshot::contains_edge_via_csr`] off (`Some(false)`) on the
+/// CURRENT thread, or restore the process setting (`None`). For tests.
+pub fn set_edge_exists_csr_for_tests(on: Option<bool>) {
+    EDGE_EXISTS_CSR_TEST_OVERRIDE.with(|cell| cell.set(on));
+}
+
+/// The shared decoded-page cache's name for an edge SST: store and path.
+fn edge_object_key(store: &Arc<dyn ObjectStore>, absolute: &str) -> Arc<str> {
+    Arc::from(format!(
+        "{}|{absolute}",
+        crate::range_cache::cache_store_token(store)
+    ))
+}
+
 fn decode_edge_properties(
     overflow_slot: Option<&Option<String>>,
     declared_streams: &[(String, Vec<Option<String>>)],
@@ -14547,14 +16260,19 @@ enum EqualityNodePostingCursor {
 
 impl EqualityNodePostingCursor {
     fn memtable(map: Arc<crate::property_index::MemtableClaimantIndex>, key: String) -> Self {
-        let current = map.get(&key).and_then(imbl::OrdSet::get_min).copied();
+        let current = map
+            .get(&key)
+            .and_then(crate::property_index::ClaimantIds::get_min)
+            .copied();
         Self::Memtable { map, key, current }
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Owned { ids, .. } => ids.len(),
-            Self::Memtable { map, key, .. } => map.get(key).map_or(0, imbl::OrdSet::len),
+            Self::Memtable { map, key, .. } => map
+                .get(key)
+                .map_or(0, crate::property_index::ClaimantIds::len),
             Self::Sidecar { map, key, .. } => map.get(key).map_or(0, Vec::len),
         }
     }
@@ -14579,14 +16297,7 @@ impl EqualityNodePostingCursor {
                 let Some(frontier) = *current else {
                     return;
                 };
-                *current = map.get(key).and_then(|ids| {
-                    ids.range((
-                        std::ops::Bound::Excluded(frontier),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next()
-                    .copied()
-                });
+                *current = map.get(key).and_then(|ids| ids.first_after(frontier));
             }
         }
     }
@@ -14819,7 +16530,7 @@ fn node_view_from_payload(
     Ok(NodeView {
         id,
         labels,
-        properties: rec.properties,
+        properties: rec.properties.into(),
         lsn,
         schema_version: rec.schema_version,
     })
@@ -15205,15 +16916,131 @@ fn node_sst_can_contain_label(manifest: &Manifest, idx: usize, label: &str) -> b
 /// Resolve interned `LabelId`s to label names via `dict`. Falls back to a
 /// singleton `{scope_fallback}` when there are no ids (a legacy single-label
 /// record/SST), or to an empty set when the fallback is empty.
-fn labels_from_ids(ids: &[u32], dict: &LabelDictionary, scope_fallback: &str) -> BTreeSet<String> {
-    let mut set: BTreeSet<String> = ids
-        .iter()
-        .filter_map(|&lid| dict.name(LabelId::new(lid)).map(String::from))
-        .collect();
-    if set.is_empty() && !scope_fallback.is_empty() {
-        set.insert(scope_fallback.to_string());
+///
+/// Consecutive rows mostly carry the same labels, so the set is shared: the
+/// last set this thread built is handed out again (a pointer copy) when its
+/// names are exactly the ones these ids resolve to, checked string by
+/// string, so a different dictionary or scope can never be answered from it.
+fn labels_from_ids(ids: &[u32], dict: &LabelDictionary, scope_fallback: &str) -> LabelSet {
+    let names = || ids.iter().filter_map(|&lid| dict.name(LabelId::new(lid)));
+    let fallback = names().next().is_none();
+    let matches = |set: &BTreeSet<String>| {
+        if fallback {
+            if scope_fallback.is_empty() {
+                set.is_empty()
+            } else {
+                set.len() == 1 && set.contains(scope_fallback)
+            }
+        } else {
+            names().all(|name| set.contains(name))
+                && set.iter().all(|label| names().any(|name| name == label))
+        }
+    };
+    shared_label_set(ids.len() <= SHARED_LABEL_SET_MAX_IDS, matches, || {
+        let mut set: BTreeSet<String> = names().map(String::from).collect();
+        if set.is_empty() && !scope_fallback.is_empty() {
+            set.insert(scope_fallback.to_string());
+        }
+        set
+    })
+}
+
+/// Label sets with more ids than this are built afresh (the exact check is
+/// quadratic in the ids).
+const SHARED_LABEL_SET_MAX_IDS: usize = 8;
+
+thread_local! {
+    static LAST_LABEL_SET: std::cell::RefCell<Option<LabelSet>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The last label set this thread built when `matches` it exactly, else a
+/// new one from `build` (remembered for the next row). `NAMIDB_SHARED_LABEL_SETS=0`
+/// builds every set afresh.
+fn shared_label_set(
+    eligible: bool,
+    matches: impl Fn(&BTreeSet<String>) -> bool,
+    build: impl FnOnce() -> BTreeSet<String>,
+) -> LabelSet {
+    if !eligible || !shared_label_sets_enabled() {
+        return LabelSet::shared(build());
     }
-    set
+    LAST_LABEL_SET.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some(set) = last.as_ref() {
+            if matches(set) {
+                return set.clone();
+            }
+        }
+        let set = LabelSet::intern(build());
+        *last = Some(set.clone());
+        set
+    })
+}
+
+/// Environment switch for [`shared_label_set`]; `0` / `off` / `false`
+/// gives every decoded node its own label set, as before 3.7.
+pub const SHARED_LABEL_SETS_ENV: &str = "NAMIDB_SHARED_LABEL_SETS";
+
+fn shared_label_sets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(SHARED_LABEL_SETS_ENV))
+}
+
+#[cfg(test)]
+mod shared_label_set_tests {
+    use super::*;
+
+    fn dict(names: &[&str]) -> LabelDictionary {
+        let mut dict = LabelDictionary::new();
+        for name in names {
+            dict.intern(name);
+        }
+        dict
+    }
+
+    fn names(set: &LabelSet) -> Vec<&str> {
+        set.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn equal_label_sets_are_shared_and_different_ones_are_exact() {
+        let a = dict(&["Person", "Post", "Comment"]);
+        let first = labels_from_ids(&[0], &a, "scope");
+        let second = labels_from_ids(&[0], &a, "scope");
+        assert_eq!(names(&first), ["Person"]);
+        assert!(
+            LabelSet::ptr_eq(&first, &second),
+            "the same names share one set"
+        );
+        // Same ids, another dictionary: the names decide, never the ids.
+        let b = dict(&["Forum", "Person"]);
+        assert_eq!(names(&labels_from_ids(&[0], &b, "scope")), ["Forum"]);
+        // A subset, a superset, duplicates and order.
+        assert_eq!(names(&labels_from_ids(&[0, 1], &a, "")), ["Person", "Post"]);
+        assert_eq!(names(&labels_from_ids(&[1], &a, "")), ["Post"]);
+        assert_eq!(
+            names(&labels_from_ids(&[1, 0, 1], &a, "")),
+            ["Person", "Post"]
+        );
+        assert_eq!(names(&labels_from_ids(&[0, 1], &a, "")), ["Person", "Post"]);
+        // No ids: the scope, or nothing; unknown ids count as none.
+        assert_eq!(names(&labels_from_ids(&[], &a, "Tag")), ["Tag"]);
+        assert_eq!(names(&labels_from_ids(&[], &a, "Place")), ["Place"]);
+        assert!(labels_from_ids(&[], &a, "").is_empty());
+        assert_eq!(names(&labels_from_ids(&[9], &a, "Tag")), ["Tag"]);
+        assert_eq!(names(&labels_from_ids(&[2], &a, "Tag")), ["Comment"]);
+        // Past the sharing bound every set is its own, and still exact.
+        let wide: Vec<String> = (0..12).map(|i| format!("L{i}")).collect();
+        let wide_refs: Vec<&str> = wide.iter().map(String::as_str).collect();
+        let w = dict(&wide_refs);
+        let ids: Vec<u32> = (0..12).collect();
+        let x = labels_from_ids(&ids, &w, "");
+        let y = labels_from_ids(&ids, &w, "");
+        assert_eq!(x.len(), 12);
+        assert_eq!(x, y);
+        assert!(!LabelSet::ptr_eq(&x, &y));
+    }
 }
 
 /// Decode a node SST row's label set from the `__labels` column, resolving
@@ -15224,7 +17051,7 @@ fn decode_node_labels(
     row: usize,
     dict: &LabelDictionary,
     scope_fallback: &str,
-) -> BTreeSet<String> {
+) -> LabelSet {
     let Some(list) = batch
         .column_by_name(COL_LABELS)
         .and_then(|c| c.as_any().downcast_ref::<ListArray>())
@@ -15235,14 +17062,14 @@ fn decode_node_labels(
         return labels_from_ids(&[], dict, scope_fallback);
     }
     let values = list.value(row);
-    let ids: Vec<u32> = match values.as_any().downcast_ref::<UInt32Array>() {
-        Some(a) => (0..a.len())
-            .filter(|&i| !a.is_null(i))
-            .map(|i| a.value(i))
-            .collect(),
-        None => Vec::new(),
-    };
-    labels_from_ids(&ids, dict, scope_fallback)
+    match values.as_any().downcast_ref::<UInt32Array>() {
+        Some(a) if a.null_count() == 0 => labels_from_ids(a.values(), dict, scope_fallback),
+        Some(a) => {
+            let ids: Vec<u32> = a.iter().flatten().collect();
+            labels_from_ids(&ids, dict, scope_fallback)
+        }
+        None => labels_from_ids(&[], dict, scope_fallback),
+    }
 }
 
 /// Decode the properties of node SST row `row`: the declared columns plus the
@@ -15331,6 +17158,100 @@ fn row_carries_label(
 /// 3VL evaluation of a conjunctive predicate list against a single
 /// `NodeView`. `true` ⇔ every predicate evaluates to `true`. Missing
 /// properties evaluate as NULL; ordered predicates against NULL drop.
+/// Scan predicates as a [`ProjectedNodeFilter`] (3.7): a projected read
+/// evaluates them on the decoded property pages or key columns and builds no
+/// view for a node that fails them. Every scan still tests the predicates on
+/// the views it keeps ([`node_view_matches_predicates`]), so this only skips
+/// work for nodes that test would drop.
+struct ScanPredicateFilter<'p> {
+    properties: Vec<String>,
+    /// (slot in `properties`, predicate)
+    predicates: Vec<(usize, &'p ScanPredicate)>,
+}
+
+impl<'p> ScanPredicateFilter<'p> {
+    /// `None` without predicates or when predicate-first scans are off.
+    fn new(predicates: &'p [ScanPredicate]) -> Option<Self> {
+        if predicates.is_empty() || !scan_predicate_first_enabled() {
+            return None;
+        }
+        let mut properties: Vec<String> = Vec::new();
+        let mut slotted = Vec::with_capacity(predicates.len());
+        for predicate in predicates {
+            let slot = match properties.iter().position(|p| p == predicate.column()) {
+                Some(slot) => slot,
+                None => {
+                    properties.push(predicate.column().to_string());
+                    properties.len() - 1
+                }
+            };
+            slotted.push((slot, predicate));
+        }
+        Some(Self {
+            properties,
+            predicates: slotted,
+        })
+    }
+
+    fn property_set(&self) -> BTreeSet<String> {
+        self.properties.iter().cloned().collect()
+    }
+}
+
+impl ProjectedNodeFilter for ScanPredicateFilter<'_> {
+    fn properties(&self) -> &[String] {
+        &self.properties
+    }
+
+    fn accepts(&self, values: &[Option<Value>]) -> bool {
+        self.predicates
+            .iter()
+            .all(|(slot, predicate)| eval_against_value(predicate, values[*slot].as_ref()))
+    }
+
+    fn range_may_pass(&self, slot: usize, min: &Value, max: &Value) -> bool {
+        self.predicates
+            .iter()
+            .filter(|(at, _)| *at == slot)
+            .all(|(_, predicate)| scan_predicate_range_may_pass(predicate, min, max))
+    }
+}
+
+/// Whether some value `v` with `min <= v <= max` (non-null, not NaN, of the
+/// bounds' kind) may satisfy `predicate`. `false` only when the comparisons
+/// with the bounds prove that none can: a bound the predicate cannot compare
+/// with (another kind) means it compares with no value of that kind either,
+/// so [`eval_against_value`] refuses every such value too.
+fn scan_predicate_range_may_pass(predicate: &ScanPredicate, min: &Value, max: &Value) -> bool {
+    use ScanPredicate as P;
+    let holds = |predicate: P, value: &Value| eval_against_value(&predicate, Some(value));
+    let column = || predicate.column().to_string();
+    let may_equal = |target: &crate::sst::stats::StatScalar| {
+        holds(
+            P::GtEq {
+                column: column(),
+                value: target.clone(),
+            },
+            max,
+        ) && holds(
+            P::LtEq {
+                column: column(),
+                value: target.clone(),
+            },
+            min,
+        )
+    };
+    match predicate {
+        P::Eq { value, .. } => may_equal(value),
+        P::In { values, .. } => values.iter().any(may_equal),
+        // Every value of a block's range is non-null.
+        P::IsNull { .. } => false,
+        P::IsNotNull { .. } => true,
+        P::Lt { .. } | P::LtEq { .. } => holds(predicate.clone(), min),
+        P::Gt { .. } | P::GtEq { .. } => holds(predicate.clone(), max),
+    }
+}
+
 fn node_view_matches_predicates(view: &NodeView, predicates: &[ScanPredicate]) -> bool {
     for p in predicates {
         let val = view.properties.get(p.column());
@@ -15418,7 +17339,7 @@ fn find_node_row_in_batches(
                 Some(NodeView {
                     id: target,
                     labels: decode_node_labels(batch, row, dict, scope_fallback),
-                    properties,
+                    properties: properties.into(),
                     lsn,
                     schema_version,
                 }),
@@ -15494,7 +17415,7 @@ fn batch_harvest_node_rows(
                 Some(NodeView {
                     id,
                     labels: decode_node_labels(batch, row, dict, scope_fallback),
-                    properties,
+                    properties: properties.into(),
                     lsn,
                     schema_version,
                 })
@@ -16369,7 +18290,7 @@ impl SnapshotCell {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use namidb_core::{EdgeTypeDef, LabelDef, NamespaceId, PropertyDef, SchemaBuilder};
@@ -19177,6 +21098,399 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batched_edge_reads_match_per_key_reads_across_ssts_and_memtable() {
+        let store = make_store();
+        let paths = make_paths("edge-batch-reads");
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+        let fence = WriterFence::new(base.manifest.epoch);
+        let schema = SchemaBuilder::new()
+            .label(person_label())
+            .unwrap()
+            .edge_type(knows_edge_with_declared())
+            .unwrap()
+            .build();
+        let upsert = |since: i64, note: Option<&str>| {
+            let mut props: BTreeMap<String, Value> = BTreeMap::new();
+            props.insert("since".into(), Value::I64(since));
+            if let Some(note) = note {
+                props.insert("note".into(), Value::Str(note.into()));
+            }
+            MemOp::Upsert(
+                EdgeWriteRecord {
+                    properties: props,
+                    schema_version: 1,
+                }
+                .encode()
+                .unwrap(),
+            )
+        };
+        let node = |i: u64| {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&i.to_be_bytes());
+            bytes[15] = 1;
+            NodeId::from_uuid(Uuid::from_bytes(bytes))
+        };
+        let edge = |src: u64, dst: u64| MemKey::Edge {
+            edge_type: "KNOWS".into(),
+            src: node(src),
+            dst: node(dst),
+        };
+        // First SST: 300 sources, a few partners each.
+        let mut lsn = 10u64;
+        let mut mt = Memtable::new();
+        for src in 1..=300u64 {
+            for k in 0..(src % 5) {
+                let dst = 1 + (src * 7 + k * 13) % 320;
+                lsn += 1;
+                mt.apply(
+                    edge(src, dst),
+                    lsn,
+                    upsert(lsn as i64, (k == 1).then_some("a")),
+                );
+            }
+        }
+        let after = flush(&ms, &fence, &base, &mt.freeze(), schema.clone())
+            .await
+            .unwrap();
+        // Second SST: updates (higher LSN), deletions and new edges.
+        let mut mt = Memtable::new();
+        for src in (1..=300u64).step_by(3) {
+            let dst = 1 + (src * 7) % 320;
+            lsn += 1;
+            let op = if src % 2 == 0 {
+                MemOp::Tombstone
+            } else {
+                upsert(-(lsn as i64), Some("b"))
+            };
+            mt.apply(edge(src, dst), lsn, op);
+            lsn += 1;
+            mt.apply(edge(src, 400 + src), lsn, upsert(lsn as i64, None));
+        }
+        let after = flush(&ms, &fence, &after.committed, &mt.freeze(), schema.clone())
+            .await
+            .unwrap();
+        // Unflushed memtable on top: one more update and one deletion.
+        let mut live = Memtable::new();
+        lsn += 1;
+        // Source 5's first partner (k = 0 above).
+        live.apply(edge(5, 1 + 5 * 7), lsn, upsert(7, Some("m")));
+        lsn += 1;
+        live.apply(edge(4, 400 + 4), lsn, MemOp::Tombstone);
+        let view = live.snapshot_view();
+        let snap = Snapshot::new(after.committed, &view, store, paths);
+
+        let mut keys: Vec<NodeId> = (0..=330u64).rev().map(node).collect();
+        keys.extend((1..40u64).map(node));
+        keys.push(node(405));
+        for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
+            let full = snap
+                .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let topology = snap
+                .batch_edge_lookup_topology("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let partners = snap
+                .batch_sorted_partners_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let mut with_properties = 0;
+            for (i, key) in keys.iter().enumerate() {
+                let one = snap
+                    .edge_lookup_via_sst("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(full[i].edges, one.edges, "{direction:?} key {i}");
+                with_properties += one
+                    .edges
+                    .iter()
+                    .filter(|e| e.properties.contains_key("note"))
+                    .count();
+                let one = snap
+                    .edge_lookup_topology("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(topology[i].edges, one.edges, "{direction:?} key {i}");
+                let one = snap
+                    .sorted_partners_via_sst("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(partners[i], one, "{direction:?} key {i}");
+            }
+            assert!(with_properties > 0, "the batch must hydrate properties");
+        }
+
+        // 3.7: the decoded-page cache answers exactly what the string path
+        // answers, batched and per key, and serves repeated reads.
+        let (hits_before, _) = crate::edge_property_pages::edge_property_page_cache_counters();
+        for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
+            let cached = snap
+                .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            crate::edge_property_pages::set_edge_property_page_cache_for_tests(Some(false));
+            let strings = snap
+                .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                .await
+                .unwrap();
+            let mut one_strings = Vec::new();
+            for key in &keys {
+                one_strings.push(
+                    snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                        .await
+                        .unwrap(),
+                );
+            }
+            crate::edge_property_pages::set_edge_property_page_cache_for_tests(None);
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(cached[i].edges, strings[i].edges, "{direction:?} key {i}");
+                let one = snap
+                    .edge_lookup_via_sst("KNOWS", *key, direction)
+                    .await
+                    .unwrap();
+                assert_eq!(one.edges, one_strings[i].edges, "{direction:?} key {i}");
+            }
+        }
+        let (hits_after, _) = crate::edge_property_pages::edge_property_page_cache_counters();
+        assert!(
+            hits_after > hits_before,
+            "repeated reads must hit decoded pages"
+        );
+    }
+
+    /// 3.7: a random relationship property value; `kind` picks one family
+    /// so a stream can be kept to one kind per SST (typed columns) or mixed.
+    fn random_edge_value(rng: &mut rand_chacha::ChaCha8Rng, kind: u32) -> Value {
+        use rand::Rng;
+        match kind {
+            0 => Value::Null,
+            1 => Value::Bool(rng.gen()),
+            2 => Value::I64(match rng.gen_range(0..4) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                _ => rng.gen_range(-1_000_000..1_000_000),
+            }),
+            3 => Value::F64(match rng.gen_range(0..8) {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                3 => -0.0,
+                4 => 1e300,
+                _ => rng.gen_range(-1e6..1e6),
+            }),
+            4 => Value::Str(match rng.gen_range(0..5) {
+                0 => String::new(),
+                1 => "ñandú — 東京".repeat(rng.gen_range(1..4)),
+                2 => "x".repeat(rng.gen_range(70..5_000)),
+                _ => format!("s{}", rng.gen_range(0..1_000)),
+            }),
+            5 => Value::Date(rng.gen_range(-100_000..100_000)),
+            6 => Value::DateTime(rng.gen_range(-1_000_000_000_000..4_000_000_000_000_000)),
+            7 => Value::List(vec![Value::I64(rng.gen()), Value::Str("l".into())]),
+            8 => {
+                let mut map = BTreeMap::new();
+                map.insert("k".to_string(), Value::I64(rng.gen_range(0..9)));
+                Value::Map(map)
+            }
+            _ => Value::Bytes(vec![rng.gen(), 7, 0]),
+        }
+    }
+
+    fn edge_lists_debug(lists: &[EdgeListView]) -> Vec<String> {
+        lists
+            .iter()
+            .map(|list| format!("{:?}", list.edges))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn typed_edge_property_pages_answer_what_the_string_path_answers() {
+        // 3.7: typed decoded pages (columns per declared stream, overflow
+        // maps split by name) give exactly the maps the string path parses:
+        // every kind, explicit nulls against absent values, mixed kinds in
+        // one stream, long strings, NaN and ±Infinity, wide overflow pages,
+        // several pages per SST, overlapping SSTs and an unflushed memtable.
+        // A tiny budget makes the cache evict constantly; no read may see a
+        // stale or wrong row.
+        use crate::edge_property_pages as epp;
+        use rand::{Rng, SeedableRng};
+        for seed in 0..4u64 {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+            let store = make_store();
+            let paths = make_paths(&format!("edge-typed-pages-{seed}"));
+            let ms = ManifestStore::new(store.clone(), paths.clone());
+            let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+            let fence = WriterFence::new(base.manifest.epoch);
+            let schema = SchemaBuilder::new()
+                .label(person_label())
+                .unwrap()
+                .edge_type(knows_edge_with_declared())
+                .unwrap()
+                .build();
+            let node = |i: u64| {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&i.to_be_bytes());
+                bytes[15] = 2;
+                NodeId::from_uuid(Uuid::from_bytes(bytes))
+            };
+            let edge = |src: u64, dst: u64| MemKey::Edge {
+                edge_type: "KNOWS".into(),
+                src: node(src),
+                dst: node(dst),
+            };
+            let mut lsn = 10u64;
+            let mut committed = base;
+            for sst in 0..3u32 {
+                // Per SST, each property is one kind (a typed column) or mixed.
+                let kinds: Vec<Option<u32>> = (0..6)
+                    .map(|_| (rng.gen_range(0..3) > 0).then(|| rng.gen_range(1..10)))
+                    .collect();
+                let wide = sst == 2 && seed % 2 == 0;
+                let mut mt = Memtable::new();
+                for _ in 0..(1_500 + sst * 700) {
+                    let src = rng.gen_range(1..400u64);
+                    let dst = rng.gen_range(1..400u64);
+                    lsn += 1;
+                    if rng.gen_range(0..20) == 0 {
+                        mt.apply(edge(src, dst), lsn, MemOp::Tombstone);
+                        continue;
+                    }
+                    let mut props: BTreeMap<String, Value> = BTreeMap::new();
+                    for (p, name) in ["since", "weight", "a", "b", "c", "d"].iter().enumerate() {
+                        match rng.gen_range(0..5) {
+                            0 => {}
+                            1 => {
+                                props.insert((*name).into(), Value::Null);
+                            }
+                            _ => {
+                                let kind = kinds[p].unwrap_or_else(|| rng.gen_range(1..10));
+                                props.insert((*name).into(), random_edge_value(&mut rng, kind));
+                            }
+                        }
+                    }
+                    if wide {
+                        // More names than one page splits into.
+                        props.insert(format!("w{}", rng.gen_range(0..200)), Value::I64(1));
+                    } else if rng.gen_range(0..50) == 0 {
+                        props.insert(format!("r{}", rng.gen_range(0..5)), Value::Bool(true));
+                    }
+                    mt.apply(
+                        edge(src, dst),
+                        lsn,
+                        MemOp::Upsert(
+                            EdgeWriteRecord {
+                                properties: props,
+                                schema_version: 1,
+                            }
+                            .encode()
+                            .unwrap(),
+                        ),
+                    );
+                }
+                committed = flush(&ms, &fence, &committed, &mt.freeze(), schema.clone())
+                    .await
+                    .unwrap()
+                    .committed;
+            }
+            let mut live = Memtable::new();
+            for src in 1..30u64 {
+                lsn += 1;
+                let mut props = BTreeMap::new();
+                props.insert("since".to_string(), Value::I64(-1));
+                live.apply(
+                    edge(src, src + 1),
+                    lsn,
+                    MemOp::Upsert(
+                        EdgeWriteRecord {
+                            properties: props,
+                            schema_version: 1,
+                        }
+                        .encode()
+                        .unwrap(),
+                    ),
+                );
+            }
+            let view = live.snapshot_view();
+            let snap = Snapshot::new(committed, &view, store.clone(), paths.clone());
+            let keys: Vec<NodeId> = (0..402u64).map(node).collect();
+            for direction in [EdgeDirection::Forward, EdgeDirection::Inverse] {
+                epp::set_edge_property_page_cache_for_tests(Some(false));
+                let strings = snap
+                    .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                    .await
+                    .unwrap();
+                let mut one_strings = Vec::new();
+                for key in keys.iter().step_by(7) {
+                    one_strings.push(
+                        snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                // Point lookups of every pair the scan saw, and some absent.
+                let pairs: Vec<(NodeId, NodeId)> = strings
+                    .iter()
+                    .flat_map(|list| list.edges.iter().map(|e| (e.src, e.dst)))
+                    .chain((1..40u64).map(|i| (node(i), node(i * 3))))
+                    .collect();
+                let point_strings = snap
+                    .batch_lookup_edges_via_sst("KNOWS", &pairs)
+                    .await
+                    .unwrap();
+                epp::set_edge_property_page_cache_for_tests(None);
+                let expected_points = format!("{point_strings:?}");
+                let expected = edge_lists_debug(&strings);
+                let expected_one = edge_lists_debug(&one_strings);
+                assert!(
+                    strings
+                        .iter()
+                        .any(|list| list.edges.iter().any(|e| e.properties.len() > 2)),
+                    "the store must hold properties"
+                );
+                for (typed, budget) in [
+                    (true, None),
+                    (false, None),
+                    (true, Some(24 * 1024)),
+                    (false, Some(24 * 1024)),
+                ] {
+                    epp::set_edge_property_typed_pages_for_tests(Some(typed));
+                    epp::set_edge_property_page_budget_for_tests(budget);
+                    for round in 0..2 {
+                        let got = snap
+                            .batch_edge_lookup_via_sst("KNOWS", &keys, direction)
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            edge_lists_debug(&got),
+                            expected,
+                            "seed {seed} {direction:?} typed {typed} budget {budget:?} round \
+                             {round}"
+                        );
+                        let mut one = Vec::new();
+                        for key in keys.iter().step_by(7) {
+                            one.push(
+                                snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                                    .await
+                                    .unwrap(),
+                            );
+                        }
+                        assert_eq!(edge_lists_debug(&one), expected_one);
+                        let points = snap
+                            .batch_lookup_edges_via_sst("KNOWS", &pairs)
+                            .await
+                            .unwrap();
+                        assert_eq!(format!("{points:?}"), expected_points);
+                    }
+                    epp::set_edge_property_typed_pages_for_tests(None);
+                    epp::set_edge_property_page_budget_for_tests(None);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn declared_edge_properties_round_trip_through_named_streams() {
         // RFC-002 §3.2.7: when the schema declares edge-type properties,
         // the flush writes one Arrow IPC stream per declared name (with
@@ -19889,7 +22203,7 @@ mod tests {
     /// Serialises the tests that force small node-SST row groups through
     /// `NAMIDB_NODE_SST_ROW_GROUP_ROWS`, restoring the previous value so
     /// parallel tests never observe a partial state.
-    static ROW_GROUP_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static ROW_GROUP_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // Intentional: the guard serialises env mutation across the whole
     // flush; each test drives its own single-threaded runtime.
@@ -20425,6 +22739,9 @@ mod tests {
 
     #[tokio::test]
     async fn batched_label_membership_is_exact_ordered_and_fails_closed() {
+        // The paged sidecar probe itself: arrays held in memory
+        // (`crate::label_members`) would answer without it.
+        crate::label_members::set_label_members_for_tests(Some(false));
         let store = make_store();
         let paths = make_paths("batched-label-membership");
         let (_ms, _fence, _schema, committed) =
@@ -20977,7 +23294,7 @@ mod tests {
                         let mut whole = BTreeMap::from([("name".to_string(), name.clone())]);
                         whole.extend(emb.clone().map(|emb| ("emb".to_string(), emb)));
                         assert_eq!(
-                            (full[i].id, &full[i].properties),
+                            (full[i].id, &*full[i].properties),
                             (*id, &whole),
                             "ranged={ranged}"
                         );
@@ -20987,11 +23304,11 @@ mod tests {
                             "ranged={ranged}"
                         );
                         assert_eq!(
-                            names[i].properties,
+                            *names[i].properties,
                             BTreeMap::from([("name".to_string(), name)])
                         );
                         let point = snap.lookup_node("Device", *id).await.unwrap().unwrap();
-                        assert_eq!(point.properties, whole, "ranged={ranged}");
+                        assert_eq!(*point.properties, whole, "ranged={ranged}");
                     }
                     // A batched lookup resolves through the exact records.
                     let ids: Vec<NodeId> = expected.iter().map(|(id, _, _)| *id).collect();
@@ -21179,7 +23496,7 @@ mod tests {
                     assert_eq!(whole.labels, narrow.labels);
                     assert_eq!(whole.lsn, narrow.lsn);
                     assert_eq!(
-                        narrow.properties,
+                        *narrow.properties,
                         BTreeMap::from([("name".to_string(), whole.properties["name"].clone())])
                     );
                 }

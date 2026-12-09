@@ -437,8 +437,9 @@ async fn the_advisory_resolves_the_current_manifest_in_two_round_trips() {
     assert_eq!(fast.pointer, truth.pointer);
     let (lists, heads, gets) = summarize(&log);
     assert_eq!(lists, 0, "no LIST on the advisory route: {log:?}");
-    // current.json, then p<v> and the body; one HEAD of p<v+1>.
-    assert_eq!((heads, gets), (1, 3), "{log:?}");
+    // current.json, then p<v> and the body, a GET of p<v+1> (absent) and a
+    // HEAD of p<v+2> (3.7 lookahead), all in the second round trip.
+    assert_eq!((heads, gets), (1, 4), "{log:?}");
     assert_eq!(
         log[0],
         Op::Get(ns.current_pointer().as_ref().to_string()),
@@ -479,10 +480,64 @@ async fn an_advisory_one_behind_costs_one_more_head() {
     let log = counting.take_log();
     assert_eq!(report.route, PointerResolveRoute::AdvisoryForward);
     assert_eq!(fast.manifest, truth.manifest);
-    let (lists, heads, _) = summarize(&log);
+    let (lists, heads, gets) = summarize(&log);
     assert_eq!(lists, 0, "{log:?}");
-    // HEAD p<v+1> (exists), HEAD p<v+2> (the gap).
-    assert_eq!(heads, 2, "{log:?}");
+    // Round 2 reads p<v+1> (it exists) and probes p<v+2> (the gap) beside
+    // p<v> and its body; round 3 reads the body of v+1. No forward walk.
+    assert_eq!(heads, 1, "{log:?}");
+    assert_eq!(gets, 5, "{log:?}");
+    assert_eq!(
+        log.iter()
+            .filter(|op| **op
+                == Op::Get(
+                    ns.pointer_version(truth.manifest.version)
+                        .as_ref()
+                        .to_string()
+                ))
+            .count(),
+        1,
+        "the head pointer is read once: {log:?}"
+    );
+}
+
+/// 3.7: an advisory many versions behind (an idle namespace claimed on
+/// every wake whose advisory was never sent) is walked sixteen pointers per
+/// round trip, to the version the one-at-a-time walk finds.
+#[tokio::test]
+async fn an_advisory_far_behind_is_walked_in_batches() {
+    let _env = env_lock().await;
+    for lag in [2u64, 3, 17, 18, 21, 40] {
+        let counting = CountingStore::new();
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let ns = paths(&format!("fast-resolve-lag-{lag}"));
+        seed(&store, &ns, 0, lag as usize + 1).await;
+        let manifests = ManifestStore::new(store.clone(), ns.clone());
+        let truth = manifests.load_current().await.unwrap();
+        // An advisory naming `current - lag`, as its own commit wrote it.
+        let stale_version = truth.pointer.version - lag;
+        let stale = store
+            .get(&ns.pointer_version(stale_version))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        store
+            .put(&ns.current_pointer(), PutPayload::from(stale))
+            .await
+            .unwrap();
+        counting.take_log();
+        let (fast, report) = manifests.load_current_fast_reported().await.unwrap();
+        let log = counting.take_log();
+        assert_eq!(report.route, PointerResolveRoute::AdvisoryForward);
+        assert_eq!(fast.manifest, truth.manifest, "lag {lag}");
+        assert_eq!(fast.pointer, truth.pointer, "lag {lag}");
+        let (lists, heads, _) = summarize(&log);
+        assert_eq!(lists, 0, "{log:?}");
+        // HEAD p<v+2>, then batches of 16 from there up to the gap.
+        let batches = (lag - 2) / 16 + 1;
+        assert_eq!(heads as u64, 1 + 16 * batches, "lag {lag}: {log:?}");
+    }
 }
 
 #[tokio::test]

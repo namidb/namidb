@@ -52,6 +52,9 @@ use tracing::{debug, instrument, trace};
 use crate::error::{Error, Result};
 use crate::paths::NamespacePaths;
 
+mod tail;
+pub use tail::{offset_listing_is_native, tail_seek_mode, TailSeek, TailSeekMode};
+
 const MAGIC_HEADER: &[u8; 4] = b"TGWL";
 const MAGIC_FOOTER: &[u8; 4] = b"TGEL";
 /// Version stamped into every segment this build writes (see module docs).

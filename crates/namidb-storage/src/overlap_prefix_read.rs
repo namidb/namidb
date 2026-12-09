@@ -264,13 +264,14 @@ impl Snapshot<'_> {
                                         && (predicates.is_empty() || {
                                             let view = NodeView {
                                                 id,
-                                                labels: BTreeSet::new(),
+                                                labels: Default::default(),
                                                 properties: decode_node_row_properties(
                                                     &batch,
                                                     row,
                                                     &cursor.label_def,
                                                     Some(&predicate_set),
-                                                )?,
+                                                )?
+                                                .into(),
                                                 lsn: 0,
                                                 schema_version: 0,
                                             };
@@ -339,7 +340,7 @@ impl Snapshot<'_> {
                         view: NodeView {
                             id,
                             labels: decode_node_labels(batch, row.row, dict, &desc.scope),
-                            properties: BTreeMap::new(),
+                            properties: BTreeMap::new().into(),
                             lsn: row.lsn,
                             schema_version,
                         },
@@ -370,7 +371,7 @@ impl Snapshot<'_> {
         }
         if let Some(requested) = projection {
             for view in &mut out {
-                view.properties
+                Arc::make_mut(&mut view.properties)
                     .retain(|property, _| requested.iter().any(|r| r == property));
             }
         }
@@ -502,7 +503,7 @@ impl Snapshot<'_> {
                 continue;
             }
             if let Some(requested) = projection {
-                view.properties
+                Arc::make_mut(&mut view.properties)
                     .retain(|property, _| requested.iter().any(|r| r == property));
             }
             out.push(view);

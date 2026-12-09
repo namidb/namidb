@@ -351,6 +351,9 @@ const DELAY_MS: u64 = 10;
 /// Run `query` on a cold reader with the 3.6 traversal paths `on` or off;
 /// return the rows (sorted unless `ordered`) and the work it took.
 async fn run(f: &Fixture, query: &str, on: bool, ordered: bool) -> (Vec<String>, Work) {
+    // The counts are those of the whole-read routes; the projected endpoint
+    // reads (3.7, a structural index built per SST) are switched off.
+    namidb_storage::read::set_projected_node_reads_for_tests(Some(false));
     set_switches_for_tests(Some(if on {
         traversal_work::ALL_ON
     } else {

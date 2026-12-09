@@ -88,6 +88,9 @@ async fn cypher(base: &str, query: &str) -> (u16, String) {
 async fn concurrent_scans_serialize_through_the_gate_without_starvation() {
     // Before the gate's lazy init (first read query).
     std::env::set_var("NAMIDB_MAX_CONCURRENT_SCANS", "1");
+    // Meter every scan, whatever the label's size (the default lets a scan
+    // of a label the catalog counts below 100k nodes pass free).
+    std::env::set_var("NAMIDB_SCAN_GATE_MIN_ROWS", "0");
     let base = boot().await;
 
     for chunk in 0..4 {

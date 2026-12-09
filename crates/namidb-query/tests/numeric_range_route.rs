@@ -31,6 +31,11 @@ use object_store::ObjectStore;
 
 use namidb_query::{execute, lower, optimize, parse, Params, Row, RuntimeValue, StatsCatalog};
 
+/// Both tests hold this for their whole body: they read the process-wide
+/// route counters before and after their own queries, and one asserts the
+/// counter did not move, which the other test's indexed queries would break.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const ROWS: i64 = 3_000;
 
 fn thing(idx: i64, tag: &str) -> NodeWriteRecord {
@@ -156,11 +161,18 @@ fn shapes() -> Vec<(&'static str, &'static str)> {
             "t.IDX > 2990 AND t.tag IS NOT NULL",
         ),
         ("ORed with another property", "t.IDX > 2995 OR t.tag = 'r1'"),
+        // Chained comparisons (openCypher): `a < x < b` is `a < x AND x < b`
+        // and takes the same index route as the written-out band.
+        ("a chained band", "10 < t.IDX < 25"),
+        ("a chained inclusive band", "20 <= t.IDX <= 20"),
+        ("a chained band, descending", "25 > t.IDX >= 10.5"),
+        ("a chained tail", "2990 < t.IDX <= 1000000"),
     ]
 }
 
 #[tokio::test]
 async fn numeric_ranges_agree_with_the_scan_and_use_the_index() {
+    let _serial = SERIAL.lock().await;
     let writer = corpus("range-route").await;
 
     let mut served = 0_usize;
@@ -184,9 +196,16 @@ async fn numeric_ranges_agree_with_the_scan_and_use_the_index() {
             "\n{name}: the indexed range disagreed with its unindexed twin.\n  \
              {indexed}\n    -> {got:?}\n  {unindexed}\n    -> {expected:?}\n"
         );
-        if after.property_native > before.property_native {
+        let took_index = after.property_native > before.property_native;
+        if took_index {
             served += 1;
         }
+        // A chained band is the written-out conjunction, and each of these
+        // is narrow: it must take the index like its spelled-out twin.
+        assert!(
+            !name.starts_with("a chained") || took_index,
+            "{name}: the chained range `{indexed}` did not take the index route"
+        );
     }
 
     // Agreement is trivial if every shape declined. Most of these are narrow
@@ -202,6 +221,7 @@ async fn numeric_ranges_agree_with_the_scan_and_use_the_index() {
 /// than read every posting AND hydrate every row.
 #[tokio::test]
 async fn a_range_matching_most_of_the_label_stays_on_the_scan() {
+    let _serial = SERIAL.lock().await;
     let writer = corpus("range-wide").await;
 
     let before = route_telemetry::snapshot();

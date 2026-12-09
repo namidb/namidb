@@ -211,7 +211,7 @@ impl Collector<'_> {
         let id = view.id;
         let row = Row::new().with(
             self.alias,
-            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
         );
         if let Some(predicate) = self.filter {
             if evaluate(predicate, &row, self.params)?.as_bool() != Some(true) {
@@ -241,7 +241,7 @@ impl Collector<'_> {
         let node = if self.keep_node {
             let mut row = row;
             match row.bindings.remove(self.alias) {
-                Some(RuntimeValue::Node(node)) => Some(*node),
+                Some(RuntimeValue::Node(node)) => Some(Arc::unwrap_or_clone(node)),
                 _ => None,
             }
         } else {
@@ -378,7 +378,7 @@ pub(crate) async fn try_late_hydrated_topn(
                 node.properties
                     .retain(|key, _| cols.iter().any(|col| col == key));
             }
-            rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
+            rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Arc::new(node))));
         }
     } else {
         let ids: Vec<NodeId> = window.iter().map(|item| item.id).collect();
@@ -394,7 +394,7 @@ pub(crate) async fn try_late_hydrated_topn(
                 node.properties
                     .retain(|key, _| cols.iter().any(|col| col == key));
             }
-            rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
+            rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Arc::new(node))));
         }
     }
     record_row(RowRoute::LateTopN);

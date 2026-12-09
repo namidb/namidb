@@ -6,7 +6,8 @@
 //!   every hop with one point lookup. The walk only probed the query's guards
 //!   every few thousand edges, so when each lookup cost milliseconds it ran
 //!   minutes past its deadline, and kept running after the client had gone.
-//!   The point lookup now probes the guards itself.
+//!   The point lookup now probes the guards itself. (`allShortestPaths` no
+//!   longer reads a node per hop: it reads the nodes of the returned paths.)
 //! - A deadline that fires inside a storage read is the query timeout, like
 //!   one an executor probe sees.
 //! - A flat vector scan times out on time (its row-group probe is unit
@@ -236,7 +237,7 @@ fn far() -> i64 {
 }
 
 /// A path-binding var-length count into a bound endpoint, its CALL-subquery
-/// form, a bounded path listing, and an allShortestPaths with a path.
+/// form and a bounded path listing.
 fn queries() -> Vec<String> {
     let t = far();
     vec![
@@ -253,11 +254,40 @@ fn queries() -> Vec<String> {
             "MATCH (a:Doc {{k: 0}}), (b:Doc {{k: {t}}}) \
              MATCH q = (a)-[:LINKS*1..10]-(b) RETURN length(q) AS l LIMIT 100000"
         ),
-        format!(
-            "MATCH (a:Doc {{k: 0}}), (b:Doc {{k: {t}}}) \
-             MATCH p = allShortestPaths((a)-[:LINKS*..10]-(b)) RETURN count(*) AS n"
-        ),
     ]
+}
+
+/// `allShortestPaths` binding its path used to read the node reached at
+/// every hop of every walk, and so ran into the deadline like the walks
+/// above. It now keeps node ids during the search and reads the nodes of the
+/// paths it returns, once each: on the slow store it answers all 625
+/// shortest paths with a few dozen node reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_shortest_paths_read_only_the_nodes_of_their_paths() {
+    let g = graph("all-shortest-reads").await;
+    let snap = g.writer.snapshot().with_ranged_reads(true);
+    g.slow_down(READ_LATENCY);
+    let t = far();
+    let query = format!(
+        "MATCH (a:Doc {{k: 0}}), (b:Doc {{k: {t}}}) \
+         MATCH p = allShortestPaths((a)-[:LINKS*..10]-(b)) \
+         RETURN count(*) AS n, min(length(p)) AS l, max(size(nodes(p))) AS s"
+    );
+    let plan = plan(&query);
+    let before = g.reads.load(Ordering::Relaxed);
+    let rows = execute_with_limits(&plan, &snap, &Params::new(), None, None)
+        .await
+        .expect(&query);
+    let reads = g.reads.load(Ordering::Relaxed) - before;
+    let row = &rows[0].bindings;
+    let n = (WIDTH as i64).pow(LAYERS as u32 - 2);
+    assert_eq!(row["n"], namidb_query::RuntimeValue::Integer(n), "{query}");
+    assert_eq!(
+        row["l"],
+        namidb_query::RuntimeValue::Integer(LAYERS as i64 - 1)
+    );
+    assert_eq!(row["s"], namidb_query::RuntimeValue::Integer(LAYERS as i64));
+    assert!(reads < 400, "{query}: {reads} store reads");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

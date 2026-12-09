@@ -14,6 +14,7 @@
 //!   `id` slot and carry the full UUID as the `element_id` string.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use namidb_query::exec::{NodeValue, RelValue};
 use namidb_query::RuntimeValue;
@@ -192,7 +193,10 @@ pub(crate) fn runtime_to_bolt_owned(v: RuntimeValue, mode: ElementIdMode) -> Val
                 fields: vec![Value::Int(seconds), Value::Int(nanos)],
             }
         }
-        RuntimeValue::Node(n) => node_to_bolt_owned(*n, mode),
+        RuntimeValue::Node(n) => match Arc::try_unwrap(n) {
+            Ok(n) => node_to_bolt_owned(n, mode),
+            Err(n) => node_to_bolt(&n, mode),
+        },
         RuntimeValue::Rel(r) => rel_to_bolt_owned(*r, mode),
         RuntimeValue::Path(items) => path_to_bolt_owned(items, mode),
         RuntimeValue::Duration(_) | RuntimeValue::Time { .. } | RuntimeValue::Point(_) => {
@@ -206,7 +210,7 @@ fn node_to_bolt(n: &NodeValue, mode: ElementIdMode) -> Value {
     let properties: BTreeMap<String, Value> = n
         .properties
         .iter()
-        .map(|(k, v)| (k.clone(), runtime_to_bolt(v, mode)))
+        .map(|(k, v)| (k.to_owned(), runtime_to_bolt(v, mode)))
         .collect();
     let node = Node {
         id: legacy_id,
@@ -227,7 +231,7 @@ fn node_to_bolt_owned(n: NodeValue, mode: ElementIdMode) -> Value {
         .collect();
     Node {
         id: legacy_id,
-        labels: n.labels.into_iter().collect(),
+        labels: n.labels.iter().cloned().collect(),
         properties,
         element_id: Some(element_id),
     }
@@ -367,7 +371,7 @@ fn path_to_bolt_owned(items: Vec<RuntimeValue>, mode: ElementIdMode) -> Value {
     for v in items {
         match v {
             RuntimeValue::Node(boxed) => {
-                let node = *boxed;
+                let node = Arc::unwrap_or_clone(boxed);
                 let node_id = node.id;
                 let idx = match node_index.get(&node_id) {
                     Some(&i) => i,
@@ -714,15 +718,18 @@ mod tests {
     fn node_carries_element_id_on_v5() {
         let u = Uuid::now_v7();
         let node = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(u),
-            labels: std::iter::once("Person".to_string()).collect(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: {
                 let mut m = BTreeMap::new();
                 m.insert("name".into(), RuntimeValue::String("Alice".into()));
-                m
+                m.into()
             },
         };
-        let rt = RuntimeValue::Node(Box::new(node));
+        let rt = RuntimeValue::Node(Arc::new(node));
         let bolt = runtime_to_bolt(&rt, ElementIdMode::Include);
         let (tag, fields) = match bolt {
             Value::Struct { tag, fields } => (tag, fields),
@@ -737,11 +744,14 @@ mod tests {
     fn node_omits_element_id_on_v4() {
         let u = Uuid::now_v7();
         let node = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(u),
-            labels: std::iter::once("Person".to_string()).collect(),
-            properties: BTreeMap::new(),
+            labels: std::iter::once("Person".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: Default::default(),
         };
-        let rt = RuntimeValue::Node(Box::new(node));
+        let rt = RuntimeValue::Node(Arc::new(node));
         let bolt = runtime_to_bolt(&rt, ElementIdMode::None);
         let fields = match bolt {
             Value::Struct { fields, .. } => fields,
@@ -904,8 +914,12 @@ mod tests {
     #[test]
     fn owned_runtime_conversion_matches_graph_and_nested_semantics() {
         let a = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(Uuid::from_u128(1)),
-            labels: ["Articulo".to_string()].into_iter().collect(),
+            labels: ["Articulo".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: [(
                 "embedding".to_string(),
                 RuntimeValue::Vector(vec![0.25, 0.5]),
@@ -914,8 +928,12 @@ mod tests {
             .collect(),
         };
         let b = NodeValue {
+            heap: Default::default(),
             id: NodeId::from_uuid(Uuid::from_u128(2)),
-            labels: ["Norma".to_string()].into_iter().collect(),
+            labels: ["Norma".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
             properties: [(
                 "title".to_string(),
                 RuntimeValue::String("owned".to_string()),
@@ -940,16 +958,16 @@ mod tests {
         };
 
         let cases = vec![
-            RuntimeValue::Node(Box::new(a.clone())),
+            RuntimeValue::Node(Arc::new(a.clone())),
             RuntimeValue::Rel(Box::new(rel.clone())),
             RuntimeValue::Path(vec![
-                RuntimeValue::Node(Box::new(a.clone())),
+                RuntimeValue::Node(Arc::new(a.clone())),
                 RuntimeValue::Rel(Box::new(rel.clone())),
-                RuntimeValue::Node(Box::new(b.clone())),
+                RuntimeValue::Node(Arc::new(b.clone())),
             ]),
             RuntimeValue::List(vec![
                 RuntimeValue::Map(
-                    [("node".to_string(), RuntimeValue::Node(Box::new(b.clone())))]
+                    [("node".to_string(), RuntimeValue::Node(Arc::new(b.clone())))]
                         .into_iter()
                         .collect(),
                 ),
@@ -958,7 +976,7 @@ mod tests {
             // Malformed executor paths retain the borrowed converter's plain
             // list fallback rather than changing wire semantics.
             RuntimeValue::Path(vec![
-                RuntimeValue::Node(Box::new(a)),
+                RuntimeValue::Node(Arc::new(a)),
                 RuntimeValue::String("not-a-rel".to_string()),
             ]),
         ];

@@ -127,6 +127,10 @@ async fn projected_bindings_return_the_same_rows() {
         "MATCH (a:A)-[:R]->(b) RETURN [ (b)-[:R]->(c) | c.small ] AS cs",
         "MATCH (a:A)-[:R]->(b) RETURN [ (b)-[:R]->(c) | c ] AS cs",
     ];
+    // The dropped-property counter sees what a binding leaves out of a
+    // whole view; the projected reads (3.7: variable-length levels too)
+    // return views that already hold only the kept properties.
+    namidb_storage::read::set_projected_node_reads_for_tests(Some(false));
     let before = graph_routes::counters();
     for q in queries {
         let old = run(&w, q, graph_routes::ALL_OFF).await;
@@ -140,6 +144,7 @@ async fn projected_bindings_return_the_same_rows() {
         after.projected_dropped_properties > before.projected_dropped_properties,
         "the text and embedding properties were left out of projected bindings"
     );
+    namidb_storage::read::set_projected_node_reads_for_tests(None);
 }
 
 #[tokio::test]

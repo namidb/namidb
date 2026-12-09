@@ -20,7 +20,7 @@
 //! call [`Memtable::apply`] only after the WAL append for that record has
 //! returned success.
 
-use imbl::OrdMap;
+use imbl::{OrdMap, OrdSet};
 use std::ops::Bound;
 
 use bytes::Bytes;
@@ -102,7 +102,96 @@ pub struct MemEntry {
 #[derive(Debug, Default, Clone)]
 pub struct Memtable {
     inner: OrdMap<MemKey, MemEntry>,
+    /// Every relationship key of `inner`, seen from its destination (see
+    /// [`InEdgeKey`]). Kept in step with `inner` by every mutation, and
+    /// shared with each published snapshot like `inner` (O(1) clone).
+    in_edges: OrdSet<InEdgeKey>,
     bytes: usize,
+}
+
+/// A memtable relationship key ordered by `(edge_type, dst, src)`: the
+/// index an inverse (per-destination) read walks. `MemKey` itself orders
+/// relationships by `(edge_type, src, dst)`, so without it every inverse
+/// read of a type scanned all of that type's buffered relationships.
+/// 3.7, in memory only: nothing written changes.
+pub type InEdgeKey = (String, NodeId, NodeId);
+
+fn in_edge_key(key: &MemKey) -> Option<InEdgeKey> {
+    match key {
+        MemKey::Node { .. } => None,
+        MemKey::Edge {
+            edge_type,
+            src,
+            dst,
+        } => Some((edge_type.clone(), *dst, *src)),
+    }
+}
+
+/// Whether `inner` holds any relationship of `edge_type` (live or deleted):
+/// one ordered probe.
+fn holds_edge_type(inner: &OrdMap<MemKey, MemEntry>, edge_type: &str) -> bool {
+    let start = MemKey::Edge {
+        edge_type: edge_type.to_string(),
+        src: NodeId::from_uuid(uuid::Uuid::nil()),
+        dst: NodeId::from_uuid(uuid::Uuid::nil()),
+    };
+    matches!(
+        inner.get_next(&start),
+        Some((MemKey::Edge { edge_type: et, .. }, _)) if et == edge_type
+    )
+}
+
+/// Whether `inner` holds a relationship of `edge_type` leaving `src`.
+fn holds_out_edge(inner: &OrdMap<MemKey, MemEntry>, edge_type: &str, src: NodeId) -> bool {
+    let start = MemKey::Edge {
+        edge_type: edge_type.to_string(),
+        src,
+        dst: NodeId::from_uuid(uuid::Uuid::nil()),
+    };
+    matches!(
+        inner.get_next(&start),
+        Some((MemKey::Edge { edge_type: et, src: s, .. }, _)) if et == edge_type && *s == src
+    )
+}
+
+/// Whether `in_edges` holds a relationship of `edge_type` entering `dst`.
+fn holds_in_edge(in_edges: &OrdSet<InEdgeKey>, edge_type: &str, dst: NodeId) -> bool {
+    let start: InEdgeKey = (
+        edge_type.to_string(),
+        dst,
+        NodeId::from_uuid(uuid::Uuid::nil()),
+    );
+    matches!(in_edges.get_next(&start), Some((et, d, _)) if et == edge_type && *d == dst)
+}
+
+/// The entries of `inner` for relationships of `edge_type` entering `dst`,
+/// in source order (the order a filtered [`Memtable::iter_edge_type`] walk
+/// yields them), found through `in_edges`.
+fn in_edges_of<'a>(
+    inner: &'a OrdMap<MemKey, MemEntry>,
+    in_edges: &'a OrdSet<InEdgeKey>,
+    edge_type: &'a str,
+    dst: NodeId,
+) -> impl Iterator<Item = (&'a MemKey, &'a MemEntry)> + 'a {
+    let start: InEdgeKey = (
+        edge_type.to_string(),
+        dst,
+        NodeId::from_uuid(uuid::Uuid::nil()),
+    );
+    let end: InEdgeKey = (
+        edge_type.to_string(),
+        dst,
+        NodeId::from_uuid(uuid::Uuid::max()),
+    );
+    in_edges
+        .range((Bound::Included(start), Bound::Included(end)))
+        .filter_map(move |(et, d, s)| {
+            inner.get_key_value(&MemKey::Edge {
+                edge_type: et.clone(),
+                src: *s,
+                dst: *d,
+            })
+        })
 }
 
 impl Memtable {
@@ -127,6 +216,11 @@ impl Memtable {
     pub fn apply(&mut self, key: MemKey, lsn: u64, op: MemOp) -> Option<MemEntry> {
         let new_bytes = key.approx_bytes() + op.approx_bytes() + 24 /* MemEntry overhead */;
         let prev = self.inner.insert(key.clone(), MemEntry { lsn, op });
+        if prev.is_none() {
+            if let Some(in_key) = in_edge_key(&key) {
+                self.in_edges.insert(in_key);
+            }
+        }
         let old_bytes = prev
             .as_ref()
             .map(|e| key.approx_bytes() + e.op.approx_bytes() + 24)
@@ -203,6 +297,7 @@ impl Memtable {
     pub fn freeze(&mut self) -> FrozenMemtable {
         let inner = std::mem::take(&mut self.inner);
         let bytes = std::mem::take(&mut self.bytes);
+        self.in_edges = OrdSet::new();
         FrozenMemtable { inner, bytes }
     }
 
@@ -234,6 +329,7 @@ impl Memtable {
                 .is_some_and(|live| live.lsn == entry.lsn);
             if same_version {
                 if let Some(removed) = self.inner.remove(key) {
+                    self.forget_in_edge(key);
                     let bytes = key.approx_bytes() + removed.op.approx_bytes() + 24;
                     self.bytes = self.bytes.saturating_sub(bytes);
                     released += 1;
@@ -266,6 +362,7 @@ impl Memtable {
             .collect();
         for key in &doomed {
             if let Some(removed) = self.inner.remove(key) {
+                self.forget_in_edge(key);
                 let bytes = key.approx_bytes() + removed.op.approx_bytes() + 24;
                 self.bytes = self.bytes.saturating_sub(bytes);
             }
@@ -314,7 +411,43 @@ impl Memtable {
     pub fn snapshot_view(&self) -> MemtableSnapshot {
         MemtableSnapshot {
             inner: self.inner.clone(),
+            in_edges: self.in_edges.clone(),
         }
+    }
+
+    fn forget_in_edge(&mut self, key: &MemKey) {
+        if let Some(in_key) = in_edge_key(key) {
+            self.in_edges.remove(&in_key);
+        }
+        if self.inner.is_empty() {
+            self.in_edges = OrdSet::new();
+        }
+    }
+
+    /// Whether any relationship of `edge_type` is buffered (live or deleted).
+    pub fn has_edge_type(&self, edge_type: &str) -> bool {
+        holds_edge_type(&self.inner, edge_type)
+    }
+
+    /// Whether a relationship of `edge_type` leaving `src` is buffered.
+    pub fn has_out_edges(&self, edge_type: &str, src: NodeId) -> bool {
+        holds_out_edge(&self.inner, edge_type, src)
+    }
+
+    /// Whether a relationship of `edge_type` entering `dst` is buffered.
+    pub fn has_in_edges(&self, edge_type: &str, dst: NodeId) -> bool {
+        holds_in_edge(&self.in_edges, edge_type, dst)
+    }
+
+    /// The buffered relationships of `edge_type` entering `dst`, in source
+    /// order: exactly [`Self::iter_edge_type`] filtered to `dst`, without
+    /// walking the type's other relationships.
+    pub fn iter_in_edges<'a>(
+        &'a self,
+        edge_type: &'a str,
+        dst: NodeId,
+    ) -> impl Iterator<Item = (&'a MemKey, &'a MemEntry)> + 'a {
+        in_edges_of(&self.inner, &self.in_edges, edge_type, dst)
     }
 }
 
@@ -327,6 +460,7 @@ impl Memtable {
 #[derive(Debug, Default, Clone)]
 pub struct MemtableSnapshot {
     inner: OrdMap<MemKey, MemEntry>,
+    in_edges: OrdSet<InEdgeKey>,
 }
 
 impl MemtableSnapshot {
@@ -362,6 +496,27 @@ impl MemtableSnapshot {
         };
         self.inner
             .range((Bound::Included(start), Bound::Included(end)))
+    }
+
+    /// Every node row that differs between `self` and `newer`, as
+    /// `(id, entry here, entry in newer)` (`None` = absent). Subtrees the two
+    /// snapshots share are skipped, so two snapshots a few commits apart
+    /// cost about the rows those commits wrote, not the memtable's size.
+    pub(crate) fn node_changes_to<'a>(
+        &'a self,
+        newer: &'a MemtableSnapshot,
+    ) -> impl Iterator<Item = (NodeId, Option<&'a MemEntry>, Option<&'a MemEntry>)> + 'a {
+        self.inner.diff(&newer.inner).filter_map(|item| match item {
+            imbl::ordmap::DiffItem::Add(MemKey::Node { id }, new) => Some((*id, None, Some(new))),
+            imbl::ordmap::DiffItem::Remove(MemKey::Node { id }, old) => {
+                Some((*id, Some(old), None))
+            }
+            imbl::ordmap::DiffItem::Update {
+                old: (MemKey::Node { id }, old),
+                new: (_, new),
+            } => Some((*id, Some(old), Some(new))),
+            _ => None,
+        })
     }
 
     pub fn iter_edge_type<'a>(
@@ -400,6 +555,32 @@ impl MemtableSnapshot {
         };
         self.inner
             .range((Bound::Included(start), Bound::Included(end)))
+    }
+}
+
+impl MemtableSnapshot {
+    /// [`Memtable::has_edge_type`] of this view.
+    pub fn has_edge_type(&self, edge_type: &str) -> bool {
+        holds_edge_type(&self.inner, edge_type)
+    }
+
+    /// [`Memtable::has_out_edges`] of this view.
+    pub fn has_out_edges(&self, edge_type: &str, src: NodeId) -> bool {
+        holds_out_edge(&self.inner, edge_type, src)
+    }
+
+    /// [`Memtable::has_in_edges`] of this view.
+    pub fn has_in_edges(&self, edge_type: &str, dst: NodeId) -> bool {
+        holds_in_edge(&self.in_edges, edge_type, dst)
+    }
+
+    /// [`Memtable::iter_in_edges`] of this view.
+    pub fn iter_in_edges<'a>(
+        &'a self,
+        edge_type: &'a str,
+        dst: NodeId,
+    ) -> impl Iterator<Item = (&'a MemKey, &'a MemEntry)> + 'a {
+        in_edges_of(&self.inner, &self.in_edges, edge_type, dst)
     }
 }
 
@@ -455,6 +636,121 @@ mod tests {
 
     fn nid(byte: u8) -> NodeId {
         NodeId::from_uuid(uuid::Uuid::from_bytes([byte; 16]))
+    }
+
+    /// The per-destination index answers exactly what a filtered walk of
+    /// the type answers, through applies, deletions, checkpoint releases,
+    /// follower releases, freeze and restore, on the live memtable and on
+    /// every published snapshot.
+    #[test]
+    fn in_edge_index_matches_a_filtered_type_walk() {
+        fn check(mt: &Memtable) {
+            let snap = mt.snapshot_view();
+            for edge_type in ["A", "B", "C"] {
+                let typed = mt.iter_edge_type(edge_type).next().is_some();
+                assert_eq!(mt.has_edge_type(edge_type), typed);
+                assert_eq!(snap.has_edge_type(edge_type), typed);
+                for byte in 0..12u8 {
+                    let node = nid(byte);
+                    let walked: Vec<(MemKey, MemEntry)> = mt
+                        .iter_edge_type(edge_type)
+                        .filter(|(k, _)| matches!(k, MemKey::Edge { dst, .. } if *dst == node))
+                        .map(|(k, e)| (k.clone(), e.clone()))
+                        .collect();
+                    let indexed: Vec<(MemKey, MemEntry)> = mt
+                        .iter_in_edges(edge_type, node)
+                        .map(|(k, e)| (k.clone(), e.clone()))
+                        .collect();
+                    let from_snapshot: Vec<(MemKey, MemEntry)> = snap
+                        .iter_in_edges(edge_type, node)
+                        .map(|(k, e)| (k.clone(), e.clone()))
+                        .collect();
+                    assert_eq!(walked, indexed, "{edge_type} -> {byte}");
+                    assert_eq!(walked, from_snapshot, "{edge_type} -> {byte}");
+                    assert_eq!(mt.has_in_edges(edge_type, node), !walked.is_empty());
+                    assert_eq!(snap.has_in_edges(edge_type, node), !walked.is_empty());
+                    let out = mt.iter_out_edges(edge_type, node).next().is_some();
+                    assert_eq!(mt.has_out_edges(edge_type, node), out);
+                    assert_eq!(snap.has_out_edges(edge_type, node), out);
+                }
+            }
+            assert_eq!(
+                mt.in_edges.len(),
+                mt.iter()
+                    .filter(|(k, _)| matches!(k, MemKey::Edge { .. }))
+                    .count(),
+                "the index holds exactly the relationship keys"
+            );
+        }
+        // Small deterministic pseudo-random sequence.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut mt = Memtable::new();
+        let mut lsn = 0u64;
+        let mut checkpoint = None;
+        for step in 0..1500 {
+            lsn += 1;
+            let edge_type = ["A", "B", "C"][next(3) as usize];
+            let key = if next(8) == 0 {
+                MemKey::Node {
+                    id: nid(next(12) as u8),
+                }
+            } else {
+                MemKey::Edge {
+                    edge_type: edge_type.into(),
+                    src: nid(next(12) as u8),
+                    dst: nid(next(12) as u8),
+                }
+            };
+            let op = if next(4) == 0 {
+                MemOp::Tombstone
+            } else {
+                MemOp::Upsert(Bytes::from_static(b"e"))
+            };
+            mt.apply(key, lsn, op);
+            match step % 97 {
+                10 => checkpoint = Some(mt.checkpoint()),
+                40 => {
+                    if let Some(flushed) = checkpoint.take() {
+                        mt.release_flushed(&flushed);
+                    }
+                }
+                60 => {
+                    mt.release_through_lsn(lsn.saturating_sub(30));
+                }
+                80 => {
+                    let frozen = mt.freeze();
+                    check(&mt);
+                    if next(2) == 0 {
+                        mt.restore(frozen);
+                    }
+                }
+                _ => {}
+            }
+            if step % 7 == 0 {
+                check(&mt);
+            }
+        }
+        check(&mt);
+        // A follower forks the memtable (clone) and keeps it in step too.
+        let mut fork = mt.clone();
+        lsn += 1;
+        fork.apply(
+            MemKey::Edge {
+                edge_type: "A".into(),
+                src: nid(1),
+                dst: nid(2),
+            },
+            lsn,
+            MemOp::Tombstone,
+        );
+        check(&fork);
+        check(&mt);
     }
 
     #[test]

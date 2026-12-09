@@ -383,6 +383,10 @@ pub struct SweepGuards {
     /// pass, and stop the pass when one landed below its horizon. `0` keeps
     /// only the re-check before the first deletion (3.6.0 behaviour).
     pub pin_recheck_every: usize,
+    /// Thin restore points (`--sweep-thin-accelerators`): the one setting
+    /// here that deletes more, so it is off (`None`) by default. See
+    /// [`namidb_storage::ThinOptions`].
+    pub thin: Option<namidb_storage::ThinOptions>,
 }
 
 impl Default for SweepGuards {
@@ -391,6 +395,7 @@ impl Default for SweepGuards {
             max_clock_skew: namidb_storage::DEFAULT_MAX_CLOCK_SKEW,
             every_ticks: 1,
             pin_recheck_every: namidb_storage::DEFAULT_PIN_RECHECK_EVERY,
+            thin: None,
         }
     }
 }
@@ -493,6 +498,7 @@ impl SweepSettings {
             // Set from the clock probe by `guarded_cycle`.
             now: None,
             pin_recheck_every: self.guards.pin_recheck_every,
+            thin: self.guards.thin,
         }
     }
 
@@ -724,6 +730,25 @@ pub(crate) async fn run_sweep(
     metrics: &Metrics,
 ) -> namidb_storage::Result<JanitorReport> {
     let report = namidb_storage::sweep_orphans_with(manifest_store, options).await?;
+    if options.delete {
+        metrics.observe_thin(&report);
+    }
+    if report.thin_candidates > 0 || report.thin_deleted > 0 || report.thin_marks_corrupt > 0 {
+        info!(
+            namespace,
+            dry_run = !options.delete,
+            candidates = report.thin_candidates,
+            candidate_bytes = report.thin_candidate_bytes,
+            marked = report.thin_marked,
+            due = report.thin_due,
+            deleted = report.thin_deleted,
+            bytes_deleted = report.thin_bytes_deleted,
+            skipped_live = report.thin_skipped_live,
+            marks_pending = report.thin_marks_pending,
+            marks_corrupt = report.thin_marks_corrupt,
+            "restore point thinning"
+        );
+    }
     if report.aborted_by_pin {
         // Nothing was listed: keep the previous accounting.
         return Ok(report);

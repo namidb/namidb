@@ -106,6 +106,48 @@ pub(crate) fn encode_node_key(
         .collect()
 }
 
+/// 3.7 o-uniq: bytes a populated unique map keeps per node for `key`: the
+/// key's parts (and their heap strings), the node id twice (holder and
+/// reverse entry) and the two hash-table slots.
+pub(crate) fn unique_key_footprint(key: &UniqueKey) -> usize {
+    let heap: usize = key
+        .iter()
+        .map(|part| match part {
+            UniqueKeyPart::Str(s) => s.len(),
+            UniqueKeyPart::Bytes(b) => b.len(),
+            _ => 0,
+        })
+        .sum();
+    2 * key.len() * std::mem::size_of::<UniqueKeyPart>()
+        + 2 * heap
+        + 4 * std::mem::size_of::<NodeId>()
+        + 64
+}
+
+/// 3.7 o-uniq: `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` (default an eighth of
+/// `NAMIDB_CACHE_MAX_BYTES`). A memory-pressure pass keeps a writer's
+/// complete unique maps (populated by a label scan) up to this many
+/// estimated bytes in all, instead of dropping them for the next unique
+/// check to scan the label again; partial maps are dropped as before. `0`
+/// drops every map, as 3.6 did.
+pub fn unique_keep_complete_max_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| crate::cache_budget::cache_max_bytes() / 8)
+    })
+}
+
+/// Complete maps a memory-pressure pass kept (every writer of the process).
+static KEPT_COMPLETE: AtomicU64 = AtomicU64::new(0);
+
+/// 3.7 o-uniq: complete unique maps kept through a memory-pressure pass.
+pub fn unique_complete_maps_kept() -> u64 {
+    KEPT_COMPLETE.load(Ordering::Relaxed)
+}
+
 /// One populated `(label, property-set)` constraint map.
 ///
 /// Holder representation optimized for the dominant high-cardinality-index
@@ -200,9 +242,36 @@ struct ConstraintMap {
     /// seeded, so a one-node holder set would be a wrong, incomplete answer.
     /// Leaving the key unknown keeps the authoritative fallback for it.
     point_postings: bool,
+    /// 3.7 o-uniq: this partial map has filed the key of every staged node
+    /// row of its label since it was created (it was created with no staged
+    /// node row, or from one walk over the staged rows, and every later
+    /// staged upsert files through [`UniqueConstraintIndex::apply_upsert`]).
+    /// A key such a map does not know therefore has no staged claimant, so
+    /// a point seed reconciles only its committed candidates against the
+    /// staged overlay (one point read each) instead of walking every staged
+    /// row. Never set together with `point_postings`, whose upserts leave
+    /// unknown keys unfiled.
+    tracks_staged: bool,
+    /// 3.7 o-uniq: estimated bytes per node entry of a complete map,
+    /// measured when it was populated (0 for partial maps).
+    entry_bytes: usize,
 }
 
 impl ConstraintMap {
+    /// 3.7 o-uniq: estimated bytes of a complete map.
+    fn approx_bytes(&self) -> usize {
+        self.by_node
+            .len()
+            .saturating_add(self.known_misses.len())
+            .saturating_mul(self.entry_bytes.max(1))
+    }
+
+    /// 3.7 o-uniq: every staged claimant of a key is filed here (a complete
+    /// map, or a partial one that tracks staged rows).
+    fn knows_every_staged_claimant(&self) -> bool {
+        self.complete || (self.tracks_staged && !self.point_postings)
+    }
+
     fn detach(&mut self, id: NodeId) {
         if let Some(old) = self.by_node.remove(&id) {
             let empty = self
@@ -316,6 +385,50 @@ pub struct UniqueConstraintIndex {
     /// 3.6 gatefix2 (FIELD2-2): numeric lookups this fork answered with a
     /// label scan.
     fork_numeric_scans: AtomicU64,
+    /// 3.7 o-uniq: unique checks in flight, and whether a memory-pressure
+    /// reset arrived during one (it then runs when the last check ends).
+    /// Locked before `state` wherever both are held.
+    checks: Mutex<ChecksInFlight>,
+}
+
+#[derive(Debug, Default)]
+struct ChecksInFlight {
+    running: u32,
+    reset_deferred: bool,
+}
+
+/// 3.7 o-uniq: holds off memory-pressure resets of a writer's unique index
+/// for one unique check (its point seed and the probe that reads it), so the
+/// check is answered by its seed instead of a label scan. Dropping it runs a
+/// reset that arrived meanwhile. A check lasts a few point reads, so the
+/// reclaim is delayed by that much at most.
+pub(crate) struct CheckGuard<'a> {
+    index: &'a UniqueConstraintIndex,
+}
+
+impl Drop for CheckGuard<'_> {
+    fn drop(&mut self) {
+        let mut checks = self
+            .index
+            .checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        checks.running = checks.running.saturating_sub(1);
+        if checks.running == 0 && checks.reset_deferred {
+            checks.reset_deferred = false;
+            DEFERRED_RESETS.fetch_add(1, Ordering::Relaxed);
+            self.index.reset_keeping_complete();
+        }
+    }
+}
+
+/// 3.7 o-uniq: memory-pressure resets that waited for a unique check.
+static DEFERRED_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// 3.7 o-uniq: memory-pressure resets of a unique index that waited for a
+/// unique check in flight (every writer of the process).
+pub fn unique_deferred_resets() -> u64 {
+    DEFERRED_RESETS.load(Ordering::Relaxed)
 }
 
 impl UniqueConstraintIndex {
@@ -440,6 +553,23 @@ impl UniqueConstraintIndex {
         self.populate_inner(label, names, entries, true);
     }
 
+    /// 3.7 o-uniq: [`Self::populate`] / [`Self::populate_staged`] from the
+    /// already encoded keys of every live node of the label (a projected,
+    /// streamed scan keeps only these).
+    pub(crate) fn populate_keys(
+        &self,
+        label: &str,
+        names: &[String],
+        keys: impl Iterator<Item = (NodeId, UniqueKey)>,
+        staged: bool,
+    ) {
+        let mut map = ConstraintMap::default();
+        for (id, key) in keys {
+            map.file(id, key);
+        }
+        self.install_complete(label, names, map, staged);
+    }
+
     fn populate_inner<'a>(
         &self,
         label: &str,
@@ -453,7 +583,29 @@ impl UniqueConstraintIndex {
                 map.file(id, key);
             }
         }
+        self.install_complete(label, names, map, staged);
+    }
+
+    fn install_complete(
+        &self,
+        label: &str,
+        names: &[String],
+        mut map: ConstraintMap,
+        staged: bool,
+    ) {
         map.complete = true;
+        // A sample is enough: the keys of one constraint have one shape.
+        let sample: Vec<usize> = map
+            .by_node
+            .values()
+            .take(1024)
+            .map(unique_key_footprint)
+            .collect();
+        map.entry_bytes = if sample.is_empty() {
+            0
+        } else {
+            sample.iter().sum::<usize>() / sample.len()
+        };
         self.populate_scans.fetch_add(1, Ordering::Relaxed);
         let identity = (label.to_string(), names.to_vec());
         let mut state = self.state.lock().expect("unique index lock");
@@ -486,10 +638,28 @@ impl UniqueConstraintIndex {
         names: &[String],
         entries: impl IntoIterator<Item = (UniqueKey, Option<NodeId>)>,
     ) {
+        self.seed_committed_keys_inner(label, names, entries, false);
+    }
+
+    fn seed_committed_keys_inner(
+        &self,
+        label: &str,
+        names: &[String],
+        entries: impl IntoIterator<Item = (UniqueKey, Option<NodeId>)>,
+        require_tracking: bool,
+    ) -> bool {
         let identity = (label.to_string(), names.to_vec());
         let mut state = self.state.lock().expect("unique index lock");
         if state.maps.get(&identity).is_some_and(|map| map.complete) {
-            return;
+            return true;
+        }
+        if require_tracking
+            && !state
+                .maps
+                .get(&identity)
+                .is_some_and(ConstraintMap::knows_every_staged_claimant)
+        {
+            return false;
         }
         debug_assert!(
             !state.undo.contains_key(&identity)
@@ -499,7 +669,13 @@ impl UniqueConstraintIndex {
                     .is_some_and(|request| request.contains_key(&identity)),
             "committed key seeding must happen before staged mutations"
         );
-        let map = state.maps.entry(identity).or_default();
+        // 3.7 o-uniq: no node mutation is staged (this method's contract), so
+        // a map created here knows every staged claimant from the start, and
+        // the staging chokepoints keep it so.
+        let map = state.maps.entry(identity).or_insert_with(|| ConstraintMap {
+            tracks_staged: true,
+            ..ConstraintMap::default()
+        });
         for (key, holder) in entries {
             if map.holders.contains_key(&key) || map.known_misses.contains(&key) {
                 continue;
@@ -514,6 +690,7 @@ impl UniqueConstraintIndex {
                 map.known_misses.insert(key);
             }
         }
+        true
     }
 
     /// Seed authoritative point answers for the current committed+staged
@@ -531,10 +708,28 @@ impl UniqueConstraintIndex {
         names: &[String],
         entries: impl IntoIterator<Item = (UniqueKey, Option<NodeId>)>,
     ) {
+        self.seed_staged_keys_inner(label, names, entries, false);
+    }
+
+    fn seed_staged_keys_inner(
+        &self,
+        label: &str,
+        names: &[String],
+        entries: impl IntoIterator<Item = (UniqueKey, Option<NodeId>)>,
+        require_tracking: bool,
+    ) -> bool {
         let identity = (label.to_string(), names.to_vec());
         let mut state = self.state.lock().expect("unique index lock");
         if state.maps.get(&identity).is_some_and(|map| map.complete) {
-            return;
+            return true;
+        }
+        if require_tracking
+            && !state
+                .maps
+                .get(&identity)
+                .is_some_and(ConstraintMap::knows_every_staged_claimant)
+        {
+            return false;
         }
 
         let created_in_batch = !state.maps.contains_key(&identity);
@@ -578,6 +773,7 @@ impl UniqueConstraintIndex {
                 map.known_misses.insert(key);
             }
         }
+        true
     }
 
     /// Seed exact NON-unique posting lists for a batch of keys without
@@ -610,6 +806,7 @@ impl UniqueConstraintIndex {
         let (maps, undo) = state.maps_and_journal();
         let map = maps.entry(identity.clone()).or_default();
         map.point_postings = true;
+        map.tracks_staged = false;
         let mut rollback = if staged {
             let rollback = undo.entry(identity).or_default();
             if created_in_batch {
@@ -652,6 +849,109 @@ impl UniqueConstraintIndex {
                 map.detach(id);
                 map.file(id, key.clone());
             }
+        }
+    }
+
+    /// 3.7 o-uniq: whether `(label, names)` has a map that knows every staged
+    /// claimant (a complete map, or a partial map that tracks staged rows).
+    /// `None` when no map exists; `Some(false)` for a partial map that does
+    /// not track them yet.
+    pub(crate) fn tracks_staged(&self, label: &str, names: &[String]) -> Option<bool> {
+        let state = self.state.lock().expect("unique index lock");
+        let map = state.maps.get(&(label.to_string(), names.to_vec()))?;
+        Some(map.knows_every_staged_claimant())
+    }
+
+    /// 3.7 o-uniq: make the `(label, names)` map track staged rows, given
+    /// `staged_claims`, the key of every staged node row of the label (one
+    /// walk, which the single-owner writer cannot interleave with staging).
+    /// Without a map, an empty one is created with the claims filed; when
+    /// node mutations are `staged` it is dropped if the batch (or the open
+    /// request) rolls back. An existing partial map files the claims with
+    /// the same journal a staged upsert writes, so a rollback restores it.
+    /// Returns `false` only for a map of non-unique postings, whose staged
+    /// upserts leave unknown keys unfiled (it cannot track).
+    pub(crate) fn adopt_tracking(
+        &self,
+        label: &str,
+        names: &[String],
+        staged_claims: Vec<(NodeId, UniqueKey)>,
+        staged: bool,
+    ) -> bool {
+        let identity = (label.to_string(), names.to_vec());
+        let mut state = self.state.lock().expect("unique index lock");
+        if let Some(map) = state.maps.get(&identity) {
+            if map.knows_every_staged_claimant() {
+                return true;
+            }
+            if map.point_postings {
+                return false;
+            }
+            let (maps, undo) = state.maps_and_journal();
+            let map = maps.get_mut(&identity).expect("checked above");
+            let rollback = undo.entry(identity).or_default();
+            for (id, key) in staged_claims {
+                if !rollback.created_in_batch {
+                    rollback
+                        .by_node
+                        .entry(id)
+                        .or_insert_with(|| map.by_node.get(&id).cloned());
+                    if let Some(old_key) = map.by_node.get(&id) {
+                        rollback
+                            .known_misses
+                            .entry(old_key.clone())
+                            .or_insert_with(|| map.known_misses.contains(old_key));
+                    }
+                    rollback
+                        .known_misses
+                        .entry(key.clone())
+                        .or_insert_with(|| map.known_misses.contains(&key));
+                }
+                map.detach(id);
+                map.file(id, key);
+            }
+            map.tracks_staged = true;
+            return true;
+        }
+        let mut map = ConstraintMap {
+            tracks_staged: true,
+            ..ConstraintMap::default()
+        };
+        for (id, key) in staged_claims {
+            // A node holds one tuple per property set; the walk saw each
+            // staged node once (its last-write-wins version).
+            map.detach(id);
+            map.file(id, key);
+        }
+        state.maps.insert(identity.clone(), map);
+        if staged {
+            let (_, journal) = state.maps_and_journal();
+            let undo = journal.entry(identity).or_default();
+            undo.created_in_batch = true;
+            undo.by_node.clear();
+            undo.known_misses.clear();
+        }
+        true
+    }
+
+    /// 3.7 o-uniq: [`Self::seed_staged_keys`] / [`Self::seed_committed_keys`]
+    /// for answers computed on the premise that the map knows every staged
+    /// claimant (no staged walk). Seeds nothing and returns `false` when the
+    /// map no longer does: a memory-pressure pass reset the index (on its own
+    /// thread) after the caller checked it, so a key the old map would have
+    /// known as staged-claimed could otherwise be seeded as a miss.
+    pub(crate) fn seed_tracked_keys(
+        &self,
+        label: &str,
+        names: &[String],
+        entries: Vec<(UniqueKey, Option<NodeId>)>,
+        staged: bool,
+    ) -> bool {
+        // The check runs under the same lock as the seed.
+        if staged {
+            self.seed_staged_keys_inner(label, names, entries, true)
+        } else {
+            self.seed_committed_keys_inner(label, names, entries, true)
         }
     }
 
@@ -867,6 +1167,78 @@ impl UniqueConstraintIndex {
                 }
             }
         }
+    }
+
+    /// 3.7 o-uniq: hold off memory-pressure resets until the guard drops.
+    pub(crate) fn begin_check(&self) -> CheckGuard<'_> {
+        self.checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .running += 1;
+        CheckGuard { index: self }
+    }
+
+    /// [`Self::reset`] from a memory-pressure pass (another thread). While a
+    /// unique check holds a [`CheckGuard`] the reset is deferred to the end
+    /// of that check; `NAMIDB_UNIQUE_STAGED_TRACKING=0` resets at once, as
+    /// 3.6 did.
+    pub(crate) fn reset_for_memory_pressure(&self) {
+        let mut checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if checks.running > 0 && crate::ingest::unique_staged_tracking_enabled() {
+            checks.reset_deferred = true;
+            return;
+        }
+        self.reset_keeping_complete();
+    }
+
+    /// 3.7 o-uniq: a memory-pressure [`Self::reset`] that keeps complete
+    /// maps, smallest first, up to [`unique_keep_complete_max_bytes`] in
+    /// all, with their rollback journals, so the next unique check on their
+    /// label does not scan it again. Partial maps, which point seeds rebuild
+    /// key by key, are dropped with their journals.
+    pub(crate) fn reset_keeping_complete(&self) {
+        let budget = unique_keep_complete_max_bytes();
+        let mut state = self.state.lock().expect("unique index lock");
+        if budget == 0 || !state.maps.values().any(|map| map.complete) {
+            *state = IndexState::default();
+            return;
+        }
+        let mut complete: Vec<(ConstraintId, ConstraintMap)> = std::mem::take(&mut state.maps)
+            .into_iter()
+            .filter(|(_, map)| map.complete)
+            .collect();
+        complete.sort_by_key(|(_, map)| map.approx_bytes());
+        let mut kept: HashMap<ConstraintId, ConstraintMap> = HashMap::new();
+        let mut used = 0usize;
+        for (identity, map) in complete {
+            let bytes = map.approx_bytes();
+            if used.saturating_add(bytes) > budget {
+                break;
+            }
+            used = used.saturating_add(bytes);
+            kept.insert(identity, map);
+        }
+        if kept.is_empty() {
+            *state = IndexState::default();
+            return;
+        }
+        KEPT_COMPLETE.fetch_add(kept.len() as u64, Ordering::Relaxed);
+        let retain = |journal: &mut HashMap<ConstraintId, ConstraintUndo>| {
+            journal.retain(|identity, _| kept.contains_key(identity));
+            journal.shrink_to_fit();
+        };
+        retain(&mut state.undo);
+        if let Some(request) = state.request_undo.as_mut() {
+            retain(request);
+        }
+        if let Some(sealed) = state.sealed_undo.as_mut() {
+            retain(sealed);
+        }
+        kept.shrink_to_fit();
+        state.maps = kept;
     }
 
     /// Drop every populated map; the next probe repopulates from a scan.

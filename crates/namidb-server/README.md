@@ -174,6 +174,26 @@ every `--sweep-pin-recheck-every` / `NAMIDB_SWEEP_PIN_RECHECK_EVERY` deletions
 its LIST requests by N; the restore point window is still refreshed every
 tick.
 
+`--sweep-thin-accelerators` / `NAMIDB_SWEEP_THIN_ACCELERATORS` (default off)
+thins restore points: the sweep reclaims the range accelerators (node
+locators, property pages, edge point indexes, and paged property indexes
+whose `.bin` body is kept) of SSTs kept only for the restore point window,
+in a mark-then-delete pass with `--sweep-thin-grace` /
+`NAMIDB_SWEEP_THIN_GRACE` (default `1h`, at least `15m`) between marking and
+deleting and at most `--sweep-max-thin-deletes` /
+`NAMIDB_SWEEP_MAX_THIN_DELETES` (default `50000`) deletions per pass.
+Point-in-time copies of a thinned version answer the same, slower until
+compacted. The admin sweep takes `"thin_accelerators"` (see "Thin restore
+points" in `docs/architecture/restore-points.md`).
+
+Manifest bodies (one per commit, kept for the restore point window) are
+slimmer since 3.7, with no format change: adjacent proven-empty search event
+ranges are merged (`NAMIDB_MANIFEST_MERGE_EMPTY_RANGES`, default on, `0`
+writes them as 3.6 did), and the per-SST minimum and maximum of text and
+binary properties keep a 64-byte prefix that is still a valid bound
+(`NAMIDB_MANIFEST_STAT_STRING_CAP`, default `64` bytes, `0` keeps whole
+values). Reading is the same either way, and 3.6.0 reads both.
+
 `--restore-point-retention` / `NAMIDB_RESTORE_POINT_RETENTION` (default `0`,
 off; e.g. `24h`, `7d`) keeps that history on purpose: every committed version
 of the last `retention` stays restorable, so `POST /v0/admin/backup` with
@@ -245,7 +265,7 @@ byte-identical to static-token-only). Build the server with, e.g.,
 |---|---|---|---|
 | `GET`  | `/v0/livez`        | public  | Lock-free liveness (process is up) |
 | `GET`  | `/v0/health`       | public  | Readiness + manifest version + epoch + writer status (503 while the writer is degraded) |
-| `GET`  | `/v0/version`      | public  | Server build version |
+| `GET`  | `/v0/version`      | public  | Server build version, the namespace's storage format stamp and the formats the build reads and writes (see `docs/architecture/storage-format.md`) |
 | `GET`  | `/v0/metrics`      | public  | Prometheus metrics (text exposition) |
 | `POST` | `/v0/cypher`       | bearer  | Run a Cypher query (read or write) |
 | `POST` | `/v0/admin/flush`  | bearer  | Force a memtable -> L0 SST flush; remains available and globally serialized under RSS pressure |
@@ -555,7 +575,7 @@ wire (GQL-aware drivers show the `50N42` polyfill for every failure); the
 | `Null`                | `null` |
 | `Bool`                | `true` / `false` |
 | `Integer`             | number (i64) |
-| `Float`               | number (f64) |
+| `Float`               | number (f64); `NaN`, `Infinity` and `-Infinity` as the strings `"NaN"`, `"Infinity"`, `"-Infinity"` (JSON numbers cannot hold them; `NAMIDB_JSON_NONFINITE_NULL=1` makes them `null`) |
 | `String`              | string |
 | `Bytes`               | base64 string |
 | `Vector(f32)`         | array of numbers |
@@ -604,6 +624,29 @@ and call `POST /v0/admin/flush` from cron or a sidecar instead. Manual flush is
 also the authenticated pressure-relief escape hatch when new Cypher admission
 is closed; its SST build still needs transient headroom.
 
+A committed write also starts a flush once the memtable reaches
+`--memtable-flush-bytes` / `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB) and,
+since 3.7, at the latest at half of the memtable hard bound (twice
+`NAMIDB_MEMTABLE_STALL_BYTES`), also when the byte trigger is `0` or set
+higher (`NAMIDB_MEMTABLE_SOFT_FLUSH=0` restores the 3.6 trigger).
+
+Since 3.7 a flush builds its node SST (body chunks and each sidecar) and each
+edge type (both directions) in parallel on a bounded pool, with the writer
+lock released as before. `NAMIDB_FLUSH_BUILD_THREADS` sets the pool size; the
+default is half the CPUs the process may use (the container's CPU quota), at
+least 1 and at most 8, and at most one per 512 MiB of
+`NAMIDB_MEMORY_MAX_BYTES` when that is set, so containers with fewer than 4
+CPUs or less than 1 GiB keep building serially and the other half of the
+CPUs keeps serving writes during a flush.
+`NAMIDB_FLUSH_BUILD_THREADS=1` runs the 3.6 serial build. The objects are the
+ones the serial build writes. The pool size is logged at boot
+(`flush build pool`) and exported with the flush timings
+(`namidb_flush_builds_total`, `namidb_flush_build_seconds_total`,
+`namidb_flush_search_seconds_total`, `namidb_flush_upload_seconds_total`,
+`namidb_flush_build_max_seconds`, `namidb_flush_build_threads`,
+`namidb_flush_build_peak_threads`); a build phase over 2 s logs
+`slow flush build`.
+
 ## Metrics and the slow-query log
 
 `GET /v0/metrics` renders the process query metrics in the Prometheus
@@ -627,12 +670,62 @@ curl -s http://127.0.0.1:8080/v0/metrics
 | `namidb_memory_rejected_queries_total` | counter |                | Queries rejected at the memory ceiling |
 | `namidb_cache_capacity_bytes`   | gauge     |                      | Capacity assigned to enabled cache tiers |
 | `namidb_cache_resident_bytes`   | gauge     |                      | Cache-accounted bytes currently resident |
+| `namidb_cache_tier_capacity_bytes` | gauge  | `tier`, `budget`     | Byte ceiling each cache tier enforces (3.7) |
+| `namidb_cache_tier_resident_bytes` | gauge  | `tier`, `budget`     | Bytes each cache tier holds, as charged against its ceiling (3.7) |
+| `namidb_cache_tier_lookups_total` | counter | `tier`, `result`     | Lookups a tier answered (`hit`) or not (`miss`), for the tiers that count both (3.7) |
+| `namidb_cache_tier_evictions_total` | counter | `tier`             | Entries a tier evicted to stay within its ceiling, for the tiers that count them (3.7) |
+| `namidb_cache_tier_part_resident_bytes` | gauge | `tier`, `part`   | The `projected_reads` tier by part (3.7) |
+| `namidb_memory_resident_parts_bytes` | gauge | `part`              | `namidb_memory_resident_bytes` split into `caches` and `other` (3.7) |
 | `namidb_search_index_cache_capacity_bytes` | gauge |              | Capacity assigned to the shared decoded `.vg`/`.ft` pool |
 | `namidb_search_index_cache_admission_rejections_total` | counter | `kind` | Valid vector/text indexes rejected by the configured pool |
 | `namidb_vector_filter_bitmap_searches_total` | counter |             | Vector queries that applied embedded `.vg` metadata postings (vector-enabled builds) |
 | `namidb_slow_queries_total`     | counter   |                      | Queries that crossed the slow-query threshold |
 | `namidb_build_info`             | gauge     | `version`            | Always `1`; carries the build version |
 | `namidb_uptime_seconds`         | gauge     |                      | Seconds since the server started |
+
+**Cache tiers (3.7).** `budget="cache_max"` marks a tier whose budget is
+carved out of `NAMIDB_CACHE_MAX_BYTES`; the resident bytes of those tiers add
+up to `namidb_cache_resident_bytes` and their capacities to
+`namidb_cache_capacity_bytes`. `budget="own"` marks a tier with a budget of
+its own, in addition to the maximum. Every number is the tier's own
+accounting: capacity is the ceiling it enforces, resident bytes are the
+weights it charges against that ceiling (estimates of the heap it holds, not
+pages counted by the kernel).
+
+| `tier` | `budget` | What it holds | Counters |
+|---|---|---|---|
+| `sst_bodies` | `cache_max` | Raw SST bodies | lookups |
+| `node_row_groups` | `cache_max` | Decoded node row groups | lookups |
+| `property_sidecars` | `cache_max` | Decoded property sidecars (unique, equality and other index sidecars) | lookups |
+| `sst_metadata` | `cache_max` | Parsed Parquet metadata (footer and page index) | lookups |
+| `edge_streams` | `cache_max` | Decoded relationship property streams | lookups |
+| `edge_readers` | `cache_max` | Opened edge SST readers | lookups |
+| `bloom_filters` | `cache_max` | Bloom filters | lookups |
+| `search_indexes` | `cache_max` | Decoded vector and full-text indexes (search builds only) | |
+| `cache_path_registry` | `cache_max` | Paths and admission metadata of the tiers above | |
+| `range_pages` | `cache_max` | Object ranges in RAM (a miss is an NVMe hit or a fetch) | lookups |
+| `index_pages` | `cache_max` | Decoded paged-index pages (hits and misses are probes) | lookups |
+| `node_views` | `cache_max` | Decoded node views | lookups, evictions |
+| `adjacency` | `cache_max` | In-memory adjacency (CSR) | lookups, evictions |
+| `label_members` | `cache_max` | In-memory label membership arrays | evictions |
+| `projected_reads` | `cache_max` | Structural indexes, node directory, page spans, decoded property pages and key columns (a miss is an entry built from an SST) | lookups, evictions |
+| `text_blocks` | `cache_max` | Decoded full-text posting and dictionary blocks, an eighth of the range-page share taken out of it (text builds only; a miss is a block decoded) | lookups |
+| `replica_node_views` | `own` | A replica's private node views (same budget as `node_views`) | |
+| `edge_property_pages` | `own` | Decoded relationship property pages (a miss is a page decoded) | lookups |
+| `paged_edge_readers` | `own` | Opened paged edge readers shared by snapshots | |
+| `posting_lengths` | `own` | Equality posting lengths | |
+| `catalog_names` | `own` | Property-page catalog names | |
+| `fresh_objects` | `own` | Bodies of objects this process just wrote | |
+| `parallel_relationship_meta` | `own` | Parsed parallel-relationship sidecars | |
+| `vector_codes` | `own` | Resident vector codes (vector builds only) | |
+| `vector_delta_rows` | `own` | Decoded rows of fresh vector deltas kept next to their codes (`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`; vector builds only) | |
+
+`namidb_memory_resident_parts_bytes{part="caches"}` is the sum of every
+tier's resident bytes, read once per scrape with the tier gauges;
+`part="other"` is the sampled resident memory minus that (never below 0):
+memtables, query working memory, open readers, the per-namespace
+property-index and unique-key maps, the statement cache and the allocator's
+pages.
 
 Duration is measured per query and stops at the end of execution, so the
 optional write-stall backpressure sleep is not counted as query latency.

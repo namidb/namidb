@@ -36,6 +36,9 @@ async fn pair(writer: &mut WriterSession) -> (NodeId, NodeId) {
 
 #[tokio::test]
 async fn unused_features_write_the_old_format_and_used_ones_gate_it() {
+    // Node key columns (format 4) have their own gate, tested in
+    // node_key_columns.rs; this binary checks the relationship features.
+    namidb_storage::sst::nodes::property_pages::set_node_key_columns_for_tests(Some(false));
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
     // 1. A store that never uses either feature: no new manifest keys, and

@@ -127,7 +127,11 @@ The window keeps everything the namespace writes during `retention + min_age`:
 
 - **Manifest bodies:** one per commit. A body lists every SST, so its size
   grows with the namespace (a few KiB for a small namespace, more for one
-  with thousands of SSTs). `commits in window × body size`.
+  with thousands of SSTs). `commits in window × body size`. Since 3.7 a
+  body merges adjacent proven-empty search event ranges and keeps only a
+  64-byte prefix of text and binary statistics bounds, which removed the
+  largest share of the bodies of namespaces with search indexes and many
+  small flushes (see `docs/architecture/search-lsm.md`).
 - **WAL segments:** one per commit (one per group with group commit), the
   size of the batch.
 - **Flush outputs and superseded SSTs:** every L0 SST flushed in the window,
@@ -139,10 +143,85 @@ The sweep logs `restore_window_retained` / `restore_window_bytes`
 (`JanitorReport`) for the objects kept only for the window. Two second-order
 costs: the sweep, and a writer's cold open, LIST the `manifest/` and `wal/`
 prefixes, which grow with the number of commits kept; and every point listed
-by `GET /v0/admin/restore-points` is one manifest read. As a rule of thumb,
+by `GET /v0/admin/restore-points` is one manifest read (since 3.7 a ranged
+read of the body's first 4 KiB, where its version and commit time are, with
+a fallback to the whole body). As a rule of thumb,
 a namespace that ingests 1 GiB/day with a 7-day window and ~3× compaction
 amplification keeps on the order of 20 GiB of history on top of its live data,
 plus its manifests.
+
+## Thin restore points (opt-in)
+
+Inside the window every flush output and every SST a compaction replaced is
+kept whole, including its range accelerators. A point-in-time copy of an old
+version does not need those accelerators: `POST /v0/admin/backup` copies an
+accelerator only when it is still there (and clears its descriptor
+otherwise), and a reader falls back in place when one is missing. With
+`NAMIDB_SWEEP_THIN_ACCELERATORS=1` the sweep reclaims the accelerators of
+SSTs that only the window keeps, so a window costs about the bytes of the
+SST bodies and their mandatory side-cars.
+
+What it reclaims, and only for canonical SST names
+(`<32 hex id>-<kind>...`) under a listed SST level:
+
+| Family | Rebuilt from |
+| --- | --- |
+| `<id>-nodes.nloc2`, `<id>-nodes.nloc` (node locator) | the SST body |
+| `<id>-nodes.npp` (node property pages) | the SST body |
+| `<id>-edges-...epidx` (edge point index) | the edge CSR |
+| `<id>-nodes-<label>.idx_<p>.pidx`, `...eqidx_<p>.pidx` (paged property index) | its sibling `.bin`, only when that `.bin` is listed in the same level and not reclaimed in the same pass |
+
+It never reclaims a label index (`.labelidx.pidx`), a composite primary
+(`.eqtix_*`), a relationship property index (`.rixidx_*`), a `.pidx`
+without its `.bin` (with the legacy body capped or opted out the paged index
+is the only copy), any object a manifest body names in a mandatory role
+(body, bloom, primary index body, label index), any object of the current
+version, of the version a backup, clone, point-in-time copy or index build
+holds a lease on, or of a follower's floor lease.
+
+It is a mark-then-delete pass:
+
+1. The sweep writes the candidates of this pass into
+   `<namespace>/gc/marks/<epoch>-<ms>-<seq>.json` (create-only; at most
+   `NAMIDB_SWEEP_MAX_THIN_DELETES` paths per mark).
+2. On a later pass, once a mark is older than the grace period (by the
+   store's time), the sweep re-classifies each of its paths against the
+   current manifests and leases. A path that became live again is skipped
+   (`thin_skipped_live`), one that is no longer a candidate is dropped.
+3. Before the first deletion it re-reads the retention leases and stops when
+   one landed below the horizon; it re-reads them again every
+   `NAMIDB_SWEEP_PIN_RECHECK_EVERY` deletions.
+4. A mark is deleted after every path in it was deleted or dropped; a failed
+   deletion keeps the mark and the next pass retries it. A mark that cannot
+   be read is kept and counted (`thin_marks_corrupt`).
+
+| Setting | Default |
+| --- | --- |
+| `--sweep-thin-accelerators` / `NAMIDB_SWEEP_THIN_ACCELERATORS` | off |
+| `--sweep-thin-grace` / `NAMIDB_SWEEP_THIN_GRACE` | `1h` (at least `15m`) |
+| `--sweep-max-thin-deletes` / `NAMIDB_SWEEP_MAX_THIN_DELETES` | `50000` per pass |
+
+`POST /v0/admin/sweep` takes `"thin_accelerators": false` to skip thinning
+for one pass and `"thin_accelerators": true` with `"dry_run": true` to see
+what a pass would mark (`thin_candidates`, `thin_candidate_bytes`) on an
+engine where the flag is off; a deleting sweep with `true` on such an engine
+answers 400. The report's `sst_accelerator` / `reclaim` / `thinned` class
+row counts what a pass deleted, and the metrics are
+`namidb_sweep_thin_marked_total`, `namidb_sweep_thin_deleted_total`,
+`namidb_sweep_thin_bytes_deleted_total` and
+`namidb_sweep_thin_skipped_live_total`.
+
+A point-in-time copy of a thinned version answers every query like one of
+the unthinned version; its first queries are slower until a compaction
+rewrites the copied SSTs with fresh accelerators. Thinning does not touch
+the live version, so the namespace itself reads as before. `gc/marks/` is
+outside every prefix a sweep or a backup lists, so engines before this
+release ignore it, and a thinned bucket opens, reads, compacts, sweeps and
+backs up on 3.6.0 (and on 3.5.5 in storage format 2) with the same answers
+as on this release; a copy of a thinned point logs `edge point accelerator
+unavailable; falling back to CSR` when it reads a missing edge point index,
+until a compaction rewrites it. Turning the flag off stops new marks and deletions; existing marks
+stay until a pass with the flag on handles them.
 
 ## Limits
 

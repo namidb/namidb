@@ -86,7 +86,7 @@ pub use plan::{
 pub fn result_columns(plan: &LogicalPlan, rows: &[Row]) -> Vec<String> {
     let from_rows = || -> Vec<String> {
         rows.first()
-            .map(|row| row.bindings.keys().cloned().collect())
+            .map(|row| row.bindings.keys().map(|name| name.to_string()).collect())
             .unwrap_or_default()
     };
     let Some(ordered) = output_columns(plan) else {

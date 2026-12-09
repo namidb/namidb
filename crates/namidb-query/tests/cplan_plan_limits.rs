@@ -396,10 +396,15 @@ async fn a_streamed_expand_aggregate_returns_the_same_rows_and_errors() {
     ];
     let streamed = plan_limits::counters().expand_aggregate_streamed;
     for shape in shapes {
+        // 3.7: the columnar route (`exec::col_agg`) takes these shapes
+        // first; with it off, the streamed hop answers them.
+        let columnar = run(&writer, shape, &Params::new(), &[], 256 * MIB, None).await;
+        namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(Some(false));
         let on = {
             plan_limits::set_aggregate_expand_wave_for_tests(Some(64));
             run(&writer, shape, &Params::new(), &[], 256 * MIB, None).await
         };
+        namidb_query::exec::col_agg::set_columnar_aggregate_for_tests(None);
         let off = run(
             &writer,
             shape,
@@ -413,21 +418,55 @@ async fn a_streamed_expand_aggregate_returns_the_same_rows_and_errors() {
         let off_rows = off.result.unwrap_or_else(|e| panic!("{shape}: {e}"));
         // Same groups, each with its values in the same order.
         assert_eq!(sorted(&on_rows), sorted(&off_rows), "{shape}");
+        assert_eq!(columnar.result.as_ref(), Ok(&on_rows), "{shape}");
     }
     assert!(plan_limits::counters().expand_aggregate_streamed > streamed);
-    // The row cap counts the rows the Expand produces, as before.
+}
+
+/// 3.7: the streamed aggregate counts the groups it holds against the row
+/// cap, not the 5000 rows streaming through it; the materialised path (and
+/// `NAMIDB_AGGREGATE_HELD_ROW_CAP=0`) still counts the expanded rows, more
+/// groups than the cap are still refused, and so is a fold over the memory
+/// budget.
+#[tokio::test]
+async fn a_streamed_expand_aggregate_counts_the_groups_it_holds_against_the_row_cap() {
+    let _serial = serial();
+    let writer = hub_corpus("cplan-stream-held-cap").await;
+    let uncapped = run(&writer, COLLECT, &Params::new(), &[], 256 * MIB, None)
+        .await
+        .result
+        .unwrap();
     let on = run(&writer, COLLECT, &Params::new(), &[], 256 * MIB, Some(1000)).await;
-    let off = run(
-        &writer,
-        COLLECT,
-        &Params::new(),
-        &[Switch::ExpandAggregateStream],
-        256 * MIB,
-        Some(1000),
-    )
-    .await;
-    assert!(on.result.is_err(), "{:?}", on.result);
-    assert_eq!(on.result, off.result);
+    assert_eq!(sorted(on.result.as_ref().unwrap()), sorted(&uncapped));
+    for legacy in [
+        vec![Switch::ExpandAggregateStream],
+        vec![Switch::AggregateHeldRowCap],
+    ] {
+        let off = run(
+            &writer,
+            COLLECT,
+            &Params::new(),
+            &legacy,
+            256 * MIB,
+            Some(1000),
+        )
+        .await;
+        let text = off.result.unwrap_err();
+        assert!(text.contains("row cap"), "{legacy:?}: {text}");
+    }
+    // 5000 groups over a 1000-row cap.
+    let groups = "MATCH (h:Hub)-[:HAS]->(d:Doc) RETURN d.id AS id, count(*) AS c";
+    let text = run(&writer, groups, &Params::new(), &[], 256 * MIB, Some(1000))
+        .await
+        .result
+        .unwrap_err();
+    assert!(text.contains("row cap"), "{text}");
+    let fits = run(&writer, groups, &Params::new(), &[], 256 * MIB, Some(5000)).await;
+    assert_eq!(fits.result.unwrap().len(), HUB_DOCS);
+    // The memory budget still stops the fold.
+    let tight = streamed(&writer, 2 * MIB, Some(1000)).await;
+    let text = tight.result.unwrap_err();
+    assert!(text.contains("NAMIDB_QUERY_MEMORY_MAX_BYTES"), "{text}");
 }
 
 /// [`COLLECT`] streamed in waves of 256 edges.
@@ -452,10 +491,12 @@ async fn a_streamed_collect_holds_what_it_gathers_plus_a_wave() {
     .await;
     assert_eq!(on.result, off.result);
     assert_eq!(on.result.as_ref().unwrap().len(), 3);
-    // The gathered bodies alone are ~2.5 MiB.
+    // The gathered bodies alone are ~2.5 MiB. (3.7: node values without
+    // per-node maps shrank the materialised rows more than the gathered
+    // bodies, so the bound is a half rather than 0.4.)
     assert!(on.peak > 2 * MIB, "peak {}", on.peak);
     assert!(
-        (on.peak as f64) < 0.4 * off.peak as f64,
+        (on.peak as f64) < 0.5 * off.peak as f64,
         "streamed peak {} must be well under the materialised {}",
         on.peak,
         off.peak

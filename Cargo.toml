@@ -19,7 +19,7 @@ members = [
 exclude = ["crates/vendor/foyer-storage"]
 
 [workspace.package]
-version = "3.6.1"
+version = "3.7.0"
 edition = "2021"
 rust-version = "1.91"
 license = "BUSL-1.1"
@@ -127,13 +127,13 @@ tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["trace", "cors", "timeout"] }
 
 # Local workspace crates
-namidb-core = { path = "crates/namidb-core", version = "3.6.1" }
-namidb-storage = { path = "crates/namidb-storage", version = "3.6.1" }
-namidb-markdown = { path = "crates/namidb-markdown", version = "3.6.1" }
-namidb-graph = { path = "crates/namidb-graph", version = "3.6.1" }
-namidb-ann = { path = "crates/namidb-ann", version = "3.6.1" }
-namidb-query = { path = "crates/namidb-query", version = "3.6.1" }
-namidb-bolt = { path = "crates/namidb-bolt", version = "3.6.1" }
+namidb-core = { path = "crates/namidb-core", version = "3.7.0" }
+namidb-storage = { path = "crates/namidb-storage", version = "3.7.0" }
+namidb-markdown = { path = "crates/namidb-markdown", version = "3.7.0" }
+namidb-graph = { path = "crates/namidb-graph", version = "3.7.0" }
+namidb-ann = { path = "crates/namidb-ann", version = "3.7.0" }
+namidb-query = { path = "crates/namidb-query", version = "3.7.0" }
+namidb-bolt = { path = "crates/namidb-bolt", version = "3.7.0" }
 
 [profile.release]
 opt-level = 3

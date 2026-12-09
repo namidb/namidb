@@ -891,6 +891,9 @@ async fn interrupted_first_parallel_commit(fails: &mut Vec<String>) {
 
 #[tokio::test]
 async fn parallel_edges_default_on_cheap_and_maintained() {
+    // Node key columns (format 4) have their own gate, tested in
+    // node_key_columns.rs; the stamps here are the relationship features'.
+    namidb_storage::sst::nodes::property_pages::set_node_key_columns_for_tests(Some(false));
     let mut fails = Vec::new();
     create_cost(Arc::new(InMemory::new()), &mut fails).await;
     many_on_one_pair(Arc::new(InMemory::new()), &mut fails).await;

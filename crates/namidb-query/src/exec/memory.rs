@@ -51,8 +51,10 @@
 //! Nothing here runs unless a budget is scoped: tests, embedded callers and
 //! the CLI keep their existing cost.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -265,6 +267,11 @@ impl QueryMemoryPool {
 /// the process is at or above its ceiling, `None` otherwise.
 pub type MemoryProbe = Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>;
 
+/// Whether the process has room to start a concurrent-write fork (see
+/// [`QueryMemoryBudget::with_fork_room`]), given the bytes the forks in
+/// flight and this one may still take beyond what resident memory shows.
+pub type ForkRoom = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
 /// One query's working-memory account. Create one per statement, scope it
 /// with [`with_query_memory`], and keep the `Arc` to charge work done after
 /// execution (for example, building a response body) with [`Self::charge`].
@@ -276,6 +283,7 @@ pub struct QueryMemoryBudget {
     pool: Option<Arc<QueryMemoryPool>>,
     pool_held: AtomicUsize,
     probe: Option<MemoryProbe>,
+    fork_room: Option<ForkRoom>,
     next_probe_at: AtomicUsize,
     /// Rows a storage read has kept for the operator that is running,
     /// reported through the storage [`namidb_storage::cancel::MemoryHook`].
@@ -316,6 +324,7 @@ impl QueryMemoryBudget {
             pool: None,
             pool_held: AtomicUsize::new(0),
             probe: None,
+            fork_room: None,
             next_probe_at: AtomicUsize::new(PROBE_INTERVAL_BYTES),
             storage_bytes: AtomicUsize::new(0),
             exceeded: Mutex::new(None),
@@ -336,6 +345,24 @@ impl QueryMemoryBudget {
     pub fn with_probe(mut self, probe: MemoryProbe) -> Self {
         self.probe = Some(probe);
         self
+    }
+
+    /// Ask `room` before a statement starts a concurrent-write fork: a fork
+    /// charges its work as it goes, but admission must also leave room for
+    /// what the forks already running will still take, so a process near
+    /// its ceiling runs the statement on the writer instead.
+    pub fn with_fork_room(mut self, room: ForkRoom) -> Self {
+        self.fork_room = Some(room);
+        self
+    }
+
+    /// Whether a concurrent-write fork can start now, with `uncharged_bytes`
+    /// the forks in flight and this one may still take
+    /// ([`Self::with_fork_room`]; `true` without a check).
+    pub fn fork_has_room(&self, uncharged_bytes: usize) -> bool {
+        self.fork_room
+            .as_ref()
+            .is_none_or(|room| room(uncharged_bytes))
     }
 
     /// The per-query limit in bytes.
@@ -815,6 +842,123 @@ pub(crate) fn settle(base: usize, rows: &Vec<Row>, kind: OutputKind) -> Result<(
     settle_with(base, kind, || estimate_row_vec_bytes(rows))
 }
 
+/// [`settle`] at an operator boundary: when the operator `plan` handed its
+/// growth meter's tally of exactly these rows over ([`hand_off`]), that
+/// tally is the estimate instead of a second walk over every row (3.7).
+/// Whatever was handed over is consumed here, used or not.
+pub(crate) fn settle_operator(
+    base: usize,
+    rows: &Vec<Row>,
+    kind: OutputKind,
+    plan: *const (),
+) -> Result<(), ExecError> {
+    let handed = take_handed();
+    settle_with(base, kind, || {
+        match handed.filter(|(owner, tally)| *owner == plan as usize && tally.describes(rows)) {
+            Some((_, tally)) => {
+                let bytes = tally.vec_bytes();
+                debug_assert_eq!(
+                    bytes,
+                    estimate_row_vec_bytes(rows),
+                    "a handed-over meter tally must equal the rows' estimate"
+                );
+                record_tally_used();
+                bytes
+            }
+            None => estimate_row_vec_bytes(rows),
+        }
+    })
+}
+
+// ─────────────────────── meter tallies (3.7) ────────────────────────
+
+/// The heap of a finished row vector as the [`GrowthMeter`] that built it
+/// counted it, row by row as the rows were pushed. Only a meter makes one
+/// ([`GrowthMeter::tally`]), and only for the vector it observed; the
+/// operator that returns that vector hands it to its boundary
+/// ([`hand_off`]), which then charges the tally instead of estimating every
+/// row again. The vector's address, length and capacity are recorded, so a
+/// tally never describes another vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowsTally {
+    ptr: usize,
+    len: usize,
+    cap: usize,
+    heap: usize,
+}
+
+impl RowsTally {
+    fn describes(&self, rows: &Vec<Row>) -> bool {
+        self.ptr == rows.as_ptr() as usize && self.len == rows.len() && self.cap == rows.capacity()
+    }
+
+    /// [`estimate_row_vec_bytes`] of the rows it describes.
+    fn vec_bytes(&self) -> usize {
+        alloc(self.cap.saturating_mul(std::mem::size_of::<Row>())).saturating_add(self.heap)
+    }
+}
+
+thread_local! {
+    /// The tally an operator handed to its boundary: the operator's plan
+    /// node (by address) and the tally. Set as the operator returns and
+    /// taken by the boundary in the same poll, with no await in between;
+    /// cleared at every operator start, so nothing older is ever read.
+    static HANDED: std::cell::Cell<Option<(usize, RowsTally)>> =
+        const { std::cell::Cell::new(None) };
+    static CARRY_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `NAMIDB_METER_CARRY=0` estimates every operator's output again at its
+/// boundary and every expansion window's rows again when they are kept, as
+/// before 3.7 (same numbers, slower).
+pub(crate) fn meter_carry_enabled() -> bool {
+    if let Some(forced) = CARRY_FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_METER_CARRY"))
+}
+
+/// Force [`meter_carry_enabled`] for the calling thread (`None` restores the
+/// process setting); differential tests.
+#[doc(hidden)]
+pub fn set_meter_carry_for_tests(on: Option<bool>) {
+    CARRY_FORCED.with(|cell| cell.set(on));
+}
+
+static TALLIES_USED: AtomicU64 = AtomicU64::new(0);
+
+fn record_tally_used() {
+    TALLIES_USED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Operator boundaries that charged their meter's tally instead of
+/// estimating their rows again, since start (metrics and tests).
+pub fn meter_tallies_used() -> u64 {
+    TALLIES_USED.load(Ordering::Relaxed)
+}
+
+/// Hand `tally` (the meter's count of `rows`) to the boundary of the
+/// operator `plan`, which is about to return `rows` unchanged. Call it last,
+/// right before the operator returns.
+pub(crate) fn hand_off(plan: *const (), rows: &Vec<Row>, tally: Option<RowsTally>) {
+    let handed = tally
+        .filter(|tally| tally.describes(rows) && meter_carry_enabled())
+        .map(|tally| (plan as usize, tally));
+    HANDED.with(|cell| cell.set(handed));
+}
+
+/// Drop whatever was handed over and not consumed (an operator starting, or
+/// one that failed).
+#[inline]
+pub(crate) fn clear_handed() {
+    HANDED.with(|cell| cell.set(None));
+}
+
+fn take_handed() -> Option<(usize, RowsTally)> {
+    HANDED.with(std::cell::Cell::take)
+}
+
 /// [`settle`] for a factorised operator's output: the whole arena it owns
 /// (inherited input nodes included) plus its leaf list.
 pub(crate) fn settle_factor(
@@ -902,6 +1046,9 @@ pub(crate) struct GrowthMeter {
     buffer: usize,
     bytes: usize,
     checked: usize,
+    /// 3.7: heap of the observed rows `[..upto]` alone (no buffer, no other
+    /// state): what [`Self::tally`] hands to the operator boundary.
+    rows_heap: usize,
 }
 
 thread_local! {
@@ -1008,6 +1155,7 @@ impl GrowthMeter {
             buffer: 0,
             bytes: 0,
             checked: 0,
+            rows_heap: 0,
         }
     }
 
@@ -1020,12 +1168,11 @@ impl GrowthMeter {
         if rows.len() < self.upto {
             // The caller drained or replaced the vector; start over.
             self.upto = 0;
+            self.rows_heap = 0;
         }
-        let fresh: usize = rows[self.upto..]
-            .iter()
-            .map(estimate_row_bytes)
-            .fold(0usize, usize::saturating_add);
+        let fresh = estimate_rows_heap(&rows[self.upto..]);
         self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(fresh);
         // A doubling `Vec` holds up to twice its length in slots.
         let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
         self.bytes = self.bytes.saturating_sub(self.buffer);
@@ -1067,12 +1214,11 @@ impl GrowthMeter {
         }
         if rows.len() < self.upto {
             self.upto = 0;
+            self.rows_heap = 0;
         }
-        let fresh: usize = rows[self.upto..]
-            .iter()
-            .map(estimate_row_bytes)
-            .fold(0usize, usize::saturating_add);
+        let fresh = estimate_rows_heap(&rows[self.upto..]);
         self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(fresh);
         let buffer = alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()));
         self.bytes = self.bytes.saturating_sub(self.buffer);
         self.checked = self.checked.min(self.bytes);
@@ -1080,6 +1226,48 @@ impl GrowthMeter {
         let offset = fresh.min(*credit);
         *credit -= offset;
         self.add((fresh - offset).saturating_add(buffer))
+    }
+
+    /// Account rows appended to `rows` since the last observation whose
+    /// heap the producer already estimated (`heap`, exactly
+    /// [`estimate_row_bytes`] summed over them) as it built them, so they
+    /// are not walked again (3.7). Nothing is checked here: the producer's
+    /// next [`Self::observe`] checks them, at the point where it would have
+    /// estimated them. Without a budget, or with `NAMIDB_METER_CARRY=0`,
+    /// this does nothing and that observation estimates them as before.
+    pub(crate) fn adopt(&mut self, rows: &[Row], heap: usize) {
+        if !self.active || rows.len() < self.upto || !meter_carry_enabled() {
+            return;
+        }
+        debug_assert_eq!(
+            heap,
+            estimate_rows_heap(&rows[self.upto..]),
+            "adopted rows must carry their exact estimate"
+        );
+        self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(heap);
+        self.bytes = self.bytes.saturating_add(heap);
+    }
+
+    /// The tally of `rows` (the vector this meter observed) for the
+    /// operator boundary ([`hand_off`]): rows pushed after the last
+    /// observation are estimated now, without a budget check, so the
+    /// boundary checks exactly what it would have checked. `None` without a
+    /// budget, or when the meter lost track of the vector. The caller
+    /// returns `rows` unchanged.
+    pub(crate) fn tally(&mut self, rows: &Vec<Row>) -> Option<RowsTally> {
+        if !self.active || rows.len() < self.upto || !meter_carry_enabled() {
+            return None;
+        }
+        let fresh = estimate_rows_heap(&rows[self.upto..]);
+        self.upto = rows.len();
+        self.rows_heap = self.rows_heap.saturating_add(fresh);
+        Some(RowsTally {
+            ptr: rows.as_ptr() as usize,
+            len: rows.len(),
+            cap: rows.capacity(),
+            heap: self.rows_heap,
+        })
     }
 
     /// Account `bytes` of operator state.
@@ -1335,6 +1523,12 @@ fn round_up(value: usize, multiple: usize) -> usize {
     value.div_ceil(multiple).saturating_mul(multiple)
 }
 
+/// [`alloc`] for callers outside this module (3.7).
+#[inline]
+pub(crate) fn alloc_bytes(size: usize) -> usize {
+    alloc(size)
+}
+
 /// Bytes malloc hands out for a request of `size` bytes.
 #[inline]
 fn alloc(size: usize) -> usize {
@@ -1367,12 +1561,227 @@ fn string_heap(s: &str, capacity: usize) -> usize {
 }
 
 fn map_heap(map: &std::collections::BTreeMap<String, RuntimeValue>) -> usize {
+    map_heap_in(map, &mut SharedNodeHeaps::default())
+}
+
+fn map_heap_in(
+    map: &std::collections::BTreeMap<String, RuntimeValue>,
+    memo: &mut SharedNodeHeaps,
+) -> usize {
     map.iter()
-        .map(|(k, v)| string_heap(k, k.capacity()).saturating_add(estimate_value_bytes(v)))
+        .map(|(k, v)| string_heap(k, k.capacity()).saturating_add(value_heap_in(v, memo)))
         .fold(
             btree_nodes(map.len(), STRING_SIZE + VALUE_SIZE),
             usize::saturating_add,
         )
+}
+
+/// The [`node_heap`] of the nodes one estimate meets more than once (3.7).
+///
+/// A node value is shared by every row that holds it (an expansion's input
+/// node is held by each of its output rows), and each holder is still
+/// charged the whole node, as when every row owned a copy. Within one
+/// estimate over borrowed rows nothing can change or free a node, so a node
+/// met again (same allocation) has the size computed the first time: the
+/// estimate is the same number, computed once per shared node instead of
+/// once per holder. A node with a single holder is never looked up. Lives
+/// for one estimate call only, so an address can never be reused under it.
+#[derive(Default)]
+struct SharedNodeHeaps {
+    seen: HashMap<usize, usize, BuildHasherDefault<AddressHasher>>,
+}
+
+impl SharedNodeHeaps {
+    fn node(&mut self, node: &Arc<NodeValue>) -> usize {
+        if row_heap_memo_enabled() {
+            return node_heap_remembered(node);
+        }
+        if Arc::strong_count(node) == 1 || !shared_heap_memo_enabled() {
+            return node_heap(node);
+        }
+        *self
+            .seen
+            .entry(Arc::as_ptr(node) as usize)
+            .or_insert_with(|| node_heap(node))
+    }
+}
+
+/// Multiplicative hash of an allocation address (the low bits are
+/// alignment, so they are shifted out first).
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_usize(&mut self, address: usize) {
+        self.0 = ((address as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// `NAMIDB_SHARED_HEAP_MEMO=0` sizes every holder of a shared node from
+/// scratch, as before 3.7 (same numbers, slower).
+fn shared_heap_memo_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_SHARED_HEAP_MEMO"))
+}
+
+thread_local! {
+    static ROW_HEAP_MEMO_FORCED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 3.7: whether node values and rows remember their heap estimate
+/// (`NodeValue::heap`, `Bindings::cached_heap`) so the accounting sizes each
+/// once instead of walking every row and node property at every operator
+/// boundary. `NAMIDB_ROW_HEAP_MEMO=0` walks them every time, as before (the
+/// same numbers, slower).
+pub(crate) fn row_heap_memo_enabled() -> bool {
+    if let Some(forced) = ROW_HEAP_MEMO_FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_ROW_HEAP_MEMO"))
+}
+
+/// Force [`row_heap_memo_enabled`] for the calling thread (`None` restores
+/// the process setting); differential tests.
+#[doc(hidden)]
+pub fn set_row_heap_memo_for_tests(on: Option<bool>) {
+    ROW_HEAP_MEMO_FORCED.with(|cell| cell.set(on));
+}
+
+/// [`node_heap`], remembered in the node (3.7). A node is changed in place
+/// only through code that forgets the memo (`NodeValue::properties_mut`,
+/// `NodeHeapMemo::forget`), and a copy starts without one; debug builds
+/// check every remembered size against a fresh walk.
+pub(crate) fn node_heap_remembered(node: &NodeValue) -> usize {
+    if let Some(bytes) = node.heap.get() {
+        debug_assert_eq!(bytes, node_heap(node), "a node's remembered heap is stale");
+        return bytes;
+    }
+    let bytes = node_heap(node);
+    node.heap.set(bytes);
+    bytes
+}
+
+/// Heap estimate of one binding's value, as a row's estimate counts it, and
+/// of a copy of it (`exec::row::Bindings` keeps its totals current with
+/// them).
+pub(crate) fn binding_value_heap(value: &RuntimeValue) -> (usize, usize) {
+    let mut memo = SharedNodeHeaps::default();
+    (
+        value_heap_in(value, &mut memo),
+        value_copy_heap_in(value, &mut memo),
+    )
+}
+
+/// [`binding_value_heap`] plus the name, counted as the `String` key a row
+/// used to own.
+pub(crate) fn binding_entry_heap(name: &str, value: &RuntimeValue) -> (usize, usize) {
+    let key = string_heap(name, name.len());
+    let (own, copy) = binding_value_heap(value);
+    (key.saturating_add(own), key.saturating_add(copy))
+}
+
+/// [`value_heap_in`] of a copy of `value` (`Clone`): a copied string,
+/// list, byte or vector buffer holds exactly its length; node values are
+/// shared, not copied.
+fn value_copy_heap_in(value: &RuntimeValue, memo: &mut SharedNodeHeaps) -> usize {
+    match value {
+        RuntimeValue::String(s) => string_heap(s, s.len()),
+        RuntimeValue::Bytes(b) => alloc(b.len()),
+        RuntimeValue::Vector(v) => alloc(v.len().saturating_mul(4)),
+        RuntimeValue::Vector8 { codes, .. } => alloc(codes.len()),
+        RuntimeValue::List(items) | RuntimeValue::Path(items) => items
+            .iter()
+            .map(|item| value_copy_heap_in(item, memo))
+            .fold(
+                alloc(items.len().saturating_mul(VALUE_SIZE)),
+                usize::saturating_add,
+            ),
+        RuntimeValue::Map(map) => map_copy_heap_in(map, memo),
+        RuntimeValue::Rel(rel) => alloc(std::mem::size_of::<RelValue>())
+            .saturating_add(string_heap(&rel.edge_type, rel.edge_type.len()))
+            .saturating_add(map_copy_heap_in(&rel.properties, memo)),
+        RuntimeValue::Node(_)
+        | RuntimeValue::Null
+        | RuntimeValue::Bool(_)
+        | RuntimeValue::Integer(_)
+        | RuntimeValue::Float(_)
+        | RuntimeValue::Date(_)
+        | RuntimeValue::DateTime(_)
+        | RuntimeValue::Time { .. }
+        | RuntimeValue::Duration(_)
+        | RuntimeValue::Point(_) => value_heap_in(value, memo),
+    }
+}
+
+fn map_copy_heap_in(
+    map: &std::collections::BTreeMap<String, RuntimeValue>,
+    memo: &mut SharedNodeHeaps,
+) -> usize {
+    map.iter()
+        .map(|(k, v)| string_heap(k, k.len()).saturating_add(value_copy_heap_in(v, memo)))
+        .fold(
+            btree_nodes(map.len(), STRING_SIZE + VALUE_SIZE),
+            usize::saturating_add,
+        )
+}
+
+/// Heap estimate of a row's bindings: modelled as the
+/// `BTreeMap<String, RuntimeValue>` rows were before 3.7 (its tree nodes,
+/// each key and each value), so every budget sees the same numbers. The
+/// entries' part is remembered in the row once computed.
+fn bindings_heap_in(bindings: &super::row::Bindings, memo: &mut SharedNodeHeaps) -> usize {
+    let tree = btree_nodes(bindings.len(), STRING_SIZE + VALUE_SIZE);
+    let walk = |memo: &mut SharedNodeHeaps| {
+        bindings
+            .iter()
+            .map(|(k, v)| string_heap(k, k.len()).saturating_add(value_heap_in(v, memo)))
+            .fold(0usize, usize::saturating_add)
+    };
+    if !row_heap_memo_enabled() {
+        return tree.saturating_add(walk(memo));
+    }
+    let entries = match bindings.cached_heap() {
+        Some((own, copy)) => {
+            debug_assert_eq!(own, walk(memo), "a row's remembered heap is stale");
+            debug_assert_eq!(
+                copy,
+                bindings
+                    .iter()
+                    .map(|(k, v)| string_heap(k, k.len())
+                        .saturating_add(value_copy_heap_in(v, memo)))
+                    .fold(0usize, usize::saturating_add),
+                "a row's remembered copy heap is stale"
+            );
+            own
+        }
+        None => {
+            let (own, copy) = bindings
+                .iter()
+                .map(|(k, v)| {
+                    let key = string_heap(k, k.len());
+                    (
+                        key.saturating_add(value_heap_in(v, memo)),
+                        key.saturating_add(value_copy_heap_in(v, memo)),
+                    )
+                })
+                .fold((0usize, 0usize), |(a, b), (x, y)| {
+                    (a.saturating_add(x), b.saturating_add(y))
+                });
+            bindings.remember_heap((own, copy));
+            own
+        }
+    };
+    tree.saturating_add(entries)
 }
 
 pub(crate) fn node_heap(node: &NodeValue) -> usize {
@@ -1386,7 +1795,26 @@ pub(crate) fn node_heap(node: &NodeValue) -> usize {
         );
     alloc(std::mem::size_of::<NodeValue>())
         .saturating_add(labels)
-        .saturating_add(map_heap(&node.properties))
+        .saturating_add(node_props_heap(&node.properties))
+}
+
+/// Heap bytes of a node's property map (3.7): its one entry vector (by
+/// capacity), each key that owns its string (an interned key owns none: the
+/// process-wide interner is bounded and shared), and every value's heap.
+fn node_props_heap(props: &super::value::NodeProps) -> usize {
+    let mut memo = SharedNodeHeaps::default();
+    props
+        .entries()
+        .iter()
+        .map(|(k, v)| alloc(k.owned_len()).saturating_add(value_heap_in(v, &mut memo)))
+        .fold(
+            alloc(
+                props
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(super::value::PropKey, RuntimeValue)>()),
+            ),
+            usize::saturating_add,
+        )
 }
 
 fn rel_heap(rel: &RelValue) -> usize {
@@ -1395,8 +1823,8 @@ fn rel_heap(rel: &RelValue) -> usize {
         .saturating_add(map_heap(&rel.properties))
 }
 
-fn list_heap(items: &Vec<RuntimeValue>) -> usize {
-    items.iter().map(estimate_value_bytes).fold(
+fn list_heap_in(items: &Vec<RuntimeValue>, memo: &mut SharedNodeHeaps) -> usize {
+    items.iter().map(|item| value_heap_in(item, memo)).fold(
         alloc(items.capacity().saturating_mul(VALUE_SIZE)),
         usize::saturating_add,
     )
@@ -1404,6 +1832,10 @@ fn list_heap(items: &Vec<RuntimeValue>) -> usize {
 
 /// Heap bytes owned by one value, not counting the value's own inline slot.
 pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
+    value_heap_in(value, &mut SharedNodeHeaps::default())
+}
+
+fn value_heap_in(value: &RuntimeValue, memo: &mut SharedNodeHeaps) -> usize {
     match value {
         RuntimeValue::Null
         | RuntimeValue::Bool(_)
@@ -1418,9 +1850,9 @@ pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
         RuntimeValue::Bytes(b) => alloc(b.capacity()),
         RuntimeValue::Vector(v) => alloc(v.capacity().saturating_mul(4)),
         RuntimeValue::Vector8 { codes, .. } => alloc(codes.capacity()),
-        RuntimeValue::List(items) | RuntimeValue::Path(items) => list_heap(items),
-        RuntimeValue::Map(map) => map_heap(map),
-        RuntimeValue::Node(node) => node_heap(node),
+        RuntimeValue::List(items) | RuntimeValue::Path(items) => list_heap_in(items, memo),
+        RuntimeValue::Map(map) => map_heap_in(map, memo),
+        RuntimeValue::Node(node) => memo.node(node),
         RuntimeValue::Rel(rel) => rel_heap(rel),
     }
 }
@@ -1428,21 +1860,27 @@ pub fn estimate_value_bytes(value: &RuntimeValue) -> usize {
 /// Heap bytes of a value vector: its buffer (by capacity) plus every
 /// value's heap.
 pub fn estimate_values_bytes(values: &Vec<RuntimeValue>) -> usize {
-    list_heap(values)
+    list_heap_in(values, &mut SharedNodeHeaps::default())
 }
 
 /// Heap bytes owned by one row, not counting the row's own inline slot.
 pub fn estimate_row_bytes(row: &Row) -> usize {
-    map_heap(&row.bindings)
+    bindings_heap_in(&row.bindings, &mut SharedNodeHeaps::default())
+}
+
+/// [`estimate_row_bytes`] summed over `rows`, sizing each shared node once.
+pub(crate) fn estimate_rows_heap(rows: &[Row]) -> usize {
+    let mut memo = SharedNodeHeaps::default();
+    rows.iter()
+        .map(|row| bindings_heap_in(&row.bindings, &mut memo))
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Heap bytes of a whole row vector: its buffer (by capacity) plus every
 /// row's heap.
 pub fn estimate_row_vec_bytes(rows: &Vec<Row>) -> usize {
-    rows.iter().map(estimate_row_bytes).fold(
-        alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>())),
-        usize::saturating_add,
-    )
+    alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()))
+        .saturating_add(estimate_rows_heap(rows))
 }
 
 /// Heap bytes of a shared binding name. Factor nodes usually share one
@@ -1515,10 +1953,13 @@ pub fn estimate_factor_set_bytes(set: &FactorRowSet) -> usize {
 /// counted at twice their length to cover escaping, numbers at their
 /// longest form.
 pub fn estimate_value_text_bytes(value: &RuntimeValue) -> usize {
-    let props = |map: &std::collections::BTreeMap<String, RuntimeValue>| {
-        map.iter()
+    fn entries_text<'a>(entries: impl Iterator<Item = (&'a str, &'a RuntimeValue)>) -> usize {
+        entries
             .map(|(k, v)| (2 * k.len() + 4).saturating_add(estimate_value_text_bytes(v)))
             .fold(2usize, usize::saturating_add)
+    }
+    let props = |map: &std::collections::BTreeMap<String, RuntimeValue>| {
+        entries_text(map.iter().map(|(k, v)| (k.as_str(), v)))
     };
     match value {
         RuntimeValue::Null => 4,
@@ -1544,7 +1985,7 @@ pub fn estimate_value_text_bytes(value: &RuntimeValue) -> usize {
             .iter()
             .map(|l| 2 * l.len() + 3)
             .fold(96usize, usize::saturating_add)
-            .saturating_add(props(&node.properties)),
+            .saturating_add(entries_text(node.properties.iter())),
         RuntimeValue::Rel(rel) => {
             (128 + 2 * rel.edge_type.len()).saturating_add(props(&rel.properties))
         }
@@ -1615,6 +2056,249 @@ mod tests {
         Row::new()
             .with("i", RuntimeValue::Integer(i))
             .with("s", RuntimeValue::String(i.to_string()))
+    }
+
+    /// 3.7: rows that share node values are sized exactly as if each held
+    /// its own copy, with the memo on or off and whatever the nesting.
+    #[test]
+    fn shared_nodes_are_charged_to_every_holder() {
+        let node = |name: &str| {
+            Arc::new(NodeValue {
+                heap: Default::default(),
+                id: namidb_core::id::NodeId::new(),
+                labels: ["Person".to_string()]
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into(),
+                properties: [
+                    ("name".to_string(), RuntimeValue::String(name.repeat(40))),
+                    ("n".to_string(), RuntimeValue::Integer(1)),
+                ]
+                .into_iter()
+                .collect(),
+            })
+        };
+        let (a, b) = (node("a"), node("b"));
+        let shared: Vec<Row> = (0..50)
+            .map(|i| {
+                Row::new()
+                    .with("a", RuntimeValue::Node(a.clone()))
+                    .with(
+                        "xs",
+                        RuntimeValue::List(vec![
+                            RuntimeValue::Node(a.clone()),
+                            RuntimeValue::Node(b.clone()),
+                        ]),
+                    )
+                    .with("i", RuntimeValue::Integer(i))
+            })
+            .collect();
+        // The same rows with every node a private copy.
+        let copied: Vec<Row> = shared
+            .iter()
+            .map(|row| {
+                let mut out = Row::new();
+                for (k, v) in &row.bindings {
+                    let deep = match v {
+                        RuntimeValue::Node(n) => RuntimeValue::Node(Arc::new((**n).clone())),
+                        RuntimeValue::List(items) => RuntimeValue::List(
+                            items
+                                .iter()
+                                .map(|item| match item {
+                                    RuntimeValue::Node(n) => {
+                                        RuntimeValue::Node(Arc::new((**n).clone()))
+                                    }
+                                    other => other.clone(),
+                                })
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    };
+                    out.set(k.clone(), deep);
+                }
+                out
+            })
+            .collect();
+        let expected = estimate_row_vec_bytes(&copied);
+        assert_eq!(estimate_row_vec_bytes(&shared), expected);
+        let per_row: usize = shared.iter().map(estimate_row_bytes).sum();
+        assert_eq!(
+            alloc(shared.capacity() * std::mem::size_of::<Row>()) + per_row,
+            expected
+        );
+        let mut meter = GrowthMeter::new();
+        meter.active = true;
+        meter.observe(&shared).unwrap();
+        let mut copied_meter = GrowthMeter::new();
+        copied_meter.active = true;
+        copied_meter.observe(&copied).unwrap();
+        assert_eq!(meter.bytes, copied_meter.bytes);
+    }
+
+    /// 3.7: a node's remembered size equals a fresh walk, also after the
+    /// node is changed in place or copied, with the memo on or off.
+    #[test]
+    fn remembered_node_sizes_equal_a_fresh_walk() {
+        for memo in [true, false] {
+            set_row_heap_memo_for_tests(Some(memo));
+            let mut node = Arc::new(NodeValue::new(
+                namidb_core::id::NodeId::new(),
+                ["Person".to_string()]
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into(),
+                [("name".to_string(), RuntimeValue::String("a".repeat(50)))]
+                    .into_iter()
+                    .collect(),
+            ));
+            let value = RuntimeValue::Node(node.clone());
+            assert_eq!(estimate_value_bytes(&value), node_heap(&node));
+            assert_eq!(estimate_value_bytes(&value), node_heap(&node));
+            drop(value);
+            Arc::make_mut(&mut node)
+                .properties_mut()
+                .insert("bio".into(), RuntimeValue::String("b".repeat(300)));
+            let value = RuntimeValue::Node(node.clone());
+            assert_eq!(estimate_value_bytes(&value), node_heap(&node));
+            let copy = RuntimeValue::Node(Arc::new((*node).clone()));
+            assert_eq!(estimate_value_bytes(&copy), estimate_value_bytes(&value));
+        }
+        set_row_heap_memo_for_tests(None);
+    }
+
+    /// The pre-3.7 estimate of one row: its bindings as the
+    /// `BTreeMap<String, RuntimeValue>` they were, every node walked.
+    fn map_model_bytes(row: &Row) -> usize {
+        let forced = ROW_HEAP_MEMO_FORCED.with(std::cell::Cell::get);
+        set_row_heap_memo_for_tests(Some(false));
+        let mut memo = SharedNodeHeaps::default();
+        let bytes = row
+            .bindings
+            .iter()
+            .map(|(k, v)| alloc(k.len()) + value_heap_in(v, &mut memo))
+            .sum::<usize>()
+            + btree_nodes(row.bindings.len(), STRING_SIZE + VALUE_SIZE);
+        set_row_heap_memo_for_tests(forced);
+        bytes
+    }
+
+    fn sample_rows() -> Vec<Row> {
+        let node = |name: &str, n: i64| {
+            Arc::new(NodeValue::new(
+                namidb_core::id::NodeId::new(),
+                ["Person".to_string(), "Post".to_string()]
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into(),
+                [
+                    ("name".to_string(), RuntimeValue::String(name.repeat(30))),
+                    ("n".to_string(), RuntimeValue::Integer(n)),
+                    (
+                        "tags".to_string(),
+                        RuntimeValue::List(vec![RuntimeValue::String("t".into()); 5]),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ))
+        };
+        let shared = node("shared", 0);
+        (0..40)
+            .map(|i| {
+                let rel = RelValue {
+                    edge_type: "KNOWS".into(),
+                    src: namidb_core::id::NodeId::new(),
+                    dst: namidb_core::id::NodeId::new(),
+                    properties: [("since".to_string(), RuntimeValue::Integer(i))]
+                        .into_iter()
+                        .collect(),
+                    ordinal: 0,
+                };
+                Row::new()
+                    .with("a", RuntimeValue::Node(shared.clone()))
+                    .with("b", RuntimeValue::Node(node("b", i)))
+                    .with("r", RuntimeValue::Rel(Box::new(rel)))
+                    .with("s", RuntimeValue::String("x".repeat(i as usize)))
+                    .with(
+                        "m",
+                        RuntimeValue::Map(
+                            [("k".to_string(), RuntimeValue::Float(1.5))]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    )
+                    .with("i", RuntimeValue::Integer(i))
+                    .with("slack", {
+                        // Spare capacity, which a copy of the row does not have.
+                        let mut items = Vec::with_capacity(64);
+                        items.push(RuntimeValue::String(String::with_capacity(200)));
+                        items.push(RuntimeValue::Integer(i));
+                        RuntimeValue::List(items)
+                    })
+            })
+            .collect()
+    }
+
+    /// 3.7 (cheap rows): a row's estimate is never below the estimate of
+    /// the map it replaced, with the remembered sizes on or off, and the
+    /// sizes a row and its nodes remember stay equal to a fresh walk through
+    /// inserts, overwrites, removals, in-place changes and copies.
+    #[test]
+    fn remembered_row_and_node_sizes_equal_the_map_model() {
+        for memo in [true, false] {
+            set_row_heap_memo_for_tests(Some(memo));
+            let mut rows = sample_rows();
+            for row in &rows {
+                assert!(estimate_row_bytes(row) >= map_model_bytes(row));
+                assert_eq!(estimate_row_bytes(row), map_model_bytes(row));
+            }
+            let before: usize = rows.iter().map(map_model_bytes).sum();
+            assert_eq!(estimate_rows_heap(&rows), before);
+            // Copies of estimated rows are charged what they own.
+            let copies = rows.clone();
+            for (copy, row) in copies.iter().zip(&rows) {
+                assert_eq!(estimate_row_bytes(copy), map_model_bytes(copy));
+                assert!(estimate_row_bytes(copy) < estimate_row_bytes(row));
+                let again = copy.clone().with("j", RuntimeValue::Integer(1));
+                assert_eq!(estimate_row_bytes(&again), map_model_bytes(&again));
+            }
+            // Change rows whose sizes are now remembered.
+            for (i, row) in rows.iter_mut().enumerate() {
+                match i % 5 {
+                    0 => {
+                        row.set("s", RuntimeValue::String("y".repeat(100)));
+                    }
+                    1 => {
+                        row.bindings.remove("b");
+                    }
+                    2 => {
+                        if let Some(RuntimeValue::Node(n)) = row.bindings.get_mut("b") {
+                            Arc::make_mut(n)
+                                .properties_mut()
+                                .insert("extra".into(), RuntimeValue::String("z".repeat(70)));
+                        }
+                    }
+                    3 => {
+                        row.set("new", RuntimeValue::List(vec![RuntimeValue::Integer(1); 9]));
+                    }
+                    _ => {
+                        let copy = row.clone();
+                        *row = copy.with("i", RuntimeValue::String("w".repeat(40)));
+                    }
+                }
+                assert_eq!(estimate_row_bytes(row), map_model_bytes(row), "row {i}");
+            }
+            let after: usize = rows.iter().map(map_model_bytes).sum();
+            assert_eq!(estimate_rows_heap(&rows), after);
+            // A node changed in place after its size was remembered.
+            if let Some(RuntimeValue::Node(n)) = rows[3].bindings.get_mut("a") {
+                let n = Arc::make_mut(n);
+                n.properties_mut()
+                    .insert("big".into(), RuntimeValue::String("q".repeat(500)));
+            }
+            assert_eq!(estimate_row_bytes(&rows[3]), map_model_bytes(&rows[3]));
+        }
+        set_row_heap_memo_for_tests(None);
     }
 
     #[test]

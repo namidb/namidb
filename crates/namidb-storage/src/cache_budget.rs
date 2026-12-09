@@ -24,6 +24,31 @@ use crate::range_cache::DEFAULT_RAM_PAGE_CACHE_MAX_BYTES;
 /// Default aggregate capacity of all process-wide caches: 1 GiB.
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Without `NAMIDB_NODE_CACHE_BUDGET_MIB`, the node-view tier is reserved
+/// `NAMIDB_CACHE_MAX_BYTES / DEFAULT_NODE_VIEW_SHARE_DIVISOR` before the other
+/// tiers are fitted into the rest.
+///
+/// Decoded node views are the last tier a read reaches before an endpoint's
+/// properties are in hand, and a miss there re-decodes the record even when
+/// every tier below it hits. Fitted proportionally beside the other tiers'
+/// legacy requests (about 4 GiB in all), its 256 MiB request got about
+/// 65 MiB of the 1 GiB default: a two-hop read that touches a few hundred
+/// thousand views then missed on nearly every one, at any eviction policy.
+pub const DEFAULT_NODE_VIEW_SHARE_DIVISOR: usize = 4;
+
+/// The in-memory label-membership arrays get `1 / LABEL_MEMBER_SHARE_DIVISOR`
+/// of the graph-topology (adjacency) tier. A label array costs 16 bytes per
+/// labelled node of an SST; a CSR costs about as much per edge, and graphs
+/// have far more edges than nodes.
+pub const LABEL_MEMBER_SHARE_DIVISOR: usize = 8;
+
+/// Share of the range-page tier lent to decoded paged-index pages (3.7).
+pub const INDEX_PAGE_SHARE_DIVISOR: usize = 16;
+
+/// Share of the range-page tier lent to decoded full-text posting and
+/// dictionary blocks (3.7).
+pub const TEXT_BLOCK_SHARE_DIVISOR: usize = 8;
+
 const CACHE_TIER_COUNT: usize = 12;
 
 /// Effective capacities after applying the process-wide maximum.
@@ -56,15 +81,24 @@ pub struct CacheCapacities {
     pub(crate) range_page_bytes: usize,
     pub(crate) node_view_bytes: usize,
     pub(crate) adjacency_bytes: usize,
+    /// 3.7: the projected-read cache (structural indexes and decoded
+    /// property pages, `read::projected_read`), reserved inside the maximum
+    /// before the other tiers are fitted; see
+    /// [`projected_read_reservation`]. Not one of the proportional tiers.
+    pub(crate) projected_read_bytes: usize,
 }
 
 impl CacheCapacities {
     fn requested_from_env(max_bytes: usize) -> Self {
         let sst_enabled = env_enabled("NAMIDB_SST_CACHE");
         let node_enabled = env_enabled("NAMIDB_NODE_CACHE");
-        // A complete CSR is O(edge_count) resident state. Unlike the small,
-        // bounded SST/node caches it is an explicit latency-for-memory opt-in.
-        let adjacency_enabled = env_opt_in("NAMIDB_ADJACENCY");
+        // The CSR tier is on by default (3.7) and `NAMIDB_ADJACENCY=0` turns
+        // it off. A CSR is O(edge count) per edge type, so without an explicit
+        // `NAMIDB_ADJACENCY_BUDGET_MIB` it asks for the larger of the legacy
+        // default and a quarter of the process maximum; the proportional
+        // split below still keeps every tier inside that maximum, and a CSR
+        // that does not fit is simply served from the paged SST path.
+        let adjacency_enabled = crate::adjacency::adjacency_enabled();
 
         let sst = |name, default_mib| {
             if sst_enabled {
@@ -131,10 +165,15 @@ impl CacheCapacities {
                 0
             },
             adjacency_bytes: if adjacency_enabled {
-                legacy_budget_bytes("NAMIDB_ADJACENCY_BUDGET_MIB", DEFAULT_ADJACENCY_BUDGET_MIB)
+                if std::env::var_os("NAMIDB_ADJACENCY_BUDGET_MIB").is_some() {
+                    legacy_budget_bytes("NAMIDB_ADJACENCY_BUDGET_MIB", DEFAULT_ADJACENCY_BUDGET_MIB)
+                } else {
+                    (DEFAULT_ADJACENCY_BUDGET_MIB * 1024 * 1024).max(max_bytes / 4)
+                }
             } else {
                 0
             },
+            projected_read_bytes: 0,
         }
     }
 
@@ -178,6 +217,37 @@ impl CacheCapacities {
         }
 
         Self::from_array(max_bytes, scaled)
+    }
+
+    /// [`Self::scaled_with_search_reservation`] with the node-view tier's
+    /// default share reserved as well (`node_reservation`, `None` when
+    /// `NAMIDB_NODE_CACHE_BUDGET_MIB` is set or the tier is off: the tier
+    /// then keeps its proportional legacy request). An explicit search
+    /// reservation comes first; the node-view share is clamped to what it
+    /// leaves; every other tier is fitted into the remainder.
+    fn scaled_with_reservations(
+        mut self,
+        max_bytes: usize,
+        search_reservation: Option<usize>,
+        node_reservation: Option<usize>,
+    ) -> Self {
+        let Some(node_reservation) = node_reservation else {
+            return self.scaled_with_search_reservation(max_bytes, search_reservation);
+        };
+        if max_bytes == 0 {
+            return self.scaled_to(0);
+        }
+        let search_reserved = match search_reservation {
+            Some(search) if self.search_index_bytes > 0 => search.min(max_bytes),
+            _ => 0,
+        };
+        let node_reserved = node_reservation.min(max_bytes - search_reserved);
+        self.node_view_bytes = 0;
+        let mut resolved =
+            self.scaled_with_search_reservation(max_bytes - node_reserved, search_reservation);
+        resolved.max_bytes = max_bytes;
+        resolved.node_view_bytes = node_reserved;
+        resolved
     }
 
     /// Resolve an optional dedicated search-index assignment without ever
@@ -240,6 +310,7 @@ impl CacheCapacities {
             range_page_bytes: values[9],
             node_view_bytes: values[10],
             adjacency_bytes: values[11],
+            projected_read_bytes: 0,
         }
     }
 
@@ -267,7 +338,34 @@ impl CacheCapacities {
     /// resident memory tier, so enabling NVMe never adds an unaccounted fixed
     /// buffer on top of `NAMIDB_CACHE_MAX_BYTES`.
     pub fn range_page_capacity_bytes(&self) -> usize {
-        self.range_page_bytes
+        self.range_page_bytes - self.index_page_capacity_bytes() - self.text_block_capacity_bytes()
+    }
+
+    /// Ceiling of the decoded full-text block cache (3.7, see
+    /// `sst::text::v4` `v4_block_cache.rs`): `1 / TEXT_BLOCK_SHARE_DIVISOR`
+    /// of the range-page tier, taken out of it, so the sum of every tier is
+    /// unchanged. The blocks it keeps are decoded copies of pages that tier
+    /// would otherwise hold. `0` without the `text-index` feature or when
+    /// `NAMIDB_TEXT_BLOCK_CACHE=0`.
+    pub fn text_block_capacity_bytes(&self) -> usize {
+        #[cfg(feature = "text-index")]
+        if crate::sst::text::v4::text_block_cache_env_enabled() {
+            return self.range_page_bytes / TEXT_BLOCK_SHARE_DIVISOR;
+        }
+        0
+    }
+
+    /// Ceiling of the decoded paged-index page cache (3.7, see
+    /// `sst::paged_index::page_cache`): `1 / INDEX_PAGE_SHARE_DIVISOR` of the
+    /// range-page tier, taken out of it, so the sum of every tier is
+    /// unchanged. The pages it keeps are decoded copies of pages that tier
+    /// would otherwise hold. `0` when `NAMIDB_INDEX_PAGE_CACHE=0`.
+    pub fn index_page_capacity_bytes(&self) -> usize {
+        if crate::sst::paged_index::index_page_cache_env_enabled() {
+            self.range_page_bytes / INDEX_PAGE_SHARE_DIVISOR
+        } else {
+            0
+        }
     }
 
     /// Effective `NodeViewCache` ceiling.
@@ -275,16 +373,89 @@ impl CacheCapacities {
         self.node_view_bytes
     }
 
-    /// Effective `AdjacencyCache` ceiling.
+    /// Effective `AdjacencyCache` ceiling: the graph-topology tier minus
+    /// the share lent to in-memory label membership.
     pub fn adjacency_capacity_bytes(&self) -> usize {
-        self.adjacency_bytes
+        self.adjacency_bytes - self.label_member_capacity_bytes()
+    }
+
+    /// Ceiling of the in-memory label-membership arrays
+    /// ([`crate::label_members`]): `1 / LABEL_MEMBER_SHARE_DIVISOR` of the
+    /// graph-topology tier, taken out of the adjacency share, so the sum of
+    /// every tier is unchanged. `0` when `NAMIDB_LABEL_MEMBERS=0` or the
+    /// adjacency tier is off.
+    pub fn label_member_capacity_bytes(&self) -> usize {
+        if crate::label_members::label_members_env_enabled() {
+            self.adjacency_bytes / LABEL_MEMBER_SHARE_DIVISOR
+        } else {
+            0
+        }
+    }
+
+    /// Effective projected-read cache ceiling (3.7).
+    pub fn projected_read_capacity_bytes(&self) -> usize {
+        self.projected_read_bytes
     }
 
     /// Sum of every effective shared-cache ceiling.
     pub fn total_capacity_bytes(&self) -> usize {
         self.as_array()
             .iter()
-            .fold(0usize, |sum, value| sum.saturating_add(*value))
+            .fold(self.projected_read_bytes, |sum, value| {
+                sum.saturating_add(*value)
+            })
+    }
+
+    /// [`Self::scaled_with_reservations`] with `projected_read` bytes
+    /// reserved first (clamped to `max_bytes`): the other tiers, the
+    /// node-view share and the search reservation included, are fitted into
+    /// what it leaves, so the sum stays within `max_bytes`.
+    fn scaled_with_projected_reservation(
+        self,
+        max_bytes: usize,
+        projected_read: usize,
+        search_reservation: Option<usize>,
+        node_reservation: Option<usize>,
+    ) -> Self {
+        let projected_read = projected_read.min(max_bytes);
+        let rest = max_bytes - projected_read;
+        let mut resolved = self.scaled_with_reservations(
+            rest,
+            search_reservation,
+            node_reservation.map(|share| share.min(rest)),
+        );
+        resolved.max_bytes = max_bytes;
+        resolved.projected_read_bytes = projected_read;
+        resolved
+    }
+}
+
+/// Byte budget of the projected-read cache, in MiB (3.7). `0` turns the
+/// cache, and with it the projected route, off.
+pub const PROJECTED_READ_CACHE_MIB_ENV: &str = "NAMIDB_PROJECTED_READ_CACHE_MIB";
+
+/// The projected-read cache's default share of `NAMIDB_CACHE_MAX_BYTES`.
+pub const DEFAULT_PROJECTED_READ_SHARE_DIVISOR: usize = 8;
+
+/// Ceiling of the projected-read cache's default share.
+pub const DEFAULT_PROJECTED_READ_CEILING: usize = 1024 * 1024 * 1024;
+
+/// The projected-read cache's reservation inside `max_bytes`:
+/// `NAMIDB_PROJECTED_READ_CACHE_MIB` when set (clamped to the maximum),
+/// otherwise an eighth of the maximum, at most 1 GiB; `0` when
+/// `NAMIDB_PROJECTED_NODE_READS=0` turns the route off.
+fn projected_read_reservation(max_bytes: usize) -> usize {
+    if crate::background::env_flag_off(crate::read::PROJECTED_NODE_READS_ENV) {
+        return 0;
+    }
+    match std::env::var(PROJECTED_READ_CACHE_MIB_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+    {
+        Some(mib) => mib.saturating_mul(1024 * 1024).min(max_bytes),
+        None => {
+            (max_bytes / DEFAULT_PROJECTED_READ_SHARE_DIVISOR).min(DEFAULT_PROJECTED_READ_CEILING)
+        }
     }
 }
 
@@ -357,9 +528,49 @@ pub fn validate_cache_configuration() -> Result<(), String> {
     Ok(())
 }
 
+/// 3.7: the process memory ceiling (`NAMIDB_MEMORY_MAX_BYTES`, resolved)
+/// the server runs under, `0` when none; see [`set_memory_ceiling_bytes`].
+static MEMORY_CEILING_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Share of the memory ceiling the caches get by default (3.7): the
+/// statements' working memory may reserve up to 75% of the ceiling (the
+/// server's query-memory pool), so caches and statements together fit under
+/// it by construction.
+pub const DEFAULT_CACHE_CEILING_PERCENT: usize = 25;
+
+/// `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING=0` keeps the 3.6 default (1 GiB
+/// whatever the ceiling).
+pub const CACHE_MAX_FROM_CEILING_ENV: &str = "NAMIDB_CACHE_MAX_BYTES_FROM_CEILING";
+
+/// Register the process memory ceiling before storage opens. The server
+/// calls it once at startup; `0` means none.
+pub fn set_memory_ceiling_bytes(bytes: usize) {
+    MEMORY_CEILING_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The default aggregate cache limit: [`DEFAULT_CACHE_MAX_BYTES`], or less
+/// under a small memory ceiling ([`DEFAULT_CACHE_CEILING_PERCENT`] of it).
+pub fn default_cache_max_bytes() -> usize {
+    default_cache_max_for(
+        MEMORY_CEILING_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        std::env::var(CACHE_MAX_FROM_CEILING_ENV)
+            .map_or(true, |value| !matches!(value.trim(), "0" | "off" | "false")),
+    )
+}
+
+fn default_cache_max_for(ceiling: usize, from_ceiling: bool) -> usize {
+    if !from_ceiling || ceiling == 0 {
+        return DEFAULT_CACHE_MAX_BYTES;
+    }
+    let share = ((ceiling as u128 * DEFAULT_CACHE_CEILING_PERCENT as u128) / 100) as usize;
+    DEFAULT_CACHE_MAX_BYTES.min(share)
+}
+
 /// Read the exact-byte aggregate cache limit.
 ///
-/// An unset value uses [`DEFAULT_CACHE_MAX_BYTES`]. The official server
+/// An unset value uses [`default_cache_max_bytes`]: 1 GiB, or a quarter of
+/// the process memory ceiling when that is smaller (3.7). The official server
 /// validates malformed values before opening storage. Embedded callers that
 /// bypass startup validation retain the historical fallback, but receive an
 /// explicit error log instead of a silent, potentially surprising 1 GiB cap.
@@ -371,14 +582,15 @@ pub fn cache_max_bytes() -> usize {
         false,
     ) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => DEFAULT_CACHE_MAX_BYTES,
+        Ok(None) => default_cache_max_bytes(),
         Err(error) => {
+            let fallback = default_cache_max_bytes();
             tracing::error!(
                 %error,
-                fallback_bytes = DEFAULT_CACHE_MAX_BYTES,
+                fallback_bytes = fallback,
                 "invalid aggregate cache limit; embedded caller bypassed startup validation"
             );
-            DEFAULT_CACHE_MAX_BYTES
+            fallback
         }
     }
 }
@@ -464,7 +676,12 @@ pub fn shared_cache_capacities() -> CacheCapacities {
     *CAPACITIES.get_or_init(|| {
         let max_bytes = cache_max_bytes();
         let capacities = CacheCapacities::requested_from_env(max_bytes)
-            .scaled_with_search_reservation(max_bytes, search_index_cache_max_bytes());
+            .scaled_with_projected_reservation(
+                max_bytes,
+                projected_read_reservation(max_bytes),
+                search_index_cache_max_bytes(),
+                default_node_view_reservation(max_bytes),
+            );
         tracing::info!(
             cache_max_bytes = capacities.max_bytes,
             cache_assigned_bytes = capacities.total_capacity_bytes(),
@@ -472,17 +689,21 @@ pub fn shared_cache_capacities() -> CacheCapacities {
             search_index_cache_bytes = capacities.search_index_capacity_bytes(),
             cache_path_registry_bytes = capacities.path_registry_capacity_bytes(),
             range_page_cache_bytes = capacities.range_page_capacity_bytes(),
+            index_page_cache_bytes = capacities.index_page_capacity_bytes(),
+            text_block_cache_bytes = capacities.text_block_capacity_bytes(),
             node_cache_bytes = capacities.node_view_capacity_bytes(),
             adjacency_cache_bytes = capacities.adjacency_capacity_bytes(),
+            label_member_cache_bytes = capacities.label_member_capacity_bytes(),
+            projected_read_cache_bytes = capacities.projected_read_capacity_bytes(),
             "resolved process-wide cache capacities"
         );
         // adjacency_cache_bytes=0 reads like a budget-split bug in the field
-        // (fourth field report, item 62); it is the opt-in tier's request.
+        // (fourth field report, item 62); say why.
         if capacities.adjacency_capacity_bytes() == 0 {
             tracing::info!(
-                "adjacency (CSR) cache disabled: it is opt-in by object-native \
-                 design; set NAMIDB_ADJACENCY=1 to enable and the split will \
-                 assign it a proportional share"
+                "adjacency (CSR) cache disabled: NAMIDB_ADJACENCY turns it off \
+                 or the cache maximum is 0; graph expansions read the paged \
+                 edge SST path"
             );
         }
         capacities
@@ -509,9 +730,34 @@ pub fn shared_cache_usage_bytes() -> usize {
         .as_ref()
         .map_or(0, |cache| cache.used_bytes());
     let range_pages = crate::range_cache::shared_range_cache_usage_bytes();
+    let label_members = crate::label_members::label_members_cache_bytes();
     sst.saturating_add(nodes)
         .saturating_add(adjacency)
+        .saturating_add(label_members)
         .saturating_add(range_pages)
+        .saturating_add(crate::read::projected_read_cache_bytes())
+        .saturating_add(crate::sst::paged_index::index_page_cache_bytes())
+        .saturating_add(text_block_cache_usage_bytes())
+}
+
+/// Bytes the decoded full-text block cache holds (0 without `text-index`).
+fn text_block_cache_usage_bytes() -> usize {
+    #[cfg(feature = "text-index")]
+    {
+        crate::sst::text::v4::text_block_cache_bytes()
+    }
+    #[cfg(not(feature = "text-index"))]
+    {
+        0
+    }
+}
+
+/// The node-view tier's default reservation (see
+/// [`DEFAULT_NODE_VIEW_SHARE_DIVISOR`]): `None` when the tier is off or
+/// `NAMIDB_NODE_CACHE_BUDGET_MIB` asks for an explicit proportional request.
+fn default_node_view_reservation(max_bytes: usize) -> Option<usize> {
+    (env_enabled("NAMIDB_NODE_CACHE") && std::env::var_os("NAMIDB_NODE_CACHE_BUDGET_MIB").is_none())
+        .then_some(max_bytes / DEFAULT_NODE_VIEW_SHARE_DIVISOR)
 }
 
 pub(crate) fn legacy_budget_bytes(name: &str, default_mib: usize) -> usize {
@@ -528,17 +774,30 @@ fn env_enabled(name: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn env_opt_in(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_cache_max_is_a_quarter_of_a_small_memory_ceiling() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        // No ceiling, or the switch off: 1 GiB as in 3.6.
+        assert_eq!(
+            super::default_cache_max_for(0, true),
+            DEFAULT_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            super::default_cache_max_for(GIB, false),
+            DEFAULT_CACHE_MAX_BYTES
+        );
+        // A 2 GiB container's 90% ceiling: a quarter of it.
+        let ceiling = 2 * GIB / 10 * 9;
+        assert_eq!(super::default_cache_max_for(ceiling, true), ceiling / 4);
+        // Large ceilings keep 1 GiB.
+        assert_eq!(
+            super::default_cache_max_for(16 * GIB, true),
+            DEFAULT_CACHE_MAX_BYTES
+        );
+    }
+
     use super::*;
 
     fn requested(values: [usize; CACHE_TIER_COUNT]) -> CacheCapacities {
@@ -600,6 +859,25 @@ mod tests {
     }
 
     #[test]
+    fn the_label_member_share_comes_out_of_the_adjacency_tier() {
+        let mut values = [0; CACHE_TIER_COUNT];
+        values[11] = 800 * 1024 * 1024;
+        let plan = requested(values);
+        let labels = plan.label_member_capacity_bytes();
+        if crate::label_members::label_members_env_enabled() {
+            assert_eq!(labels, 100 * 1024 * 1024);
+        } else {
+            assert_eq!(labels, 0);
+        }
+        assert_eq!(
+            plan.adjacency_capacity_bytes() + labels,
+            800 * 1024 * 1024,
+            "the two shares add up to the tier, so the total is unchanged"
+        );
+        assert_eq!(plan.total_capacity_bytes(), 800 * 1024 * 1024);
+    }
+
+    #[test]
     fn sub_tier_byte_max_is_distributed_without_overflow() {
         let plan = requested([1; CACHE_TIER_COUNT]).scaled_to(4);
         assert_eq!(plan.as_array(), [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -630,6 +908,130 @@ mod tests {
             requested([100; CACHE_TIER_COUNT]).scaled_with_search_reservation(512, Some(4_096));
         assert_eq!(plan.search_index_capacity_bytes(), 512);
         assert_eq!(plan.total_capacity_bytes(), 512);
+    }
+
+    /// The 3.6 default plan's requests (no search features), in MiB, with the
+    /// adjacency tier's `max / 4` at 1 GiB.
+    fn default_requests() -> CacheCapacities {
+        let mib = 1024 * 1024;
+        requested([
+            256 * mib,
+            256 * mib,
+            512 * mib,
+            64 * mib,
+            256 * mib,
+            256 * mib,
+            64 * mib,
+            0,
+            32 * mib,
+            1536 * mib,
+            256 * mib,
+            512 * mib,
+        ])
+    }
+
+    #[test]
+    fn the_projected_read_share_is_inside_the_maximum() {
+        let mib = 1024 * 1024;
+        for max in [
+            DEFAULT_CACHE_MAX_BYTES,
+            8 * DEFAULT_CACHE_MAX_BYTES,
+            64 * mib,
+            0,
+        ] {
+            let projected =
+                (max / DEFAULT_PROJECTED_READ_SHARE_DIVISOR).min(DEFAULT_PROJECTED_READ_CEILING);
+            let without = default_requests().scaled_with_reservations(
+                max,
+                None,
+                Some(max / DEFAULT_NODE_VIEW_SHARE_DIVISOR),
+            );
+            let plan = default_requests().scaled_with_projected_reservation(
+                max,
+                projected,
+                None,
+                Some(max / DEFAULT_NODE_VIEW_SHARE_DIVISOR),
+            );
+            assert_eq!(plan.projected_read_capacity_bytes(), projected);
+            assert_eq!(plan.max_bytes, max);
+            assert!(
+                plan.total_capacity_bytes() <= max,
+                "{max}: {} assigned",
+                plan.total_capacity_bytes()
+            );
+            // No tier grows to make room.
+            for (new, old) in plan.as_array().iter().zip(without.as_array()) {
+                assert!(*new <= old);
+            }
+        }
+        // An explicit request larger than the maximum is clamped to it.
+        let plan =
+            default_requests().scaled_with_projected_reservation(64 * mib, usize::MAX, None, None);
+        assert_eq!(plan.projected_read_capacity_bytes(), 64 * mib);
+        assert_eq!(plan.total_capacity_bytes(), 64 * mib);
+    }
+
+    #[test]
+    fn the_node_view_share_is_reserved_before_the_other_tiers_are_fitted() {
+        let max = DEFAULT_CACHE_MAX_BYTES;
+        let legacy = default_requests().scaled_with_reservations(max, None, None);
+        let plan = default_requests().scaled_with_reservations(
+            max,
+            None,
+            Some(max / DEFAULT_NODE_VIEW_SHARE_DIVISOR),
+        );
+        assert!(legacy.node_view_capacity_bytes() < 70 * 1024 * 1024);
+        assert_eq!(plan.node_view_capacity_bytes(), max / 4);
+        assert_eq!(plan.total_capacity_bytes(), max);
+        assert_eq!(plan.max_bytes, max);
+        // Every other tier shrinks in proportion, none grows.
+        for (index, (new, old)) in plan.as_array().iter().zip(legacy.as_array()).enumerate() {
+            if index != 10 {
+                assert!(*new <= old, "tier {index}: {new} > {old}");
+            }
+        }
+        // A large maximum: the share no longer forces the others to scale.
+        let big = 8 * DEFAULT_CACHE_MAX_BYTES;
+        let plan = default_requests().scaled_with_reservations(big, None, Some(big / 4));
+        assert_eq!(plan.node_view_capacity_bytes(), big / 4);
+        // The decoded index pages' and full-text blocks' shares come out of
+        // the range-page tier.
+        assert_eq!(
+            plan.range_page_capacity_bytes()
+                + plan.index_page_capacity_bytes()
+                + plan.text_block_capacity_bytes(),
+            1536 * 1024 * 1024
+        );
+        #[cfg(feature = "text-index")]
+        assert_eq!(
+            plan.text_block_capacity_bytes(),
+            1536 * 1024 * 1024 / TEXT_BLOCK_SHARE_DIVISOR
+        );
+        assert!(plan.total_capacity_bytes() <= big);
+    }
+
+    #[test]
+    fn an_explicit_search_reservation_comes_before_the_node_view_share() {
+        let plan = requested([100; CACHE_TIER_COUNT]).scaled_with_reservations(
+            1_000,
+            Some(900),
+            Some(250),
+        );
+        assert_eq!(plan.search_index_capacity_bytes(), 900);
+        assert_eq!(plan.node_view_capacity_bytes(), 100);
+        assert_eq!(plan.total_capacity_bytes(), 1_000);
+
+        let plan = requested([100; CACHE_TIER_COUNT]).scaled_with_reservations(
+            1_000,
+            Some(300),
+            Some(250),
+        );
+        assert_eq!(plan.search_index_capacity_bytes(), 300);
+        assert_eq!(plan.node_view_capacity_bytes(), 250);
+        assert_eq!(plan.total_capacity_bytes(), 1_000);
+
+        let plan = requested([100; CACHE_TIER_COUNT]).scaled_with_reservations(0, None, Some(250));
+        assert_eq!(plan.total_capacity_bytes(), 0);
     }
 
     #[test]

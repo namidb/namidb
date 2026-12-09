@@ -30,9 +30,12 @@ pub mod anchor_choice;
 pub mod anchor_inversion;
 // 3.6 fpl
 pub mod anchor_reselect;
+// 3.7
+pub mod bound_chain;
 pub mod correlated_lookup;
 pub mod decorrelation;
 pub mod edge_count_pushdown;
+pub mod first_by;
 pub mod join_conversion;
 pub mod join_reorder;
 pub mod label_scan;
@@ -46,6 +49,7 @@ pub mod pushdown;
 pub mod rel_index_seek;
 // 3.6 c-plan
 pub mod subquery_limit;
+pub mod topn_below_expand; // 3.7
 mod unique_lookup;
 #[cfg(feature = "vector-index")]
 pub mod vector_search;
@@ -92,6 +96,8 @@ pub fn optimize(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
     // fixpoint has settled: a scan the lookups turned into an id seek or an
     // index probe (`WHERE id(d) = $x`) is cheaper still and must keep it.
     let split = anchor_choice::apply_bound_endpoint_start(split, catalog);
+    // 3.7: the same for a chain of two or more hops whose far end is bound.
+    let split = bound_chain::apply_bound_chain_start(split, catalog);
     let settled = if split == settled {
         settled
     } else {
@@ -101,7 +107,11 @@ pub fn optimize(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {
     // edge types instead of enumerating paths. Last, on the final shape:
     // it needs the settled scan (pushed predicates, projection) and the
     // final Expand chain, and nothing downstream should reshape it.
-    path_count::apply_path_count(settled, catalog)
+    let counted = path_count::apply_path_count(settled, catalog);
+    // 3.7: a pure sort under a grouping read through `head(collect())`
+    // becomes a per-group arg-min. Last: it removes the sort the passes
+    // above may still reshape, and adds no property reads.
+    first_by::apply_first_by(counted)
 }
 
 fn optimize_to_fixpoint(plan: LogicalPlan, catalog: &StatsCatalog) -> LogicalPlan {

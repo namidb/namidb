@@ -100,7 +100,11 @@ pub use pipeline::{
     set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
     staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
 };
-pub use unique_seed::{unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats};
+pub use unique_seed::{
+    unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats, unique_population_scans,
+    unique_scan_max_rows, unique_scan_projection_enabled, unique_staged_tracking_enabled,
+    unique_staged_tracking_stats,
+};
 // 3.6 cf-writes
 pub use pipeline::{set_staging_during_commit_total_cap_for_tests, staging_request_exemptions};
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
@@ -250,15 +254,18 @@ impl WriterLocalCacheRegistry {
                 // Pressure evicts corpus-sized maps and advances their logical
                 // generation, but keeps the O(labels) exact-count vector hot.
                 // Pinned snapshots may retain an already-cloned old map; the
-                // generation bump prevents them from repopulating it.
-                property.reset_preserving_node_counts();
+                // generation bump prevents them from repopulating it. 3.7
+                // o-uniq: the committed memtable's claimant maps stay when
+                // they fit their budget (a pass changes no row).
+                property.reset_for_memory_pressure();
             }
             if let Some(unique) = unique {
                 // Safe with or without a staged overlay: the next probe
                 // reconstructs from that exact overlay, while rollback over
                 // an empty map is a no-op. Diagnostic counters intentionally
-                // live outside `reset` and remain monotonic.
-                unique.reset();
+                // live outside `reset` and remain monotonic. 3.7 o-uniq: a
+                // unique check in flight finishes on its seed first.
+                unique.reset_for_memory_pressure();
             }
         }
     }
@@ -429,6 +436,11 @@ pub struct WriterSession {
     /// nodes: it uses committed point batches plus a scalar, statement-local
     /// overlay instead of repeatedly walking all prior staged embeddings.
     staged_unique_overlay_rows_scanned: AtomicU64,
+    /// 3.7: the live memtable's version, as concurrent-write forks hold it.
+    /// A fork clones it when it starts; rows that later leave the live
+    /// memtable (a flush installs) stay resident for as long as such a fork
+    /// runs, and are counted in [`flush_rows_in_flight_bytes`] until then.
+    memtable_pin: Arc<MemtablePin>,
     /// First value type written for each DDL placeholder
     /// ([`PropertyDef::type_pending`]); the next flush commits them.
     pending_types: PendingTypes,
@@ -512,11 +524,7 @@ fn next_wal_seq_after(listed: &[crate::wal::WalSegmentRef]) -> u64 {
 /// matters). `None` (list the whole family, the 3.5 claim) when the manifest
 /// references no segment or `NAMIDB_CLAIM_WAL_LIST=full`.
 fn claim_wal_floor(manifest: &crate::manifest::Manifest) -> Option<u64> {
-    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let full = *FULL.get_or_init(|| {
-        std::env::var("NAMIDB_CLAIM_WAL_LIST").is_ok_and(|raw| raw.trim() == "full")
-    });
-    if full {
+    if claim_lists_whole_wal() {
         return None;
     }
     manifest
@@ -524,6 +532,15 @@ fn claim_wal_floor(manifest: &crate::manifest::Manifest) -> Option<u64> {
         .iter()
         .map(|segment| segment.seq)
         .max()
+}
+
+/// `NAMIDB_CLAIM_WAL_LIST=full`: a claim lists the whole WAL family (the
+/// 3.5 claim), with neither a floor nor a tail seek.
+fn claim_lists_whole_wal() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| {
+        std::env::var("NAMIDB_CLAIM_WAL_LIST").is_ok_and(|raw| raw.trim() == "full")
+    })
 }
 
 /// 3.6 r4-uniq (v4-wal-list-restart): how many manifest versions below
@@ -594,20 +611,108 @@ pub fn history_wal_floors() -> u64 {
     HISTORY_WAL_FLOORS.load(Ordering::Relaxed)
 }
 
+/// How a claim found its next WAL seq (`wal_list_route` in the open log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalListRoute {
+    /// No listing (the claim has not run).
+    #[default]
+    None,
+    /// Listed above the highest segment the claimed manifest references.
+    Floor,
+    /// The manifest references none: the highest segment was found with
+    /// one-page probes ([`crate::wal::WalStore::seek_highest_segment`]).
+    Seek,
+    /// The seek could not conclude and listed the whole family.
+    SeekFallback,
+    /// Listed above a floor found in older manifest versions
+    /// (`NAMIDB_WAL_TAIL_SEEK=off`).
+    History,
+    /// Listed the whole family.
+    Full,
+}
+
+impl WalListRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Floor => "floor",
+            Self::Seek => "seek",
+            Self::SeekFallback => "seek_fallback",
+            Self::History => "history",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// What finding a claim's next WAL seq cost.
+#[derive(Debug, Clone, Copy, Default)]
+struct WalListing {
+    route: WalListRoute,
+    /// One-page LIST probes of a seek.
+    probes: u32,
+}
+
+/// The next WAL seq above every visible segment, without a lower bound: a
+/// tail seek where the store supports it, the whole family otherwise.
+async fn next_wal_seq_unbounded(wal_store: &crate::wal::WalStore) -> Result<(u64, WalListing)> {
+    if !claim_lists_whole_wal() && wal_store.tail_seek_applies() {
+        let seek = wal_store.seek_highest_segment().await?;
+        let route = if seek.fell_back {
+            WalListRoute::SeekFallback
+        } else {
+            WalListRoute::Seek
+        };
+        let next = seek.highest.map_or(1, |seq| seq.saturating_add(1));
+        return Ok((
+            next,
+            WalListing {
+                route,
+                probes: seek.probes,
+            },
+        ));
+    }
+    let listed = wal_store.list_segments().await?;
+    Ok((
+        next_wal_seq_after(&listed),
+        WalListing {
+            route: WalListRoute::Full,
+            probes: 0,
+        },
+    ))
+}
+
 /// The next WAL seq for a claim over `manifest`, listing only above its
-/// [`claim_wal_floor`].
+/// [`claim_wal_floor`]; with no floor, a tail seek (3.7) or, with
+/// `NAMIDB_WAL_TAIL_SEEK=off`, a floor from older manifest versions.
 async fn claim_next_wal_seq(
     wal_store: &crate::wal::WalStore,
     manifest_store: &ManifestStore,
     manifest: &crate::manifest::Manifest,
-) -> Result<u64> {
+) -> Result<(u64, WalListing)> {
     let floor = match claim_wal_floor(manifest) {
-        Some(floor) => Some(floor),
-        None => history_wal_floor(manifest_store, manifest).await,
+        Some(floor) => Some((floor, WalListRoute::Floor)),
+        None if !claim_lists_whole_wal() && wal_store.tail_seek_applies() => {
+            // 3.7: the claimed manifest references no segment (a flushed
+            // namespace). Its older versions may not either (claims and
+            // maintenance commits of an idle namespace write none), and the
+            // family the restore point window keeps can hold hundreds of
+            // thousands of segments: find its highest one with a few
+            // one-page probes instead.
+            return next_wal_seq_unbounded(wal_store).await;
+        }
+        None => history_wal_floor(manifest_store, manifest)
+            .await
+            .map(|floor| (floor, WalListRoute::History)),
     };
-    let listed = wal_store.list_segments_after(floor).await?;
-    let from_floor = floor.map(|seq| seq.saturating_add(1)).unwrap_or(1);
-    Ok(next_wal_seq_after(&listed).max(from_floor))
+    let listed = wal_store
+        .list_segments_after(floor.map(|(seq, _)| seq))
+        .await?;
+    let from_floor = floor.map(|(seq, _)| seq.saturating_add(1)).unwrap_or(1);
+    let route = floor.map_or(WalListRoute::Full, |(_, route)| route);
+    Ok((
+        next_wal_seq_after(&listed).max(from_floor),
+        WalListing { route, probes: 0 },
+    ))
 }
 
 /// The refusal a session without a usable claim gives a mutation.
@@ -661,6 +766,10 @@ pub struct OpenReport {
     pub claim_advisory_deferred: bool,
     /// LIST of the WAL directory after the claim.
     pub wal_list: std::time::Duration,
+    /// How that listing found the next WAL seq.
+    pub wal_list_route: WalListRoute,
+    /// One-page LIST probes of a tail seek (0 for any other route).
+    pub wal_list_probes: u32,
     /// From the start of the open until the session could serve reads.
     pub ready: std::time::Duration,
     /// From the start of the open until the writer claim landed.
@@ -678,6 +787,12 @@ impl OpenReport {
         self.resolve = load.resolve;
         self.body = load.body;
         self.parse = load.parse;
+    }
+
+    fn record_wal_list(&mut self, listing: WalListing, elapsed: std::time::Duration) {
+        self.wal_list = elapsed;
+        self.wal_list_route = listing.route;
+        self.wal_list_probes = listing.probes;
     }
 
     fn record_claim(&mut self, claim: &crate::manifest::ClaimReport, elapsed: std::time::Duration) {
@@ -714,6 +829,8 @@ impl OpenReport {
             claim_advisory_deferred = self.claim_advisory_deferred,
             claim_rounds = self.claim_rounds,
             wal_list_ms = ms(self.wal_list),
+            wal_list_route = self.wal_list_route.as_str(),
+            wal_list_probes = self.wal_list_probes,
             deferred_claim = self.deferred_claim,
             bootstrapped = self.bootstrapped,
             wal_segments,
@@ -1044,7 +1161,10 @@ impl WriterSession {
         )
         .await
         {
-            Ok(next) => next,
+            Ok((next, listing)) => {
+                report.record_wal_list(listing, list_started.elapsed());
+                next
+            }
             Err(error) => {
                 if let ClaimState::Pending(pending) = &mut self.claim {
                     pending.landed = Some((claimed, fence, claim));
@@ -1052,7 +1172,6 @@ impl WriterSession {
                 return Err(error);
             }
         };
-        report.wal_list = list_started.elapsed();
         let records_replayed;
         let used_snapshot;
         if claimed.manifest.version == self.current.manifest.version.saturating_add(1) {
@@ -1254,9 +1373,9 @@ impl WriterSession {
                     (recovered, recover_started.elapsed())
                 };
                 let (claimed, (recovered, recover_elapsed)) = futures::join!(claim, recover);
-                let (claimed, listed, claim, claim_elapsed, wal_list) = claimed?;
+                let (claimed, (listed, listing), claim, claim_elapsed, wal_list) = claimed?;
                 report.record_claim(&claim, claim_elapsed);
-                report.wal_list = wal_list;
+                report.record_wal_list(listing, wal_list);
                 if claimed.0.manifest.wal_segments == loaded_manifest.wal_segments {
                     recovered_early = Some(recovered?);
                     report.recover = recover_elapsed;
@@ -1276,8 +1395,10 @@ impl WriterSession {
                 let loaded = manifest_store.bootstrap(writer_id).await?;
                 let fence = WriterFence::with_writer_id(loaded.manifest.epoch, writer_id);
                 let list_started = std::time::Instant::now();
-                let listed = next_wal_seq_after(&wal_store.list_segments().await?);
-                report.wal_list = list_started.elapsed();
+                // Above every segment already there, as a full listing
+                // answers.
+                let (listed, listing) = next_wal_seq_unbounded(&wal_store).await?;
+                report.record_wal_list(listing, list_started.elapsed());
                 ((loaded, fence), listed)
             }
             Err(other) => return Err(other),
@@ -1406,6 +1527,7 @@ impl WriterSession {
             poisoned: false,
             flush_lineage: next_flush_lineage(),
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
+            memtable_pin: Arc::default(),
             pending_types: PendingTypes::default(),
             open_report: report,
             claim,
@@ -1459,6 +1581,25 @@ impl WriterSession {
     /// records. O(memtable_size) for the BTreeMap clone.
     fn refresh_published(&mut self) {
         self.published_memtable = Arc::new(self.memtable.snapshot_view());
+    }
+
+    /// `bytes` of rows just left the live memtable (a flush installed, or a
+    /// flush under the lock ended). Forks that started before still read
+    /// the version that holds them: count the rows in
+    /// [`flush_rows_in_flight_bytes`] until the last of those forks ends,
+    /// and give later forks a fresh version. With no fork holding it the
+    /// rows are counted nowhere: nothing in a fork can keep them.
+    fn retire_memtable_rows(&mut self, bytes: usize) {
+        if bytes == 0 || Arc::strong_count(&self.memtable_pin) == 1 {
+            return;
+        }
+        self.memtable_pin.retire(bytes);
+        self.memtable_pin = Arc::default();
+    }
+
+    /// The live memtable's version as a concurrent-write fork holds it.
+    pub(crate) fn memtable_pin(&self) -> Arc<MemtablePin> {
+        Arc::clone(&self.memtable_pin)
     }
 
     /// Seed exact total/per-label cardinalities from manifest metadata without
@@ -1537,40 +1678,91 @@ impl WriterSession {
         // from the committed sidecars (one probe pass over the SSTs, plus the
         // staged overlay) instead of scanning the whole label, whose cost
         // grows with the graph. The seed journals the key like a MERGE seed.
+        let single_string = matches!(sorted.as_slice(), [(_, Value::Str(_))]);
+        // 3.7 o-uniq: a memory-pressure pass (on its own thread) waits for
+        // this check's seed and the probe that reads it, so a reset cannot
+        // send the check to a label scan.
+        let check = self.unique_index.begin_check();
+        let mut seeded = false;
         if let [(property, Value::Str(value))] = sorted.as_slice() {
-            if self.try_point_seed_unique(label, property, value).await? {
+            seeded = self.try_point_seed_unique(label, property, value).await?;
+            if seeded {
                 if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
                     return Ok(answer);
                 }
             }
-        } else if self
-            .try_point_seed_unique_any(label, &names, &values)
-            .await?
+        }
+        // 3.6 c-write (stress-4): any other indexable key or tuple. 3.7
+        // o-uniq: also a String key the String seed declined (a busy
+        // writer's staged-size cap, a batch's seed cap on a large label).
+        if (!single_string || (!seeded && unique_staged_tracking_enabled()))
+            && self
+                .try_point_seed_unique_any(label, &names, &values)
+                .await?
         {
-            // 3.6 c-write (stress-4): any other indexable key or tuple.
             if let Some(answer) = self.unique_index.probe(label, &names, &key, exclude) {
                 return Ok(answer);
             }
         }
+        // A pressure pass deferred meanwhile runs now, before the scan.
+        drop(check);
         // 3.6 fmw: a concurrent-write fork never pays a population scan.
         self.unique_index.refuse_population_in_fork(label)?;
         // Not populated yet: one label scan over the RYOW overlay — the same
         // source of truth the per-row scan fallback uses — then re-probe.
-        let views = self.overlay_snapshot().scan_label(label).await?;
-        if self.pending_has_node_mutations() {
-            // The overlay already contains staged node mutations whose prior
-            // tuples were not observed. Keep the map exact for RYOW, but mark
-            // it disposable if this pending batch is rolled back.
-            self.unique_index.populate_staged(
-                label,
-                &names,
-                views.iter().map(|v| (v.id, &v.properties)),
-            );
-        } else {
-            // An empty or edge-only batch cannot affect scan_label: this is a
-            // committed node baseline that can stay hot across rollback.
+        // 3.7 o-uniq: the scan reads only the constraint's properties and
+        // keeps only their keys, so the label is never materialised whole
+        // (`NAMIDB_UNIQUE_SCAN_PROJECTION=0` reads every property, as 3.6).
+        let staged = self.pending_has_node_mutations();
+        unique_seed::POPULATION_SCANS.fetch_add(1, Ordering::Relaxed);
+        if unique_scan_projection_enabled() {
+            // The decoded rows and the keys kept so far are charged to the
+            // statement's memory budget while the scan runs, so a label too
+            // large for it stops the statement with a memory error instead
+            // of growing the process past its limit.
+            let mut keys: Vec<(NodeId, crate::unique_index::UniqueKey)> = Vec::new();
+            let mut charge = crate::cancel::TransientCharge::new(0)?;
+            let mut uncharged = 0usize;
+            self.overlay_snapshot()
+                .visit_label_with_projection_charged(label, &names, |view| -> Result<()> {
+                    if let Some(key) =
+                        crate::unique_index::encode_node_key(&names, &view.properties)
+                    {
+                        uncharged = uncharged
+                            .saturating_add(crate::unique_index::unique_key_footprint(&key));
+                        keys.push((view.id, key));
+                        if uncharged >= POPULATION_CHARGE_STEP {
+                            charge.grow(std::mem::take(&mut uncharged))?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
             self.unique_index
-                .populate(label, &names, views.iter().map(|v| (v.id, &v.properties)));
+                .populate_keys(label, &names, keys.into_iter(), staged);
+            drop(charge);
+        } else {
+            let views = self.overlay_snapshot().scan_label(label).await?;
+            if staged {
+                // The overlay already contains staged node mutations whose
+                // prior tuples were not observed. Keep the map exact for
+                // RYOW, but mark it disposable if this pending batch is
+                // rolled back.
+                self.unique_index.populate_staged(
+                    label,
+                    &names,
+                    views.iter().map(|v| (v.id, &*v.properties)),
+                );
+            } else {
+                // An empty or edge-only batch cannot affect scan_label: this
+                // is a committed node baseline that can stay hot across
+                // rollback.
+                self.unique_index.populate(
+                    label,
+                    &names,
+                    views.iter().map(|v| (v.id, &*v.properties)),
+                );
+            }
         }
         Ok(self
             .unique_index
@@ -1679,8 +1871,8 @@ impl WriterSession {
                 }
                 let candidate = NodeView {
                     id: *id,
-                    labels,
-                    properties: record.properties,
+                    labels: labels.into(),
+                    properties: record.properties.into(),
                     lsn: entry.lsn,
                     schema_version: record.schema_version,
                 };
@@ -2267,8 +2459,8 @@ impl WriterSession {
                 }
                 Ok(StagedValue::Upsert(NodeView {
                     id,
-                    labels,
-                    properties: record.properties,
+                    labels: labels.into(),
+                    properties: record.properties.into(),
                     lsn: entry.lsn,
                     schema_version: record.schema_version,
                 }))
@@ -3300,6 +3492,11 @@ impl WriterSession {
             self.start_idle_search_generations().await?;
         }
         let frozen = self.memtable.freeze();
+        // `freeze` took the rows out of the live memtable: the flush holds
+        // them until it ends, and forks that started before may hold them
+        // after (see `retire_memtable_rows`).
+        let frozen_bytes = frozen.bytes_estimate();
+        let _in_flight = FlushRowsInFlight::hold(frozen_bytes);
         let mut restore = FrozenMemtableRestoreGuard::new(
             &mut self.memtable,
             &mut self.published_memtable,
@@ -3336,6 +3533,7 @@ impl WriterSession {
         // Release the guard's disjoint mutable field borrows before publishing
         // the newly committed manifest through the rest of the session.
         drop(restore);
+        self.retire_memtable_rows(frozen_bytes);
         self.install_current(outcome.committed.clone());
         // Drop cache side-map entries for SSTs this flush superseded, so the
         // (formerly insert-only) metadata/edge-stream/edge-reader maps do not
@@ -3528,7 +3726,9 @@ impl WriterSession {
             .commit(&self.fence, &self.current, next)
             .await?;
         self.install_current(committed.clone());
+        let live_before = self.memtable.bytes_estimate();
         let released = self.memtable.release_flushed(&frozen);
+        self.retire_memtable_rows(live_before.saturating_sub(self.memtable.bytes_estimate()));
         self.prune_sst_cache();
         self.refresh_published();
         // Same physical-tier resets as a synchronous flush (see `flush`).
@@ -5024,6 +5224,71 @@ pub struct BuiltBackgroundFlush {
     uploaded: crate::flush::UploadedFlush,
 }
 
+/// Bytes of memtable rows outside the live memtable that are still held, in
+/// every namespace of the process (see [`flush_rows_in_flight_bytes`]).
+static FLUSH_ROWS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 3.7: memtable rows that a flush took out of the live memtable and that
+/// are still held, process-wide, in bytes. [`WriterSession::memtable_bytes`]
+/// counts the live memtable only, while:
+/// - a flush under the writer lock holds the rows it froze until it ends
+///   (`freeze` empties the live memtable at once);
+/// - a concurrent-write fork reads the memtable version of the moment it
+///   started, so the rows a flush releases (when it installs, or when a
+///   flush under the lock ends) stay resident until every fork that started
+///   before has finished.
+///
+/// An off-lock flush is not counted between its cut and its install: its
+/// rows are still in the live memtable then, and the frozen copy shares
+/// them.
+pub fn flush_rows_in_flight_bytes() -> usize {
+    FLUSH_ROWS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The live memtable's version as forks hold it (see
+/// `WriterSession::memtable_pin`). Rows retired while forks held this
+/// version count in [`flush_rows_in_flight_bytes`] until the last holder
+/// drops it.
+#[derive(Debug, Default)]
+pub(crate) struct MemtablePin {
+    retired: std::sync::atomic::AtomicUsize,
+}
+
+impl MemtablePin {
+    fn retire(&self, bytes: usize) {
+        self.retired
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        FLUSH_ROWS_IN_FLIGHT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for MemtablePin {
+    fn drop(&mut self) {
+        FLUSH_ROWS_IN_FLIGHT.fetch_sub(
+            *self.retired.get_mut(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// One flush's share of [`flush_rows_in_flight_bytes`], released on drop.
+#[derive(Debug)]
+struct FlushRowsInFlight(usize);
+
+impl FlushRowsInFlight {
+    fn hold(bytes: usize) -> Self {
+        FLUSH_ROWS_IN_FLIGHT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for FlushRowsInFlight {
+    fn drop(&mut self) {
+        FLUSH_ROWS_IN_FLIGHT.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Outcome of [`WriterSession::install_background_flush`].
 #[derive(Debug)]
 pub enum BackgroundFlushInstall {
@@ -5111,6 +5376,17 @@ pub fn clear_shared_caches() {
     crate::follower::request_cache_shed();
     // 3.6 gate r4 (v4-guard-mem): parsed parallel-relationship sidecars.
     crate::parallel_meta::clear_cache_for_reclaim();
+    // 3.7: projected node reads' structural indexes and decoded pages.
+    crate::read::clear_projected_read_cache();
+    // 3.7: in-memory label membership (inside the adjacency tier's share).
+    crate::label_members::clear_label_members();
+    // 3.7: decoded relationship property pages.
+    crate::edge_property_pages::clear_edge_property_page_cache();
+    // 3.7: decoded paged-index pages (inside the range-page tier's share).
+    crate::sst::paged_index::clear_index_page_cache();
+    // 3.7: decoded full-text posting and dictionary blocks (likewise).
+    #[cfg(feature = "text-index")]
+    crate::sst::text::v4::clear_text_block_cache();
 }
 
 /// DDL placeholder types ([`PropertyDef::type_pending`]) and the first value
@@ -5447,6 +5723,9 @@ fn upsert_property_flags(
     }
     Ok(())
 }
+
+/// 3.7 o-uniq: a population scan charges its kept keys in steps this large.
+const POPULATION_CHARGE_STEP: usize = 1 << 20;
 
 #[cfg(test)]
 mod tests {
@@ -6340,13 +6619,24 @@ mod tests {
             property_lookups,
             "diagnostic counters remain monotonic across pressure eviction"
         );
-        assert_eq!(
-            unique.probe("Doc", &names, &key, None),
-            None,
-            "the transactional map must be reconstructed on its next probe"
-        );
+        if crate::unique_index::unique_keep_complete_max_bytes() > 0 {
+            // 3.7 o-uniq: a complete map within its byte budget is kept and
+            // answers (one more answered probe).
+            assert_eq!(
+                unique.probe("Doc", &names, &key, None),
+                Some(UniqueProbe::Conflict(node)),
+                "a complete map survives the pass"
+            );
+            assert_eq!(unique.probes(), unique_probes + 1);
+        } else {
+            assert_eq!(
+                unique.probe("Doc", &names, &key, None),
+                None,
+                "the transactional map must be reconstructed on its next probe"
+            );
+            assert_eq!(unique.probes(), unique_probes);
+        }
         assert_eq!(unique.populate_scans(), unique_scans);
-        assert_eq!(unique.probes(), unique_probes);
 
         drop(property);
         drop(unique);
@@ -7720,6 +8010,556 @@ mod tests {
             session.property_index_cache().memtable_population_scans(),
             scans_after_first,
             "a second batch must reuse the claimant map"
+        );
+    }
+
+    /// A memtable claimant map grows with the buffered rows. Its build now
+    /// charges the map to the statement's memory budget as it goes, so a
+    /// budget that cannot take it stops the build mid-way with
+    /// `MemoryLimit` (everything it charged released), instead of the map
+    /// growing where no budget sees it. With
+    /// `NAMIDB_CLAIMANT_BUILD_CHARGE=0` the same budget never hears of it.
+    #[tokio::test]
+    async fn a_claimant_map_build_is_charged_to_the_statement_and_stopped_by_it() {
+        struct Budget {
+            limit: usize,
+            held: std::sync::atomic::AtomicUsize,
+            peak: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::cancel::MemoryHook for Budget {
+            fn retain(&self, bytes: usize) -> bool {
+                let held = self
+                    .held
+                    .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst)
+                    + bytes;
+                self.peak
+                    .fetch_max(held, std::sync::atomic::Ordering::SeqCst);
+                held <= self.limit
+            }
+            fn probe(&self) -> bool {
+                true
+            }
+            fn release(&self, bytes: usize) {
+                self.held
+                    .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let budget = |limit| {
+            Arc::new(Budget {
+                limit,
+                held: Default::default(),
+                peak: Default::default(),
+            })
+        };
+        async fn lookup(session: &WriterSession, hook: Arc<Budget>) -> Result<Vec<Option<NodeId>>> {
+            let snapshot = session.snapshot();
+            let values = vec!["p7".to_string(), "missing".to_string()];
+            crate::cancel::with_memory_hook(
+                Some(hook as Arc<dyn crate::cancel::MemoryHook>),
+                async {
+                    snapshot
+                        .batch_lookup_nodes_by_property("Person", "name", &values)
+                        .await
+                        .map(|views| {
+                            views
+                                .iter()
+                                .map(|view| view.as_ref().map(|view| view.id))
+                                .collect::<Vec<_>>()
+                        })
+                },
+            )
+            .await
+        }
+        let open = |name: &'static str| async move {
+            let mut session = WriterSession::open_with_caches(
+                make_store(),
+                make_paths(name),
+                SessionCaches {
+                    sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                    ..SessionCaches::none()
+                },
+            )
+            .await
+            .unwrap();
+            session
+                .upsert_node("Person", sorted_node_id(1), &node_record("Alice", Some(30)))
+                .unwrap();
+            session.flush(unique_name_schema()).await.unwrap();
+            for i in 0..20_000u128 {
+                let id = NodeId::from_uuid(Uuid::from_u128(1_000_000 + i));
+                session
+                    .upsert_node("Person", id, &node_record(&format!("p{i}"), Some(1)))
+                    .unwrap();
+            }
+            session.commit_batch().await.unwrap();
+            session
+        };
+        let expected = vec![Some(NodeId::from_uuid(Uuid::from_u128(1_000_007))), None];
+        let entry = crate::property_index::CLAIMANT_ENTRY_BYTES;
+
+        crate::property_index::set_claimant_build_charge_for_tests(Some(true));
+        // A budget far smaller than the map: the build stops mid-way.
+        let session = open("ingest-claimant-charge-stop").await;
+        let (stops, _) = crate::property_index::claimant_build_stats();
+        let small = budget(entry * 2_000);
+        let refused = lookup(&session, Arc::clone(&small)).await;
+        assert!(
+            matches!(refused, Err(Error::MemoryLimit)),
+            "the budget stopped the build: {refused:?}"
+        );
+        assert!(crate::property_index::claimant_build_stats().0 > stops);
+        assert_eq!(
+            small.held.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a stopped build releases what it charged"
+        );
+        assert!(
+            small.peak.load(std::sync::atomic::Ordering::SeqCst) < entry * 4_000,
+            "it stopped close to the limit, not after the whole map"
+        );
+        // A budget that holds the map: it is charged while it is built and
+        // released when the finished map goes to the shared cache.
+        let large = budget(usize::MAX / 2);
+        assert_eq!(
+            lookup(&session, Arc::clone(&large)).await.unwrap(),
+            expected
+        );
+        assert!(
+            large.peak.load(std::sync::atomic::Ordering::SeqCst) >= entry * 15_000,
+            "the buffered rows' entries were charged"
+        );
+        assert!(
+            large.held.load(std::sync::atomic::Ordering::SeqCst) < entry * 100,
+            "only the answer's rows stay charged, not the map"
+        );
+
+        // NAMIDB_CLAIMANT_BUILD_CHARGE=0: the small budget never hears of it.
+        crate::property_index::set_claimant_build_charge_for_tests(Some(false));
+        let session = open("ingest-claimant-charge-off").await;
+        let small = budget(entry * 2_000);
+        let answered = lookup(&session, Arc::clone(&small)).await;
+        crate::property_index::set_claimant_build_charge_for_tests(None);
+        assert_eq!(answered.unwrap(), expected);
+        assert!(small.peak.load(std::sync::atomic::Ordering::SeqCst) < entry * 2_000);
+    }
+
+    /// Rows a flush takes out of the live memtable stay resident while a
+    /// fork that started before still reads them: they count in
+    /// `flush_rows_in_flight_bytes` until the last such fork ends. An
+    /// off-lock flush is not counted between its cut and its install (the
+    /// rows are still in the live memtable, which `memtable_bytes` shows),
+    /// and rows no fork holds are not counted at all.
+    #[tokio::test]
+    async fn rows_a_flush_releases_count_until_the_forks_holding_them_end() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut session = WriterSession::open(make_store(), make_paths("ingest-flush-pinned"))
+            .await
+            .unwrap();
+        let fill = |session: &mut WriterSession, base: u128| {
+            for i in 0..500u128 {
+                let id = NodeId::from_uuid(Uuid::from_u128(base + i));
+                session
+                    .upsert_node("Person", id, &node_record(&format!("p{base}-{i}"), Some(1)))
+                    .unwrap();
+            }
+        };
+        fill(&mut session, 1_000);
+        session.commit_batch().await.unwrap();
+        let rows = session.memtable_bytes();
+        assert!(rows > 0);
+
+        // A fork holds the current version while an off-lock flush runs.
+        let fork = session.memtable_pin();
+        let flush = session.begin_background_flush().await.unwrap().unwrap();
+        let built = flush.build().await.unwrap();
+        assert_eq!(fork.retired.load(Relaxed), 0, "not counted before install");
+        assert_eq!(session.memtable_bytes(), rows, "still live until install");
+        assert!(matches!(
+            session.install_background_flush(built).await.unwrap(),
+            BackgroundFlushInstall::Installed(_)
+        ));
+        assert_eq!(session.memtable_bytes(), 0);
+        assert_eq!(
+            fork.retired.load(Relaxed),
+            rows,
+            "the fork still holds them"
+        );
+        assert!(flush_rows_in_flight_bytes() >= rows);
+        assert!(
+            !Arc::ptr_eq(&fork, &session.memtable_pin()),
+            "later forks get a fresh version"
+        );
+        let held = flush_rows_in_flight_bytes();
+        drop(fork);
+        assert!(
+            flush_rows_in_flight_bytes() <= held - rows,
+            "released when the fork ends"
+        );
+
+        // No fork: an installed flush counts nothing.
+        fill(&mut session, 5_000);
+        session.commit_batch().await.unwrap();
+        let unpinned = session.memtable_pin();
+        drop(unpinned);
+        let flush = session.begin_background_flush().await.unwrap().unwrap();
+        let built = flush.build().await.unwrap();
+        session.install_background_flush(built).await.unwrap();
+        assert_eq!(session.memtable_pin.retired.load(Relaxed), 0);
+
+        // A flush under the writer lock empties the live memtable at once:
+        // a fork that started before holds the rows after it too.
+        fill(&mut session, 9_000);
+        session.commit_batch().await.unwrap();
+        let rows = session.memtable_bytes();
+        let fork = session.memtable_pin();
+        session.flush(unique_name_schema()).await.unwrap();
+        assert_eq!(fork.retired.load(Relaxed), rows);
+    }
+
+    /// Batched writers pinned to the same committed memtable used to build
+    /// one claimant map each at the same moment: 16 copies of a map over
+    /// every buffered node row, which is what filled a 2 GiB process during
+    /// a batched CREATE probe. The build now runs once per committed
+    /// memtable and the others take its result.
+    #[test]
+    fn concurrent_lookups_on_one_memtable_build_its_claimant_map_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut session = rt
+            .block_on(WriterSession::open_with_caches(
+                make_store(),
+                make_paths("ingest-claimant-single-flight"),
+                SessionCaches {
+                    sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                    ..SessionCaches::none()
+                },
+            ))
+            .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        rt.block_on(session.flush(unique_name_schema())).unwrap();
+        // Enough buffered rows that every build takes a while.
+        let buffered = 20_000u128;
+        for i in 0..buffered {
+            let id = NodeId::from_uuid(Uuid::from_u128(1_000_000 + i));
+            session
+                .upsert_node("Person", id, &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        rt.block_on(session.commit_batch()).unwrap();
+
+        let values = vec!["Alice".to_string(), "p7".to_string(), "missing".to_string()];
+        let expected = vec![
+            Some(alice),
+            Some(NodeId::from_uuid(Uuid::from_u128(1_000_007))),
+            None,
+        ];
+        let scans = session.property_index_cache().memtable_population_scans();
+        let threads = 8;
+        let barrier = std::sync::Barrier::new(threads);
+        let session = &session;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let barrier = &barrier;
+                    let values = &values;
+                    scope.spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let snapshot = session.snapshot();
+                        barrier.wait();
+                        rt.block_on(
+                            snapshot.batch_lookup_nodes_by_property("Person", "name", values),
+                        )
+                        .unwrap()
+                        .iter()
+                        .map(|view| view.as_ref().map(|view| view.id))
+                        .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), expected);
+            }
+        });
+        assert_eq!(
+            session.property_index_cache().memtable_population_scans() - scans,
+            1,
+            "one committed memtable, one claimant map build"
+        );
+    }
+
+    /// A node commit that races a claimant build starts its generation with
+    /// an empty cell. The next build starts from the last map and applies
+    /// only the rows changed since (renames, deletes, relabels, new rows),
+    /// and answers exactly as a build over every buffered row.
+    #[tokio::test]
+    async fn a_claimant_map_catches_up_from_the_last_one_with_the_changed_rows_only() {
+        let mut session = WriterSession::open_with_caches(
+            make_store(),
+            make_paths("ingest-claimant-catch-up"),
+            SessionCaches {
+                sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                ..SessionCaches::none()
+            },
+        )
+        .await
+        .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        session.flush(unique_name_schema()).await.unwrap();
+        let id = |i: u128| NodeId::from_uuid(Uuid::from_u128(1_000_000 + i));
+        for i in 0..2_000u128 {
+            session
+                .upsert_node("Person", id(i), &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        async fn lookup(session: &WriterSession, values: Vec<String>) -> Vec<Option<NodeId>> {
+            session
+                .snapshot()
+                .batch_lookup_nodes_by_property("Person", "name", &values)
+                .await
+                .unwrap()
+                .iter()
+                .map(|view| view.as_ref().map(|view| view.id))
+                .collect()
+        }
+        assert_eq!(lookup(&session, vec!["p5".into()]).await, vec![Some(id(5))]);
+        let cache = session.property_index_cache().clone();
+        assert_eq!(cache.claimant_base_count(), 1);
+
+        // Rename one row, delete one, move one to another label, add one.
+        session
+            .upsert_node("Person", id(5), &node_record("renamed", Some(1)))
+            .unwrap();
+        session.tombstone_node("Person", id(6)).unwrap();
+        let mut moved = node_record("p7", Some(1));
+        moved.labels.clear();
+        session.upsert_node("Robot", id(7), &moved).unwrap();
+        session
+            .upsert_node("Person", id(9_999), &node_record("p9999", Some(1)))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        cache.empty_current_claimant_cell_for_tests();
+
+        let rows = cache.memtable_population_rows();
+        let values: Vec<String> = ["p5", "renamed", "p6", "p7", "p8", "p9999", "Alice", "p1999"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        let caught_up = lookup(&session, values.clone()).await;
+        assert_eq!(
+            caught_up,
+            vec![
+                None,
+                Some(id(5)),
+                None,
+                None,
+                Some(id(8)),
+                Some(id(9_999)),
+                Some(alice),
+                Some(id(1_999)),
+            ]
+        );
+        let examined = cache.memtable_population_rows() - rows;
+        assert!(
+            examined <= 8,
+            "the catch-up must read the changed rows, not all 2,004: read {examined}"
+        );
+
+        // The same answers from a build over every buffered row.
+        cache.reset_memtable_claimants();
+        assert_eq!(cache.claimant_base_count(), 0);
+        assert_eq!(lookup(&session, values).await, caught_up);
+    }
+
+    /// 3.7 o-uniq: a concurrent-write fork pinned to a generation older than
+    /// the kept claimant map catches up from that newer map (the rows that
+    /// differ, applied backwards) instead of building its own from every
+    /// buffered row, and answers for its own, older state.
+    #[tokio::test]
+    async fn a_fork_older_than_the_kept_claimant_map_catches_up_from_it() {
+        let mut session = WriterSession::open_with_caches(
+            make_store(),
+            make_paths("ingest-claimant-catch-up-newer"),
+            SessionCaches {
+                sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                ..SessionCaches::none()
+            },
+        )
+        .await
+        .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        session.flush(unique_name_schema()).await.unwrap();
+        let id = |i: u128| NodeId::from_uuid(Uuid::from_u128(2_000_000 + i));
+        for i in 0..2_000u128 {
+            session
+                .upsert_node("Person", id(i), &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        async fn lookup(session: &WriterSession, values: &[String]) -> Vec<Option<NodeId>> {
+            session
+                .snapshot()
+                .batch_lookup_nodes_by_property("Person", "name", values)
+                .await
+                .unwrap()
+                .iter()
+                .map(|view| view.as_ref().map(|view| view.id))
+                .collect()
+        }
+        // The fork is taken before any claimant map exists.
+        let fork = session.fork_for_concurrent_write().unwrap();
+        // The writer moves on: a rename, a delete, a relabel and a new row,
+        // committed; then it builds the map of its newer state.
+        session
+            .upsert_node("Person", id(5), &node_record("renamed", Some(1)))
+            .unwrap();
+        session.tombstone_node("Person", id(6)).unwrap();
+        let mut moved = node_record("p7", Some(1));
+        moved.labels.clear();
+        session.upsert_node("Robot", id(7), &moved).unwrap();
+        session
+            .upsert_node("Person", id(9_999), &node_record("p9999", Some(1)))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        let values: Vec<String> = ["p5", "renamed", "p6", "p7", "p8", "p9999", "Alice", "p1999"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![
+                None,
+                Some(id(5)),
+                None,
+                None,
+                Some(id(8)),
+                Some(id(9_999)),
+                Some(alice),
+                Some(id(1_999)),
+            ]
+        );
+        let cache = session.property_index_cache().clone();
+        assert_eq!(cache.claimant_base_count(), 1);
+
+        // The fork answers for the state it was taken from.
+        let rows = cache.memtable_population_rows();
+        let older = lookup(&fork, &values).await;
+        assert_eq!(
+            older,
+            vec![
+                Some(id(5)),
+                None,
+                Some(id(6)),
+                Some(id(7)),
+                Some(id(8)),
+                None,
+                Some(alice),
+                Some(id(1_999)),
+            ]
+        );
+        let examined = cache.memtable_population_rows() - rows;
+        if crate::property_index::claimant_catch_up_enabled()
+            && crate::property_index::claimant_catch_up_from_newer_enabled()
+        {
+            assert!(
+                examined <= 8,
+                "the fork must catch up from the newer map, not read all 2,000 rows: read {examined}"
+            );
+        } else {
+            // Only an older or equal map: the fork builds its own in full.
+            assert!(examined >= 2_000, "read {examined}");
+        }
+        // The newer map stays the kept one.
+        assert_eq!(cache.claimant_base_count(), 1);
+        assert_eq!(lookup(&session, &values[..1]).await, vec![None]);
+    }
+
+    /// 3.7 o-uniq: a memory-pressure pass keeps the claimant map of the
+    /// committed memtable (it fits its budget): the next lookup reads no
+    /// buffered row, answers exactly, and a later commit still patches it.
+    #[tokio::test]
+    async fn a_memory_pressure_pass_keeps_the_claimant_map_of_the_buffered_rows() {
+        let mut session = WriterSession::open_with_caches(
+            make_store(),
+            make_paths("ingest-claimant-keep-under-pressure"),
+            SessionCaches {
+                sst_cache: Some(SstCache::new(8 * 1024 * 1024)),
+                ..SessionCaches::none()
+            },
+        )
+        .await
+        .unwrap();
+        let alice = sorted_node_id(1);
+        session
+            .upsert_node("Person", alice, &node_record("Alice", Some(30)))
+            .unwrap();
+        session.flush(unique_name_schema()).await.unwrap();
+        let id = |i: u128| NodeId::from_uuid(Uuid::from_u128(3_000_000 + i));
+        for i in 0..2_000u128 {
+            session
+                .upsert_node("Person", id(i), &node_record(&format!("p{i}"), Some(1)))
+                .unwrap();
+        }
+        session.commit_batch().await.unwrap();
+        async fn lookup(session: &WriterSession, values: &[String]) -> Vec<Option<NodeId>> {
+            session
+                .snapshot()
+                .batch_lookup_nodes_by_property("Person", "name", values)
+                .await
+                .unwrap()
+                .iter()
+                .map(|view| view.as_ref().map(|view| view.id))
+                .collect()
+        }
+        let values: Vec<String> = ["p5", "renamed", "Alice", "p1999", "nobody"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![Some(id(5)), None, Some(alice), Some(id(1_999)), None]
+        );
+        let cache = session.property_index_cache().clone();
+        let rows = cache.memtable_population_rows();
+
+        crate::clear_shared_caches();
+
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![Some(id(5)), None, Some(alice), Some(id(1_999)), None]
+        );
+        let examined = cache.memtable_population_rows() - rows;
+        let keeping = crate::property_index::claimant_catch_up_enabled()
+            && crate::property_index::claimant_keep_under_pressure_max_bytes() > 0;
+        if keeping {
+            assert_eq!(examined, 0, "the pass kept the map");
+            assert!(crate::property_index::claimants_kept_under_pressure() >= 1);
+        } else {
+            // The pass drops it: the lookup reads every buffered row again.
+            assert!(examined >= 2_000, "read {examined}");
+        }
+        // A commit after the pass patches the kept map.
+        session
+            .upsert_node("Person", id(5), &node_record("renamed", Some(1)))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        assert_eq!(
+            lookup(&session, &values).await,
+            vec![None, Some(id(5)), Some(alice), Some(id(1_999)), None]
         );
     }
 
@@ -9948,7 +10788,7 @@ mod tests {
         s.unique_index().populate(
             "Person",
             &["key".to_string()],
-            views.iter().map(|v| (v.id, &v.properties)),
+            views.iter().map(|v| (v.id, &*v.properties)),
         );
         let scans = s.unique_index().populate_scans();
 

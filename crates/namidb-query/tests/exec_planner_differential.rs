@@ -456,6 +456,117 @@ fn oracle_distance(
     None
 }
 
+/// shortestPath from one source to every other node (the grouped search:
+/// one breadth-first search serving all the source's rows) finds, per
+/// target, a path of exactly the oracle's length over live nodes and live
+/// relationships, under the pattern's types and direction; unreachable
+/// targets answer no row. Run with and without the path bound, since only
+/// the bound path reads the nodes it passes.
+#[tokio::test]
+async fn shortest_paths_to_many_targets_match_oracle() {
+    let variants: &[(&str, Option<&[&str]>, &str, usize)] = &[
+        ("-[*1..3]-", None, "-", 3),
+        ("-[:R*..6]->", Some(&["R"]), "->", 6),
+        ("<-[:R|S*1..4]-", Some(&["R", "S"]), "<-", 4),
+        ("-[:T*1..]-", Some(&["T"]), "-", usize::MAX),
+    ];
+    for seed in 0..SEEDS {
+        let g = graph(seed).await;
+        let edges = live_edges(&g).await;
+        let mut rng = Rng(seed + 991);
+        let mut sources = vec![g.hub.to_string()];
+        for _ in 0..2 {
+            sources.push(g.ids[rng.below(g.ids.len() as u64) as usize].to_string());
+        }
+        for a in &sources {
+            for (pat, types, dir, max) in variants {
+                for with_path in [true, false] {
+                    let ret = if with_path {
+                        "length(p) AS l, [n IN nodes(p) | elementId(n)] AS ns, relationships(p) AS rs"
+                    } else {
+                        "length(p) AS l"
+                    };
+                    let q = format!(
+                        "MATCH (a), (b) WHERE elementId(a) = $a AND elementId(b) <> $a \
+                         MATCH p = shortestPath((a){pat}(b)) \
+                         RETURN elementId(b) AS b, {ret}"
+                    );
+                    let mut params = Params::new();
+                    params.insert("a".into(), RuntimeValue::String(a.clone()));
+                    let snapshot = g.writer.snapshot();
+                    let plan =
+                        optimize(lower(&parse(&q).unwrap()).unwrap(), &StatsCatalog::empty());
+                    let rows = execute(&plan, &snapshot, &params).await.unwrap();
+                    let mut got: std::collections::BTreeMap<String, i64> = Default::default();
+                    for row in &rows {
+                        let Some(RuntimeValue::String(b)) = row.get("b") else {
+                            panic!("seed {seed}: b {:?}", row.get("b"))
+                        };
+                        let Some(RuntimeValue::Integer(l)) = row.get("l") else {
+                            panic!("seed {seed}: l {:?}", row.get("l"))
+                        };
+                        assert!(
+                            got.insert(b.clone(), *l).is_none(),
+                            "seed {seed}: {q}: two rows for one target"
+                        );
+                        if !with_path {
+                            continue;
+                        }
+                        let RuntimeValue::List(ns) = row.get("ns").unwrap() else {
+                            panic!()
+                        };
+                        let RuntimeValue::List(rs) = row.get("rs").unwrap() else {
+                            panic!()
+                        };
+                        assert_eq!(ns.len() as i64, l + 1, "seed {seed}: {q}");
+                        assert_eq!(ns.first(), Some(&RuntimeValue::String(a.clone())));
+                        assert_eq!(ns.last(), Some(&RuntimeValue::String(b.clone())));
+                        for (i, r) in rs.iter().enumerate() {
+                            let RuntimeValue::Rel(rel) = r else {
+                                panic!("{r:?}")
+                            };
+                            let (t, start, end) = (
+                                rel.edge_type.clone(),
+                                rel.src.to_string(),
+                                rel.dst.to_string(),
+                            );
+                            assert!(
+                                edges.contains(&(t.clone(), start.clone(), end.clone())),
+                                "seed {seed}: {q}: rel not live"
+                            );
+                            if let Some(ts) = types {
+                                assert!(ts.contains(&t.as_str()));
+                            }
+                            let (u, v) = (&ns[i], &ns[i + 1]);
+                            let fwd = RuntimeValue::String(start.clone()) == *u
+                                && RuntimeValue::String(end.clone()) == *v;
+                            let bwd = RuntimeValue::String(end) == *u
+                                && RuntimeValue::String(start) == *v;
+                            match *dir {
+                                "->" => assert!(fwd, "seed {seed}: hop {i} not forward"),
+                                "<-" => assert!(bwd, "seed {seed}: hop {i} not backward"),
+                                _ => assert!(fwd || bwd, "seed {seed}: hop {i} not incident"),
+                            }
+                        }
+                    }
+                    let mut want: std::collections::BTreeMap<String, i64> = Default::default();
+                    let live: std::collections::BTreeSet<&String> =
+                        edges.iter().flat_map(|(_, s, d)| [s, d]).collect();
+                    for b in live {
+                        if b == a {
+                            continue;
+                        }
+                        if let Some(d) = oracle_distance(&edges, *types, dir, a, b, *max) {
+                            want.insert(b.clone(), d as i64);
+                        }
+                    }
+                    assert_eq!(got, want, "seed {seed}: {q} from {a}");
+                }
+            }
+        }
+    }
+}
+
 /// shortestPath (bidirectional, degree-aware, concurrent level reads) finds
 /// a path of exactly the oracle's length, whose relationships really chain
 /// from source to target under the pattern's types and direction.
@@ -547,6 +658,109 @@ async fn shortest_paths_match_oracle() {
                     (got, want) => panic!("seed {seed}: {q}\n  got {got:?}\n  oracle {want:?}"),
                 }
             }
+        }
+    }
+}
+
+/// allShortestPaths for one pair: the node-level meet-in-the-middle search
+/// returns exactly the rows of the path-state search, in the same order,
+/// returning whole paths, only the relationship list, or only a count, under
+/// both directions, several types, open and closed bounds and a zero lower
+/// bound, over graphs with parallel paths, self-loops, deleted relationships
+/// and deleted nodes whose relationships dangle.
+#[tokio::test]
+async fn all_shortest_paths_match_path_state_search() {
+    use namidb_query::exec::walker::all_shortest;
+    let patterns = [
+        "-[*]-",
+        "-[:R*..6]->",
+        "<-[:R|S*1..4]-",
+        "-[:T*0..]-",
+        "-[:S|T*..2]-",
+        "-[*1..]->",
+    ];
+    let before = all_shortest::searches();
+    let mut compared = 0usize;
+    for seed in 0..SEEDS {
+        let g = graph(seed).await;
+        let mut rng = Rng(seed + 4242);
+        for _ in 0..5 {
+            let a = g.ids[rng.below(g.ids.len() as u64) as usize].to_string();
+            let b = if rng.chance(30) {
+                g.hub.to_string()
+            } else {
+                g.ids[rng.below(g.ids.len() as u64) as usize].to_string()
+            };
+            for pat in patterns {
+                let rel_pat = pat.replacen('[', "[rs", 1);
+                for q in [
+                    format!(
+                        "MATCH (a), (b) WHERE elementId(a) = $a AND elementId(b) = $b \
+                         MATCH p = allShortestPaths((a){pat}(b)) \
+                         RETURN [n IN nodes(p) | elementId(n)] AS ns, relationships(p) AS rs, \
+                         nodes(p) AS nodes"
+                    ),
+                    format!(
+                        "MATCH (a), (b) WHERE elementId(a) = $a AND elementId(b) = $b \
+                         MATCH p = allShortestPaths((a){rel_pat}(b)) RETURN rs"
+                    ),
+                    format!(
+                        "MATCH (a), (b) WHERE elementId(a) = $a AND elementId(b) = $b \
+                         MATCH p = allShortestPaths((a){pat}(b)) RETURN count(*) AS c"
+                    ),
+                ] {
+                    let mut params = Params::new();
+                    params.insert("a".into(), RuntimeValue::String(a.clone()));
+                    params.insert("b".into(), RuntimeValue::String(b.clone()));
+                    let snapshot = g.writer.snapshot();
+                    let plan =
+                        optimize(lower(&parse(&q).unwrap()).unwrap(), &StatsCatalog::empty());
+                    all_shortest::set_switch_for_tests(Some(false));
+                    let old = execute(&plan, &snapshot, &params).await;
+                    all_shortest::set_switch_for_tests(Some(true));
+                    let new = execute(&plan, &snapshot, &params).await;
+                    all_shortest::set_switch_for_tests(None);
+                    let (old, new) = (old.unwrap(), new.unwrap());
+                    assert_eq!(
+                        rows_text(&new),
+                        rows_text(&old),
+                        "seed {seed}: {q} from {a} to {b}"
+                    );
+                    compared += old.len();
+                }
+            }
+        }
+    }
+    assert!(compared > 500, "only {compared} rows compared");
+    assert!(
+        all_shortest::searches() > before,
+        "the meet-in-the-middle search never ran"
+    );
+}
+
+/// Chains toward a bound node, and back from a collected list, whose first
+/// node carries a filter pushdown folds into its scan (literal equality,
+/// range, IN list, IS NOT NULL) return the naive rows.
+#[tokio::test]
+async fn chains_from_a_filtered_first_node_match_naive() {
+    let cases: &[&str] = &[
+        "MATCH (d) WHERE elementId(d) = $hub WITH d \
+         MATCH (x:A {k: 1})-[:R]-(y)-[:S]-(d) RETURN x.name AS x, y.name AS y",
+        "MATCH (d) WHERE elementId(d) = $hub WITH d \
+         MATCH (x:B)-[:R]->(y:A)-[:R]->(d) WHERE x.k >= 2 AND x.name IN ['ley', 'acción'] \
+         RETURN x.k AS xk, y.k AS yk",
+        "MATCH (d) WHERE elementId(d) = $hub WITH d \
+         MATCH (x)-[:T]-(y)-[:R]->(d) WHERE x.name IS NOT NULL AND x.k < 3 \
+         RETURN x.name AS x, y.k AS yk",
+        "MATCH (d) WHERE elementId(d) = $hub MATCH (d)-[:T]-(f) WITH collect(f) AS fs \
+         MATCH (x:C)-[:S]->(z) WHERE z IN fs AND x.k < 3 RETURN x.name AS x, z.name AS z",
+    ];
+    for seed in 0..SEEDS {
+        let g = graph(seed).await;
+        let mut params = Params::new();
+        params.insert("hub".into(), RuntimeValue::String(g.hub.to_string()));
+        for q in cases {
+            check(&g, seed, q, &params, Order::Any).await;
         }
     }
 }

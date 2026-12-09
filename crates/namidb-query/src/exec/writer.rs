@@ -23,6 +23,7 @@
 //! (List/Map/Node/Rel are rejected with an explicit error).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures::future::BoxFuture;
@@ -558,6 +559,7 @@ fn execute_write_inner_mode<'a>(
                 } else {
                     Vec::new()
                 };
+                let mut out_meter = OutputMeter::new();
                 if let Some(PreparedSingleNodeMergeBatch {
                     rows: prepared,
                     mut prefetched_nodes,
@@ -582,6 +584,7 @@ fn execute_write_inner_mode<'a>(
                         .await?;
                         if retain_output {
                             out.extend(merged);
+                            out_meter.observe(&out)?;
                         }
                     }
                 } else if let Some(PreparedBoundRelationshipMergeBatch {
@@ -609,6 +612,7 @@ fn execute_write_inner_mode<'a>(
                         .await?;
                         if retain_output {
                             out.extend(merged);
+                            out_meter.observe(&out)?;
                         }
                     }
                 } else {
@@ -630,6 +634,7 @@ fn execute_write_inner_mode<'a>(
                         .await?;
                         if retain_output {
                             out.extend(merged);
+                            out_meter.observe(&out)?;
                         }
                     }
                 }
@@ -681,6 +686,8 @@ fn execute_write_inner_mode<'a>(
                 } else {
                     Vec::new()
                 };
+                let mut out_meter = OutputMeter::new();
+                let mut probe = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
                     crate::exec::limits::check_deadline()?;
                     let sub_rows = exec_foreach_body_mode(
@@ -694,12 +701,14 @@ fn execute_write_inner_mode<'a>(
                     .await?;
                     if retain_output {
                         for s in sub_rows {
+                            probe.tick()?;
                             let mut merged = row.clone();
                             for (k, v) in &s.bindings {
                                 merged.set(k.clone(), v.clone());
                             }
                             out.push(merged);
                         }
+                        out_meter.observe(&out)?;
                     }
                 }
                 Ok(out)
@@ -764,7 +773,11 @@ fn execute_write_inner_mode<'a>(
             LogicalPlan::Filter { input, predicate } => {
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
                 let mut out = Vec::with_capacity(rows.len());
+                // 3.7: a filter over a large written input probes the
+                // deadline like the read path's.
+                let mut probe = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
+                    probe.tick()?;
                     let v = evaluate(predicate, &row, params)?;
                     if retain_output && v.as_bool() == Some(true) {
                         out.push(row);
@@ -845,6 +858,13 @@ fn execute_write_inner_mode<'a>(
                                 new_row.set(alias.clone(), item);
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
+                                    // 3.7: the statement's deadline too. A
+                                    // long list (`UNWIND range(1, 50000000)`)
+                                    // was expanded to the end before the
+                                    // first check, a minute past a 1.5 s
+                                    // write timeout on a host that built the
+                                    // list itself in time.
+                                    crate::exec::limits::check_deadline()?;
                                     meter.observe(&out)?;
                                 }
                             }
@@ -945,7 +965,7 @@ fn execute_write_inner_mode<'a>(
                         let mut new_row = row;
                         new_row.set(
                             alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                         );
                         out.push(new_row);
                     }
@@ -991,7 +1011,7 @@ fn execute_write_inner_mode<'a>(
                         let mut new_row = row.clone();
                         new_row.set(
                             alias.clone(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                         );
                         out.push(new_row);
                     }
@@ -1101,7 +1121,7 @@ fn execute_write_inner_mode<'a>(
                                 let mut new_row = row.clone();
                                 new_row.set(
                                     alias.clone(),
-                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                                 );
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1232,7 +1252,7 @@ fn execute_write_inner_mode<'a>(
                                 let mut new_row = row;
                                 new_row.set(
                                     alias.clone(),
-                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                                 );
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1329,7 +1349,7 @@ fn execute_write_inner_mode<'a>(
                                 let mut new_row = row.clone();
                                 new_row.set(
                                     alias.clone(),
-                                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                                 );
                                 out.push(new_row);
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1350,7 +1370,7 @@ fn execute_write_inner_mode<'a>(
                             let mut new_row = row;
                             new_row.set(
                                 alias.clone(),
-                                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                             );
                             out.push(new_row);
                             if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
@@ -1701,7 +1721,7 @@ async fn execute_discarded_correlated_node_set(
             let mut row = Row::new().with(unwind_alias.clone(), parameter_row.clone());
             row.set(
                 alias.clone(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             let _ = apply_sets(items, row, writer, params, outcome).await?;
             if let Some(key) = lookup_key {
@@ -1982,7 +2002,7 @@ async fn execute_discarded_correlated_single_node_merge(
                 .filter(|node| materialized_node_matches(node, shape.labels, &expected))
             {
                 Some(node) => {
-                    row.set(shape.alias.to_string(), RuntimeValue::Node(Box::new(node)));
+                    row.set(shape.alias.to_string(), RuntimeValue::Node(Arc::new(node)));
                     apply_sets(on_match_sets, row, writer, params, outcome).await?
                 }
                 None => {
@@ -2285,7 +2305,9 @@ fn exec_foreach_body_mode<'a>(
                 } else {
                     Vec::new()
                 };
+                let mut out_meter = OutputMeter::new();
                 for row in rows {
+                    crate::exec::limits::check_deadline()?;
                     let merged = apply_merge(
                         pattern,
                         on_match_sets,
@@ -2302,6 +2324,7 @@ fn exec_foreach_body_mode<'a>(
                     .await?;
                     if retain_output {
                         out.extend(merged);
+                        out_meter.observe(&out)?;
                     }
                 }
                 Ok(out)
@@ -2340,6 +2363,37 @@ fn exec_foreach_body_mode<'a>(
         }
     }
     .boxed()
+}
+
+/// 3.7: rows a write operator multiplies (`MERGE` matching several existing
+/// patterns per input row, a writing `CALL` subquery) count against the
+/// statement's working-memory budget as they accumulate, as `UNWIND`'s do.
+/// Before, `UNWIND range(1, 6000) AS i MERGE (n:N) RETURN count(*)` over
+/// 2,000 `N` nodes grew to 3.6 GB under a 256 MiB budget and stopped only
+/// at the write timeout.
+struct OutputMeter {
+    meter: crate::exec::memory::GrowthMeter,
+    next: usize,
+}
+
+impl OutputMeter {
+    fn new() -> Self {
+        Self {
+            meter: crate::exec::memory::GrowthMeter::new(),
+            next: 0,
+        }
+    }
+
+    /// Account `out`'s new rows once at least a stride of them arrived.
+    fn observe(&mut self, out: &Vec<Row>) -> Result<(), ExecError> {
+        if out.len() >= self.next {
+            self.meter.observe(out)?;
+            self.next = out
+                .len()
+                .saturating_add(namidb_storage::cancel::CHECK_STRIDE);
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2418,7 +2472,7 @@ async fn foreach_iterations(
             .bindings
             .keys()
             .filter(|name| rendered.contains(&format!("{name:?}")))
-            .cloned()
+            .map(|name| name.to_string())
             .collect();
         if keys.len() < row.bindings.len() {
             namidb_storage::row_route::record_row(
@@ -2427,7 +2481,7 @@ async fn foreach_iterations(
         }
         keys
     } else {
-        row.bindings.keys().cloned().collect()
+        row.bindings.keys().map(|name| name.to_string()).collect()
     };
     let mut carry = if carried_keys.len() == row.bindings.len() {
         row.clone()
@@ -3078,11 +3132,16 @@ async fn apply_create(
                 note_created_node(outcome, id);
                 row_created.push(id);
                 let node_value = NodeValue {
+                    heap: Default::default(),
                     id,
-                    labels: labels.iter().cloned().collect(),
-                    properties: runtime_props,
+                    labels: labels
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into(),
+                    properties: runtime_props.into(),
                 };
-                row.set(alias.clone(), RuntimeValue::Node(Box::new(node_value)));
+                row.set(alias.clone(), RuntimeValue::Node(Arc::new(node_value)));
             }
             CreateElement::Rel {
                 alias,
@@ -3229,7 +3288,8 @@ async fn apply_node_property_run(
     let Some(RuntimeValue::Node(node)) = row.get(target_alias).cloned() else {
         unreachable!("node_property_run checked the binding");
     };
-    let mut node = *node;
+    let mut node = Arc::unwrap_or_clone(node);
+    node.heap.forget();
     let label_vec: Vec<String> = node.labels.iter().cloned().collect();
     let mut core_props = node_runtime_props_to_core(&node.properties)?;
     let mut keys: Vec<&str> = Vec::with_capacity(items.len());
@@ -3273,6 +3333,7 @@ async fn apply_node_property_run(
         .map_err(ExecError::from)?;
     outcome.properties_set += items.len() as u64;
     let updated = NodeValue {
+        heap: Default::default(),
         id: node.id,
         labels: node.labels,
         properties: runtime_props,
@@ -3292,7 +3353,7 @@ async fn apply_node_property_run(
 fn synchronize_node_bindings(row: &mut Row, updated: &NodeValue) {
     for value in row.bindings.values_mut() {
         if matches!(value, RuntimeValue::Node(node) if node.id == updated.id) {
-            *value = RuntimeValue::Node(Box::new(updated.clone()));
+            *value = RuntimeValue::Node(Arc::new(updated.clone()));
         }
     }
 }
@@ -3378,6 +3439,7 @@ async fn apply_set(
             let core = runtime_to_core(&new_val, value).map_err(ExecError::Runtime)?;
             match row.get(target_alias).cloned() {
                 Some(RuntimeValue::Node(n)) => {
+                    let n = Arc::unwrap_or_clone(n);
                     // Enforce unique constraints if `key` is a declared unique
                     // property on one of the node's labels. Self-update (setting
                     // the node's own value) is allowed.
@@ -3431,6 +3493,7 @@ async fn apply_set(
                         .map_err(ExecError::from)?;
                     outcome.properties_set += 1;
                     let updated = NodeValue {
+                        heap: Default::default(),
                         id: n.id,
                         labels: n.labels,
                         properties: runtime_props,
@@ -3483,12 +3546,16 @@ async fn apply_set(
             target_alias,
             labels,
         } => match row.get(target_alias).cloned() {
-            Some(RuntimeValue::Node(mut n)) => {
+            Some(RuntimeValue::Node(n)) => {
+                let mut n = Arc::unwrap_or_clone(n);
+                n.heap.forget();
                 // Union the new labels into the node's set, then re-upsert
                 // (keyed by id) so the row carries the full set.
                 let added_labels: Vec<String> = labels
                     .iter()
-                    .filter(|l| n.labels.insert((*l).clone()))
+                    .filter(|l| {
+                        namidb_storage::LabelSet::make_mut(&mut n.labels).insert((*l).clone())
+                    })
                     .cloned()
                     .collect();
                 let mut core_props = node_runtime_props_to_core(&n.properties)?;
@@ -3526,6 +3593,7 @@ async fn apply_set(
                     .map_err(ExecError::from)?;
                 outcome.labels_set += added_labels.len() as u64;
                 let updated = NodeValue {
+                    heap: Default::default(),
                     id: n.id,
                     labels: n.labels,
                     properties: runtime_props,
@@ -3547,15 +3615,18 @@ async fn apply_set(
 /// {..}`) starts from an empty set; otherwise (`SET x += {..}`) it starts from
 /// the current properties and merges. A `null` value removes its key in both
 /// forms (openCypher property-removal semantics).
-fn merged_props(
+fn merged_props<'a, K: AsRef<str>>(
     replace: bool,
-    current: &BTreeMap<String, RuntimeValue>,
+    current: impl IntoIterator<Item = (K, &'a RuntimeValue)>,
     incoming: &[(String, RuntimeValue)],
 ) -> BTreeMap<String, RuntimeValue> {
     let mut out = if replace {
         BTreeMap::new()
     } else {
-        current.clone()
+        current
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_owned(), v.clone()))
+            .collect()
     };
     for (k, v) in incoming {
         if matches!(v, RuntimeValue::Null) {
@@ -3584,7 +3655,7 @@ async fn apply_set_map(
 ) -> Result<Row, ExecError> {
     let incoming: Vec<(String, RuntimeValue)> = match evaluate(value, &row, params)? {
         RuntimeValue::Map(m) => m.into_iter().collect(),
-        RuntimeValue::Node(n) => n.properties.into_iter().collect(),
+        RuntimeValue::Node(n) => Arc::unwrap_or_clone(n).properties.into_iter().collect(),
         RuntimeValue::Rel(r) => r.properties.into_iter().collect(),
         RuntimeValue::Null => {
             if !replace {
@@ -3603,6 +3674,7 @@ async fn apply_set_map(
 
     match row.get(target_alias).cloned() {
         Some(RuntimeValue::Node(n)) => {
+            let n = Arc::unwrap_or_clone(n);
             let final_runtime = merged_props(replace, &n.properties, &incoming);
             let mut final_core = node_runtime_props_to_core(&final_runtime)?;
             let labels: Vec<String> = n.labels.iter().cloned().collect();
@@ -3636,6 +3708,7 @@ async fn apply_set_map(
                 .map_err(ExecError::from)?;
             outcome.properties_set += incoming.len() as u64;
             let updated = NodeValue {
+                heap: Default::default(),
                 id: n.id,
                 labels: n.labels,
                 properties: final_runtime,
@@ -3700,7 +3773,9 @@ async fn apply_remove(
     refresh_staged_write_target(&mut row, target_alias, writer)?;
     match op {
         RemoveOp::Property { target_alias, key } => match row.get(target_alias).cloned() {
-            Some(RuntimeValue::Node(mut n)) => {
+            Some(RuntimeValue::Node(n)) => {
+                let mut n = Arc::unwrap_or_clone(n);
+                n.heap.forget();
                 let labels: Vec<String> = n.labels.iter().cloned().collect();
                 if let Some(label) = not_null_label(writer, &labels, key) {
                     return Err(ExecError::Constraint(format!(
@@ -3720,7 +3795,7 @@ async fn apply_remove(
                 writer
                     .upsert_node_with_labels(n.labels.iter().cloned(), n.id, &record)
                     .map_err(ExecError::from)?;
-                n.properties.remove(key);
+                n.properties_mut().remove(key);
                 outcome.properties_set += 1;
                 synchronize_node_bindings(&mut row, &n);
             }
@@ -3750,10 +3825,15 @@ async fn apply_remove(
             target_alias,
             labels,
         } => match row.get(target_alias).cloned() {
-            Some(RuntimeValue::Node(mut n)) => {
+            Some(RuntimeValue::Node(n)) => {
+                let mut n = Arc::unwrap_or_clone(n);
+                n.heap.forget();
                 // Set difference, then re-upsert (keyed by id). A node may end
                 // up with zero labels — Cypher permits unlabelled nodes.
-                let removed = labels.iter().filter(|l| n.labels.remove(*l)).count();
+                let removed = labels
+                    .iter()
+                    .filter(|l| namidb_storage::LabelSet::make_mut(&mut n.labels).remove(*l))
+                    .count();
                 let record = NodeWriteRecord {
                     properties: node_runtime_props_to_core(&n.properties)?,
                     schema_version: 1,
@@ -4557,7 +4637,7 @@ async fn find_merge_matches(
             let mut new_row = outer_row.clone();
             new_row.set(
                 head_alias.to_string(),
-                RuntimeValue::Node(Box::new(node_val)),
+                RuntimeValue::Node(Arc::new(node_val)),
             );
             matched_rows.push(new_row);
         }
@@ -4692,7 +4772,7 @@ async fn find_merge_matches(
                     let mut new_row = source_row;
                     new_row.set(
                         target_alias.to_string(),
-                        RuntimeValue::Node(Box::new((**value).clone())),
+                        RuntimeValue::Node(Arc::new((**value).clone())),
                     );
                     for _ in 1..matched {
                         next.push(new_row.clone());
@@ -4719,7 +4799,7 @@ async fn find_merge_matches(
                     let mut new_row = source_row.clone();
                     new_row.set(
                         target_alias.to_string(),
-                        RuntimeValue::Node(Box::new((**value).clone())),
+                        RuntimeValue::Node(Arc::new((**value).clone())),
                     );
                     if let Some(name) = rel_alias {
                         new_row.set(name.to_string(), RuntimeValue::Rel(Box::new(rel_value)));
@@ -4789,7 +4869,7 @@ async fn find_merge_matches(
                 let mut new_row = source_row.clone();
                 new_row.set(
                     target_alias.to_string(),
-                    RuntimeValue::Node(Box::new(partner_node)),
+                    RuntimeValue::Node(Arc::new(partner_node)),
                 );
                 if let Some(name) = rel_alias {
                     new_row.set(name.to_string(), RuntimeValue::Rel(Box::new(rel_value)));
@@ -4922,11 +5002,11 @@ fn materialize_merge_rel_properties(
 
 fn materialized_props_match(
     expected: &BTreeMap<String, RuntimeValue>,
-    actual: &BTreeMap<String, RuntimeValue>,
+    actual: &impl super::node_props::PropLookup<RuntimeValue>,
 ) -> bool {
     expected.iter().all(|(key, value)| {
         actual
-            .get(key)
+            .lookup(key)
             .is_some_and(|v| runtime_values_equal(v, value))
     })
 }
@@ -5319,7 +5399,7 @@ async fn seed_merge_head(
             let mut new_row = outer_row.clone();
             new_row.set(
                 head_alias.to_string(),
-                RuntimeValue::Node(Box::new(node_val)),
+                RuntimeValue::Node(Arc::new(node_val)),
             );
             out.push(new_row);
         }
@@ -5344,7 +5424,7 @@ enum MergeTail<'a> {
     Fresh(MergeNodePattern<'a>),
     BackReference {
         node_id: NodeId,
-        value: Box<NodeValue>,
+        value: Arc<NodeValue>,
     },
 }
 
@@ -5475,15 +5555,16 @@ pub(crate) fn runtime_to_core(v: &RuntimeValue, expr: &Expression) -> Result<Cor
     }
 }
 
-fn node_runtime_props_to_core(
-    props: &BTreeMap<String, RuntimeValue>,
+fn node_runtime_props_to_core<'a, K: AsRef<str>>(
+    props: impl IntoIterator<Item = (K, &'a RuntimeValue)>,
 ) -> Result<BTreeMap<String, CoreValue>, ExecError> {
     let mut out = BTreeMap::new();
     for (k, v) in props {
+        let k = k.as_ref();
         let core = runtime_value_to_core(v).map_err(|msg| {
             ExecError::Runtime(format!("property `{k}` cannot round-trip: {msg}"))
         })?;
-        out.insert(k.clone(), core);
+        out.insert(k.to_owned(), core);
     }
     Ok(out)
 }

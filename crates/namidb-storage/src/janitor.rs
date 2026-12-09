@@ -229,6 +229,33 @@ pub struct JanitorReport {
     /// caller's clock probe ([`crate::clock_probe`]) before this pass; `None`
     /// when the caller ran none. Set by the caller, not by the sweep.
     pub clock_skew_secs: Option<i64>,
+    /// Thinning ([`SweepOptions::thin`]): optional range accelerators of SSTs
+    /// outside the live set, written inside the restore point window, that
+    /// this pass found eligible (marked already or not). Zero when thinning
+    /// is off. In a dry run this is the thinning pass's prediction.
+    pub thin_candidates: usize,
+    /// Bytes held by the objects in `thin_candidates`.
+    pub thin_candidate_bytes: u64,
+    /// Eligible accelerators this pass marked (a dry run: would mark) under
+    /// `gc/marks/`: the ones no pending mark already held.
+    pub thin_marked: usize,
+    /// Marked accelerators this pass deleted, after their grace period and a
+    /// re-check against this pass's live set and sibling rule.
+    pub thin_deleted: usize,
+    /// Bytes held by the objects in `thin_deleted`.
+    pub thin_bytes_deleted: u64,
+    /// Paths of marks past their grace that this pass did NOT delete because
+    /// they are in the live set again (a lease, a build or a reader took
+    /// their version since they were marked).
+    pub thin_skipped_live: usize,
+    /// Paths of marks past their grace that this pass deleted (a dry run:
+    /// would delete), up to [`ThinOptions::max_deletes`].
+    pub thin_due: usize,
+    /// Marks under `gc/marks/` this pass read and honoured.
+    pub thin_marks_pending: usize,
+    /// Objects under `gc/marks/` this pass could not decode: kept and
+    /// ignored (their paths are not deleted).
+    pub thin_marks_corrupt: usize,
     /// Every object this pass classified, as counts and bytes per family,
     /// action and reason ([`SweepClass`]). Filled in dry runs too, so a dry
     /// run can be compared, family by family, with an offline classification
@@ -342,6 +369,31 @@ impl JanitorReport {
             || self.restore_window_retained > 0
             || self.build_objects_reclaimed > 0
             || self.build_basis_retained > 0
+            || self.thin_candidates > 0
+            || self.thin_deleted > 0
+    }
+
+    /// Undo one [`Self::tally`] (an object counted as kept that the thinning
+    /// pass then deleted).
+    fn untally(
+        &mut self,
+        family: &'static str,
+        action: &'static str,
+        reason: &'static str,
+        bytes: u64,
+    ) {
+        if let Some(index) = self
+            .classes
+            .iter()
+            .position(|c| c.family == family && c.action == action && c.reason == reason)
+        {
+            let class = &mut self.classes[index];
+            class.objects = class.objects.saturating_sub(1);
+            class.bytes = class.bytes.saturating_sub(bytes);
+            if class.objects == 0 {
+                self.classes.remove(index);
+            }
+        }
     }
 }
 
@@ -390,10 +442,79 @@ pub struct SweepOptions {
     /// re-check before the first deletion always runs; `0` runs only that
     /// one (3.6.0 behaviour).
     pub pin_recheck_every: usize,
+    /// Thin restore points: inside the restore point window, delete the
+    /// optional range accelerators ([`crate::paths::AcceleratorKind`]) of
+    /// SSTs outside the live set, through a mark that waits out
+    /// [`ThinOptions::grace`]. `None` (the default) thins nothing.
+    pub thin: Option<ThinOptions>,
 }
 
 /// Default for [`SweepOptions::pin_recheck_every`].
 pub const DEFAULT_PIN_RECHECK_EVERY: usize = 1000;
+
+/// Parameters of the thinning pass ([`SweepOptions::thin`]).
+///
+/// An accelerator is eligible when ALL of these hold in the current pass:
+///
+/// - its name is an optional accelerator ([`crate::paths::accelerator_kind`]:
+///   `.nloc2`, `.nloc`, `.npp`, `.epidx`, or an `.idx_` / `.eqidx_` `.pidx`
+///   whose `.bin` sibling is listed in the same level and not reclaimed by
+///   this pass);
+/// - it is outside the live set: no manifest version from the retention
+///   horizon to current, no point lease (backup, export, clone, point-in-time
+///   copy), no build lease's basis and no floor lease (follower, reader
+///   session) references it;
+/// - no manifest version this pass loaded names it as a mandatory file;
+/// - it was written at or after the window opened (less `min_age`), and is at
+///   least `min_age` old (an in-flight upload is younger).
+///
+/// An eligible path is first written to a create-only mark under
+/// `gc/marks/`; a later pass deletes it once the mark is `grace` old and the
+/// path is still eligible in that pass. A point-in-time copy of a version
+/// whose accelerator is gone omits the accelerator's descriptor (the reader
+/// falls back to the SST body), so every restore point stays exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinOptions {
+    /// How long a path stays marked before a pass may delete it.
+    pub grace: std::time::Duration,
+    /// Most accelerators one pass deletes; the rest wait for the next pass.
+    pub max_deletes: usize,
+}
+
+/// Default for [`ThinOptions::grace`].
+pub const DEFAULT_THIN_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Smallest [`ThinOptions::grace`] the server accepts.
+pub const MIN_THIN_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Default for [`ThinOptions::max_deletes`].
+pub const DEFAULT_MAX_THIN_DELETES: usize = 50_000;
+/// The `rule` every thinning mark carries.
+pub const THIN_MARK_RULE: &str = "thin-accelerator-v1";
+
+impl Default for ThinOptions {
+    fn default() -> Self {
+        Self {
+            grace: DEFAULT_THIN_GRACE,
+            max_deletes: DEFAULT_MAX_THIN_DELETES,
+        }
+    }
+}
+
+/// One thinning mark (`gc/marks/<epoch>-<store ms>-<seq>.json`), written
+/// with `PutMode::Create` and removed only by the thinning pass once every
+/// path in it was handled.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThinMark {
+    /// [`THIN_MARK_RULE`]; a mark with another rule is not ours and is kept.
+    pub rule: String,
+    /// The restore point window's floor version when the mark was written.
+    pub window_version: u64,
+    /// The pass's retention horizon when the mark was written.
+    pub horizon: u64,
+    /// The store's time when the mark was written (unix seconds).
+    pub created_unix: i64,
+    /// Namespace-relative paths (`sst/level<N>/<file>`).
+    pub paths: Vec<String>,
+}
 
 impl SweepOptions {
     /// The options [`sweep_orphans`] uses: superseded objects wait
@@ -414,6 +535,7 @@ impl SweepOptions {
             exact_window: false,
             now: None,
             pin_recheck_every: DEFAULT_PIN_RECHECK_EVERY,
+            thin: None,
         }
     }
 }
@@ -433,10 +555,26 @@ impl PinRecheck<'_> {
     /// Count one deletion; every `every` deletions re-list the leases.
     /// `true` means a lease landed that this pass does not honour: stop.
     async fn after_delete(&mut self, report: &mut JanitorReport) -> Result<bool> {
+        self.after_deletes(1, report).await
+    }
+
+    /// How many more deletions may run before the next re-check is due
+    /// (`usize::MAX` when re-checks are off).
+    fn deletes_until_check(&self) -> usize {
         if self.every == 0 {
+            usize::MAX
+        } else {
+            self.every.saturating_sub(self.since_last).max(1)
+        }
+    }
+
+    /// Count `n` deletions (a batch that ran concurrently); re-list the
+    /// leases when the count reached `every`.
+    async fn after_deletes(&mut self, n: usize, report: &mut JanitorReport) -> Result<bool> {
+        if self.every == 0 || n == 0 {
             return Ok(false);
         }
-        self.since_last += 1;
+        self.since_last += n;
         if self.since_last < self.every {
             return Ok(false);
         }
@@ -459,27 +597,6 @@ impl PinRecheck<'_> {
             report.aborted_by_pin = true;
         }
         Ok(changed)
-    }
-}
-
-/// Whether `name` (a file directly under `sst/level<N>/`) is an optional
-/// accelerator by name alone ([`SweepClass`]'s `sst_accelerator`), or may be
-/// one once its sibling `.bin` is known (`Some(stem)`: an `.eqidx_*` /
-/// `.idx_*` `.pidx`, whose `<stem>.bin` decides).
-fn accelerator_by_name(name: &str) -> (bool, Option<&str>) {
-    if name.ends_with(".nloc2")
-        || name.ends_with(".nloc")
-        || name.ends_with(".npp")
-        || name.ends_with(".epidx")
-    {
-        return (true, None);
-    }
-    if name.ends_with(".labelidx.pidx") || name.contains(".eqtix_") || name.contains(".rixidx_") {
-        return (false, None);
-    }
-    match name.strip_suffix(".pidx") {
-        Some(stem) if stem.contains(".eqidx_") || stem.contains(".idx_") => (false, Some(stem)),
-        _ => (false, None),
     }
 }
 
@@ -531,6 +648,36 @@ pub fn descriptor_object_paths(desc: &crate::manifest::SstDescriptor) -> Vec<Str
     out
 }
 
+/// The paths of `descriptor_object_paths(desc)` that a reader, a backup and a
+/// point-in-time copy cannot do without: the body, the bloom, every primary
+/// index body (`path` of a unique, equality or composite index, whatever its
+/// format) and the label index. Everything else the descriptor names (a
+/// `paged` copy, the node locator and its property pages, the edge point
+/// index) is an optional accelerator, which `copy_snapshot_pinned` copies only
+/// when present.
+pub fn descriptor_mandatory_paths(desc: &crate::manifest::SstDescriptor) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    out.push(desc.path.clone());
+    if let Some(b) = &desc.bloom {
+        out.push(b.path.clone());
+    }
+    out.extend(desc.unique_property_indices.iter().map(|u| u.path.clone()));
+    out.extend(
+        desc.equality_property_indices
+            .iter()
+            .map(|e| e.path.clone()),
+    );
+    out.extend(
+        desc.composite_equality_indices
+            .iter()
+            .map(|c| c.path.clone()),
+    );
+    if let Some(li) = &desc.label_index {
+        out.push(li.path.clone());
+    }
+    out
+}
+
 /// Every namespace-relative `sst/` object path `manifest` references.
 pub fn manifest_object_paths(manifest: &crate::manifest::Manifest) -> HashSet<String> {
     manifest
@@ -548,6 +695,10 @@ struct ObjectSet {
     wal: HashSet<u64>,
     /// Deepest SST level any marked version occupies.
     max_level: u32,
+    /// With `track_mandatory`, every path a marked version names as a
+    /// mandatory file ([`descriptor_mandatory_paths`]).
+    mandatory: HashSet<String>,
+    track_mandatory: bool,
 }
 
 impl ObjectSet {
@@ -560,19 +711,32 @@ impl ObjectSet {
             for path in descriptor_object_paths(desc) {
                 self.paths.insert(path);
             }
+            if self.track_mandatory {
+                self.mandatory.extend(descriptor_mandatory_paths(desc));
+            }
         }
     }
 
-    /// Mark what `manifest` references and `live` does not.
-    fn mark_outside(&mut self, manifest: &crate::manifest::Manifest, live: &ObjectSet) {
+    fn contains(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+
+    /// Mark what `manifest` references and neither `live` nor `window`
+    /// does.
+    fn mark_outside(
+        &mut self,
+        manifest: &crate::manifest::Manifest,
+        live: &ObjectSet,
+        window: &ObjectSet,
+    ) {
         for seg in &manifest.wal_segments {
-            if !live.wal.contains(&seg.seq) {
+            if !live.wal.contains(&seg.seq) && !window.wal.contains(&seg.seq) {
                 self.wal.insert(seg.seq);
             }
         }
         for desc in &manifest.ssts {
             for path in descriptor_object_paths(desc) {
-                if !live.paths.contains(&path) {
+                if !live.paths.contains(&path) && !window.paths.contains(&path) {
                     self.paths.insert(path);
                 }
             }
@@ -908,6 +1072,15 @@ pub async fn sweep_orphans_with(
     // list of the manifest it is handed, so that union is the complete read
     // surface of the `wal/` prefix.
     let mut live = ObjectSet::default();
+    // What only the restore point window's versions reference (its floor
+    // version below the horizon, and in exact mode every version of it): kept
+    // like the live set by every rule of this sweep, but a version in it is
+    // only ever read by a point-in-time copy, which tolerates a missing
+    // accelerator ([`SweepOptions::thin`]).
+    let mut window_set = ObjectSet {
+        track_mandatory: true,
+        ..ObjectSet::default()
+    };
     live.mark(&current.manifest);
     report.live_versions_loaded += 1;
     for_each_manifest_version(
@@ -955,7 +1128,15 @@ pub async fn sweep_orphans_with(
         |version, manifest| {
             match manifest {
                 Some(manifest) => {
-                    live.mark(manifest);
+                    // The window's floor goes to `window_set` unless a point
+                    // lease (a copy that is reading it) holds it too.
+                    if window.is_some_and(|w| w.version == version)
+                        && !point_versions.contains(&version)
+                    {
+                        window_set.mark(manifest);
+                    } else {
+                        live.mark(manifest);
+                    }
                     report.live_versions_loaded += 1;
                 }
                 None => debug!(
@@ -981,7 +1162,7 @@ pub async fn sweep_orphans_with(
         |version, manifest| {
             match manifest {
                 Some(manifest) => {
-                    build_only.mark_outside(manifest, &live);
+                    build_only.mark_outside(manifest, &live, &window_set);
                     live.mark(manifest);
                     report.live_versions_loaded += 1;
                 }
@@ -1008,7 +1189,7 @@ pub async fn sweep_orphans_with(
             |_, manifest| {
                 match manifest {
                     Some(manifest) => {
-                        live.mark(manifest);
+                        window_set.mark(manifest);
                         report.live_versions_loaded += 1;
                     }
                     None => missing += 1,
@@ -1058,7 +1239,7 @@ pub async fn sweep_orphans_with(
         fast_versions.iter().copied(),
         |version, manifest| {
             if let Some(manifest) = manifest {
-                superseded.mark_outside(manifest, &live);
+                superseded.mark_outside(manifest, &live, &window_set);
                 fast_retired.insert(version);
                 report.retired_versions_loaded += 1;
             }
@@ -1070,7 +1251,17 @@ pub async fn sweep_orphans_with(
     let ns_prefix = paths.namespace_prefix();
     let ns_prefix_str = ns_prefix.as_ref();
 
-    let expected_max_level = max_level.max(live.max_level);
+    let expected_max_level = max_level.max(live.max_level).max(window_set.max_level);
+    // Thinning runs only inside a restore point window: without one, history
+    // outside the live set is not kept at all. Its write-time bound is the
+    // window's own (`window_keep_since`), in exact mode too.
+    let thin = opts.thin.filter(|_| window.is_some());
+    let thin_since = window.map(|w| {
+        chrono::Duration::from_std(min_age)
+            .ok()
+            .and_then(|margin| w.since.checked_sub_signed(margin))
+            .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
+    });
     // Pre-delete pin re-check (defense in depth): a lease that landed while
     // the live set was being built pins a version this sweep's horizon does
     // not honour — deleting now would race the new holder's copy. Abort the
@@ -1125,9 +1316,14 @@ pub async fn sweep_orphans_with(
     // output stranded when compaction loses its install CAS.
     let sst_root = object_store::path::Path::from(format!("{ns_prefix_str}/sst"));
     // For the report only: `.bin` names seen, and `.pidx` index objects
-    // whose family waits for them (see `accelerator_by_name`).
+    // whose family waits for them (see `crate::paths::accelerator_name`).
     let mut sst_bins: HashSet<String> = HashSet::new();
+    // `.bin` names this pass reclaims (or, dry run, would): never a sibling
+    // that makes a `.pidx` optional.
+    let mut reclaimed_bins: HashSet<String> = HashSet::new();
     let mut pending_pidx: Vec<(String, &'static str, &'static str, u64)> = Vec::new();
+    // Thinning candidates before the sibling rule is settled.
+    let mut thin_pending: Vec<ThinCandidate> = Vec::new();
     let mut sst_objects = store.list(Some(&sst_root));
     while let Some(meta) = sst_objects.try_next().await.map_err(Error::ObjectStore)? {
         report.store_sst_bytes = report.store_sst_bytes.saturating_add(meta.size);
@@ -1163,11 +1359,15 @@ pub async fn sweep_orphans_with(
         }
         // The report's family: an accelerator by name, or an index `.pidx`
         // whose family its sibling `.bin` decides once the listing is done.
-        let (accelerator, pidx_stem) = accelerator_by_name(file_name);
+        let name_class = crate::paths::accelerator_name(file_name);
+        let pidx_stem = match name_class {
+            crate::paths::AcceleratorName::NeedsSibling(stem) => Some(stem),
+            _ => None,
+        };
         if file_name.ends_with(".bin") {
             sst_bins.insert(format!("{level}/{file_name}"));
         }
-        let family = if accelerator {
+        let family = if matches!(name_class, crate::paths::AcceleratorName::Accelerator(_)) {
             "sst_accelerator"
         } else {
             "sst"
@@ -1180,6 +1380,27 @@ pub async fn sweep_orphans_with(
                 None => report.tally(family, action, reason, meta.size),
             }
         };
+        // A thinning candidate by everything but the sibling rule: an
+        // accelerator by name, written inside the window, past `min_age`.
+        let thin_candidate = |origin: ThinOrigin| -> Option<ThinCandidate> {
+            thin?;
+            if matches!(name_class, crate::paths::AcceleratorName::Never) {
+                return None;
+            }
+            if !thin_since.is_some_and(|since| meta.last_modified >= since) {
+                return None;
+            }
+            if (now - meta.last_modified).num_seconds() < min_age_secs {
+                return None;
+            }
+            Some(ThinCandidate {
+                relative: relative.to_owned(),
+                location: meta.location.clone(),
+                size: meta.size,
+                sibling: pidx_stem.map(|stem| format!("{level}/{stem}.bin")),
+                origin,
+            })
+        };
         if level > expected_max_level {
             debug!(
                 path = %absolute,
@@ -1188,7 +1409,7 @@ pub async fn sweep_orphans_with(
                 "discovered SST level deeper than retained manifests/configuration"
             );
         }
-        if live.paths.contains(relative) {
+        if live.contains(relative) {
             report.live_sst_bytes = report.live_sst_bytes.saturating_add(meta.size);
             if build_only.paths.contains(relative) {
                 report.build_basis_retained += 1;
@@ -1200,11 +1421,24 @@ pub async fn sweep_orphans_with(
             }
             continue;
         }
+        if window_set.contains(relative) {
+            // Kept for the restore point window: a version in it references
+            // the object. Reported as live (3.6 accounting).
+            report.live_sst_bytes = report.live_sst_bytes.saturating_add(meta.size);
+            tally(&mut report, KEEP, "live");
+            // A window version that names it as a mandatory file keeps it
+            // whatever its name says.
+            if !window_set.mandatory.contains(relative) {
+                thin_pending.extend(thin_candidate(ThinOrigin::WindowVersion));
+            }
+            continue;
+        }
         match classify(meta.last_modified, superseded.paths.contains(relative)) {
             Verdict::Retain => {
                 report.restore_window_retained += 1;
                 report.restore_window_bytes = report.restore_window_bytes.saturating_add(meta.size);
                 tally(&mut report, KEEP, "restore_window");
+                thin_pending.extend(thin_candidate(ThinOrigin::WindowTime));
                 continue;
             }
             Verdict::TooYoung => {
@@ -1224,6 +1458,9 @@ pub async fn sweep_orphans_with(
                 }
             }
         }
+        if file_name.ends_with(".bin") {
+            reclaimed_bins.insert(format!("{level}/{file_name}"));
+        }
         report.orphans_found += 1;
         report.bytes_freed = report.bytes_freed.saturating_add(meta.size);
         if delete {
@@ -1242,6 +1479,37 @@ pub async fn sweep_orphans_with(
         }
     }
     settle_pidx(&mut report, &sst_bins, std::mem::take(&mut pending_pidx));
+
+    // Thin restore points (`SweepOptions::thin`): settle the sibling rule
+    // against this listing, then mark and delete.
+    if let Some(thin) = thin {
+        let candidates: std::collections::BTreeMap<String, ThinCandidate> = thin_pending
+            .into_iter()
+            .filter(|c| {
+                c.sibling
+                    .as_ref()
+                    .is_none_or(|bin| sst_bins.contains(bin) && !reclaimed_bins.contains(bin))
+            })
+            .map(|c| (c.relative.clone(), c))
+            .collect();
+        let pass = ThinPass {
+            store: &store,
+            paths,
+            thin,
+            now,
+            delete,
+            horizon,
+            window_version: window.map_or(0, |w| w.version),
+            epoch: current.manifest.epoch.0,
+            live: &live,
+        };
+        if pass
+            .run(candidates, &honoured, now_unix, &mut report, &mut recheck)
+            .await?
+        {
+            return Ok(report);
+        }
+    }
 
     // Reclaim dead WAL segments. Without this every `commit_batch` leaves one
     // immutable `wal/<seq>.wal` behind forever (flush only clears the manifest
@@ -1284,7 +1552,7 @@ pub async fn sweep_orphans_with(
             report.tally("wal_other", KEEP, "unrecognised", meta.size);
             continue;
         };
-        if live.wal.contains(&seq) {
+        if live.wal.contains(&seq) || window_set.wal.contains(&seq) {
             report.live_wal_bytes = report.live_wal_bytes.saturating_add(meta.size);
             report.tally("wal", KEEP, "live", meta.size);
             continue;
@@ -1467,6 +1735,294 @@ pub async fn sweep_orphans_with(
     Ok(report)
 }
 
+/// Where a thinning candidate's keep came from, for the report.
+#[derive(Debug, Clone, Copy)]
+enum ThinOrigin {
+    /// A restore point window version references it (`window_set`).
+    WindowVersion,
+    /// Kept by the window's write-time rule (`restore_window`).
+    WindowTime,
+}
+
+/// One accelerator the thinning pass may mark or delete.
+#[derive(Debug, Clone)]
+struct ThinCandidate {
+    relative: String,
+    location: object_store::path::Path,
+    size: u64,
+    /// `<level>/<stem>.bin`: the sibling a paged `.pidx` needs.
+    sibling: Option<String>,
+    origin: ThinOrigin,
+}
+
+/// Deletions one thinning batch runs before it counts them for the pin
+/// re-check.
+const THIN_DELETE_BATCH: usize = 256;
+/// Deletions of a thinning batch in flight at once.
+const THIN_DELETE_CONCURRENCY: usize = 16;
+
+/// The thinning step of one sweep pass ([`SweepOptions::thin`]).
+struct ThinPass<'a> {
+    store: &'a std::sync::Arc<dyn object_store::ObjectStore>,
+    paths: &'a crate::paths::NamespacePaths,
+    thin: ThinOptions,
+    now: chrono::DateTime<Utc>,
+    delete: bool,
+    horizon: u64,
+    window_version: u64,
+    epoch: u64,
+    live: &'a ObjectSet,
+}
+
+impl ThinPass<'_> {
+    /// Read the marks, mark the new candidates, then delete the candidates
+    /// that a mark past its grace holds, re-checking the pin leases before
+    /// the first deletion and every `recheck.every` deletions. `Ok(true)`
+    /// means a lease stopped the pass.
+    async fn run(
+        &self,
+        candidates: std::collections::BTreeMap<String, ThinCandidate>,
+        honoured: &std::collections::HashMap<String, crate::pin::PinLease>,
+        now_unix: i64,
+        report: &mut JanitorReport,
+        recheck: &mut PinRecheck<'_>,
+    ) -> Result<bool> {
+        use futures::StreamExt;
+        let store = self.store;
+        report.thin_candidates = candidates.len();
+        report.thin_candidate_bytes = candidates.values().map(|c| c.size).sum();
+
+        // 1. Every mark: what it holds is pending (marked once only), and
+        //    what a mark past its grace holds may go now.
+        let marks_dir = self.paths.gc_marks_dir();
+        let mut marks: Vec<(object_store::ObjectMeta, ThinMark)> = Vec::new();
+        let mut listing = store.list(Some(&marks_dir));
+        while let Some(meta) = listing.try_next().await.map_err(Error::ObjectStore)? {
+            let body = match store.get(&meta.location).await {
+                Ok(res) => res.bytes().await.map_err(Error::ObjectStore)?,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(other) => return Err(Error::ObjectStore(other)),
+            };
+            match serde_json::from_slice::<ThinMark>(&body) {
+                Ok(mark) if mark.rule == THIN_MARK_RULE => marks.push((meta, mark)),
+                _ => {
+                    // Kept and ignored: nothing it names is deleted for it.
+                    report.thin_marks_corrupt += 1;
+                    warn!(path = %meta.location, "undecodable thinning mark; leaving it alone");
+                }
+            }
+        }
+        marks.sort_by(|a, b| {
+            (a.0.last_modified, a.0.location.as_ref())
+                .cmp(&(b.0.last_modified, b.0.location.as_ref()))
+        });
+        report.thin_marks_pending = marks.len();
+        let pending: HashSet<&str> = marks
+            .iter()
+            .flat_map(|(_, mark)| mark.paths.iter().map(String::as_str))
+            .collect();
+
+        // 2. Mark the candidates no pending mark holds, at most
+        //    `max_deletes` paths per mark object.
+        let fresh: Vec<&String> = candidates
+            .keys()
+            .filter(|path| !pending.contains(path.as_str()))
+            .collect();
+        report.thin_marked = fresh.len();
+        if self.delete {
+            let stamp = u64::try_from(self.now.timestamp_millis()).unwrap_or(0);
+            for (seq, chunk) in fresh.chunks(self.thin.max_deletes.max(1)).enumerate() {
+                let mark = ThinMark {
+                    rule: THIN_MARK_RULE.to_owned(),
+                    window_version: self.window_version,
+                    horizon: self.horizon,
+                    created_unix: self.now.timestamp(),
+                    paths: chunk.iter().map(|path| (*path).clone()).collect(),
+                };
+                let body = serde_json::to_vec(&mark)
+                    .map_err(|e| Error::invariant(format!("thinning mark: {e}")))?;
+                let name = format!("{:016x}-{stamp:016x}-{seq:04x}.json", self.epoch);
+                match store
+                    .put_opts(
+                        &self.paths.gc_mark(&name),
+                        object_store::PutPayload::from(body),
+                        object_store::PutOptions {
+                            mode: object_store::PutMode::Create,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        // Another pass wrote this name: its paths are marked
+                        // next pass.
+                        report.thin_marked = report.thin_marked.saturating_sub(chunk.len());
+                        warn!(
+                            mark = name,
+                            "thinning mark name already taken; marking next pass"
+                        );
+                    }
+                    Err(other) => return Err(Error::ObjectStore(other)),
+                }
+            }
+        }
+
+        // 3. Delete what the marks past their grace hold, re-checked against
+        //    this pass: still a candidate (outside the live set, the sibling
+        //    `.bin` listed and kept, inside the window, past `min_age`).
+        let grace = chrono::Duration::from_std(self.thin.grace).unwrap_or(chrono::Duration::MAX);
+        let mut budget = self.thin.max_deletes;
+        let mut done: HashSet<&str> = HashSet::new();
+        let mut pins_checked = false;
+        for (meta, mark) in &marks {
+            if budget == 0 {
+                break;
+            }
+            if self.now.signed_duration_since(meta.last_modified) < grace {
+                continue;
+            }
+            let mut targets: Vec<&ThinCandidate> = Vec::new();
+            let mut complete = true;
+            for path in &mark.paths {
+                if done.contains(path.as_str()) {
+                    continue;
+                }
+                match candidates.get(path) {
+                    Some(candidate) => {
+                        if targets.len() == budget {
+                            complete = false;
+                            break;
+                        }
+                        done.insert(path.as_str());
+                        targets.push(candidate);
+                    }
+                    None if self.live.contains(path) => report.thin_skipped_live += 1,
+                    // Gone already, or no longer eligible (the window moved
+                    // past it, its sibling went): not ours to delete now.
+                    None => {}
+                }
+            }
+            report.thin_due += targets.len();
+            budget -= targets.len();
+            if !self.delete {
+                for candidate in &targets {
+                    retally_thinned(report, candidate);
+                }
+                if !complete {
+                    break;
+                }
+                continue;
+            }
+            if !targets.is_empty() && !pins_checked {
+                pins_checked = true;
+                if pins_changed_below_horizon(
+                    store.as_ref(),
+                    self.paths,
+                    now_unix,
+                    honoured,
+                    self.horizon,
+                )
+                .await?
+                {
+                    warn!(
+                        horizon = self.horizon,
+                        "retention pin arrived before thinning; skipping deletions this pass"
+                    );
+                    report.aborted_by_pin = true;
+                    return Ok(true);
+                }
+            }
+            let mut rest: &[&ThinCandidate] = &targets;
+            while !rest.is_empty() {
+                let n = rest
+                    .len()
+                    .min(THIN_DELETE_BATCH)
+                    .min(recheck.deletes_until_check());
+                let (batch, tail) = rest.split_at(n);
+                let owned: Vec<(usize, object_store::path::Path)> = batch
+                    .iter()
+                    .enumerate()
+                    .map(|(i, candidate)| (i, candidate.location.clone()))
+                    .collect();
+                let deleting = std::sync::Arc::clone(store);
+                let results: Vec<(usize, object_store::Result<()>)> = futures::stream::iter(owned)
+                    .map(move |(i, location)| {
+                        let store = std::sync::Arc::clone(&deleting);
+                        async move { (i, store.delete(&location).await) }
+                    })
+                    .buffer_unordered(THIN_DELETE_CONCURRENCY)
+                    .collect()
+                    .await;
+                let mut failed = None;
+                let mut deleted = 0usize;
+                for (i, result) in results {
+                    let candidate = batch[i];
+                    match result {
+                        // NotFound: deleted by an earlier, interrupted pass.
+                        Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                            crate::range_cache::forget_create_only_head(store, &candidate.location);
+                            report.thin_deleted += 1;
+                            report.thin_bytes_deleted =
+                                report.thin_bytes_deleted.saturating_add(candidate.size);
+                            retally_thinned(report, candidate);
+                            deleted += 1;
+                        }
+                        Err(other) => {
+                            failed.get_or_insert(other);
+                        }
+                    }
+                }
+                if let Some(error) = failed {
+                    // The mark stays: the next pass resumes where this one
+                    // stopped.
+                    return Err(Error::ObjectStore(error));
+                }
+                if recheck.after_deletes(deleted, report).await? {
+                    return Ok(true);
+                }
+                rest = tail;
+            }
+            if !complete {
+                break;
+            }
+            match store.delete(&meta.location).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(other) => return Err(Error::ObjectStore(other)),
+            }
+        }
+        if report.thin_deleted > 0 || report.thin_marked > 0 {
+            debug!(
+                marked = report.thin_marked,
+                deleted = report.thin_deleted,
+                bytes = report.thin_bytes_deleted,
+                skipped_live = report.thin_skipped_live,
+                "thinned restore point accelerators"
+            );
+        }
+        Ok(false)
+    }
+}
+
+/// Move one thinned object's row in [`JanitorReport::classes`] from the keep
+/// it was counted under to `sst_accelerator`/`reclaim`/`thinned`, and take it
+/// out of the window accounting.
+fn retally_thinned(report: &mut JanitorReport, candidate: &ThinCandidate) {
+    let size = candidate.size;
+    match candidate.origin {
+        ThinOrigin::WindowVersion => {
+            report.untally("sst_accelerator", KEEP, "live", size);
+            report.live_sst_bytes = report.live_sst_bytes.saturating_sub(size);
+        }
+        ThinOrigin::WindowTime => {
+            report.untally("sst_accelerator", KEEP, "restore_window", size);
+            report.restore_window_retained = report.restore_window_retained.saturating_sub(1);
+            report.restore_window_bytes = report.restore_window_bytes.saturating_sub(size);
+        }
+    }
+    report.tally("sst_accelerator", RECLAIM, "thinned", size);
+}
+
 /// Step 7 of the sweep: `build/` (see the module docs). `leases` are the
 /// unexpired build leases the sweep honoured, by job, with their write times.
 #[allow(clippy::too_many_arguments)]
@@ -1602,6 +2158,10 @@ fn settle_pidx(
         report.tally(family, action, reason, bytes);
     }
 }
+
+#[cfg(test)]
+#[path = "janitor_thin_tests.rs"]
+mod thin_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3247,19 +3807,22 @@ mod tests {
         let (mut session, _) = session_with_commits(&store, &paths, &["Ada", "Bob"]).await;
         session.flush(person_schema()).await.unwrap();
         drop(session);
+        // Canonical SST names (`<32 hex id>-<kind>...`): the classifier
+        // matches exact layouts only.
+        let sst = |c: char, rest: &str| format!("{}-{rest}", c.to_string().repeat(32));
         for name in [
-            "aa.eqidx_name.pidx",
-            "aa.eqidx_name.bin",
-            "bb.eqidx_name.pidx",
-            "cc.eqtix_a+b.pidx",
-            "dd.rixidx_since.pidx",
-            "ee.labelidx.pidx",
-            "ff.nloc2",
-            "gg-orphan.parquet",
+            sst('a', "nodes-P.eqidx_name.pidx"),
+            sst('a', "nodes-P.eqidx_name.bin"),
+            sst('b', "nodes-P.eqidx_name.pidx"),
+            sst('c', "nodes-P.eqtix_a+b.pidx"),
+            sst('d', "edges-fwd-T.rixidx_since.pidx"),
+            sst('e', "nodes.labelidx.pidx"),
+            sst('f', "nodes.nloc2"),
+            "gg-orphan.parquet".to_string(),
         ] {
             store
                 .put(
-                    &paths.sst_object(0, name),
+                    &paths.sst_object(0, &name),
                     PutPayload::from(Bytes::from_static(b"0123456789")),
                 )
                 .await

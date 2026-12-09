@@ -36,6 +36,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 use namidb_core::id::NodeId;
 use namidb_storage::Snapshot;
@@ -490,7 +491,7 @@ async fn hydrate_pair_nodes(
         let views = snapshot.batch_lookup_nodes("", chunk).await?;
         for (id, view) in chunk.iter().zip(views) {
             if let Some(view) = view {
-                let value = RuntimeValue::Node(Box::new(crate::exec::NodeValue::from(view)));
+                let value = RuntimeValue::Node(Arc::new(crate::exec::NodeValue::from(view)));
                 let bytes = crate::exec::memory::estimate_value_bytes(&value);
                 out.insert(*id, (value, bytes));
             }

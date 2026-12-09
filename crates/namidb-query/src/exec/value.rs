@@ -5,10 +5,40 @@
 //! RFC-008 §"Tipo runtime: RuntimeValue".
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use namidb_core::id::NodeId;
 use namidb_core::value::Value as CoreValue;
 use namidb_storage::{EdgeView, NodeView};
+
+pub use super::node_props::{NodeProps, PropKey};
+
+/// 3.7: how a JSON transport spells a non-finite float, which JSON numbers
+/// cannot hold: `"NaN"`, `"Infinity"` or `"-Infinity"` (the strings Neo4j's
+/// HTTP API and Jackson write). `None` for a finite float, and for every
+/// float under `NAMIDB_JSON_NONFINITE_NULL=1`, which restores the 3.6 null.
+pub fn json_non_finite(f: f64) -> Option<&'static str> {
+    static NULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if f.is_finite()
+        || *NULL.get_or_init(|| {
+            std::env::var("NAMIDB_JSON_NONFINITE_NULL").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true" | "yes"
+                )
+            })
+        })
+    {
+        return None;
+    }
+    Some(if f.is_nan() {
+        "NaN"
+    } else if f > 0.0 {
+        "Infinity"
+    } else {
+        "-Infinity"
+    })
+}
 
 /// A value produced or consumed by the executor.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,7 +50,7 @@ pub enum RuntimeValue {
     String(String),
     List(Vec<RuntimeValue>),
     Map(BTreeMap<String, RuntimeValue>),
-    Node(Box<NodeValue>),
+    Node(Arc<NodeValue>),
     Rel(Box<RelValue>),
     /// Days since 1970-01-01. Cypher `date()`.
     Date(i32),
@@ -99,15 +129,85 @@ impl RuntimeValue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NodeValue {
     pub id: NodeId,
     /// Full label set the node carries. A node may have zero or more labels;
     /// `MATCH (n:A:B)` requires all listed labels to be present, `labels(n)`
     /// returns the whole set, and the writer round-trips it via
     /// `upsert_node_with_labels`.
-    pub labels: BTreeSet<String>,
-    pub properties: BTreeMap<String, RuntimeValue>,
+    /// Shared with the storage view it was read from (see
+    /// [`namidb_storage::LabelSet`]).
+    pub labels: namidb_storage::LabelSet,
+    /// 3.7: one vector of entries sorted by key string, keys interned (see
+    /// [`NodeProps`]); behaves as the `BTreeMap<String, RuntimeValue>` it
+    /// replaces.
+    pub properties: NodeProps,
+    /// 3.7: the node's heap estimate, computed once by the working-memory
+    /// accounting (`exec::memory`) instead of walking its properties for
+    /// every row and every operator that holds it. A copy starts unknown;
+    /// code that changes a node in place calls [`NodeValue::properties_mut`]
+    /// or [`NodeHeapMemo::forget`]. Not part of the value: ignored by
+    /// equality and `Debug`.
+    pub heap: NodeHeapMemo,
+}
+
+impl std::fmt::Debug for NodeValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeValue")
+            .field("id", &self.id)
+            .field("labels", &self.labels)
+            .field("properties", &self.properties)
+            .finish()
+    }
+}
+
+/// The remembered heap estimate of a [`NodeValue`] (0 = not computed; a
+/// node's estimate is never 0). Cloning yields an unknown memo, so a copy
+/// made to be changed (`Arc::make_mut` on a shared node) never inherits a
+/// size; equality ignores it.
+#[derive(Default)]
+pub struct NodeHeapMemo(std::sync::atomic::AtomicUsize);
+
+impl NodeHeapMemo {
+    #[inline]
+    pub fn get(&self) -> Option<usize> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    #[inline]
+    pub fn set(&self, bytes: usize) {
+        self.0.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Drop the remembered estimate (the node changed in place).
+    #[inline]
+    pub fn forget(&mut self) {
+        *self.0.get_mut() = 0;
+    }
+}
+
+impl Clone for NodeHeapMemo {
+    #[inline]
+    fn clone(&self) -> Self {
+        NodeHeapMemo::default()
+    }
+}
+
+impl PartialEq for NodeHeapMemo {
+    #[inline]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for NodeHeapMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeHeapMemo")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,55 +258,112 @@ impl RelValue {
 
 impl From<NodeView> for NodeValue {
     fn from(v: NodeView) -> Self {
-        NodeValue {
-            id: v.id,
-            labels: v.labels,
-            properties: v
-                .properties
-                .into_iter()
-                .map(|(k, val)| (k, RuntimeValue::from(val)))
-                .collect(),
-        }
+        let room = v.properties.len();
+        NodeValue::from_owned_kept(v, |_| true, Some(room))
     }
 }
 
 impl NodeValue {
-    /// A node value carrying only the properties in `keep` (all of them
-    /// with `None`). Id and labels are always whole. Only the kept values
-    /// are cloned and converted.
-    pub fn from_view_projected(view: &NodeView, keep: Option<&BTreeSet<String>>) -> Self {
-        match keep {
-            None => NodeValue::from(view.clone()),
-            Some(keep) => NodeValue {
-                id: view.id,
-                labels: view.labels.clone(),
-                properties: keep
-                    .iter()
-                    .filter_map(|key| {
-                        view.properties
-                            .get(key)
-                            .map(|value| (key.clone(), RuntimeValue::from(value.clone())))
-                    })
-                    .collect(),
-            },
+    /// A node value (its heap estimate not yet computed).
+    pub fn new(id: NodeId, labels: namidb_storage::LabelSet, properties: NodeProps) -> Self {
+        NodeValue {
+            id,
+            labels,
+            properties,
+            heap: NodeHeapMemo::default(),
         }
     }
 
-    /// [`Self::from_view_projected`] for an owned view: the kept values are
-    /// moved, the rest dropped unconverted.
+    /// The properties, to change in place: the remembered heap estimate is
+    /// dropped.
+    #[inline]
+    pub fn properties_mut(&mut self) -> &mut NodeProps {
+        self.heap.forget();
+        &mut self.properties
+    }
+
+    /// A node value carrying only the properties in `keep` (all of them
+    /// with `None`). Id and labels are always whole (the label set is
+    /// shared, not copied). Only the kept values are cloned and converted,
+    /// into one vector in key order (both sources are sorted).
+    pub fn from_view_projected(view: &NodeView, keep: Option<&BTreeSet<String>>) -> Self {
+        let properties = match keep {
+            None => {
+                let mut props = NodeProps::with_capacity(view.properties.len());
+                for (key, value) in view.properties.iter() {
+                    props.push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                }
+                props
+            }
+            Some(keep) => {
+                let mut props = NodeProps::with_capacity(keep.len().min(view.properties.len()));
+                for key in keep {
+                    if let Some(value) = view.properties.get(key) {
+                        props.push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                    }
+                }
+                props
+            }
+        };
+        NodeValue {
+            heap: Default::default(),
+            id: view.id,
+            labels: view.labels.clone(),
+            properties,
+        }
+    }
+
+    /// [`Self::from_view_projected`] for an owned view: when no one else
+    /// holds its properties (a fresh decode) the kept values are moved and
+    /// the rest dropped unconverted; when they are shared (a node-cache hit)
+    /// only the kept ones are cloned.
     pub fn from_owned_projected(view: NodeView, keep: Option<&BTreeSet<String>>) -> Self {
         match keep {
             None => NodeValue::from(view),
-            Some(keep) => NodeValue {
-                id: view.id,
-                labels: view.labels,
-                properties: view
-                    .properties
-                    .into_iter()
-                    .filter(|(key, _)| keep.contains(key))
-                    .map(|(key, value)| (key, RuntimeValue::from(value)))
-                    .collect(),
-            },
+            Some(keep) if keep.len() < view.properties.len() / 4 => {
+                // A few of many: look them up instead of walking the map.
+                NodeValue::from_view_projected(&view, Some(keep))
+            }
+            Some(keep) => {
+                let room = keep.len().min(view.properties.len());
+                NodeValue::from_owned_kept(view, |key| keep.contains(key), Some(room))
+            }
+        }
+    }
+
+    /// The node value of `view` with the properties `keep` accepts.
+    pub fn from_owned_filtered(view: NodeView, keep: impl Fn(&str) -> bool) -> Self {
+        NodeValue::from_owned_kept(view, keep, None)
+    }
+
+    /// [`Self::from_owned_filtered`], with room for `room` entries reserved
+    /// up front when the caller knows how many at most are kept (otherwise
+    /// the vector grows as entries are kept).
+    fn from_owned_kept(view: NodeView, keep: impl Fn(&str) -> bool, room: Option<usize>) -> Self {
+        let mut properties = NodeProps::with_capacity(room.unwrap_or(0));
+        match std::sync::Arc::try_unwrap(view.properties) {
+            Ok(owned) => {
+                for (key, value) in owned {
+                    if keep(&key) {
+                        properties
+                            .push_sorted(PropKey::from_string(key), RuntimeValue::from(value));
+                    }
+                }
+            }
+            Err(shared) => {
+                for (key, value) in shared.iter() {
+                    if keep(key) {
+                        properties
+                            .push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                    }
+                }
+            }
+        }
+        NodeValue {
+            heap: Default::default(),
+            id: view.id,
+            labels: view.labels,
+            properties,
         }
     }
 }
@@ -311,6 +468,51 @@ mod tests {
             RuntimeValue::String("ok".into())
         );
         assert_eq!(RuntimeValue::from(CoreValue::Null), RuntimeValue::Null);
+    }
+
+    fn sample_node() -> NodeValue {
+        NodeValue {
+            heap: Default::default(),
+            id: NodeId::new(),
+            labels: ["Person".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: [
+                ("name".to_string(), RuntimeValue::String("Ann".into())),
+                ("age".to_string(), RuntimeValue::Integer(41)),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    /// 3.7: a node value is shared between the rows that hold it. A copy is
+    /// a reference, equality is still by content, and a change made through
+    /// one holder (`Arc::make_mut`) is never seen by another.
+    #[test]
+    fn shared_node_values_copy_on_write() {
+        let node = sample_node();
+        let a = RuntimeValue::Node(Arc::new(node.clone()));
+        let mut b = a.clone();
+        match (&a, &b) {
+            (RuntimeValue::Node(x), RuntimeValue::Node(y)) => assert!(Arc::ptr_eq(x, y)),
+            _ => unreachable!(),
+        }
+        assert_eq!(a, b);
+        assert_eq!(a, RuntimeValue::Node(Arc::new(node)));
+        if let RuntimeValue::Node(n) = &mut b {
+            Arc::make_mut(n)
+                .properties
+                .insert("age".into(), RuntimeValue::Integer(42));
+        }
+        assert_ne!(a, b);
+        match &a {
+            RuntimeValue::Node(n) => {
+                assert_eq!(n.properties.get("age"), Some(&RuntimeValue::Integer(41)))
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

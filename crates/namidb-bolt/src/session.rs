@@ -3455,7 +3455,9 @@ mod tests {
                 bindings.insert("n".into(), RuntimeValue::Integer(7));
                 Ok(RunOutcome {
                     fields: vec!["n".into()],
-                    rows: vec![Row { bindings }],
+                    rows: vec![Row {
+                        bindings: bindings.into(),
+                    }],
                     ..Default::default()
                 })
             }
@@ -4073,7 +4075,9 @@ mod tests {
             .map(|i| {
                 let mut bindings = std::collections::BTreeMap::new();
                 bindings.insert("n".to_string(), RuntimeValue::Integer(i));
-                Row { bindings }
+                Row {
+                    bindings: bindings.into(),
+                }
             })
             .collect();
         let outcome = RunOutcome {
@@ -4206,7 +4210,9 @@ mod tests {
             rows: vec![{
                 let mut bindings = std::collections::BTreeMap::new();
                 bindings.insert("n".into(), RuntimeValue::Integer(42));
-                Row { bindings }
+                Row {
+                    bindings: bindings.into(),
+                }
             }],
             ..Default::default()
         };
@@ -4650,9 +4656,12 @@ mod tests {
         // value. Real coverage lives in `mapping::tests` and in the
         // server-side integration test.
         let _ = NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
-            labels: std::iter::once("X".to_string()).collect(),
-            properties: BTreeMap::new(),
+            labels: std::iter::once("X".to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            properties: Default::default(),
         };
     }
 

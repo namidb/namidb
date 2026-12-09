@@ -150,6 +150,9 @@ async fn flushed_namespace(
     commits: usize,
     orphan: bool,
 ) -> (Arc<dyn ObjectStore>, NamespacePaths, usize, Vec<u64>) {
+    // These tests pin the history floor, the route a claim takes with the
+    // 3.7 tail seek off (`tests/wal_tail_seek.rs` covers the seek).
+    std::env::set_var("NAMIDB_WAL_TAIL_SEEK", "off");
     let wal_listed = Arc::new(Mutex::new(0usize));
     let counting = Arc::new(CountingStore {
         inner: Arc::new(InMemory::new()),

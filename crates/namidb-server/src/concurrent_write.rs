@@ -48,6 +48,207 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE=1` (default off): before a
+/// fork starts, every fork in flight and the new one are each assumed to
+/// take up to the buffered rows' bytes in lookups, and the fork starts only
+/// when that still leaves the process below its reclaim threshold. It was
+/// the guard while a fork's write-lookup map builds were charged to nothing
+/// (each fork built its own, uncharged); now those builds are shared and
+/// charged to the statement as they grow, and the ledger
+/// ([`fork_ledger`]) counts what the forks in flight take. Measured with
+/// the guard on: about half the forks of 64 one-row writers held back and
+/// a third less throughput, with no kill avoided.
+fn fork_memtable_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE")
+            .is_ok_and(|value| value.trim() == "1")
+    })
+}
+
+/// Bytes the forks in flight plus one more may still take that resident
+/// memory does not show yet (see [`fork_memtable_share`]). The buffered rows
+/// are the live memtable plus the rows a flush took out of it that are still
+/// held ([`namidb_storage::flush_rows_in_flight_bytes`]: the frozen rows of
+/// a flush under the writer lock, and the rows an installed flush released
+/// while forks that started before still read them).
+/// `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS=0` leaves them out (the live
+/// memtable alone, as before).
+fn fork_uncharged_estimate(live_forks: usize, memtable_bytes: usize) -> usize {
+    if !fork_memtable_share() {
+        return 0;
+    }
+    memtable_share_bytes(live_forks, memtable_bytes)
+}
+
+fn memtable_share_bytes(live_forks: usize, memtable_bytes: usize) -> usize {
+    let flushing = if fork_flush_rows() {
+        namidb_storage::flush_rows_in_flight_bytes()
+    } else {
+        0
+    };
+    live_forks
+        .saturating_add(1)
+        .saturating_mul(memtable_bytes.saturating_add(flushing))
+}
+
+/// `NAMIDB_CONCURRENT_WRITES_FORK_LEDGER` (default on): fork admission
+/// counts what the forks already admitted may still take. Each fork reserves
+/// the working set recent forks reached (their statement budgets' peak,
+/// which includes everything a fork charges as it grows: staged rows, read
+/// set, decoded rows and write-lookup map builds; at least
+/// [`FORK_RESERVATION_FLOOR`]) from its start until it ends, and a fork
+/// starts only if resident memory plus every reservation in flight plus its
+/// own stays below the reclaim threshold. The estimate follows a larger peak
+/// at once and decays over about 16 smaller ones. `0` leaves the forks in
+/// flight out of the check.
+fn fork_ledger() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_CONCURRENT_WRITES_FORK_LEDGER")
+            .map_or(true, |value| value.trim() != "0")
+    })
+}
+
+/// Smallest reservation a fork takes in the ledger.
+const FORK_RESERVATION_FLOOR: usize = 1 << 20;
+
+/// Bytes the forks in flight reserved, process-wide (see [`fork_ledger`]).
+static FORK_RESERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Working set recent forks reached (decaying maximum of their peaks).
+static FORK_EXPECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The ledger's reservations in flight and the next fork's reservation.
+pub(crate) fn fork_ledger_bytes() -> (usize, usize) {
+    (
+        FORK_RESERVED.load(Ordering::Relaxed),
+        FORK_EXPECTED
+            .load(Ordering::Relaxed)
+            .max(FORK_RESERVATION_FLOOR),
+    )
+}
+
+/// A finished fork reached `peak` bytes: a larger peak becomes the estimate
+/// at once, a smaller one moves it down by a sixteenth of the gap.
+fn note_fork_peak(peak: usize) {
+    let mut old = FORK_EXPECTED.load(Ordering::Relaxed);
+    while let Err(actual) = FORK_EXPECTED.compare_exchange_weak(
+        old,
+        next_fork_expected(old, peak),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        old = actual;
+    }
+}
+
+fn next_fork_expected(old: usize, peak: usize) -> usize {
+    if peak >= old {
+        peak
+    } else {
+        old - (old - peak) / 16
+    }
+}
+
+/// One fork's reservation in the ledger, returned when it is dropped.
+struct ForkReservation(usize);
+
+impl ForkReservation {
+    fn take(bytes: usize) -> Self {
+        FORK_RESERVED.fetch_add(bytes, Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for ForkReservation {
+    fn drop(&mut self) {
+        FORK_RESERVED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// What the ledger adds to the next fork's admission check, and what that
+/// fork reserves: `(0, 0)` with [`fork_ledger`] off.
+fn fork_ledger_estimate() -> (usize, usize) {
+    if !fork_ledger() {
+        return (0, 0);
+    }
+    let (reserved, next) = fork_ledger_bytes();
+    (reserved.saturating_add(next), next)
+}
+
+/// `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT` (milliseconds, default 500; `0` =
+/// the 3.6 behaviour): a statement that finds no memory room for a fork
+/// releases the writer and waits, at most this long and never past its
+/// optimistic deadline, for resident memory to come back under the
+/// threshold (forks in flight end, freed memory is returned), then checks
+/// again under the writer; only then does it run on the writer. Without
+/// the wait, every statement of a burst that met a full process ran
+/// serially on the writer even when the pressure lasted a moment.
+fn room_wait() -> std::time::Duration {
+    static WAIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let millis = std::env::var("NAMIDB_CONCURRENT_WRITES_ROOM_WAIT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(500);
+        std::time::Duration::from_millis(millis)
+    })
+}
+
+/// How often a statement waiting for fork room checks it.
+const ROOM_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Statements that waited for fork room, and those that found it.
+static ROOM_WAITS: AtomicU64 = AtomicU64::new(0);
+static ROOM_WAITS_ADMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// `(waits, admitted)` (see [`room_wait`]).
+pub(crate) fn room_wait_counts() -> (u64, u64) {
+    (
+        ROOM_WAITS.load(Ordering::Relaxed),
+        ROOM_WAITS_ADMITTED.load(Ordering::Relaxed),
+    )
+}
+
+/// How long this statement may wait for fork room: [`room_wait`], cut to
+/// what is left of `deadline`. `None` when that is nothing.
+fn room_wait_for(
+    wait: std::time::Duration,
+    deadline: Option<Instant>,
+) -> Option<std::time::Duration> {
+    let left = deadline.map_or(wait, |deadline| {
+        wait.min(deadline.saturating_duration_since(Instant::now()))
+    });
+    (!left.is_zero()).then_some(left)
+}
+
+/// Wait up to `wait` for `has_room`, polling; stops early on a cancel.
+/// Whether room was seen.
+async fn wait_for_room(wait: std::time::Duration, has_room: impl Fn() -> bool) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if cancel_raised() {
+            return false;
+        }
+        if has_room() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        tokio::time::sleep_until(until.min(now + ROOM_WAIT_POLL)).await;
+    }
+}
+
+fn fork_flush_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS")
+            .map_or(true, |value| value.trim() != "0")
+    })
+}
+
 /// `NAMIDB_CONCURRENT_WRITES` (default on; `0` = 3.5.5 single-writer
 /// execution).
 pub(crate) fn enabled() -> bool {
@@ -558,6 +759,7 @@ where
     let mut plan = plan;
     let mut params = params;
     let mut attempt = 0usize;
+    let mut room_waited = false;
     let reason = loop {
         let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         if writer.concurrent_log().needs_scan(&label_refs) {
@@ -573,12 +775,59 @@ where
         // 3.6 c-write (SRV-6): the budget exists before the fork, and a
         // shared pool without room for one more statement sends this one to
         // the writer instead of starting a fork that buffers a write set.
+        // 3.7: so does a process at its reclaim threshold, whatever the pool
+        // holds (the pool shows what forks charged so far, not what they
+        // will still take), and one that would reach it with the working set
+        // of every fork in flight plus this one (`fork_ledger`), or, when
+        // turned on, the buffered rows' worth of lookups per fork
+        // (`fork_uncharged_estimate`).
         let budget = new_budget();
+        let (ledger, reserve) = fork_ledger_estimate();
+        let uncharged = fork_uncharged_estimate(
+            writer.concurrent_log().live_forks(),
+            writer.memtable_bytes(),
+        )
+        .saturating_add(ledger);
         if budget
             .as_deref()
-            .is_some_and(|budget| !budget.pool_has_room())
+            .is_some_and(|budget| !budget.pool_has_room() || !budget.fork_has_room(uncharged))
         {
-            break Fallback::Memory;
+            // 3.7: wait once, without the writer, for room to come back.
+            let wait = room_wait_for(room_wait(), deadline).filter(|_| !room_waited);
+            let (Some(wait), Some(probe)) = (wait, budget.clone()) else {
+                break Fallback::Memory;
+            };
+            room_waited = true;
+            ROOM_WAITS.fetch_add(1, Ordering::Relaxed);
+            // What the writer adds (the buffered rows per fork) cannot be
+            // read without it: wait on the ledger's share, then check the
+            // whole again under the writer.
+            let rows_share = uncharged.saturating_sub(ledger);
+            drop(writer);
+            let room = wait_for_room(wait, || {
+                let (ledger, _) = fork_ledger_estimate();
+                probe.pool_has_room() && probe.fork_has_room(ledger.saturating_add(rows_share))
+            })
+            .await;
+            if room {
+                ROOM_WAITS_ADMITTED.fetch_add(1, Ordering::Relaxed);
+            }
+            match relock_after_fork(&mut relock, deadline, &mut waited).await {
+                Some(held) => writer = held,
+                None => return (Prephase::Busy, plan, params),
+            }
+            if cancel_raised() {
+                return (
+                    Prephase::Failed {
+                        error: ExecError::Cancelled,
+                        progress: WriteProgress::default(),
+                        budget: Some(probe),
+                    },
+                    plan,
+                    params,
+                );
+            }
+            continue;
         }
         let fork = match writer.fork_for_concurrent_write() {
             Ok(fork) => fork,
@@ -587,6 +836,9 @@ where
         // The fork reads the objects of this manifest: keep them from the
         // janitor until it is done.
         let pin = snapshot.pin_version(writer.manifest_version());
+        // Reserve before the writer is released: every admission check runs
+        // under the writer, so the next one already sees this fork.
+        let reservation = ForkReservation::take(reserve);
         drop(writer);
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
@@ -606,6 +858,10 @@ where
             .await
         };
         drop(pin);
+        if let Some(budget) = budget.as_deref() {
+            note_fork_peak(budget.peak_bytes());
+        }
+        drop(reservation);
         let took = started.elapsed();
         plan = returned_plan;
         params = returned_params;
@@ -680,6 +936,9 @@ where
             Some(held) => writer = held,
             None => return (Prephase::Busy, plan, params),
         }
+        // The fork ran without a population scan: a label the scan memo let
+        // it probe forks again.
+        writer.concurrent_log().note_fork_ran(&label_refs);
         if over_budget {
             break Fallback::Budget;
         }
@@ -729,6 +988,85 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fork admission leaves room for the buffered rows once per fork in
+    /// flight and for the new one, and those rows include what an installed
+    /// flush released while a fork that started before still reads them:
+    /// `memtable_bytes()` drops at the install, the fork's memory does not.
+    /// Between the flush's cut and its install the rows are still live and
+    /// are not counted twice.
+    #[tokio::test]
+    async fn fork_admission_counts_the_rows_a_flush_released_under_a_fork() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "fork_admission_counts_the_rows_a_flush_released_under_a_fork",
+        ) {
+            return;
+        }
+        assert!(fork_flush_rows(), "the default");
+        let writer_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut writer = open(writer_store, "fork-admission-flush").await;
+        for i in 0..500u128 {
+            let id = NodeId::from_uuid(uuid::Uuid::from_u128(1_000 + i));
+            let record = NodeWriteRecord {
+                properties: BTreeMap::from([("k".into(), CoreValue::Str(format!("k{i}")))]),
+                schema_version: 1,
+                ..Default::default()
+            };
+            writer.upsert_node("Item", id, &record).unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        let memtable = writer.memtable_bytes();
+        assert!(memtable > 0);
+        let fork = writer.fork_for_concurrent_write().unwrap();
+        let before = memtable_share_bytes(3, memtable);
+        let flush = writer.begin_background_flush().await.unwrap().unwrap();
+        let built = flush.build().await.unwrap();
+        assert_eq!(
+            memtable_share_bytes(3, memtable),
+            before,
+            "the cut rows are still live: not counted twice"
+        );
+        writer.install_background_flush(built).await.unwrap();
+        assert_eq!(writer.memtable_bytes(), 0);
+        let after = memtable_share_bytes(3, 0);
+        assert!(
+            after >= before,
+            "four forks each leave room for the rows the fork still holds: {before} -> {after}"
+        );
+        drop(fork);
+        assert!(memtable_share_bytes(3, 0) <= after - 4 * memtable);
+    }
+
+    /// The ledger: a fork reserves the working set recent forks reached
+    /// until it ends, so the next admission sees every fork in flight; a
+    /// larger peak raises the estimate at once and smaller ones lower it
+    /// slowly.
+    #[test]
+    fn the_fork_ledger_reserves_what_recent_forks_took() {
+        assert!(fork_ledger(), "the default");
+        assert_eq!(next_fork_expected(1 << 20, 64 << 20), 64 << 20);
+        assert_eq!(next_fork_expected(64 << 20, 0), 60 << 20);
+        assert_eq!(next_fork_expected(64 << 20, 32 << 20), 62 << 20);
+        note_fork_peak(64 << 20);
+        let next = fork_ledger_estimate().1;
+        assert!(next >= FORK_RESERVATION_FLOOR);
+        // Other tests of this process may run forks meanwhile: compare with
+        // what these two reservations add and return.
+        let first = ForkReservation::take(next);
+        let second = ForkReservation::take(next);
+        let in_flight = fork_ledger_bytes().0;
+        assert!(in_flight >= 2 * next);
+        assert!(fork_ledger_estimate().0 >= in_flight);
+        drop(first);
+        drop(second);
+        assert!(
+            fork_ledger_bytes().0 <= in_flight - 2 * next,
+            "returned when the forks end"
+        );
+    }
 
     #[test]
     fn fallback_reasons_index_their_counters() {
@@ -1219,6 +1557,65 @@ mod tests {
         )
         .await;
         assert!(exhausted.rejections() > 0, "the fork never met the pool");
+        finish(prephase, &plan, &params).await;
+        let (items, _) = state(&*writer.lock().await).await;
+        assert_eq!(items.len(), 401);
+    }
+
+    /// 3.7: a statement that finds no memory room for a fork waits (without
+    /// the writer, within its deadline) for room to come back and then runs
+    /// on a fork, instead of going straight to the writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_waits_for_fork_room_within_its_deadline() {
+        if !enabled() || room_wait().is_zero() {
+            return;
+        }
+        assert_eq!(
+            room_wait_for(std::time::Duration::from_millis(500), Some(Instant::now())),
+            None,
+            "a spent deadline does not wait"
+        );
+        let writer = open(Arc::new(InMemory::new()), "room-wait").await;
+        let snapshot = SnapshotCell::new(writer.owned_snapshot());
+        let plan = plan_for(&writer, UNWIND_MERGE);
+        let params = unwind_keys(400);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = Arc::clone(&writer).lock_owned().await;
+        // No room for the first checks (a burst holds the memory), room a
+        // few polls later.
+        let checks = Arc::new(AtomicU64::new(0));
+        let attempts = ATTEMPTS.load(Ordering::SeqCst);
+        let admitted = room_wait_counts().1;
+        let (prephase, plan, params) = prepare(
+            held,
+            plan,
+            params,
+            Some(Instant::now() + std::time::Duration::from_secs(10)),
+            &snapshot,
+            || {
+                let checks = Arc::clone(&checks);
+                Some(Arc::new(QueryMemoryBudget::new(usize::MAX).with_fork_room(
+                    Arc::new(move |_| checks.fetch_add(1, Ordering::SeqCst) >= 3),
+                )))
+            },
+            || {
+                let writer = Arc::clone(&writer);
+                async move { Some(writer.lock_owned().await) }
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                prephase,
+                Prephase::Locked {
+                    prepared: Some(_),
+                    ..
+                }
+            ),
+            "the statement ran on the writer instead of waiting for room"
+        );
+        assert!(ATTEMPTS.load(Ordering::SeqCst) > attempts);
+        assert!(room_wait_counts().1 > admitted);
         finish(prephase, &plan, &params).await;
         let (items, _) = state(&*writer.lock().await).await;
         assert_eq!(items.len(), 401);

@@ -17,7 +17,7 @@ use futures::FutureExt;
 use namidb_core::id::NodeId;
 use namidb_core::value::Value as CoreValue;
 use namidb_storage::sst::predicates::eval_against_value;
-use namidb_storage::{EdgeDirection, EdgeView, Snapshot};
+use namidb_storage::{EdgeDirection, EdgeView, NeighbourIds, Snapshot};
 
 use super::expr::{evaluate, is_equal, order_for_sort, EvalError, Params};
 use super::factor::{factorize_enabled, FactorArena, FactorIdx, FactorRowSet, Slot};
@@ -25,7 +25,11 @@ use super::leapfrog::{LeapfrogIntersect, SortedSliceIter};
 use super::row::Row;
 use super::value::{NodeValue, RelValue, RuntimeValue};
 
+pub mod all_shortest;
+pub mod id_bfs;
+pub mod lower_bound;
 pub mod node_similarity;
+pub mod shortest_topology;
 use crate::parser::{Expression, ExpressionKind, RelationshipDirection, SourceSpan};
 use crate::plan::logical::{
     AggregateExpr, EdgeConstraint, LogicalPlan, NodeBinding, OrderKey, ProcNodeProjection,
@@ -197,11 +201,16 @@ pub async fn execute(
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute");
-    if factorize_enabled() {
-        execute_factor_path(plan, snapshot, params).await
-    } else {
-        execute_flat_path(plan, snapshot, params).await
-    }
+    // 3.7: correlated subquery answers and bound-end edge sets are reused
+    // within this one read statement (see `subquery_memo`).
+    crate::exec::subquery_memo::scope(snapshot, async {
+        if factorize_enabled() {
+            execute_factor_path(plan, snapshot, params).await
+        } else {
+            execute_flat_path(plan, snapshot, params).await
+        }
+    })
+    .await
 }
 
 /// Like [`execute`], but bounded by an optional wall-clock `deadline` and
@@ -239,7 +248,7 @@ pub async fn execute_flat_path(
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    let routing = PlanRouting::analyze(plan);
+    let routing = crate::exec::routing_cache::routing(plan);
     execute_inner_with_routing(plan, snapshot, params, None, &routing).await
 }
 
@@ -251,7 +260,7 @@ pub async fn execute_factor_path(
     snapshot: &Snapshot<'_>,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
-    let routing = PlanRouting::analyze(plan);
+    let routing = crate::exec::routing_cache::routing(plan);
     let mem_base = crate::exec::memory::frame_base();
     let set = execute_factor_inner_with_routing(plan, snapshot, params, None, &routing).await?;
     crate::exec::limits::check_row_cap(set.cardinality())?;
@@ -284,6 +293,9 @@ pub(crate) fn execute_inner_with_routing<'a>(
         // same collector to attribute stats per operator.
         let profile_start = crate::profile::collector_present().then(std::time::Instant::now);
         let mem_base = crate::exec::memory::frame_base();
+        // 3.7: nothing an earlier operator handed over can reach this
+        // boundary; only what this operator hands over as it returns.
+        crate::exec::memory::clear_handed();
         // 3.6 fpl: a memory stop names the operator it happened in.
         let result = execute_operator(plan, snapshot, params, outer, routing)
             .await
@@ -294,7 +306,10 @@ pub(crate) fn execute_inner_with_routing<'a>(
         // fast before fully materialising (see CrossProduct's pre-check and
         // the Expand accumulation loop).
         if let Ok(rows) = &result {
-            crate::exec::limits::check_row_cap(rows.len())?;
+            if let Err(e) = crate::exec::limits::check_row_cap(rows.len()) {
+                crate::exec::memory::clear_handed();
+                return Err(e);
+            }
             // Working-memory guard (#203): charge the finished output and
             // release the inputs it was built from. Growth meters inside the
             // big producers already failed fast if the operator outgrew the
@@ -304,11 +319,18 @@ pub(crate) fn execute_inner_with_routing<'a>(
                 // read (set where it folds them), not the groups it built.
                 let produced =
                     (!matches!(plan, LogicalPlan::Aggregate { .. })).then_some(rows.len());
-                crate::exec::memory::settle(base, rows, operator_output_kind(plan)).map_err(
-                    |e| crate::exec::memory::attribute(e, plan.operator_name(), produced),
-                )?;
+                // 3.7: an operator whose meter counted its rows as it built
+                // them handed that tally over; it replaces the estimate.
+                crate::exec::memory::settle_operator(
+                    base,
+                    rows,
+                    operator_output_kind(plan),
+                    plan as *const LogicalPlan as *const (),
+                )
+                .map_err(|e| crate::exec::memory::attribute(e, plan.operator_name(), produced))?;
             }
         }
+        crate::exec::memory::clear_handed();
         if let Some(start) = profile_start {
             if let Ok(rows) = &result {
                 crate::profile::record_op(plan, start.elapsed(), rows.len() as u64);
@@ -349,7 +371,7 @@ fn operator_output_kind(plan: &LogicalPlan) -> crate::exec::memory::OutputKind {
 }
 
 /// 3.6 fpl: [`crate::exec::plan_routes::Route::AggregateAccounting`].
-fn aggregate_accounting_enabled() -> bool {
+pub(crate) fn aggregate_accounting_enabled() -> bool {
     crate::exec::plan_routes::enabled(crate::exec::plan_routes::Route::AggregateAccounting)
 }
 
@@ -388,6 +410,13 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                if rows.len() > 1
+                    && crate::exec::subquery_memo::batch_enabled()
+                    && semi_batchable(subplan)
+                {
+                    return semi_apply_batched(rows, subplan, *negated, snapshot, params, routing)
+                        .await;
+                }
                 if crate::exec::graph_routes::enabled(
                     crate::exec::graph_routes::Switch::SemiApplyCapped,
                 ) {
@@ -397,12 +426,42 @@ fn execute_operator<'a>(
                 let mut out = Vec::with_capacity(rows.len());
                 let mark = crate::exec::memory::frame_base();
                 for row in rows {
-                    let sub_rows =
-                        execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
+                    let key = crate::exec::subquery_memo::key_for(
+                        snapshot,
+                        subplan,
+                        crate::exec::subquery_memo::MemoKind::Exists,
+                        &row,
+                        None,
+                    );
+                    let memoised = key
+                        .as_ref()
+                        .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+                    let matched =
+                        if let Some(crate::exec::subquery_memo::Memoised::Exists(matched)) =
+                            memoised
+                        {
+                            matched
+                        } else {
+                            let sub_rows = execute_inner_with_routing(
+                                subplan,
+                                snapshot,
+                                params,
+                                Some(&row),
+                                routing,
+                            )
                             .await?;
-                    let matched = !sub_rows.is_empty();
-                    // The per-row subquery output is dropped right here.
-                    drop(sub_rows);
+                            let matched = !sub_rows.is_empty();
+                            // The per-row subquery output is dropped right here.
+                            drop(sub_rows);
+                            if let Some(key) = key {
+                                crate::exec::subquery_memo::store(
+                                    snapshot,
+                                    key,
+                                    crate::exec::subquery_memo::Memoised::Exists(matched),
+                                );
+                            }
+                            matched
+                        };
                     crate::exec::memory::restore(mark);
                     let keep = if *negated { !matched } else { matched };
                     if keep {
@@ -419,7 +478,7 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                apply_rows(
+                apply_rows_keep(
                     rows,
                     subplan,
                     optional.as_deref(),
@@ -427,6 +486,7 @@ fn execute_operator<'a>(
                     params,
                     routing,
                     None,
+                    routing.carry_keep(plan),
                 )
                 .await
             }
@@ -519,14 +579,44 @@ fn execute_operator<'a>(
                 let mut meter = crate::exec::memory::GrowthMeter::new();
                 let mut guard = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
-                    let inner_rows =
-                        execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
-                            .await?;
-                    let mut list = Vec::with_capacity(inner_rows.len());
-                    for inner in inner_rows {
+                    let key = crate::exec::subquery_memo::key_for(
+                        snapshot,
+                        subplan,
+                        crate::exec::subquery_memo::MemoKind::List,
+                        &row,
+                        Some(projection),
+                    );
+                    let memoised = key
+                        .as_ref()
+                        .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+                    let list = if let Some(crate::exec::subquery_memo::Memoised::List(list)) =
+                        memoised
+                    {
                         guard.tick()?;
-                        list.push(evaluate(projection, &inner, params)?);
-                    }
+                        list.as_ref().clone()
+                    } else {
+                        let inner_rows = execute_inner_with_routing(
+                            subplan,
+                            snapshot,
+                            params,
+                            Some(&row),
+                            routing,
+                        )
+                        .await?;
+                        let mut list = Vec::with_capacity(inner_rows.len());
+                        for inner in inner_rows {
+                            guard.tick()?;
+                            list.push(evaluate(projection, &inner, params)?);
+                        }
+                        if let Some(key) = key {
+                            crate::exec::subquery_memo::store(
+                                snapshot,
+                                key,
+                                crate::exec::subquery_memo::Memoised::List(Arc::new(list.clone())),
+                            );
+                        }
+                        list
+                    };
                     // The inner rows are gone; the list they produced is
                     // metered as part of this operator's output instead.
                     crate::exec::memory::restore(mark);
@@ -546,13 +636,25 @@ fn execute_operator<'a>(
                 predicates,
                 projection,
             } => {
+                let limit = row_cap_scan_limit(snapshot, label.as_deref());
+                if let Some(all) = pushed_scan_predicates(plan, predicates) {
+                    return scan_nodes_with_runtime_predicates(
+                        snapshot,
+                        label.as_deref(),
+                        alias,
+                        &all,
+                        projection.as_deref(),
+                        limit,
+                    )
+                    .await;
+                }
                 scan_nodes(
                     snapshot,
                     label.as_deref(),
                     alias,
                     predicates,
                     projection.as_deref(),
-                    row_cap_scan_limit(snapshot, label.as_deref()),
+                    limit,
                 )
                 .await
             }
@@ -861,8 +963,24 @@ fn execute_operator<'a>(
             }
 
             LogicalPlan::Filter { input, predicate } => {
-                let rows =
-                    execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                let rows = match scan_under_filter(input, predicate, params) {
+                    // 3.7: the label scan right below takes the filter's
+                    // simple property-versus-parameter conjuncts and tests
+                    // them before it builds a node. It still runs as its own
+                    // operator (row cap, memory, profile), and the filter
+                    // still runs above it.
+                    Some(pushed) => {
+                        SCAN_PUSHED
+                            .scope(
+                                (input.as_ref() as *const LogicalPlan as usize, pushed),
+                                execute_inner_with_routing(input, snapshot, params, outer, routing),
+                            )
+                            .await?
+                    }
+                    None => {
+                        execute_inner_with_routing(input, snapshot, params, outer, routing).await?
+                    }
+                };
                 let mut out = Vec::with_capacity(rows.len());
                 let mut guard = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
@@ -902,14 +1020,22 @@ fn execute_operator<'a>(
                 }
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                let projected = if crate::exec::pipeline::row_pipeline_enabled() {
-                    project_rows_owned(rows, items, *discard_input_bindings, params)?
+                let (projected, tally) = if crate::exec::pipeline::row_pipeline_enabled() {
+                    project_rows_owned_tallied(rows, items, *discard_input_bindings, params)?
                 } else {
-                    project_rows(&rows, items, *discard_input_bindings, params)?
+                    (
+                        project_rows(&rows, items, *discard_input_bindings, params)?,
+                        None,
+                    )
                 };
                 if *distinct {
                     dedup_rows(projected)
                 } else {
+                    crate::exec::memory::hand_off(
+                        plan as *const LogicalPlan as *const (),
+                        &projected,
+                        tally,
+                    );
                     Ok(projected)
                 }
             }
@@ -929,88 +1055,8 @@ fn execute_operator<'a>(
                 // anything reads them numerically.
                 let skip = resolve_row_count(skip, params, "SKIP")?;
                 let limit = resolve_row_count(limit, params, "LIMIT")?;
-                // LIMIT-pushdown: with no ORDER BY (keys empty) and a finite
-                // limit, the child only needs its first `skip + limit` rows.
-                // Run it under a row budget (`execute_capped`) so an
-                // Expand/NodeScan can stop early instead of materialising its
-                // full output before we truncate. Any plan shape the budget
-                // can't safely cross falls back to full execution inside
-                // `execute_capped`, so the worst case equals today's
-                // behaviour. The sort/skip/take below are unchanged — they
-                // still truncate the (possibly over-shooting) result exactly.
-                if !keys.is_empty() && limit != u64::MAX {
-                    // The indexed prefix returns the window itself, ordered
-                    // and with SKIP applied.
-                    if let Some(rows) = try_indexed_ordered_node_prefix(
-                        input, keys, snapshot, params, skip, limit, routing,
-                    )
-                    .await?
-                    {
-                        return Ok(rows);
-                    }
-                    // Any other key over a label scan: read the key columns
-                    // only, keep a bounded heap, hydrate the window.
-                    if let Some(rows) = super::late_topn::try_late_hydrated_topn(
-                        input,
-                        keys,
-                        snapshot,
-                        params,
-                        row_count_as_usize(skip),
-                        row_count_as_usize(limit),
-                        &routing.row_label_aliases,
-                    )
-                    .await?
-                    {
-                        return Ok(rows);
-                    }
-                }
-                // 3.6 ftrav: a paged single hop hydrates only its page.
-                if let Some(rows) = super::rel_page::try_late_page(
-                    input, keys, skip, limit, snapshot, params, outer, routing,
-                )
-                .await?
-                {
-                    return Ok(rows);
-                }
-                let mut rows = if keys.is_empty() && limit != u64::MAX {
-                    let cap = row_window_bound(skip, limit);
-                    execute_capped(input, snapshot, params, outer, routing, cap).await?
-                } else {
-                    execute_inner_with_routing(input, snapshot, params, outer, routing).await?
-                };
-                if !keys.is_empty() {
-                    // Bounded top-k when a finite LIMIT keeps fewer rows than the
-                    // input has: O(n log k) heap instead of a full O(n log n)
-                    // sort of every row (identical result — same stable order).
-                    let bound = row_count_as_usize(skip).saturating_add(if limit == u64::MAX {
-                        usize::MAX
-                    } else {
-                        row_count_as_usize(limit)
-                    });
-                    if bound != usize::MAX && bound < rows.len() {
-                        rows = bounded_topk(rows, keys, params, bound)?;
-                    } else {
-                        sort_rows(&mut rows, keys, params)?;
-                    }
-                }
-                let skip = row_count_as_usize(skip);
-                if skip >= rows.len() {
-                    return Ok(Vec::new());
-                }
-                let mut iter = rows.into_iter().skip(skip);
-                let take = if limit == u64::MAX {
-                    usize::MAX
-                } else {
-                    row_count_as_usize(limit)
-                };
-                let mut out = Vec::with_capacity(take.min(64));
-                for _ in 0..take {
-                    match iter.next() {
-                        Some(r) => out.push(r),
-                        None => break,
-                    }
-                }
-                Ok(out)
+                execute_topn_window(input, keys, skip, limit, snapshot, params, outer, routing)
+                    .await
             }
 
             LogicalPlan::Distinct { input } => {
@@ -1340,10 +1386,20 @@ fn execute_operator<'a>(
                 path_binding,
                 unique_rels,
             } => {
-                let rows =
+                let mut rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
+                // 3.7: bindings nothing above reads are not copied onto
+                // every expanded row (a collected list, above all).
+                if let Some(keep) = routing.carry_keep(plan) {
+                    for row in &mut rows {
+                        carry_retain(row, Some(keep));
+                    }
+                }
                 let length = resolve_length(length, params)?;
-                execute_expand_projected(
+                // 3.7: the expansion's meter hands its tally of the rows to
+                // this operator's boundary.
+                let mut tally = None;
+                let rows = execute_expand_projected_into(
                     rows,
                     source,
                     edge_type.as_deref(),
@@ -1370,8 +1426,17 @@ fn execute_operator<'a>(
                     false,
                     routing.target_projection(target_alias, path_binding.as_deref()),
                     None,
+                    None,
+                    None,
+                    Some(&mut tally),
                 )
-                .await
+                .await?;
+                crate::exec::memory::hand_off(
+                    plan as *const LogicalPlan as *const (),
+                    &rows,
+                    tally,
+                );
+                Ok(rows)
             }
 
             LogicalPlan::Aggregate {
@@ -1400,7 +1465,25 @@ fn execute_operator<'a>(
                         .await?
                 {
                     Ok(rows)
-                } else if let Some(rows) = try_fused_expand_aggregate(
+                } else if let Some((rows, tally)) = try_fused_expand_aggregate(
+                    input,
+                    group_by,
+                    aggregations,
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    // 3.7: the fold's meter counted the groups' rows.
+                    crate::exec::memory::hand_off(
+                        plan as *const LogicalPlan as *const (),
+                        &rows,
+                        tally,
+                    );
+                    Ok(rows)
+                } else if let Some(rows) = super::stream_pipe::try_streamed_aggregate(
                     input,
                     group_by,
                     aggregations,
@@ -1420,7 +1503,21 @@ fn execute_operator<'a>(
                     // 3.6 fpl: the input was charged at its operator
                     // boundary, and this operator settles its own output.
                     if aggregations_stream(aggregations) || aggregations_fold(aggregations) {
-                        execute_aggregate_streaming(rows, group_by, aggregations, params, true)
+                        execute_aggregate_streaming_tallied(
+                            rows,
+                            group_by,
+                            aggregations,
+                            params,
+                            true,
+                        )
+                        .map(|(rows, tally)| {
+                            crate::exec::memory::hand_off(
+                                plan as *const LogicalPlan as *const (),
+                                &rows,
+                                tally,
+                            );
+                            rows
+                        })
                     } else {
                         execute_aggregate(rows, group_by, aggregations, params)
                     }
@@ -1461,6 +1558,164 @@ fn execute_operator<'a>(
                 ])
             }
         }
+    }
+    .boxed()
+}
+
+/// The rows of `TopN { input, keys, skip, limit }` with SKIP and LIMIT
+/// resolved (`u64::MAX`: no LIMIT): the window, SKIP applied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_topn_window<'a>(
+    input: &'a LogicalPlan,
+    keys: &'a [OrderKey],
+    skip: u64,
+    limit: u64,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    outer: Option<&'a Row>,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        // LIMIT-pushdown: with no ORDER BY (keys empty) and a finite
+        // limit, the child only needs its first `skip + limit` rows.
+        // Run it under a row budget (`execute_capped`) so an
+        // Expand/NodeScan can stop early instead of materialising its
+        // full output before we truncate. Any plan shape the budget
+        // can't safely cross falls back to full execution inside
+        // `execute_capped`, so the worst case equals today's
+        // behaviour. The sort/skip/take below are unchanged — they
+        // still truncate the (possibly over-shooting) result exactly.
+        if !keys.is_empty() && limit != u64::MAX {
+            // The indexed prefix returns the window itself, ordered
+            // and with SKIP applied.
+            if let Some(rows) =
+                try_indexed_ordered_node_prefix(input, keys, snapshot, params, skip, limit, routing)
+                    .await?
+            {
+                return Ok(rows);
+            }
+            // Any other key over a label scan: read the key columns
+            // only, keep a bounded heap, hydrate the window.
+            if let Some(rows) = super::late_topn::try_late_hydrated_topn(
+                input,
+                keys,
+                snapshot,
+                params,
+                row_count_as_usize(skip),
+                row_count_as_usize(limit),
+                &routing.row_label_aliases,
+            )
+            .await?
+            {
+                return Ok(rows);
+            }
+        }
+        // 3.7: keys bound before a trailing hop rank the hop's input
+        // first (`optimize::topn_below_expand`).
+        if limit != u64::MAX {
+            if let Some(hop) = crate::optimize::topn_below_expand::trailing_expand(input, keys) {
+                if let Some(rows) = super::late_expand::try_topn_below_expand(
+                    &hop,
+                    keys,
+                    row_count_as_usize(skip),
+                    row_count_as_usize(limit),
+                    snapshot,
+                    params,
+                    outer,
+                    routing,
+                )
+                .await?
+                {
+                    return Ok(rows);
+                }
+            }
+        }
+        // 3.7: a chain of expansions streams through its Filters
+        // and Projects into a bounded heap (single hops are left to
+        // the paged route below first).
+        if limit != u64::MAX {
+            if let Some(rows) = super::stream_pipe::try_streamed_topn(
+                input,
+                keys,
+                row_count_as_usize(skip),
+                row_count_as_usize(limit),
+                snapshot,
+                params,
+                outer,
+                routing,
+                true,
+            )
+            .await?
+            {
+                return Ok(rows);
+            }
+        }
+        // 3.6 ftrav: a paged single hop hydrates only its page.
+        if let Some(rows) = super::rel_page::try_late_page(
+            input, keys, skip, limit, snapshot, params, outer, routing,
+        )
+        .await?
+        {
+            return Ok(rows);
+        }
+        // 3.7: stream an expansion through its Filters into a bounded
+        // heap, binding the endpoints of the window only.
+        if limit != u64::MAX {
+            if let Some(rows) = super::stream_pipe::try_streamed_topn(
+                input,
+                keys,
+                row_count_as_usize(skip),
+                row_count_as_usize(limit),
+                snapshot,
+                params,
+                outer,
+                routing,
+                false,
+            )
+            .await?
+            {
+                return Ok(rows);
+            }
+        }
+        let mut rows = if keys.is_empty() && limit != u64::MAX {
+            let cap = row_window_bound(skip, limit);
+            execute_capped(input, snapshot, params, outer, routing, cap).await?
+        } else {
+            execute_inner_with_routing(input, snapshot, params, outer, routing).await?
+        };
+        if !keys.is_empty() {
+            // Bounded top-k when a finite LIMIT keeps fewer rows than the
+            // input has: O(n log k) heap instead of a full O(n log n)
+            // sort of every row (identical result — same stable order).
+            let bound = row_count_as_usize(skip).saturating_add(if limit == u64::MAX {
+                usize::MAX
+            } else {
+                row_count_as_usize(limit)
+            });
+            if bound != usize::MAX && bound < rows.len() {
+                rows = bounded_topk(rows, keys, params, bound)?;
+            } else {
+                sort_rows(&mut rows, keys, params)?;
+            }
+        }
+        let skip = row_count_as_usize(skip);
+        if skip >= rows.len() {
+            return Ok(Vec::new());
+        }
+        let mut iter = rows.into_iter().skip(skip);
+        let take = if limit == u64::MAX {
+            usize::MAX
+        } else {
+            row_count_as_usize(limit)
+        };
+        let mut out = Vec::with_capacity(take.min(64));
+        for _ in 0..take {
+            match iter.next() {
+                Some(r) => out.push(r),
+                None => break,
+            }
+        }
+        Ok(out)
     }
     .boxed()
 }
@@ -1613,7 +1868,7 @@ pub(crate) fn execute_capped<'a>(
                                 .map(|n| {
                                     Row::new().with(
                                         alias,
-                                        RuntimeValue::Node(Box::new(NodeValue::from(n))),
+                                        RuntimeValue::Node(Arc::new(NodeValue::from(n))),
                                     )
                                 })
                                 .collect();
@@ -1703,6 +1958,17 @@ pub(crate) fn execute_capped<'a>(
                 predicates,
                 projection,
             } => {
+                if let Some(all) = pushed_scan_predicates(plan, predicates) {
+                    return scan_nodes_with_runtime_predicates(
+                        snapshot,
+                        label.as_deref(),
+                        alias,
+                        &all,
+                        projection.as_deref(),
+                        Some(cap),
+                    )
+                    .await;
+                }
                 scan_nodes(
                     snapshot,
                     label.as_deref(),
@@ -1722,7 +1988,7 @@ pub(crate) fn execute_capped<'a>(
                 optional: Some(pad),
             } => {
                 let rows = execute_capped(input, snapshot, params, outer, routing, cap).await?;
-                apply_rows(
+                apply_rows_keep(
                     rows,
                     subplan,
                     Some(pad),
@@ -1730,6 +1996,7 @@ pub(crate) fn execute_capped<'a>(
                     params,
                     routing,
                     Some(cap),
+                    routing.carry_keep(plan),
                 )
                 .await
             }
@@ -1756,12 +2023,55 @@ pub(crate) async fn apply_rows(
     routing: &PlanRouting,
     cap: Option<usize>,
 ) -> Result<Vec<Row>, ExecError> {
+    apply_rows_keep(
+        rows, subplan, optional, snapshot, params, routing, cap, None,
+    )
+    .await
+}
+
+/// [`apply_rows`] whose output rows carry only `keep` (the bindings read
+/// above the Apply, see `PlanRouting::carry_keep`; `None` = every binding).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_rows_keep(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    optional: Option<&[String]>,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+    cap: Option<usize>,
+    keep: Option<&BTreeSet<String>>,
+) -> Result<Vec<Row>, ExecError> {
     // 3.6 fpl: rows with equal procedure arguments share one invocation.
     if optional.is_none() && crate::exec::procedure_apply::is_row_procedure(subplan) {
         return crate::exec::procedure_apply::apply_procedure_rows(
             rows, subplan, snapshot, params, routing, cap,
         )
         .await;
+    }
+    // 3.7 (`exec::id_chain`): an OPTIONAL chain read above by identity
+    // only is walked by id.
+    let rows = match optional {
+        Some(pad) if cap.is_none() => {
+            match crate::exec::id_chain::optional_apply(
+                rows, subplan, pad, snapshot, params, routing, keep,
+            )
+            .await?
+            {
+                Ok(out) => return Ok(out),
+                Err(rows) => rows,
+            }
+        }
+        _ => rows,
+    };
+    // 3.7: a chain of hops answers many rows as one hash join.
+    if cap.is_none() && rows.len() > 1 && crate::exec::apply_join::enabled() {
+        if let Some(shape) = crate::exec::apply_join::shape(subplan) {
+            return crate::exec::apply_join::apply_hash_join(
+                rows, subplan, &shape, optional, snapshot, params, routing, keep,
+            )
+            .await;
+        }
     }
     let correlated = reads_outer_row(subplan);
     let concurrency = apply_concurrency();
@@ -1775,6 +2085,7 @@ pub(crate) async fn apply_rows(
             routing,
             cap,
             concurrency,
+            keep,
         )
         .await;
     }
@@ -1794,10 +2105,34 @@ pub(crate) async fn apply_rows(
         if correlated {
             crate::exec::memory::restore(mark);
         }
-        let fresh;
+        let fresh: Arc<Vec<Row>>;
         let sub_rows: &[Row] = if correlated {
-            fresh =
-                execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing).await?;
+            let key = crate::exec::subquery_memo::key_for(
+                snapshot,
+                subplan,
+                crate::exec::subquery_memo::MemoKind::Rows,
+                &row,
+                None,
+            );
+            let memoised = key
+                .as_ref()
+                .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+            fresh = if let Some(crate::exec::subquery_memo::Memoised::Rows(rows)) = memoised {
+                rows
+            } else {
+                let rows = Arc::new(
+                    execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
+                        .await?,
+                );
+                if let Some(key) = key {
+                    crate::exec::subquery_memo::store(
+                        snapshot,
+                        key,
+                        crate::exec::subquery_memo::Memoised::Rows(Arc::clone(&rows)),
+                    );
+                }
+                rows
+            };
             &fresh
         } else {
             if shared.is_none() {
@@ -1817,6 +2152,7 @@ pub(crate) async fn apply_rows(
         if sub_rows.is_empty() {
             if let Some(pad) = optional {
                 let mut padded = row;
+                carry_retain(&mut padded, keep);
                 for name in pad {
                     padded.set(name.clone(), RuntimeValue::Null);
                 }
@@ -1828,14 +2164,76 @@ pub(crate) async fn apply_rows(
         // which makes this loop a cross product: probe inside it.
         for s in sub_rows {
             guard.tick()?;
-            let mut merged = row.clone();
-            for (k, v) in &s.bindings {
-                merged.set(k.clone(), v.clone());
-            }
-            out.push(merged);
+            out.push(carry_merge(&row, s, keep));
         }
     }
     Ok(out)
+}
+
+/// [`apply_rows`] with one subplan run per row (never the 3.7 hash join):
+/// the answer for a window the join hands back. A cap no output reaches
+/// keeps the join out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_rows_per_row<'a>(
+    rows: Vec<Row>,
+    subplan: &'a LogicalPlan,
+    optional: Option<&'a [String]>,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    routing: &'a PlanRouting,
+    keep: Option<&'a BTreeSet<String>>,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    apply_rows_keep(
+        rows,
+        subplan,
+        optional,
+        snapshot,
+        params,
+        routing,
+        Some(usize::MAX),
+        keep,
+    )
+    .boxed()
+}
+
+/// Whether an Apply or Expand output keeps binding `name`: everything
+/// without a liveness set, else what is read above plus the executor's own
+/// hidden bindings (a leading space).
+fn carries(keep: Option<&BTreeSet<String>>, name: &str) -> bool {
+    keep.is_none_or(|keep| name.starts_with(' ') || keep.contains(name))
+}
+
+/// Drop from `row` the bindings nothing above reads (see [`carries`]).
+pub(crate) fn carry_retain(row: &mut Row, keep: Option<&BTreeSet<String>>) {
+    if keep.is_some() {
+        row.bindings.retain(|name, _| carries(keep, name));
+    }
+}
+
+/// A copy of `row` with only the bindings read above (see [`carries`]).
+fn carry_clone(row: &Row, keep: Option<&BTreeSet<String>>) -> Row {
+    if keep.is_none() {
+        return row.clone();
+    }
+    let mut out = Row::new();
+    for (k, v) in &row.bindings {
+        if carries(keep, k) {
+            out.bindings.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// An Apply output row: `row` with `sub`'s bindings set on it, both cut to
+/// what is read above (see [`carries`]).
+pub(crate) fn carry_merge(row: &Row, sub: &Row, keep: Option<&BTreeSet<String>>) -> Row {
+    let mut merged = carry_clone(row, keep);
+    for (k, v) in &sub.bindings {
+        if carries(keep, k) {
+            merged.set(k.clone(), v.clone());
+        }
+    }
+    merged
 }
 
 /// The build side of a `HashSemiJoin` in semi mode, when its shape allows.
@@ -1985,7 +2383,7 @@ async fn semi_apply_capped(
         let mut consumed = next;
         while consumed < end {
             while started < end && started - consumed < concurrency {
-                window.push_back(exists_probe(
+                window.push_back(memo_exists_probe(
                     subplan,
                     snapshot,
                     params,
@@ -2008,6 +2406,320 @@ async fn semi_apply_capped(
         .zip(keep)
         .filter_map(|(row, keep)| keep.then_some(row))
         .collect())
+}
+
+/// Hidden binding that carries an outer row's position through a batched
+/// `SemiApply` subplan ([`semi_apply_batched`]).
+const SEMI_BATCH_ROW: &str = " semi_batch_row";
+/// Outer rows per batched `SemiApply` run.
+const SEMI_BATCH_WINDOW: usize = 1024;
+
+/// Outer rows of one batched `SemiApply` window that import equal values:
+/// their memo key, those values, and the rows' positions.
+type SemiBatchGroup = (
+    Option<crate::exec::subquery_memo::MemoKey>,
+    Vec<Option<RuntimeValue>>,
+    Vec<usize>,
+);
+
+/// The `Argument` bindings of a `SemiApply` subplan that can run for many
+/// outer rows at once: single-hop, non-optional Expands (one to three) and
+/// Filters over one `Argument`, whose top Expand joins two bound nodes
+/// (Expand-Into). Every operator of such a chain maps each input row to
+/// rows that keep its bindings, so one run over a batch of argument rows,
+/// each tagged with its outer row, yields exactly the union of the per-row
+/// runs; and since the top hop only checks bound pairs, the batch's
+/// intermediate rows stay within the per-row fan-out of the lower hops.
+fn semi_batchable(subplan: &LogicalPlan) -> bool {
+    fn chain(plan: &LogicalPlan) -> Option<usize> {
+        match plan {
+            LogicalPlan::Argument { bindings } if !bindings.is_empty() => Some(0),
+            LogicalPlan::Filter { input, .. } => chain(input),
+            LogicalPlan::Expand {
+                input,
+                length,
+                optional: false,
+                shortest: crate::plan::ShortestMode::None,
+                path_binding: None,
+                ..
+            } if length.as_ref().is_none_or(|l| {
+                l.min == 1 && l.max == 1 && l.min_param.is_none() && l.max_param.is_none()
+            }) =>
+            {
+                chain(input).map(|n| n + 1)
+            }
+            _ => None,
+        }
+    }
+    let mut top = subplan;
+    while let LogicalPlan::Filter { input, .. } = top {
+        top = input;
+    }
+    matches!(
+        top,
+        LogicalPlan::Expand {
+            back_reference: true,
+            ..
+        }
+    ) && chain(subplan).is_some_and(|n| (1..=3).contains(&n))
+}
+
+/// The `Argument` bindings at the leaf of a [`semi_batchable`] chain.
+fn semi_batch_bindings(plan: &LogicalPlan) -> &[String] {
+    match plan {
+        LogicalPlan::Argument { bindings } => bindings,
+        LogicalPlan::Filter { input, .. } | LogicalPlan::Expand { input, .. } => {
+            semi_batch_bindings(input)
+        }
+        _ => &[],
+    }
+}
+
+/// Run a [`semi_batchable`] chain over `batch` (its argument rows), with the
+/// same operator calls the per-row run makes.
+pub(crate) fn run_semi_chain<'a>(
+    plan: &'a LogicalPlan,
+    batch: Vec<Row>,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        match plan {
+            LogicalPlan::Argument { .. } => Ok(batch),
+            LogicalPlan::Filter { input, predicate } => {
+                let rows = run_semi_chain(input, batch, snapshot, params, routing).await?;
+                let mut out = Vec::with_capacity(rows.len());
+                let mut guard = crate::exec::limits::DeadlineProbe::new();
+                for row in rows {
+                    guard.tick()?;
+                    if evaluate(predicate, &row, params)?.as_bool() == Some(true) {
+                        out.push(row);
+                    }
+                }
+                Ok(out)
+            }
+            LogicalPlan::Expand {
+                input,
+                source,
+                edge_type,
+                direction,
+                rel_alias,
+                target_alias,
+                target_labels,
+                length,
+                optional,
+                back_reference,
+                shortest,
+                path_binding,
+                unique_rels,
+            } => {
+                let rows = run_semi_chain(input, batch, snapshot, params, routing).await?;
+                crate::exec::limits::check_row_cap(rows.len())?;
+                let length = resolve_length(length, params)?;
+                execute_expand_projected(
+                    rows,
+                    source,
+                    edge_type.as_deref(),
+                    *direction,
+                    rel_alias.as_deref(),
+                    target_alias,
+                    target_labels,
+                    length.clone(),
+                    *optional,
+                    *back_reference,
+                    *shortest,
+                    path_binding.as_deref(),
+                    unique_rels,
+                    snapshot,
+                    routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref()),
+                    should_skip_target_materialize(
+                        routing,
+                        target_alias,
+                        path_binding.as_deref(),
+                        length,
+                        *back_reference,
+                    ),
+                    None,
+                    false,
+                    routing.target_projection(target_alias, path_binding.as_deref()),
+                    None,
+                )
+                .await
+            }
+            other => Err(ExecError::Runtime(format!(
+                "batched SemiApply cannot run {}",
+                other.operator_name()
+            ))),
+        }
+    }
+    .boxed()
+}
+
+/// Correlated `[NOT] EXISTS` over a [`semi_batchable`] subplan: the outer
+/// rows are answered a window at a time by ONE run of the subplan over all
+/// of the window's distinct argument rows, instead of one probe per row, so
+/// the hops read their edges for the whole window together (and the
+/// Expand-Into hop probes pairs in bulk). Rows whose imported bindings the
+/// statement already answered take the memoised answer. A window whose
+/// batched run fails (a predicate that errors on a row the per-row probe
+/// would not have reached) is answered by the per-row probes instead, so
+/// errors are exactly the per-row path's. Output keeps the input order.
+async fn semi_apply_batched(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    negated: bool,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+) -> Result<Vec<Row>, ExecError> {
+    use crate::exec::subquery_memo::{key_for, lookup, store, MemoKind, Memoised};
+    let bindings = semi_batch_bindings(subplan);
+    // 3.7 (`exec::id_chain`): a chain that ends on its bound node is
+    // answered by id, without rows.
+    let id_chain = crate::exec::id_chain::into_chain(subplan);
+    let mut matched = vec![false; rows.len()];
+    let mark = crate::exec::memory::frame_base();
+    let mut start = 0usize;
+    while start < rows.len() {
+        crate::exec::limits::check_deadline()?;
+        crate::exec::memory::restore(mark);
+        let end = start.saturating_add(SEMI_BATCH_WINDOW).min(rows.len());
+        // Per distinct imported values: the rows that share them.
+        let mut groups: Vec<SemiBatchGroup> = Vec::new();
+        let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (index, row) in rows.iter().enumerate().take(end).skip(start) {
+            let key = key_for(snapshot, subplan, MemoKind::Exists, row, None);
+            if let Some(Memoised::Exists(answer)) =
+                key.as_ref().and_then(|key| lookup(snapshot, key))
+            {
+                matched[index] = answer;
+                continue;
+            }
+            let values: Vec<Option<RuntimeValue>> =
+                bindings.iter().map(|name| row.get(name).cloned()).collect();
+            let bucket = by_hash
+                .entry(crate::exec::subquery_memo::values_hash(&values))
+                .or_default();
+            if let Some(&group) = bucket.iter().find(|&&group| groups[group].1 == values) {
+                groups[group].2.push(index);
+                continue;
+            }
+            bucket.push(groups.len());
+            groups.push((key, values, vec![index]));
+        }
+        drop(by_hash);
+        if groups.is_empty() {
+            start = end;
+            continue;
+        }
+        if let Some(chain) = &id_chain {
+            let outer: Vec<&Row> = groups
+                .iter()
+                .map(|(_, _, members)| &rows[members[0]])
+                .collect();
+            if let Some(answers) = chain.exists(snapshot, &outer).await? {
+                let answered: usize = groups.iter().map(|(_, _, members)| members.len()).sum();
+                crate::exec::subquery_memo::record_batched(answered);
+                for ((key, _, members), answer) in groups.into_iter().zip(answers) {
+                    for index in members {
+                        matched[index] = answer;
+                    }
+                    if let Some(key) = key {
+                        store(snapshot, key, Memoised::Exists(answer));
+                    }
+                }
+                start = end;
+                continue;
+            }
+        }
+        let batch: Vec<Row> = groups
+            .iter()
+            .enumerate()
+            .map(|(group, (_, _, members))| {
+                let outer = &rows[members[0]];
+                let mut row = Row::new();
+                for name in bindings {
+                    if let Some(v) = outer.get(name) {
+                        row.set(name.clone(), v.clone());
+                    }
+                }
+                row.set(
+                    SEMI_BATCH_ROW.to_string(),
+                    RuntimeValue::Integer(group as i64),
+                );
+                row
+            })
+            .collect();
+        let answers: Vec<bool> = match run_semi_chain(subplan, batch, snapshot, params, routing)
+            .await
+        {
+            Ok(out) => {
+                let mut hit = vec![false; groups.len()];
+                for row in &out {
+                    if let Some(RuntimeValue::Integer(group)) = row.get(SEMI_BATCH_ROW) {
+                        if let Some(slot) = hit.get_mut(*group as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+                hit
+            }
+            Err(ExecError::Timeout) => return Err(ExecError::Timeout),
+            Err(_) => {
+                crate::exec::memory::restore(mark);
+                let mut per_row = Vec::with_capacity(groups.len());
+                for (_, _, members) in &groups {
+                    per_row.push(
+                        exists_probe(subplan, snapshot, params, &rows[members[0]], routing).await?,
+                    );
+                }
+                per_row
+            }
+        };
+        let answered: usize = groups.iter().map(|(_, _, members)| members.len()).sum();
+        crate::exec::subquery_memo::record_batched(answered);
+        for ((key, _, members), answer) in groups.into_iter().zip(answers) {
+            for index in members {
+                matched[index] = answer;
+            }
+            if let Some(key) = key {
+                store(snapshot, key, Memoised::Exists(answer));
+            }
+        }
+        start = end;
+    }
+    crate::exec::memory::restore(mark);
+    Ok(rows
+        .into_iter()
+        .zip(matched)
+        .filter_map(|(row, matched)| (matched != negated).then_some(row))
+        .collect())
+}
+
+/// [`exists_probe`] through the statement's subquery memo: rows whose
+/// imported bindings were already probed reuse that answer.
+fn memo_exists_probe<'a>(
+    subplan: &'a LogicalPlan,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    row: &'a Row,
+    routing: &'a PlanRouting,
+) -> BoxFuture<'a, Result<bool, ExecError>> {
+    use crate::exec::subquery_memo::{key_for, lookup, store, MemoKind, Memoised};
+    async move {
+        let key = key_for(snapshot, subplan, MemoKind::Exists, row, None);
+        if let Some(Memoised::Exists(matched)) = key.as_ref().and_then(|key| lookup(snapshot, key))
+        {
+            return Ok(matched);
+        }
+        let matched = exists_probe(subplan, snapshot, params, row, routing).await?;
+        if let Some(key) = key {
+            store(snapshot, key, Memoised::Exists(matched));
+        }
+        Ok(matched)
+    }
+    .boxed()
 }
 
 /// Whether `subplan`, correlated on `row`, yields at least one row.
@@ -2133,6 +2845,7 @@ async fn apply_rows_concurrent(
     routing: &PlanRouting,
     cap: Option<usize>,
     concurrency: usize,
+    keep: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
     use futures::stream::{FuturesOrdered, StreamExt};
 
@@ -2187,7 +2900,7 @@ async fn apply_rows_concurrent(
             let sub_rows = sub_rows?;
             if sub_rows.is_empty() {
                 if let Some(pad) = optional {
-                    let mut padded = row.clone();
+                    let mut padded = carry_clone(row, keep);
                     for name in pad {
                         padded.set(name.clone(), RuntimeValue::Null);
                     }
@@ -2197,11 +2910,7 @@ async fn apply_rows_concurrent(
             }
             for s in &sub_rows {
                 guard.tick()?;
-                let mut merged = row.clone();
-                for (k, v) in &s.bindings {
-                    merged.set(k.clone(), v.clone());
-                }
-                out.push(merged);
+                out.push(carry_merge(row, s, keep));
             }
         }
         next = end;
@@ -2241,6 +2950,161 @@ fn row_cap_scan_limit(snapshot: &Snapshot<'_>, label: Option<&str>) -> Option<us
     Some(cap.saturating_add(1))
 }
 
+tokio::task_local! {
+    /// The scan predicates a `Filter` hands the `NodeScan` directly below it
+    /// (keyed by that scan's plan node), for the length of that scan.
+    static SCAN_PUSHED: (usize, Vec<namidb_storage::sst::predicates::ScanPredicate>);
+}
+
+/// The conjuncts of a `Filter` directly over a label `NodeScan` that
+/// compare one property of the scanned alias with a parameter (or a
+/// literal) in a form the storage scan can test: `=`, `<`, `<=`, `>`, `>=`,
+/// `IN`, `IS [NOT] NULL` (3.7). The plan cannot carry them, since parameter
+/// values are known only at run time. `None` when no conjunct qualifies or
+/// `NAMIDB_SCAN_PREDICATE_FIRST=0`.
+///
+/// The storage scan applies them with the semantics it applies to the
+/// plan's own predicates, which the planner already treats as exact; the
+/// filter above stays the authority all the same.
+fn scan_under_filter(
+    input: &LogicalPlan,
+    predicate: &Expression,
+    params: &Params,
+) -> Option<Vec<namidb_storage::sst::predicates::ScanPredicate>> {
+    let LogicalPlan::NodeScan {
+        label: Some(_),
+        alias,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    if !namidb_storage::read::scan_predicate_first_enabled() {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(predicate, &mut conjuncts);
+    let mut pushed = Vec::new();
+    for conjunct in conjuncts {
+        let Some(bound) = bind_parameters_as_literals(conjunct, params) else {
+            continue;
+        };
+        if let Some(scan) =
+            crate::optimize::parquet_pushdown::try_into_scan_predicate(&bound, alias)
+        {
+            pushed.push(scan);
+        }
+    }
+    (!pushed.is_empty()).then_some(pushed)
+}
+
+/// The scan's own predicates plus those its `Filter` handed it (see
+/// [`scan_under_filter`]), when it handed any to this scan node.
+fn pushed_scan_predicates(
+    plan: &LogicalPlan,
+    predicates: &[namidb_storage::sst::predicates::ScanPredicate],
+) -> Option<Vec<namidb_storage::sst::predicates::ScanPredicate>> {
+    let key = plan as *const LogicalPlan as usize;
+    SCAN_PUSHED
+        .try_with(|(scan, pushed)| {
+            (*scan == key).then(|| predicates.iter().chain(pushed).cloned().collect())
+        })
+        .ok()
+        .flatten()
+}
+
+fn collect_and_conjuncts<'e>(expr: &'e Expression, out: &mut Vec<&'e Expression>) {
+    match &expr.kind {
+        ExpressionKind::Binary {
+            op: crate::parser::ast::BinaryOp::And,
+            left,
+            right,
+        } => {
+            collect_and_conjuncts(left, out);
+            collect_and_conjuncts(right, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+/// `expr` with each parameter operand of a comparison, `IN` list or
+/// `IS [NOT] NULL` replaced by the literal of its value: an integer, float,
+/// string or boolean, or a list of them for `IN`. `None` when the
+/// expression has no such shape or a value has no literal form (null, a
+/// temporal value, a map, a node), so the conjunct is left to the filter.
+fn bind_parameters_as_literals(expr: &Expression, params: &Params) -> Option<Expression> {
+    use crate::parser::ast::Literal;
+    fn literal(value: &RuntimeValue) -> Option<Literal> {
+        Some(match value {
+            RuntimeValue::Integer(n) => Literal::Integer(*n),
+            RuntimeValue::Float(f) => Literal::Float(*f),
+            RuntimeValue::String(s) => Literal::String(s.clone()),
+            RuntimeValue::Bool(b) => Literal::Boolean(*b),
+            _ => return None,
+        })
+    }
+    let operand = |side: &Expression, list: bool| -> Option<Expression> {
+        let ExpressionKind::Parameter(name) = &side.kind else {
+            return Some(side.clone());
+        };
+        let value = params.get(name)?;
+        let kind = match (value, list) {
+            (RuntimeValue::List(items), true) => ExpressionKind::List(
+                items
+                    .iter()
+                    .map(|item| {
+                        literal(item).map(|lit| Expression {
+                            kind: ExpressionKind::Literal(lit),
+                            span: side.span,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            (_, true) => return None,
+            (value, false) => ExpressionKind::Literal(literal(value)?),
+        };
+        Some(Expression {
+            kind,
+            span: side.span,
+        })
+    };
+    let kind = match &expr.kind {
+        ExpressionKind::Binary { op, left, right } => ExpressionKind::Binary {
+            op: *op,
+            left: Box::new(operand(left, false)?),
+            right: Box::new(operand(right, false)?),
+        },
+        ExpressionKind::In { item, list } => ExpressionKind::In {
+            item: item.clone(),
+            list: Box::new(operand(list, true)?),
+        },
+        ExpressionKind::IsNull { .. } => expr.kind.clone(),
+        _ => return None,
+    };
+    Some(Expression {
+        kind,
+        span: expr.span,
+    })
+}
+
+/// [`scan_nodes`] for a scan whose predicates include ones taken from the
+/// filter above it at run time: those are not recorded as automatic-index
+/// candidates (the plan's own scan predicates are, as before).
+async fn scan_nodes_with_runtime_predicates(
+    snapshot: &Snapshot<'_>,
+    label: Option<&str>,
+    alias: &str,
+    predicates: &[namidb_storage::sst::predicates::ScanPredicate],
+    projection: Option<&[String]>,
+    limit: Option<usize>,
+) -> Result<Vec<Row>, ExecError> {
+    let nodes = scan_node_views_inner(snapshot, label, predicates, projection, limit).await?;
+    Ok(nodes
+        .into_iter()
+        .map(|n| Row::new().with(alias, RuntimeValue::Node(Arc::new(NodeValue::from(n)))))
+        .collect())
+}
+
 /// Leaf `NodeScan`: one row per live node, binding `alias`. With `limit`
 /// the storage scan stops after that many rows (a scan-order prefix).
 pub(crate) async fn scan_nodes(
@@ -2254,7 +3118,7 @@ pub(crate) async fn scan_nodes(
     let nodes = scan_node_views(snapshot, label, predicates, projection, limit).await?;
     Ok(nodes
         .into_iter()
-        .map(|n| Row::new().with(alias, RuntimeValue::Node(Box::new(NodeValue::from(n)))))
+        .map(|n| Row::new().with(alias, RuntimeValue::Node(Arc::new(NodeValue::from(n)))))
         .collect())
 }
 
@@ -2298,6 +3162,16 @@ pub(crate) async fn scan_node_views(
     if let Some(label) = label {
         note_scanned_predicates(snapshot, label, predicates);
     }
+    scan_node_views_inner(snapshot, label, predicates, projection, limit).await
+}
+
+async fn scan_node_views_inner(
+    snapshot: &Snapshot<'_>,
+    label: Option<&str>,
+    predicates: &[namidb_storage::sst::predicates::ScanPredicate],
+    projection: Option<&[String]>,
+    limit: Option<usize>,
+) -> Result<Vec<namidb_storage::NodeView>, ExecError> {
     Ok(match (label, limit) {
         (Some(label), Some(limit)) => {
             snapshot
@@ -2608,6 +3482,8 @@ pub(crate) async fn execute_expand_projected(
         projection,
         semi,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -2616,6 +3492,40 @@ pub(crate) async fn execute_expand_projected(
 /// Where a streamed Expand hands each row it produces (see
 /// [`try_fused_expand_aggregate`]).
 pub(crate) type ExpandSink<'s> = dyn FnMut(Row) -> Result<(), ExecError> + Send + 's;
+
+/// A streamed Expand's consumer that only reads each row (3.7, see
+/// `exec::id_pipe`): the row is valid for the call only.
+pub(crate) type ExpandSinkRef<'s> = dyn FnMut(&Row) -> Result<(), ExecError> + Send + 's;
+
+/// Where a streamed Expand hands each row it produces.
+pub(crate) enum ExpandEmit<'a, 's> {
+    /// The consumer takes every row.
+    Owned(&'a mut ExpandSink<'s>),
+    /// The consumer only reads each row: a single hop then binds every edge
+    /// into one reused row per input row instead of a copy per edge
+    /// (`exec::id_pipe`).
+    Borrowed(&'a mut ExpandSinkRef<'s>),
+}
+
+impl ExpandEmit<'_, '_> {
+    fn emit(&mut self, row: Row) -> Result<(), ExecError> {
+        match self {
+            ExpandEmit::Owned(sink) => sink(row),
+            ExpandEmit::Borrowed(sink) => sink(&row),
+        }
+    }
+
+    fn emit_ref(&mut self, row: &Row) -> Result<(), ExecError> {
+        match self {
+            ExpandEmit::Owned(sink) => sink(row.clone()),
+            ExpandEmit::Borrowed(sink) => sink(row),
+        }
+    }
+
+    fn borrowed(&self) -> bool {
+        matches!(self, ExpandEmit::Borrowed(_))
+    }
+}
 
 /// [`execute_expand_projected`] that, with `sink`, hands every row of the
 /// single-hop path to `sink` as it is produced instead of collecting it, and
@@ -2646,12 +3556,25 @@ pub(crate) async fn execute_expand_projected_into(
     endpoint_distinct: bool,
     projection: Option<&BTreeSet<String>>,
     semi: Option<&SemiProbe<'_>>,
-    mut sink: Option<&mut ExpandSink<'_>>,
+    mut sink: Option<ExpandEmit<'_, '_>>,
+    prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
+    tally_out: Option<&mut Option<crate::exec::memory::RowsTally>>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
+    // The label set every id-only endpoint stub of this hop carries,
+    // built once and shared.
+    let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
-    let max = clamp_hop_max(length.as_ref().map(|l| l.max).unwrap_or(1));
+    let raw_max = length.as_ref().map(|l| l.max).unwrap_or(1);
+    // A shortest path with an open upper bound and a lower bound of at most
+    // one searches breadth-first with a visited set, so it ends once the
+    // target is reached or the reachable graph is exhausted: no hop cap.
+    let max = if shortest != crate::plan::ShortestMode::None && min <= 1 {
+        raw_max
+    } else {
+        clamp_hop_max(raw_max)
+    };
     // openCypher: an alias on a variable-length pattern (`[r:KNOWS*1..2]`,
     // any starred range — `*1..1` included) binds the LIST of traversed
     // relationships; only the unstarred fixed form binds a scalar.
@@ -2724,6 +3647,7 @@ pub(crate) async fn execute_expand_projected_into(
             skip_target_materialize,
             projection,
             semi,
+            tally_out,
         )
         .await;
     }
@@ -2801,6 +3725,20 @@ pub(crate) async fn execute_expand_projected_into(
     let mut rows = rows;
     // Endpoints of the current seed window, resolved once for all of its
     // seeds; see `window_expand_targets`.
+    // 3.7: the properties the consumer keeps of each endpoint, when the hop
+    // binds the endpoint itself (one hop, no path, not a back-reference):
+    // the endpoint reads then decode only those (`prepare_expand_targets`).
+    let endpoint_projection = projection.filter(|_| {
+        max == 1
+            && min == 1
+            && !back_reference
+            && path_binding.is_none()
+            && shortest == crate::plan::ShortestMode::None
+            && !skip_target_materialize
+    });
+    // 3.7: endpoint filters pushed into the projected read, for a hop that
+    // drops the rows of a refused endpoint (not OPTIONAL).
+    let prefilter = prefilter.filter(|_| endpoint_projection.is_some() && !optional);
     let mut window_targets: Option<WindowTargets> = None;
     // 3.6 c-plan: once the hop has resolved a large share of its target
     // label batch by batch, read the label's projected columns once and
@@ -2820,6 +3758,41 @@ pub(crate) async fn execute_expand_projected_into(
         rows.len(),
     );
     let mut scanned_targets: Option<HashMap<NodeId, namidb_storage::NodeView>> = None;
+    // 3.7 (`exec::id_pipe`): a single hop whose consumer only reads its rows
+    // binds every edge of an input row into one reused copy of that row,
+    // instead of a copy of the input row per edge that the consumer then
+    // drops. The rows it sees, and their order, are the same.
+    let scratch_mode = sink.as_ref().is_some_and(ExpandEmit::borrowed)
+        && crate::exec::id_pipe::enabled()
+        && min == 1
+        && max == 1
+        && !bind_rel_list
+        && !back_reference
+        && path_binding.is_none()
+        && semi.is_none()
+        && shortest == crate::plan::ShortestMode::None
+        && cap.is_none()
+        && !endpoint_bfs;
+    // 3.7: endpoint row values built from the hop's views, shared by the
+    // rows that reach the same endpoint. Only for a single hop whose rows
+    // are collected: they hold every value the map holds, while a streamed
+    // consumer drops its rows (and a wave its views) as it goes, and a map
+    // of its own values measured no faster.
+    let share_views = sink.is_none()
+        && crate::exec::id_pipe::enabled()
+        && min == 1
+        && max == 1
+        && shortest == crate::plan::ShortestMode::None
+        && path_binding.is_none();
+    let mut shared_views: crate::exec::id_hash::IdMap<RuntimeValue> =
+        crate::exec::id_hash::id_map(0);
+    // 3.7: a single hop moves each step's row into its last use instead of
+    // copying it (see the per-edge loop).
+    let moves_rows = crate::exec::id_pipe::enabled()
+        && min == 1
+        && max == 1
+        && shortest == crate::plan::ShortestMode::None
+        && path_binding.is_none();
     for row_index in 0..rows.len() {
         if row_index >= prefetched_until {
             window_targets = None;
@@ -2879,6 +3852,7 @@ pub(crate) async fn execute_expand_projected_into(
                     NEIGHBOUR_MEMO_MAX_EDGES,
                     &mut meter,
                     hub_read_ahead || memtable_edges,
+                    degree_bound.filter(|_| hub_read_ahead),
                 )
                 .await?;
                 if seed_prefetch && max == 1 && !back_reference && scanned_targets.is_none() {
@@ -2891,6 +3865,8 @@ pub(crate) async fn execute_expand_projected_into(
                         target_labels,
                         skip_target_materialize,
                         cap.is_some().then_some(capped_target_budget),
+                        endpoint_projection,
+                        prefilter,
                     )
                     .await?;
                     if let (Some(plan), Some(window)) = (scan_plan.as_mut(), targets.as_ref()) {
@@ -2945,7 +3921,7 @@ pub(crate) async fn execute_expand_projected_into(
                         path_binding,
                     );
                     match sink.as_mut() {
-                        Some(sink) => sink(padded)?,
+                        Some(sink) => sink.emit(padded)?,
                         None => out.push(padded),
                     }
                 }
@@ -3058,6 +4034,7 @@ pub(crate) async fn execute_expand_projected_into(
                 trail: initial_trail,
                 rels: Vec::new(),
                 rel_values: Vec::new(),
+                alt: false,
             }]
         } else {
             Vec::new()
@@ -3087,13 +4064,37 @@ pub(crate) async fn execute_expand_projected_into(
         // node-visited pruning would drop; dedup the frontier on (node, hop)
         // instead so it stays O(V) per level rather than deg^hop. First-mode
         // only: allShortestPaths must keep every distinct same-length path.
-        // (Theoretical corner: the kept walk at (node, hop) could be
-        // trail-blocked where a dropped one was not — accepted for "some
-        // shortest path" output over the previous exhaustive frontier, which
-        // simply hung on realistic graphs.)
-        let hop_keyed_prune = shortest == crate::plan::ShortestMode::First && min >= 2;
+        // The kept walk at (node, hop) can be trail-blocked where a dropped
+        // one was not; 3.7 detects that and searches again (`lower_bound`).
+        let mut hop_keyed_prune = shortest == crate::plan::ShortestMode::First && min >= 2;
         let mut visited_at_hop: std::collections::HashSet<(NodeId, u32)> =
             std::collections::HashSet::new();
+        // 3.7: an exact search for a lower bound of 2 or more (see
+        // `lower_bound`). `allShortestPaths` first finds the target's
+        // shortest length with the `First` search (`probing`), then
+        // enumerates every trail of that length.
+        let exact_lower = shortest != crate::plan::ShortestMode::None
+            && min >= 2
+            && max > 1
+            && lower_bound::enabled();
+        let mut probing = exact_lower
+            && shortest == crate::plan::ShortestMode::All
+            && existing_target_id.is_some()
+            && semi.is_none();
+        let mut mode = if probing {
+            crate::plan::ShortestMode::First
+        } else {
+            shortest
+        };
+        let mut keyed: Option<lower_bound::KeyedLevels> = None;
+        if exact_lower {
+            // A semi-join's predicate sees the path: keep every walk.
+            hop_keyed_prune = mode == crate::plan::ShortestMode::First && semi.is_none();
+            keyed = hop_keyed_prune
+                .then(|| lower_bound::KeyedLevels::new(lower_bound::FIRST_CAP, starting));
+        }
+        let restart_frontier = exact_lower.then(|| frontier.clone());
+        let mut max_run = max;
         let hop_start = min.max(1);
         let _ = hop_start;
         let mut cap_met = false;
@@ -3101,7 +4102,12 @@ pub(crate) async fn execute_expand_projected_into(
         if zero_decides {
             frontier.clear();
         }
-        for hop in 1..=max {
+        let mut hop: u32 = 0;
+        while hop < max_run {
+            hop += 1;
+            if frontier.is_empty() {
+                break;
+            }
             // A single seed's expansion can dwarf the whole result set (a
             // dense 6-hop enumeration is millions of walks), so the deadline
             // and row cap must fire INSIDE the traversal too — the
@@ -3126,7 +4132,13 @@ pub(crate) async fn execute_expand_projected_into(
                 )?;
             }
             let mut guard_tick: u32 = 0;
+            // The reused row of `scratch_mode`, the step it belongs to, and
+            // the step whose row was moved out (`moves_rows`).
+            let mut scratch = Row::new();
+            let mut scratch_for: Option<usize> = None;
+            let mut taken_step: Option<usize> = None;
             let mut next_frontier = Vec::new();
+            let mut probe_len: Option<u32> = None;
             let mut level_seen: std::collections::HashSet<NodeId> =
                 std::collections::HashSet::new();
             // Phase 1: pre-collect neighbours for every step so we can
@@ -3288,11 +4300,20 @@ pub(crate) async fn execute_expand_projected_into(
                 // wave; a streamed wave drops them before the next one.
                 let wave_storage_mark =
                     sink_waves.then(crate::exec::memory::storage_retained_bytes);
+                // 3.7: a seed whose whole partner list the seed window
+                // resolved is covered: its endpoints need no collecting to
+                // check that.
+                let listed_hit = if moves_rows && !back_reference && step_neighbours.len() == 1 {
+                    window_targets
+                        .as_ref()
+                        .and_then(|window| window.for_seed_list(starting, &step_neighbours[0].1))
+                } else {
+                    None
+                };
                 // Collect the endpoints of THIS window only.
                 let mut unique_targets: Vec<NodeId> = Vec::new();
-                let mut seen_targets: std::collections::HashSet<NodeId> =
-                    std::collections::HashSet::new();
-                if !back_reference {
+                let mut seen_targets = crate::exec::id_hash::id_set(0);
+                if !back_reference && listed_hit.is_none() {
                     let mut edge_index = 0usize;
                     for (step, ns) in step_neighbours.iter() {
                         for edge in ns.iter() {
@@ -3320,9 +4341,11 @@ pub(crate) async fn execute_expand_projected_into(
                 // prewarm the ordinary point cache for this window. This
                 // keeps work proportional to touched endpoints and avoids
                 // hydrating large vectors solely to evaluate `(:Label)`.
-                let window_hit = window_targets
-                    .as_ref()
-                    .and_then(|window| window.for_seed(starting, &unique_targets));
+                let window_hit = listed_hit.or_else(|| {
+                    window_targets
+                        .as_ref()
+                        .and_then(|window| window.for_seed(starting, &unique_targets))
+                });
                 let own_targets;
                 let target_membership = match window_hit {
                     Some(targets) => targets,
@@ -3333,13 +4356,15 @@ pub(crate) async fn execute_expand_projected_into(
                                 crate::exec::expand_scan::targets_from_scan(map, &unique_targets)
                             }
                             None => {
-                                let resolved = prepare_expand_targets(
+                                let resolved = prepare_expand_targets_filtered(
                                     snapshot,
                                     target_labels,
                                     &unique_targets,
                                     skip_target_materialize,
                                     true,
                                     max > 1,
+                                    endpoint_projection,
+                                    prefilter,
                                 )
                                 .await?;
                                 if let Some(plan) = scan_plan.as_mut() {
@@ -3356,8 +4381,10 @@ pub(crate) async fn execute_expand_projected_into(
                 // what the per-step break did before: once a hit is found in
                 // that mode the whole BFS for this seed stops.
                 let mut edge_index = 0usize;
-                'wave_edges: for (step, ns) in step_neighbours.iter() {
-                    for edge in ns.iter() {
+                'wave_edges: for (step_index, (step, ns)) in step_neighbours.iter_mut().enumerate()
+                {
+                    let step_edges = ns.len();
+                    for (edge_pos, edge) in ns.iter().enumerate() {
                         let i = edge_index;
                         edge_index += 1;
                         if i < wave_start {
@@ -3413,14 +4440,23 @@ pub(crate) async fn execute_expand_projected_into(
                         };
                         if let Some(k) = &edge_key {
                             if step.rels.contains(k) {
+                                if let Some(keyed) = keyed.as_mut() {
+                                    keyed.blocked(step.alt, step.tail, target_id, k);
+                                }
                                 continue;
                             }
                         }
                         // (node, hop) dedup AFTER the trail check, so a walk the
                         // trail rule rejects cannot consume the slot a valid
                         // alternative arrival needed.
-                        if hop_keyed_prune && !visited_at_hop.insert((target_id, hop)) {
-                            continue;
+                        if hop_keyed_prune {
+                            let kept = match (keyed.as_mut(), &edge_key) {
+                                (Some(keyed), Some(k)) => keyed.arrive(target_id, k),
+                                _ => visited_at_hop.insert((target_id, hop)),
+                            };
+                            if !kept {
+                                continue;
+                            }
                         }
                         // Back-reference fast path: skip the lookup_node
                         // (the binding's NodeView is already on the row).
@@ -3434,6 +4470,8 @@ pub(crate) async fn execute_expand_projected_into(
                         // made `(s)-[:R*1..n]->(a:Label)` return empty whenever the
                         // intermediate nodes were not themselves `Label`.
                         let mut target_is_result = true;
+                        // 3.7: the endpoint's shared row value (`ExpandTargets::Bound`).
+                        let mut target_bound: Option<&RuntimeValue> = None;
                         let target_view_opt = if back_reference {
                             None
                         } else if skip_target_materialize {
@@ -3450,6 +4488,38 @@ pub(crate) async fn execute_expand_projected_into(
                                 _ => continue,
                             }
                             None
+                        } else if let ExpandTargets::Bound(values, rejected) = target_membership {
+                            match values.get(&target_id) {
+                                None if rejected.contains(&target_id) => continue,
+                                Some(value) => {
+                                    let matches = matches!(
+                                        value,
+                                        RuntimeValue::Node(node)
+                                            if target_labels.iter().all(|l| node.labels.contains(l))
+                                    );
+                                    if !matches {
+                                        if max == 1 {
+                                            continue;
+                                        }
+                                        target_is_result = false;
+                                    }
+                                    target_bound = Some(value);
+                                    None
+                                }
+                                // As for `Views`: the point reader decides.
+                                None => match expand_point_read(snapshot, target_id).await? {
+                                    Some(v) => {
+                                        let matches =
+                                            target_labels.iter().all(|l| v.labels.contains(l));
+                                        if !matches && max == 1 {
+                                            continue;
+                                        }
+                                        target_is_result = matches;
+                                        Some(std::borrow::Cow::Owned(v))
+                                    }
+                                    None => continue,
+                                },
+                            }
                         } else if let ExpandTargets::Views(views, rejected) = target_membership {
                             // The hop's own materialisation answers directly, so a
                             // large fan-out no longer depends on cache retention.
@@ -3528,24 +4598,51 @@ pub(crate) async fn execute_expand_projected_into(
                                 None => continue,
                             }
                         };
-                        let rel_value = RuntimeValue::Rel(Box::new(RelValue::from(edge.clone())));
-                        let mut new_row = step.row.clone();
+                        // Only a bound relationship or a path trail reads it.
+                        let rel_value = (rel_alias.is_some() || materialise_trail)
+                            .then(|| RuntimeValue::Rel(Box::new(RelValue::from(edge.clone()))));
+                        let mut new_row = match scratch_for.take() {
+                            // Every binding this hop sets is set again below.
+                            Some(at) if scratch_mode && at == step_index => {
+                                std::mem::take(&mut scratch)
+                            }
+                            // 3.7: a single hop's step feeds no later level,
+                            // so its row moves into the reused row, or into
+                            // the row of its last edge, instead of a copy.
+                            _ if moves_rows
+                                && taken_step != Some(step_index)
+                                && (scratch_mode || edge_pos + 1 == step_edges) =>
+                            {
+                                taken_step = Some(step_index);
+                                std::mem::take(&mut step.row)
+                            }
+                            _ if taken_step == Some(step_index) => {
+                                return Err(ExecError::Runtime(
+                                    "Expand: a moved input row was read again".into(),
+                                ));
+                            }
+                            _ => step.row.clone(),
+                        };
                         let mut new_rel_values = step.rel_values.clone();
                         if bind_rel_list {
                             if rel_alias.is_some() {
-                                new_rel_values.push(rel_value.clone());
+                                new_rel_values.extend(rel_value.clone());
                             }
                         } else if let Some(name) = rel_alias {
                             // A fixed single relationship (`[r:KNOWS]`, no `*`)
                             // binds the scalar relationship.
-                            new_row.set(name, rel_value.clone());
+                            if let Some(rel_value) = &rel_value {
+                                new_row.set(name, rel_value.clone());
+                            }
                         }
                         // For shortestPath trail materialisation we need a
                         // target NodeValue regardless of `skip_target_materialize`.
                         // Compute it once below and reuse for both the row binding
                         // and the trail.
                         let target_node_value: Option<NodeValue> =
-                            if let Some(view) = target_view_opt.as_ref() {
+                            if let Some(RuntimeValue::Node(node)) = target_bound {
+                                materialise_trail.then(|| node.as_ref().clone())
+                            } else if let Some(view) = target_view_opt.as_ref() {
                                 // Only the path trail needs the whole node
                                 // (the row binding below is projected).
                                 materialise_trail.then(|| NodeValue::from(view.as_ref().clone()))
@@ -3569,18 +4666,38 @@ pub(crate) async fn execute_expand_projected_into(
                                 }
                             } else if skip_target_materialize {
                                 Some(NodeValue {
+                                    heap: Default::default(),
                                     id: target_id,
-                                    labels: target_labels.iter().map(|l| l.to_string()).collect(),
-                                    properties: std::collections::BTreeMap::new(),
+                                    labels: stub_labels.clone(),
+                                    properties: Default::default(),
                                 })
                             } else {
                                 None
                             };
 
-                        if let Some(view) = target_view_opt {
+                        if let Some(value) = target_bound {
+                            new_row.set(target_alias.to_string(), value.clone());
+                        } else if let Some(view) = target_view_opt {
                             new_row.set(
                                 target_alias.to_string(),
                                 match view {
+                                    // 3.7: one row value per endpoint, shared
+                                    // by the rows that reach it.
+                                    std::borrow::Cow::Borrowed(view) if share_views => {
+                                        match shared_views.get(&target_id) {
+                                            Some(value) => value.clone(),
+                                            None => {
+                                                let value = projected_node_ref(view, projection);
+                                                if shared_views.len() < SHARED_VIEW_VALUES_MAX {
+                                                    // The rows hold the value;
+                                                    // the map adds its entry.
+                                                    meter.add(SHARED_VIEW_ENTRY_BYTES)?;
+                                                    shared_views.insert(target_id, value.clone());
+                                                }
+                                                value
+                                            }
+                                        }
+                                    }
                                     std::borrow::Cow::Borrowed(view) => {
                                         projected_node_ref(view, projection)
                                     }
@@ -3596,18 +4713,34 @@ pub(crate) async fn execute_expand_projected_into(
                             if let Some(nv) = &target_node_value {
                                 new_row.set(
                                     target_alias.to_string(),
-                                    RuntimeValue::Node(Box::new(nv.clone())),
+                                    RuntimeValue::Node(Arc::new(nv.clone())),
                                 );
                             }
                         }
                         // Back-reference: the binding stays at the
                         // original existing target; new_row already
                         // carries it from row.clone() above.
+                        if scratch_mode {
+                            // One hop (`min == max == 1`): this edge's row is
+                            // a result, read by the consumer in place.
+                            let keeps = bound_target_matches_labels
+                                && target_is_result
+                                && existing_target_id.is_none_or(|existing| existing == target_id);
+                            if keeps {
+                                matched_any = true;
+                                if let Some(sink) = sink.as_mut() {
+                                    sink.emit_ref(&new_row)?;
+                                }
+                            }
+                            scratch = new_row;
+                            scratch_for = Some(step_index);
+                            continue;
+                        }
                         let mut new_trail = step.trail.clone();
                         if materialise_trail {
-                            new_trail.push(rel_value);
+                            new_trail.extend(rel_value);
                             if let Some(nv) = target_node_value {
-                                new_trail.push(RuntimeValue::Node(Box::new(nv)));
+                                new_trail.push(RuntimeValue::Node(Arc::new(nv)));
                             } else {
                                 new_trail.push(RuntimeValue::Null);
                             }
@@ -3626,13 +4759,14 @@ pub(crate) async fn execute_expand_projected_into(
                         // waste for exactly the same reason, and a `*1..2` over a
                         // 300x300 fan-out spent longer building the doomed
                         // frontier than answering the query.
-                        if hop < max {
+                        if hop < max_run {
                             next_frontier.push(Step {
                                 tail: target_id,
                                 row: new_row.clone(),
                                 trail: new_trail.clone(),
                                 rels: new_rels,
                                 rel_values: new_rel_values.clone(),
+                                alt: step.alt,
                             });
                         }
                         if hop >= min.max(1) {
@@ -3642,6 +4776,12 @@ pub(crate) async fn execute_expand_projected_into(
                                     Some(existing) => target_id == existing,
                                     None => true,
                                 };
+                            if keeps && probing {
+                                // The shortest length is `hop`; the
+                                // enumeration below emits the paths.
+                                probe_len = Some(hop);
+                                break 'wave_edges;
+                            }
                             if keeps {
                                 let mut hit_row = new_row;
                                 if bind_rel_list {
@@ -3663,13 +4803,13 @@ pub(crate) async fn execute_expand_projected_into(
                                 matched_any = true;
                                 match sink.as_mut() {
                                     // 3.6 c-plan: streamed, never collected.
-                                    Some(sink) => sink(hit_row)?,
+                                    Some(sink) => sink.emit(hit_row)?,
                                     None => hop_results.push(hit_row),
                                 }
                                 // shortestPath: at most one row per
                                 // (source, target). Stop the whole BFS
                                 // for this seed row.
-                                if shortest == crate::plan::ShortestMode::First {
+                                if mode == crate::plan::ShortestMode::First {
                                     break 'wave_edges;
                                 }
                                 // Semi-join build side: this seed's key is
@@ -3701,7 +4841,8 @@ pub(crate) async fn execute_expand_projected_into(
                 if !wave_hydration || wave_start >= total_edges {
                     break;
                 }
-                if shortest == crate::plan::ShortestMode::First && matched_any {
+                if mode == crate::plan::ShortestMode::First && (matched_any || probe_len.is_some())
+                {
                     break;
                 }
                 if let Some(c) = cap {
@@ -3746,6 +4887,43 @@ pub(crate) async fn execute_expand_projected_into(
                     visited.insert(step.tail);
                 }
             }
+            if let Some(length) = probe_len {
+                // `allShortestPaths`: enumerate every trail of the length
+                // the exact search found, and no longer ones.
+                probing = false;
+                mode = shortest;
+                hop_keyed_prune = false;
+                keyed = None;
+                max_run = length;
+                frontier = restart_frontier.clone().unwrap_or_default();
+                hop = 0;
+                continue;
+            }
+            if let Some(levels) = keyed.as_mut() {
+                let exact = levels.seal();
+                if existing_target_id
+                    .is_some_and(|target| levels.unreachable(std::iter::once(&target)))
+                {
+                    // Every node this search can reach was reached, and not
+                    // the target: there is no path.
+                    break;
+                }
+                levels.next_level();
+                if !exact {
+                    // A dropped walk may have reached a state the kept one
+                    // could not: search again keeping more walks per state,
+                    // then every walk.
+                    keyed = lower_bound::escalate(levels.cap(), starting);
+                    hop_keyed_prune = keyed.is_some();
+                    visited_at_hop.clear();
+                    frontier = restart_frontier.clone().unwrap_or_default();
+                    hop = 0;
+                    continue;
+                }
+                for step in next_frontier.iter_mut() {
+                    step.alt |= levels.flags(step.tail);
+                }
+            }
             frontier = next_frontier;
             if frontier.is_empty() {
                 break;
@@ -3758,13 +4936,23 @@ pub(crate) async fn execute_expand_projected_into(
             let padded =
                 optional_null_row(row, rel_alias, target_alias, back_reference, path_binding);
             match sink.as_mut() {
-                Some(sink) => sink(padded)?,
+                Some(sink) => sink.emit(padded)?,
                 None => out.push(padded),
             }
         }
     }
+    if let Some(tally_out) = tally_out {
+        *tally_out = meter.tally(&out);
+    }
     Ok(out)
 }
+
+/// Endpoint row values one hop shares between its rows (see
+/// `execute_expand_projected_into`).
+const SHARED_VIEW_VALUES_MAX: usize = 65_536;
+
+/// What one entry of that map adds to the rows that hold its value.
+const SHARED_VIEW_ENTRY_BYTES: usize = 2 * std::mem::size_of::<(NodeId, RuntimeValue)>();
 
 /// Seeds of a variable-length expansion run level by level together.
 const LEVEL_SEED_WINDOW: usize = SEED_PREFETCH_WINDOW;
@@ -3881,7 +5069,11 @@ async fn execute_expand_level_window(
     skip_target_materialize: bool,
     projection: Option<&BTreeSet<String>>,
     semi: Option<&SemiProbe<'_>>,
+    tally_out: Option<&mut Option<crate::exec::memory::RowsTally>>,
 ) -> Result<Vec<Row>, ExecError> {
+    // The label set every id-only endpoint stub of this hop carries,
+    // built once and shared.
+    let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
     const NEIGHBOUR_MEMO_MAX_EDGES: usize = 1_000_000;
     let materialise_trail = path_binding.is_some();
     let type_index: HashMap<&str, u16> = edge_types
@@ -3905,6 +5097,11 @@ async fn execute_expand_level_window(
     } else {
         SUBWINDOW_VIEW_TARGETS
     };
+    // 3.7: without a path binding a level's endpoints are bound with the
+    // kept properties only (results) or only traversed, so they are read
+    // through the projected route; a path binds whole nodes.
+    let level_projection =
+        projection.filter(|_| !materialise_trail && !back_reference && !skip_target_materialize);
     let mut out: Vec<Row> = Vec::new();
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut memo: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
@@ -4159,6 +5356,7 @@ async fn execute_expand_level_window(
                             skip_target_materialize,
                             true,
                             true,
+                            level_projection,
                         )
                         .await?
                     };
@@ -4255,9 +5453,10 @@ async fn execute_expand_level_window(
                                 }
                             }
                             let stub = || NodeValue {
+                                heap: Default::default(),
                                 id: target_id,
-                                labels: target_labels.iter().map(|l| l.to_string()).collect(),
-                                properties: std::collections::BTreeMap::new(),
+                                labels: stub_labels.clone(),
+                                properties: Default::default(),
                             };
                             let mut trail = Vec::new();
                             if materialise_trail {
@@ -4284,7 +5483,7 @@ async fn execute_expand_level_window(
                                     None
                                 };
                                 trail.push(match node {
-                                    Some(node) => RuntimeValue::Node(Box::new(node)),
+                                    Some(node) => RuntimeValue::Node(Arc::new(node)),
                                     None => RuntimeValue::Null,
                                 });
                             }
@@ -4299,7 +5498,7 @@ async fn execute_expand_level_window(
                                 } else if skip_target_materialize && !back_reference {
                                     hit.set(
                                         target_alias.to_string(),
-                                        RuntimeValue::Node(Box::new(stub())),
+                                        RuntimeValue::Node(Arc::new(stub())),
                                     );
                                 }
                                 if let Some(name) = rel_alias {
@@ -4376,19 +5575,29 @@ async fn execute_expand_level_window(
         meter.release(frontier_bytes);
         meter.release(results_bytes);
 
+        // 3.7: the kept rows were estimated one by one as they were built
+        // (`results_bytes`); the meter adopts that count instead of walking
+        // them again. Padded rows are estimated as they are added.
+        let mut kept_bytes = results_bytes;
         for seed in seeds {
             if seed.matched_any {
                 out.extend(seed.results);
             } else if optional {
-                out.push(optional_null_row(
+                let padded = optional_null_row(
                     seed.row,
                     rel_alias,
                     target_alias,
                     back_reference,
                     path_binding,
-                ));
+                );
+                if meter.active() {
+                    kept_bytes =
+                        kept_bytes.saturating_add(crate::exec::memory::estimate_row_bytes(&padded));
+                }
+                out.push(padded);
             }
         }
+        meter.adopt(&out, kept_bytes);
         // Adaptive window: a window whose frontier ran wide hands a smaller
         // one to the next seeds.
         if peak_frontier > LEVEL_FRONTIER_SOFT_STEPS {
@@ -4396,6 +5605,9 @@ async fn execute_expand_level_window(
         }
     }
     meter.observe(&out)?;
+    if let Some(tally_out) = tally_out {
+        *tally_out = meter.tally(&out);
+    }
     Ok(out)
 }
 
@@ -4408,7 +5620,7 @@ pub(crate) fn projected_node(
     if let Some(keep) = keep {
         record_projection(&view, keep);
     }
-    RuntimeValue::Node(Box::new(NodeValue::from_owned_projected(view, keep)))
+    RuntimeValue::Node(Arc::new(NodeValue::from_owned_projected(view, keep)))
 }
 
 /// [`projected_node`] for a borrowed view (only the kept values are cloned).
@@ -4419,7 +5631,7 @@ fn projected_node_ref(
     if let Some(keep) = keep {
         record_projection(view, keep);
     }
-    RuntimeValue::Node(Box::new(NodeValue::from_view_projected(view, keep)))
+    RuntimeValue::Node(Arc::new(NodeValue::from_view_projected(view, keep)))
 }
 
 fn record_projection(view: &namidb_storage::NodeView, keep: &BTreeSet<String>) {
@@ -4471,6 +5683,10 @@ fn flip_direction(direction: RelationshipDirection) -> RelationshipDirection {
     }
 }
 
+/// Approximate bytes one reached node costs the bidirectional search: its
+/// visited entry and its parent entry with the edge that reached it.
+const BIDIRECTIONAL_ENTRY_BYTES: usize = 160;
+
 /// Meet-in-the-middle BFS for one `(src, dst)` pair in `First` mode.
 /// Expands, each round, the side whose next level reads fewer adjacency
 /// entries (the reverse side flips the pattern direction), records first-arrival parents per side, and keeps
@@ -4491,113 +5707,134 @@ async fn bidirectional_first_path(
     materialise_trail: bool,
     src_value: Option<RuntimeValue>,
     dst_value: Option<NodeValue>,
+    fill_rels: bool,
 ) -> Result<Option<(Vec<RuntimeValue>, Vec<RuntimeValue>)>, ExecError> {
     use std::collections::{HashMap, HashSet};
-
-    // A path only runs through nodes that exist: an edge whose far end was
-    // deleted (a dangling edge left by older data or the embedded
-    // `tombstone_node` API) is not a step. Proving every frontier node
-    // would cost one existence read per reached node; instead the search
-    // proves the interior of the path it returns (a handful of ids, read
-    // in one batch — and read anyway when the trail is materialised). A
-    // dead interior node is excluded and the search re-run, so the answer
-    // is the shortest path over live nodes; each re-run excludes at least
-    // one more node, and the common case runs once.
-    let mut dead: HashSet<NodeId> = HashSet::new();
-    let (nodes, edges, mut hydrated) = loop {
-        let Some((nodes, edges)) = bidirectional_search(
-            snapshot,
-            edge_types,
-            direction,
-            src,
-            dst,
-            max,
-            edge_read_mode,
-            &dead,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        // A shortest walk is simple: the interior never holds src or dst.
-        let interior: Vec<NodeId> = nodes[1..nodes.len() - 1].to_vec();
-        let mut hydrated: HashMap<NodeId, namidb_storage::NodeView> = HashMap::new();
-        let mut newly_dead = Vec::new();
-        if materialise_trail {
-            // One batched read through the shared node tier rather than
-            // one uncached point read per node. 3.6.1: the bound target is
-            // read whole with it, as the unidirectional search reads every
-            // node it reaches: the row's value of a target bound by an
-            // earlier MATCH carries only the properties that statement
-            // reads elsewhere (projection pushdown keeps the source whole
-            // for `nodes(p)`, not the target), so `nodes(p)` ended on a node
-            // without its properties.
-            let mut wanted = interior.clone();
-            wanted.push(dst);
-            let views = snapshot.batch_lookup_nodes("", &wanted).await?;
-            for (id, view) in wanted.iter().zip(views) {
-                match view {
-                    Some(view) => {
-                        hydrated.insert(*id, view);
-                    }
-                    // A bound target that reads as absent keeps its row
-                    // value; only the interior proves liveness here.
-                    None if *id == dst => {}
-                    None => newly_dead.push(*id),
-                }
-            }
-        } else if !interior.is_empty() {
-            match prepare_expand_targets(snapshot, &[], &interior, true, false, false).await? {
-                ExpandTargets::Membership(live) => {
-                    newly_dead.extend(
-                        interior
-                            .iter()
-                            .copied()
-                            .filter(|id| !live.get(id).copied().unwrap_or(false)),
-                    );
-                }
-                _ => {
-                    return Err(ExecError::Runtime(
-                        "shortest path existence proof returned materialised views".into(),
-                    ))
-                }
-            }
-        }
-        if newly_dead.is_empty() {
-            break (nodes, edges, hydrated);
-        }
-        dead.extend(newly_dead);
-    };
-
-    let rel_values: Vec<RuntimeValue> = edges
-        .into_iter()
-        .map(|edge| RuntimeValue::Rel(Box::new(RelValue::from(edge))))
-        .collect();
-    let trail = if materialise_trail {
-        let mut trail = Vec::with_capacity(nodes.len() * 2 - 1);
-        for (index, node) in nodes.iter().enumerate() {
-            if index > 0 {
-                trail.push(rel_values[index - 1].clone());
-            }
-            let value = if *node == src {
-                src_value.clone()
-            } else if *node == dst {
-                match hydrated.remove(node) {
-                    Some(view) => Some(RuntimeValue::Node(Box::new(NodeValue::from(view)))),
-                    None => dst_value.clone().map(|nv| RuntimeValue::Node(Box::new(nv))),
-                }
-            } else {
-                hydrated
-                    .remove(node)
-                    .map(|view| RuntimeValue::Node(Box::new(NodeValue::from(view))))
+    // 3.7 (`shortest_topology`): with `fill_rels` the search runs in
+    // `edge_read_mode` (topology) and only the returned path's
+    // relationships are read whole; a lookup that misses repeats the
+    // search reading properties.
+    let mut edge_read_mode = edge_read_mode;
+    let mut fill_rels = fill_rels;
+    if fill_rels {
+        shortest_topology::note_search();
+    }
+    'mode: loop {
+        // A path only runs through nodes that exist: an edge whose far end was
+        // deleted (a dangling edge left by older data or the embedded
+        // `tombstone_node` API) is not a step. Proving every frontier node
+        // would cost one existence read per reached node; instead the search
+        // proves the interior of the path it returns (a handful of ids, read
+        // in one batch — and read anyway when the trail is materialised). A
+        // dead interior node is excluded and the search re-run, so the answer
+        // is the shortest path over live nodes; each re-run excludes at least
+        // one more node, and the common case runs once.
+        let mut dead: HashSet<NodeId> = HashSet::new();
+        let (nodes, edges, mut hydrated) = loop {
+            let Some((nodes, edges)) = bidirectional_search(
+                snapshot,
+                edge_types,
+                direction,
+                src,
+                dst,
+                max,
+                edge_read_mode,
+                &dead,
+            )
+            .await?
+            else {
+                return Ok(None);
             };
-            trail.push(value.unwrap_or(RuntimeValue::Null));
+            // A shortest walk is simple: the interior never holds src or dst.
+            let interior: Vec<NodeId> = nodes[1..nodes.len() - 1].to_vec();
+            let mut hydrated: HashMap<NodeId, namidb_storage::NodeView> = HashMap::new();
+            let mut newly_dead = Vec::new();
+            if materialise_trail {
+                // One batched read through the shared node tier rather than
+                // one uncached point read per node. 3.6.1: the bound target is
+                // read whole with it, as the unidirectional search reads every
+                // node it reaches: the row's value of a target bound by an
+                // earlier MATCH carries only the properties that statement
+                // reads elsewhere (projection pushdown keeps the source whole
+                // for `nodes(p)`, not the target), so `nodes(p)` ended on a node
+                // without its properties.
+                let mut wanted = interior.clone();
+                wanted.push(dst);
+                let views = snapshot.batch_lookup_nodes("", &wanted).await?;
+                for (id, view) in wanted.iter().zip(views) {
+                    match view {
+                        Some(view) => {
+                            hydrated.insert(*id, view);
+                        }
+                        // A bound target that reads as absent keeps its row
+                        // value; only the interior proves liveness here.
+                        None if *id == dst => {}
+                        None => newly_dead.push(*id),
+                    }
+                }
+            } else if !interior.is_empty() {
+                match prepare_expand_targets(snapshot, &[], &interior, true, false, false, None)
+                    .await?
+                {
+                    ExpandTargets::Membership(live) => {
+                        newly_dead.extend(
+                            interior
+                                .iter()
+                                .copied()
+                                .filter(|id| !live.get(id).copied().unwrap_or(false)),
+                        );
+                    }
+                    _ => {
+                        return Err(ExecError::Runtime(
+                            "shortest path existence proof returned materialised views".into(),
+                        ))
+                    }
+                }
+            }
+            if newly_dead.is_empty() {
+                break (nodes, edges, hydrated);
+            }
+            dead.extend(newly_dead);
+        };
+
+        let mut rel_values: Vec<RuntimeValue> = edges
+            .into_iter()
+            .map(|edge| RuntimeValue::Rel(Box::new(RelValue::from(edge))))
+            .collect();
+        if fill_rels
+            && !shortest_topology::fill_relationships(snapshot, vec![&mut rel_values]).await?
+        {
+            shortest_topology::note_fallback();
+            edge_read_mode = EdgeReadMode::Properties;
+            fill_rels = false;
+            continue 'mode;
         }
-        trail
-    } else {
-        Vec::new()
-    };
-    Ok(Some((trail, rel_values)))
+        let trail = if materialise_trail {
+            let mut trail = Vec::with_capacity(nodes.len() * 2 - 1);
+            for (index, node) in nodes.iter().enumerate() {
+                if index > 0 {
+                    trail.push(rel_values[index - 1].clone());
+                }
+                let value = if *node == src {
+                    src_value.clone()
+                } else if *node == dst {
+                    match hydrated.remove(node) {
+                        Some(view) => Some(RuntimeValue::Node(Arc::new(NodeValue::from(view)))),
+                        None => dst_value.clone().map(|nv| RuntimeValue::Node(Arc::new(nv))),
+                    }
+                } else {
+                    hydrated
+                        .remove(node)
+                        .map(|view| RuntimeValue::Node(Arc::new(NodeValue::from(view))))
+                };
+                trail.push(value.unwrap_or(RuntimeValue::Null));
+            }
+            trail
+        } else {
+            Vec::new()
+        };
+        return Ok(Some((trail, rel_values)));
+    }
 }
 
 /// One meet-in-the-middle search for [`bidirectional_first_path`], never
@@ -4614,29 +5851,86 @@ async fn bidirectional_search(
     edge_read_mode: EdgeReadMode,
     dead: &std::collections::HashSet<NodeId>,
 ) -> Result<Option<(Vec<NodeId>, Vec<EdgeView>)>, ExecError> {
-    use std::collections::HashMap;
+    use crate::exec::id_hash::{id_map, IdMap};
+    /// The relationship a node was first reached by.
+    enum Hop {
+        /// The start of a side.
+        Start,
+        /// A topology read (3.7, `shortest_topology`): the relationship is
+        /// rebuilt from its type, stored orientation and parallel ordinal
+        /// when the path is returned, instead of keeping a value (and its
+        /// type name) for every node the search reaches.
+        Compact {
+            type_index: u32,
+            ordinal: u32,
+            parent_is_src: bool,
+        },
+        /// Any other read: the relationship value as read.
+        Whole(Box<EdgeView>),
+    }
+    /// How a node was first reached on one side.
+    struct Reached {
+        depth: u32,
+        parent: NodeId,
+        hop: Hop,
+    }
     struct Side {
         depth: u32,
         frontier: Vec<NodeId>,
-        visited: HashMap<NodeId, u32>,
-        parents: HashMap<NodeId, (NodeId, EdgeView)>,
+        reached: IdMap<Reached>,
         /// Partner reads per expanded node on this side's last level: the
         /// estimate of what expanding the next level costs.
         edges_per_node: f64,
     }
     impl Side {
         fn new(start: NodeId) -> Self {
+            let mut reached = id_map(1);
+            reached.insert(
+                start,
+                Reached {
+                    depth: 0,
+                    parent: start,
+                    hop: Hop::Start,
+                },
+            );
             Side {
                 depth: 0,
                 frontier: vec![start],
-                visited: HashMap::from([(start, 0)]),
-                parents: HashMap::new(),
+                reached,
                 edges_per_node: 1.0,
             }
         }
         /// Estimated adjacency entries the next level reads.
         fn next_cost(&self) -> f64 {
             self.frontier.len() as f64 * self.edges_per_node.max(1.0)
+        }
+        /// The relationship `node` was reached by, and the node before it.
+        fn step_to(&self, node: NodeId, edge_types: &[String]) -> Option<(NodeId, EdgeView)> {
+            let reached = self.reached.get(&node)?;
+            let edge = match &reached.hop {
+                Hop::Start => return None,
+                Hop::Whole(edge) => (**edge).clone(),
+                Hop::Compact {
+                    type_index,
+                    ordinal,
+                    parent_is_src,
+                } => {
+                    let (src, dst) = if *parent_is_src {
+                        (reached.parent, node)
+                    } else {
+                        (node, reached.parent)
+                    };
+                    EdgeView {
+                        edge_type: edge_types[*type_index as usize].clone(),
+                        src,
+                        dst,
+                        properties: Default::default(),
+                        lsn: 0,
+                        ordinal: *ordinal,
+                    }
+                }
+            };
+            Some((reached.parent, edge))
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -4647,6 +5941,7 @@ async fn bidirectional_search(
         edge_types: &[String],
         dir: RelationshipDirection,
         edge_read_mode: EdgeReadMode,
+        compact: bool,
         best: &mut Option<(u32, NodeId)>,
         dead: &std::collections::HashSet<NodeId>,
     ) -> Result<(), ExecError> {
@@ -4664,13 +5959,36 @@ async fn bidirectional_search(
             edges_read += neighbours.len();
             for edge in neighbours {
                 let partner = partner_id(&edge, dir, node);
-                if side.visited.contains_key(&partner) || dead.contains(&partner) {
+                if dead.contains(&partner) {
                     continue;
                 }
-                side.visited.insert(partner, new_depth);
-                side.parents.insert(partner, (node, edge));
-                if let Some(&other_depth) = other.visited.get(&partner) {
-                    let total = new_depth + other_depth;
+                let std::collections::hash_map::Entry::Vacant(slot) = side.reached.entry(partner)
+                else {
+                    continue;
+                };
+                let type_index = if compact {
+                    edge_types
+                        .iter()
+                        .position(|t| *t == edge.edge_type)
+                        .and_then(|i| u32::try_from(i).ok())
+                } else {
+                    None
+                };
+                let hop = match type_index {
+                    Some(type_index) => Hop::Compact {
+                        type_index,
+                        ordinal: edge.ordinal,
+                        parent_is_src: edge.src == node,
+                    },
+                    None => Hop::Whole(Box::new(edge)),
+                };
+                slot.insert(Reached {
+                    depth: new_depth,
+                    parent: node,
+                    hop,
+                });
+                if let Some(other_reached) = other.reached.get(&partner) {
+                    let total = new_depth + other_reached.depth;
                     if best.is_none_or(|(current, _)| total < current) {
                         *best = Some((total, partner));
                     }
@@ -4684,12 +6002,29 @@ async fn bidirectional_search(
         Ok(())
     }
 
+    // Topology reads carry no relationship value worth keeping per node
+    // (no properties are read, and a value is only observed once
+    // `shortest_topology` refills it): keep its identity in a few bytes.
+    let compact = edge_read_mode == EdgeReadMode::Topology && shortest_topology::enabled();
+    // 3.7 (`id_bfs`): the same search over partner ids, building no
+    // relationship value per adjacency entry.
+    if compact && id_bfs::applies(snapshot, edge_types) {
+        return id_bfs::search(snapshot, edge_types, direction, src, dst, max, dead).await;
+    }
     let mut fwd = Side::new(src);
     let mut bwd = Side::new(dst);
     let flipped = flip_direction(direction);
     let mut best: Option<(u32, NodeId)> = None;
     loop {
-        let reach = fwd.depth + bwd.depth;
+        // An open upper bound can walk a whole component: keep the search
+        // under the query's deadline and working-memory budget.
+        crate::exec::limits::check_deadline()?;
+        crate::exec::memory::check_transient(
+            (fwd.reached.len() + bwd.reached.len())
+                .saturating_mul(BIDIRECTIONAL_ENTRY_BYTES)
+                .saturating_add((fwd.frontier.len() + bwd.frontier.len()).saturating_mul(16)),
+        )?;
+        let reach = fwd.depth.saturating_add(bwd.depth);
         if let Some((total, _)) = best {
             if reach >= total {
                 break;
@@ -4709,6 +6044,7 @@ async fn bidirectional_search(
                 edge_types,
                 direction,
                 edge_read_mode,
+                compact,
                 &mut best,
                 dead,
             )
@@ -4721,6 +6057,7 @@ async fn bidirectional_search(
                 edge_types,
                 flipped,
                 edge_read_mode,
+                compact,
                 &mut best,
                 dead,
             )
@@ -4743,10 +6080,8 @@ async fn bidirectional_search(
     let mut cursor = meet;
     while cursor != src {
         let (parent, edge) = fwd
-            .parents
-            .get(&cursor)
-            .expect("forward parent chain")
-            .clone();
+            .step_to(cursor, edge_types)
+            .expect("forward parent chain");
         edges.push(edge);
         nodes.push(parent);
         cursor = parent;
@@ -4756,10 +6091,8 @@ async fn bidirectional_search(
     let mut cursor = meet;
     while cursor != dst {
         let (parent, edge) = bwd
-            .parents
-            .get(&cursor)
-            .expect("backward parent chain")
-            .clone();
+            .step_to(cursor, edge_types)
+            .expect("backward parent chain");
         edges.push(edge);
         nodes.push(parent);
         cursor = parent;
@@ -4800,8 +6133,24 @@ async fn execute_expand_shortest_grouped(
     let materialise_trail = path_binding.is_some();
     // One emitted path per hit: its trail and its relationship list.
     type PathHit = (Vec<RuntimeValue>, Vec<RuntimeValue>);
+    // A hit found by the BFS: the nodes it passes after the source and its
+    // relationships. The trail's node values are looked up only for the
+    // paths that are returned: looking up every node the search reaches
+    // (one storage read each, in sequence) made a search with two or more
+    // targets take seconds per level.
+    type PendingHit = (Vec<NodeId>, Vec<RuntimeValue>);
+    let mut node_cache: HashMap<NodeId, RuntimeValue> = HashMap::new();
     let mut out: Vec<Row> = Vec::new();
     let mut meter = crate::exec::memory::GrowthMeter::new();
+    // 3.7 (`shortest_topology`): a search whose paths or relationship lists
+    // are read as values walks the topology; only the relationships of the
+    // paths it returns are read whole.
+    let fill_rels = edge_read_mode == EdgeReadMode::Properties && shortest_topology::enabled();
+    let topology_mode = if fill_rels {
+        EdgeReadMode::Topology
+    } else {
+        edge_read_mode
+    };
     let mut i = 0usize;
     while i < rows.len() {
         crate::exec::limits::check_deadline()?;
@@ -4864,6 +6213,7 @@ async fn execute_expand_shortest_grouped(
 
         // Hits per target: (trail, rel_values) per emitted path.
         let mut hits: HashMap<NodeId, Vec<PathHit>> = HashMap::new();
+        let mut pending: HashMap<NodeId, Vec<PendingHit>> = HashMap::new();
         let initial_trail = if materialise_trail {
             match run[0].get(source) {
                 Some(RuntimeValue::Node(n)) => vec![RuntimeValue::Node(n.clone())],
@@ -4907,10 +6257,11 @@ async fn execute_expand_shortest_grouped(
                     starting,
                     target,
                     max,
-                    edge_read_mode,
+                    topology_mode,
                     materialise_trail,
                     src_value,
                     dst_value,
+                    fill_rels,
                 )
                 .await?
                 {
@@ -4924,141 +6275,473 @@ async fn execute_expand_shortest_grouped(
 
         struct PathState {
             tail: NodeId,
-            trail: Vec<RuntimeValue>,
+            /// The nodes after the source.
+            nodes: Vec<NodeId>,
             rels: Vec<EdgeIdentity>,
+            /// The relationship values, when the trail or the relationship
+            /// list is bound.
             rel_values: Vec<RuntimeValue>,
+            /// See [`Step::alt`].
+            alt: bool,
         }
         let bfs_prune = min <= 1;
-        let hop_keyed_prune = shortest == crate::plan::ShortestMode::First && min >= 2;
-        let mut visited: HashSet<NodeId> = if bfs_prune {
-            HashSet::from([starting])
-        } else {
-            HashSet::new()
-        };
-        let mut visited_at_hop: HashSet<(NodeId, u32)> = HashSet::new();
+        // 3.7: an exact search for a lower bound of 2 or more (see
+        // `lower_bound`): `keyed_cap` walks per (node, hop) state, `None`
+        // for every walk. `allShortestPaths` first finds each target's
+        // shortest length with the `First` search (`probing`), then
+        // enumerates every trail of that length.
+        let exact_lower = min >= 2 && max > 1 && lower_bound::enabled();
+        let all_lower = exact_lower && shortest == crate::plan::ShortestMode::All;
+        let mut probing = all_lower;
+        let mut keyed_cap: Option<u32> = exact_lower.then_some(lower_bound::FIRST_CAP);
+        let mut lengths: HashMap<NodeId, u32> = HashMap::new();
         let bind_rels = rel_alias.is_some();
-        let mut frontier: Vec<PathState> = vec![PathState {
-            tail: starting,
-            trail: initial_trail,
-            rels: Vec::new(),
-            rel_values: Vec::new(),
-        }];
-        for hop in 1..=max {
-            if remaining.is_empty() || frontier.is_empty() {
-                break;
-            }
-            crate::exec::limits::check_deadline()?;
-            crate::exec::limits::check_row_cap(out.len() + frontier.len())?;
-            if meter.active() {
-                let frontier_bytes = frontier
-                    .iter()
-                    .map(|state| crate::exec::memory::estimate_values_bytes(&state.trail))
-                    .fold(0usize, usize::saturating_add);
-                crate::exec::memory::check_transient(meter.bytes().saturating_add(frontier_bytes))?;
-            }
-            let mut guard_tick: u32 = 0;
-            let mut next_frontier: Vec<PathState> = Vec::new();
-            let mut level_seen: HashSet<NodeId> = HashSet::new();
-            let mut level_hit: HashSet<NodeId> = HashSet::new();
-            let mut step_neighbours: Vec<(PathState, Vec<EdgeView>)> =
-                Vec::with_capacity(frontier.len());
+        let keep_rel_values = bind_rels || materialise_trail;
+        // A path only runs through nodes that exist: an edge whose far end
+        // was deleted (a dangling edge left by older data or the embedded
+        // `tombstone_node` API) is not a step. As in the bidirectional
+        // search, the interior of the returned paths is proved (in one
+        // batch, read anyway when the trail is materialised); a dead
+        // interior node is excluded and the run's search repeated, so every
+        // answer is a shortest path over live nodes. Each repeat excludes at
+        // least one more node, and the common case runs once.
+        let mut dead: HashSet<NodeId> = HashSet::new();
+        let run_targets = remaining.clone();
+        // The read mode of this run's search: topology while the returned
+        // relationships are filled in afterwards, properties again if a
+        // fill misses.
+        let mut run_mode = topology_mode;
+        if fill_rels && !run_targets.is_empty() {
+            shortest_topology::note_search();
+        }
+        loop {
+            remaining.clone_from(&run_targets);
+            pending.clear();
+            let mode = if probing {
+                crate::plan::ShortestMode::First
+            } else {
+                shortest
+            };
+            let hop_keyed_prune = if exact_lower {
+                mode == crate::plan::ShortestMode::First && keyed_cap.is_some()
+            } else {
+                shortest == crate::plan::ShortestMode::First && min >= 2
+            };
+            let mut keyed = match keyed_cap {
+                Some(cap) if exact_lower && hop_keyed_prune => {
+                    Some(lower_bound::KeyedLevels::new(cap, starting))
+                }
+                _ => None,
+            };
+            let max_run = if all_lower && !probing {
+                remaining.retain(|target| lengths.contains_key(target));
+                lengths.values().copied().max().unwrap_or(0)
+            } else {
+                max
+            };
+            let mut restart = false;
+            let mut visited: HashSet<NodeId> = if bfs_prune {
+                HashSet::from([starting])
+            } else {
+                HashSet::new()
+            };
+            let mut visited_at_hop: HashSet<(NodeId, u32)> = HashSet::new();
+            let mut frontier: Vec<PathState> = vec![PathState {
+                tail: starting,
+                nodes: Vec::new(),
+                rels: Vec::new(),
+                rel_values: Vec::new(),
+                alt: false,
+            }];
+            // `All` for one pair: a node-level meet-in-the-middle search and
+            // an enumeration of the shortest-path graph, emitting the same
+            // paths in the same order without one state per partial path.
+            if shortest == crate::plan::ShortestMode::All
+                && bfs_prune
+                && remaining.len() == 1
+                && !remaining.contains(&starting)
+                && all_shortest::enabled()
             {
-                // Read the level's adjacency with several reads in flight;
-                // `buffered` keeps frontier order, so emission order is
-                // unchanged.
-                let tails: Vec<NodeId> = frontier.iter().map(|state| state.tail).collect();
-                let lists =
-                    read_level_neighbours(snapshot, edge_types, direction, &tails, edge_read_mode)
+                let target = *remaining.iter().next().expect("len checked");
+                let found = all_shortest::all_shortest_paths(
+                    snapshot,
+                    edge_types,
+                    direction,
+                    starting,
+                    target,
+                    max,
+                    run_mode,
+                    &dead,
+                    keep_rel_values,
+                    out.len(),
+                )
+                .await?;
+                if !found.is_empty() {
+                    pending.insert(target, found);
+                }
+                remaining.clear();
+                frontier.clear();
+            }
+            for hop in 1..=max_run {
+                if remaining.is_empty() || frontier.is_empty() {
+                    break;
+                }
+                crate::exec::limits::check_deadline()?;
+                crate::exec::limits::check_row_cap(out.len() + frontier.len())?;
+                if meter.active() {
+                    let frontier_bytes = frontier
+                        .iter()
+                        .map(|state| {
+                            crate::exec::memory::estimate_values_bytes(&state.rel_values)
+                                .saturating_add(state.nodes.len() * std::mem::size_of::<NodeId>())
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    crate::exec::memory::check_transient(
+                        meter.bytes().saturating_add(frontier_bytes),
+                    )?;
+                }
+                let mut guard_tick: u32 = 0;
+                let mut next_frontier: Vec<PathState> = Vec::new();
+                let mut level_seen: HashSet<NodeId> = HashSet::new();
+                let mut level_hit: HashSet<NodeId> = HashSet::new();
+                // The last level of a bounded search only has to find the
+                // remaining targets among the frontier's partners. With fewer
+                // targets than frontier nodes, read the targets' adjacency (the
+                // pattern reversed) and match it against the frontier: the same
+                // arrivals, taken in the order the frontier's own reads would
+                // have produced them (frontier position, then relationship type,
+                // then the frontier node's outgoing half before its incoming
+                // one, then stored order), so the same paths are returned. A
+                // target the forward step would skip is left out the same way:
+                // a visited one (the source itself, which stays among the
+                // targets of its own row when the lower bound is 1) and one
+                // proven dead. Any other remaining target was never reached,
+                // so no relationship of its own can already be on a path.
+                if bfs_prune && hop == max && hop > 1 && remaining.len() < frontier.len() {
+                    let flipped = flip_direction(direction);
+                    let mut targets: Vec<NodeId> = remaining
+                        .iter()
+                        .copied()
+                        .filter(|target| !visited.contains(target) && !dead.contains(target))
+                        .collect();
+                    targets.sort_unstable();
+                    let mut by_tail: HashMap<NodeId, Vec<usize>> = HashMap::new();
+                    for (index, state) in frontier.iter().enumerate() {
+                        by_tail.entry(state.tail).or_default().push(index);
+                    }
+                    type Arrival = ((usize, usize, bool, usize), NodeId, EdgeView);
+                    let mut arrivals: Vec<Arrival> = Vec::new();
+                    for (type_index, edge_type) in edge_types.iter().enumerate() {
+                        let lists = read_level_neighbours(
+                            snapshot,
+                            std::slice::from_ref(edge_type),
+                            flipped,
+                            &targets,
+                            run_mode,
+                        )
                         .await?;
-                step_neighbours.extend(frontier.drain(..).zip(lists));
-            }
-            for (state, neighbours) in step_neighbours {
-                for edge in neighbours {
-                    guard_tick = guard_tick.wrapping_add(1);
-                    if guard_tick.is_multiple_of(4096) {
-                        crate::exec::limits::check_deadline()?;
-                        crate::exec::limits::check_row_cap(out.len() + next_frontier.len())?;
-                    }
-                    let target_id = partner_id(&edge, direction, state.tail);
-                    // Trail semantics first, then the frontier dedups (same
-                    // ordering rationale as the per-seed loop).
-                    let edge_key = if max > 1 {
-                        Some((edge.edge_type.clone(), edge.src, edge.dst, edge.ordinal))
-                    } else {
-                        None
-                    };
-                    if let Some(k) = &edge_key {
-                        if state.rels.contains(k) {
-                            continue;
-                        }
-                    }
-                    if bfs_prune {
-                        if visited.contains(&target_id) {
-                            continue;
-                        }
-                        if shortest == crate::plan::ShortestMode::First
-                            && !level_seen.insert(target_id)
-                        {
-                            continue;
-                        }
-                    }
-                    if hop_keyed_prune && !visited_at_hop.insert((target_id, hop)) {
-                        continue;
-                    }
-                    let rel_value = RuntimeValue::Rel(Box::new(RelValue::from(edge)));
-                    let mut new_trail = state.trail.clone();
-                    if materialise_trail {
-                        new_trail.push(rel_value.clone());
-                        // The ACTUAL node reached at this hop (a pre-bound
-                        // endpoint value is only correct at the endpoint).
-                        match scan_node_for_id(snapshot, target_id).await? {
-                            Some(v) => {
-                                new_trail.push(RuntimeValue::Node(Box::new(NodeValue::from(v))))
+                        for (target, list) in targets.iter().copied().zip(lists) {
+                            for (position, edge) in list.into_iter().enumerate() {
+                                let tail = partner_id(&edge, flipped, target);
+                                let Some(indices) = by_tail.get(&tail) else {
+                                    continue;
+                                };
+                                let incoming_half = edge.src != tail;
+                                for &index in indices {
+                                    arrivals.push((
+                                        (index, type_index, incoming_half, position),
+                                        target,
+                                        edge.clone(),
+                                    ));
+                                }
                             }
-                            None => new_trail.push(RuntimeValue::Null),
                         }
                     }
-                    let mut new_rel_values = state.rel_values.clone();
-                    if bind_rels {
-                        new_rel_values.push(rel_value);
-                    }
-                    let mut new_rels = state.rels.clone();
-                    if let Some(k) = edge_key {
-                        new_rels.push(k);
-                    }
-                    if hop >= min.max(1) && remaining.contains(&target_id) {
-                        hits.entry(target_id)
+                    arrivals.sort_by_key(|(rank, _, _)| *rank);
+                    for ((index, ..), target, edge) in arrivals {
+                        if !remaining.contains(&target) {
+                            continue;
+                        }
+                        let state = &frontier[index];
+                        let mut new_nodes = state.nodes.clone();
+                        new_nodes.push(target);
+                        let mut new_rel_values = state.rel_values.clone();
+                        if keep_rel_values {
+                            new_rel_values.push(RuntimeValue::Rel(Box::new(RelValue::from(edge))));
+                        }
+                        pending
+                            .entry(target)
                             .or_default()
-                            .push((new_trail.clone(), new_rel_values.clone()));
-                        level_hit.insert(target_id);
+                            .push((new_nodes, new_rel_values));
                         if shortest == crate::plan::ShortestMode::First {
-                            // One path per (src, dst); later arrivals (even
-                            // same-level) are surplus.
-                            remaining.remove(&target_id);
+                            remaining.remove(&target);
+                        } else {
+                            level_hit.insert(target);
                         }
                     }
-                    next_frontier.push(PathState {
-                        tail: target_id,
-                        trail: new_trail,
-                        rels: new_rels,
-                        rel_values: new_rel_values,
-                    });
+                    for target in level_hit {
+                        remaining.remove(&target);
+                    }
+                    break;
+                }
+                let mut step_neighbours: Vec<(PathState, Vec<EdgeView>)> =
+                    Vec::with_capacity(frontier.len());
+                {
+                    // Read the level's adjacency with several reads in flight;
+                    // `buffered` keeps frontier order, so emission order is
+                    // unchanged.
+                    let tails: Vec<NodeId> = frontier.iter().map(|state| state.tail).collect();
+                    let lists =
+                        read_level_neighbours(snapshot, edge_types, direction, &tails, run_mode)
+                            .await?;
+                    step_neighbours.extend(frontier.drain(..).zip(lists));
+                }
+                for (state, neighbours) in step_neighbours {
+                    for edge in neighbours {
+                        guard_tick = guard_tick.wrapping_add(1);
+                        if guard_tick.is_multiple_of(4096) {
+                            crate::exec::limits::check_deadline()?;
+                            crate::exec::limits::check_row_cap(out.len() + next_frontier.len())?;
+                        }
+                        let target_id = partner_id(&edge, direction, state.tail);
+                        if dead.contains(&target_id) {
+                            continue;
+                        }
+                        // Trail semantics first, then the frontier dedups (same
+                        // ordering rationale as the per-seed loop).
+                        let edge_key = if max > 1 {
+                            Some((edge.edge_type.clone(), edge.src, edge.dst, edge.ordinal))
+                        } else {
+                            None
+                        };
+                        if let Some(k) = &edge_key {
+                            if state.rels.contains(k) {
+                                if let Some(keyed) = keyed.as_mut() {
+                                    keyed.blocked(state.alt, state.tail, target_id, k);
+                                }
+                                continue;
+                            }
+                        }
+                        if bfs_prune {
+                            if visited.contains(&target_id) {
+                                continue;
+                            }
+                            if shortest == crate::plan::ShortestMode::First
+                                && !level_seen.insert(target_id)
+                            {
+                                continue;
+                            }
+                        }
+                        if hop_keyed_prune {
+                            let kept = match (keyed.as_mut(), &edge_key) {
+                                (Some(keyed), Some(k)) => keyed.arrive(target_id, k),
+                                _ => visited_at_hop.insert((target_id, hop)),
+                            };
+                            if !kept {
+                                continue;
+                            }
+                        }
+                        let mut new_nodes = state.nodes.clone();
+                        new_nodes.push(target_id);
+                        let mut new_rel_values = state.rel_values.clone();
+                        if keep_rel_values {
+                            new_rel_values.push(RuntimeValue::Rel(Box::new(RelValue::from(edge))));
+                        }
+                        let mut new_rels = state.rels.clone();
+                        if let Some(k) = edge_key {
+                            new_rels.push(k);
+                        }
+                        if hop >= min.max(1) && remaining.contains(&target_id) {
+                            pending
+                                .entry(target_id)
+                                .or_default()
+                                .push((new_nodes.clone(), new_rel_values.clone()));
+                            level_hit.insert(target_id);
+                            if mode == crate::plan::ShortestMode::First {
+                                // One path per (src, dst); later arrivals (even
+                                // same-level) are surplus.
+                                remaining.remove(&target_id);
+                            }
+                        }
+                        next_frontier.push(PathState {
+                            tail: target_id,
+                            nodes: new_nodes,
+                            rels: new_rels,
+                            rel_values: new_rel_values,
+                            alt: state.alt,
+                        });
+                    }
+                }
+                if mode == crate::plan::ShortestMode::All {
+                    // Seal this level's finds: every arrival at the target's
+                    // first-reached level was emitted; longer paths are not
+                    // shortest.
+                    for t in level_hit {
+                        remaining.remove(&t);
+                    }
+                }
+                if bfs_prune {
+                    for state in &next_frontier {
+                        visited.insert(state.tail);
+                    }
+                }
+                if let Some(levels) = keyed.as_mut() {
+                    // A dropped walk may have reached a state the kept one
+                    // could not: search again keeping more walks per state,
+                    // then every walk (below).
+                    let exact = levels.seal();
+                    if levels.unreachable(remaining.iter()) {
+                        // Every node this search can reach was reached, and
+                        // none of the targets left: they have no path.
+                        break;
+                    }
+                    levels.next_level();
+                    if !exact && !remaining.is_empty() {
+                        restart = true;
+                        break;
+                    }
+                    for state in next_frontier.iter_mut() {
+                        state.alt |= levels.flags(state.tail);
+                    }
+                }
+                frontier = next_frontier;
+            }
+            if restart {
+                keyed_cap =
+                    lower_bound::escalate(keyed_cap.unwrap_or(lower_bound::FIRST_CAP), starting)
+                        .map(|levels| levels.cap());
+                continue;
+            }
+
+            // The nodes of every returned path of the run are read in one batch
+            // through the shared node tier, as the bidirectional search reads
+            // its path: one point read per node, in sequence, cost a source
+            // with a few dozen targets most of a second. Without a trail only
+            // the interior's existence is read.
+            let mut seen: HashSet<NodeId> = HashSet::new();
+            let interior: Vec<NodeId> = pending
+                .values()
+                .flat_map(|found| {
+                    found.iter().flat_map(|(nodes, _)| {
+                        nodes[..nodes.len().saturating_sub(1)].iter().copied()
+                    })
+                })
+                .filter(|id| seen.insert(*id))
+                .collect();
+            let mut newly_dead: Vec<NodeId> = Vec::new();
+            if materialise_trail {
+                let wanted: Vec<NodeId> = pending
+                    .values()
+                    .flat_map(|found| found.iter().flat_map(|(nodes, _)| nodes.last().copied()))
+                    .chain(interior.iter().copied())
+                    .filter(|id| !node_cache.contains_key(id))
+                    .collect::<std::collections::BTreeSet<NodeId>>()
+                    .into_iter()
+                    .collect();
+                let views = snapshot.batch_lookup_nodes("", &wanted).await?;
+                for (id, view) in wanted.into_iter().zip(views) {
+                    let value = match view {
+                        Some(view) => RuntimeValue::Node(Arc::new(NodeValue::from(view))),
+                        None => RuntimeValue::Null,
+                    };
+                    node_cache.insert(id, value);
+                }
+                newly_dead.extend(
+                    interior
+                        .iter()
+                        .copied()
+                        .filter(|id| matches!(node_cache.get(id), Some(RuntimeValue::Null))),
+                );
+            } else if !interior.is_empty() {
+                match prepare_expand_targets(snapshot, &[], &interior, true, false, false, None)
+                    .await?
+                {
+                    ExpandTargets::Membership(live) => newly_dead.extend(
+                        interior
+                            .iter()
+                            .copied()
+                            .filter(|id| !live.get(id).copied().unwrap_or(false)),
+                    ),
+                    _ => {
+                        return Err(ExecError::Runtime(
+                            "shortest path existence proof returned materialised views".into(),
+                        ))
+                    }
                 }
             }
-            if shortest == crate::plan::ShortestMode::All {
-                // Seal this level's finds: every arrival at the target's
-                // first-reached level was emitted; longer paths are not
-                // shortest.
-                for t in level_hit {
-                    remaining.remove(&t);
-                }
+            if !newly_dead.is_empty() {
+                dead.extend(newly_dead);
+                // Lengths found through a dead node no longer hold.
+                probing = all_lower;
+                keyed_cap = exact_lower.then_some(lower_bound::FIRST_CAP);
+                continue;
             }
-            if bfs_prune {
-                for state in &next_frontier {
-                    visited.insert(state.tail);
+            if probing {
+                // `allShortestPaths`: every target's shortest length is
+                // known; enumerate the trails of exactly that length.
+                lengths = pending
+                    .iter()
+                    .filter_map(|(target, found)| {
+                        found
+                            .first()
+                            .map(|(nodes, _)| (*target, nodes.len() as u32))
+                    })
+                    .collect();
+                pending.clear();
+                probing = false;
+                if lengths.is_empty() {
+                    break;
                 }
+                continue;
             }
-            frontier = next_frontier;
+            if run_mode != edge_read_mode
+                && keep_rel_values
+                && !shortest_topology::fill_relationships(
+                    snapshot,
+                    shortest_topology::pending_rel_lists(&mut pending),
+                )
+                .await?
+            {
+                // The topology listed a relationship the exact lookup did
+                // not find: search again reading properties.
+                shortest_topology::note_fallback();
+                run_mode = edge_read_mode;
+                pending.clear();
+                probing = all_lower;
+                keyed_cap = exact_lower.then_some(lower_bound::FIRST_CAP);
+                continue;
+            }
+            break;
+        }
+
+        // Build the returned paths: the ACTUAL node reached at each hop (a
+        // pre-bound endpoint value is only correct at the endpoint).
+        for (target, found) in pending {
+            let list = hits.entry(target).or_default();
+            for (nodes, rel_values) in found {
+                let mut trail = Vec::new();
+                if materialise_trail {
+                    trail.reserve(1 + 2 * nodes.len());
+                    trail.extend(initial_trail.iter().cloned());
+                    for (node, rel) in nodes.iter().zip(&rel_values) {
+                        trail.push(rel.clone());
+                        let value = match node_cache.get(node) {
+                            Some(v) => v.clone(),
+                            None => {
+                                let v = match scan_node_for_id(snapshot, *node).await? {
+                                    Some(v) => RuntimeValue::Node(Arc::new(NodeValue::from(v))),
+                                    None => RuntimeValue::Null,
+                                };
+                                node_cache.insert(*node, v.clone());
+                                v
+                            }
+                        };
+                        trail.push(value);
+                    }
+                }
+                let rels = if bind_rels { rel_values } else { Vec::new() };
+                list.push((trail, rels));
+            }
         }
 
         // Emit per seed row in input order.
@@ -5094,6 +6777,7 @@ async fn execute_expand_shortest_grouped(
     Ok(out)
 }
 
+#[derive(Clone)]
 struct Step {
     tail: NodeId,
     row: Row,
@@ -5115,6 +6799,9 @@ struct Step {
     /// relationships, never to one hop. Populated only when the pattern
     /// declares an alias.
     rel_values: Vec<RuntimeValue>,
+    /// A state on this walk's way had arrivals the `(node, hop)`-keyed
+    /// frontier dropped (see [`lower_bound`]).
+    alt: bool,
 }
 
 /// Flat (no-index) top-k vector search over `label`'s `property` embeddings
@@ -5379,7 +7066,7 @@ async fn flat_call_procedure(
                     let mut nodes = Vec::with_capacity(path.len());
                     for id in path {
                         nodes.push(match scan_node_for_id(snapshot, id).await? {
-                            Some(view) => RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            Some(view) => RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                             None => node_runtime(id),
                         });
                     }
@@ -5599,10 +7286,11 @@ async fn db_schema_procedure(
                         .collect();
                     properties.insert("indexes".to_string(), RuntimeValue::List(indexes));
                     properties.insert("constraints".to_string(), RuntimeValue::List(constraints));
-                    RuntimeValue::Node(Box::new(NodeValue {
+                    RuntimeValue::Node(Arc::new(NodeValue {
+                        heap: Default::default(),
                         id: virtual_schema_node_id(&label),
-                        labels: BTreeSet::from([label]),
-                        properties,
+                        labels: BTreeSet::from([label]).into(),
+                        properties: properties.into(),
                     }))
                 })
                 .collect();
@@ -5811,7 +7499,7 @@ async fn bm25_search(
     for ((_, score), node) in ranked.iter().zip(nodes) {
         if let Some(node) = node {
             raw.push(vec![
-                RuntimeValue::Node(Box::new(node)),
+                RuntimeValue::Node(Arc::new(node)),
                 RuntimeValue::Float(*score),
             ]);
         }
@@ -5999,7 +7687,7 @@ async fn residual_filter_survivors(
             return Ok(None);
         };
         let mut row = Row::new();
-        row.set("node".to_string(), RuntimeValue::Node(Box::new(node)));
+        row.set("node".to_string(), RuntimeValue::Node(Arc::new(node)));
         if evaluate(filter, &row, params)?.as_bool() == Some(true) {
             survivors.push((id, score));
         }
@@ -6142,9 +7830,10 @@ async fn hydrate_ranked(
                     Some(exists) => {
                         for (id, exists) in chunk.iter().zip(exists) {
                             out.push(exists.then(|| NodeValue {
+                                heap: Default::default(),
                                 id: *id,
-                                labels: BTreeSet::from([label.to_string()]),
-                                properties: std::collections::BTreeMap::new(),
+                                labels: BTreeSet::from([label.to_string()]).into(),
+                                properties: Default::default(),
                             }));
                         }
                     }
@@ -6247,10 +7936,8 @@ const COLUMN_SLOT_BYTES: usize = 48;
 
 /// A node with only `keys` of its properties (no property for an empty
 /// list).
-fn keys_projected_node(mut view: namidb_storage::NodeView, keys: &[String]) -> NodeValue {
-    view.properties
-        .retain(|name, _| keys.iter().any(|key| key == name));
-    NodeValue::from(view)
+fn keys_projected_node(view: namidb_storage::NodeView, keys: &[String]) -> NodeValue {
+    NodeValue::from_owned_filtered(view, |name| keys.iter().any(|key| key == name))
 }
 
 /// Retained bytes of a projected node: its slot, labels and properties.
@@ -6309,11 +7996,12 @@ async fn bind_vector_nodes(
     let mut out = Vec::with_capacity(rows.len());
     for (position, mut row) in rows.into_iter().enumerate() {
         match hydrated.remove(&position) {
-            Some(Some(node)) => row.set("node".to_string(), RuntimeValue::Node(Box::new(node))),
+            Some(Some(node)) => row.set("node".to_string(), RuntimeValue::Node(Arc::new(node))),
             Some(None) => return Ok(None),
             None => {
                 if let Some(RuntimeValue::Node(node)) = row.bindings.get_mut("node") {
-                    node.properties
+                    Arc::make_mut(node)
+                        .properties_mut()
                         .retain(|name, _| keys.iter().any(|key| key == name));
                 }
             }
@@ -6704,7 +8392,7 @@ async fn bm25_ranked_flat_scan(
                 let mut row = Row::new();
                 row.set(
                     "node".to_string(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 );
                 if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                     return Ok(());
@@ -7041,7 +8729,7 @@ async fn bm25_ranked_filtered(
                         let mut row = Row::new();
                         row.set(
                             "node".to_string(),
-                            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                         );
                         if evaluate(filter, &row, params)?.as_bool() == Some(true) {
                             survivors.push((*id, *score));
@@ -7309,7 +8997,7 @@ async fn bm25_score_admitted(
             let mut row = Row::new();
             row.set(
                 "node".to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                 continue;
@@ -7558,7 +9246,7 @@ mod bm25_document_streaming_tests {
     fn document(body: &str, title: &str) -> namidb_storage::NodeView {
         namidb_storage::NodeView {
             id: NodeId::new(),
-            labels: BTreeSet::from(["Note".to_string()]),
+            labels: BTreeSet::from(["Note".to_string()]).into(),
             properties: BTreeMap::from([
                 (
                     "body".to_string(),
@@ -7568,7 +9256,8 @@ mod bm25_document_streaming_tests {
                     "title".to_string(),
                     namidb_core::Value::Str(title.to_string()),
                 ),
-            ]),
+            ])
+            .into(),
             lsn: 1,
             schema_version: 1,
         }
@@ -9086,7 +10775,7 @@ async fn hybrid_search_procedure(
             let Some(mut node) = node else { continue };
             if let Some(pf) = pf.as_ref() {
                 let mut row = Row::new();
-                row.set("node".to_string(), RuntimeValue::Node(Box::new(node)));
+                row.set("node".to_string(), RuntimeValue::Node(Arc::new(node)));
                 row.set("score".to_string(), RuntimeValue::Float(*score));
                 if evaluate(pf, &row, params)?.as_bool() != Some(true) {
                     continue;
@@ -9094,13 +10783,14 @@ async fn hybrid_search_procedure(
                 let Some(RuntimeValue::Node(checked)) = row.bindings.remove("node") else {
                     unreachable!("the filter row binds its node");
                 };
-                node = *checked;
+                node = Arc::unwrap_or_clone(checked);
             }
             if let Some(keys) = kept_keys.as_ref() {
-                node.properties.retain(|name, _| keys.contains(name));
+                node.properties_mut()
+                    .retain(|name, _| keys.iter().any(|key| key == name));
             }
             raw.push(vec![
-                RuntimeValue::Node(Box::new(node)),
+                RuntimeValue::Node(Arc::new(node)),
                 RuntimeValue::Float(*score),
             ]);
         }
@@ -9125,10 +10815,11 @@ async fn hybrid_search_procedure(
 /// A `node_id` YIELD value: a node carrying just its id (labels/properties
 /// empty — the procedure output is about identity + score/component).
 fn node_runtime(id: NodeId) -> RuntimeValue {
-    RuntimeValue::Node(Box::new(NodeValue {
+    RuntimeValue::Node(Arc::new(NodeValue {
+        heap: Default::default(),
         id,
-        labels: BTreeSet::new(),
-        properties: std::collections::BTreeMap::new(),
+        labels: BTreeSet::new().into(),
+        properties: Default::default(),
     }))
 }
 
@@ -10002,7 +11693,7 @@ async fn vector_search_rows_routed(
         // even reading/scoring the embedding: a row excluded by metadata must
         // not make the KNN fail because its embedding is malformed.
         let mut row = Row::new();
-        row.set(alias.to_string(), RuntimeValue::Node(Box::new(node)));
+        row.set(alias.to_string(), RuntimeValue::Node(Arc::new(node)));
         if let Some(filter) = source_filter {
             if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                 return Ok(());
@@ -10083,7 +11774,7 @@ async fn vector_search_rows_routed(
                     }
                     for mut view in batch.drain(..) {
                         if let Some(requested) = &projection {
-                            view.properties
+                            Arc::make_mut(&mut view.properties)
                                 .retain(|name, _| requested.iter().any(|r| r == name));
                         }
                         consider(view)?;
@@ -10124,7 +11815,7 @@ async fn vector_search_rows_routed(
             if let Some(view) = view {
                 row.set(
                     alias.to_string(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 );
             }
         }
@@ -11040,14 +12731,15 @@ async fn seek_filter_membership(
             properties: properties
                 .iter()
                 .filter_map(|p| view.properties.get(p).map(|v| (p.clone(), v.clone())))
-                .collect(),
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into(),
             lsn: view.lsn,
             schema_version: view.schema_version,
         };
         let mut row = Row::new();
         row.set(
             alias.to_string(),
-            RuntimeValue::Node(Box::new(NodeValue::from(projected))),
+            RuntimeValue::Node(Arc::new(NodeValue::from(projected))),
         );
         match evaluate(filter, &row, params) {
             Ok(value) => value.as_bool() == Some(true),
@@ -11758,7 +13450,7 @@ async fn patch_membership_ids(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)?.as_bool() == Some(true) {
                 admitted.push(id);
@@ -12753,7 +14445,7 @@ async fn compute_filter_membership(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)
                 .map_err(|e| Visit::Failed(e.into()))?
@@ -12915,7 +14607,7 @@ async fn filtered_flat_eligible(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)?.as_bool() == Some(true) {
                 if admitted.len() == FILTERED_FLAT_ELIGIBLE_CAP {
@@ -12950,7 +14642,7 @@ async fn filtered_flat_eligible(
             let mut row = Row::new();
             row.set(
                 alias.to_string(),
-                RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                RuntimeValue::Node(Arc::new(NodeValue::from(view))),
             );
             if evaluate(filter, &row, params)
                 .map_err(|e| Visit::Failed(e.into()))?
@@ -13281,7 +14973,7 @@ async fn try_index_search(
                 let mut row = Row::new();
                 row.set(
                     alias.to_string(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 );
                 if evaluate(filter, &row, params)?.as_bool() != Some(true) {
                     continue;
@@ -13842,7 +15534,7 @@ async fn try_index_search(
                         },
                     };
                     let mut row = Row::new();
-                    row.set(alias.to_string(), RuntimeValue::Node(Box::new(node_value)));
+                    row.set(alias.to_string(), RuntimeValue::Node(Arc::new(node_value)));
                     row.set(score_alias.to_string(), RuntimeValue::Float(score));
                     // Fresh-delta rows already passed the source predicate
                     // before scoring. Persisted hits still need the
@@ -14033,6 +15725,18 @@ async fn read_level_neighbours(
     let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); nodes.len()];
     let concurrency = crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY);
     for edge_type in edge_types {
+        if batched_neighbours(snapshot, edge_type, nodes.len(), mode) {
+            let mut offset = 0;
+            for chunk in nodes.chunks(EDGE_BATCH_KEYS) {
+                crate::exec::limits::check_deadline()?;
+                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                for (index, edges) in read.into_iter().enumerate() {
+                    lists[offset + index].extend(edges);
+                }
+                offset += chunk.len();
+            }
+            continue;
+        }
         let mut reads = stream::iter(nodes.iter().copied().enumerate())
             .map(|(index, node)| async move {
                 neighbours_of(snapshot, edge_type, direction, node, mode)
@@ -14047,6 +15751,245 @@ async fn read_level_neighbours(
         }
     }
     Ok(lists)
+}
+
+/// Keys one batched adjacency read ([`neighbours_of_many`]) asks for at once.
+const EDGE_BATCH_KEYS: usize = 256;
+
+/// Whether `count` nodes' adjacency along `edge_type` in `mode` is read with
+/// one batched storage call ([`neighbours_of_many`]) instead of one read per
+/// node. Identity reads of types with parallel rows stay per node;
+/// `NAMIDB_EDGE_BATCH=0` turns it off.
+fn batched_neighbours(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    count: usize,
+    mode: EdgeReadMode,
+) -> bool {
+    count > 1
+        && namidb_storage::edge_batch_enabled()
+        && match mode {
+            EdgeReadMode::Topology => true,
+            EdgeReadMode::SparseIdentity => !snapshot.edge_type_has_parallel_rows(edge_type),
+            EdgeReadMode::Properties => true,
+        }
+}
+
+/// [`neighbours_of`] of every node in `nodes` (same order, same results),
+/// read with one batched storage call per direction: a resident CSR answers
+/// every node, otherwise each edge SST page is read once for the batch. Only
+/// for the modes [`batched_neighbours`] admits.
+async fn neighbours_of_many(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+) -> Result<Vec<Vec<EdgeView>>, ExecError> {
+    let read = |dir: EdgeDirection| async move {
+        let lists: Vec<Vec<EdgeView>> = if mode == EdgeReadMode::SparseIdentity {
+            snapshot
+                .batch_sorted_partners_via_sst(edge_type, nodes, dir)
+                .await?
+                .into_iter()
+                .zip(nodes)
+                .map(|(partners, node)| {
+                    partners
+                        .into_iter()
+                        .map(|partner| {
+                            let (src, dst) = match dir {
+                                EdgeDirection::Forward => (*node, partner),
+                                EdgeDirection::Inverse => (partner, *node),
+                            };
+                            EdgeView {
+                                edge_type: edge_type.to_string(),
+                                src,
+                                dst,
+                                properties: Default::default(),
+                                lsn: 0,
+                                ordinal: 0,
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        } else if mode == EdgeReadMode::Properties {
+            snapshot
+                .batch_edge_lookup_via_sst(edge_type, nodes, dir)
+                .await?
+                .into_iter()
+                .map(|view| view.edges)
+                .collect()
+        } else {
+            snapshot
+                .batch_edge_lookup_topology(edge_type, nodes, dir)
+                .await?
+                .into_iter()
+                .map(|view| view.edges)
+                .collect()
+        };
+        Ok::<_, ExecError>(lists)
+    };
+    match direction {
+        RelationshipDirection::Right => read(EdgeDirection::Forward).await,
+        RelationshipDirection::Left => read(EdgeDirection::Inverse).await,
+        // Self-loops are dropped from the in half, as in `both_halves`.
+        RelationshipDirection::Both => {
+            let (outgoing, incoming) = if crate::exec::traversal_work::enabled(
+                crate::exec::traversal_work::Switch::TraversalBatch,
+            ) {
+                futures::try_join!(read(EdgeDirection::Forward), read(EdgeDirection::Inverse))?
+            } else {
+                let outgoing = read(EdgeDirection::Forward).await?;
+                (outgoing, read(EdgeDirection::Inverse).await?)
+            };
+            Ok(outgoing
+                .into_iter()
+                .zip(incoming)
+                .map(|(mut out, incoming)| {
+                    out.extend(incoming.into_iter().filter(|edge| edge.src != edge.dst));
+                    out
+                })
+                .collect())
+        }
+    }
+}
+
+/// The partner of `edge` seen from `node`: the other end, or `node` itself
+/// for a self-loop.
+#[cfg_attr(not(test), allow(dead_code))]
+fn partner_from(node: NodeId, edge: &EdgeView) -> NodeId {
+    if edge.src == node {
+        edge.dst
+    } else {
+        edge.src
+    }
+}
+
+/// 3.7: [`read_level_neighbours`] as partner ids: node `i`'s ids are the
+/// partner ([`partner_from`]) of each relationship that call returns for
+/// `nodes[i]`, in the same order and with the same multiplicity. A topology
+/// read answered by a resident CSR builds no [`EdgeView`] (see
+/// [`Snapshot::batch_neighbour_ids`]). For callers that only follow the
+/// partners (no relationship value, no relationship property).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn read_level_neighbour_ids(
+    snapshot: &Snapshot<'_>,
+    edge_types: &[String],
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+) -> Result<NeighbourIds, ExecError> {
+    use futures::stream::{self, StreamExt};
+    let concurrency = crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY);
+    let mut per_type: Vec<NeighbourIds> = Vec::with_capacity(edge_types.len());
+    for edge_type in edge_types {
+        let mut ids = NeighbourIds::with_keys(nodes.len());
+        if batched_neighbours(snapshot, edge_type, nodes.len(), mode) {
+            for chunk in nodes.chunks(EDGE_BATCH_KEYS) {
+                crate::exec::limits::check_deadline()?;
+                let read =
+                    neighbour_ids_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                ids.extend_keys(&read);
+            }
+        } else {
+            let mut reads = stream::iter(nodes.iter().copied())
+                .map(|node| async move {
+                    neighbours_of(snapshot, edge_type, direction, node, mode)
+                        .await
+                        .map(|edges| (node, edges))
+                })
+                .buffered(concurrency);
+            while let Some(read) = reads.next().await {
+                crate::exec::limits::check_deadline()?;
+                let (node, edges) = read?;
+                ids.ids
+                    .extend(edges.iter().map(|edge| partner_from(node, edge)));
+                ids.close_key();
+            }
+        }
+        per_type.push(ids);
+    }
+    if per_type.len() == 1 {
+        return Ok(per_type.pop().expect("one type"));
+    }
+    // Type order within each node, as `read_level_neighbours`.
+    let mut out = NeighbourIds::with_keys(nodes.len());
+    for i in 0..nodes.len() {
+        for ids in &per_type {
+            out.ids.extend_from_slice(ids.of(i));
+        }
+        out.close_key();
+    }
+    Ok(out)
+}
+
+/// 3.7: [`neighbours_of_many`] as partner ids ([`partner_from`] of each
+/// relationship, same order and multiplicity), for the modes
+/// [`batched_neighbours`] admits.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn neighbour_ids_of_many(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+) -> Result<NeighbourIds, ExecError> {
+    let read = |dir: EdgeDirection| async move {
+        let ids = match mode {
+            EdgeReadMode::SparseIdentity => {
+                let mut ids = NeighbourIds::with_keys(nodes.len());
+                for partners in snapshot
+                    .batch_sorted_partners_via_sst(edge_type, nodes, dir)
+                    .await?
+                {
+                    ids.ids.extend(partners);
+                    ids.close_key();
+                }
+                ids
+            }
+            EdgeReadMode::Properties => {
+                let mut ids = NeighbourIds::with_keys(nodes.len());
+                for (view, node) in snapshot
+                    .batch_edge_lookup_via_sst(edge_type, nodes, dir)
+                    .await?
+                    .into_iter()
+                    .zip(nodes)
+                {
+                    ids.ids
+                        .extend(view.edges.iter().map(|edge| partner_from(*node, edge)));
+                    ids.close_key();
+                }
+                ids
+            }
+            EdgeReadMode::Topology => snapshot.batch_neighbour_ids(edge_type, nodes, dir).await?,
+        };
+        Ok::<_, ExecError>(ids)
+    };
+    match direction {
+        RelationshipDirection::Right => read(EdgeDirection::Forward).await,
+        RelationshipDirection::Left => read(EdgeDirection::Inverse).await,
+        // Self-loops are dropped from the in half, as in `neighbours_of_many`.
+        RelationshipDirection::Both => {
+            let (outgoing, incoming) = if crate::exec::traversal_work::enabled(
+                crate::exec::traversal_work::Switch::TraversalBatch,
+            ) {
+                futures::try_join!(read(EdgeDirection::Forward), read(EdgeDirection::Inverse))?
+            } else {
+                let outgoing = read(EdgeDirection::Forward).await?;
+                (outgoing, read(EdgeDirection::Inverse).await?)
+            };
+            let mut out = NeighbourIds::with_keys(nodes.len());
+            out.ids.reserve(outgoing.ids.len() + incoming.ids.len());
+            for (i, node) in nodes.iter().enumerate() {
+                out.ids.extend_from_slice(outgoing.of(i));
+                out.ids
+                    .extend(incoming.of(i).iter().filter(|partner| *partner != node));
+                out.close_key();
+            }
+            Ok(out)
+        }
+    }
 }
 
 async fn neighbours_of_any(
@@ -14151,6 +16094,7 @@ async fn prefetch_seed_neighbours(
     max_memo_edges: usize,
     meter: &mut crate::exec::memory::GrowthMeter,
     hubs: bool,
+    hub_degree_bound: Option<u64>,
 ) -> Result<bool, ExecError> {
     use futures::stream::{self, StreamExt};
     // With hubs in the edge type, fewer lists are in flight at once and the
@@ -14177,6 +16121,77 @@ async fn prefetch_seed_neighbours(
         .collect();
     if seeds.len() < 2 {
         return Ok(true);
+    }
+    if !hubs
+        && edge_types
+            .iter()
+            .all(|edge_type| batched_neighbours(snapshot, edge_type, seeds.len(), mode))
+    {
+        // One batched read per edge type and chunk of seeds; the lists are
+        // taken in seed order under the same budgets as the per-seed reads.
+        for chunk in seeds.chunks(EDGE_BATCH_KEYS) {
+            crate::exec::limits::check_deadline()?;
+            let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
+            for edge_type in edge_types {
+                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                for (list, edges) in lists.iter_mut().zip(read) {
+                    list.extend(edges);
+                }
+            }
+            for (id, edges) in chunk.iter().copied().zip(lists) {
+                if memo_edges.saturating_add(edges.len()) > max_memo_edges {
+                    return Ok(false);
+                }
+                if meter.active() {
+                    meter.add(estimate_edges_bytes(&edges))?;
+                }
+                *memo_edges += edges.len();
+                memo.insert(id, Arc::new(edges));
+            }
+        }
+        return Ok(true);
+    }
+    // 3.7: with hubs in the edge type the seeds were read one at a time
+    // (four in flight), each paying its own index, offset and property-page
+    // reads. When the persisted degree bound lets a batch's worst case fit
+    // the window's edge budget, read them in batches of that many seeds
+    // instead: at most one batch of lists is held at once, and the memo and
+    // window budgets apply exactly as below. `NAMIDB_HUB_BATCH=0` turns it
+    // off.
+    if let Some(batch) = hub_batch_keys(hub_degree_bound) {
+        if hubs
+            && edge_types
+                .iter()
+                .all(|edge_type| batched_neighbours(snapshot, edge_type, seeds.len(), mode))
+        {
+            HUB_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for chunk in seeds.chunks(batch) {
+                crate::exec::limits::check_deadline()?;
+                let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
+                for edge_type in edge_types {
+                    let read =
+                        neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                    for (list, edges) in lists.iter_mut().zip(read) {
+                        list.extend(edges);
+                    }
+                }
+                for (id, edges) in chunk.iter().copied().zip(lists) {
+                    if memo_edges.saturating_add(edges.len()) > max_memo_edges {
+                        return Ok(false);
+                    }
+                    if meter.active() {
+                        meter.add(estimate_edges_bytes(&edges))?;
+                    }
+                    *memo_edges += edges.len();
+                    window_edges = window_edges.saturating_add(edges.len());
+                    memo.insert(id, Arc::new(edges));
+                }
+                if window_edges >= window_budget {
+                    break;
+                }
+            }
+            return Ok(true);
+        }
     }
     let mut reads = stream::iter(seeds)
         .map(|id| async move {
@@ -14207,6 +16222,52 @@ async fn prefetch_seed_neighbours(
 /// Partner lists in flight at once when the edge type holds hubs.
 const HUB_PREFETCH_CONCURRENCY: usize = 4;
 
+/// Fewest seeds per batch worth batching a hub window for; below it the
+/// seeds are read one at a time, [`HUB_PREFETCH_CONCURRENCY`] in flight.
+const HUB_BATCH_MIN_KEYS: usize = 8;
+
+/// Hub windows read in batches ([`hub_batch_keys`]), process-wide.
+static HUB_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Hub windows [`prefetch_seed_neighbours`] read in batches so far.
+pub fn hub_batch_windows() -> u64 {
+    HUB_BATCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    static HUB_BATCH_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Turn the hub batches on or off on the CURRENT thread (`None` restores
+/// the process setting). For differential tests on a current-thread runtime.
+pub fn set_hub_batch_for_tests(on: Option<bool>) {
+    HUB_BATCH_TEST_OVERRIDE.with(|cell| cell.set(on));
+}
+
+fn hub_batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HUB_BATCH_TEST_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| {
+            *ON.get_or_init(|| {
+                !std::env::var("NAMIDB_HUB_BATCH")
+                    .map(|raw| matches!(raw.trim(), "0" | "false" | "off" | "no"))
+                    .unwrap_or(false)
+            })
+        })
+}
+
+/// Seeds per batch of a hub window whose partner lists are bounded by
+/// `degree_bound` each: as many as fit [`HUB_PREFETCH_WINDOW_EDGES`] in the
+/// worst case, at most [`EDGE_BATCH_KEYS`]. `None` when fewer than
+/// [`HUB_BATCH_MIN_KEYS`] fit, the bound is unknown, or the batches are off.
+fn hub_batch_keys(degree_bound: Option<u64>) -> Option<usize> {
+    let bound = usize::try_from(degree_bound?.max(1)).unwrap_or(usize::MAX);
+    let keys = (HUB_PREFETCH_WINDOW_EDGES / bound).min(EDGE_BATCH_KEYS);
+    (keys >= HUB_BATCH_MIN_KEYS && hub_batch_enabled()).then_some(keys)
+}
+
 /// Edges one window reads ahead when the edge type holds hubs.
 const HUB_PREFETCH_WINDOW_EDGES: usize = 262_144;
 
@@ -14227,9 +16288,12 @@ const SUBWINDOW_VIEW_TARGETS: usize = SEED_WINDOW_TARGETS_MAX;
 /// The endpoint batches of one seed window: consecutive groups of seeds
 /// (sub-windows) whose endpoints were resolved with one call each.
 pub(crate) struct WindowTargets {
-    subs: Vec<(std::collections::HashSet<NodeId>, ExpandTargets)>,
+    subs: Vec<(crate::exec::id_hash::IdSet, ExpandTargets)>,
     /// Seed id -> the sub-window that resolved its endpoints.
-    seed_sub: HashMap<NodeId, usize>,
+    seed_sub: crate::exec::id_hash::IdMap<usize>,
+    /// 3.7: seed id -> the partner list whose endpoints its sub-window
+    /// resolved (held, so the identity below cannot be reused).
+    seed_lists: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
 }
 
 impl WindowTargets {
@@ -14241,6 +16305,16 @@ impl WindowTargets {
             .iter()
             .all(|id| covered.contains(id))
             .then_some(resolved)
+    }
+
+    /// [`Self::for_seed`] for a row whose hop walks `list`: when it is the
+    /// very list the seed's sub-window resolved, every endpoint it reaches
+    /// is covered (3.7).
+    fn for_seed_list(&self, seed: NodeId, list: &Arc<Vec<EdgeView>>) -> Option<&ExpandTargets> {
+        if !Arc::ptr_eq(self.seed_lists.get(&seed)?, list) {
+            return None;
+        }
+        Some(&self.subs[*self.seed_sub.get(&seed)?].1)
     }
 }
 
@@ -14273,6 +16347,8 @@ async fn window_expand_targets(
     target_labels: &[String],
     skip_target_materialize: bool,
     target_budget: Option<usize>,
+    endpoint_projection: Option<&BTreeSet<String>>,
+    prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
 ) -> Result<(Option<WindowTargets>, Option<usize>), ExecError> {
     let sub_windows =
         crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SubWindows);
@@ -14283,10 +16359,13 @@ async fn window_expand_targets(
     } else {
         SUBWINDOW_VIEW_TARGETS
     };
-    let mut seeds = std::collections::HashSet::new();
+    let mut seeds = crate::exec::id_hash::id_set(rows.len());
     // Sub-windows under construction: (covered, targets in order, seeds).
-    let mut groups: Vec<(std::collections::HashSet<NodeId>, Vec<NodeId>, Vec<NodeId>)> =
+    let mut groups: Vec<(crate::exec::id_hash::IdSet, Vec<NodeId>, Vec<NodeId>)> =
         vec![Default::default()];
+    // The partner list each seed added to its group covers.
+    let mut lists: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>> =
+        crate::exec::id_hash::id_map(rows.len());
     // 3.6 ftrav: endpoints taken so far, against `target_budget` (a capped
     // window). The window is cut before the row whose seed would pass the
     // budget; the cut is returned so the caller starts its next window there.
@@ -14305,7 +16384,7 @@ async fn window_expand_targets(
         let mut fresh: Vec<NodeId> = Vec::new();
         {
             let (covered, _, _) = groups.last().expect("one group");
-            let mut local = std::collections::HashSet::new();
+            let mut local = crate::exec::id_hash::id_set(edges.len());
             for edge in edges.iter() {
                 let target = partner_id(edge, direction, seed.id);
                 if !covered.contains(&target) && local.insert(target) {
@@ -14326,7 +16405,7 @@ async fn window_expand_targets(
             }
             // Recompute against a new (empty) group: every partner is
             // fresh there.
-            let mut local = std::collections::HashSet::new();
+            let mut local = crate::exec::id_hash::id_set(edges.len());
             fresh = edges
                 .iter()
                 .map(|edge| partner_id(edge, direction, seed.id))
@@ -14346,26 +16425,30 @@ async fn window_expand_targets(
             group.1.push(target);
         }
         group.2.push(seed.id);
+        lists.insert(seed.id, Arc::clone(edges));
     }
     if seeds.len() < 2 {
         return Ok((None, cut));
     }
     let mut out = WindowTargets {
         subs: Vec::with_capacity(groups.len()),
-        seed_sub: HashMap::new(),
+        seed_sub: crate::exec::id_hash::id_map(seeds.len()),
+        seed_lists: crate::exec::id_hash::id_map(seeds.len()),
     };
     for (covered, targets, group_seeds) in groups {
         if targets.is_empty() || group_seeds.is_empty() {
             continue;
         }
         crate::exec::limits::check_deadline()?;
-        let resolved = prepare_expand_targets(
+        let resolved = prepare_expand_targets_filtered(
             snapshot,
             target_labels,
             &targets,
             skip_target_materialize,
             true,
             false,
+            endpoint_projection,
+            prefilter,
         )
         .await?;
         if sub_windows {
@@ -14374,6 +16457,9 @@ async fn window_expand_targets(
         let index = out.subs.len();
         for seed in group_seeds {
             out.seed_sub.insert(seed, index);
+            if let Some(list) = lists.remove(&seed) {
+                out.seed_lists.insert(seed, list);
+            }
         }
         out.subs.push((covered, resolved));
     }
@@ -14451,6 +16537,11 @@ async fn exact_edges_between_any(
 ) -> Result<Vec<EdgeView>, ExecError> {
     let mut out = Vec::with_capacity(edge_types.len());
     for edge_type in edge_types {
+        // 3.7: when many rows probe against the same endpoint, its partner
+        // set (read once per statement) rules out the pairs it lacks.
+        if bound_end_rules_out(snapshot, edge_type, direction, from, to).await? {
+            continue;
+        }
         match direction {
             RelationshipDirection::Right => {
                 out.extend(exact_edge(snapshot, edge_type, from, to, mode).await?);
@@ -14469,6 +16560,56 @@ async fn exact_edges_between_any(
         }
     }
     Ok(out)
+}
+
+/// Whether a statement-scoped bound-end set proves that no `edge_type`
+/// relationship joins `from` and `to` in `direction` (seen from `from`).
+/// Either endpoint's set may answer; see [`crate::exec::subquery_memo`].
+async fn bound_end_rules_out(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    from: NodeId,
+    to: NodeId,
+) -> Result<bool, ExecError> {
+    fn code(direction: RelationshipDirection) -> u8 {
+        match direction {
+            RelationshipDirection::Right => 0,
+            RelationshipDirection::Left => 1,
+            RelationshipDirection::Both => 2,
+        }
+    }
+    let reversed = match direction {
+        RelationshipDirection::Right => RelationshipDirection::Left,
+        RelationshipDirection::Left => RelationshipDirection::Right,
+        RelationshipDirection::Both => RelationshipDirection::Both,
+    };
+    // The back-referenced end (`to`) first: it is the one a pattern
+    // predicate keeps fixed while the other end varies per row.
+    for (end, partner, seen_from_end) in [(to, from, reversed), (from, to, direction)] {
+        let ruled_out = crate::exec::subquery_memo::proves_no_edge(
+            snapshot,
+            edge_type,
+            code(seen_from_end),
+            end,
+            partner,
+            || {
+                neighbours_of(
+                    snapshot,
+                    edge_type,
+                    seen_from_end,
+                    end,
+                    EdgeReadMode::Topology,
+                )
+                .boxed()
+            },
+        )
+        .await?;
+        if ruled_out {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn exact_edge(
@@ -14494,7 +16635,12 @@ async fn exact_edge(
             .await
             .map_err(ExecError::from);
     }
-    if !snapshot.contains_edge_via_sst(edge_type, src, dst).await? {
+    // 3.7: the resident CSR answers before the files are probed.
+    let exists = match snapshot.contains_edge_via_csr(edge_type, src, dst).await? {
+        Some(exists) => exists,
+        None => snapshot.contains_edge_via_sst(edge_type, src, dst).await?,
+    };
+    if !exists {
         return Ok(Vec::new());
     }
     Ok(vec![EdgeView {
@@ -14714,8 +16860,9 @@ fn partner_id(edge: &EdgeView, direction: RelationshipDirection, source: NodeId)
 /// previously repeated one cold lookup per relationship.
 /// What [`prepare_expand_targets`] resolved for one hop.
 pub(crate) enum ExpandTargets {
-    /// Identity-only route: membership per distinct endpoint.
-    Membership(HashMap<NodeId, bool>),
+    /// Identity-only route: membership per distinct endpoint (3.7: hashed
+    /// like the hop's other endpoint maps, `exec::id_hash`).
+    Membership(crate::exec::id_hash::IdMap<bool>),
     /// Value-consuming route: the hop's endpoint views, materialised ONCE
     /// and consumed directly. Previously this batch was thrown away and
     /// every edge re-read its endpoint through the shared node cache —
@@ -14728,7 +16875,16 @@ pub(crate) enum ExpandTargets {
     /// endpoints a single hop proved lack the target label, so their edges
     /// are skipped without reading the node.
     Views(
-        HashMap<NodeId, namidb_storage::NodeView>,
+        crate::exec::id_hash::IdMap<namidb_storage::NodeView>,
+        std::collections::HashSet<NodeId>,
+    ),
+    /// 3.7: a single hop whose consumer keeps only some of the endpoint's
+    /// properties. Each endpoint's row value, built once from its projected
+    /// view by moving the kept values (the view is not kept beside it), is
+    /// shared by every row that reaches the endpoint: binding it copies a
+    /// pointer. The set is as in `Views`.
+    Bound(
+        crate::exec::id_hash::IdMap<RuntimeValue>,
         std::collections::HashSet<NodeId>,
     ),
     /// Nothing prepared: each edge resolves its own endpoint, except the
@@ -14843,6 +16999,47 @@ fn expand_target_view_budget() -> usize {
         .unwrap_or(250_000)
 }
 
+/// Environment switch for [`ExpandTargets::Bound`]; `0` / `off` / `false`
+/// keeps the projected endpoint views and builds each row's value from its
+/// view, as before.
+pub(crate) const SHARED_ENDPOINT_VALUES_ENV: &str = "NAMIDB_SHARED_ENDPOINT_VALUES";
+
+static SHARED_ENDPOINT_VALUES_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Force [`ExpandTargets::Bound`] on or off for the process (`None` = the
+/// environment). For differential tests.
+pub fn set_shared_endpoint_values_for_tests(enabled: Option<bool>) {
+    SHARED_ENDPOINT_VALUES_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+static SHARED_ENDPOINT_VALUE_BATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Endpoint batches answered as shared row values
+/// ([`ExpandTargets::Bound`]) since process start.
+pub fn shared_endpoint_value_batches() -> u64 {
+    SHARED_ENDPOINT_VALUE_BATCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn shared_endpoint_values_enabled() -> bool {
+    match SHARED_ENDPOINT_VALUES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off(SHARED_ENDPOINT_VALUES_ENV))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_expand_targets(
     snapshot: &Snapshot<'_>,
     target_labels: &[String],
@@ -14850,10 +17047,40 @@ pub(crate) async fn prepare_expand_targets(
     skip_target_materialize: bool,
     views_usable: bool,
     multi_hop: bool,
+    endpoint_projection: Option<&BTreeSet<String>>,
+) -> Result<ExpandTargets, ExecError> {
+    prepare_expand_targets_filtered(
+        snapshot,
+        target_labels,
+        unique_targets,
+        skip_target_materialize,
+        views_usable,
+        multi_hop,
+        endpoint_projection,
+        None,
+    )
+    .await
+}
+
+/// [`prepare_expand_targets`] whose projected route also evaluates
+/// `prefilter` on the decoded property pages (see
+/// `exec::endpoint_prefilter`): an endpoint it refuses is rejected like one
+/// that lacks the target labels. Only for a hop whose consumer applies the
+/// same predicates to what passes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_expand_targets_filtered(
+    snapshot: &Snapshot<'_>,
+    target_labels: &[String],
+    unique_targets: &[NodeId],
+    skip_target_materialize: bool,
+    views_usable: bool,
+    multi_hop: bool,
+    endpoint_projection: Option<&BTreeSet<String>>,
+    prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
 ) -> Result<ExpandTargets, ExecError> {
     if unique_targets.is_empty() {
         return Ok(if skip_target_materialize {
-            ExpandTargets::Membership(HashMap::new())
+            ExpandTargets::Membership(crate::exec::id_hash::id_map(0))
         } else {
             ExpandTargets::Cold(Default::default())
         });
@@ -14920,6 +17147,71 @@ pub(crate) async fn prepare_expand_targets(
         ));
     }
 
+    // 3.7: a single hop whose consumer keeps only some of the endpoint's
+    // properties reads just those (`Snapshot::try_batch_lookup_nodes_projected`):
+    // the views it returns carry every label, so they decide the target
+    // labels here, and an endpoint they do not return is absent. Neither the
+    // node caches nor the label sidecar are consulted; nothing is decoded
+    // beyond the kept properties. `NAMIDB_PROJECTED_NODE_READS=0` restores
+    // the path below.
+    // 3.7: the same for the levels of a variable-length expansion without a
+    // path binding (`execute_expand_level_window`): every existing endpoint
+    // is returned, whatever its labels (they decide results, not
+    // traversal), and no filter is pushed (the walk goes through nodes a
+    // filter on the results would refuse).
+    let prefilter = prefilter.filter(|_| !multi_hop);
+    if let Some(keep) = endpoint_projection {
+        if (!multi_hop || crate::exec::endpoint_prefilter::projected_var_length_enabled())
+            && views_usable
+            && unique_targets.len() <= expand_target_view_budget()
+            && namidb_storage::read::projected_node_reads_enabled()
+        {
+            // `None`: the route would read whole records; the path below
+            // does that better (label proof first, cached views).
+            if let Some(fetched) = snapshot
+                .try_batch_lookup_nodes_projected_filtered(unique_targets, keep, prefilter)
+                .await?
+            {
+                crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
+                let mut rejected = std::collections::HashSet::new();
+                // One shared row value per endpoint is for a single hop: the
+                // levels of a variable-length expansion walk through every
+                // endpoint, whatever its labels, and take views.
+                if shared_endpoint_values_enabled() && !multi_hop {
+                    let mut values = crate::exec::id_hash::id_map(unique_targets.len());
+                    for (id, view) in unique_targets.iter().copied().zip(fetched) {
+                        match view {
+                            Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
+                                values.insert(id, projected_node(view, Some(keep)));
+                            }
+                            _ => {
+                                rejected.insert(id);
+                            }
+                        }
+                    }
+                    SHARED_ENDPOINT_VALUE_BATCHES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(ExpandTargets::Bound(values, rejected));
+                }
+                let mut views = crate::exec::id_hash::id_map(unique_targets.len());
+                for (id, view) in unique_targets.iter().copied().zip(fetched) {
+                    match view {
+                        Some(view)
+                            if multi_hop
+                                || target_labels.iter().all(|l| view.labels.contains(l)) =>
+                        {
+                            views.insert(id, view);
+                        }
+                        _ => {
+                            rejected.insert(id);
+                        }
+                    }
+                }
+                return Ok(ExpandTargets::Views(views, rejected));
+            }
+        }
+    }
+
     // `batch_lookup_nodes` sweeps by id across every node descriptor, but it
     // FILTERS its output by the label it is given (read.rs: `.filter(|v|
     // label.is_empty() || v.labels.contains(label))`) — an empty label is the
@@ -14953,19 +17245,56 @@ pub(crate) async fn prepare_expand_targets(
     // them. Multi-hop traverses THROUGH non-members and needs them all.
     let mut rejected = std::collections::HashSet::new();
     let members: Vec<NodeId>;
+    let uncached: Vec<NodeId>;
     let mut candidates = unique_targets;
-    if !multi_hop && !target_labels.is_empty() {
+    // Endpoints whose views the node caches already hold are decided by the
+    // labels of those views: they are exactly what the batched lookup below
+    // would return, so neither the label sidecar nor the lookup is asked
+    // about them again. On a warm expansion this is most of the endpoints.
+    let mut known: crate::exec::id_hash::IdMap<namidb_storage::NodeView> =
+        crate::exec::id_hash::id_map(0);
+    if !multi_hop && !target_labels.is_empty() && views_usable {
+        let mut rest = Vec::new();
+        for (id, cached) in unique_targets
+            .iter()
+            .copied()
+            .zip(snapshot.cached_node_views(unique_targets))
+        {
+            match cached {
+                Some(Some(view)) => {
+                    if target_labels
+                        .iter()
+                        .all(|label| view.labels.contains(label))
+                    {
+                        known.insert(id, view);
+                    } else {
+                        rejected.insert(id);
+                    }
+                }
+                Some(None) => {
+                    rejected.insert(id);
+                }
+                None => rest.push(id),
+            }
+        }
+        if !known.is_empty() || !rejected.is_empty() {
+            uncached = rest;
+            candidates = &uncached;
+        }
+    }
+    if !multi_hop && !target_labels.is_empty() && !candidates.is_empty() {
+        let probed = candidates;
         if let Some(matches) = snapshot
-            .try_batch_nodes_have_labels(target_labels, unique_targets)
+            .try_batch_nodes_have_labels(target_labels, probed)
             .await?
         {
-            if matches.len() != unique_targets.len() {
+            if matches.len() != probed.len() {
                 return Err(ExecError::Runtime(
                     "batched endpoint membership returned a misaligned result".into(),
                 ));
             }
             let mut kept = Vec::new();
-            for (id, is_member) in unique_targets.iter().copied().zip(matches) {
+            for (id, is_member) in probed.iter().copied().zip(matches) {
                 if is_member {
                     kept.push(id);
                 } else {
@@ -14976,18 +17305,22 @@ pub(crate) async fn prepare_expand_targets(
             candidates = &members;
         }
     }
-    crate::exec::graph_routes::record_expand_hydration(candidates.len());
-    if !views_usable || candidates.len() > expand_target_view_budget() {
+    // The endpoints decided from cached views are counted as hydrated, as
+    // they were when the batched lookup below served them from the cache.
+    crate::exec::graph_routes::record_expand_hydration(candidates.len() + known.len());
+    if !views_usable || candidates.len() + known.len() > expand_target_view_budget() {
         let _ = snapshot.batch_lookup_nodes(label, candidates).await?;
         return Ok(ExpandTargets::Cold(rejected));
     }
     let fetched = snapshot.batch_lookup_nodes(label, candidates).await?;
-    let views = candidates
-        .iter()
-        .copied()
-        .zip(fetched)
-        .filter_map(|(id, view)| view.map(|view| (id, view)))
-        .collect();
+    let mut views = known;
+    views.extend(
+        candidates
+            .iter()
+            .copied()
+            .zip(fetched)
+            .filter_map(|(id, view)| view.map(|view| (id, view))),
+    );
     Ok(ExpandTargets::Views(views, rejected))
 }
 
@@ -14999,7 +17332,7 @@ pub(crate) async fn prepare_expand_targets(
 /// against the label-membership sidecar when there is a label, against the
 /// existence sidecar when there is not, and against the authoritative point
 /// reader whenever either declines.
-fn should_skip_target_materialize(
+pub(crate) fn should_skip_target_materialize(
     routing: &PlanRouting,
     target_alias: &str,
     path_binding: Option<&str>,
@@ -15270,6 +17603,17 @@ pub(crate) fn project_rows_owned(
     discard_input_bindings: bool,
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
+    project_rows_owned_tallied(rows, items, discard_input_bindings, params).map(|(rows, _)| rows)
+}
+
+/// [`project_rows_owned`] with its meter's tally of the rows, for the
+/// operator boundary (3.7).
+fn project_rows_owned_tallied(
+    rows: Vec<Row>,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    params: &Params,
+) -> Result<(Vec<Row>, Option<crate::exec::memory::RowsTally>), ExecError> {
     namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::OwnedProjection);
     let moves = if discard_input_bindings {
         plan_project_moves(items)
@@ -15286,9 +17630,25 @@ pub(crate) fn project_rows_owned(
     // each list twice.
     let mut freed = 0usize;
     let mut values: Vec<Option<RuntimeValue>> = Vec::with_capacity(items.len());
-    for row in rows {
+    // 3.7: the input rows of each stride are estimated together before it
+    // starts (one walk, each node they share sized once); the credit at
+    // every check is the same sum as estimating them one by one.
+    let batch_credit = meter.active() && crate::exec::memory::meter_carry_enabled();
+    let mut rows = rows.into_iter();
+    let mut index = 0usize;
+    loop {
+        if batch_credit && index.is_multiple_of(METER_STRIDE) {
+            let ahead = rows.as_slice();
+            freed = freed.saturating_add(crate::exec::memory::estimate_rows_heap(
+                &ahead[..ahead.len().min(METER_STRIDE)],
+            ));
+        }
+        let Some(row) = rows.next() else {
+            break;
+        };
+        index += 1;
         guard.tick()?;
-        if meter.active() {
+        if meter.active() && !batch_credit {
             freed = freed.saturating_add(crate::exec::memory::estimate_row_bytes(&row));
         }
         out.push(project_row_owned(
@@ -15304,7 +17664,52 @@ pub(crate) fn project_rows_owned(
         }
     }
     meter.observe_crediting(&out, &mut freed)?;
-    Ok(out)
+    let tally = meter.tally(&out);
+    Ok((out, tally))
+}
+
+/// One row of a streamed pipeline's per-row projection (3.7): the row is
+/// projected in place, with no copy of it, no one-row vector and no meter.
+/// The row is that of [`project_rows`] over a one-row slice (every item is
+/// evaluated against the input row, in order, before any is bound), and
+/// under a budget a row whose estimate reaches
+/// [`METER_FLUSH_BYTES`](crate::exec::memory::METER_FLUSH_BYTES) is checked
+/// exactly as that one-row meter checked it. `NAMIDB_METER_CARRY=0` runs
+/// [`project_rows`] per row, as before.
+pub(crate) fn project_row_streamed(
+    row: Row,
+    items: &[ProjectionItem],
+    discard_input_bindings: bool,
+    params: &Params,
+) -> Result<Row, ExecError> {
+    if !crate::exec::memory::meter_carry_enabled() {
+        return Ok(project_rows(
+            std::slice::from_ref(&row),
+            items,
+            discard_input_bindings,
+            params,
+        )?
+        .pop()
+        .expect("a projection keeps one row per row"));
+    }
+    let mut values = Vec::with_capacity(items.len());
+    let row = project_row_owned(
+        row,
+        items,
+        discard_input_bindings,
+        None,
+        params,
+        &mut values,
+    )?;
+    if crate::exec::memory::memory_scoped() {
+        // The one-row meter: the row's heap plus its one-slot buffer.
+        let bytes = crate::exec::memory::estimate_row_bytes(&row)
+            .saturating_add(crate::exec::memory::alloc_bytes(std::mem::size_of::<Row>()));
+        if bytes >= crate::exec::memory::METER_FLUSH_BYTES {
+            crate::exec::memory::check_transient(bytes)?;
+        }
+    }
+    Ok(row)
 }
 
 /// One row of [`project_rows_owned`]: `moves` from [`plan_project_moves`]
@@ -15329,10 +17734,10 @@ fn project_row_owned(
             for ((item, how), slot) in items.iter().zip(moves).zip(values.iter_mut()) {
                 let taken = match how {
                     ProjectMove::Evaluate => continue,
-                    ProjectMove::Binding(name) => row.bindings.remove(*name),
+                    ProjectMove::Binding(name) => row.bindings.remove(name),
                     ProjectMove::Property(name, key) => row
                         .bindings
-                        .remove(*name)
+                        .remove(name)
                         .map(|target| crate::exec::expr::property_take(target, key)),
                 };
                 *slot = Some(match taken {
@@ -15469,7 +17874,7 @@ async fn try_indexed_ordered_node_prefix(
             .map(|view| {
                 Row::new().with(
                     alias.clone(),
-                    RuntimeValue::Node(Box::new(NodeValue::from(view))),
+                    RuntimeValue::Node(Arc::new(NodeValue::from(view))),
                 )
             })
             .collect();
@@ -15498,15 +17903,16 @@ async fn try_indexed_ordered_node_prefix(
         let rows: Vec<Row> = window
             .iter()
             .map(|(value, id)| {
-                let mut properties = std::collections::BTreeMap::new();
+                let mut properties = super::value::NodeProps::new();
                 if keep_key {
                     properties.insert(property.to_string(), RuntimeValue::String(value.clone()));
                 }
                 Row::new().with(
                     alias.clone(),
-                    RuntimeValue::Node(Box::new(NodeValue {
+                    RuntimeValue::Node(Arc::new(NodeValue {
+                        heap: Default::default(),
                         id: *id,
-                        labels: BTreeSet::from([label.clone()]),
+                        labels: BTreeSet::from([label.clone()]).into(),
                         properties,
                     })),
                 )
@@ -15535,7 +17941,7 @@ async fn try_indexed_ordered_node_prefix(
             node.properties
                 .retain(|key, _| cols.iter().any(|col| col == key));
         }
-        rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Box::new(node))));
+        rows.push(Row::new().with(alias.clone(), RuntimeValue::Node(Arc::new(node))));
     }
     record_ordered(OrderedPrefixRoute::WindowRows, rows.len());
     Ok(Some(rows))
@@ -15946,7 +18352,7 @@ fn fingerprint_value(v: &RuntimeValue) -> String {
     out
 }
 
-fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
+pub(crate) fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
     use std::fmt::Write;
     match v {
         RuntimeValue::Null => out.push_str("Z;"),
@@ -16160,6 +18566,13 @@ enum StreamAcc {
         seen: Option<BTreeSet<String>>,
         items: Vec<RuntimeValue>,
     },
+    /// 3.7 `AggregateExpr::FirstBy`: the sort keys and value of the best row
+    /// so far; `pure` when the argument cannot fail, so it is evaluated only
+    /// for a row that beats the kept one.
+    FirstBy {
+        best: Option<(Vec<RuntimeValue>, RuntimeValue)>,
+        pure: bool,
+    },
 }
 
 /// Running state of [`sum_values`]: the same arithmetic, in the same order,
@@ -16263,6 +18676,10 @@ impl StreamAcc {
             AggregateExpr::Collect { distinct, .. } => StreamAcc::Collect {
                 seen: seen(*distinct),
                 items: Vec::new(),
+            },
+            AggregateExpr::FirstBy { arg, .. } => StreamAcc::FirstBy {
+                best: None,
+                pure: crate::optimize::first_by::arg_cannot_fail(arg),
             },
             _ => StreamAcc::Count(0),
         }
@@ -16390,6 +18807,9 @@ impl StreamAcc {
                     items.push(v);
                 }
             }
+            (StreamAcc::FirstBy { best, pure }, AggregateExpr::FirstBy { arg, keys }) => {
+                grown = first_by_step(best, *pure, arg, keys, row, params)?;
+            }
             _ => {
                 return Err(ExecError::Runtime(
                     "streamed aggregate state mismatch".into(),
@@ -16418,6 +18838,9 @@ impl StreamAcc {
             },
             StreamAcc::Min(v) | StreamAcc::Max(v) => v.unwrap_or(RuntimeValue::Null),
             StreamAcc::Collect { items, .. } => RuntimeValue::List(items),
+            StreamAcc::FirstBy { best, .. } => {
+                RuntimeValue::List(best.map(|(_, v)| vec![v]).unwrap_or_default())
+            }
         }
     }
 }
@@ -16435,6 +18858,18 @@ fn execute_aggregate_streaming(
     params: &Params,
     release_input: bool,
 ) -> Result<Vec<Row>, ExecError> {
+    execute_aggregate_streaming_tallied(rows, group_by, aggregations, params, release_input)
+        .map(|(rows, _)| rows)
+}
+
+/// [`execute_aggregate_streaming`] with the fold's tally of its rows (3.7).
+fn execute_aggregate_streaming_tallied(
+    rows: Vec<Row>,
+    group_by: &[(Expression, String)],
+    aggregations: &[(String, AggregateExpr)],
+    params: &Params,
+    release_input: bool,
+) -> Result<(Vec<Row>, Option<crate::exec::memory::RowsTally>), ExecError> {
     let mut fold = StreamFold::new(group_by, aggregations, params);
     // 3.6 fpl: each folded row is dropped right away; stop charging it, so a
     // `collect()` is not held to input plus output at once. Only where the
@@ -16454,12 +18889,12 @@ fn execute_aggregate_streaming(
         crate::exec::memory::exchange(consumed, 0)?;
         crate::exec::plan_routes::record_aggregate_input_released();
     }
-    fold.finish()
+    fold.finish_tallied()
 }
 
 /// Whether every aggregation folds one row at a time (non-distinct `count`
 /// and `sum`), i.e. [`StreamFold`] can serve the aggregate.
-fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
+pub(crate) fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
     !aggregations.is_empty()
         && aggregations.iter().all(|(_, a)| {
             matches!(
@@ -16478,7 +18913,7 @@ fn aggregations_stream(aggregations: &[(String, AggregateExpr)]) -> bool {
 /// Whether every aggregation has an exact streamed fold (3.6): `count`,
 /// `sum`, `avg`, `min`, `max` and `collect`, DISTINCT or not. Only with the
 /// row pipeline on; `stdev` and `percentile` keep the row-retaining path.
-fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
+pub(crate) fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
     crate::exec::pipeline::row_pipeline_enabled()
         && !aggregations.is_empty()
         && aggregations.iter().all(|(_, a)| {
@@ -16490,24 +18925,69 @@ fn aggregations_fold(aggregations: &[(String, AggregateExpr)]) -> bool {
                     | AggregateExpr::Min { .. }
                     | AggregateExpr::Max { .. }
                     | AggregateExpr::Collect { .. }
+                    | AggregateExpr::FirstBy { .. }
             )
         })
+}
+
+/// Fold one row into a `FirstBy` state (see `AggregateExpr::FirstBy`): the
+/// row replaces the kept one when its keys sort strictly before the kept
+/// keys under `compare_keys` (the sort's own comparison, so equal keys keep
+/// the earlier row, as the stable sort did) and its argument is not null.
+/// The keys are evaluated for every row, as the sort did; a `pure` argument
+/// only for a row that beats the kept one, any other for every row, as
+/// `collect()` did. Returns the bytes the state grew by.
+fn first_by_step(
+    best: &mut Option<(Vec<RuntimeValue>, RuntimeValue)>,
+    pure: bool,
+    arg: &Expression,
+    keys: &[OrderKey],
+    row: &Row,
+    params: &Params,
+) -> Result<usize, ExecError> {
+    let mut vals = Vec::with_capacity(keys.len());
+    for k in keys {
+        vals.push(evaluate(&k.expression, row, params)?);
+    }
+    let better = best
+        .as_ref()
+        .is_none_or(|(kept, _)| compare_keys(&vals, kept, keys) == Ordering::Less);
+    if !better && pure {
+        return Ok(0);
+    }
+    let v = evaluate_agg_arg(arg, row, params)?;
+    if !better || v.is_null() {
+        return Ok(0);
+    }
+    let v = v.into_owned();
+    let bytes = crate::exec::memory::estimate_value_bytes(&v)
+        .saturating_add(crate::exec::memory::estimate_values_bytes(&vals));
+    let before = best.as_ref().map_or(0, |(k, v)| {
+        crate::exec::memory::estimate_value_bytes(v)
+            .saturating_add(crate::exec::memory::estimate_values_bytes(k))
+    });
+    *best = Some((vals, v));
+    Ok(bytes.saturating_sub(before))
 }
 
 /// The streamed grouping state of [`execute_aggregate_streaming`]: rows are
 /// folded one at a time by reference, so a caller can fold rows it never
 /// materialises (the fused UNWIND below).
-struct StreamFold<'a> {
+pub(crate) struct StreamFold<'a> {
     group_by: &'a [(Expression, String)],
     aggregations: &'a [(String, AggregateExpr)],
     params: &'a Params,
     groups: std::collections::BTreeMap<String, (Vec<RuntimeValue>, Vec<StreamAcc>)>,
-    meter: crate::exec::memory::GrowthMeter,
+    pub(crate) meter: crate::exec::memory::GrowthMeter,
     guard: crate::exec::limits::DeadlineProbe,
+    /// 3.7: the current row's group fingerprint and key values, reused from
+    /// row to row so a row of a known group allocates neither.
+    scratch_key: String,
+    scratch_vals: Vec<RuntimeValue>,
 }
 
 impl<'a> StreamFold<'a> {
-    fn new(
+    pub(crate) fn new(
         group_by: &'a [(Expression, String)],
         aggregations: &'a [(String, AggregateExpr)],
         params: &'a Params,
@@ -16519,12 +18999,50 @@ impl<'a> StreamFold<'a> {
             groups: std::collections::BTreeMap::new(),
             meter: crate::exec::memory::GrowthMeter::new(),
             guard: crate::exec::limits::DeadlineProbe::new(),
+            scratch_key: String::new(),
+            scratch_vals: Vec::new(),
         }
     }
 
-    fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
+    /// Groups held so far.
+    pub(crate) fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub(crate) fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
         self.guard.tick()?;
         let params = self.params;
+        if crate::exec::memory::meter_carry_enabled() {
+            // 3.7: the fingerprint is built in a reused buffer and a known
+            // group is found by it without allocating; only a new group
+            // builds its key, exactly as below.
+            self.scratch_key.clear();
+            self.scratch_vals.clear();
+            for (expr, _) in self.group_by {
+                let v = evaluate(expr, row, params)?;
+                fingerprint_into(&mut self.scratch_key, &v);
+                self.scratch_key.push('|');
+                self.scratch_vals.push(v);
+            }
+            if let Some(group) = self.groups.get_mut(self.scratch_key.as_str()) {
+                let mut grown = 0usize;
+                for (acc, (_, agg)) in group.1.iter_mut().zip(self.aggregations) {
+                    grown = grown.saturating_add(acc.update(agg, row, params)?);
+                }
+                if grown > 0 {
+                    self.meter.add(grown)?;
+                }
+                return Ok(());
+            }
+            let mut key_vals = Vec::with_capacity(self.group_by.len());
+            let mut fingerprint = String::new();
+            for v in self.scratch_vals.drain(..) {
+                fingerprint.push_str(&fingerprint_value(&v));
+                fingerprint.push('|');
+                key_vals.push(v);
+            }
+            return self.fold_into(fingerprint, key_vals, row);
+        }
         let mut key_vals = Vec::with_capacity(self.group_by.len());
         let mut fingerprint = String::new();
         for (expr, _) in self.group_by {
@@ -16533,6 +19051,18 @@ impl<'a> StreamFold<'a> {
             fingerprint.push('|');
             key_vals.push(v);
         }
+        self.fold_into(fingerprint, key_vals, row)
+    }
+
+    /// Fold `row` into the group `fingerprint` (key values `key_vals`),
+    /// creating the group when it is new.
+    fn fold_into(
+        &mut self,
+        fingerprint: String,
+        key_vals: Vec<RuntimeValue>,
+        row: &Row,
+    ) -> Result<(), ExecError> {
+        let params = self.params;
         let group = match self.groups.entry(fingerprint) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -16563,13 +19093,21 @@ impl<'a> StreamFold<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<Row>, ExecError> {
+    pub(crate) fn finish(self) -> Result<Vec<Row>, ExecError> {
+        self.finish_tallied().map(|(rows, _)| rows)
+    }
+
+    /// [`Self::finish`] with the meter's tally of the groups' rows, for the
+    /// operator boundary (3.7).
+    pub(crate) fn finish_tallied(
+        mut self,
+    ) -> Result<(Vec<Row>, Option<crate::exec::memory::RowsTally>), ExecError> {
         if self.groups.is_empty() && self.group_by.is_empty() {
             let mut row = Row::new();
             for (alias, agg) in self.aggregations {
                 row.set(alias.clone(), aggregate_over(&[], agg, self.params)?);
             }
-            return Ok(vec![row]);
+            return Ok((vec![row], None));
         }
         let mut out = Vec::with_capacity(self.groups.len());
         for (_, (key_vals, accs)) in std::mem::take(&mut self.groups) {
@@ -16590,7 +19128,8 @@ impl<'a> StreamFold<'a> {
             self.meter.release(state);
         }
         self.meter.observe(&out)?;
-        Ok(out)
+        let tally = self.meter.tally(&out);
+        Ok((out, tally))
     }
 }
 
@@ -16662,9 +19201,11 @@ async fn try_fused_unwind_aggregate(
 /// wave's views before the next, so a `collect()` over a hub's neighbours
 /// holds what it gathers plus one wave, not every expanded row (each a copy
 /// of the seed row plus the endpoint) on top of it. Rows are folded in the
-/// order the Expand emits them, the Filters run in plan order on each row,
-/// and the row cap counts the rows the Expand would have produced, so the
-/// result and the errors are those of the two-step path.
+/// order the Expand emits them and the Filters run in plan order on each
+/// row, so the result is that of the two-step path. The row cap counts the
+/// groups the fold holds (3.7; 3.6 counted the rows the Expand produced and
+/// refused an aggregate over more rows than the cap although none was held:
+/// `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` restores that).
 /// `None` when the shape does not fuse (`NAMIDB_AGGREGATE_EXPAND_STREAM=0`,
 /// or `NAMIDB_AGGREGATE_ACCOUNTING=0`).
 async fn try_fused_expand_aggregate(
@@ -16675,7 +19216,24 @@ async fn try_fused_expand_aggregate(
     params: &Params,
     outer: Option<&Row>,
     routing: &PlanRouting,
-) -> Result<Option<Vec<Row>>, ExecError> {
+) -> Result<Option<(Vec<Row>, Option<crate::exec::memory::RowsTally>)>, ExecError> {
+    // 3.7 (`exec::col_agg`): a chain of hops feeding the aggregate runs over
+    // node ids. It also takes the shapes the streamed pipeline and the
+    // materialising path below would (several hops, a projection or a
+    // DISTINCT between the hops and the aggregate), so it is tried first.
+    if let Some(out) = crate::exec::col_agg::try_columnar_aggregate(
+        input,
+        group_by,
+        aggregations,
+        snapshot,
+        params,
+        outer,
+        routing,
+    )
+    .await?
+    {
+        return Ok(Some(out));
+    }
     if !crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::ExpandAggregateStream)
         || !aggregate_accounting_enabled()
         || !(aggregations_stream(aggregations) || aggregations_fold(aggregations))
@@ -16713,6 +19271,12 @@ async fn try_fused_expand_aggregate(
     {
         return Ok(None);
     }
+    // 3.7 (`exec::id_pipe`): seeds that are themselves a chain of hops are
+    // left to the streamed pipeline, which runs the whole chain in chunks
+    // and filters each hop's rows in place instead of materialising them.
+    if crate::exec::id_pipe::enabled() && super::stream_pipe::streams_chain(seeds) {
+        return Ok(None);
+    }
     // Stacked Filters apply bottom-up.
     filters.reverse();
     let rows = execute_inner_with_routing(seeds, snapshot, params, outer, routing).await?;
@@ -16722,17 +19286,27 @@ async fn try_fused_expand_aggregate(
     // The fold's state moved into the charged total as it grows, so the
     // Expand's own meters and the storage reads see it too.
     let mut charged = 0usize;
-    let mut process = |row: Row| -> Result<(), ExecError> {
+    // 3.7: the row cap counts what the fold holds (its groups), not the
+    // rows streaming through it; the memory budget bounds the rest.
+    // `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` counts the streamed rows as 3.6 did.
+    let held_cap =
+        crate::exec::plan_limits::enabled(crate::exec::plan_limits::Switch::AggregateHeldRowCap);
+    // 3.7 (`exec::id_pipe`): the fold only reads each row.
+    let mut process = |row: &Row| -> Result<(), ExecError> {
         if produced.is_multiple_of(namidb_storage::cancel::CHECK_STRIDE) {
-            crate::exec::limits::check_row_cap(produced)?;
+            crate::exec::limits::check_row_cap(if held_cap {
+                fold.group_count()
+            } else {
+                produced
+            })?;
         }
         produced += 1;
         for predicate in &filters {
-            if evaluate(predicate, &row, params)?.as_bool() != Some(true) {
+            if evaluate(predicate, row, params)?.as_bool() != Some(true) {
                 return Ok(());
             }
         }
-        fold.fold(&row)?;
+        fold.fold(row)?;
         let grown = fold.meter.bytes();
         if grown >= crate::exec::memory::METER_FLUSH_BYTES {
             crate::exec::memory::exchange(0, grown)?;
@@ -16741,8 +19315,34 @@ async fn try_fused_expand_aggregate(
         }
         Ok(())
     };
+    let projection = routing.target_projection(target_alias, None);
+    let skip_materialize = should_skip_target_materialize(routing, target_alias, None, None, false);
+    // 3.7: the leading Filters over the endpoint's own properties also run
+    // on the decoded property pages (`exec::endpoint_prefilter`).
+    let prefilter = if skip_materialize {
+        None
+    } else {
+        crate::exec::endpoint_prefilter::EndpointPrefilter::build(
+            &filters,
+            target_alias,
+            projection,
+            params,
+        )
+    };
+    let borrowed = crate::exec::id_pipe::enabled();
+    if borrowed {
+        crate::exec::id_pipe::record_borrowed_run();
+    }
     let streamed = {
-        let sink: &mut ExpandSink<'_> = &mut process;
+        let mut owned;
+        let emit = if borrowed {
+            let sink: &mut ExpandSinkRef<'_> = &mut process;
+            ExpandEmit::Borrowed(sink)
+        } else {
+            owned = |row: Row| process(&row);
+            let sink: &mut ExpandSink<'_> = &mut owned;
+            ExpandEmit::Owned(sink)
+        };
         execute_expand_projected_into(
             rows,
             source,
@@ -16759,28 +19359,33 @@ async fn try_fused_expand_aggregate(
             unique_rels,
             snapshot,
             routing.edge_read_mode(rel_alias.as_deref(), None),
-            should_skip_target_materialize(routing, target_alias, None, None, false),
+            skip_materialize,
             None,
             false,
-            routing.target_projection(target_alias, None),
+            projection,
             None,
-            Some(sink),
+            Some(emit),
+            prefilter
+                .as_ref()
+                .map(|filter| filter as &dyn namidb_storage::read::ProjectedNodeFilter),
+            None,
         )
         .await
     };
     let outcome = streamed.and_then(|leftover| {
-        for row in leftover {
+        for row in &leftover {
             process(row)?;
         }
         Ok(())
     });
     let read = produced;
     outcome
-        .and_then(|()| crate::exec::limits::check_row_cap(read))
+        .and_then(|()| crate::exec::limits::check_row_cap(if held_cap { 0 } else { read }))
         .map_err(|e| crate::exec::memory::attribute(e, "Aggregate", Some(read)))?;
-    // `finish` accounts the groups once, as output.
+    // `finish` accounts the groups once, as output (and the operator
+    // boundary checks them against the row cap).
     crate::exec::memory::exchange(charged, 0)?;
-    fold.finish().map(Some)
+    fold.finish_tallied().map(Some)
 }
 
 /// `NAMIDB_FUSED_SCAN_VISIT=1`: a fused scan aggregate with no pushed
@@ -16880,7 +19485,7 @@ async fn try_fused_scan_aggregate(
         scanned += 1;
         let mut row = Row::new().with(
             alias.clone(),
-            RuntimeValue::Node(Box::new(NodeValue::from(view))),
+            RuntimeValue::Node(Arc::new(NodeValue::from(view))),
         );
         for stage in &stages {
             match stage {
@@ -17078,6 +19683,18 @@ fn aggregate_over(
         AggregateExpr::Collect { arg, distinct } => {
             let vals = collect_non_null(rows, arg, *distinct, params)?;
             Ok(RuntimeValue::List(vals))
+        }
+        AggregateExpr::FirstBy { arg, keys } => {
+            let pure = crate::optimize::first_by::arg_cannot_fail(arg);
+            let mut best = None;
+            let mut guard = crate::exec::limits::DeadlineProbe::new();
+            for row in rows {
+                guard.tick()?;
+                first_by_step(&mut best, pure, arg, keys, row, params)?;
+            }
+            Ok(RuntimeValue::List(
+                best.map(|(_, v)| vec![v]).unwrap_or_default(),
+            ))
         }
         AggregateExpr::Stdev {
             arg,
@@ -17826,7 +20443,7 @@ fn execute_factor_operator<'a>(
                 for n in nodes {
                     let slot = Slot {
                         name: alias_arc.clone(),
-                        value: RuntimeValue::Node(Box::new(NodeValue::from(n))),
+                        value: RuntimeValue::Node(Arc::new(NodeValue::from(n))),
                     };
                     leaves.push(set.arena.push(root, vec![slot]));
                 }
@@ -18753,6 +21370,9 @@ async fn execute_expand_factor(
     skip_target_materialize: bool,
     projection: Option<&BTreeSet<String>>,
 ) -> Result<FactorRowSet, ExecError> {
+    // The label set every id-only endpoint stub of this hop carries,
+    // built once and shared.
+    let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
     namidb_core::profile_scope!("walker::execute_expand_factor");
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
@@ -18939,6 +21559,7 @@ async fn execute_expand_factor(
                 skip_target_materialize,
                 true,
                 max > 1,
+                None,
             )
             .await?;
             for ((cur_parent, tail, rels), neighbours) in step_neighbours {
@@ -19079,10 +21700,11 @@ async fn execute_expand_factor(
                         // needs for its source-id read.
                         slots.push(Slot {
                             name: target_arc.clone(),
-                            value: RuntimeValue::Node(Box::new(NodeValue {
+                            value: RuntimeValue::Node(Arc::new(NodeValue {
+                                heap: Default::default(),
                                 id: target_id,
-                                labels: target_labels.iter().map(|l| l.to_string()).collect(),
-                                properties: std::collections::BTreeMap::new(),
+                                labels: stub_labels.clone(),
+                                properties: Default::default(),
                             })),
                         });
                     }
@@ -19291,7 +21913,7 @@ fn descend_multiway<'a>(
                     })?;
                 slots.push(Slot::new(
                     Arc::<str>::from(v.alias.as_str()),
-                    RuntimeValue::Node(Box::new(value)),
+                    RuntimeValue::Node(Arc::new(value)),
                 ));
             }
             if state.meter.active() {
@@ -20030,6 +22652,9 @@ pub(crate) struct PlanRouting {
     /// (`projection_pushdown::required_node_properties`). Expand targets and
     /// id / property lookups bind only those.
     node_projection: std::collections::BTreeMap<String, Option<BTreeSet<String>>>,
+    /// 3.7: path bindings the statement reads only through `length()`
+    /// (`exec::path_length`): their hops read topology, not properties.
+    length_only_paths: BTreeSet<String>,
 }
 
 impl PlanRouting {
@@ -20056,6 +22681,7 @@ impl PlanRouting {
             } else {
                 std::collections::BTreeMap::new()
             },
+            length_only_paths: crate::exec::path_length::length_only_paths(plan),
         }
     }
 
@@ -20074,6 +22700,27 @@ impl PlanRouting {
         let mut routing = self.clone();
         routing.identity_only_aliases.insert(alias.to_string());
         Some(routing)
+    }
+
+    /// Whether a later operator reads `alias`'s labels off the row (see
+    /// `row_label_aliases`).
+    pub(crate) fn reads_row_labels(&self, alias: &str) -> bool {
+        self.row_label_aliases.contains(alias)
+    }
+
+    /// 3.7: the bindings the rows of the Expand or Apply node `plan` must
+    /// keep: what the operators above read (same liveness pass as
+    /// `unwind_keep`; `NAMIDB_CARRY_LIVENESS=0` turns it off).
+    pub(crate) fn carry_keep(&self, plan: &LogicalPlan) -> Option<&BTreeSet<String>> {
+        if self.unwind_keep.is_empty() {
+            return None;
+        }
+        match plan {
+            LogicalPlan::Expand { .. } | LogicalPlan::Apply { .. } => {
+                self.unwind_keep.get(&(plan as *const LogicalPlan as usize))
+            }
+            _ => None,
+        }
     }
 
     /// The bindings the UNWIND node `plan` must keep (see `unwind_keep`).
@@ -20108,11 +22755,16 @@ impl PlanRouting {
         self.transactional_property_reads
     }
 
-    fn edge_read_mode(&self, rel_alias: Option<&str>, path_binding: Option<&str>) -> EdgeReadMode {
+    pub(crate) fn edge_read_mode(
+        &self,
+        rel_alias: Option<&str>,
+        path_binding: Option<&str>,
+    ) -> EdgeReadMode {
         // A path value owns its relationship values. Even when the explicit
         // relationship alias is not returned, `RETURN p` must observe the
-        // persisted property maps rather than a slim CSR projection.
-        if path_binding.is_some() {
+        // persisted property maps rather than a slim CSR projection. A path
+        // read only through `length()` (3.7) never shows them.
+        if path_binding.is_some_and(|p| !self.length_only_paths.contains(p)) {
             return EdgeReadMode::Properties;
         }
         let Some(alias) = rel_alias else {
@@ -20425,6 +23077,12 @@ fn collect_plan_references(
                         collect_referenced_variables(arg, out);
                         collect_referenced_variables(percentile, out);
                     }
+                    AggregateExpr::FirstBy { arg, keys } => {
+                        collect_referenced_variables(arg, out);
+                        for key in keys {
+                            collect_referenced_variables(&key.expression, out);
+                        }
+                    }
                     AggregateExpr::Count { arg: None, .. } => {}
                 }
             }
@@ -20680,6 +23338,12 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                 read(arg, live);
                 read(percentile, live);
             }
+            AggregateExpr::FirstBy { arg, keys } => {
+                read(arg, live);
+                for key in keys {
+                    read(&key.expression, live);
+                }
+            }
         }
     }
     fn walk(
@@ -20751,6 +23415,68 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
             } => {
                 walk(left, live.clone(), out);
                 walk(right, live, out);
+            }
+            // 3.7: `[NOT] EXISTS` keeps or drops its input rows whole; the
+            // input must also keep what the subplan imports from each row.
+            LogicalPlan::SemiApply { input, subplan, .. } => {
+                let imports = crate::exec::subquery_memo::imported_bindings(subplan);
+                let child = match (live, imports) {
+                    (Some(mut set), Some(imports)) => {
+                        set.extend(imports);
+                        Some(set)
+                    }
+                    _ => None,
+                };
+                walk(input, child, out);
+                walk(subplan, None, out);
+            }
+            // 3.7: a hop adds its target (and relationship) to each row and
+            // passes every other binding through; it reads its source, a
+            // bound target, a re-used relationship and the relationships it
+            // must differ from. Its rows keep what is live above plus those.
+            LogicalPlan::Expand {
+                input,
+                source,
+                rel_alias,
+                target_alias,
+                shortest: crate::plan::ShortestMode::None,
+                path_binding: None,
+                unique_rels,
+                ..
+            } if crate::exec::apply_join::carry_enabled() => {
+                let child = live.map(|mut set| {
+                    set.insert(source.clone());
+                    set.insert(target_alias.clone());
+                    if let Some(rel) = rel_alias {
+                        set.insert(rel.clone());
+                    }
+                    set.extend(unique_rels.iter().cloned());
+                    set
+                });
+                if let Some(keep) = &child {
+                    out.insert(plan as *const LogicalPlan as usize, keep.clone());
+                }
+                walk(input, child, out);
+            }
+            // 3.7: a correlated subquery adds its subplan's bindings to each
+            // input row; the input must also keep what the subplan imports.
+            // Its output rows keep what is live above.
+            LogicalPlan::Apply { input, subplan, .. }
+                if crate::exec::apply_join::carry_enabled() =>
+            {
+                if let Some(keep) = &live {
+                    out.insert(plan as *const LogicalPlan as usize, keep.clone());
+                }
+                let imports = crate::exec::subquery_memo::imported_bindings(subplan);
+                let child = match (live, imports) {
+                    (Some(mut set), Some(imports)) => {
+                        set.extend(imports);
+                        Some(set)
+                    }
+                    _ => None,
+                };
+                walk(input, child, out);
+                walk(subplan, None, out);
             }
             // 3.6 c-plan: a per-row node lookup (`UNWIND ... MATCH (b:L {k:
             // x})`) reads its key expressions and adds its alias to each
@@ -20928,26 +23654,29 @@ mod tests {
     /// clone or compare property maps (fifth field report follow-up).
     fn identity_fingerprint_ignores_properties() {
         let id = namidb_core::id::NodeId::new();
-        let slim = RuntimeValue::Node(Box::new(NodeValue {
+        let slim = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
-            labels: std::collections::BTreeSet::from(["A".to_string()]),
-            properties: BTreeMap::new(),
+            labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
+            properties: Default::default(),
         }));
         let mut fat_props = BTreeMap::new();
         fat_props.insert(
             "embedding".to_string(),
             RuntimeValue::Vector(vec![0.5; 768]),
         );
-        let fat = RuntimeValue::Node(Box::new(NodeValue {
+        let fat = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id,
-            labels: std::collections::BTreeSet::from(["A".to_string()]),
-            properties: fat_props,
+            labels: std::collections::BTreeSet::from(["A".to_string()]).into(),
+            properties: fat_props.into(),
         }));
         assert_eq!(fingerprint_value(&slim), fingerprint_value(&fat));
-        let other = RuntimeValue::Node(Box::new(NodeValue {
+        let other = RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
             id: namidb_core::id::NodeId::new(),
-            labels: std::collections::BTreeSet::new(),
-            properties: BTreeMap::new(),
+            labels: std::collections::BTreeSet::new().into(),
+            properties: Default::default(),
         }));
         assert_ne!(fingerprint_value(&slim), fingerprint_value(&other));
     }
@@ -21444,6 +24173,155 @@ mod identity_only_tests {
                 r.identity_only_aliases,
                 r.referenced_aliases
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod neighbour_id_tests {
+    use super::*;
+    use namidb_core::id::{NamespaceId, NodeId};
+    use namidb_core::schema::{EdgeTypeDef, LabelDef, SchemaBuilder};
+    use namidb_storage::{
+        AdjacencyCache, EdgeWriteRecord, NamespacePaths, SessionCaches, WriterSession,
+    };
+    use object_store::memory::InMemory;
+    use object_store::ObjectStore;
+    use std::sync::Arc;
+
+    fn node(i: u16) -> NodeId {
+        let mut b = [0u8; 16];
+        b[..2].copy_from_slice(&i.to_be_bytes());
+        b[15] = 3;
+        NodeId::from_uuid(uuid::Uuid::from_bytes(b))
+    }
+
+    /// The id siblings return the partner of every relationship the view
+    /// reads return, in the same order and multiplicity (self-loops once for
+    /// an undirected read), over files, a resident CSR, the memtable and
+    /// every mode, with the CSR fast path on and off.
+    #[tokio::test]
+    async fn neighbour_ids_are_the_partners_of_the_neighbour_views() {
+        let mut caches = SessionCaches::none();
+        caches.adjacency_cache = Some(Arc::new(AdjacencyCache::new(64 * 1024 * 1024)));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = NamespacePaths::new("tenants", NamespaceId::new("neighbour-ids").unwrap());
+        let mut writer = WriterSession::open_with_caches(store, paths, caches)
+            .await
+            .unwrap();
+        let mut schema = SchemaBuilder::new()
+            .label(LabelDef {
+                name: "P".into(),
+                properties: vec![],
+            })
+            .unwrap();
+        for et in ["A", "B"] {
+            schema = schema
+                .edge_type(EdgeTypeDef {
+                    name: et.into(),
+                    src_label: "P".into(),
+                    dst_label: "P".into(),
+                    properties: vec![],
+                })
+                .unwrap();
+        }
+        let schema = schema.build();
+        let mut state = 0x51_7cc1_b727_220a_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        const N: u64 = 30;
+        for round in 0..3 {
+            for _ in 0..90 {
+                let et = ["A", "B"][next(2) as usize];
+                let src = node(next(N) as u16);
+                // Some self-loops.
+                let dst = if next(9) == 0 {
+                    src
+                } else {
+                    node(next(N) as u16)
+                };
+                if round > 0 && next(4) == 0 {
+                    writer.tombstone_edge(et, src, dst).unwrap();
+                } else {
+                    writer
+                        .upsert_edge(et, src, dst, &EdgeWriteRecord::default())
+                        .unwrap();
+                }
+            }
+            writer.commit_batch().await.unwrap();
+            // The last round stays in the memtable.
+            if round < 2 {
+                writer.flush(schema.clone()).await.unwrap();
+            }
+        }
+        let snapshot = writer.snapshot();
+        // Make both CSRs of both types resident.
+        for et in ["A", "B"] {
+            snapshot.out_edges_via_csr(et, node(0)).await.unwrap();
+            snapshot.in_edges_via_csr(et, node(0)).await.unwrap();
+        }
+        let mut nodes: Vec<NodeId> = (0..N as u16 + 2).map(node).collect();
+        nodes.extend([node(4), node(4), node(1)]);
+        let both = vec!["A".to_string(), "B".to_string()];
+        let one = vec!["B".to_string()];
+        for edge_types in [&both, &one] {
+            for direction in [
+                RelationshipDirection::Right,
+                RelationshipDirection::Left,
+                RelationshipDirection::Both,
+            ] {
+                for mode in [
+                    EdgeReadMode::Topology,
+                    EdgeReadMode::SparseIdentity,
+                    EdgeReadMode::Properties,
+                ] {
+                    let mut previous: Option<(Vec<Vec<EdgeView>>, NeighbourIds)> = None;
+                    for fast in [true, false] {
+                        namidb_storage::set_csr_fast_partners_for_tests(Some(fast));
+                        let views =
+                            read_level_neighbours(&snapshot, edge_types, direction, &nodes, mode)
+                                .await
+                                .unwrap();
+                        let ids = read_level_neighbour_ids(
+                            &snapshot, edge_types, direction, &nodes, mode,
+                        )
+                        .await
+                        .unwrap();
+                        let one_node = read_level_neighbour_ids(
+                            &snapshot,
+                            edge_types,
+                            direction,
+                            &nodes[3..4],
+                            mode,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(ids.keys(), nodes.len());
+                        for (i, node) in nodes.iter().enumerate() {
+                            let want: Vec<NodeId> = views[i]
+                                .iter()
+                                .map(|edge| partner_from(*node, edge))
+                                .collect();
+                            assert_eq!(
+                                ids.of(i),
+                                want.as_slice(),
+                                "{edge_types:?} {direction:?} {mode:?} fast {fast} node {i}"
+                            );
+                        }
+                        assert_eq!(one_node.of(0), ids.of(3));
+                        if let Some((views_on, ids_on)) = previous.take() {
+                            assert_eq!(views, views_on, "{direction:?} {mode:?}");
+                            assert_eq!(ids, ids_on, "{direction:?} {mode:?}");
+                        }
+                        previous = Some((views, ids));
+                    }
+                    namidb_storage::set_csr_fast_partners_for_tests(None);
+                }
+            }
         }
     }
 }

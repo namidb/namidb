@@ -645,6 +645,19 @@ Encoding and uploading the small rebased barrier is the only search-specific
 work allowed in the short install phase; all corpus work remains outside the
 foreground writer lock.
 
+Since 3.7 the proven-empty ranges are kept merged: whenever a flush, a flush
+rebase or a compaction rewrites a state, ranges that touch (one ends where the
+next starts) are joined, and the barrier published in the same commit binds
+the merged list. The ranges are a set of events, so nothing a reader derives
+from them changes; an index whose flushes rarely change it no longer carries
+one range per flush. The rebase checks above therefore compare proven-empty
+ranges as events, not as list prefixes: below the captured frontier the
+current state must prove exactly the captured events empty, and anything else
+it proves empty is newer than the capture. A list that is out of order or
+overlaps is never merged, only rejected by validation. Older engines read
+merged lists unchanged and, as writers, append to them.
+`NAMIDB_MANIFEST_MERGE_EMPTY_RANGES=0` writes lists exactly as 3.6 did.
+
 Recommended triggers are:
 
 - delta segment count (hard cap first, e.g. 8-16);

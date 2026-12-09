@@ -293,6 +293,17 @@ const FORK_MEMORY_ENV: &str = "NAMIDB_CONCURRENT_WRITES_FORK_MEMORY";
 /// epoch bump (3.6.0-rc1).
 const SCAN_MEMO_SKIPS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_SCAN_MEMO_SKIPS";
 const DEFAULT_SCAN_MEMO_SKIPS: usize = 64;
+/// `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` (default 1000): when a
+/// population-scan memo entry expires, ONE statement over the label tries a
+/// fork (the probe) and the others keep going to the writer until the probe
+/// either runs (the label leaves the memo), needs the scan again (the count
+/// restarts) or this long passes without an answer (another probe may go).
+/// `0` lets every statement that arrives after the expiry fork at once, as
+/// 3.6 did: with many writers queued on the label, that herd of forks did
+/// its lookup work over the buffered rows at the same moment, and the
+/// process ran out of memory.
+const SCAN_PROBE_MS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS";
+const DEFAULT_SCAN_PROBE_MS: usize = 1000;
 /// Bytes one read-set key costs (hash-set slot plus overhead).
 pub(crate) const READ_KEY_BYTES: usize = 16;
 /// Granularity of the fork's budget charges.
@@ -323,6 +334,25 @@ pub fn fork_memory_accounting() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off(FORK_MEMORY_ENV))
 }
 
+fn scan_probe_window() -> std::time::Duration {
+    static WINDOW: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        std::time::Duration::from_millis(
+            u64::try_from(env_usize_or(SCAN_PROBE_MS_ENV, DEFAULT_SCAN_PROBE_MS))
+                .unwrap_or(u64::MAX),
+        )
+    })
+}
+
+/// One label of the population-scan memo.
+#[derive(Debug, Clone, Copy)]
+struct ScanMemo {
+    /// Statements the entry still sends to the writer (`u32::MAX`: sticky).
+    left: u32,
+    /// When the probe fork of an expired entry was let through.
+    probe: Option<std::time::Instant>,
+}
+
 fn scan_memo_skips() -> u32 {
     static SKIPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SKIPS.get_or_init(
@@ -339,6 +369,7 @@ static LOG_KEYS_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static READ_KEYS_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static SCAN_MEMO_NOTES: AtomicU64 = AtomicU64::new(0);
 static SCAN_MEMO_EXPIRIES: AtomicU64 = AtomicU64::new(0);
+static SCAN_MEMO_PROBES: AtomicU64 = AtomicU64::new(0);
 static BUDGET_STOPS: AtomicU64 = AtomicU64::new(0);
 
 /// 3.6 c-write: process-wide memory and memo gauges of the concurrent
@@ -352,6 +383,9 @@ pub struct ConcurrentMemoryStats {
     /// Labels noted by the population-scan memo, and memo entries expired.
     pub scan_memo_notes: u64,
     pub scan_memo_expiries: u64,
+    /// Probe forks let through by an expired memo entry (one at a time per
+    /// label, see `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS`).
+    pub scan_memo_probes: u64,
     /// Forks stopped because their staged rows or read set did not fit the
     /// statement's memory budget or the process read-set cap.
     pub budget_stops: u64,
@@ -363,6 +397,7 @@ pub fn memory_stats() -> ConcurrentMemoryStats {
         read_keys: READ_KEYS_TOTAL.load(Ordering::Relaxed),
         scan_memo_notes: SCAN_MEMO_NOTES.load(Ordering::Relaxed),
         scan_memo_expiries: SCAN_MEMO_EXPIRIES.load(Ordering::Relaxed),
+        scan_memo_probes: SCAN_MEMO_PROBES.load(Ordering::Relaxed),
         budget_stops: BUDGET_STOPS.load(Ordering::Relaxed),
     }
 }
@@ -614,8 +649,9 @@ pub struct ConcurrentLog {
     /// with a label scan: statements over them run the pessimistic way,
     /// where the writer's warm index answers them. 3.6 c-write: each entry
     /// counts down the statements it still sends to the writer
-    /// ([`scan_memo_skips`]); at zero a fork is tried again.
-    scan_labels: Mutex<HashMap<String, u32>>,
+    /// ([`scan_memo_skips`]); at zero one probe fork is tried again
+    /// ([`scan_probe_window`]).
+    scan_labels: Mutex<HashMap<String, ScanMemo>>,
 }
 
 impl Default for ConcurrentLog {
@@ -770,15 +806,43 @@ impl ConcurrentLog {
         self.scan_labels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(label.to_string(), scan_memo_skips());
+            .insert(
+                label.to_string(),
+                ScanMemo {
+                    left: scan_memo_skips(),
+                    probe: None,
+                },
+            );
+    }
+
+    /// A fork over `labels` ran without needing a population scan: a probe
+    /// that an expired memo entry let through answered, so the label leaves
+    /// the memo and statements over it fork again.
+    pub fn note_fork_ran(&self, labels: &[&str]) {
+        let mut map = self
+            .scan_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for label in labels {
+            if map.get(*label).is_some_and(|memo| memo.probe.is_some()) {
+                map.remove(*label);
+            }
+        }
     }
 
     /// Whether any of `labels` needed a population scan in a fork. Each
     /// call counts one statement against the labels' memo entries; an entry
     /// that has sent its share of statements to the writer expires, so the
     /// next statement over the label tries a fork again (a point seed may
-    /// answer it now, 3.6 c-write).
+    /// answer it now, 3.6 c-write). That statement is the probe: until it
+    /// answers ([`Self::note_fork_ran`] or [`Self::note_scan_label`]) or the
+    /// probe window passes, every other statement over the label still goes
+    /// to the writer.
     pub fn needs_scan(&self, labels: &[&str]) -> bool {
+        self.needs_scan_within(labels, scan_probe_window())
+    }
+
+    fn needs_scan_within(&self, labels: &[&str], window: std::time::Duration) -> bool {
         let mut map = self
             .scan_labels
             .lock()
@@ -787,20 +851,51 @@ impl ConcurrentLog {
             return false;
         }
         let mut needed = false;
+        let mut probes: Vec<&str> = Vec::new();
         for label in labels {
-            let Some(left) = map.get_mut(*label) else {
+            let Some(memo) = map.get_mut(*label) else {
                 continue;
             };
-            if *left == u32::MAX {
+            if memo.left == u32::MAX {
                 needed = true;
                 continue;
             }
-            *left = left.saturating_sub(1);
-            if *left == 0 {
-                map.remove(*label);
-                SCAN_MEMO_EXPIRIES.fetch_add(1, Ordering::Relaxed);
+            if let Some(since) = memo.probe {
+                if since.elapsed() < window {
+                    // A probe fork over this label is out.
+                    needed = true;
+                } else {
+                    probes.push(label);
+                }
+                continue;
+            }
+            if memo.left > 0 {
+                memo.left -= 1;
+                if memo.left == 0 {
+                    SCAN_MEMO_EXPIRIES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if memo.left == 0 {
+                probes.push(label);
             } else {
                 needed = true;
+            }
+        }
+        if window.is_zero() {
+            // 3.6: an expired entry is gone; every statement forks again.
+            for label in probes {
+                map.remove(label);
+            }
+            return needed;
+        }
+        if !needed {
+            // This statement forks: it is the probe of every expired label.
+            let now = std::time::Instant::now();
+            for label in probes {
+                if let Some(memo) = map.get_mut(label) {
+                    memo.probe = Some(now);
+                    SCAN_MEMO_PROBES.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         needed
@@ -1157,13 +1252,83 @@ mod tests {
             assert!(log.needs_scan(&["A", "B"]));
         }
         assert!(!log.needs_scan(&["A"]), "the last skip expires the entry");
-        assert_eq!(log.scan_memo_len(), 0);
+        if super::scan_probe_window().is_zero() {
+            // `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS=0`: the entry is gone.
+            assert_eq!(log.scan_memo_len(), 0);
+        } else {
+            // The probe ran without a scan: the label leaves the memo.
+            log.note_fork_ran(&["A"]);
+            assert_eq!(log.scan_memo_len(), 0);
+        }
         assert!(!log.needs_scan(&["A"]));
         // A new note restarts the count; an epoch bump clears it.
         log.note_scan_label("A");
         assert!(log.needs_scan(&["A"]));
         log.bump_epoch();
         assert!(!log.needs_scan(&["A"]));
+    }
+
+    /// An expired memo entry lets ONE probe fork through: while it is out,
+    /// the other statements over the label keep going to the writer instead
+    /// of all forking at once; its answer settles the label.
+    #[test]
+    fn an_expired_scan_memo_lets_one_probe_fork_through_at_a_time() {
+        let window = std::time::Duration::from_secs(3600);
+        let log = super::ConcurrentLog::default();
+        let expire = |log: &super::ConcurrentLog| {
+            log.note_scan_label("A");
+            let skips = super::scan_memo_skips();
+            assert_ne!(skips, u32::MAX);
+            for _ in 1..skips {
+                assert!(log.needs_scan_within(&["A"], window));
+            }
+        };
+        expire(&log);
+        assert!(!log.needs_scan_within(&["A"], window), "the probe forks");
+        for _ in 0..64 {
+            assert!(
+                log.needs_scan_within(&["A"], window),
+                "a second fork waits for the probe's answer"
+            );
+        }
+        log.note_fork_ran(&["A"]);
+        assert_eq!(log.scan_memo_len(), 0, "the probe ran: :A left the memo");
+        assert!(!log.needs_scan_within(&["A"], window));
+
+        // The probe needed the scan again: the count restarts.
+        let log = super::ConcurrentLog::default();
+        expire(&log);
+        assert!(!log.needs_scan_within(&["A"], window));
+        log.note_scan_label("A");
+        assert!(log.needs_scan_within(&["A"], window));
+
+        // A probe that never answers: after the window, one more goes.
+        let log = super::ConcurrentLog::default();
+        expire(&log);
+        assert!(!log.needs_scan_within(&["A"], window));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let short = std::time::Duration::from_millis(1);
+        assert!(!log.needs_scan_within(&["A"], short), "a new probe goes");
+        assert!(log.needs_scan_within(&["A"], window), "one at a time again");
+
+        // An expired label held back by a counting one is not probed.
+        let log = super::ConcurrentLog::default();
+        expire(&log);
+        log.note_scan_label("B");
+        assert!(log.needs_scan_within(&["A", "B"], window));
+        assert!(
+            !log.needs_scan_within(&["A"], window),
+            "A's probe is still free"
+        );
+
+        // A zero window (`NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS=0`) is 3.6:
+        // every statement after the expiry forks at once.
+        let log = super::ConcurrentLog::default();
+        expire(&log);
+        let zero = std::time::Duration::ZERO;
+        for _ in 0..64 {
+            assert!(!log.needs_scan_within(&["A"], zero));
+        }
     }
 
     use super::*;

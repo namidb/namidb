@@ -150,19 +150,33 @@ impl SearchFlushManifestUpdate {
                 return Ok(None);
             }
             let appended = |old: usize, new: usize, max: usize| new >= old && new - old <= max;
+            // The flush's own event, which it either gave a segment or
+            // proved empty. Its proven-empty list may have been merged (3.7
+            // S7), so it is compared with the base's as a set of events: the
+            // same events below the base's frontier, plus at most this one.
+            let event = SearchEventRange::new(
+                before.next_event_seq,
+                before.next_event_seq.saturating_add(1),
+            );
+            let flushed_empty = crate::manifest_slim::event_set(&flushed.proven_empty_event_ranges);
+            let before_empty = crate::manifest_slim::event_set(&before.proven_empty_event_ranges);
+            let proved_event_empty = flushed_empty != before_empty;
             if flushed.next_event_seq != before.next_event_seq.saturating_add(1)
                 || flushed.base_frontier != before.base_frontier
                 || !appended(before.segments.len(), flushed.segments.len(), 1)
                 || flushed.segments[..before.segments.len()] != before.segments[..]
                 || !appended(before.coverage.len(), flushed.coverage.len(), 1)
                 || flushed.coverage[..before.coverage.len()] != before.coverage[..]
-                || !appended(
-                    before.proven_empty_event_ranges.len(),
-                    flushed.proven_empty_event_ranges.len(),
-                    1,
+                || !crate::manifest_slim::same_events_below(
+                    &before.proven_empty_event_ranges,
+                    &flushed.proven_empty_event_ranges,
+                    before.next_event_seq,
                 )
-                || flushed.proven_empty_event_ranges[..before.proven_empty_event_ranges.len()]
-                    != before.proven_empty_event_ranges[..]
+                || (proved_event_empty
+                    && crate::manifest_slim::events_from(
+                        &flushed.proven_empty_event_ranges,
+                        before.next_event_seq,
+                    ) != [event])
             {
                 return Ok(None);
             }
@@ -181,11 +195,12 @@ impl SearchFlushManifestUpdate {
             state
                 .coverage
                 .extend(flushed.coverage[before.coverage.len()..].iter().cloned());
-            state.proven_empty_event_ranges.extend(
-                flushed.proven_empty_event_ranges[before.proven_empty_event_ranges.len()..]
-                    .iter()
-                    .copied(),
-            );
+            if proved_event_empty {
+                state.proven_empty_event_ranges.push(event);
+            }
+            // The barrier below binds the merged list (rewritten in this
+            // same commit, as for every state change).
+            crate::manifest_slim::merge_if_enabled(&mut state.proven_empty_event_ranges);
             if let Some(old_barrier) = state.compat_barrier_sst_id {
                 rebased.retired_descriptor_ids.insert(old_barrier);
             }
@@ -1294,6 +1309,9 @@ fn finish_state(
     plan: &mut SearchFlushPlan,
 ) -> Result<()> {
     state.next_event_seq = event.end;
+    // 3.7 S7: adjacent proven-empty ranges say exactly what their union
+    // says; merge them before the barrier below binds the state.
+    crate::manifest_slim::merge_if_enabled(&mut state.proven_empty_event_ranges);
     state.coverage.push(SearchCoverage {
         node_sst_id: node_sst.id,
         node_sst_max_lsn: node_sst.max_lsn,

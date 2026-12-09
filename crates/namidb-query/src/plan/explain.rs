@@ -1068,6 +1068,16 @@ fn format_aggregate(agg: &AggregateExpr) -> String {
             arg,
             percentile
         ),
+        AggregateExpr::FirstBy { arg, keys } => {
+            let keys: Vec<String> = keys
+                .iter()
+                .map(|k| match k.direction {
+                    OrderDirection::Desc => format!("{} DESC", k.expression),
+                    OrderDirection::Asc => format!("{} ASC", k.expression),
+                })
+                .collect();
+            format!("firstBy({}, [{}])", arg, keys.join(", "))
+        }
     }
 }
 
@@ -1182,6 +1192,12 @@ pub fn collect_route_notes(
                 )
             };
             out.push(note);
+        }
+        // 3.7: a top-k ranked below its trailing Expand.
+        LogicalPlan::TopN { input, keys, .. } => {
+            if let Some(note) = crate::optimize::topn_below_expand::route_note(input, keys) {
+                out.push(note);
+            }
         }
         _ => {}
     }

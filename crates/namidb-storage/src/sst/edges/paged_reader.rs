@@ -39,7 +39,7 @@ use crate::sst::edges::format::{
     SECTION_PROPERTY_STREAM, SECTION_SST_BINDING,
 };
 use crate::sst::edges::property_pages::{
-    decode_property_page, PropertyPageIndex, PROPERTY_PAGES_HEADER_LEN,
+    decode_property_page, PropertyPageEntry, PropertyPageIndex, PROPERTY_PAGES_HEADER_LEN,
 };
 use crate::sst::edges::reader::{EdgeLookup, EdgePointLookup, EdgeRowProjection, EdgeSstReader};
 use crate::sst::edges::EdgeDirection;
@@ -59,6 +59,18 @@ pub const MAX_CACHED_EDGE_FENCE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_UNFENCED_KEY_IDS_BYTES: u64 = 1024 * 1024;
 /// Transient verified pages retained by one dense endpoint binary search.
 const MAX_DENSE_PROBE_PAGES: usize = 4;
+/// Keys one [`PagedEdgeReader::lookup_many`] round resolves together. It
+/// bounds the verified pages a round holds at once.
+const LOOKUP_MANY_CHUNK_KEYS: usize = 128;
+/// Checksum pages a batched lookup reads at once.
+const LOOKUP_MANY_PAGE_READS: usize = 8;
+
+/// Verified checksum pages of one batched lookup level, keyed by section
+/// offset and page index. Dropped at the end of the level.
+#[derive(Debug, Default)]
+struct VerifiedPages {
+    pages: HashMap<(u64, u64), Bytes>,
+}
 
 #[derive(Debug, Default)]
 struct IoCounters {
@@ -260,6 +272,136 @@ impl PinnedEdgeObject {
         let slice_end = usize::try_from(relative.end - expanded_start)
             .map_err(|_| self.corrupted("section slice end does not fit usize"))?;
         Ok(bytes.slice(slice_start..slice_end))
+    }
+
+    /// Checksum page size and the page indices `relative` touches in
+    /// `entry`, or `None` for an empty range.
+    fn page_span(
+        &self,
+        entry: &SectionEntry,
+        relative: &Range<u64>,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        if relative.start > relative.end || relative.end > entry.length {
+            return Err(self.corrupted(format!(
+                "relative section range [{}, {}) outside '{}' length {}",
+                relative.start, relative.end, entry.name, entry.length
+            )));
+        }
+        if relative.is_empty() {
+            return Ok(None);
+        }
+        let directory = self.page_checksums.get().ok_or_else(|| {
+            self.corrupted(
+                "partial edge section read refused because this wire version has no page checksums",
+            )
+        })?;
+        let page_size = u64::from(directory.page_size);
+        Ok(Some((
+            page_size,
+            relative.start / page_size,
+            (relative.end - 1) / page_size,
+        )))
+    }
+
+    /// Read and verify every checksum page of `entry` that one of `ranges`
+    /// touches and `pages` does not hold yet, a few at a time.
+    async fn prefetch_pages(
+        &self,
+        entry: &SectionEntry,
+        ranges: &[Range<u64>],
+        pages: &mut VerifiedPages,
+    ) -> Result<()> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        let mut wanted: Vec<u64> = Vec::new();
+        let mut page_size = 0;
+        for range in ranges {
+            let Some((size, first, last)) = self.page_span(entry, range)? else {
+                continue;
+            };
+            page_size = size;
+            for page in first..=last {
+                if !pages.pages.contains_key(&(entry.offset, page)) {
+                    wanted.push(page);
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        let length = entry.length;
+        let fetched: Vec<(u64, Bytes)> = stream::iter(wanted)
+            .map(|page| async move {
+                let start = page
+                    .checked_mul(page_size)
+                    .ok_or_else(|| self.corrupted("section page offset overflows u64"))?;
+                let end = start.saturating_add(page_size).min(length);
+                // A whole aligned page: `read_section_range` verifies
+                // exactly this page's checksum.
+                self.read_section_range(entry, start..end)
+                    .await
+                    .map(|bytes| (page, bytes))
+            })
+            .buffered(LOOKUP_MANY_PAGE_READS)
+            .try_collect()
+            .await?;
+        for (page, bytes) in fetched {
+            pages.pages.insert((entry.offset, page), bytes);
+        }
+        Ok(())
+    }
+
+    /// `relative` of `entry` from verified pages, reading the pages
+    /// `pages` lacks. Same bytes as [`Self::read_section_range`].
+    async fn read_section_range_paged(
+        &self,
+        entry: &SectionEntry,
+        relative: Range<u64>,
+        pages: &mut VerifiedPages,
+    ) -> Result<Bytes> {
+        let Some((page_size, first, last)) = self.page_span(entry, &relative)? else {
+            return Ok(Bytes::new());
+        };
+        self.prefetch_pages(entry, std::slice::from_ref(&relative), pages)
+            .await?;
+        let page_bytes = |page: u64| -> Result<&Bytes> {
+            pages
+                .pages
+                .get(&(entry.offset, page))
+                .ok_or_else(|| Error::invariant("verified edge page missing after prefetch"))
+        };
+        let local = |offset: u64, page: u64| -> Result<usize> {
+            usize::try_from(offset - page * page_size)
+                .map_err(|_| self.corrupted("section slice offset does not fit usize"))
+        };
+        if first == last {
+            let page = page_bytes(first)?;
+            let start = local(relative.start, first)?;
+            let end = local(relative.end, first)?;
+            return page
+                .get(start..end)
+                .map(|_| page.slice(start..end))
+                .ok_or_else(|| self.corrupted("verified section page is truncated"));
+        }
+        let mut out = Vec::with_capacity(
+            usize::try_from(relative.end - relative.start)
+                .map_err(|_| self.corrupted("section range length does not fit usize"))?,
+        );
+        for page in first..=last {
+            let bytes = page_bytes(page)?;
+            let page_start = page * page_size;
+            let from = relative.start.max(page_start);
+            let to = relative.end.min(page_start + bytes.len() as u64);
+            let slice = bytes
+                .get(local(from, page)?..local(to, page)?)
+                .ok_or_else(|| self.corrupted("verified section page is truncated"))?;
+            out.extend_from_slice(slice);
+        }
+        if out.len() as u64 != relative.end - relative.start {
+            return Err(self.corrupted("verified section pages did not cover the range"));
+        }
+        Ok(Bytes::from(out))
     }
 
     fn corrupted(&self, detail: impl Into<String>) -> Error {
@@ -617,6 +759,194 @@ impl PagedEdgeReader {
         Ok(Some(out))
     }
 
+    /// [`Self::read_property_rows`] of every range in `rows`, in the same
+    /// order: the same values, with the page index read and parsed once and
+    /// each property page read and decoded once for all the ranges.
+    /// `None` when the SST has no such stream.
+    pub async fn read_property_rows_many(
+        &self,
+        name: &str,
+        rows: &[Range<u64>],
+    ) -> Result<Option<Vec<Vec<Option<String>>>>> {
+        for range in rows {
+            if range.start > range.end || range.end > self.footer.edge_count {
+                return Err(self.object.corrupted(format!(
+                    "property row range [{}, {}) exceeds edge_count {}",
+                    range.start, range.end, self.footer.edge_count
+                )));
+            }
+        }
+        let Some(entry) = self.footer.find(SECTION_PROPERTY_STREAM, name) else {
+            return Ok(None);
+        };
+        if !matches!(
+            entry.codec,
+            CODEC_PROPERTY_PAGED_NONE | CODEC_PROPERTY_PAGED_ZSTD
+        ) {
+            let eager = self.eager_reader().await?;
+            let values = if name == OVERFLOW_JSON_NAME {
+                eager.read_overflow_strings()?
+            } else {
+                eager.read_declared_property_strings(name)?
+            };
+            let Some(values) = values else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for range in rows {
+                let start = usize::try_from(range.start)
+                    .map_err(|_| Error::invariant("property row start does not fit usize"))?;
+                let end = usize::try_from(range.end)
+                    .map_err(|_| Error::invariant("property row end does not fit usize"))?;
+                out.push(values[start..end].to_vec());
+            }
+            return Ok(Some(out));
+        }
+        if rows.iter().all(|range| range.is_empty()) {
+            return Ok(Some(vec![Vec::new(); rows.len()]));
+        }
+
+        let header = self
+            .object
+            .read_section_range(entry, 0..PROPERTY_PAGES_HEADER_LEN as u64)
+            .await?;
+        let prefix_len = PropertyPageIndex::required_prefix_len(&header, entry.length)?;
+        let prefix = self
+            .object
+            .read_section_range(entry, 0..prefix_len as u64)
+            .await?;
+        let index = PropertyPageIndex::parse_prefix(&prefix, entry.length)?;
+        if index.row_count != self.footer.edge_count {
+            return Err(self.object.corrupted(format!(
+                "property stream '{name}' rows {} != edge_count {}",
+                index.row_count, self.footer.edge_count
+            )));
+        }
+        let mut page_ends = Vec::with_capacity(index.entries.len());
+        for page in &index.entries {
+            page_ends.push(
+                page.first_row
+                    .checked_add(u64::from(page.row_count))
+                    .ok_or_else(|| self.object.corrupted("property page row end exceeds u64"))?,
+            );
+        }
+        let mut decoded_pages: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for range in rows {
+            let mut values = Vec::with_capacity(
+                usize::try_from(range.end - range.start)
+                    .map_err(|_| Error::invariant("property row range does not fit usize"))?,
+            );
+            if !range.is_empty() {
+                for (page_index, page) in index.entries.iter().enumerate() {
+                    let page_end = page_ends[page_index];
+                    if page_end <= range.start || page.first_row >= range.end {
+                        continue;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        decoded_pages.entry(page_index)
+                    {
+                        let encoded_end =
+                            page.offset.checked_add(page.encoded_len).ok_or_else(|| {
+                                self.object.corrupted("property page byte end exceeds u64")
+                            })?;
+                        let encoded = self
+                            .object
+                            .read_section_range(entry, page.offset..encoded_end)
+                            .await?;
+                        let decoded = decode_property_page(
+                            &encoded,
+                            *page,
+                            entry.codec == CODEC_PROPERTY_PAGED_ZSTD,
+                        )
+                        .map_err(|error| with_object_path(error, self.object.path()))?;
+                        slot.insert(decoded);
+                    }
+                    let decoded = &decoded_pages[&page_index];
+                    let take_start = range.start.saturating_sub(page.first_row) as usize;
+                    let take_end = (range.end.min(page_end) - page.first_row) as usize;
+                    values.extend_from_slice(&decoded[take_start..take_end]);
+                }
+            }
+            if values.len() as u64 != range.end - range.start {
+                return Err(self
+                    .object
+                    .corrupted("property pages did not cover the requested row range"));
+            }
+            out.push(values);
+        }
+        Ok(Some(out))
+    }
+
+    /// 3.7: the page directory of property stream `name`, for callers that
+    /// keep decoded pages (`crate::edge_property_pages`). `Ok(None)` when the
+    /// SST has no such stream, `Ok(Some(None))` when the stream is not paged
+    /// (a legacy Arrow stream: read it with [`Self::read_property_rows`]).
+    /// Validated exactly as [`Self::read_property_rows_many`] validates it.
+    pub(crate) async fn property_page_directory(
+        &self,
+        name: &str,
+    ) -> Result<Option<Option<Vec<PropertyPageEntry>>>> {
+        let Some(entry) = self.footer.find(SECTION_PROPERTY_STREAM, name) else {
+            return Ok(None);
+        };
+        if !matches!(
+            entry.codec,
+            CODEC_PROPERTY_PAGED_NONE | CODEC_PROPERTY_PAGED_ZSTD
+        ) {
+            return Ok(Some(None));
+        }
+        let header = self
+            .object
+            .read_section_range(entry, 0..PROPERTY_PAGES_HEADER_LEN as u64)
+            .await?;
+        let prefix_len = PropertyPageIndex::required_prefix_len(&header, entry.length)?;
+        let prefix = self
+            .object
+            .read_section_range(entry, 0..prefix_len as u64)
+            .await?;
+        let index = PropertyPageIndex::parse_prefix(&prefix, entry.length)?;
+        if index.row_count != self.footer.edge_count {
+            return Err(self.object.corrupted(format!(
+                "property stream '{name}' rows {} != edge_count {}",
+                index.row_count, self.footer.edge_count
+            )));
+        }
+        Ok(Some(Some(index.entries)))
+    }
+
+    /// 3.7: every row of one page of the paged property stream `name`, read
+    /// and checked exactly as [`Self::read_property_rows_many`] reads it.
+    /// `page` comes from [`Self::property_page_directory`].
+    pub(crate) async fn read_property_page(
+        &self,
+        name: &str,
+        page: PropertyPageEntry,
+    ) -> Result<Vec<Option<String>>> {
+        let entry = self
+            .footer
+            .find(SECTION_PROPERTY_STREAM, name)
+            .ok_or_else(|| {
+                self.object
+                    .corrupted("property stream vanished from the footer")
+            })?;
+        let encoded_end = page
+            .offset
+            .checked_add(page.encoded_len)
+            .ok_or_else(|| self.object.corrupted("property page byte end exceeds u64"))?;
+        let encoded = self
+            .object
+            .read_section_range(entry, page.offset..encoded_end)
+            .await?;
+        decode_property_page(&encoded, page, entry.codec == CODEC_PROPERTY_PAGED_ZSTD)
+            .map_err(|error| with_object_path(error, self.object.path()))
+    }
+
+    /// Rows in this SST (the property streams' row count).
+    pub(crate) fn edge_row_count(&self) -> u64 {
+        self.footer.edge_count
+    }
+
     /// Resolve a key to its sorted key-array position.
     pub async fn position_of(&self, key: &[u8; 16]) -> Result<Option<u64>> {
         if !self.range_complete {
@@ -708,6 +1038,276 @@ impl PagedEdgeReader {
             tombstones,
             edge_offset,
         }))
+    }
+
+    /// [`Self::lookup`] of every key in `keys`, in the same order: the same
+    /// results, read level by level. The keys of one round
+    /// ([`LOOKUP_MANY_CHUNK_KEYS`] of them) first resolve their positions
+    /// (each key-index window read and checked once), then their offset
+    /// and ordinal rows, then their partner blocks, LSNs and tombstone bits,
+    /// each checksum page read and verified once per level instead of once
+    /// per key. Sorted keys share the most pages; any order is correct.
+    pub async fn lookup_many(&self, keys: &[[u8; 16]]) -> Result<Vec<Option<EdgeLookup>>> {
+        let mut out = Vec::with_capacity(keys.len());
+        if !self.range_complete {
+            for key in keys {
+                out.push(self.lookup(key).await?);
+            }
+            return Ok(out);
+        }
+        for chunk in keys.chunks(LOOKUP_MANY_CHUNK_KEYS) {
+            out.extend(self.lookup_round(chunk).await?);
+        }
+        Ok(out)
+    }
+
+    async fn lookup_round(&self, keys: &[[u8; 16]]) -> Result<Vec<Option<EdgeLookup>>> {
+        // Level 1: key positions.
+        let positions = self.positions_many(keys).await?;
+
+        // Level 2: offset and ordinal rows of every found key.
+        let offsets = required_section(&self.object, &self.footer, SECTION_OFFSETS)?;
+        let ordinals = required_section(&self.object, &self.footer, SECTION_EDGE_ORDINALS)?;
+        let stride = self.offset_width.bytes() as u64;
+        let mut offset_ranges = Vec::new();
+        let mut ordinal_ranges = Vec::new();
+        for index in positions.iter().flatten() {
+            let offsets_start = index
+                .checked_mul(stride)
+                .ok_or_else(|| Error::invariant("offset row start overflows u64"))?;
+            let ordinal_start = index
+                .checked_mul(8)
+                .ok_or_else(|| Error::invariant("ordinal row start overflows u64"))?;
+            offset_ranges.push(
+                offsets_start
+                    ..offsets_start
+                        .checked_add(stride * 2)
+                        .ok_or_else(|| Error::invariant("offset row end overflows u64"))?,
+            );
+            ordinal_ranges.push(
+                ordinal_start
+                    ..ordinal_start
+                        .checked_add(16)
+                        .ok_or_else(|| Error::invariant("ordinal row end overflows u64"))?,
+            );
+        }
+        let mut descriptors: Vec<Option<LocatedBlockDescriptor>> = Vec::with_capacity(keys.len());
+        {
+            let mut offset_pages = VerifiedPages::default();
+            let mut ordinal_pages = VerifiedPages::default();
+            tokio::try_join!(
+                self.object
+                    .prefetch_pages(offsets, &offset_ranges, &mut offset_pages),
+                self.object
+                    .prefetch_pages(ordinals, &ordinal_ranges, &mut ordinal_pages)
+            )?;
+            let mut found = offset_ranges.into_iter().zip(ordinal_ranges);
+            for position in &positions {
+                let Some(index) = position else {
+                    descriptors.push(None);
+                    continue;
+                };
+                let (offset_range, ordinal_range) = found
+                    .next()
+                    .ok_or_else(|| Error::invariant("batched lookup lost a key position"))?;
+                let offset_bytes = self
+                    .object
+                    .read_section_range_paged(offsets, offset_range, &mut offset_pages)
+                    .await?;
+                let ordinal_bytes = self
+                    .object
+                    .read_section_range_paged(ordinals, ordinal_range, &mut ordinal_pages)
+                    .await?;
+                descriptors.push(Some(self.block_descriptor(
+                    *index,
+                    &offset_bytes,
+                    &ordinal_bytes,
+                )?));
+            }
+        }
+
+        // Level 3: partner blocks, LSNs and tombstone bits.
+        let partners = required_section(&self.object, &self.footer, SECTION_PARTNERS)?;
+        let lsn_entry = required_section(&self.object, &self.footer, SECTION_PER_EDGE_LSN)?;
+        let tomb_entry = self.footer.find_kind(SECTION_PER_EDGE_TOMBSTONES);
+        let mut partner_ranges = Vec::new();
+        let mut lsn_ranges = Vec::new();
+        let mut tomb_ranges = Vec::new();
+        for descriptor in descriptors.iter().flatten() {
+            let block_len = descriptor.partner_range.end - descriptor.partner_range.start;
+            validate_partner_block_read_bounds(descriptor.degree, block_len)
+                .map_err(|error| with_object_path(error, self.object.path()))?;
+            partner_ranges.push(descriptor.partner_range.clone());
+            let (edge_start, edge_end) = edge_span(descriptor)?;
+            lsn_ranges.push(
+                edge_start
+                    .checked_mul(8)
+                    .ok_or_else(|| Error::invariant("LSN byte start overflows u64"))?
+                    ..edge_end
+                        .checked_mul(8)
+                        .ok_or_else(|| Error::invariant("LSN byte end overflows u64"))?,
+            );
+            tomb_ranges.push(
+                edge_start / 8
+                    ..edge_end
+                        .checked_add(7)
+                        .ok_or_else(|| Error::invariant("tombstone end rounds past u64"))?
+                        / 8,
+            );
+        }
+        let mut partner_pages = VerifiedPages::default();
+        let mut lsn_pages = VerifiedPages::default();
+        let mut tomb_pages = VerifiedPages::default();
+        tokio::try_join!(
+            self.object
+                .prefetch_pages(partners, &partner_ranges, &mut partner_pages),
+            self.object
+                .prefetch_pages(lsn_entry, &lsn_ranges, &mut lsn_pages),
+            async {
+                match tomb_entry {
+                    Some(entry) => {
+                        self.object
+                            .prefetch_pages(entry, &tomb_ranges, &mut tomb_pages)
+                            .await
+                    }
+                    None => Ok(()),
+                }
+            }
+        )?;
+        let mut out = Vec::with_capacity(keys.len());
+        let mut ranges = partner_ranges.into_iter().zip(lsn_ranges).zip(tomb_ranges);
+        for descriptor in descriptors {
+            let Some(descriptor) = descriptor else {
+                out.push(None);
+                continue;
+            };
+            let ((partner_range, lsn_range), tomb_range) = ranges
+                .next()
+                .ok_or_else(|| Error::invariant("batched lookup lost a partner block"))?;
+            let block = self
+                .object
+                .read_section_range_paged(partners, partner_range, &mut partner_pages)
+                .await?;
+            let (partner_ids, consumed) = read_partner_block_expected(&block, 0, descriptor.degree)
+                .map_err(|error| with_object_path(error, self.object.path()))?;
+            if consumed != block.len() {
+                return Err(self.object.corrupted(format!(
+                    "partner block consumed {consumed} bytes, expected {}",
+                    block.len()
+                )));
+            }
+            let (edge_start, edge_end) = edge_span(&descriptor)?;
+            let lsn_bytes = self
+                .object
+                .read_section_range_paged(lsn_entry, lsn_range, &mut lsn_pages)
+                .await?;
+            let tomb_bytes = match tomb_entry {
+                Some(entry) => Some(
+                    self.object
+                        .read_section_range_paged(entry, tomb_range.clone(), &mut tomb_pages)
+                        .await?,
+                ),
+                None => None,
+            };
+            let tomb_bit_base = if tomb_entry.is_some() {
+                tomb_range.start * 8
+            } else {
+                0
+            };
+            let (lsns, tombstones) = self.decode_edge_metadata(
+                edge_start,
+                edge_end,
+                descriptor.degree,
+                &lsn_bytes,
+                tomb_bytes.as_deref(),
+                tomb_bit_base,
+            )?;
+            let edge_offset = usize::try_from(descriptor.edge_start)
+                .map_err(|_| Error::invariant("edge ordinal does not fit usize"))?;
+            out.push(Some(EdgeLookup {
+                partners: partner_ids,
+                lsns,
+                tombstones,
+                edge_offset,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// [`Self::position_of`] of every key, reading and checking each
+    /// key-index window once.
+    async fn positions_many(&self, keys: &[[u8; 16]]) -> Result<Vec<Option<u64>>> {
+        let in_range = |key: &[u8; 16]| {
+            self.footer.key_count != 0
+                && key >= &self.footer.min_key_id
+                && key <= &self.footer.max_key_id
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        if let Some(key_ids) = self.unfenced_key_ids.as_ref() {
+            for key in keys {
+                out.push(if in_range(key) {
+                    binary_search_fixed_16(key_ids, key)?.map(|idx| idx as u64)
+                } else {
+                    None
+                });
+            }
+            return Ok(out);
+        }
+        let Some(fence) = self.fence_index.as_ref() else {
+            for key in keys {
+                out.push(self.position_of(key).await?);
+            }
+            return Ok(out);
+        };
+        let key_entry = required_section(&self.object, &self.footer, SECTION_KEY_IDS)?;
+        let brackets: Vec<Option<(u64, u64)>> = keys
+            .iter()
+            .map(|key| {
+                if !in_range(key) {
+                    return None;
+                }
+                let (lo, hi) = fence.bracket_for(key, self.footer.key_count);
+                (lo < hi).then_some((lo, hi))
+            })
+            .collect();
+        let mut windows: Vec<(u64, u64)> = brackets.iter().flatten().copied().collect();
+        windows.sort_unstable();
+        windows.dedup();
+        let mut ranges = Vec::with_capacity(windows.len());
+        for (lo, hi) in &windows {
+            let start = lo
+                .checked_mul(16)
+                .ok_or_else(|| Error::invariant("key window start overflows u64"))?;
+            let end = hi
+                .checked_mul(16)
+                .ok_or_else(|| Error::invariant("key window end overflows u64"))?;
+            ranges.push(start..end);
+        }
+        let mut pages = VerifiedPages::default();
+        self.object
+            .prefetch_pages(key_entry, &ranges, &mut pages)
+            .await?;
+        let mut checked: HashMap<(u64, u64), Bytes> = HashMap::with_capacity(windows.len());
+        for ((lo, hi), range) in windows.into_iter().zip(ranges) {
+            let window = self
+                .object
+                .read_section_range_paged(key_entry, range, &mut pages)
+                .await?;
+            validate_sorted_key_window(&self.object, &window, lo, hi, fence)?;
+            checked.insert((lo, hi), window);
+        }
+        for (key, bracket) in keys.iter().zip(brackets) {
+            out.push(match bracket {
+                Some((lo, hi)) => {
+                    let window = checked
+                        .get(&(lo, hi))
+                        .ok_or_else(|| Error::invariant("batched lookup lost a key window"))?;
+                    binary_search_fixed_16(window, key)?.map(|offset| lo + offset as u64)
+                }
+                None => None,
+            });
+        }
+        Ok(out)
     }
 
     /// The edges of the keys from `first_key` on, in stored order, for a
@@ -1085,8 +1685,20 @@ impl PagedEdgeReader {
             self.object
                 .read_section_range(ordinals, ordinal_start..ordinal_end)
         )?;
-        let partner_start = read_offset(&offset_bytes, 0, self.offset_width)?;
-        let partner_end = read_offset(&offset_bytes, self.offset_width.bytes(), self.offset_width)?;
+        self.block_descriptor(index, &offset_bytes, &ordinal_bytes)
+            .map(Some)
+    }
+
+    /// The partner range and edge ordinals of key `index` from its two
+    /// offset rows and two ordinal rows, checked against the section bounds.
+    fn block_descriptor(
+        &self,
+        index: u64,
+        offset_bytes: &[u8],
+        ordinal_bytes: &[u8],
+    ) -> Result<LocatedBlockDescriptor> {
+        let partner_start = read_offset(offset_bytes, 0, self.offset_width)?;
+        let partner_end = read_offset(offset_bytes, self.offset_width.bytes(), self.offset_width)?;
         if partner_start >= partner_end {
             return Err(self.object.corrupted(format!(
                 "key index {index} has invalid partner range [{partner_start}, {partner_end})"
@@ -1100,8 +1712,8 @@ impl PagedEdgeReader {
             )));
         }
 
-        let edge_start = read_u64_pair_start(&ordinal_bytes)?;
-        let edge_end = read_u64_pair_end(&ordinal_bytes)?;
+        let edge_start = read_u64_pair_start(ordinal_bytes)?;
+        let edge_end = read_u64_pair_end(ordinal_bytes)?;
         if edge_start >= edge_end || edge_end > self.footer.edge_count {
             return Err(self.object.corrupted(format!(
                 "key index {index} has invalid edge ordinal range [{edge_start}, {edge_end})"
@@ -1109,11 +1721,11 @@ impl PagedEdgeReader {
         }
         let degree = usize::try_from(edge_end - edge_start)
             .map_err(|_| Error::invariant("edge degree does not fit usize"))?;
-        Ok(Some(LocatedBlockDescriptor {
+        Ok(LocatedBlockDescriptor {
             partner_range: partner_start..partner_end,
             edge_start,
             degree,
-        }))
+        })
     }
 
     async fn read_edge_metadata(
@@ -1158,6 +1770,28 @@ impl PagedEdgeReader {
             )
         };
 
+        self.decode_edge_metadata(
+            edge_start,
+            edge_end,
+            degree,
+            &lsn_bytes,
+            tomb_bytes.as_deref(),
+            tomb_bit_base,
+        )
+    }
+
+    /// LSNs and tombstone bits of edges `[edge_start, edge_end)` from their
+    /// LSN rows and (when the SST has tombstones) the tombstone bytes that
+    /// start at bit `tomb_bit_base`.
+    fn decode_edge_metadata(
+        &self,
+        edge_start: u64,
+        edge_end: u64,
+        degree: usize,
+        lsn_bytes: &[u8],
+        tomb_bytes: Option<&[u8]>,
+        tomb_bit_base: u64,
+    ) -> Result<(Vec<u64>, Vec<bool>)> {
         let mut lsns = Vec::with_capacity(degree);
         for row in lsn_bytes.as_chunks::<8>().0 {
             lsns.push(u64::from_le_bytes(*row));
@@ -1602,6 +2236,17 @@ fn read_u64_pair_start(bytes: &[u8]) -> Result<u64> {
     read_u64(bytes)
 }
 
+/// `[edge_start, edge_end)` of a located block.
+fn edge_span(descriptor: &LocatedBlockDescriptor) -> Result<(u64, u64)> {
+    let degree = u64::try_from(descriptor.degree)
+        .map_err(|_| Error::invariant("edge degree exceeds u64"))?;
+    let end = descriptor
+        .edge_start
+        .checked_add(degree)
+        .ok_or_else(|| Error::invariant("edge metadata range overflows u64"))?;
+    Ok((descriptor.edge_start, end))
+}
+
 fn read_u64_pair_end(bytes: &[u8]) -> Result<u64> {
     read_u64(
         bytes
@@ -1731,6 +2376,72 @@ pub(crate) mod tests {
             stats.range_requests > 0 && stats.bytes_read > 0,
             "v1.2 lookup must be served by authenticated ranges"
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_many_matches_per_key_lookups_and_reads_fewer_ranges() {
+        // Fenced (stride 64) and unfenced (fence_threshold above the key
+        // count) bodies, degrees 1 and 3, tombstones every 997 edges.
+        for (key_count, degree, stride) in [(4_096u64, 3u64, 64u32), (9_000, 1, 256), (3, 2, 64)] {
+            let body = write_body(key_count, degree, stride);
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = Path::from(format!("edge/many-{key_count}.sst"));
+            put_body(&store, &path, body.clone()).await;
+            let per_key = PagedEdgeReader::open(store.clone(), path.clone())
+                .await
+                .unwrap();
+            let batched = PagedEdgeReader::open(store, path).await.unwrap();
+            // Present keys in sorted and shuffled order, keys between two
+            // stored keys, below and above the key range, and repeats.
+            let mut keys: Vec<[u8; 16]> = (0..key_count).step_by(7).map(|k| id(1, k)).collect();
+            keys.push(id(0, 5));
+            keys.push(id(1, key_count + 3));
+            keys.push(id(3, 0));
+            let mut between = id(1, key_count / 2);
+            between[15] ^= 0x80;
+            keys.push(between);
+            keys.push(id(1, 0));
+            let mut shuffled = keys.clone();
+            shuffled.reverse();
+            shuffled.rotate_left(keys.len() / 3);
+            for order in [keys, shuffled] {
+                let before = batched.io_stats().range_requests;
+                let got = batched.lookup_many(&order).await.unwrap();
+                let batch_requests = batched.io_stats().range_requests - before;
+                assert_eq!(got.len(), order.len());
+                let before = per_key.io_stats().range_requests;
+                for (key, got) in order.iter().zip(&got) {
+                    assert_eq!(got, &per_key.lookup(key).await.unwrap(), "key {key:?}");
+                }
+                let key_requests = per_key.io_stats().range_requests - before;
+                if order.len() > 100 {
+                    assert!(
+                        batch_requests * 4 < key_requests,
+                        "batched {batch_requests} vs per key {key_requests} range reads"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_many_rejects_a_corrupt_page_like_lookup() {
+        let body = write_body(4_096, 3, 64);
+        let partners = EdgeFileFooter::decode(&body)
+            .unwrap()
+            .0
+            .find_kind(SECTION_PARTNERS)
+            .unwrap()
+            .clone();
+        let mut bytes = body.to_vec();
+        bytes[(partners.offset + 40) as usize] ^= 0x55;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("edge/many-corrupt.sst");
+        put_body(&store, &path, Bytes::from(bytes)).await;
+        let reader = PagedEdgeReader::open(store, path).await.unwrap();
+        let keys: Vec<[u8; 16]> = (0..64).map(|k| id(1, k)).collect();
+        assert!(reader.lookup(&keys[0]).await.is_err());
+        assert!(reader.lookup_many(&keys).await.is_err());
     }
 
     #[tokio::test]

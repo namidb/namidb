@@ -1430,8 +1430,9 @@ impl ManifestStore {
     /// reload after a lost CAS, keeps the LIST route.
     ///
     /// 1. GET the advisory `current.json`, which names a pointer version `v`.
-    /// 2. In parallel: HEAD `p<v+1>`, GET `p<v>` and GET the manifest body the
-    ///    advisory names.
+    /// 2. In parallel: GET `p<v+1>` and HEAD `p<v+2>` (3.7; with
+    ///    `NAMIDB_POINTER_RESOLVE_LOOKAHEAD=0` only a HEAD of `p<v+1>`), GET
+    ///    `p<v>` and GET the manifest body the advisory names.
     ///
     /// When `p<v+1>` does not exist and `p<v>` names the same body, `v` is
     /// current: the janitor keeps every pointer at or above the version the
@@ -1482,12 +1483,41 @@ impl ManifestStore {
             return Ok(None);
         };
         let next_path = self.paths.pointer_version(named.version.saturating_add(1));
+        let after_next_path = self.paths.pointer_version(named.version.saturating_add(2));
         let pointer_path = self.paths.pointer_version(named.version);
         let body_path = Path::from(named.manifest_path.clone());
+        let lookahead = advisory_lookahead_enabled();
+        // 3.7: the advisory usually lags by one version (a claim or a flush
+        // leaves its advisory PUT owed, and a process that stops before the
+        // next flush tick never sends it). The next pointer is read instead
+        // of only probed, and the one after it probed alongside, so a lag of
+        // one costs one more round trip (the body) instead of three.
         let next = async {
-            match self.store.head(&next_path).await {
-                Ok(_) => Ok(true),
-                Err(object_store::Error::NotFound { .. }) => Ok(false),
+            if lookahead {
+                match self.store.get(&next_path).await {
+                    Ok(res) => {
+                        let etag = res.meta.e_tag.clone();
+                        let version = res.meta.version.clone();
+                        Ok((true, Some((res.bytes().await?, etag, version))))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok((false, None)),
+                    Err(e) => Err(Error::ObjectStore(e)),
+                }
+            } else {
+                match self.store.head(&next_path).await {
+                    Ok(_) => Ok((true, None)),
+                    Err(object_store::Error::NotFound { .. }) => Ok((false, None)),
+                    Err(e) => Err(Error::ObjectStore(e)),
+                }
+            }
+        };
+        let after_next = async {
+            if !lookahead {
+                return Ok(None);
+            }
+            match self.store.head(&after_next_path).await {
+                Ok(_) => Ok(Some(true)),
+                Err(object_store::Error::NotFound { .. }) => Ok(Some(false)),
                 Err(e) => Err(Error::ObjectStore(e)),
             }
         };
@@ -1514,8 +1544,10 @@ impl ManifestStore {
             };
             (body, body_started.elapsed())
         };
-        let (next, pointer, (body, body_elapsed)) = futures::join!(next, pointer, body);
-        let next_exists = next?;
+        let (next, after_next, pointer, (body, body_elapsed)) =
+            futures::join!(next, after_next, pointer, body);
+        let (next_exists, next_pointer) = next?;
+        let after_next_exists: Option<bool> = after_next?;
         let Some((pointer_bytes, pointer_etag, pointer_version)) = pointer? else {
             // No pointer at the version the advisory names: a legacy
             // namespace (current.json is its pointer) or a reclaimed family.
@@ -1530,13 +1562,37 @@ impl ManifestStore {
         if next_exists {
             // The advisory lags (its PUT was deferred, or is in flight): walk
             // forward from it, then read the pointer and body it ends at.
-            let n = self
-                .probe_pointer_forward(named.version.saturating_add(1))
-                .await?;
-            let res = self.store.get(&self.paths.pointer_version(n)).await?;
-            let pointer_etag = res.meta.e_tag.clone();
-            let pointer_version = res.meta.version.clone();
-            let pointer: ManifestPointer = serde_json::from_slice(&res.bytes().await?)?;
+            let in_hand = match (next_pointer, after_next_exists) {
+                // `p<v+1>` exists and `p<v+2>` did not: `v+1` is the head,
+                // the answer the forward probe from `v+1` gives, and its
+                // pointer is already read.
+                (Some(read), Some(false)) => Some(read),
+                _ => None,
+            };
+            let (pointer_bytes, pointer_etag, pointer_version) = match in_hand {
+                Some(read) => read,
+                None => {
+                    let n = match after_next_exists {
+                        // Lookahead: the advisory lags by two or more (an
+                        // idle namespace claimed on every wake whose
+                        // advisory was never sent). Probe the next pointers
+                        // together instead of one round trip each.
+                        Some(true) => {
+                            self.probe_pointer_forward_batched(named.version.saturating_add(2))
+                                .await?
+                        }
+                        _ => {
+                            self.probe_pointer_forward(named.version.saturating_add(1))
+                                .await?
+                        }
+                    };
+                    let res = self.store.get(&self.paths.pointer_version(n)).await?;
+                    let pointer_etag = res.meta.e_tag.clone();
+                    let pointer_version = res.meta.version.clone();
+                    (res.bytes().await?, pointer_etag, pointer_version)
+                }
+            };
+            let pointer: ManifestPointer = serde_json::from_slice(&pointer_bytes)?;
             let resolve = started.elapsed();
             let body_started = std::time::Instant::now();
             let manifest_path = Path::from(pointer.manifest_path.clone());
@@ -1790,6 +1846,36 @@ impl ManifestStore {
         Ok(max)
     }
 
+    /// [`Self::probe_pointer_forward`] that HEADs the next 16 pointers
+    /// together, one round trip per 16 versions instead of one per version.
+    /// The pointer family is contiguous above the sweep horizon, so the
+    /// first absent pointer ends the walk where the one-at-a-time walk
+    /// would.
+    async fn probe_pointer_forward_batched(&self, mut n: u64) -> Result<u64> {
+        const FORWARD_PROBE_BATCH: u64 = 16;
+        // The one-at-a-time walk's bound, in batches.
+        const MAX_BATCHES: u64 = 8192 / FORWARD_PROBE_BATCH;
+        for _ in 0..MAX_BATCHES {
+            let heads = (1..=FORWARD_PROBE_BATCH).map(|step| {
+                let version = n.saturating_add(step);
+                async move {
+                    match self.store.head(&self.paths.pointer_version(version)).await {
+                        Ok(_) => Ok(true),
+                        Err(object_store::Error::NotFound { .. }) => Ok(false),
+                        Err(e) => Err(Error::ObjectStore(e)),
+                    }
+                }
+            });
+            let found = futures::future::try_join_all(heads).await?;
+            match found.iter().position(|exists| !exists) {
+                Some(gap) => return Ok(n.saturating_add(gap as u64)),
+                None => n = n.saturating_add(FORWARD_PROBE_BATCH),
+            }
+        }
+        // As far as the one-at-a-time walk goes: let it report.
+        self.probe_pointer_forward(n).await
+    }
+
     /// Bounded forward HEAD probe from `n`. A LIST that has not yet caught up
     /// to a just-created `p<n+1>.json` (some S3-compatible stores are only
     /// eventually consistent for LIST, though GET/HEAD of a specific key is
@@ -1873,8 +1959,13 @@ impl ManifestStore {
         &self,
         fence: &WriterFence,
         base: &LoadedManifest,
-        new_manifest: Manifest,
+        mut new_manifest: Manifest,
     ) -> Result<LoadedManifest> {
+        // 3.7: SSTs installed after `next_version` (flush, compaction,
+        // migration) may need a feature format; raise or relax the stamp here,
+        // where every such commit passes.
+        crate::format::stamp_feature_formats(&mut new_manifest);
+        crate::format::relax_after_key_columns_gone(&mut new_manifest);
         let pointer = self.put_body(fence, base, &new_manifest).await?;
         self.cas_pointer(fence, base, new_manifest, pointer).await
     }
@@ -2994,6 +3085,17 @@ fn decode_loaded_manifest(
 fn claim_defers_advisory() -> bool {
     !std::env::var("NAMIDB_CLAIM_ADVISORY")
         .is_ok_and(|value| value.trim().eq_ignore_ascii_case("inline"))
+}
+
+/// `NAMIDB_POINTER_RESOLVE_LOOKAHEAD=0`: the advisory route only probes the
+/// pointer after the advisory's (3.6 behaviour) instead of reading it and
+/// probing the one after.
+fn advisory_lookahead_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("NAMIDB_POINTER_RESOLVE_LOOKAHEAD")
+            .is_ok_and(|raw| matches!(raw.trim(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// `NAMIDB_POINTER_RESOLVE=list` keeps the first load of an open on the LIST
@@ -4984,5 +5086,57 @@ mod tests {
         assert_eq!(SstKind::Nodes.path_tag(), "nodes");
         assert_eq!(SstKind::EdgesFwd.path_tag(), "edges-fwd");
         assert_eq!(SstKind::EdgesInv.path_tag(), "edges-inv");
+    }
+
+    /// 3.7: the batched forward walk stops where the one-at-a-time walk
+    /// stops, on every shape of pointer family: contiguous runs of any
+    /// length (batch edges included), holes right after the start, holes in
+    /// the middle of a batch, and pointers present beyond a hole (which the
+    /// walk must never jump to). Only HEADs are made, so the pointers are
+    /// empty objects.
+    #[tokio::test]
+    async fn the_batched_pointer_walk_stops_where_the_linear_walk_stops() {
+        let mut state = 0x7e57_ba7c_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        for case in 0..300u64 {
+            let (store, paths) = store();
+            let ms = ManifestStore::new(Arc::clone(&store), paths.clone());
+            let start = 1 + next() % 50;
+            let run = match case % 5 {
+                0 => next() % 3,
+                1 => 15 + next() % 3,
+                2 => 31 + next() % 3,
+                3 => 1 + next() % 200,
+                _ => next() % 40,
+            };
+            let mut present: Vec<u64> = (start..=start + run).collect();
+            // Pointers past the first hole: a reclaimed one in the middle,
+            // or a stray far ahead.
+            let hole = start + run + 1;
+            for _ in 0..next() % 4 {
+                present.push(hole + 1 + next() % 40);
+            }
+            for version in &present {
+                store
+                    .put(
+                        &paths.pointer_version(*version),
+                        PutPayload::from_static(b"{}"),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let linear = ms.probe_pointer_forward(start).await.unwrap();
+            let batched = ms.probe_pointer_forward_batched(start).await.unwrap();
+            assert_eq!(linear, start + run, "case {case}");
+            assert_eq!(
+                batched, linear,
+                "case {case}: start {start} run {run} {present:?}"
+            );
+        }
     }
 }

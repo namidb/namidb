@@ -1607,7 +1607,10 @@ impl Client {
                             Some(&i) => i,
                             None => {
                                 let (labels, base) = match stored.remove(&id) {
-                                    Some(n) => (n.labels.into_iter().collect(), n.properties),
+                                    Some(n) => (
+                                        n.labels.iter().cloned().collect(),
+                                        std::sync::Arc::unwrap_or_clone(n.properties),
+                                    ),
                                     None => (Vec::new(), BTreeMap::new()),
                                 };
                                 slot.insert(id, nodes.len());
@@ -2532,7 +2535,7 @@ fn node_view_to_py<'py>(py: Python<'py>, v: &NodeView) -> PyResult<Bound<'py, Py
     d.set_item("lsn", v.lsn)?;
     d.set_item("schema_version", v.schema_version)?;
     let props = PyDict::new_bound(py);
-    for (k, val) in &v.properties {
+    for (k, val) in v.properties.iter() {
         props.set_item(k, value_to_py(py, val)?)?;
     }
     d.set_item("properties", props)?;
@@ -2748,7 +2751,7 @@ fn row_to_py_dict<'py>(
         }
     } else {
         for (k, v) in &row.bindings {
-            d.set_item(k, runtime_value_to_py(py, v)?)?;
+            d.set_item(k.as_str(), runtime_value_to_py(py, v)?)?;
         }
     }
     Ok(d)
@@ -2916,7 +2919,7 @@ fn build_node_views_table(
     let label_lists = PyList::empty_bound(py);
     for v in views {
         let inner = PyList::empty_bound(py);
-        for l in &v.labels {
+        for l in v.labels.iter() {
             inner.append(l.as_str())?;
         }
         label_lists.append(inner)?;

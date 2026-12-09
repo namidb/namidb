@@ -51,6 +51,19 @@ const RESUME_PERCENT: usize = 80;
 const HARD_RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
 
 // 3.6 c-cold: trim the allocator before clearing the read caches.
+/// `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE=0`: a concurrent-write fork
+/// starts whatever the process's resident memory (3.6). By default a
+/// statement runs on the writer instead while the process is at or above
+/// the reclaim threshold.
+pub const FORK_PRESSURE_GATE_ENV: &str = "NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE";
+
+fn fork_pressure_gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(FORK_PRESSURE_GATE_ENV).map_or(true, |value| value.trim() != "0")
+    })
+}
+
 /// `NAMIDB_RECLAIM_TRIM_FIRST=0`: every reclaim clears the caches (3.5.5).
 pub const RECLAIM_TRIM_FIRST_ENV: &str = "NAMIDB_RECLAIM_TRIM_FIRST";
 /// Shortest gap between two trim-only reclaims.
@@ -340,6 +353,31 @@ pub struct MemoryGovernor {
     /// How resident memory is sampled; a fixed value in tests, where other
     /// tests sharing the process move the real resident set at random.
     resident_sampler: fn() -> Option<usize>,
+    /// 3.7: how long an admission may reuse the previous admission's
+    /// resident-memory sample instead of reading procfs again (zero: sample
+    /// on every admission). Only a sample below the reclaim threshold is
+    /// reused; see [`Self::recent_admission_sample`].
+    sample_reuse: Duration,
+    /// When an admission last sampled, in nanoseconds since `created_at`
+    /// plus one (zero: never).
+    last_admission_sample_nanos: AtomicU64,
+}
+
+/// Default for [`MemoryGovernor`]'s admission sample reuse window, and the
+/// variable that overrides it (milliseconds; `0` samples every admission).
+const SAMPLE_REUSE_DEFAULT: Duration = Duration::from_millis(2);
+pub const SAMPLE_REUSE_ENV: &str = "NAMIDB_MEMORY_SAMPLE_REUSE_MS";
+
+fn sample_reuse_from_env() -> Duration {
+    static REUSE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *REUSE.get_or_init(|| match std::env::var(SAMPLE_REUSE_ENV) {
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .map(Duration::from_millis)
+            .unwrap_or(SAMPLE_REUSE_DEFAULT),
+        Err(_) => SAMPLE_REUSE_DEFAULT,
+    })
 }
 
 /// RAII reservation against [`MemoryGovernor`]'s total-memory ceiling.
@@ -393,6 +431,8 @@ impl MemoryGovernor {
             query_memory_process_stops: AtomicU64::new(0),
             admission_wait: Duration::ZERO,
             resident_sampler: sample_resident_bytes,
+            sample_reuse: sample_reuse_from_env(),
+            last_admission_sample_nanos: AtomicU64::new(0),
         }
         .with_query_memory_max_bytes(percent(max_bytes, AUTO_QUERY_MEMORY_PERCENT))
     }
@@ -428,6 +468,16 @@ impl MemoryGovernor {
     #[doc(hidden)]
     pub fn with_resident_sampler(mut self, sampler: fn() -> Option<usize>) -> Self {
         self.resident_sampler = sampler;
+        // A test's sampler answers what the test needs at each step.
+        self.sample_reuse = Duration::ZERO;
+        self
+    }
+
+    /// Reuse admission samples for up to `reuse` (builder style; zero
+    /// samples on every admission).
+    #[doc(hidden)]
+    pub fn with_sample_reuse(mut self, reuse: Duration) -> Self {
+        self.sample_reuse = reuse;
         self
     }
 
@@ -468,7 +518,7 @@ impl MemoryGovernor {
         // wait on; a read with headroom at the first check never counts.
         let mut queued: Option<namidb_storage::load::QueuedRead> = None;
         loop {
-            let resident = match self.observe_resident() {
+            let resident = match self.observe_admission_resident() {
                 Some(initial) => self.reclaim_off_worker(initial).await,
                 None => 0,
             };
@@ -526,8 +576,27 @@ impl MemoryGovernor {
         if self.max_bytes > 0 {
             let governor = Arc::clone(self);
             budget = budget.with_probe(Arc::new(move || governor.probe_running_query()));
+            if fork_pressure_gate() {
+                let governor = Arc::clone(self);
+                budget = budget
+                    .with_fork_room(Arc::new(move |uncharged| governor.fork_has_room(uncharged)));
+            }
         }
         Some(Arc::new(budget))
+    }
+
+    /// Whether a concurrent-write fork may start: the process stays below
+    /// the reclaim threshold ([`RECLAIM_PERCENT`] of the ceiling) with
+    /// `uncharged` more bytes: what the forks already running and this one
+    /// may still take that resident memory does not show yet (the fork
+    /// ledger's reservations). Otherwise the statement runs on the writer,
+    /// queued behind it, where the writer's own index answers it.
+    fn fork_has_room(&self, uncharged: usize) -> bool {
+        let Some(resident) = (self.resident_sampler)() else {
+            return true;
+        };
+        self.resident_bytes.store(resident, Ordering::Relaxed);
+        resident.saturating_add(uncharged) < self.reclaim_bytes
     }
 
     /// Resident-memory probe for a running query: `Some((resident, max))`
@@ -591,7 +660,7 @@ impl MemoryGovernor {
         }
         let deadline = self.effective_deadline(deadline);
         loop {
-            let Some(initial) = self.observe_resident() else {
+            let Some(initial) = self.observe_admission_resident() else {
                 return Ok(());
             };
             let resident = self.reclaim_off_worker(initial).await;
@@ -784,7 +853,7 @@ impl MemoryGovernor {
         }
         let deadline = self.effective_deadline(deadline);
         loop {
-            let Some(initial) = self.observe_resident() else {
+            let Some(initial) = self.observe_admission_resident() else {
                 return Ok(MemoryHeadroomReservation {
                     governor: Arc::clone(self),
                     bytes: 0,
@@ -874,6 +943,42 @@ impl MemoryGovernor {
             })
     }
 
+    /// The previous admission's sample when it is younger than
+    /// `sample_reuse` and below the reclaim threshold (or the governor has no
+    /// ceiling). Reading `/proc/self/status` on every admission cost a short
+    /// read about a twelfth of its CPU; a sample a few milliseconds old says
+    /// as much about a process far from its ceiling. Near the threshold every
+    /// admission samples afresh, and a running query's own probe
+    /// ([`Self::query_budget`]) always samples.
+    fn recent_admission_sample(&self) -> Option<usize> {
+        if self.sample_reuse.is_zero() {
+            return None;
+        }
+        let last = self.last_admission_sample_nanos.load(Ordering::Acquire);
+        if last == 0 {
+            return None;
+        }
+        let now = self.created_at.elapsed().as_nanos() as u64 + 1;
+        if now.saturating_sub(last) > self.sample_reuse.as_nanos() as u64 {
+            return None;
+        }
+        let resident = self.resident_bytes.load(Ordering::Relaxed);
+        (self.max_bytes == 0 || resident < self.reclaim_bytes).then_some(resident)
+    }
+
+    fn observe_admission_resident(&self) -> Option<usize> {
+        if let Some(resident) = self.recent_admission_sample() {
+            return Some(resident);
+        }
+        let resident = self.observe_resident()?;
+        if !self.sample_reuse.is_zero() {
+            let now = self.created_at.elapsed().as_nanos() as u64 + 1;
+            self.last_admission_sample_nanos
+                .store(now, Ordering::Release);
+        }
+        Some(resident)
+    }
+
     fn observe_resident(&self) -> Option<usize> {
         let resident = (self.resident_sampler)()?;
         self.resident_bytes.store(resident, Ordering::Relaxed);
@@ -926,6 +1031,14 @@ impl MemoryGovernor {
     }
 
     async fn reclaim_off_worker(self: &Arc<Self>, initial: usize) -> usize {
+        // 3.7: without a ceiling there is nothing to reclaim for
+        // (`reclaim_if_needed` returns at once). Every read admission used
+        // to queue that no-op on the blocking pool anyway (a zero reclaim
+        // threshold is always "reached"), and the admissions that found it
+        // queued waited for it and sampled procfs a second time.
+        if self.max_bytes == 0 {
+            return initial;
+        }
         let Some(permit) = self.try_schedule_reclaim(initial) else {
             // At the hard ceiling, do not reject from a sample taken while
             // the one useful reclaim is still in flight. Subscribe before the
@@ -1044,6 +1157,7 @@ impl MemoryGovernor {
     /// Tell storage's maintenance memory gate what the last sample showed.
     fn publish_pressure(&self, resident: usize) {
         use namidb_storage::background::{set_memory_pressure, MemoryPressure};
+        note_allocator_pressure(self.max_bytes, resident);
         if !self.publishes_pressure.load(Ordering::Relaxed) {
             return;
         }
@@ -1337,6 +1451,119 @@ pub fn set_allocator_reclaim(reclaim: fn()) {
     let _ = ALLOCATOR_RECLAIM.set(reclaim);
 }
 
+/// 3.7: how the global allocator changes how soon it returns freed memory
+/// (see [`note_allocator_pressure`]); installed by the binary like
+/// [`set_allocator_reclaim`].
+static ALLOCATOR_PRESSURE_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Whether the allocator is in its prompt-return mode.
+static ALLOCATOR_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// `NAMIDB_ALLOCATOR_PRESSURE_RETURN` (default on; `0` = 3.6 behaviour):
+/// near the memory ceiling the allocator returns freed memory at once, and
+/// a statement run on a blocking thread hands that thread's free pages back
+/// when it ends.
+pub const ALLOCATOR_PRESSURE_RETURN_ENV: &str = "NAMIDB_ALLOCATOR_PRESSURE_RETURN";
+
+fn allocator_pressure_return() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(ALLOCATOR_PRESSURE_RETURN_ENV)
+            .map_or(true, |value| !matches!(value.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// Register the allocator's prompt-return switch (`true` = return freed
+/// memory at once, `false` = the normal delay). Later calls are ignored.
+pub fn set_allocator_pressure_hook(hook: fn(bool)) {
+    let _ = ALLOCATOR_PRESSURE_HOOK.set(hook);
+}
+
+/// Prompt-return mode starts at this share of the ceiling (the 80% the
+/// governor resumes at, before the 90% reclaim threshold)...
+const ALLOCATOR_PRESSURE_ON_PERCENT: usize = RESUME_PERCENT;
+/// ... and ends below this one.
+const ALLOCATOR_PRESSURE_OFF_PERCENT: usize = 75;
+
+/// Next prompt-return state from the current one and a resident sample.
+fn allocator_pressure_next(current: bool, max_bytes: usize, resident: usize) -> bool {
+    if max_bytes == 0 {
+        return false;
+    }
+    if current {
+        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_OFF_PERCENT)
+    } else {
+        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_ON_PERCENT)
+    }
+}
+
+/// 3.7: switch the allocator's prompt-return mode from a resident sample.
+///
+/// The allocator (mimalloc) keeps freed memory committed for a delay (ten
+/// seconds, see `main.rs`) and keeps the pages a thread freed in that
+/// thread's heap until the thread allocates again. Under a burst of
+/// concurrent writes the statements run on many blocking threads; in a
+/// 2 GiB container resident memory stayed above the reclaim threshold after
+/// the burst with an empty memtable and the caches cleared, statements fell
+/// back to the writer and admissions were refused. From 80% of the ceiling
+/// the delay is zero, and a statement that ends on a blocking thread
+/// returns that thread's free pages ([`after_blocking_statement`]); below
+/// 75% the normal delay comes back.
+pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize) {
+    if !allocator_pressure_return() {
+        return;
+    }
+    // Fast path: no crossing for this sample.
+    let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
+    if allocator_pressure_next(current, max_bytes, resident) == current {
+        return;
+    }
+    // Samples are published from several paths (admission, watchdog,
+    // reclaim). Decide and apply a crossing under one lock, so two
+    // concurrent crossings cannot leave the mode and the allocator's
+    // setting disagreeing (mode off with the delay at zero, or mode on with
+    // the long delay) until the next crossing.
+    static TRANSITION: Mutex<()> = Mutex::new(());
+    let _transition = TRANSITION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
+    let next = allocator_pressure_next(current, max_bytes, resident);
+    if next != current {
+        if let Some(hook) = ALLOCATOR_PRESSURE_HOOK.get() {
+            hook(next);
+        }
+        ALLOCATOR_PRESSURE.store(next, Ordering::Release);
+        tracing::debug!(prompt_return = next, resident, max_bytes, "allocator mode");
+    }
+}
+
+/// Whether the allocator is in prompt-return mode now.
+pub fn allocator_pressure_mode() -> bool {
+    ALLOCATOR_PRESSURE.load(Ordering::Relaxed)
+}
+
+/// Statements that returned their blocking thread's free pages when they
+/// ended (see [`after_blocking_statement`]).
+static THREAD_RETURNS: AtomicU64 = AtomicU64::new(0);
+
+pub fn allocator_thread_returns() -> u64 {
+    THREAD_RETURNS.load(Ordering::Relaxed)
+}
+
+/// Called on a blocking thread when the statement it ran ends: in
+/// prompt-return mode, give this thread's free pages back now (the
+/// allocator cannot reach another thread's heap, and an idle pool thread
+/// keeps them until it runs again).
+pub(crate) fn after_blocking_statement() {
+    if allocator_pressure_mode() {
+        if let Some(reclaim) = ALLOCATOR_RECLAIM.get() {
+            reclaim();
+            THREAD_RETURNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Ask the allocator(s) to return wholly free pages to the OS: the global
 /// allocator through its registered hook, and glibc's heap (still used by
 /// C dependencies that call `malloc` directly) through `malloc_trim`.
@@ -1442,6 +1669,50 @@ mod tests {
             "disabled admission must not sample or mutate the RSS gauge"
         );
         assert_eq!(governor.observe_for_test(usize::MAX), Ok(false));
+    }
+
+    #[test]
+    fn allocator_prompt_return_starts_at_80_percent_and_ends_below_75() {
+        assert!(!allocator_pressure_next(false, 0, usize::MAX), "no ceiling");
+        assert!(!allocator_pressure_next(false, 1_000, 799));
+        assert!(allocator_pressure_next(false, 1_000, 800));
+        assert!(allocator_pressure_next(true, 1_000, 760), "hysteresis");
+        assert!(allocator_pressure_next(true, 1_000, 750));
+        assert!(!allocator_pressure_next(true, 1_000, 749));
+    }
+
+    static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_LAST: AtomicBool = AtomicBool::new(false);
+    fn record_hook(on: bool) {
+        HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        HOOK_LAST.store(on, Ordering::SeqCst);
+    }
+
+    /// The governor's samples switch the allocator's prompt-return mode
+    /// once per crossing, not once per sample.
+    #[test]
+    fn governor_samples_switch_the_allocator_mode_on_crossings_only() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "governor_samples_switch_the_allocator_mode_on_crossings_only",
+        ) {
+            return;
+        }
+        set_allocator_pressure_hook(record_hook);
+        let governor = MemoryGovernor::new(1_000);
+        governor.publish_pressure(500);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
+        governor.publish_pressure(850);
+        governor.publish_pressure(900);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
+        assert!(HOOK_LAST.load(Ordering::SeqCst) && allocator_pressure_mode());
+        governor.publish_pressure(760);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
+        governor.publish_pressure(700);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 2);
+        assert!(!HOOK_LAST.load(Ordering::SeqCst) && !allocator_pressure_mode());
     }
 
     #[test]
@@ -2006,5 +2277,75 @@ mod tests {
         SAMPLED.store(100, Ordering::Relaxed);
         watchdog.observe_resident();
         assert_eq!(memory_pressure(), MemoryPressure::Normal);
+    }
+
+    static REUSE_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static REUSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counted() -> Option<usize> {
+        REUSE_CALLS.fetch_add(1, Ordering::SeqCst);
+        Some(REUSE_VALUE.load(Ordering::SeqCst))
+    }
+
+    /// 3.7: admissions far from the ceiling reuse a recent sample; near the
+    /// reclaim threshold every admission samples afresh.
+    #[test]
+    fn admissions_reuse_a_recent_sample_only_far_from_the_ceiling() {
+        let reuse = Duration::from_secs(3600);
+        REUSE_VALUE.store(100, Ordering::SeqCst);
+        let far = MemoryGovernor::new(1000)
+            .with_resident_sampler(counted)
+            .with_sample_reuse(reuse);
+        let before = REUSE_CALLS.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(far.observe_admission_resident(), Some(100));
+        }
+        assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 1);
+
+        REUSE_VALUE.store(950, Ordering::SeqCst);
+        let near = MemoryGovernor::new(1000)
+            .with_resident_sampler(counted)
+            .with_sample_reuse(reuse);
+        let before = REUSE_CALLS.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(near.observe_admission_resident(), Some(950));
+        }
+        assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 3);
+
+        // The process sampler of a governor without a ceiling: the second
+        // admission within the window reuses the first one's sample.
+        let real = MemoryGovernor::new(0).with_sample_reuse(reuse);
+        if real.observe_admission_resident().is_some() {
+            assert!(real.recent_admission_sample().is_some());
+        }
+
+        // No reuse window (a test sampler's default): every admission samples.
+        REUSE_VALUE.store(100, Ordering::SeqCst);
+        let every = MemoryGovernor::new(1000).with_resident_sampler(counted);
+        let before = REUSE_CALLS.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            every.observe_admission_resident();
+        }
+        assert_eq!(REUSE_CALLS.load(Ordering::SeqCst) - before, 3);
+    }
+
+    /// 3.7: a governor without a ceiling neither queues a reclaim pass nor
+    /// waits for one another admission queued.
+    #[tokio::test]
+    async fn admissions_without_a_ceiling_never_wait_for_a_reclaim() {
+        let governor = Arc::new(MemoryGovernor::new(0));
+        governor
+            .reclaim_job_scheduled
+            .store(true, Ordering::Release);
+        let resident = tokio::time::timeout(Duration::from_secs(5), governor.reclaim_off_worker(7))
+            .await
+            .expect("an admission without a ceiling waited for a reclaim pass");
+        assert_eq!(resident, 7);
+        governor
+            .reclaim_job_scheduled
+            .store(false, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        governor.await_query_headroom(deadline).await.unwrap();
+        assert!(!governor.reclaim_job_scheduled.load(Ordering::Acquire));
     }
 }

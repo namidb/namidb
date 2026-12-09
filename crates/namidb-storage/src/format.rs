@@ -14,6 +14,7 @@
 //! | 1 | NamiDB 2.x | node SSTs keep every ad-hoc property, embeddings included, in the `__overflow_json` text column |
 //! | 2 | NamiDB 3.x | node SSTs carry numeric arrays and byte strings in `__binary_props`; exact node records are binary |
 //! | 3 | NamiDB 3.6 | only once used: a full-text index with a language (stemming) analyzer, parallel relationship rows ([`crate::parallel_edges`]) or relationship-property index sidecars ([`crate::rel_index`]) |
+//! | 4 | NamiDB 3.7 | only once present: a node SST whose property pages carry typed key columns (`.npp` format 2, [`crate::sst::nodes::key_columns`]) |
 //!
 //! Format 3 is a **feature** format: this build still stamps every manifest
 //! with format 2 ([`STORAGE_FORMAT_VERSION`]) and raises a manifest to 3 only
@@ -66,7 +67,26 @@ use crate::paths::NamespacePaths;
 pub const STORAGE_FORMAT_VERSION: u32 = 2;
 
 /// The newest storage format this build reads and writes.
-pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 3;
+pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 4;
+
+/// Format required by a namespace with a node SST whose property pages carry
+/// key columns (`.npp` format 2). 3.6.x reads format 1 pages only, so it must
+/// refuse such a namespace instead of opening it.
+pub const NODE_KEY_COLUMNS_FORMAT: u32 = 4;
+
+/// The format a node SST written by this process now raises a namespace to:
+/// [`NODE_KEY_COLUMNS_FORMAT`] while new node property pages carry key
+/// columns (`NAMIDB_NODE_KEY_COLUMNS`, default on), [`STORAGE_FORMAT_VERSION`]
+/// otherwise. What `/v0/version` reports as `build_writes_storage_format`.
+pub fn node_sst_write_format() -> u32 {
+    if crate::sst::nodes::property_pages::node_property_pages_write_version()
+        == crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION
+    {
+        NODE_KEY_COLUMNS_FORMAT
+    } else {
+        STORAGE_FORMAT_VERSION
+    }
+}
 
 /// Format required by a namespace with a full-text index whose analyzer
 /// stems ([`crate::text::TextAnalyzer::is_language`]).
@@ -204,7 +224,75 @@ pub fn required_feature_format(manifest: &Manifest) -> u32 {
     if !manifest.relationship_indexes.is_empty() {
         required = required.max(crate::rel_index::REL_INDEX_MIN_FORMAT);
     }
+    if has_node_key_columns(manifest) {
+        required = required.max(NODE_KEY_COLUMNS_FORMAT);
+    }
     required
+}
+
+/// Whether any node SST of `manifest` has property pages with key columns.
+pub fn has_node_key_columns(manifest: &Manifest) -> bool {
+    manifest.ssts.iter().any(|sst| {
+        crate::manifest::node_property_pages_sidecar(sst).is_some_and(|pages| {
+            pages.format_version
+                >= crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_KEY_COLUMNS_VERSION
+        })
+    })
+}
+
+/// Every manifest commit: lower a format-4 stamp when no node SST has key
+/// columns any more (every SST rewritten with `NAMIDB_NODE_KEY_COLUMNS=0`,
+/// e.g. by `namidb migrate`), so a rollback to 3.6.x can open the namespace
+/// again. Only an exact `4/4/4` stamp is lowered, to what the remaining
+/// contents need ([`required_feature_format`]); format 4 means nothing but key
+/// columns, so nothing an older release would mis-serve is left.
+/// `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps the raise.
+pub fn relax_after_key_columns_gone(next: &mut Manifest) {
+    if !relax_enabled() {
+        return;
+    }
+    let Some(stamp) = next.storage_format.as_ref() else {
+        return;
+    };
+    if stamp.min_reader_version != NODE_KEY_COLUMNS_FORMAT
+        || stamp.min_writer_version != NODE_KEY_COLUMNS_FORMAT
+        || stamp.version != NODE_KEY_COLUMNS_FORMAT
+    {
+        return;
+    }
+    let required = required_feature_format(next);
+    if required >= NODE_KEY_COLUMNS_FORMAT {
+        return;
+    }
+    next.storage_format = Some(StorageFormat::current());
+    stamp_feature_formats(next);
+    // Relationship-index and parallel-relationship sidecars outlive the
+    // features that wrote them (`required_feature_format` does not see them),
+    // and a 3.5.x compaction must not see them: keep format 3 while any is
+    // left, as `relax_after_language_index_drop` does.
+    if has_format3_sidecars(next) {
+        let floor = crate::rel_index::REL_INDEX_MIN_FORMAT
+            .max(crate::parallel_edges::PARALLEL_EDGES_MIN_FORMAT);
+        let stamp = next
+            .storage_format
+            .get_or_insert_with(StorageFormat::current);
+        stamp.version = stamp.version.max(floor);
+        stamp.min_reader_version = stamp.min_reader_version.max(floor);
+        stamp.min_writer_version = stamp.min_writer_version.max(floor);
+    }
+}
+
+/// Whether any SST of `manifest` still carries a relationship-index or
+/// parallel-relationship multiplicity sidecar (format-3 data that can outlive
+/// its feature's entry in the manifest).
+fn has_format3_sidecars(manifest: &Manifest) -> bool {
+    manifest.ssts.iter().any(|sst| {
+        sst.equality_property_indices.iter().any(|index| {
+            crate::rel_index::is_descriptor_property(&index.property)
+                // 3.6 c-edges: parallel-relationship multiplicity sidecars.
+                || crate::parallel_meta::is_descriptor_property(&index.property)
+        })
+    })
 }
 
 /// Raise `manifest`'s stamp to the feature format its contents need, so a
@@ -257,14 +345,7 @@ pub fn relax_after_language_index_drop(next: &mut Manifest) {
     {
         return;
     }
-    let rel_sidecars = next.ssts.iter().any(|sst| {
-        sst.equality_property_indices.iter().any(|index| {
-            crate::rel_index::is_descriptor_property(&index.property)
-                    // 3.6 c-edges: parallel-relationship multiplicity sidecars.
-                    || crate::parallel_meta::is_descriptor_property(&index.property)
-        })
-    });
-    if rel_sidecars {
+    if has_format3_sidecars(next) {
         return;
     }
     next.storage_format = Some(StorageFormat::current());
@@ -316,6 +397,21 @@ pub struct NodeSstLayout {
     pub size_bytes: u64,
     /// `true` for the 2.x layout (no `__binary_props` column).
     pub legacy: bool,
+    /// Format of the SST's node-property pages (`None`: it has none): 1, or
+    /// 2 with key columns (3.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_pages_version: Option<u16>,
+}
+
+impl NodeSstLayout {
+    /// Whether `namidb migrate` rewrites this SST: the 2.x layout, no
+    /// property pages, or property pages in a format other than the one this
+    /// process writes (`NAMIDB_NODE_KEY_COLUMNS`), in either direction.
+    pub fn needs_rewrite(&self) -> bool {
+        self.legacy
+            || self.property_pages_version
+                != Some(crate::sst::nodes::property_pages::node_property_pages_write_version())
+    }
 }
 
 /// What [`inspect_storage_format`] found in one manifest version.
@@ -336,6 +432,11 @@ impl FormatInspection {
     /// Node SSTs still in the 2.x layout.
     pub fn legacy_node_ssts(&self) -> impl Iterator<Item = &NodeSstLayout> {
         self.node_ssts.iter().filter(|sst| sst.legacy)
+    }
+
+    /// Node SSTs `namidb migrate` rewrites ([`NodeSstLayout::needs_rewrite`]).
+    pub fn rewrite_node_ssts(&self) -> impl Iterator<Item = &NodeSstLayout> {
+        self.node_ssts.iter().filter(|sst| sst.needs_rewrite())
     }
 
     /// The oldest format that can read the data: the stamp's
@@ -417,6 +518,9 @@ pub async fn inspect_storage_format(
             row_count: desc.row_count,
             size_bytes: desc.size_bytes,
             legacy: node_sst_is_legacy(store, paths, desc).await?,
+            property_pages_version: crate::manifest::node_property_pages_sidecar(desc)
+                .filter(|pages| pages.is_bound_to(desc))
+                .map(|pages| pages.format_version),
         });
     }
     let mut legacy_wal_segments = 0;
@@ -619,6 +723,8 @@ mod tests {
             .await
             .unwrap();
         for b in 0..batches {
+            // An older release wrote these: no key columns either way.
+            let _pages = crate::sst::nodes::Format1Pages::on();
             let _layout = legacy.then(LegacyNodeLayout::on);
             for i in 0..per {
                 let id = NodeId::new();
@@ -685,10 +791,81 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|view| (view.id, view.properties))
+            .map(|view| (view.id, Arc::unwrap_or_clone(view.properties)))
             .collect();
         rows.sort_by_key(|(id, _)| *id);
         rows
+    }
+
+    /// Rewriting the key columns away lowers a 4/4/4 stamp, but never below
+    /// format 3 while relationship-index sidecars outlive their index (a
+    /// 3.5.x compaction must not see them).
+    #[tokio::test]
+    async fn key_columns_gone_keep_format_3_for_leftover_rel_sidecars() {
+        let (store, paths) = ns("kc-relax-sidecars");
+        let mut session = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        session.upsert_node("Doc", NodeId::new(), &doc(1)).unwrap();
+        session.commit_batch().await.unwrap();
+        let schema = session.snapshot().manifest().manifest.schema.clone();
+        // Key columns are on by default.
+        session.flush(schema).await.unwrap();
+        drop(session);
+        let with_columns = current(&store, &paths).await;
+        assert!(has_node_key_columns(&with_columns));
+        let stamp = with_columns.storage_format.clone().unwrap();
+        assert_eq!(
+            (
+                stamp.version,
+                stamp.min_reader_version,
+                stamp.min_writer_version
+            ),
+            (4, 4, 4)
+        );
+        // As if every SST were rewritten without key columns.
+        let mut gone = with_columns.clone();
+        for sst in &mut gone.ssts {
+            if let Some(pages) = sst
+                .node_locator
+                .as_mut()
+                .and_then(|locator| locator.property_pages.as_mut())
+            {
+                pages.format_version =
+                    crate::sst::nodes::property_pages::NODE_PROPERTY_PAGES_FORMAT_VERSION;
+            }
+        }
+        assert!(!has_node_key_columns(&gone));
+        let mut plain = gone.clone();
+        relax_after_key_columns_gone(&mut plain);
+        assert_eq!(plain.storage_format.as_ref().unwrap().min_reader_version, 2);
+        assert_eq!(plain.storage_format.as_ref().unwrap().min_writer_version, 2);
+
+        // A relationship-index sidecar left behind by a dropped index.
+        let sidecar: crate::manifest::EqualityIndexDescriptor =
+            serde_json::from_value(serde_json::json!({
+                "property": crate::rel_index::descriptor_property("w"),
+                "path": "sst/level0/x.eqidx",
+                "size_bytes": 1,
+                "distinct_values": 1,
+            }))
+            .unwrap();
+        let mut with_sidecar = gone.clone();
+        with_sidecar.ssts[0].equality_property_indices.push(sidecar);
+        assert_eq!(required_feature_format(&with_sidecar), 0);
+        relax_after_key_columns_gone(&mut with_sidecar);
+        let stamp = with_sidecar.storage_format.clone().unwrap();
+        assert_eq!(
+            (
+                stamp.version,
+                stamp.min_reader_version,
+                stamp.min_writer_version
+            ),
+            (3, 3, 3)
+        );
+        // 3.6.x (format 3) opens it; 3.5.x (format 2) still refuses it.
+        ensure_writable_by(&with_sidecar, 3).unwrap();
+        assert!(ensure_readable_by(&with_sidecar, 2).is_err());
     }
 
     #[tokio::test]
@@ -939,7 +1116,9 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(inspection.legacy_node_ssts().count(), 0);
-        assert_eq!(inspection.effective_format(), MIN_READER_FOR_WRITES);
+        // 3.7: the rewritten SSTs carry key columns, which need format 4.
+        assert_eq!(inspection.rewrite_node_ssts().count(), 0);
+        assert_eq!(inspection.effective_format(), NODE_KEY_COLUMNS_FORMAT);
     }
 
     /// A 2.x tombstone SST above older live rows keeps shadowing them after

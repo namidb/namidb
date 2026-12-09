@@ -6,22 +6,33 @@
 //! See [`docs/rfc/008-logical-plan-ir.md`](../../../../docs/rfc/008-logical-plan-ir.md)
 //! §"API del executor".
 
+pub mod apply_join; // 3.7
 pub mod auto_index;
+// 3.7: columnar expand-to-aggregate.
+pub mod col_agg;
 // 3.6 fmw: concurrent write statements.
 pub mod concurrent;
 pub mod delete_batch;
 pub(crate) mod edge_row_batch; // 3.6 c-edges
+pub mod endpoint_prefilter; // 3.7
 pub mod expr;
 pub mod factor;
 pub mod fusion;
 pub mod graph_routes;
+pub mod id_chain; // 3.7
+pub(crate) mod id_hash; // 3.7
+pub mod id_pipe; // 3.7
+pub mod late_expand; // 3.7
 pub mod late_topn;
 pub mod leapfrog;
 pub mod limits;
 pub mod math_fns;
 pub mod memory;
+pub mod node_props; // 3.7
 pub mod path_count;
+pub mod path_length; // 3.7
 pub mod pipeline;
+pub mod stream_pipe;
 // 3.6 c-plan
 pub(crate) mod early_refusal;
 pub(crate) mod expand_scan;
@@ -33,10 +44,12 @@ pub mod parallel_legs;
 pub(crate) mod correlated_probe;
 pub mod plan_routes;
 pub(crate) mod procedure_apply;
-// 3.6 c-call: procedures inside write statements.
+pub mod subquery_memo; // 3.7
+                       // 3.6 c-call: procedures inside write statements.
 pub mod procedure_writes;
 pub mod rel_index;
 pub(crate) mod rel_page;
+pub mod routing_cache; // 3.7
 pub mod row;
 pub mod show;
 pub mod spatial;
@@ -44,6 +57,7 @@ pub mod temporal;
 pub mod text_scoring;
 pub mod traversal_work;
 pub mod value;
+pub(crate) mod value_type; // 3.7
 pub mod vector_routes;
 pub mod walker;
 pub mod write_key_batch; // 3.6 gate r3 (FIELD2-2, F5)

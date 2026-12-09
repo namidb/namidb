@@ -44,10 +44,365 @@ type GlobalPropertyIndices = HashMap<(u64, String), Arc<HashMap<String, Vec<Node
 /// One immutable-by-convention claimant posting map. Both levels are
 /// persistent: carrying a populated map across an auto-commit is O(1), while
 /// inserting/removing one changed node copies only the affected HAMT/B-tree
-/// paths. `OrdSet` keeps postings in NodeId order for the bounded equality
-/// cursor without a corpus-sized sort or linear removal for low-cardinality
-/// values such as Bool.
-pub(crate) type MemtableClaimantIndex = PersistentHashMap<String, OrdSet<NodeId>>;
+/// paths. [`ClaimantIds`] keeps postings in NodeId order for the bounded
+/// equality cursor without a corpus-sized sort or linear removal for
+/// low-cardinality values such as Bool.
+pub(crate) type MemtableClaimantIndex = PersistentHashMap<String, ClaimantIds>;
+
+/// A completed claimant map and the committed memtable it describes (see
+/// `PropertyIndexCache::claimant_bases`).
+#[derive(Debug, Clone)]
+pub(crate) struct ClaimantBase {
+    /// The property-index generation of the snapshot that built it.
+    pub(crate) generation: u64,
+    /// The dictionary id the label resolved to when it was built.
+    pub(crate) label_id: namidb_core::LabelId,
+    pub(crate) memtable: crate::memtable::MemtableSnapshot,
+    pub(crate) index: Arc<MemtableClaimantIndex>,
+}
+
+/// `NAMIDB_CLAIMANT_CATCH_UP` (default on): build a memtable claimant map
+/// from the previous one plus the rows changed since, instead of from every
+/// buffered row.
+pub(crate) const CLAIMANT_CATCH_UP_ENV: &str = "NAMIDB_CLAIMANT_CATCH_UP";
+
+pub(crate) fn claimant_catch_up_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_CATCH_UP_ENV))
+}
+
+/// 3.7 o-uniq: `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` (default an
+/// eighth of `NAMIDB_CACHE_MAX_BYTES`). A memory-pressure pass keeps the
+/// claimant maps of the committed memtable and the catch-up bases while they
+/// total at most this many estimated bytes (they are bounded by the memtable,
+/// whose thresholds follow the memory limit). `0` drops them, as before.
+pub(crate) const CLAIMANT_KEEP_UNDER_PRESSURE_ENV: &str =
+    "NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES";
+
+pub(crate) fn claimant_keep_under_pressure_max_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var(CLAIMANT_KEEP_UNDER_PRESSURE_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| crate::cache_budget::cache_max_bytes() / 8)
+    })
+}
+
+/// Memory-pressure passes that kept the claimant maps.
+static CLAIMANTS_KEPT_UNDER_PRESSURE: AtomicU64 = AtomicU64::new(0);
+
+/// 3.7 o-uniq: memory-pressure passes that kept the claimant maps (every
+/// writer of the process).
+pub fn claimants_kept_under_pressure() -> u64 {
+    CLAIMANTS_KEPT_UNDER_PRESSURE.load(Ordering::Relaxed)
+}
+
+/// Estimated bytes of a claimant map: its length times the mean size of a
+/// sample of entries (key text, extra holders) plus the table's per-entry
+/// overhead.
+fn claimant_index_bytes(index: &MemtableClaimantIndex) -> usize {
+    let len = index.len();
+    if len == 0 {
+        return 0;
+    }
+    let sample: Vec<usize> = index
+        .iter()
+        .take(256)
+        .map(|(key, ids)| {
+            let extra = if ids.len() > 1 {
+                ids.len().saturating_mul(48)
+            } else {
+                0
+            };
+            key.len().saturating_add(extra)
+        })
+        .collect();
+    let mean = sample.iter().sum::<usize>() / sample.len().max(1);
+    len.saturating_mul(mean.saturating_add(96))
+}
+
+/// 3.7 o-uniq: `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` (default on). A
+/// snapshot pinned to an older generation than the kept claimant map (a
+/// concurrent-write fork taken before the last commits) catches up from that
+/// map too, applying the rows that differ between the two memtables
+/// backwards: the diff is exact in either direction. Before, such a
+/// snapshot built its map from every buffered row, so many forks started
+/// together each built one in full. `0` uses only an older or equal map.
+pub(crate) const CLAIMANT_CATCH_UP_FROM_NEWER_ENV: &str = "NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER";
+
+pub(crate) fn claimant_catch_up_from_newer_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_CATCH_UP_FROM_NEWER_ENV))
+}
+
+/// `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` (default on): one build of a
+/// memtable claimant map per committed memtable at a time.
+pub(crate) const CLAIMANT_BUILD_SINGLE_FLIGHT_ENV: &str = "NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT";
+
+fn claimant_build_single_flight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_BUILD_SINGLE_FLIGHT_ENV))
+}
+
+/// `NAMIDB_CLAIMANT_BUILD_CHARGE` (default on): a memtable claimant map
+/// build charges the map it grows to the statement's memory budget (the
+/// storage [`crate::cancel::MemoryHook`] in scope) as it goes, and runs the
+/// statement's cooperative checks every [`crate::cancel::CHECK_STRIDE`]
+/// rows, so the per-statement limit, the shared query pool and the process
+/// ceiling can stop a build that is still growing. Before, a build decoded
+/// every buffered row into a map no budget saw: many concurrent statements
+/// that each passed admission could take the process past its container
+/// limit together while the query pool showed almost nothing. `0` builds
+/// unmetered (3.6).
+pub(crate) const CLAIMANT_BUILD_CHARGE_ENV: &str = "NAMIDB_CLAIMANT_BUILD_CHARGE";
+
+/// Test override of [`CLAIMANT_BUILD_CHARGE_ENV`]: 0 = the env, 1 on, 2 off.
+static CLAIMANT_BUILD_CHARGE_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+static CLAIMANT_BUILD_STOPS: AtomicU64 = AtomicU64::new(0);
+static CLAIMANT_BUILD_CHARGED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes one claimant-map entry is charged on top of its value's text: the
+/// build's transient map slot plus the persistent map's slot and its share
+/// of trie nodes.
+pub(crate) const CLAIMANT_ENTRY_BYTES: usize = 160;
+
+fn claimant_build_charge_enabled() -> bool {
+    match CLAIMANT_BUILD_CHARGE_OVERRIDE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_BUILD_CHARGE_ENV))
+        }
+    }
+}
+
+/// Test hook: force [`CLAIMANT_BUILD_CHARGE_ENV`] on or off (`None` restores
+/// the environment). Process-wide.
+#[doc(hidden)]
+pub fn set_claimant_build_charge_for_tests(enabled: Option<bool>) {
+    CLAIMANT_BUILD_CHARGE_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Claimant-map builds stopped by the statement's memory budget, a
+/// deadline or a cancel since process start, and the bytes builds charged.
+pub fn claimant_build_stats() -> (u64, u64) {
+    (
+        CLAIMANT_BUILD_STOPS.load(Ordering::Relaxed),
+        CLAIMANT_BUILD_CHARGED.load(Ordering::Relaxed),
+    )
+}
+
+/// What one claimant-map build charged to the statement's budget (see
+/// [`CLAIMANT_BUILD_CHARGE_ENV`]). Released when the build ends: a finished
+/// map belongs to the shared property cache, which a commit or a flush
+/// replaces.
+pub(crate) struct ClaimantBuildCharge {
+    charge: Option<crate::cancel::TransientCharge>,
+    pending: usize,
+    rows: usize,
+}
+
+impl ClaimantBuildCharge {
+    /// Bytes gathered before they are reported to the budget.
+    const FLUSH_BYTES: usize = 256 * 1024;
+
+    pub(crate) fn start() -> Self {
+        let charge = (claimant_build_charge_enabled() && crate::cancel::TransientCharge::active())
+            .then(|| crate::cancel::TransientCharge::new(0).ok())
+            .flatten();
+        Self {
+            charge,
+            pending: 0,
+            rows: 0,
+        }
+    }
+
+    /// One buffered row examined; `entry_bytes` it added to the map (0 when
+    /// it added nothing).
+    pub(crate) fn row(&mut self, entry_bytes: usize) -> crate::error::Result<()> {
+        let Some(charge) = self.charge.as_mut() else {
+            return Ok(());
+        };
+        self.pending = self.pending.saturating_add(entry_bytes);
+        self.rows = self.rows.wrapping_add(1);
+        if self.pending >= Self::FLUSH_BYTES {
+            let pending = std::mem::take(&mut self.pending);
+            CLAIMANT_BUILD_CHARGED.fetch_add(pending as u64, Ordering::Relaxed);
+            if let Err(error) = charge.grow(pending) {
+                CLAIMANT_BUILD_STOPS.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        if self.rows.is_multiple_of(crate::cancel::CHECK_STRIDE) {
+            if let Err(error) = crate::cancel::check() {
+                CLAIMANT_BUILD_STOPS.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this build charges anything.
+    pub(crate) fn active(&self) -> bool {
+        self.charge.is_some()
+    }
+}
+
+/// `NAMIDB_CLAIMANT_INLINE` (default on): a property value with one
+/// memtable claimant stores it inline (see [`ClaimantIds`]); `0` gives every
+/// value its own persistent set again.
+pub(crate) const CLAIMANT_INLINE_ENV: &str = "NAMIDB_CLAIMANT_INLINE";
+
+fn claimant_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::background::env_flag_off(CLAIMANT_INLINE_ENV))
+}
+
+/// The memtable nodes that claim one property value, in NodeId order.
+///
+/// Almost every value of an equality-looked-up property has exactly one
+/// claimant (a unique key always does), and an `imbl::OrdSet` allocates a
+/// whole 64-key B-tree node, about 1.6 KB, even for a single id: a claimant
+/// map over a few hundred thousand buffered rows took hundreds of MB, once
+/// per build. A single claimant is therefore stored inline, and only a value
+/// with several claimants gets the persistent set. The representation is
+/// canonical (`One` for one id, `Many` only for two or more; with
+/// `NAMIDB_CLAIMANT_INLINE=0`, `Many` for every non-empty value), so equality
+/// compares contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClaimantIds {
+    #[default]
+    Empty,
+    One(NodeId),
+    Many(OrdSet<NodeId>),
+}
+
+impl ClaimantIds {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(ids) => ids.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The smallest claimant.
+    pub(crate) fn get_min(&self) -> Option<&NodeId> {
+        match self {
+            Self::Empty => None,
+            Self::One(id) => Some(id),
+            Self::Many(ids) => ids.get_min(),
+        }
+    }
+
+    /// The smallest claimant strictly above `frontier`.
+    pub(crate) fn first_after(&self, frontier: NodeId) -> Option<NodeId> {
+        match self {
+            Self::Empty => None,
+            Self::One(id) => (*id > frontier).then_some(*id),
+            Self::Many(ids) => ids
+                .range((
+                    std::ops::Bound::Excluded(frontier),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .copied(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: NodeId) {
+        match self {
+            Self::Empty if claimant_inline() => *self = Self::One(id),
+            Self::Empty => *self = Self::Many(OrdSet::unit(id)),
+            Self::One(existing) if *existing == id => {}
+            Self::One(existing) => {
+                let existing = *existing;
+                *self = Self::Many(OrdSet::from_iter([existing, id]));
+            }
+            Self::Many(ids) => {
+                ids.insert(id);
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: &NodeId) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if existing == id {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(ids) => {
+                ids.remove(id);
+                if ids.is_empty() {
+                    *self = Self::Empty;
+                } else if ids.len() == 1 && claimant_inline() {
+                    let only = *ids.get_min().expect("one id left");
+                    *self = Self::One(only);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn iter(&self) -> ClaimantIdsIter<'_> {
+        match self {
+            Self::Empty => ClaimantIdsIter::One(None),
+            Self::One(id) => ClaimantIdsIter::One(Some(id)),
+            Self::Many(ids) => ClaimantIdsIter::Many(ids.iter()),
+        }
+    }
+}
+
+impl FromIterator<NodeId> for ClaimantIds {
+    fn from_iter<I: IntoIterator<Item = NodeId>>(iter: I) -> Self {
+        let mut ids = Self::Empty;
+        for id in iter {
+            ids.insert(id);
+        }
+        ids
+    }
+}
+
+/// Iterator over [`ClaimantIds`], in NodeId order.
+pub(crate) enum ClaimantIdsIter<'a> {
+    One(Option<&'a NodeId>),
+    Many(imbl::ordset::Iter<'a, NodeId>),
+}
+
+impl<'a> Iterator for ClaimantIdsIter<'a> {
+    type Item = &'a NodeId;
+
+    fn next(&mut self) -> Option<&'a NodeId> {
+        match self {
+            Self::One(id) => id.take(),
+            Self::Many(ids) => ids.next(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a ClaimantIds {
+    type Item = &'a NodeId;
+    type IntoIter = ClaimantIdsIter<'a>;
+
+    fn into_iter(self) -> ClaimantIdsIter<'a> {
+        self.iter()
+    }
+}
 type MemtableClaimantIndices = PersistentHashMap<(String, String), Arc<MemtableClaimantIndex>>;
 
 /// Snapshot-pinned generation of committed-memtable claimant maps.
@@ -65,6 +420,12 @@ pub(crate) struct MemtableClaimantCell {
     /// Per full-text index (by name), the memtable rows whose indexed text
     /// differs from the version the index covers (see [`TextChangedIndex`]).
     text_changed: RwLock<PersistentHashMap<String, Arc<TextChangedIndex>>>,
+    /// Held while a claimant map of this cell is built, so statements pinned
+    /// to the same committed memtable build it once and share it instead of
+    /// each decoding every buffered row into a map of its own (16 batched
+    /// writers each built one at the same moment, and the copies, not the
+    /// rows, filled the process).
+    claimant_build: std::sync::Mutex<()>,
 }
 
 /// The memtable rows that change what one full-text index would see.
@@ -239,6 +600,7 @@ impl MemtableClaimantCell {
             indices: RwLock::new(carried),
             vector_tails: RwLock::new(carried_tails),
             text_changed: RwLock::new(carried_text),
+            claimant_build: std::sync::Mutex::new(()),
         })
     }
 
@@ -978,6 +1340,19 @@ pub struct PropertyIndexCache {
     /// node commits and reset on flush/pressure; immutable snapshots pin their
     /// own cell so representation changes cannot create false negatives.
     memtable_claimants: RwLock<Arc<MemtableClaimantCell>>,
+    /// The last claimant map built per `(label, property)`, with the
+    /// committed memtable it is exact for. A node commit that races a build
+    /// starts the next generation with an empty cell, and under a steady
+    /// stream of batched writes that was every generation: each one decoded
+    /// every buffered row again. A build now starts from this map and applies
+    /// only the rows that differ between its memtable and the snapshot's
+    /// (shared memtable subtrees are skipped). Dropped with the claimant
+    /// cells on flush and schema resets, and on a pressure pass that does
+    /// not keep the cell's maps.
+    claimant_bases: std::sync::Mutex<HashMap<(String, String), ClaimantBase>>,
+    /// Bumped each time the kept claimant maps are dropped, so a build that
+    /// started before a flush cannot keep a map of the flushed memtable.
+    claimant_bases_epoch: AtomicU64,
     /// Complete label-agnostic fallback indexes. These are populated only
     /// when an older SST lacks the global equality sidecar; one all-node scan
     /// amortises every correlated `(n {key})` lookup that follows.
@@ -1169,6 +1544,135 @@ impl PropertyIndexCache {
                 w.insert((generation, label, property), index);
             }
         }
+    }
+
+    /// Serialize claimant-map builds of `cell` (see
+    /// [`MemtableClaimantCell::claimant_build`]). `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0`
+    /// lets every caller build its own copy again.
+    ///
+    /// A caller waiting for another statement's build keeps its own
+    /// deadline, cancel flag and memory hook ([`crate::cancel::check`]): it
+    /// stops waiting with that error instead of blocking until the build it
+    /// waits for ends (which only that statement's guards bound).
+    pub(crate) fn claimant_build_guard<'a>(
+        &self,
+        cell: &'a MemtableClaimantCell,
+    ) -> crate::error::Result<Option<std::sync::MutexGuard<'a, ()>>> {
+        if !claimant_build_single_flight() {
+            return Ok(None);
+        }
+        let mut pause = std::time::Duration::from_micros(200);
+        loop {
+            match cell.claimant_build.try_lock() {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(Some(poisoned.into_inner()))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    crate::cancel::check()?;
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// The last completed claimant map of `(label, property)`, when it was
+    /// built at `generation` or earlier (or at any generation, see
+    /// [`claimant_catch_up_from_newer_enabled`]) with the label resolved to
+    /// `label_id`.
+    pub(crate) fn claimant_base(
+        &self,
+        label: &str,
+        property: &str,
+        generation: u64,
+        label_id: namidb_core::LabelId,
+    ) -> Option<ClaimantBase> {
+        if !claimant_catch_up_enabled() {
+            return None;
+        }
+        self.claimant_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(label.to_string(), property.to_string()))
+            .filter(|base| {
+                (base.generation <= generation || claimant_catch_up_from_newer_enabled())
+                    && base.label_id == label_id
+            })
+            .cloned()
+    }
+
+    /// The current value of the counter bumped whenever the kept claimant
+    /// maps are dropped; read before a build and passed back to
+    /// [`Self::keep_claimant_base`].
+    pub(crate) fn claimant_bases_epoch(&self) -> u64 {
+        self.claimant_bases_epoch.load(Ordering::Acquire)
+    }
+
+    /// Remember `index` as the claimant map of `memtable` unless a map of a
+    /// newer generation is already kept or the kept maps were dropped since
+    /// `epoch` was read.
+    pub(crate) fn keep_claimant_base(
+        &self,
+        label: &str,
+        property: &str,
+        epoch: u64,
+        base: ClaimantBase,
+    ) {
+        if !claimant_catch_up_enabled() {
+            return;
+        }
+        let mut bases = self
+            .claimant_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.claimant_bases_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        let key = (label.to_string(), property.to_string());
+        if bases
+            .get(&key)
+            .is_some_and(|kept| kept.generation > base.generation)
+        {
+            return;
+        }
+        let replaced = bases.insert(key, base);
+        drop(bases);
+        drop(replaced);
+    }
+
+    /// Forget every kept claimant map (flush, schema reset, and a pressure
+    /// pass when they exceed their budget).
+    fn drop_claimant_bases(&self) {
+        let dropped = {
+            let mut bases = self
+                .claimant_bases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.claimant_bases_epoch.fetch_add(1, Ordering::AcqRel);
+            std::mem::take(&mut *bases)
+        };
+        drop(dropped);
+    }
+
+    /// Kept claimant maps (tests).
+    #[cfg(test)]
+    pub(crate) fn claimant_base_count(&self) -> usize {
+        self.claimant_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Start the current generation with an empty claimant cell, as a node
+    /// commit that raced a build does, keeping the claimant bases (tests).
+    #[cfg(test)]
+    pub(crate) fn empty_current_claimant_cell_for_tests(&self) {
+        *self
+            .memtable_claimants
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(MemtableClaimantCell::default());
     }
 
     pub(crate) fn get_memtable_claimants(
@@ -1644,11 +2148,62 @@ impl PropertyIndexCache {
     /// a concurrent pressure pass therefore cannot overwrite a just-applied
     /// count delta with its pre-commit copy.
     pub(crate) fn reset_preserving_node_counts(&self) {
+        self.reset_preserving_node_counts_inner(false);
+    }
+
+    /// 3.7 o-uniq: [`Self::reset_preserving_node_counts`] for a memory-
+    /// pressure pass. The claimant maps of the current committed memtable
+    /// (and the kept catch-up bases) stay when they total at most
+    /// [`claimant_keep_under_pressure_max_bytes`]: a pass changes no row, so
+    /// they stay exact, and dropping them made every concurrent statement
+    /// rebuild one from every buffered row right away, the allocation burst
+    /// that kept the process at its ceiling. Other corpus-sized maps, the
+    /// vector tails and the text-change sets are dropped as before.
+    pub(crate) fn reset_for_memory_pressure(&self) {
+        self.reset_preserving_node_counts_inner(true);
+    }
+
+    fn reset_preserving_node_counts_inner(&self, keep_claimants_within_budget: bool) {
+        let budget = if keep_claimants_within_budget && claimant_catch_up_enabled() {
+            claimant_keep_under_pressure_max_bytes()
+        } else {
+            0
+        };
+        let bases_bytes = if budget > 0 {
+            self.claimant_bases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .map(|base| claimant_index_bytes(&base.index))
+                .sum::<usize>()
+        } else {
+            0
+        };
         let retired = {
             let _transition = self
                 .generation_transition
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Read under the transition lock: no commit can install a cell
+            // for a newer memtable in between, so what is kept is exact for
+            // the memtable every new snapshot reads.
+            let kept: Option<MemtableClaimantIndices> = (budget > 0)
+                .then(|| {
+                    let cell = self.current_memtable_claimant_cell();
+                    let indices = cell
+                        .indices
+                        .read()
+                        .map(|indices| indices.clone())
+                        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+                    let bytes = indices
+                        .values()
+                        .map(|index| claimant_index_bytes(index))
+                        .sum::<usize>()
+                        .saturating_add(bases_bytes);
+                    (bytes <= budget).then_some(indices)
+                })
+                .flatten();
+            let keeping = kept.is_some();
             let old_generation = self.generation();
             let carried = self.node_counts.read().ok().and_then(|guard| {
                 guard
@@ -1668,7 +2223,13 @@ impl PropertyIndexCache {
                     .memtable_claimants
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-                Arc::new(MemtableClaimantCell::default()),
+                Arc::new(match kept {
+                    Some(indices) => MemtableClaimantCell {
+                        indices: RwLock::new(indices),
+                        ..MemtableClaimantCell::default()
+                    },
+                    None => MemtableClaimantCell::default(),
+                }),
             );
             let retired_global = std::mem::take(
                 &mut *self
@@ -1682,15 +2243,23 @@ impl PropertyIndexCache {
                     carried.unwrap_or_else(|| Arc::new(ExactNodeCountCell::default())),
                 ));
             }
-            (retired_indices, retired_claimants, retired_global)
+            (retired_indices, retired_claimants, retired_global, keeping)
         };
-        drop(retired);
+        let (retired_indices, retired_claimants, retired_global, keeping) = retired;
+        if keeping {
+            CLAIMANTS_KEPT_UNDER_PRESSURE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.drop_claimant_bases();
+        }
+        // Corpus-sized maps are destroyed outside the transition lock.
+        drop((retired_indices, retired_claimants, retired_global));
     }
 
     /// Advance the logical node generation and drop every cached index.
     /// Called after committed node mutations and schema/index changes that
     /// can alter property lookup semantics, not representation-only flushes.
     pub fn reset(&self) {
+        self.drop_claimant_bases();
         let retired = {
             let _transition = self
                 .generation_transition
@@ -1738,6 +2307,7 @@ impl PropertyIndexCache {
     /// published before the flush retain the old cell; snapshots published
     /// after it start from an empty memtable and immutable sidecars.
     pub(crate) fn reset_memtable_claimants(&self) {
+        self.drop_claimant_bases();
         let retired = {
             let _transition = self
                 .generation_transition
@@ -1764,10 +2334,95 @@ mod tests {
         NodeId::from_uuid(Uuid::from_bytes([byte; 16]))
     }
 
+    /// A statement waiting for another statement's build of the same cell's
+    /// claimant map stops at its own cancel or deadline instead of waiting
+    /// for that build to end, and takes the guard once the build is done.
+    #[tokio::test]
+    // The held guard stands for another statement's build in progress.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_claimant_build_waiter_stops_at_its_own_cancel_and_deadline() {
+        let cache = PropertyIndexCache::new();
+        let cell = MemtableClaimantCell::default();
+        let held = cell.claimant_build.lock().unwrap();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancelled = crate::cancel::with_cancel_flag(flag, async {
+            cache
+                .claimant_build_guard(&cell)
+                .map(|guard| guard.is_some())
+        })
+        .await;
+        assert!(
+            matches!(cancelled, Err(crate::error::Error::Cancelled)),
+            "{cancelled:?}"
+        );
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(50);
+        let timed_out = crate::cancel::with_deadline(Some(deadline), async {
+            cache
+                .claimant_build_guard(&cell)
+                .map(|guard| guard.is_some())
+        })
+        .await;
+        assert!(
+            matches!(timed_out, Err(crate::error::Error::Timeout)),
+            "{timed_out:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Without an interrupt it takes the guard once the build is done.
+        drop(held);
+        assert!(matches!(cache.claimant_build_guard(&cell), Ok(Some(_))));
+    }
+
+    /// A value with one claimant (every unique key) is stored inline: an
+    /// `imbl::OrdSet` allocated a 64-key B-tree node (about 1.6 KB) for it.
+    #[test]
+    fn claimant_ids_keep_a_single_claimant_inline_and_stay_canonical() {
+        let mut ids = ClaimantIds::default();
+        assert!(ids.is_empty());
+        assert_eq!(ids.get_min(), None);
+        ids.insert(node(5));
+        assert_eq!(ids, ClaimantIds::One(node(5)));
+        ids.insert(node(5));
+        assert_eq!(
+            ids,
+            ClaimantIds::One(node(5)),
+            "a repeated id is one claimant"
+        );
+        ids.insert(node(2));
+        ids.insert(node(9));
+        assert!(matches!(ids, ClaimantIds::Many(_)));
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            ids.iter().copied().collect::<Vec<_>>(),
+            vec![node(2), node(5), node(9)]
+        );
+        assert_eq!(ids.get_min(), Some(&node(2)));
+        assert_eq!(ids.first_after(node(2)), Some(node(5)));
+        assert_eq!(ids.first_after(node(9)), None);
+        ids.remove(&node(2));
+        ids.remove(&node(9));
+        assert_eq!(
+            ids,
+            ClaimantIds::One(node(5)),
+            "back to one claimant: inline again"
+        );
+        assert_eq!(ids.first_after(node(4)), Some(node(5)));
+        assert_eq!(ids.first_after(node(5)), None);
+        ids.remove(&node(7));
+        assert_eq!(ids.len(), 1);
+        ids.remove(&node(5));
+        assert!(ids.is_empty());
+        assert_eq!(ClaimantIds::from_iter([node(3), node(1), node(3)]).len(), 2);
+        assert!(
+            std::mem::size_of::<ClaimantIds>() <= 32,
+            "a single claimant must not need a heap allocation"
+        );
+    }
+
     fn claimant_index(value: &str, ids: &[NodeId]) -> Arc<MemtableClaimantIndex> {
         Arc::new(PersistentHashMap::from_iter([(
             value.to_string(),
-            OrdSet::from_iter(ids.iter().copied()),
+            ClaimantIds::from_iter(ids.iter().copied()),
         )]))
     }
 
@@ -1871,7 +2526,7 @@ mod tests {
                 .get_memtable_claimants(&current_claimants, "Doc", "key")
                 .unwrap()
                 .get("fresh"),
-            Some(&OrdSet::from_iter([node(3)]))
+            Some(&ClaimantIds::from_iter([node(3)]))
         );
         assert_eq!(
             cache
@@ -2185,7 +2840,7 @@ mod tests {
 
         let a_key = claimant_index("old-a", &[deleted]);
         let mut a_key_values = a_key.as_ref().clone();
-        a_key_values.insert("move".into(), OrdSet::from_iter([relabelled]));
+        a_key_values.insert("move".into(), ClaimantIds::from_iter([relabelled]));
         let a_key = Arc::new(a_key_values);
         let b_key = Arc::new(MemtableClaimantIndex::new());
         let global_key = Arc::clone(&a_key);
@@ -2238,15 +2893,21 @@ mod tests {
         let a = cache.get_memtable_claimants(&current, "A", "key").unwrap();
         assert!(a.get("old-a").is_none());
         assert!(a.get("move").is_none());
-        assert_eq!(a.get("new-a"), Some(&OrdSet::from_iter([created])));
+        assert_eq!(a.get("new-a"), Some(&ClaimantIds::from_iter([created])));
 
         let b = cache.get_memtable_claimants(&current, "B", "key").unwrap();
-        assert_eq!(b.get("move"), Some(&OrdSet::from_iter([relabelled])));
+        assert_eq!(b.get("move"), Some(&ClaimantIds::from_iter([relabelled])));
 
         let global = cache.get_memtable_claimants(&current, "", "key").unwrap();
         assert!(global.get("old-a").is_none());
-        assert_eq!(global.get("move"), Some(&OrdSet::from_iter([relabelled])));
-        assert_eq!(global.get("new-a"), Some(&OrdSet::from_iter([created])));
+        assert_eq!(
+            global.get("move"),
+            Some(&ClaimantIds::from_iter([relabelled]))
+        );
+        assert_eq!(
+            global.get("new-a"),
+            Some(&ClaimantIds::from_iter([created]))
+        );
 
         let carried_irrelevant = cache
             .get_memtable_claimants(&current, "Other", "other")

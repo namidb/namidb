@@ -32,6 +32,7 @@
 //! - All non-nullable columns have non-null values.
 //! - The batch's schema is exactly the canonical schema built from `LabelDef`.
 
+pub mod key_columns;
 pub mod property_pages;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -242,12 +243,53 @@ pub(crate) fn legacy_node_layout() -> bool {
     LEGACY_NODE_LAYOUT.with(|f| f.get())
 }
 
+// Test switch: write node-property pages in format 1 (no key columns), as
+// 3.6 did, on this thread until dropped; carried to the flush and compaction
+// pools with the legacy layout. The 2.x layout implies it.
+#[cfg(test)]
+thread_local! {
+    static FORMAT1_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Writes format-1 node-property pages on this thread until dropped.
+#[cfg(test)]
+pub(crate) struct Format1Pages(());
+
+#[cfg(test)]
+impl Format1Pages {
+    pub(crate) fn on() -> Self {
+        FORMAT1_PAGES.with(|f| f.set(true));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Format1Pages {
+    fn drop(&mut self) {
+        FORMAT1_PAGES.with(|f| f.set(false));
+    }
+}
+
+/// Whether this thread writes format-1 node-property pages regardless of
+/// `NAMIDB_NODE_KEY_COLUMNS` (test switches only).
+#[cfg(test)]
+pub(crate) fn format1_pages_forced() -> bool {
+    legacy_node_layout() || FORMAT1_PAGES.with(|f| f.get())
+}
+
+#[cfg(not(test))]
+pub(crate) fn format1_pages_forced() -> bool {
+    false
+}
+
 /// Wrap a closure bound for another thread so it sees this thread's layout.
 #[cfg(test)]
 pub(crate) fn with_legacy_node_layout<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let legacy = legacy_node_layout();
+    let format1 = FORMAT1_PAGES.with(|f| f.get());
     move || {
         let _layout = legacy.then(LegacyNodeLayout::on);
+        let _pages = format1.then(Format1Pages::on);
         f()
     }
 }

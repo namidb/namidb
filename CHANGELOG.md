@@ -15,6 +15,2304 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-08
+
+3.7.0 is a minor release. Flushes build their SSTs in parallel and take
+seconds instead of minutes, so sustained batch ingest no longer runs into the
+memtable bound and the engine holds less memory; restore points can be thinned
+(opt-in); manifest bodies are smaller; and opening an idle namespace no longer
+lists the write-ahead log its restore points keep, which took over ten seconds
+on large ones. Cypher answers that differed from
+openCypher (comparison chains, value semantics, pattern forms in expressions,
+unbounded `shortestPath`) are fixed, and graph reads do less work: in-memory
+adjacency is on by default and smaller, top-k and aggregates stream through
+expansions, correlated subqueries reuse their answers within a statement,
+chains toward a bound node walk from it, whole-pattern `OPTIONAL MATCH` runs
+as a hash join, endpoints are read only for the properties a query uses,
+relationships are read a frontier at a time, rows share their node values,
+and the node-view cache survives scans and no longer serialises readers.
+Short reads reuse the plan of a repeated statement and no longer queue
+behind long reads, and only scans of large labels take a scan permit. Label
+scans test their predicates before building nodes, projected reads find
+rows through an in-memory id table, index probes and relationship property
+pages are held decoded (the latter as typed columns), neighbour lists come
+straight from the in-memory adjacency, shortest-path searches walk the
+topology alone, and streamed expansions and rows copy and size less.
+Node values keep their properties in one compact sorted vector with
+interned keys, label sets are interned, aggregates over single hops and
+correlated chains that need only identities run over node ids, a top-k
+prunes its last hop's reads with its cut, single-pair shortest paths walk
+partner ids, and very short HTTP reads run on the connection's worker.
+Operations: every cache tier reports its capacity and residency,
+`/v0/version` and `/v0/health` report the namespace's own storage format,
+unique-key postings are read and warmed by the value page, small reads
+come back from the NVMe tier after a restart, read replicas no longer refuse
+current reads as stale under a read flood, full-text search keeps decoded
+blocks and scores with less work, and vector search over fresh deltas
+re-scores from resident rows. Concurrent writes no longer run a small
+container out of memory: the write-lookup maps of buffered rows are built
+once and caught up instead of copied per statement, unique checks on a large
+label probe the on-disk index instead of loading the label, and concurrent
+writes fork only within what the memory limit still allows.
+**The node storage layout changes (storage format 4):**
+node SSTs gain typed key columns for small properties, which projected reads
+answer from. A database written by any earlier release opens, reads and
+writes with no conversion step and gains key columns as it compacts (or at
+once with `namidb migrate`); once it holds an SST with key columns, 3.6.x
+refuses it cleanly until `namidb migrate` with `NAMIDB_NODE_KEY_COLUMNS=0`
+rewrites them away. With `NAMIDB_NODE_KEY_COLUMNS=0` from the start, a
+bucket written by 3.7.0 opens on 3.6.0 (and on 3.5.5 while it is in storage
+format 2). See **Upgrade and rollback**.
+
+### Upgrade and rollback
+
+- **Back up every database before the upgrade.** Once 3.7.0 has written a
+  node SST with key columns (the default), 3.6.x cannot open the database
+  until `namidb migrate` with `NAMIDB_NODE_KEY_COLUMNS=0` rewrites them
+  away, and a restore point or backup taken while the database is in
+  storage format 4 can only be restored by 3.7.0. To keep the previous
+  layout, start every 3.7.0 process with `NAMIDB_NODE_KEY_COLUMNS=0`.
+
+- **Storage format 4: node key columns.** By default every node SST 3.7.0
+  writes (flush, compaction, `namidb migrate`) carries key columns in its
+  property-page object (property-page format 2), and the manifest commit
+  that installs the first such SST stamps the namespace storage format 4
+  (`version`, `min_reader_version` and `min_writer_version` 4). Nothing else
+  changes: the manifest, WAL, pointer and every other SST and sidecar
+  format are those of 3.6.x. With key columns on, every new node SST takes
+  the new layout (even one with no property eligible for a column), and
+  with `NAMIDB_NODE_KEY_COLUMNS=0` it is written in the 3.6 layout.
+  - **Upgrading** needs no step. Databases written by 3.6.x, 3.5.x and
+    earlier releases open, read and write as before; SSTs with and without
+    key columns coexist in one database (flush, compaction, backup,
+    restore, replicas and the sweep handle both), and each SST gains key
+    columns when a compaction rewrites it. `namidb migrate --store <uri>`
+    (or `client.migrate()` in Python) rewrites every remaining node SST now,
+    one manifest commit per SST, each read back and compared row by row
+    first; `--dry-run` (and `client.storage_format()`) reports how many SSTs
+    carry key columns and how many would be rewritten. Take a backup first
+    if you may roll back without rewriting.
+  - **3.6.x refuses a format-4 database** before reading or writing
+    anything, as it refuses any newer format: a 3.6.1 server started on one
+    exits with `namespace was written in storage format 4 by namidb 3.7.0
+    and needs format 4 to read; this build of NamiDB supports up to format
+    3`, a namespace it opens on request answers `409` with
+    `"code": "unsupported_storage_format"`, Rust returns
+    `Error::NewerStorageFormat` and Python raises
+    `namidb.StorageFormatError`. The bucket is not touched.
+  - **Rolling back to 3.6.x**: stop the 3.7.0 writers, run
+    `NAMIDB_NODE_KEY_COLUMNS=0 namidb migrate --store <uri>` with the 3.7.0
+    CLI, which rewrites every SST that has key columns without them; the
+    commit that leaves none lowers the stamp to what the rest needs
+    (format 2, or 3 when a 3.6 feature is in use; `NAMIDB_STORAGE_FORMAT_RELAX=0`
+    keeps the raise), and 3.6.x opens the database again with the same
+    answers. Relationship-index sidecars left by a dropped index keep it
+    at format 3 (3.6.x opens it, 3.5.x does not). Set
+    `NAMIDB_NODE_KEY_COLUMNS=0` on every 3.7.0 process that may still
+    write to the database before you run the command: a flush or
+    compaction with key columns on writes them again and raises the format
+    back to 4. A restore point (or a backup) from before the first SST with
+    key columns stays readable by 3.6.x as it is; one taken while the
+    database was in format 4 needs 3.7.0 to restore (3.6.x refuses it). A
+    3.6.1 sweep leaves those older restore points intact. Running 3.7.0 with
+    `NAMIDB_NODE_KEY_COLUMNS=0` from the start never raises the format.
+  - **Upgrade every process before the first SST with key columns.**
+    Replicas, other writers, the CLI and the Python package that open the
+    same bucket must run 3.7.0 before a 3.7.0 writer with key columns on
+    flushes or compacts. A 3.6.x replica cannot load the format-4 manifest:
+    it keeps answering from its last version until its staleness bound,
+    then fails. To upgrade a fleet gradually, start the 3.7.0 writer with
+    `NAMIDB_NODE_KEY_COLUMNS=0` and turn key columns on once nothing older
+    reads the bucket.
+- **Everything else keeps the 3.6 formats.** Without key columns, 3.7.0
+  writes the manifest, WAL, SST and pointer formats of 3.6.x. A database in
+  storage format 2 still rolls back to 3.5.5, and one in format 3 to 3.6.0
+  or 3.6.1. A parallel flush writes
+  the objects a serial flush writes; merged proven-empty search ranges and
+  capped string bounds are values 3.6.0 already reads; thinning marks live
+  under `<namespace>/gc/marks/`, which older releases neither list nor
+  delete. With key columns off, 3.6.0 opens, recovers and claims every
+  state this release can leave, including one interrupted in the middle of
+  a flush.
+- **Rolling back to 3.6.x** (after the key columns are rewritten away, see
+  above) loses only what 3.7.0 adds: projected reads and key columns are
+  gone, flushes build serially again and start only at
+  `NAMIDB_MEMTABLE_FLUSH_BYTES`, manifest bodies grow again as 3.6 writes them,
+  a cold open of a flushed namespace lists its retained WAL again, and
+  thinning stops (marks already
+  written are ignored; accelerators already thinned stay absent from old
+  restore points, whose copies answer the same and log one
+  `edge point accelerator unavailable` warning per missing edge point index
+  read until compacted).
+- **New settings and their defaults.** All are read at start unless noted.
+
+  | Setting | Default | Effect |
+  |---|---|---|
+  | `NAMIDB_FLUSH_BUILD_THREADS` | half the CPUs (container quota), 1 to 8, at most one per 512 MiB of `NAMIDB_MEMORY_MAX_BYTES` | Threads one flush build may use; `1` runs the 3.6 serial build (at most 16). |
+  | `NAMIDB_MEMTABLE_SOFT_FLUSH` | on | A write starts a flush at the latest at half of the memtable hard bound; `0` restores the 3.6 trigger. |
+  | `NAMIDB_SWEEP_THIN_ACCELERATORS` (`--sweep-thin-accelerators`) | off | Thin restore points (see **Added**); needs `NAMIDB_RESTORE_POINT_RETENTION` above zero. |
+  | `NAMIDB_SWEEP_THIN_GRACE` (`--sweep-thin-grace`) | `1h` (at least `15m`) | Store time between marking and deleting a thinning candidate. |
+  | `NAMIDB_SWEEP_MAX_THIN_DELETES` (`--sweep-max-thin-deletes`) | `50000` | Thinning deletions per pass (also the mark chunk size). |
+  | `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES` | on (read on every use) | Merge adjacent proven-empty search ranges; `0` writes the lists as 3.6 did. |
+  | `NAMIDB_MANIFEST_STAT_STRING_CAP` | `64` bytes | Prefix kept for per-SST text and binary min/max; `0` keeps whole values. |
+  | `NAMIDB_JSON_NONFINITE_NULL` | off | `1` returns `NaN` and the infinities as `null` in HTTP JSON again. |
+  | `NAMIDB_MAP_ORDER_LEGACY` | off | `1` restores the 3.6 map comparison and ordering. |
+  | `NAMIDB_AGGREGATE_HELD_ROW_CAP` | on | `0` counts the rows a streamed single-hop aggregate reads against the row cap, as 3.6 did. |
+  | `NAMIDB_NODE_KEY_COLUMNS` | on | New node SSTs carry key columns (storage format 4); `0` writes the 3.6 property-page layout, and `namidb migrate` run with it rewrites key columns away. |
+  | `NAMIDB_KEY_COLUMN_READS` | on | Projected reads answer from key columns; `0` reads the property pages instead (the columns are still written). |
+  | `NAMIDB_STORAGE_FORMAT_RELAX` | on | A commit that leaves no SST with key columns lowers the format stamp to what the rest needs; `0` keeps the raise. |
+  | `NAMIDB_ADJACENCY` | on (was off) | In-memory CSR adjacency; `0` restores the paged path everywhere. |
+  | `NAMIDB_ADJACENCY_COMPACT` | on | Compact CSR entries; `0` keeps the previous layout. |
+  | `NAMIDB_EDGE_BATCH` | on | A hop reads the relationships of all its input nodes together; `0` reads node by node. |
+  | `NAMIDB_NODE_CACHE_EVICTION` | S3-FIFO | `fifo` restores first-in, first-out eviction of the node-view cache. |
+  | `NAMIDB_NODE_CACHE_SHARDS` | one per 4 MiB, at most 64 | Shards of the node-view cache. |
+  | `NAMIDB_PROJECTED_NODE_READS` | on | Projected endpoint reads; `0` reads endpoints whole. |
+  | `NAMIDB_PROJECTED_READ_CACHE_MIB` | an eighth of `NAMIDB_CACHE_MAX_BYTES`, at most 1 GiB, inside it | Cache of the projected-read structures and key columns; `0` turns the cache and the route off. |
+  | `NAMIDB_LOCAL_PAGE_CACHE_READS` | on (Linux) | Page-cache hits of `file://` range reads on the calling thread; `0` sends every read to the I/O threads. |
+  | `NAMIDB_STREAM_PIPE` | on | Top-k and aggregates stream through expansions; `0` restores the materialising path. |
+  | `NAMIDB_COLUMNAR_AGGREGATE` | on | Aggregates over a chain of single hops run over node ids; `0` restores the row path. |
+  | `NAMIDB_ID_PIPELINES` | on | Streamed expansions lend their rows to the consumer and copy only what is kept; `0` restores the copy per relationship. |
+  | `NAMIDB_SUBQUERY_MEMO` / `NAMIDB_SUBQUERY_MEMO_BYTES` | on / 64 MiB | Correlated subqueries reuse their answers within a statement; `0` turns it off. |
+  | `NAMIDB_EXPAND_INTO_SET`, `NAMIDB_SEMI_APPLY_BATCH` | on | Bound-end sets and batched `[NOT] EXISTS`; `0` restores the per-row paths. |
+  | `NAMIDB_ID_CHAINS` | on | Correlated chains whose answer needs only identities (`[NOT] EXISTS` toward a bound node, identity-only `OPTIONAL MATCH`, comprehensions of constants) are walked by id; `0` restores the row paths. |
+  | `NAMIDB_ANCHOR_SELECTIVITY` / `NAMIDB_ANCHOR_SCAN_PREDICATES` | on / on | Chains toward a bound node walk from it (also with a filtered first node); `0` keeps the written plan. |
+  | `NAMIDB_APPLY_HASH_JOIN` | on | Whole-pattern `OPTIONAL MATCH` and correlated chains as a hash join; `0` runs them per row. |
+  | `NAMIDB_CARRY_LIVENESS` | on | Hops and subqueries drop variables no later clause reads; `0` keeps every variable. |
+  | `NAMIDB_ALL_SHORTEST_BIDIRECTIONAL` | on | `allShortestPaths` for one pair meets in the middle; `0` keeps the path-state search. |
+  | `NAMIDB_ENDPOINT_VALUE_HOIST` | on | `startNode(r).key` in a `WHERE` hoists the value; `0` hoists the node. |
+  | `NAMIDB_SHARED_HEAP_MEMO` | on | A memory estimate sizes each shared node once; `0` sizes every holder. |
+  | `NAMIDB_WAL_TAIL_SEEK` | `auto` | A claim over a manifest that references no WAL segment finds the highest one with one-page probes; `auto` on every store but Azure, local file and HTTP stores and S3 Express directory buckets, `on` on every store, `off` restores the 3.6 claim (older manifest versions, then the whole `wal/` family). |
+  | `NAMIDB_POINTER_RESOLVE_LOOKAHEAD` | on | The first load of an open reads the pointer after the advisory and probes the one after it; `0` restores the 3.6 forward walk. |
+  | `NAMIDB_STATEMENT_CACHE` | on | Parse and plan reuse per namespace; `off` plans every request. |
+  | `NAMIDB_MEMORY_SAMPLE_REUSE_MS` | `2` | Age of a resident-set sample a read admission may reuse; `0` samples every time. |
+  | `NAMIDB_POINT_READ_SLOTS` | one per CPU, at least 4 | Point-read lane; `0` turns it off. |
+  | `NAMIDB_PROJECTED_BACKGROUND_INDEX` | on | Small projected reads start an SST's structural index in the background and read records whole meanwhile; `0` builds it inline. |
+  | `NAMIDB_PROJECTED_VAR_LENGTH` | on | Variable-length levels without a path binding read their endpoints through the projected route; `0` reads them whole. |
+  | `NAMIDB_ENDPOINT_PREFILTER` | on | Endpoint filters and a streamed top-k's cut run on the decoded property pages; `0` turns both off. |
+  | `NAMIDB_KEY_COLUMN_RANGES` | on | A key-column block whose minimum and maximum a pushed endpoint filter refuses skips the filter; `0` evaluates every row. |
+  | `NAMIDB_NODE_DIRECTORY` | on | Projected reads find rows through an in-memory id table per node SST and decide pushed endpoint filters on typed values; `0` uses binary search and evaluates every filter as an expression. |
+  | `NAMIDB_SHARED_LABEL_SETS` | on | Decoded nodes share label sets; `0` gives every node its own. |
+  | `NAMIDB_INTERN_LABEL_SETS` | on | Label sets interned process-wide (at most 4,096 sets, 1 MiB); `0` keeps them reference-counted. |
+  | `NAMIDB_NODE_CACHE_GROUPED_PROBES` | on | A batch node-cache probe locks and counts each shard once; `0` probes key by key. |
+  | `NAMIDB_NODE_CACHE_L1_PROMOTE` | off | `1` also copies a view found in the shared node cache into the statement's own cache, as before 3.7. |
+  | `NAMIDB_COARSE_DEADLINE_CLOCK` | on | Deadline probes read the coarse clock first; `0` reads the precise clock on every probe. |
+  | `NAMIDB_SHARED_ENDPOINT_VALUES` | on | A projected single hop shares one row value per endpoint; `0` builds one per row. |
+  | `NAMIDB_EXPAND_ID_HASH` | on | An expansion's endpoint maps hash node ids with a folded multiply; `0` uses SipHash. |
+  | `NAMIDB_LABEL_MEMBERS` | on | Label proofs from in-memory label arrays (an eighth of the adjacency tier); `0` reads the sidecar pages. |
+  | `NAMIDB_LABEL_SCAN_POSTINGS` | on | Projected scans of a small label read its rows by id; `0` keeps the structural pass. |
+  | `NAMIDB_SCAN_PREDICATE_FIRST` | on | A filter hands the label scan below it its comparisons with parameters, and the scan tests them before building nodes; `0` builds every node and filters. |
+  | `NAMIDB_INDEX_PAGE_CACHE` | on, a sixteenth of the range-page tier, inside it | Decoded index pages answer point probes; `0` reads every probe through the range reads. |
+  | `NAMIDB_INDEX_VALUE_PAGES` | on | Short index postings are read and warmed by the 4 KiB value page; `0` reads and warms each posting as its own block. |
+  | `NAMIDB_TEXT_BLOCK_CACHE` | on, an eighth of the range-page tier, inside it | Full-text searches reuse decoded posting and dictionary blocks; `0` decodes every block on every read. |
+  | `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES` | 128 MiB, in addition to `NAMIDB_CACHE_MAX_BYTES` | Decoded rows of vector delta segments kept next to their codes, so a search re-scores its candidates without reading pages; `0` reads the pages. |
+  | `NAMIDB_VECTOR_MIN_NPROBE` | unset (128 pages with RaBitQ codes, 64 without) | The fewest clustered-base leaf pages a vector search probes; below the default `ef` sets the width and recall drops. |
+  | `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` | 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in addition to it | Decoded relationship property pages kept in memory; `0` turns it off. |
+  | `NAMIDB_EDGE_PROPERTY_TYPED_PAGES` | on | Decoded relationship property pages held as typed columns; `0` keeps parsed values and maps. |
+  | `NAMIDB_HUB_BATCH` | on | Hub windows read their seeds' partner lists in bounded batches; `0` reads them one at a time. |
+  | `NAMIDB_EDGE_EXISTS_CSR` | on | Relationship existence probes answered from the resident adjacency; `0` reads the edge point index. |
+  | `NAMIDB_CSR_FAST_PARTNERS` | on | Partner lists of nodes with no buffered writes come straight from the resident adjacency, incoming memtable probes use the destination index, and adjacency lookups use the key table; `0` reconciles every list as before. |
+  | `NAMIDB_METER_CARRY` | on | Operator boundaries charge their meter's tally instead of estimating rows again; `0` estimates every row again. |
+  | `NAMIDB_ROW_HEAP_MEMO` | on | Rows and node values remember their memory estimate; `0` sizes them from scratch at every operator boundary. |
+  | `NAMIDB_PROPERTY_KEY_INTERNING` | on | Node property keys are names from a bounded process-wide interner; `0` keeps every key as its own string (the sorted property vector stays). |
+  | `NAMIDB_FIRST_BY_AGGREGATE` | on | `ORDER BY` then `head(collect())` per group folds without the sort; `0` keeps the sort. |
+  | `NAMIDB_LENGTH_ONLY_PATHS` | on | A path read only through `length()` or `IS NULL` walks the adjacency; `0` reads it whole. |
+  | `NAMIDB_SHORTEST_TOPOLOGY` | on | Shortest-path searches read partner ids and then only the returned relationships whole; `0` reads properties during the search. |
+  | `NAMIDB_ID_BFS` | on | `shortestPath` for one pair reads partner ids and builds only the returned path's relationships; `0` reads relationship values at every level. |
+  | `NAMIDB_ROUTING_CACHE` | on | A cached plan's analysis is reused across executions; `0` analyses every execution. |
+  | `NAMIDB_SHORT_READ_MS` / `NAMIDB_SHORT_READ_SLOTS` | `50` / one per CPU, at least 4 | Short-read lane for anchored reads that recently ran within the budget; slots `0` turns it off. |
+  | `NAMIDB_HTTP_INLINE_READ_US` | `1000` | An anchored HTTP read whose last four runs each took at most this many microseconds runs on the connection's runtime worker (at most half the workers at once); `0` runs every read on its own thread. |
+  | `NAMIDB_PAGED_PROBE_BATCHES` | `8` | Batches of a label-check tree level read at once; `1` reads them one after another. |
+  | `NAMIDB_SHORTEST_EXACT_LOWER_BOUND` | on | `0` restores the 3.6 search for `shortestPath` and `allShortestPaths` with a lower bound of 2 or more (one walk per node and length, not always the shortest). |
+  | `NAMIDB_LATE_EXPAND_TOPN` | on | A streamed top-k feeds its last hop in growing chunks so its cut prunes the later endpoint reads; `0` sends every row through at once. |
+  | `NAMIDB_TOPN_BELOW_EXPAND` | on | A top-k whose keys are bound before a trailing hop ranks the hop's input first; `0` expands every input row. |
+  | `NAMIDB_SCAN_GATE_MIN_ROWS` | `100000` | Smallest scanned label, in nodes, that takes a permit of the scan gate; `0` meters every scan. |
+  | `NAMIDB_NVME_CACHE_SMALL_READ_SPANS` | on | A small read that misses in RAM is served from, or fetched as, the 64 KiB device span around it; `0` fetches exactly the small range, as 3.6 did. |
+  | `NAMIDB_REPLICA_PIN_AFTER_ADMISSION` | on | A replica read moves to the snapshot published when it gets its read slot; `0` keeps the one it planned against on arrival (3.6). |
+  | `NAMIDB_STORE_FOLLOWER_READS` | `4` | Object-store read permits only a read replica's follower takes once every shared read permit is held; `0`: none (3.6). |
+  | `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` | `1000` | When the population-scan memo of a label expires, one statement probes a fork while the others stay on the writer, until the probe answers or this many milliseconds pass; `0` lets every queued statement fork at once (3.6). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE` | on | A statement runs on the writer instead of a concurrent-write fork while resident memory is at or above 90% of `NAMIDB_MEMORY_MAX_BYTES`; `0` restores the 3.6 check (query memory pool only). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_LEDGER` | on | A concurrent-write fork starts only if the process stays below that threshold with every fork in flight's reservation plus its own (the working set recent forks reached, at least 1 MiB); `0` leaves the forks in flight out of the check. |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE` | off | `1`: a concurrent-write fork starts only if the process also stays below that threshold with the buffered rows' bytes for each fork in flight and for the new one (an earlier 3.7.0 candidate's default). |
+  | `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS` | on | The buffered rows of the share above include the rows a flush took out of the live memtable that are still held; `0` counts the live memtable alone. |
+  | `NAMIDB_CLAIMANT_BUILD_CHARGE` | on | A write-lookup map build charges what it adds to the statement's memory budget as it goes and can be stopped mid-way by it; `0` builds unmetered (3.6). |
+  | `MIMALLOC_PURGE_DELAY` | `10000` ms (mimalloc's own default is `1000`) | How long freed memory stays committed before the allocator returns it to the operating system. |
+  | `NAMIDB_CLAIMANT_INLINE` | on | A property value held by one buffered node is stored inline in the write-lookup map; `0` gives every value its own set. |
+  | `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT` | on | One build of the write-lookup map per committed state, shared by the statements that need it; `0` builds one per statement. |
+  | `NAMIDB_CLAIMANT_CATCH_UP` | on | The write-lookup map is built from the previous one plus the changed rows; `0` builds it from every buffered row. |
+  | `NAMIDB_UNIQUE_STAGED_TRACKING` | on | The unique map records the keys of staged rows, so a unique check needs no pass over them and no staged-size limit; `0` restores the pass and the 512-row limit. |
+  | `NAMIDB_UNIQUE_SCAN_MAX_ROWS` | `65536` | Above this many nodes (an upper bound from the manifest), a unique check never loads its label while the disk index can answer it; `0` removes the limit (3.6). |
+  | `NAMIDB_UNIQUE_SCAN_PROJECTION` | on | A unique check that must scan its label reads only the key properties; `0` reads every property. |
+  | `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps complete unique maps (loaded by a label scan) up to this many bytes in all, so the next check does not scan the label again; `0` drops them, as 3.6 did. |
+  | `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER` | on | A concurrent write taken before the last commits starts its write-lookup map from the newer one; `0` builds it from every buffered row. |
+  | `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` | an eighth of `NAMIDB_CACHE_MAX_BYTES` | A memory-pressure pass keeps the write-lookup maps of the buffered rows up to this many bytes; `0` drops them, as before. |
+  | `NAMIDB_ALLOCATOR_PRESSURE_RETURN` | on | From 80% of `NAMIDB_MEMORY_MAX_BYTES` until resident memory is back under 75%, freed memory goes back to the operating system at once and a statement ending on a blocking thread returns that thread's free pages; `0` keeps the normal purge delay (3.6). Needs a memory ceiling. |
+  | `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT` | `500` ms | A write that finds no memory room for a concurrent-write fork releases the writer and waits for room once, at most this long and never past its deadline, before it forks or runs on the writer; `0` goes straight to the writer (3.6). |
+  | `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING` | on | An unset `NAMIDB_CACHE_MAX_BYTES` is 1 GiB or a quarter of the resolved `NAMIDB_MEMORY_MAX_BYTES`, whichever is smaller; `0` keeps 1 GiB whatever the ceiling (3.6). An explicit `NAMIDB_CACHE_MAX_BYTES` is always kept. |
+
+  `POST /v0/admin/sweep` takes `"thin_accelerators"`; a deleting sweep that
+  asks for it on an engine with thinning off answers `400`. Restore point
+  headers are always read with one 4 KiB ranged read (no setting).
+
+### Added
+
+- **Parallel flush.** A flush used to encode the node SST, each of its
+  sidecars and every edge type one after the other on one thread, and under
+  batch ingest that thread was the bound: the memtable reached its hard bound
+  and writes waited for the flush for tens of seconds or were refused. The
+  node SST's body (its record batches, chunk by chunk), each of its sidecars
+  (unique, equality, composite, label index, exact locator, property pages,
+  statistics) and both directions of every edge type now build on a bounded
+  pool, with the writer lock released as before. The flush writes the
+  objects the serial build writes: a differential over random memtables
+  (multi-label nodes, unique, equality and composite indexes, vectors,
+  full-text bodies, binary and list properties, tombstones, declared and
+  ad-hoc edge properties, a relationship index, parallel relationships)
+  found every object of every new SST byte-identical. `NAMIDB_FLUSH_BUILD_THREADS`
+  sets the pool size; the default is half the CPUs the process may use (its
+  container CPU quota), at least 1 and at most 8, and at most one per 512 MiB
+  of `NAMIDB_MEMORY_MAX_BYTES` when that is set, so containers with fewer than
+  4 CPUs or less than 1 GiB keep the serial build and half the CPUs keep
+  serving writes while a flush builds. `NAMIDB_FLUSH_BUILD_THREADS=1` runs the 3.6 serial
+  build. New metrics: `namidb_flush_builds_total`,
+  `namidb_flush_build_rows_total`, `namidb_flush_build_seconds_total`,
+  `namidb_flush_search_seconds_total`, `namidb_flush_upload_seconds_total`,
+  `namidb_flush_build_max_seconds`, `namidb_flush_build_threads`,
+  `namidb_flush_build_peak_threads`; the pool size is logged at boot
+  (`flush build pool`) and a build phase over 2 s logs `slow flush build`.
+  Measured on a shared 16-CPU host (engine container 8 CPUs, 12 GiB;
+  in-memory object store behind 1 ms and 30 ms of added latency; 500-row
+  batches; each image run twice in A-B-C-C-B-A order; host CPU pressure 10
+  to 70 % and recorded with every run):
+  - 300 s of node batches at 64 connections (1 ms): 3.6.1 accepted 19,800
+    to 19,900 rows/s, refused 258 to 318 batches (`writer is busy`) and
+    acknowledged nothing for 152 to 169 s while its memtable sat at the hard
+    bound behind flushes of 110 to 180 s; 3.7.0 accepted 27,300 to 40,400
+    rows/s with no refusal, 0 to 6 s without an acknowledgement, flushes of
+    5.5 to 9 s on average (longest 15 s) and 20 to 37 % less peak memory.
+  - One-minute workloads (nodes and relationships, 16 and 64 connections,
+    1 ms and 30 ms): a 3.7.0 flush took 6 s at the median and 20 s at the
+    longest (80 flushes; 3.6.0 and 3.6.1: 52 s and 223 s over 28), 3.7.0
+    refused no batch (3.6.0 refused 64 node batches in one run at 64
+    connections), it had at most 12 s without an acknowledgement in a
+    minute (relationships at 64 connections and 30 ms; 3.6.x: 15 s) and its
+    peak memory was
+    21 to 60 % lower (1.2 to 3.6 GiB against 1.5 to 6.9 GiB). It accepted
+    fewer rows per second in those windows (nodes 0 to 37 %, relationships
+    26 to 65 % fewer), because the
+    earlier releases did not finish a flush inside them: their new
+    relationships were still in memory, while 3.7.0 had flushed them and
+    every further relationship read the flushed pages from the store (about
+    28,000 store reads per minute against 35 at 30 ms). That work is
+    deferred, not saved: with relationship batches alone, where 3.6.1's
+    flushes also complete, both releases made the same store reads and
+    accepted the same rate (1 ms: 17,000 and 17,400 rows/s at 16
+    connections, 8,300 and 8,700 at 64; 30 ms: 9,500 and 8,500 at 16, 2,300
+    and 3,400 at 64 with a wide spread between runs).
+  - The default pool is half the CPUs because the build competes with the
+    writes landing meanwhile: on 8 GiB / 2 CPUs a 2-thread pool accepted
+    34,100 node rows/s against 43,200 with the serial build and 44,200 on
+    3.6.1 (a later repeat under twice the host load ranked them the other
+    way, 28,700 and 19,200), and on 8 CPUs 4 threads flushed as fast as 8.
+  - Extra memory is bounded by the pool: at most `threads - 1` node chunks
+    (8 MiB of payload each, `NAMIDB_COMPACTION_MERGE_CHUNK_BYTES`) decoded at
+    once beyond the serial build, and each edge type's two directions built
+    together instead of one after the other, from the rows the serial build
+    already holds. In 512 MiB / 0.5 CPU, 2 GiB / 1 CPU and 8 GiB / 2 CPU
+    containers the default pool is one thread, and peak memory stayed at or
+    below 3.6.1's (512 MiB: both at the ceiling, where 3.6.1 stopped
+    answering in one run and 3.7.0 refused 2 batches with
+    `memory_pressure`; 2 GiB: 1.75 against 1.81 GiB; 8 GiB: 1.50 against
+    1.77 GiB).
+  - Killing the engine with `SIGKILL` during flushes under batch ingest (9
+    times, 4 of them while a build provably had scratch files open) lost no
+    acknowledged write; 3.6.0 then opened, recovered, wrote and flushed each
+    database with no error.
+
+- **Thin restore points (opt-in, off by default).** With
+  `NAMIDB_SWEEP_THIN_ACCELERATORS=1` the sweep reclaims the range
+  accelerators of SSTs that only the restore point window keeps: node
+  locators (`.nloc2`, `.nloc`), node property pages (`.npp`), edge point
+  indexes (`.epidx`) and paged property indexes (`.idx_*` / `.eqidx_*`
+  `.pidx`) whose `.bin` body is listed beside them. Label indexes,
+  composite and relationship property indexes, a `.pidx` without its
+  `.bin`, every object a manifest names in a mandatory role and every object
+  of the current version or of a leased one (backup, clone, point-in-time
+  copy, index build, follower floor) are never touched. It is a
+  mark-then-delete pass: a pass records its candidates under
+  `<namespace>/gc/marks/`, and a later pass, once the mark is older than
+  `NAMIDB_SWEEP_THIN_GRACE` (default `1h`, at least `15m`), re-checks every
+  path against the current manifests and leases and deletes at most
+  `NAMIDB_SWEEP_MAX_THIN_DELETES` (default `50000`) of them, stopping when a
+  retention lease lands meanwhile. A point-in-time copy of a thinned version
+  answers every query exactly like one of the unthinned version, more
+  slowly until it is compacted. `POST /v0/admin/sweep` takes
+  `"thin_accelerators"` (`false` skips thinning for one pass; `true` with
+  `"dry_run": true` reports the candidates on an engine with the flag off),
+  the report gains `thin_*` counters and an `sst_accelerator` / `thinned`
+  class row, and the metrics gain `namidb_sweep_thin_marked_total`,
+  `namidb_sweep_thin_deleted_total`, `namidb_sweep_thin_bytes_deleted_total`
+  and `namidb_sweep_thin_skipped_live_total`. On a synthetic namespace
+  with 30 rounds of updates, flushes and compactions (374 MB in the
+  bucket), thinning reclaimed 251 objects and 159 MB (42 %); copying and
+  restoring a thinned point moved 52 % fewer bytes and took a third less
+  time, and the first queries on the restored copy ran about 9 % slower
+  until it was compacted. Thinning itself changes no storage format: a
+  thinned bucket without key columns opens, reads, compacts, sweeps and
+  backs up on 3.6.0 (and on 3.5.5 while it is in storage format 2) with the
+  same answers; their copies of a
+  thinned point log one `edge point accelerator unavailable` warning per
+  missing edge point index read until they are compacted. Marks under
+  `gc/marks/` are invisible to them.
+
+- **Typed key columns in node SSTs (storage format 4).** A read that keeps
+  one or two small properties of many nodes (the endpoints of a hop that a
+  filter, an order or a projection reads: message dates and lengths, ids,
+  names) used to walk the node's property pages and decode one canonical
+  value per cell. Each node SST's property-page object (`.npp`) now also
+  holds, for every property whose non-null values in that SST are all
+  booleans, integers, floats, dates, datetimes or strings of at most 64
+  bytes, a typed column keyed by the row's position: zstd blocks of 65,536
+  rows with a presence bitmap (an explicit `null` is kept apart from a
+  missing key), a non-null bitmap, the values, and per block a CRC32 and the
+  minimum and maximum. The projected endpoint reads answer such a property
+  from its column (one ranged read and one decode per column and SST, kept
+  in the projected-read cache under its byte budget) and every other
+  property from the pages as before. The columns are copies of cells the
+  same immutable object holds, so the memtable and newer SSTs shadow them
+  exactly as they shadow the pages: versions are reconciled (memtable
+  first, then the newest SST, deletions included) before any column is
+  read. Every field is validated when the object opens and when a column
+  loads; a column that fails is logged and the pages answer. Property pages
+  hold the same bytes as before, so SSTs grow only by the columns: the
+  property-page objects of the two benchmark stores below grew by 12-13 %,
+  the referenced SST files by 0.7 %, and rewriting a node SST of 3.2 million
+  rows took 4 % more CPU with key columns than without (91 against 87 s).
+  On a shared, heavily loaded 96-CPU host (engine pinned to 32 CPUs, client
+  to 8, 8 GiB node cache, file store; LDBC SNB interactive reads, not an
+  audited benchmark result; median latency of 3 to 5 parameters at 1
+  connection, then 16 connections for 90-120 s; two runs each), against the
+  same build and the build before key columns on the store without them: at
+  scale factor 1 IC9 took 2.48-3.05 s against 3.17-3.23 s, and the
+  16-connection mix ran 10.1-11.0 against 10.1 statements per second; at
+  scale factor 0.1 the 16-connection mix ran 86.5-92.2 against 77.1-79.1
+  statements per second, and single queries were within the run to run
+  spread. Every answer was identical with and without key columns, and on a
+  store without key columns no query ran slower than on the build before
+  them beyond that spread.
+  `NAMIDB_NODE_KEY_COLUMNS=0` writes the 3.6 layout and
+  `NAMIDB_KEY_COLUMN_READS=0` reads the pages;
+  `namidb_key_column_loads_total` counts the columns loaded,
+  `namidb_projected_read_cache_bytes` reports what the projected-read cache
+  holds (a share inside `NAMIDB_CACHE_MAX_BYTES`, see below), and
+  `namidb_projected_read_chunks_total{route=projected|fallback|rented}`
+  counts how projected reads were answered;
+  `namidb migrate` rewrites a
+  database into (or, with key columns off, out of) the new layout; see
+  **Upgrade and rollback** and `docs/architecture/storage-format.md`.
+  Tested by a randomized differential over stores mixing SSTs with and
+  without key columns (properties that change type, explicit nulls, long
+  strings, deletions, unflushed writes, compactions, restarts, rewrites in
+  both directions), 65 `SIGKILL` cycles under concurrent writers with
+  flushes and compactions every few seconds (no acknowledged write lost, no
+  projected read differing from the whole-node read), a store written by
+  3.6.1 written to, rewritten into key columns and read back equal, then
+  refused by the 3.6.1 image with nothing changed, rewritten back and read
+  equal by 3.6.1, and backup, restore and a replica of a mixed store.
+- **Relationship properties from decoded pages kept in memory.** A hop that
+  returns, filters or sorts on a relationship property (a membership's join
+  date, a like's date, a job's start year) decoded the edge file's property
+  page again for every partner list it read (checksum, zstd, one string per
+  row, then a JSON parse per value), several microseconds per relationship
+  even with every byte cached. Each page is now decoded and parsed once and
+  kept, typed, in a process-wide cache shared by per-node and batched reads.
+  Its budget is `NAMIDB_EDGE_PROPERTY_PAGE_CACHE_MAX_BYTES` (an exact byte
+  count; by default 1/16 of `NAMIDB_CACHE_MAX_BYTES`, at most 256 MiB, in
+  addition to it like the shared edge-reader cache), the memory guard's
+  reclaim releases it, and `0` turns it off. Legacy property streams and any
+  page that does not decode are read as before. Nothing written changes.
+- **Relationship property pages held as typed columns.** The decoded pages
+  above held a parsed value per row, and the overflow stream (properties not
+  declared in the schema, which is where most relationship properties live)
+  a whole property map per row: several hundred bytes per relationship. On a
+  large graph the pages a workload reads did not fit the budget, so they were
+  evicted and parsed again, and each eviction freed its maps under the cache
+  lock. A page is still parsed exactly as before and is then held as one
+  column per property: a presence bitmap, a null bitmap when a row holds an
+  explicit null, and the values of one kind (integer, float, boolean, date,
+  datetime, or strings in one buffer); a property whose rows mix kinds or
+  hold lists, maps, bytes or vectors keeps its parsed values, and an overflow
+  page with more than 64 property names, or much sparser than its maps, keeps
+  its maps. A relationship's date costs about 9 bytes instead of about 300.
+  Reading a row rebuilds exactly the value the parse produced. Entries are
+  weighed by their heap bytes and evicted ones are freed outside the lock; a
+  page that misses is decoded once while concurrent readers of it wait for
+  that decode; exact `(type, src, dst)` lookups that return properties read
+  the same pages instead of decoding the row's page again. `/v0/metrics`
+  reports `namidb_edge_property_page_cache_bytes` and
+  `namidb_edge_property_page_reads_total{result="hit"|"miss"|"wait"}`.
+  On a graph of about 3 million nodes and 17 million relationships, the
+  relationship property pages a set of interactive reads touched took about
+  20 MB typed, and a read that sorts the likes of a person's messages by date
+  went from about 113 to about 72 ms at one connection (four cores); other
+  reads were unchanged or a little faster.
+  `NAMIDB_EDGE_PROPERTY_TYPED_PAGES=0` keeps the parsed pages. Nothing
+  written changes.
+
+- **Hub windows read in batches.** A hop over many seeds whose relationship
+  type holds a hub (a partner list above 1,024 in some file) read the window
+  ahead one seed at a time, four in flight, each seed paying its own index,
+  offset and property-page reads. When the files' degree bound lets a batch's
+  worst case fit the window's edge budget (262,144 relationships), the seeds
+  are now read in batches of that many (at most 256), with the same memo and
+  window budgets; with a larger bound they are read one at a time as before.
+  `NAMIDB_HUB_BATCH=0` turns it off.
+
+- **Relationship existence from the in-memory adjacency.** A pattern test
+  between two bound nodes that reads no relationship property (`NOT
+  (a)-[:KNOWS]-(b)`, a hop into a bound end) probed the edge files' point
+  index for every pair. When the type's in-memory adjacency is resident it now
+  answers from it and the unflushed writes, with the same newest-write-wins
+  rule. `NAMIDB_EDGE_EXISTS_CSR=0` turns it off.
+
+- **Aggregates over a chain of hops run over node ids.** An aggregate fed by
+  a chain of single hops (`MATCH (a)<-[:R]-(b)-[:S]->(c) WHERE ...
+  [WITH DISTINCT ...] [WITH <expressions>] RETURN <keys>, <aggregates>`)
+  built a row per expanded relationship (a copy of the seed row plus the
+  endpoint's node value, its property map included) and then filtered,
+  projected and deduplicated it before folding it. It now runs over ids:
+  each hop reads its partner ids in batches from the adjacency; endpoints
+  are read a wave at a time by the hop's own batched endpoint read (label
+  proof, projected properties with the newest version winning and the
+  hop's filters pushed into the read, or an id-only stub), or from one
+  projected scan of the label once the hop has read a large share of it,
+  and each node value is kept in a bounded per-hop memo for the paths that
+  reach the same endpoint again; a filter that reads only the endpoint,
+  parameters and values bound before the chain is decided once per
+  endpoint; `DISTINCT` over nodes keys on their ids; and one reused row per
+  seed is bound only to what a later stage reads before the rows reach the
+  same streamed aggregate as before.
+  A relationship property a hop's filter reads is read with the
+  relationships, as the Expand reads it, and an `OPTIONAL MATCH` as the last
+  hop pads a source without a match. Rows, their order (`collect()`
+  included), errors, the row cap (it counts the groups held) and the
+  deadline are those of the row path; a differential over random graphs
+  with unflushed updates, a property changing type between files, explicit
+  nulls, label changes and deletes compares the two. Variable-length,
+  undirected or multi-type hops, types with parallel relationships, a
+  relationship variable read past its own hop and graph reads inside an
+  expression keep the row path, and so does everything with
+  `NAMIDB_STREAM_PIPE=0`. A chain whose rows leave as constants (a pattern
+  comprehension or `COUNT { }` of constants over two or more hops) is left
+  to the correlated id-chain route below, which counts its paths per end
+  node. `NAMIDB_COLUMNAR_AGGREGATE=0` restores the row path.
+
+- **Cache residency by tier.** `/v0/metrics` used to give one total
+  (`namidb_cache_resident_bytes`), and the tier capacities appeared only once,
+  in the start-up log line `resolved process-wide cache capacities`, so memory
+  could not be attributed to a tier. Every process-wide cache with byte
+  accounting now has `namidb_cache_tier_capacity_bytes{tier,budget}` and
+  `namidb_cache_tier_resident_bytes{tier,budget}`. `budget="cache_max"` marks
+  the tiers carved out of `NAMIDB_CACHE_MAX_BYTES`, and their resident bytes
+  add up to `namidb_cache_resident_bytes`. `budget="own"` marks a tier with a
+  budget of its own.
+  - Tiers inside the maximum: `sst_bodies`, `node_row_groups`,
+    `property_sidecars`, `sst_metadata`, `edge_streams`, `edge_readers`,
+    `bloom_filters`, `search_indexes` (search builds), `cache_path_registry`,
+    `range_pages` (RAM), `index_pages`, `node_views`, `adjacency`,
+    `label_members`, `projected_reads` and `text_blocks` (decoded full-text
+    blocks, text builds).
+  - Tiers with their own budget: `replica_node_views` (a replica's private
+    node views), `edge_property_pages`, `paged_edge_readers`,
+    `posting_lengths`, `catalog_names`, `fresh_objects`,
+    `parallel_relationship_meta`, `vector_codes` and `vector_delta_rows`
+    (decoded rows of fresh vector deltas; both vector builds).
+  - `namidb_cache_tier_lookups_total{tier,result="hit"|"miss"}` and
+    `namidb_cache_tier_evictions_total{tier}` cover the tiers that count them.
+    Hit and miss counters of the SST tiers, node views and adjacency were
+    kept before but never exported. The projected-read cache now counts hits,
+    misses (entries built from an SST) and evictions.
+  - `namidb_cache_tier_part_resident_bytes{tier="projected_reads",part}`
+    splits that tier into `structural_indexes`, `node_directory`,
+    `page_spans`, `property_pages` and `key_columns`. The parts add up to the
+    tier.
+  - `namidb_memory_resident_parts_bytes{part="caches"|"other"}` splits the
+    sampled resident memory into what the tiers charge and the rest
+    (memtables, query working memory, open readers, allocator pages). The
+    cache part is the tiers' own accounting, not a kernel page count.
+  - Every number is read from the tier's own accounting and nothing about a
+    tier's behaviour or budget changes. A test compares each tier with its
+    own object and checks that the tiers inside the maximum add up to the
+    aggregate the memory guard uses. A new tier is one line in
+    `namidb_storage::cache_tiers::TIERS`.
+  - Not covered, because they keep no byte accounting: the per-namespace
+    property-index and unique-key maps and the statement cache.
+
+### Changed
+
+- **Concurrent reads share fewer cache lines.** At 16 connections a
+  two-hop aggregate spent a fifth of the server's CPU in atomic
+  reference-count updates and a tenth waiting on one process-wide lock,
+  because every node read touched memory that every thread shares:
+  - The profiler's direct calls on the node lookup path (one per
+    node-cache hit) took its process-wide mutex even with profiling off.
+    They now return after one cached flag check unless
+    `NAMIDB_PROFILE_DUMP=1`.
+  - Node label sets are interned process-wide: a node's label set is a
+    one-pointer handle to a set in an append-only table (at most 4,096
+    sets and 1 MiB, never freed), so copying a node view, a cache hit or
+    a query value no longer updates a reference count shared by every
+    node with those labels. A new set past the table's bound falls back to
+    the reference-counted form. Equality, ordering and output are
+    unchanged. `NAMIDB_INTERN_LABEL_SETS=0` keeps every set
+    reference-counted.
+  - A node-cache entry keeps the view's size and its query-memory
+    estimate, computed once when the view first enters a cache; a hit
+    hands both back, so neither the cache's budget nor the query's memory
+    account weighs a cached view again (the numbers are the same). A
+    batch probe takes each cache shard's lock and counters once for all
+    of its keys (`NAMIDB_NODE_CACHE_GROUPED_PROBES=0` probes key by key),
+    and a view found in the shared cache is no longer also copied into
+    the statement's own cache (`NAMIDB_NODE_CACHE_L1_PROMOTE=1` copies it,
+    as before).
+  - A deadline probe reads the coarse monotonic clock first (8 ns against
+    35 ns for the precise clock on an arm64 host) and the precise clock only
+    within the last two clock ticks before the deadline, so a statement
+    timeout fires exactly when it did. `NAMIDB_COARSE_DEADLINE_CLOCK=0`
+    reads the precise clock on every probe.
+
+  The memory limit, row cap, deadlines and admission are unchanged, and the
+  caches stay inside their budgets. Answers are byte-identical to the
+  previous build on the interactive benchmark set at both scales.
+  Measured on the social-network dataset of the interactive set with the
+  previous build and this one up side by side on the same 16 CPUs of a
+  shared, heavily loaded host, alternated round by round (median of the
+  per-round ratios, so the spread is wide): at 16 connections the two-hop
+  forum aggregate took about 20 percent less time at scale factors 0.1 and
+  1, the friends-of-friends tag and company reads 8 to 15 percent less, and
+  the 16-connection mix completed about 10 to 20 percent more statements
+  per second at both scale factors.
+  One-connection latencies were unchanged or a few percent lower.
+
+- **Small reads come back from the NVMe tier after a restart or an
+  eviction.** The NVMe tier stores only entries of at least
+  `NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES` (64 KiB), so the exact small reads
+  of the read path (a node record from a node locator, a 4 KiB label-index
+  page, an equality-index leaf) lived in the RAM tier alone. After a
+  restart, or once a small container's RAM tier evicted them, each one was
+  an object-store GET again: on an S3-compatible store a restarted server
+  sent about 1,850 GETs for the first run of 80 interactive reads (16
+  query kinds, 5 parameter sets each, scale factor 0.1), against 2 for the
+  same reads warm. A small read that misses in RAM now reads the
+  device-sized span around it (the read widened to 64 KiB boundaries, at
+  most two of them) from the device, or fetches that span once, shared by
+  every small read of it in flight, writes it to the device only, and
+  copies the small read out of it (a copy, so RAM holds only what it
+  accounts). Measured in a container of 3 CPUs and 4 GiB on an
+  S3-compatible store: the first run after a restart sent 48 to 230 GETs
+  instead of about 1,850 to 1,930, the reads right after a bulk load sent
+  5,965 instead of 19,111, and the timed mixes that followed 37 instead of
+  477; answers are unchanged. Warm statements were already served from RAM
+  and are not changed; the latencies measured on a shared machine did not
+  move beyond its noise. Any failure on the span path falls back
+  to the exact read. Nothing changes without an NVMe tier.
+  `NAMIDB_NVME_CACHE_SMALL_READ_SPANS=0` restores the exact small GETs;
+  `namidb_range_cache_nvme_small_read_spans_total{outcome="hit"|"fetch"}`
+  counts small reads served from a device span and the spans fetched for
+  them.
+- **The scan gate only meters large scans.** `NAMIDB_MAX_CONCURRENT_SCANS`
+  (default 4) gave a permit to every read whose plan held a label scan,
+  whatever the label's size, so a few concurrent scans of a few thousand
+  tags or countries queued behind each other: at 16 connections such
+  statements waited up to 30 times their own run time, while the gate
+  exists for scans of about a million rows. A read now takes a permit only
+  when the largest label its plan scans (subplans included) has at least
+  `NAMIDB_SCAN_GATE_MIN_ROWS` nodes (default 100,000) in the statistics
+  catalog, or when the catalog cannot size it (a label with no flushed
+  node yet, a scan without a catalog). `NAMIDB_SCAN_GATE_MIN_ROWS=0` meters
+  every scan as 3.6 did; `NAMIDB_MAX_CONCURRENT_SCANS=0` still turns the
+  gate off. The read admission gate, the memory governor, the row cap and
+  the deadlines are unchanged.
+- **Freed memory stays committed for ten seconds.** The server's allocator
+  (mimalloc) returned freed memory to the operating system after one
+  second, so a read running longer than that (a multi-hop aggregate over
+  millions of relationships) gave back its early buffers and faulted fresh,
+  zeroed pages in again moments later: 7 to 10 percent of such a read went
+  to kernel page faults. The server now sets mimalloc's purge delay to ten
+  seconds; at scale factor 1 of the interactive benchmark set that cut the
+  page faults per statement about tenfold (for one aggregate from about
+  70,000 to 3,000 to 13,000). The memory governor's reclaim still returns
+  free memory at once when the process nears `NAMIDB_MEMORY_MAX_BYTES`.
+  `MIMALLOC_PURGE_DELAY` overrides the delay (`1000` restores mimalloc's
+  default). Read threads already stayed warm (a 60-second keep-alive): the
+  thread count was flat under 16 connections, so they are unchanged.
+- **Flushes start earlier.** A committed write starts a flush once the
+  memtable reaches `NAMIDB_MEMTABLE_FLUSH_BYTES` (default 64 MiB, unchanged)
+  and now at the latest at half of the memtable hard bound (twice
+  `NAMIDB_MEMTABLE_STALL_BYTES`), also when the byte trigger is `0` or set
+  above that. With the defaults the byte trigger is already the earlier one.
+  `NAMIDB_MEMTABLE_SOFT_FLUSH=0` restores the 3.6 trigger.
+- **Flush scratch files are buffered.** The external sorts behind the node
+  property pages and the paged secondary indexes wrote and read their
+  scratch runs one record at a time, a few system calls per property cell,
+  and fsynced every run; the property-page spools wrote each value
+  separately. They now go through small buffers (64 KiB per run being
+  written, 8 KiB per run being merged, 16 KiB per spool), and
+  the anonymous scratch runs are no longer fsynced (they are unlinked files
+  that only the building process reads back, and a crash discards them
+  either way). The objects a flush or compaction writes are unchanged.
+- **Slimmer manifest bodies, same format.** Every commit writes a whole
+  manifest body, and the restore point window keeps one per commit, so what a
+  body carries without need is paid many times over. Two fields no longer
+  grow without bound:
+  - The proven-empty event ranges of a search index (one per flush that left
+    the index unchanged, never merged while the index had no delta segment)
+    are merged whenever a flush, a flush rebase or a compaction changes the
+    index's state; the compatibility barrier written in the same commit binds
+    the merged list. The ranges are a set of events, so no answer changes.
+    The rebase checks of a background flush and of a prepared compaction now
+    compare these ranges as events instead of as list prefixes, so a flush
+    that merged its event into the range a compaction captured no longer
+    abandons the compaction. `NAMIDB_MANIFEST_MERGE_EMPTY_RANGES=0` writes
+    the lists exactly as 3.6 did.
+  - The per-SST minimum and maximum of a text or binary property keep a
+    64-byte prefix (cut on a character boundary) instead of the whole value:
+    the prefix as the minimum, and the prefix followed by U+10FFFF (for
+    binary, the prefix with its last byte incremented) as the maximum, both
+    still valid bounds. No planner decision reads string bounds; plans,
+    estimates and answers are unchanged. `NAMIDB_MANIFEST_STAT_STRING_CAP`
+    sets the cap (default `64` bytes, `0` keeps whole values).
+
+  On a namespace with six full-text and vector indexes and 600 flushes that
+  left them unchanged, the current body went from 145,313 bytes (3.6.0,
+  3,705 ranges) to 58,229 bytes (64 ranges), a ratio of 0.40, as the offline
+  estimate predicted; the first flush of 3.7 on the 3.6.0 namespace brought
+  its body to 57,500 bytes. Commits and flushes make the same requests in
+  the same rounds. This changes no storage format: 3.6.0 reads, searches,
+  writes, compacts and copies point-in-time restores of namespaces written by
+  this release without key columns, and 3.5.5 reads, searches, writes and compacts them while
+  they are in storage format 2, with identical answers; an older writer
+  appends to merged lists, and this release reads bodies written by both.
+- **Restore point headers read 4 KiB.** Listing restore points, resolving a
+  point in time and refreshing the restore point window read a manifest's
+  version and commit time with one ranged read of the body's first 4 KiB
+  instead of the whole body, falling back to the whole body when the header
+  is not there or the store refuses the range.
+- **Warm graph expansions do less per endpoint.** A hop with a target label
+  (`-[:R]->(m:Message)`) now decides the endpoints whose views the node
+  caches already hold from those views' labels, and sends only the others to
+  the label sidecar and the batched lookup. A snapshot's small per-query node
+  cache keeps its first entries instead of evicting one per endpoint once a
+  large hop has filled it, node records are decompressed with a reused zstd
+  context per thread, and a cached range read hashes its key once instead of
+  twice. Answers are unchanged; with one connection and warm caches, a 2-hop
+  expansion to some 100,000 messages with a date filter and a top-20 sort
+  took 18 to 24% less time, and a 1-hop expansion to a few thousand messages
+  40 to 50% less.
+- **Top-k and aggregates stream through expansions.** `MATCH ... WHERE ...
+  RETURN ... ORDER BY ... LIMIT k` and `... WITH x, <expr> AS y RETURN x,
+  sum(y)` over one or more hops used to materialise every row of the
+  expansion before the filter, the sort and the aggregate ran, so an
+  expansion of more rows than the row cap (`NAMIDB_QUERY_ROW_CAP`, 1,000,000
+  by default) was refused with HTTP 413 even when the answer had twenty rows.
+  The chain of `Filter`, `Project` and single-hop `Expand` operators under a
+  `TopN` or a streamed aggregate now runs as a pipeline: the outermost hop
+  hands each row through the operators above it to a heap bounded by
+  `SKIP + LIMIT` or to the running aggregate, and a hop below it runs over
+  its input in chunks, so at most one chunk of the expansion is held at a
+  time. Under a top-k whose filters and sort keys read the endpoint only
+  through its properties, the endpoint is bound with just those properties
+  while the heap is built and only the rows that survive are bound in full
+  (long text included). The rows, their order (ties included, broken by the
+  position the materialising path gives them) and the aggregate groups are
+  those of the materialising path; streamed rows are not counted against
+  the row cap, while the rows the heap keeps are (with the query memory
+  budget), so a result or a `SKIP` window larger than the cap is still
+  refused.
+  `NAMIDB_STREAM_PIPE=0` restores the materialising path. The fused
+  single-hop aggregate keeps its rule of counting the rows its hop produces.
+  A 2-hop expansion to more than a million messages with a date filter and a
+  top-20 sort, and a 2-hop expansion to messages counted per friend and
+  country, which were refused, now answer; with one connection and warm
+  caches, a 2-hop expansion to some 100,000 messages with a top-20 sort took
+  about 11% less time and a 1-hop expansion to a few thousand messages 18%
+  less. Most of what remains of such a query is decoding each endpoint's
+  whole record to read its sort key: a node-view cache large enough for the
+  working set (`NAMIDB_NODE_CACHE_BUDGET_MIB`) removes most of it when warm.
+- **Streamed expansions build rows only for what they keep.** The last hop
+  of a streamed top-k or aggregate (and of the fused single-hop aggregate)
+  copied its input row once per relationship, bound the relationship and the
+  endpoint into the copy and handed it over by value, even though the heap
+  kept a handful of those rows and the fold one value per group. The hop now
+  binds each relationship of an input row into one working row in place and
+  lends it: a fold copies only the values a group keeps, a top-k copies a row
+  only when it enters the heap, Filters right after an inner hop of a
+  pipeline are evaluated before the row is copied (only survivors are), and a
+  single hop moves an input row into its last result instead of copying it
+  again. A single hop whose rows are collected binds one shared value per
+  endpoint instead of one per row (at most 65,536 per hop, counted against
+  the query memory budget), endpoint membership uses the hop's integer-keyed
+  hash, a seed whose whole relationship list the seed window resolved skips
+  the per-row coverage check, and a fused aggregate over a chain the streamed
+  pipeline runs leaves it to that pipeline. Rows, their order, groups,
+  `OPTIONAL MATCH` nulls, parallel relationships and the row cap, deadline
+  and memory checks are unchanged; `NAMIDB_ID_PIPELINES=0` restores the
+  copy per relationship. With one connection and warm caches, server CPU
+  time per query fell 6 to 14% on IC3, IC5, IC6, IC9, IC10, IC12 and IC14
+  at LDBC SNB scale factor 0.1 (3 to 9% fewer instructions) and 2 to 9%
+  fewer instructions at scale factor 1 (IC6 about 28% less CPU time); the
+  short reads are unchanged. Most of what remains of these queries is
+  outside the hop: reading endpoint records, joins over the expanded rows
+  and per-row memory accounting.
+- **A streamed single-hop aggregate counts what it holds against the row
+  cap.** `MATCH (a)-[:R]->(b) RETURN a.k, count(*)` (any aggregate with a
+  streamed fold, over one hop and its filters) folds each expanded row as the
+  hop produces it and holds only its groups, yet it was refused with the row
+  cap (`NAMIDB_QUERY_ROW_CAP`, default 1,000,000) once more rows than the cap
+  had streamed through it. The cap now counts the groups the fold holds and
+  the rows it returns; the per-query memory limit still bounds the fold.
+  Such a statement now answers; one that holds more groups than the cap is
+  still refused. On a social-network dataset of 3.2 million messages,
+  `MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message) RETURN p.id, count(m),
+  max(m.length)` was refused after 20 to 24 s on 4 cores; it now answers
+  (the same rows as another graph database) in 111 s with a 3.5 GB peak, so
+  it needs a query timeout above the 30 s default.
+  `NAMIDB_AGGREGATE_HELD_ROW_CAP=0` counts the streamed rows as 3.6 did.
+
+- **Projected endpoint reads.** When an expansion's endpoints are bound with
+  only some of their properties (a filter and sort keys under a top-k, the
+  properties a statement returns or aggregates), each endpoint used to be
+  read whole: its record decompressed, every property decoded and the view
+  cached, to keep two values. Such reads (`Snapshot::batch_lookup_nodes_projected`)
+  now come from two in-memory structures built from what a node SST already
+  stores, so nothing on disk changes: the SST's structural columns (ids,
+  versions, tombstones, labels), decoded once into a sorted index, and the
+  SST's node-property pages, decoded one page of one property at a time and
+  then answering every endpoint that page covers. Versions are reconciled
+  across the memtable and every SST exactly as the whole read does, the
+  views carry every label, and an SST without property pages, too large for
+  the budget, or whose pages fail validation, is read whole as before; so
+  are small reads that would decode more pages than records. Applies to
+  single-hop endpoints whose binding is projected (not to path bindings,
+  variable-length hops or back-references), the paged single hop's keys and
+  page, and the survivors of a streamed top-k. The structures share one
+  process-wide cache, `NAMIDB_PROJECTED_READ_CACHE_MIB` (a share inside
+  `NAMIDB_CACHE_MAX_BYTES`, see below; `0` turns the cache and the route
+  off), which the memory guard's reclaim releases with
+  the other shared caches. `NAMIDB_PROJECTED_NODE_READS=0` restores the
+  whole reads. An SST's index is built only once reads have asked it for a
+  sixteenth of its rows, so a few small reads on a cold reader never pay for
+  it, and a single hop the route would read whole takes its own label-proof
+  path instead. On a social graph of 0.33 million nodes (one connection,
+  median of five parameter sets) the five traversals that read most
+  endpoints went from 1.29 s, 2.70 s, 685 ms, 40 ms and 27 ms to 343 ms,
+  653 ms, 495 ms, 36 ms and 18 ms, and the server's memory from about
+  4.5 GiB to 1.1 GiB; on 3.2 million nodes the same traversals went from
+  23.0 s, 19.2 s, 5.09 s, 577 ms and 314 ms to 3.43 s, 5.83 s, 4.47 s,
+  232 ms and 65 ms, and 16 connections over the whole mix from 0.57
+  statements/s with 13 timeouts to 4.52 with none.
+- **Endpoint filters run on the decoded property pages, and the projected
+  route reaches variable-length hops.** A filter right after an expansion
+  that reads only the endpoint's own properties and parameters
+  (`MATCH (a)<-[:R]-(m) WHERE $lo <= m.date < $hi`) used to be evaluated on
+  rows: every endpoint was read, given a view, a node value and a row, and
+  most of them were then dropped. The filter is now also evaluated by the
+  projected read itself, on the decoded pages of the properties it reads,
+  and only the endpoints it passes get a view; the pages of the other kept
+  properties are read only where some endpoint passed. The Filter stays in
+  the plan and runs again on what passes, so only whole predicates of the
+  leading Filters are pushed, they may read nothing of the row but
+  `alias.key` values, parameters and literals, no subquery, pattern or
+  argument-less or non-deterministic function, and a predicate that raises
+  an error keeps the endpoint (the Filter raises it as before). It applies
+  to streamed expansions (inner hops and the last hop of a streamed top-k or
+  aggregate) and to the fused single-hop aggregate, never to an OPTIONAL hop.
+  A streamed top-k whose sort keys read only the endpoint's properties also
+  hands the read its running cut: once the heap is full, an endpoint whose
+  keys do not sort strictly before the heap's worst row is dropped on the
+  pages too. `NAMIDB_ENDPOINT_PREFILTER=0` turns both off. Where a filtered
+  property is read from a key column, a block of 65,536 rows whose stored
+  minimum and maximum the pushed predicate refuses as a whole is refused
+  without evaluating it, row by row only for the values that lie in that
+  range (rows without the property, with a null or a NaN are still
+  evaluated); only predicates that cannot raise an error (comparisons and
+  null tests of the endpoint's keys, literals and parameters, joined by
+  `AND`) refuse a range, and `NAMIDB_KEY_COLUMN_RANGES=0` evaluates every
+  row. The levels of a
+  variable-length expansion without a path binding now read their endpoints
+  through the projected route too (every existing endpoint is returned,
+  whatever its labels, and no filter is pushed there);
+  `NAMIDB_PROJECTED_VAR_LENGTH=0` reads them whole as before. On a
+  generated social graph (LDBC SNB interactive reads, not an audited
+  benchmark result; scale factors 0.1 and 1, one connection, old and new binaries alternated on the same cores) the
+  medians of IC3 went from 461 ms to 194 ms and from 4.47 s to 2.01 s, and
+  of IC9 from 364 ms to 321 ms and from 3.35 s to 2.11 s, with the same
+  answers; IC5 and IC6 stayed within noise. With 16 connections on a shared
+  machine the whole mix went from 12.9 to 23.6 statements/s and from 3.6 to
+  4.4.
+- **Projected reads find rows through an in-memory node directory and
+  filter on typed values.** Reading one or two properties of many endpoints
+  (a date range over the messages of a set of people) spent most of its time
+  finding each id's row: a binary search over every id of the SST, which
+  misses the processor cache at nearly every step on a large SST, then a
+  hash map per batch to reconcile versions across SSTs, a sort, and a whole
+  expression evaluation on a scratch row per candidate. Each SST's
+  structural index now also holds an id hash table (four bytes per slot,
+  built in memory from the ids it already decoded, weighed in the
+  projected-read cache and released with it); a batch looks its ids up in
+  two passes so the cache misses overlap, reconciles versions by input
+  position (memtable and staged writes first, then the newest stored
+  version, exactly as before), sorts rows only when a property is read from
+  its pages, and reads each key column once per row. A pushed endpoint
+  filter made only of comparisons, `IN` and `IS [NOT] NULL` tests of the
+  endpoint's properties against literals and parameters (and a top-k cut
+  over plain properties) is compiled once and decided on the stored typed
+  value with the same comparison functions the executor uses, before any
+  value or view is built; anything else, or a comparison that would raise
+  an error, is decided by the expression as before. Nothing written
+  changes. The table takes 32 MiB for an SST of 3.2 million nodes.
+  `NAMIDB_NODE_DIRECTORY=0` restores the previous read. On a generated
+  social graph (LDBC SNB interactive reads, one connection, old and new
+  binaries alternated request by request on the same four cores, key-column
+  stores), the medians of IC3 went from 153 ms to 103 ms at scale factor
+  0.1 and from 1.42 s to 0.79 s at scale factor 1, of IC9 from 259 ms to
+  197 ms and from 1.55 s to 0.89 s, and of IC2 from 34 ms to 25 ms at scale
+  factor 1, with byte-identical answers; the other reads stayed within
+  noise. With 16 connections on those four cores the mix went from 61-63
+  to 66-69 statements/s at scale factor 0.1 and from 4.9-7.0 to 7.5-8.0 at
+  scale factor 1, without errors.
+- **Small reads no longer wait for a structural index.** An SST's
+  structural index for the projected reads is built once the reads that
+  needed it asked for a sixteenth of its rows in total. When many small
+  reads (point reads, anchored hops) reached that together, the one that
+  completed it waited for a structural scan of the whole SST inside an
+  ordinary short statement. It now reads its records whole and the index is
+  built in the background; a read that alone asks for a sixteenth of the
+  rows still builds it inline. A cold point read after a start costs the
+  same object-store requests with the projected reads on as off (2 requests
+  in 2 waves in the test that counts them).
+  `NAMIDB_PROJECTED_BACKGROUND_INDEX=0` builds inline as before.
+- **The projected-read cache is inside `NAMIDB_CACHE_MAX_BYTES`.** Its
+  budget was a quarter of the maximum (at most 1 GiB) in addition to it. It
+  is now reserved inside the maximum before the other tiers are fitted, an
+  eighth of it by default (at most 1 GiB; `NAMIDB_PROJECTED_READ_CACHE_MIB`
+  sets it, clamped to the maximum, `0` turns it and the projected route
+  off), it is counted in the shared cache usage, and the memory guard's
+  reclaim still releases it.
+- **In-memory adjacency is on by default.** The CSR adjacency cache
+  (`NAMIDB_ADJACENCY`) was opt-in because it was keyed by the manifest
+  version: every commit, a WAL group commit included, made it rebuild the
+  whole relationship type. It is now keyed by the immutable edge SSTs of the
+  type and direction, so a commit that does not flush or compact that type
+  keeps it, and memtable relationships and deletions are overlaid at read
+  time as before. A missing CSR is built in the background once a type is
+  expanded repeatedly (after a flush, by merging the resident CSR with the new
+  SSTs only), and the paged SST path answers meanwhile. Only expansions that
+  do not read relationship properties use it. Its share of
+  `NAMIDB_CACHE_MAX_BYTES` is the larger of 512 MiB and a quarter of that
+  maximum (or `NAMIDB_ADJACENCY_BUDGET_MIB`), fitted with the other tiers; a
+  type whose CSR does not fit stays on the paged path. `NAMIDB_ADJACENCY=0`
+  restores the paged path everywhere. Answers are unchanged: a differential
+  over random histories of relationship writes, deletes, flushes and
+  compactions matched the paged path and a model at every step, and an
+  interactive read workload on a generated social graph returned
+  byte-identical answers. On that workload (one connection, 8 CPUs, warm
+  caches, alternated with the previous build) expansions over a few
+  relationship types took 0.26 to 0.6 times as long (for example a 3-hop
+  tag-hierarchy expansion from every tag 943 to 332 ms, a forum and post
+  join over friends 1803 to 662 ms, a weighted path search 2247 to 933 ms),
+  others were unchanged, and 16-connection throughput rose about 30%. On a
+  graph ten times larger (about 17 million relationships,
+  8 GiB cache) the same expansions took 0.13 to 0.6 times as long from the
+  first pass on, and the short reads were unchanged. One background build
+  runs at a time, so a fresh process does not decode several relationship
+  types at once.
+- **Label proofs from memory, and small labels scanned by their own rows.**
+  Proving that expansion endpoints carry the target label (or exist at all)
+  walked each node SST's paged label sidecar for every batch of endpoints:
+  header and footer validation, then root-to-leaf paths whose pages came
+  through the range cache and were checksummed each time. On interactive
+  reads that was a third of a weighted path search and a sixth of a
+  friend-of-friend tag count. Each label of each node SST is now decoded once
+  into a sorted id array held in memory, and a proof is a binary search.
+  Nothing on disk changes: an array is a pure function of its immutable
+  sidecar, loaded with the paged path's checks and the manifest's exact
+  per-label count (any failure keeps the paged path), so a commit that does
+  not replace the SST keeps it, and the memtable and newer SSTs are resolved
+  first exactly as before. A label of at most 16,384 ids in an SST is loaded
+  by the read that needs it, a larger one in the background while the paged
+  path answers. The arrays get an eighth of the graph-topology (adjacency)
+  share of `NAMIDB_CACHE_MAX_BYTES`, taken out of the adjacency cache's
+  ceiling so the total is unchanged, and the memory guard's reclaim releases
+  them. `NAMIDB_LABEL_MEMBERS=0` keeps every proof on the sidecar pages (and
+  so does `NAMIDB_ADJACENCY=0`). Separately, a projected scan of a label
+  (`MATCH (c:Country) RETURN c.name`, `MATCH (t:Tag {name: $x})`) read the
+  structural columns of every row of every node SST to find the label's
+  rows: about 27 ms for a 111-node label among 0.33 million nodes. When the
+  compacted label's postings are at most a sixteenth of its SSTs' rows, its
+  ids now come from the postings and its rows are read by id with only the
+  projected and filtered properties; predicates are evaluated on those rows,
+  and rows come back in the same order. The same holds for a limited scan and
+  for a label of at most 16,384 ids visited by a streamed top-k. Any posting
+  whose row is missing or lacks the label sends the scan back to the
+  structural pass. `NAMIDB_LABEL_SCAN_POSTINGS=0` keeps the structural pass.
+  Answers are unchanged (a differential of both routes against the paged
+  sidecar and the whole node read over random graphs with relabels, deletes,
+  overlapping SSTs and unflushed writes, and byte-identical answers on an
+  interactive read workload). On a generated social graph of 0.33 million
+  nodes (one connection, 4 CPUs, alternated with the previous build) a
+  weighted path search went from 199 to 134 ms, a tag-class reply count from
+  225 to 172 ms, a friend-of-friend tag count from 342 to 272 ms and a
+  birthday-window recommendation from 61 to 54 ms; on 3.2 million nodes from
+  1.95 to 1.16 s, 613 to 329 ms, 3.42 to 2.47 s and 494 to 382 ms. Projected
+  scans of small labels (countries, tag classes, a city top-3, organisations
+  by name) went from 27 to 42 ms to 0.6 to 11 ms on the smaller graph and from
+  230 to 260 ms to 0.4 to 10 ms on the larger one, where a tag by name and
+  persons by first name went from 267 and 247 ms to 53 and 12 ms. New metrics:
+  `namidb_label_member_probes_total`, `namidb_label_member_ids_total`,
+  `namidb_label_member_loads_total{mode}`, `namidb_label_member_evictions_total`,
+  `namidb_label_member_resident_bytes`, `namidb_label_scan_postings_total`.
+- **Expansions read many nodes' relationships in one batched edge read.**
+  Where no in-memory adjacency serves a type (a type whose CSR does not fit
+  its budget, expansions that read relationship properties, and the first
+  queries of a process before the background build lands), each node's
+  relationships were a separate paged lookup that read and checksummed its
+  own key-index window, offsets, partner block, LSNs and tombstone bits, and
+  decoded its own property pages. The frontier of a variable-length or
+  shortest-path expansion and the read-ahead of an expansion's first hop now
+  ask for up to 256 nodes at once: the keys each edge SST admits are resolved
+  level by level, every checksum page read and verified once per level for
+  the batch, and every property page decoded once. Answers and their order
+  are unchanged (per-key differentials over random histories and over SSTs
+  with properties, updates and deletions, and byte-identical answers on an
+  interactive read workload). With the paged route forced
+  (`NAMIDB_ADJACENCY=0`, one connection, 8 CPUs, warm caches, alternated
+  with the previous build) expansion-heavy reads took 0.26 to 0.82 times as
+  long (for example a forum and post join over friends 1096 to 394 ms, a
+  weighted path search 1712 to 644 ms, forum memberships of friends of friends
+  filtered on the join date 2234 to 1108 ms); with the default route, where property
+  reads and the paged path still serve, 0.49 to 0.93 times as long (for
+  example friends' workplaces filtered on the relationship's start year 40
+  to 20 ms), and the rest unchanged. On a graph ten times larger (about 17
+  million relationships, 8 GiB cache) the default route took 0.33 to 0.95
+  times as long for those reads (friends' recent messages 268 to 89 ms) and
+  the paged route 0.35 to 0.69 times (a weighted path search 16.4 to 6.5 s).
+  `NAMIDB_EDGE_BATCH=0` reads node by node.
+- **Smaller in-memory adjacency.** A CSR edge took 25 bytes per direction. A
+  partner is now a 32-bit index into the type's distinct partners when that
+  is smaller (otherwise the full id), and the deletion bit is folded into the
+  LSN, kept as a 32-bit offset when the LSN span allows (with exact 64-bit and
+  separate-column fallbacks). On a generated social graph of 17 million
+  relationships, the CSRs of every type and direction went from 1.09 GB to
+  0.65 GB (31.6 to 18.7 bytes per relationship and direction, keys
+  included), so about 1.7 times as many relationships fit the default
+  budget. Building a CSR no longer holds a decoded and sorted copy of every
+  row: the sorted edge SSTs are merged one key at a time, with the same
+  last-LSN rule. `NAMIDB_ADJACENCY_COMPACT=0` keeps the previous layout.
+- **Neighbour lists straight from the in-memory adjacency.** A read of a
+  resident CSR rebuilt every node's partner list through a per-partner map:
+  a map entry, a version check and a relationship value per row, a scan of
+  the memtable for the node (for an incoming read, of every buffered
+  relationship of the type), then a sort. A CSR already holds one row per
+  partner in partner order (its build keeps each partner's newest version),
+  so when nothing of that node and type is buffered in the memtable or the
+  writer's staged changes, the list is now the slice's live rows as stored:
+  the same relationships, versions and order. The memtable also indexes its
+  relationships by destination, so that check, and the reconcile of a node
+  that has buffered writes, no longer walk the whole type for an incoming
+  read (the index costs about 80 bytes per buffered relationship, outside the
+  flush trigger's size estimate, which is unchanged). A CSR finds a node
+  through a bucket table of its keys (2 to 4 bytes per key, counted in the
+  adjacency budget) before the binary search. Batched reads can also return
+  bare partner ids, without relationship values. With the setting on and off
+  on the same build, alternated on four pinned cores at scale factor 0.1,
+  friends' tags 207 to 172 ms, a weighted path search 108 to 93 ms, friends
+  in two countries 148 to 126 ms, recent replies 9.1 to 8.2 ms and friends'
+  recent messages 8.7 to 7.9 ms at one connection, and 16 connections ran
+  67.5-68.3 against 72.0-74.9 statements per second; at scale factor 1,
+  friends' tags 1891 to 1678 ms, friends in two countries 1541 to 1391 ms
+  and friends of friends' recent messages 1665 to 1496 ms (two runs each
+  took 0.87 to 0.91 times as long); short anchored reads took 0.91 to 1.02
+  times as long (200 alternated samples each, within noise).
+  `NAMIDB_CSR_FAST_PARTNERS=0` reconciles every node, walks the type and
+  binary-searches all keys, as before. Nothing written changes.
+- **Correlated pattern checks and subqueries reuse their work within a
+  statement.** A read statement now keeps, per correlated `[NOT] EXISTS`,
+  pattern comprehension and `CALL { WITH … }` subquery, the answer for each
+  distinct value of the variables it imports, and reuses it for every row
+  that repeats them. A pattern check against one bound node (`(p)-[:T]->()<-
+  [:I]-(person)` per post) reads that node's relationships once into a set
+  after 32 checks against it, and pairs the set lacks are answered without a
+  storage read; a `[NOT] EXISTS` over a short chain of single hops ending at
+  a bound node runs for up to 1024 outer rows at once instead of once per
+  row. A list comprehension with a pattern in its body
+  (`[p IN posts WHERE (p)-[:T]->()]`) no longer copies the whole list onto
+  every element. Answers are unchanged: a differential against the per-row
+  paths and against a reference graph database over random graphs with
+  parallel relationships and self-loops found no difference. Nothing is
+  reused across statements or inside write statements; the memo holds at
+  most 64 MiB (`NAMIDB_SUBQUERY_MEMO_BYTES`) and a quarter of the query's
+  remaining memory budget. `NAMIDB_SUBQUERY_MEMO=0`,
+  `NAMIDB_EXPAND_INTO_SET=0` and `NAMIDB_SEMI_APPLY_BATCH=0` restore the
+  per-row paths. With one connection and warm caches, a friend
+  recommendation that counts each friend-of-friend's posts sharing a tag with
+  the person's interests took 75 to 80% less time, and a path weighting that
+  runs two 3-hop pattern comprehensions per relationship of every shortest
+  path 20 to 25% less.
+- **Correlated chains whose answer needs only identities are walked by
+  id.** Three kinds of correlated subplan used to build a row, with a node
+  value, for every relationship they followed, only for the consumer to
+  keep a count or a yes/no: a `[NOT] EXISTS` (or pattern predicate) over a
+  chain of single hops that ends on a node the outer row binds; an
+  `OPTIONAL MATCH` chain whose `WHERE` only tests `x IN <list>` on the
+  chain's nodes and whose new variables are read later only as `count(x)`
+  or `id(x)`; and a pattern comprehension or `COUNT { }` over a chain of two
+  or more hops whose projection reads nothing the chain binds
+  (`[(a)<-[:R]-(:C)-[:S]->(:M)-[:R]->(b) WHERE b.k = $v | 1.0]`). These now
+  walk the chain on node ids (the in-memory adjacency's id-only partner
+  reads, labels and existence proven in batches), test `IN` against an id
+  set built once per outer row, and evaluate a comprehension's `WHERE` once
+  per distinct end node (bound as the hop binds it) instead of once per
+  path. Within a read statement each start node's walk is kept per chain
+  shape, inside the subquery memo's budget, so a node that many rows reach
+  (both ends of every relationship of every path, say) is walked once.
+  Answers and their order are unchanged: a chain whose two hops could
+  follow the same relationship, a walk over 4 million paths, and any other
+  shape keep the row paths, and a differential over random graphs with
+  unflushed and deleted nodes and relationships, label changes,
+  self-loops, null lists, duplicates and non-node values in lists matched
+  them exactly. `NAMIDB_ID_CHAINS=0` restores the row paths. Nothing written
+  changes. Server CPU time per statement, measured against the previous
+  build on two graph sizes: a path weighting that runs pattern
+  comprehensions of constants per relationship of every shortest path took
+  80 to 90% less (latency down by the same ratio, alone and with 16
+  connections); a forum ranking that counts each forum's posts by people of
+  a friends-of-friends list, about half less on the larger graph (on the
+  smaller one the aggregation ahead of it dominates); a recommendation
+  query with a `NOT EXISTS` toward the person 20 to 45% less. Queries
+  without such a chain run as before.
+- **shortestPath from one start node to many targets.** The search that
+  serves every target of one start node now reads the nodes of the paths it
+  returns in one batch instead of one storage read after the other, and on
+  the last level of a bounded search (`*1..3`), when fewer targets remain
+  than nodes on the frontier, reads the remaining targets' relationships
+  with the pattern reversed instead of every frontier node's. The paths
+  returned are the same. A search from one person to every person of a
+  given first name within 3 hops, with one connection and warm caches, took
+  860 ms on a graph of 330,000 nodes and now takes about 20 ms, and 7.4 s on
+  a graph ten times larger and now about 100 ms.
+- **Chains toward a bound node walk from it.** A pattern written from a new
+  labelled node toward a node an earlier clause bound
+  (`MATCH (a:Person {id: $x}) WITH a MATCH (m:Comment)-[:HAS_CREATOR]->(q)-[:KNOWS]-(a)`)
+  crossed every bound row with a scan of the first node's label and walked
+  every scanned node. The single-hop case already started at the bound node;
+  a chain of two or more hops now does too, and so does a chain that ends on
+  an element of a list the earlier clause collected
+  (`WITH collect(f) AS fs MATCH (m:Post)-[:HAS_CREATOR]->(z) WHERE z IN fs`):
+  it walks back from each distinct node of the list. Each is taken when
+  statistics price the walk from the bound end no higher than the scan.
+  Answers are unchanged (checked against the left-to-right plan on a flushed
+  store with an unflushed delta, and against another graph database on a
+  social-network dataset of some 300,000 nodes). On that dataset, with one
+  connection, three chains toward a bound person went from 0.4 s, 4.3 s and
+  7.0 s to 2.4, 34 and 11 ms, and two chains ending on a collected list of a
+  person's friends from 150 and 580 ms to 3 ms; the same over friends and
+  friends of friends, refused before by the per-query memory limit, now
+  answers. `NAMIDB_ANCHOR_SELECTIVITY=0` keeps the written order.
+- **Chains toward a bound node with a filtered first node.** The two rules
+  above kept the written plan when the chain's first node had a filter that
+  pushdown folds into its scan (`(p:Person {gender: 'female'})-...`,
+  `WHERE p.age < 30`). The folded filter is now turned back into the exact
+  expression it came from and applied on top of the walk from the bound end,
+  and the cost check starts the walk from the scan on the rows that filter
+  keeps. Answers are unchanged (checked against the written plan and the
+  naive plan over generated graphs). On the dataset above, a two-hop chain
+  from persons of one gender toward a bound person went from 85 to 2.6 ms,
+  one from the comments of one browser from 630 to 5 ms, and one from the
+  long posts of a collected list of friends from 340 to 4 ms.
+  `NAMIDB_ANCHOR_SCAN_PREDICATES=0` keeps the written plan for such chains.
+- **The node-view cache keeps what is reused, gets a real share of the
+  cache maximum, and no longer serialises readers.** The cache of decoded
+  node records shared across queries evicted first in, first out, so a read
+  that touched more endpoints than fit missed on every one of them and
+  pushed out the records other reads kept reusing. It now evicts with
+  S3-FIFO: a new record waits in a probation queue holding a tenth of the
+  cache, only a record hit again moves to the main queue, the main queue
+  gives a record one more pass per hit (up to three), and a record evicted
+  from probation too early is admitted straight to the main queue when it
+  is read again. `NAMIDB_NODE_CACHE_EVICTION=fifo` restores the old order.
+  A probe no longer hashes and compares the namespace and label strings,
+  nor allocates the label: the pair is hashed once per query and label,
+  and a hit still compares the strings exactly, so namespaces stay
+  isolated whatever the hash. The one lock over the whole cache is now up
+  to 64 independently locked shards (one per 4 MiB), and a hit takes only
+  a read lock (`NAMIDB_NODE_CACHE_SHARDS` overrides the count). The default
+  size was the larger problem: the cache's 256 MiB request was fitted
+  proportionally beside the other tiers' requests and got about 65 MiB of
+  the 1 GiB default `NAMIDB_CACHE_MAX_BYTES`, and never more than 256 MiB
+  at any maximum. Unless `NAMIDB_NODE_CACHE_BUDGET_MIB` is set (which
+  restores the 3.6 split), a quarter of the maximum is now reserved for it
+  before the other tiers are fitted into the rest; the total stays within
+  the maximum. Answers are unchanged: byte-identical to the previous build
+  on every recorded query of the measurements below, and identical in a
+  randomized differential against it and another graph database (2,000
+  generated reads and a write phase), run once with the default cache and
+  once with a 4 MiB node-view cache split into four shards. Measured on a
+  social-network dataset of some 300,000 nodes on a shared, heavily loaded
+  host (8 CPUs for the engine; ranges are separate runs): with the 1 GiB
+  default, a two-hop expansion to some 100,000 messages sorted for the top
+  20 went from 1.45-1.6 s to 0.93-1.28 s with one connection and from
+  4.7-5.9 s to 1.5-3.0 s with 16, a one-hop expansion to recent messages
+  from 41-48 to 20-24 ms, and 16 connections running the whole mixed read
+  set from 12-14 to 15-28 statements per second (21 with the new cache at
+  the old 65 MiB size, about 26 at the new size with first-in-first-out
+  eviction). With `NAMIDB_CACHE_MAX_BYTES` at 8 GiB the same
+  two-hop read went from 1.0 s to 0.36 s (2.3 s to 0.44 s with 16
+  connections), a two-hop read filtered by two countries from 1.24 to
+  0.79 s, and the mixed set from 21 to 42 statements per second. On a
+  dataset ten times larger, 16 connections went from 0.33 to 0.86
+  statements per second at 1 GiB (6 timeouts instead of 14) and from 1.2 to
+  2.3-2.5 at 8 GiB (no timeouts instead of 2); at 8 GiB with one connection
+  the two-hop read went from 19.5 to 13.9 s in the quieter of two runs, but
+  a weighted shortest path between two people took 4.8 s before and 5.7 to
+  6.6 s after, and a reply count over friends 0.90 s before and 1.06 to
+  1.18 s after.
+- **Node values are shared from storage to the row instead of copied.** A
+  decoded node's label set and property map are now reference-counted
+  (`LabelSet`, `NodeProperties` in the storage crate): a node-view cache hit,
+  a batched lookup answered from the cache and every copy of a view copy two
+  pointers instead of the whole map under the shard's read lock, rows of
+  one SST with the same labels share one label set, and turning a view into
+  a query value moves its values when nothing else holds them and clones
+  only the kept properties when a cache does. A single hop whose consumer
+  keeps only some of the endpoint's properties now builds each endpoint's
+  row value once, by moving the projected values, and every row that
+  reaches the endpoint binds that shared value; the endpoint maps of an
+  expansion hash node ids with a seeded folded multiply instead of SipHash;
+  and an expansion builds a relationship's row value only when the pattern
+  binds the relationship or a path. Answers are unchanged: byte-identical
+  to the previous build on every recorded query below, and identical in the
+  randomized three-way differential (2,000 generated reads and a write
+  phase, label-change sequences and edge probes) and in a randomized
+  differential of the projected endpoint queries with each setting.
+  `NAMIDB_SHARED_ENDPOINT_VALUES=0` keeps the per-row values,
+  `NAMIDB_EXPAND_ID_HASH=0` SipHash and `NAMIDB_SHARED_LABEL_SETS=0` one
+  label set per decoded node. Measured on the social-network dataset above
+  with one connection, the server pinned to 4 CPUs of a shared, loaded host,
+  each statement alternated between the previous build and this one: at
+  some 300,000 nodes the two-hop read filtered by two countries went from
+  412 to 341 ms, the two-hop expansion to messages sorted for the top 20
+  from 650 to 576 ms, a tag co-occurrence read from 772 to 688 ms, the
+  forums joined by friends of friends from 732 to 576 ms and a friend
+  recommendation from 124 to 102 ms; at ten times the
+  size the same reads went from 6.1 to 4.7 s, 3.3 to 2.8 s, 4.0 to 3.4 s,
+  3.6 to 2.9 s and 769 to 642 ms. The slower weighted shortest path and
+  reply count noted in the previous entry do not reproduce in this release:
+  neither read uses the node-view cache any more (their time is in label
+  proofs and range reads), and with each of `NAMIDB_NODE_CACHE_EVICTION=fifo`,
+  `NAMIDB_NODE_CACHE_BUDGET_MIB=256` and `NAMIDB_NODE_CACHE_SHARDS=1` both
+  stay within 1% of the default at the larger size.
+- **Whole-pattern OPTIONAL MATCH runs as a hash join.** An `OPTIONAL MATCH`
+  over a chain of hops that has to match as a whole (several hops, a
+  `WHERE`, `WHERE x IN <collected list>` included), and a correlated
+  subquery over such a chain, ran its pattern once per input row: many
+  small walks, each reading its relationships alone and copying every
+  variable it imported onto each row it walked. The input rows are now
+  answered a window at a time: the chain runs once over the window's
+  distinct values of the variables it reads, and each row probes the result
+  by hash, with the pattern's `WHERE` as the join condition; a row that
+  matches nothing keeps its one row of NULLs (a group with no match still
+  counts 0). A node the `WHERE` compares only by identity (`x IN list`,
+  `x = y`) and nothing later reads is not loaded. Rows, their order and
+  errors are the per-row path's: a differential over random graphs with
+  parallel relationships, self-loops, nulls and duplicates in the lists, part
+  flushed and part in memory, found no difference, and a window whose chain
+  fails falls back to the per-row runs. Memory is metered as before.
+  `NAMIDB_APPLY_HASH_JOIN=0` restores the per-row runs. On a social-network
+  dataset of some 300,000 nodes, with one connection, counting each forum's
+  posts by the friends and friends of friends who joined it took 10 to 30%
+  less time, and its median at 16 connections went from 2.4 to 1.0 s.
+- **Walks no longer copy what nothing reads.** A hop copied every variable
+  of its input row onto each row it produced, so a list collected earlier
+  and no longer needed was copied once per walked row. The liveness pass
+  that already trims `UNWIND` rows now also passes through hops and
+  correlated subqueries: a hop drops from its input rows, and a subquery
+  from its output rows, every variable no later clause reads. It stays
+  conservative: under `DISTINCT`, joins, `UNION` without `ALL`, write
+  clauses, `RETURN *` and any operator it does not model, nothing is
+  dropped. Answers are
+  unchanged (the same differential, and every existing suite).
+  `NAMIDB_CARRY_LIVENESS=0` keeps every variable. On the same dataset, a
+  walk from posts to a list of a person's friends and friends of friends
+  (481 people) went from 8.6 s to 165 ms, the time of the same walk written
+  without the list, and with one more hop from 72 s to 0.48 s.
+- **allShortestPaths between two nodes meets in the middle.** The search
+  kept one state per partial path, copying each path's nodes and
+  relationships at every level and reading the adjacency of every state's
+  last node, repeats included, up to the level that reaches the target. For
+  one pair it now expands whole levels from both ends over nodes, stops at
+  the first level where they meet (which fixes the shortest length), and
+  enumerates the shortest paths from the relationships that lead there, in
+  the order the old search returned them. The paths and their order are
+  unchanged (compared row for row with the old search over generated graphs
+  with parallel paths, self-loops and deleted nodes). On a social-network
+  dataset of some 300,000 nodes a pair three hops apart went from about
+  110 ms to about 5 ms. `NAMIDB_ALL_SHORTEST_BIDIRECTIONAL=0` keeps the old
+  search.
+- **Shortest-path searches read only the topology.** A `shortestPath` or
+  `allShortestPaths` whose path or relationships are read as values
+  (`RETURN p`, `relationships(p)`, `r.weight`) read every relationship the
+  search reached with its properties, at every level, although only the
+  relationships on the returned paths are ever shown. Every shortest-path
+  search between bound nodes (one pair meeting in the middle,
+  `allShortestPaths` for one pair, many targets of one source, lower bounds
+  of two or more) now reads partner ids alone, through the in-memory
+  adjacency where it is resident, and then reads the full values of just
+  the returned paths' relationships, in one batched lookup per relationship
+  type. The same paths are chosen among those of equal length and the rows
+  are unchanged: compared with the old reads, and with a brute-force search,
+  on generated graphs with two relationship types, parallel relationships,
+  self-loops, deletions, compactions and unflushed writes. The
+  meet-in-the-middle searches also key their per-node maps with the
+  expansion id hasher, and the one-pair search keeps one compact entry per
+  reached node (depth, parent, and the relationship's type, orientation and
+  parallel ordinal) instead of a depth map plus a parent map holding a whole
+  relationship value, rebuilding only the returned path's relationships. A
+  path read through `IS NULL` as well as `length()` also counts as read
+  through its length only (see below). On a social-network dataset of some
+  three million nodes, the length of the shortest path between two people
+  went from about 2.1 to about 1.1 ms (four cores, one connection), and
+  from about 0.9 to about 0.5 ms on a tenth of it.
+  `NAMIDB_SHORTEST_TOPOLOGY=0` reads properties during the search and keeps
+  whole relationship values per reached node again.
+- **A shortest path between two nodes walks partner ids.** The
+  meet-in-the-middle `shortestPath` search for one pair read each level as
+  relationship values: one value per adjacency entry, with its type name
+  copied into it, built and dropped for every relationship of every frontier
+  node, although the search only follows partners and keeps, per reached
+  node, the node it came from. It now reads each level as partner ids
+  (straight from the in-memory adjacency where it is resident), keeps per
+  reached node its depth, predecessor, relationship type and orientation,
+  and builds relationship values only for the returned path. The partner
+  lists, their order, the side expanded at each round and the meeting rule
+  are those of the value search, so the same path is returned among those
+  of equal length; compared path for path with the value search, and with a
+  breadth-first search, on generated graphs with two relationship types,
+  self-loops, deleted relationships and nodes, levels wider than one batched
+  read, flushed and compacted files and unflushed writes, through the
+  adjacency and through the edge files. A pattern type holding parallel
+  relationships keeps the value search (the path must keep the
+  relationship's parallel ordinal), and so does `NAMIDB_EDGE_BATCH=0`.
+  The working-memory check and the deadline are unchanged. On the
+  social-network dataset above (eight cores, one connection), the shortest
+  path between two people took about 0.53 instead of 0.6 ms, with a sixth
+  less server CPU per statement, and about 0.6 instead of 0.8 ms on the
+  dataset ten times larger (with the inline HTTP reads below, about 0.4 ms
+  on both). `NAMIDB_ID_BFS=0` keeps the value search.
+- **Endpoint values in a WHERE are read once.** A `WHERE` comparing
+  `startNode(r).id` or `endNode(r).id` of a relationship bound earlier
+  looked each call up separately and carried the whole node on every row of
+  the pattern under it; an OR of endpoint comparisons
+  (`(a.id = startNode(r).id AND b.id = endNode(r).id) OR (...)`) made eight
+  lookups and eight node copies per row. The property value is now hoisted
+  instead of the node, and the same call on the same variable is looked up
+  once per `WHERE`: two lookups, and a number per row. With the shortest
+  path change above, a path weighting that runs two such pattern
+  comprehensions per relationship of every shortest path between two people
+  went from 580 to 310 ms with one connection and from 830 to 400 ms with
+  16 (on the dataset above, eight cores), and from 5.4 to 3.3 s with one
+  connection on a dataset ten times larger. `NAMIDB_ENDPOINT_VALUE_HOIST=0`
+  hoists every call as a node, as before.
+- **Rows share their node values.** Every row an expansion produces is a
+  copy of its input row, and that copy duplicated each node the row held,
+  label set and property map included; every filter or projection that
+  dropped a row then freed those copies one by one. Node values are now
+  shared by the rows that hold them and copied only when a write changes one
+  (what each row sees after a `SET` or `REMOVE` is unchanged). The
+  working-memory estimate still charges every holder the whole node, so
+  every memory decision is unchanged; it now sizes each shared node once per
+  estimate instead of once per holder (`NAMIDB_SHARED_HEAP_MEMO=0` sizes
+  every holder from scratch). Answers are unchanged (checked against the
+  previous build and another graph database on randomized queries and
+  writes, and on a social-network dataset of some 300,000 nodes). On that
+  dataset, with one connection and warm caches, the multi-hop reads that
+  carry several nodes per row take 10 to 45% less time (for example friend
+  recommendations 131 to 75 ms, friends of friends seen in two countries 819
+  to 575 ms), on a graph ten times larger 6 to 37% less (friend
+  recommendations 1.07 to 0.68 s), the short reads are unchanged, and 16
+  connections running the whole read set complete about 12% more statements
+  per second.
+- **Less fixed work per statement.** A short read (a node by its key, its
+  neighbours, a message and its author) spent about a third of the server's
+  CPU on work that did not depend on the data:
+  - A repeated statement is no longer parsed, lowered and optimized again,
+    over HTTP or Bolt. Each namespace keeps the parse of a statement text
+    and its plan against the namespace's current optimizer statistics; the
+    plan depends only on the text and those statistics, never on parameter
+    values. Every commit gives the namespace new statistics, and the first
+    statement planned against them drops the plans built against the old
+    ones, so a plan is never reused across a change of statistics, indexes
+    or constraints. Bounded to 1024 statements of up to 16 KiB, and to
+    2 MiB of statement text, per namespace and cache (the parse cache and
+    the plan cache), so distinct large statements cannot hold memory no
+    budget sees. `NAMIDB_STATEMENT_CACHE=off` plans every request as before.
+  - The memory admission of a read sampled the resident set from procfs on
+    every statement. It now reuses a sample at most 2 ms old while the
+    process is below the reclaim threshold (or has no memory ceiling); near
+    the threshold every admission samples afresh, and a running query's own
+    memory probe always does. `NAMIDB_MEMORY_SAMPLE_REUSE_MS` sets the window
+    (`0` samples on every admission).
+  - Without a memory ceiling (the default), every read admission queued a
+    reclaim pass that has nothing to do without a ceiling on the blocking
+    pool, and the admissions that found one queued waited for it. They no
+    longer do; with a ceiling nothing changes.
+  - Twelve storage read functions (node lookups by key and by id, edge
+    lookups, label scans) opened an INFO tracing span on every call, which
+    the default log filter then created and dropped. They are DEBUG spans
+    now; `RUST_LOG=namidb_storage=debug` shows them as before.
+
+  On a social-network dataset of some 300,000 nodes, with the server on 8
+  cores, the seven short reads went from 0.3 to 0.9 ms to 0.2 to 0.6 ms
+  (median) with one connection over HTTP and from 0.4 to 0.9 ms to 0.3 to
+  0.8 ms over Bolt, and their mix over HTTP from about 13,100 to 19,600
+  statements per second at 16 connections (median latency 0.7 to 1.6 ms
+  before, 0.5 to 1.2 ms after) and from 14,400 to 19,800 at 64. Answers are
+  unchanged.
+
+- **Point reads no longer queue behind long reads.** When every read slot
+  (`NAMIDB_MAX_CONCURRENT_QUERIES`, two per CPU) was taken by long reads, a
+  lookup by id or key waited in the same queue as they did: at 64
+  connections running a mix of long and short reads, the short reads'
+  median rose from about 1 ms to over a second. A bounded point read
+  (every start a lookup by id or by an indexed property, at most three
+  single-hop expansions, then only filters, projections, top-k, `DISTINCT`
+  and aggregates, with no list loops or subqueries) now takes a slot of a
+  separate point-read lane while the read slots are full, so it runs
+  alongside the long reads instead of after them. The lane has one slot per
+  CPU (at least four; `NAMIDB_POINT_READ_SLOTS`, `0` turns it off) and is
+  used only when the read slots are full; every other read queues exactly
+  as before, and answers do not change. `namidb_point_reads_on_lane_total`
+  counts the reads it admitted.
+- **Short reads that are not point reads no longer queue behind long
+  reads either.** A read that starts from a lookup but has no static cost
+  bound (a variable-length walk such as `-[:REPLY_OF*0..]->`, a shortest
+  path between two looked-up nodes, an `OPTIONAL MATCH` around one node)
+  could not take the point-read lane, so at 64 connections mixing long and
+  short reads it waited about two seconds for a read slot while executing
+  in about a millisecond. The server now learns per statement text whether
+  such a read runs short: after three consecutive executions each within
+  `NAMIDB_SHORT_READ_MS` (default 50 ms, measured from admission, queue
+  time excluded) a read whose every start is a lookup by id or by an
+  indexed property (no scan, no `UNWIND`, no procedure, no write) takes a
+  slot of a separate short-read lane while every read slot is taken. One
+  execution over the budget takes the statement off the lane, and a lane
+  run still going past the budget stops further lane admissions of that
+  statement before it ends. The lane has one slot per CPU (at least four;
+  `NAMIDB_SHORT_READ_SLOTS`, `0` turns it off), so however wrong a
+  prediction is it adds at most that many reads to the read slots. Answers
+  do not change; `namidb_short_reads_on_lane_total` counts the reads it
+  admitted.
+- **Very short HTTP reads run on the connection's worker.** Every HTTP
+  read executes on a thread of its own, so that a CPU-bound query shares
+  the CPUs instead of pinning a runtime worker. For a read of a few hundred
+  microseconds the move cost about as much as the read: two thread
+  wake-ups and context switches per request. The server now learns per
+  statement text whether recent executions were very short: after four
+  consecutive executions each within `NAMIDB_HTTP_INLINE_READ_US` (default
+  1000 microseconds, from the start of execution to the end of the response
+  body), a read whose every start is a lookup by id or by an indexed
+  property runs on the worker that serves its connection. One execution
+  over the budget, or an abandoned one past it, takes the statement back to
+  its own thread, and at most half the runtime workers (at least one) run
+  such a read at once, so a wrong prediction never holds every worker. The
+  read keeps its deadline, row cap, memory budget, admission permits and
+  cancel flag, and a client that goes away stops it at once. Answers and
+  response bytes do not change (the bodies of every statement of an
+  interactive social-network workload compared byte for byte, before and
+  after a statement earns it); `namidb_http_inline_reads_total` counts
+  them. On the social-network dataset (eight cores, one connection) a person,
+  a message or a message's author by key took 0.15 to 0.3 ms instead of 0.2
+  to 0.45 ms, with 0.05 to 0.1 ms less server CPU per request.
+  `NAMIDB_HTTP_INLINE_READ_US=0` runs every read on its own thread.
+- **Batched label checks read a tree level's pages concurrently.** A batch
+  of label-membership checks (the label proof of an expansion's targets)
+  read each level of the label tree in batches of 16 pages, one batch
+  after another. On an object store each batch is a round trip, so a
+  batch spanning a few hundred leaf pages paid a dozen or more dependent
+  round trips (measured on an S3-compatible store with 20 ms per request:
+  waves of exactly 16 page reads, about 28 ms apart). Up to eight batches
+  of a level are now read at once (`NAMIDB_PAGED_PROBE_BATCHES`, `1` reads
+  them one after another as before); the pages read, their cache entries
+  and the answers are the same.
+- **Local-file stores read cached pages on the calling thread.** Every
+  range-cache miss on a `file://` store went to a separate I/O thread and
+  back: two thread wake-ups per read. With every CPU busy each wake-up
+  waited for a time slice, and at 16 concurrent statements those I/O
+  threads spent more time waiting to run than the reads took (about 140 s
+  of run-queue wait in a 92 s run). On Linux a ranged read whose file and
+  pages are already in the page cache is now served where it is asked
+  (`openat2` with `RESOLVE_CACHED`, `preadv2` with `RWF_NOWAIT`, neither of
+  which waits for the disk); any read that would block, or a kernel, file
+  system or seccomp filter without those calls, goes to the I/O threads as
+  before. The bytes, metadata and ETags are the same either way.
+  `namidb_local_file_reads_total{path}` counts both;
+  `NAMIDB_LOCAL_PAGE_CACHE_READS=0` sends every read to the I/O threads.
+- **Less bookkeeping per row.** The working-memory accounting estimated
+  every row several times: the operator's growth meter sized each row as it
+  pushed it, the operator boundary walked the finished rows again (every
+  node's labels and properties included), and a variable-length expansion
+  sized the rows of each window twice. On the multi-hop reads that carry
+  several nodes per row that was 15 to 20% of the CPU. Now:
+  - The expansions (single hop and level by level), the projections and the
+    streamed aggregates hand the count their meter made to the operator
+    boundary, which charges it instead of estimating the rows again; an
+    expansion window keeps the count it made of each row as it built it;
+    a projection that consumes its input sizes that input a stride at a
+    time, so a node shared by many rows is sized once per stride.
+  - A streamed pipeline projects each row in place, without a copy of the
+    row, a one-row vector and a meter per row.
+  - A streamed aggregate finds the group of each row without allocating
+    its fingerprint and key values again; only a new group builds them.
+
+  Every estimate, check and refusal is the same number at the same point:
+  the query memory limit and the row cap refuse exactly what they refused
+  (checked at one byte under and at the peak of each statement of a test
+  set, with the accounting on and off), and debug builds assert at every
+  boundary that the count handed over equals the estimate it replaces.
+  Answers are unchanged (the previous build, this one and another graph
+  database on 2,000 generated queries with writes, and the social-network
+  read set at two sizes). On that read set, with one connection and the
+  server on four cores, friend recommendations take 11 to 12% less time,
+  the experts among friends of friends 9 to 14% less, friends' employers
+  in a country 6 to 17% less and recent likes of a person's messages 10 to
+  12% less, and single-hop aggregates over some 3 million messages 3 to 7%
+  less; the other reads are unchanged, and 16 connections running the
+  whole read set on the larger graph completed about 10% more statements
+  per second. `NAMIDB_METER_CARRY=0` estimates every row again as before.
+- **Rows are cheaper to copy and to account for.** A row's variables were a
+  map from name to value: each copy of a row (every row an expansion
+  produces is one) allocated the map's tree nodes and a copy of every
+  variable name. They are now a small vector sorted by name, and names are
+  shared (interned for the life of the process, up to 4 MiB of names, then
+  reference-counted). Iteration order, equality and debug output are those
+  of the map, so results and `DISTINCT` order are unchanged. The
+  working-memory accounting also walked every row, and every property of
+  every node in it, at each operator boundary. A node value now remembers
+  its estimate once computed (a copy starts without one; the few places that
+  change a node in place drop it), and a row keeps the estimate of its
+  variables current as variables are added and removed (a copy of a row is
+  charged what it owns, without spare capacity). The estimates still model
+  the map, so every budget sees the same numbers as before, plus 8 bytes per
+  row slot of a row vector and per node value (a row is 32 bytes instead of
+  24, a node value carries its estimate); debug builds
+  check every remembered size against a fresh walk. Answers are unchanged
+  (byte-identical on the social-network read set at two sizes, and against
+  the previous build and another graph database on 2,000 generated queries
+  with writes). On that read set, with the server on four cores, the share
+  of friend recommendations' time spent in the accounting fell from about
+  24% to about 3%. On the larger graph with one connection, the tags that
+  co-occur on friends' posts take 34% less time, new topics among friends'
+  posts 21% less, friend recommendations 20% less and the experts among
+  friends 14% less, and 16 connections completed about 38% more statements
+  per second; on the smaller graph the multi-hop reads take 4 to 17% less
+  time and 16 connections are unchanged. The row
+  representation has no switch; `NAMIDB_ROW_HEAP_MEMO=0` sizes every row
+  and node from scratch at every boundary, as before.
+- **Node values keep their properties in one sorted vector with interned
+  keys.** A node value bound into a row carried its properties as a map from
+  name to value: one allocated string per property key plus the map's tree
+  nodes, built for every node a statement reads and freed with the row,
+  although the keys are the same few names for every node of a statement.
+  On the social-network read set, building and dropping those maps took 11
+  to 25% of the server's time in the reads that bind many nodes (the latest
+  messages of friends and friends of friends, job referrals, recent
+  likers). The
+  properties are now one vector of entries sorted by name, built straight
+  from the stored record with only the properties the statement reads, and
+  each key is a name from a process-wide interner (at most 65,536 names of
+  at most 256 bytes, 4 MiB in all; a name past those bounds keeps its own
+  string), so a key costs no allocation. Iteration, equality, `keys()`,
+  `properties()` and the key order of HTTP, Bolt, Python and MCP results are
+  those of the map, and answers are unchanged (byte-identical on the
+  social-network read set at two sizes and in the generated differentials
+  against the previous build and another graph database). The working-memory
+  accounting weighs the new layout (the entry vector by capacity, each value,
+  and only the keys that own their string), so a node's estimate is smaller,
+  as the node is. On the smaller graph, with this build and the previous
+  one sharing four cores and requests interleaved between them, server CPU
+  per statement fell by 17% for the latest messages of friends and friends
+  of friends, 11 to 15% for the recent messages of friends, 4 to 6% for
+  friend recommendations and job referrals and 2 to 3% for new groups and
+  recent likers; 16 connections running the whole read mix on both at once
+  completed 6 to 8% more statements per second, peak resident memory was
+  11% lower, and the short reads stayed within 3% either way (they spend
+  under 1% of their time on node values). On the larger graph the gains for
+  new groups, friend recommendations and job referrals were of the same
+  order, within the spread of a much noisier run. The representation has no
+  switch; `NAMIDB_PROPERTY_KEY_INTERNING=0` keeps every key as its own
+  string (same answers).
+- **The first row of each group in a sort order is kept without the sort.**
+  `WITH ... ORDER BY k WITH g, head(collect(x))` (the latest or earliest `x`
+  of each group) sorted every input row and built a list of every `x` per
+  group, only to keep its first element. The planner now folds the sort into
+  the grouping: each group keeps the `x` of the row whose sort keys come
+  first, and the rows stream through without being held or sorted. It applies
+  when the sort has no SKIP or LIMIT, every collected list is read only
+  through `head()` (or `[0]`), any other aggregate beside it is a
+  `count`, and a `WHERE` between the sort and the grouping is only allowed
+  when no sort key can fail (variables, literals, parameters and property
+  reads): the sort evaluated its keys on the rows that `WHERE` drops too.
+  Answers do
+  not change: ties keep the earliest row, as the stable sort did, nulls are
+  skipped as `collect()` skips them, and the sort keys (and any argument that
+  can fail) are still evaluated for every row, so the same errors are raised.
+  `EXPLAIN` shows the aggregate as `firstBy(x, [keys])`;
+  `NAMIDB_FIRST_BY_AGGREGATE=0` keeps the sort.
+- **A path read only through `length()` walks the adjacency.** A path
+  binding (`p = (a)-[:R*1..3]-(b)`, `shortestPath(...)`) made every hop read
+  its relationships with their properties, because the path value owns them
+  and `RETURN p` shows them. When the statement reads the path only as
+  `length(p)` (for example `min(length(p))` over shortest paths), the hops
+  now read the topology alone, through the in-memory adjacency where it
+  exists, like a hop without a path. A test of whether the path matched
+  (`p IS NULL`, `p IS NOT NULL`, as in `CASE p IS NULL WHEN true THEN -1
+  ELSE length(p) END`) counts as such a read too. The paths found, their
+  lengths and the rows are the same. Any other use of the path (returning
+  it, `nodes()`, `relationships()`, `size()`, collecting it) keeps the full
+  read; `NAMIDB_LENGTH_ONLY_PATHS=0` turns this off.
+- **A cached plan is analysed once.** Every execution analysed its plan
+  again (which bindings are read, which properties each node needs, which
+  bindings each operator carries), about 4% of the CPU of a short read. The
+  server now keeps that analysis with the cached plan and reuses it while the
+  plan is the same (same operators, equal contents).
+  `NAMIDB_ROUTING_CACHE=0` analyses every execution, as before.
+- **A label scan tests a parameter comparison before it builds a node.**
+  `MATCH (p:Person) WHERE p.firstName = $name` built every node of the
+  label, each with all its properties, and only then filtered: the plan can
+  hand a scan comparisons with literals, but a parameter's value is known
+  only when the statement runs. The filter now hands the scan directly below
+  it its simple conjuncts on the scanned node's properties (`=`, `<`, `<=`,
+  `>`, `>=`, `IN`, `IS [NOT] NULL` against a parameter or a literal; a
+  parameter that is null, a date, a map or anything but a number, string,
+  boolean or list of them is left to the filter), bound to their values. The
+  scan reads only those properties first (key columns, with their block
+  minimum and maximum, or the decoded property pages), and builds nodes only
+  for the rows that pass; unflushed writes, deletes and relabels apply as
+  before, and the filter still runs above the scan, which still counts as its
+  own operator for the row cap, memory and profiles. A filtered scan of a
+  label whose id array is in memory takes its ids from the array instead of
+  the label sidecar pages. Handed comparisons are not recorded as candidates
+  for automatic indexes. Answers are unchanged (a randomized differential of
+  scans with and without the comparisons over stores mixing SSTs with and
+  without key columns, type changes, nulls, NaN, absent properties,
+  relabels, deletes, compaction and unflushed writes; a statement-level
+  differential over every parameter type; byte-identical answers on an
+  interactive read workload). On a generated social graph, with one
+  connection on four cores, finding people by first name among friends up
+  to three hops away takes about 3 ms instead of 7 to 8 ms at 0.33 million
+  nodes and 12 ms instead of 32 ms at 3.2 million nodes, and 16 connections
+  running it complete about 2.5 times as many statements.
+  `NAMIDB_SCAN_PREDICATE_FIRST=0` restores the previous scan.
+- **Index probes answer from decoded index pages.** A point probe of a
+  paged index sidecar (unique keys and equality indexes) read its header
+  and every page on the search path through the range cache, checked each
+  page's checksum and parsed every entry into owned keys and values, only to
+  search for one key. Pages, headers and
+  small values a probe has checked are now kept decoded, per immutable
+  object, in a cache sized at a sixteenth of the range-page tier and taken
+  out of it; it counts in the shared cache usage and the memory guard's
+  reclaim releases it. A warm probe then reads nothing, and a missing page
+  is read and checked exactly as before. Answers, posting truncation and the
+  probe statistics' entry counts are unchanged (a differential against the
+  paged probe over several SSTs with deletes and over unique and equality
+  sidecars). On a generated social graph of 0.33 million nodes, the short
+  reads of a person or a message by id execute 25 to 45% fewer instructions
+  per statement, and the reads that also walk a few relationships about 5%
+  fewer. `NAMIDB_INDEX_PAGE_CACHE=0` reads every probe through the range
+  reads again.
+- **A streamed top-k prunes every chunk of its last hop.** A top-k over
+  a chain of hops whose sort keys read the last hop's endpoint (`MATCH
+  (a)-[:KNOWS]-(f)<-[:HAS_CREATOR]-(m) WHERE m.date < $d RETURN ... ORDER
+  BY m.date DESC LIMIT 20`) hands the endpoint read a running cut: an
+  endpoint whose keys cannot enter the full heap is refused on its typed
+  cells, before a value is built. The hop resolved the endpoints of all its
+  input rows before the first row reached the heap, so the cut was still
+  empty while every endpoint was read and bound. The rows now enter that hop
+  in chunks that double from 4 to 1,024 input rows: the heap fills on the
+  first chunk, and every later chunk is read under the cut the earlier ones
+  set. The rows and their order, ties included, are those of one call (each
+  input row's rows are emitted together, in input order). On a generated
+  social graph of 0.33 million nodes, with one connection, the recent
+  messages of friends and friends of friends bind about 27,000 messages
+  instead of 117,000 and take 55 to 65 ms instead of 155 to 180 ms (560 to
+  580 ms instead of 700 to 800 ms at 3.2 million nodes), and those of
+  direct friends 4.4 to 5 ms instead of 7.6 to 9 ms (16 to 20 ms instead of
+  28 to 34 ms).
+  `NAMIDB_LATE_EXPAND_TOPN=0` sends every input row through the hop at once.
+- **A top-k ranks the rows before a trailing hop it does not sort by.**
+  `MATCH ...(c:Comment)-[:HAS_CREATOR]->(p:Person) RETURN ... ORDER BY
+  c.creationDate DESC, c.id LIMIT 20` expanded every comment to its creator
+  and then kept 20 rows. When the sort keys read only bindings made before
+  a trailing single hop (no path, no shortest path, no re-bound variable,
+  nothing between the hop and the top-k) and cannot raise an error
+  (variables, literals, parameters and property reads), the input rows are
+  ranked first (a top-k of the input, itself served by the streamed and
+  late-binding routes) and expanded in that order until `SKIP + LIMIT` rows
+  exist: every row of an input row has that row's keys, and its rows come
+  together and in the hop's order, so nothing later can sort before them.
+  When the ranked rows expand into too few rows, the input is ranked once
+  more, as deep as their yield suggests; past that, the statement runs as
+  before. Answers and tie
+  order are unchanged (a randomized differential with ties, nulls, NaN,
+  mixed key types, SKIP, LIMIT 0, hops giving no, one or several rows,
+  OPTIONAL hops, unflushed updates and deletes). `EXPLAIN` adds `# route:
+  TopN below Expand → ranks the rows before the hop to <alias> first`. On a
+  generated social graph of 0.33 million nodes, the most recent replies to
+  a person's messages expand 20 replies instead of about 2,100 and take
+  about 4.5 ms instead of 8.4 ms with one connection.
+  `NAMIDB_TOPN_BELOW_EXPAND=0` expands every input row.
+- **Unique-key lookups on a cold or small cache read their postings by the
+  page.** A lookup through a unique or equality index reads the key's leaf,
+  then its posting (16 bytes for a unique key) from the index's value
+  region. Each posting was read and cached as a block of its own, so every
+  first lookup of a key paid one more dependent object-store GET, and the
+  leaf warm-up charged each posting about 270 bytes of its budget. 3.6.1 had
+  the same reads, but its larger range-page share let the warm-up prime
+  every posting; the 3.7 split of `NAMIDB_CACHE_MAX_BYTES` (node views,
+  adjacency and projected reads have their own shares) leaves the range
+  pages less (0.5 GiB of a 3 GiB maximum in the measured deployment, against
+  1.7 GiB on 3.6.1), and the postings no longer fit. Point reads that keep
+  meeting new keys were then slower than on 3.6.1: graph point and one-hop
+  reads at 64 connections against an S3-compatible store in a 3-CPU, 8 GiB
+  container ran 23 to 32% slower. Postings of up to 1 KiB that
+  a point probe reads now come from the aligned 4 KiB value page that holds
+  them, cached as one entry, which a few hundred neighbouring keys share;
+  the leaf warm-up primes those same pages, charged once per page, so a
+  unique index's postings cost it about 16 bytes per key instead of about
+  270. Answers are unchanged; records, longer postings and wide batches read
+  as before. In that deployment, after a restart, the reads now issue
+  0.84 to 1.0 object-store GETs per statement, against 1.9 to 2.1 before
+  and 1.1 to 1.25 on 3.6.1; the median of three alternated runs on a
+  shared host went from 448 to 812 statements/s at 64 connections and from
+  466 to 1,120 at 22 (3.6.1: 743 and 902).
+  `NAMIDB_INDEX_VALUE_PAGES=0` reads and warms every posting as its own
+  block again.
+- **Full-text search keeps decoded posting and dictionary blocks.** A
+  `search.bm25` statement (and the sparse leg of `search.hybrid`) read every
+  posting block of its terms through the range cache, checked its checksum,
+  decompressed it and parsed it posting by posting, and the dictionary
+  blocks that locate the terms the same way, on every statement. The common
+  words of a query have long lists that the scorer reads in full or nearly
+  so, which made decompression and parsing most of a warm search's CPU
+  time. Posting blocks (without positions) and dictionary blocks are now
+  kept decoded per immutable index segment, in a cache sized at an eighth of
+  the range-page tier and taken out of it; it counts in the shared cache
+  usage and the memory guard's reclaim releases it. A hit must carry the
+  raw checksum its block reference names. Rankings are unchanged (the same
+  top-10 and top-100 ids and bit-identical scores on 200 queries). On a
+  passage-retrieval corpus of 20,000 passages with a server on three cores,
+  searches went from about 240 to about 640 statements per second at one
+  connection and from about 640 to about 1,720 at 16.
+  `NAMIDB_TEXT_BLOCK_CACHE=0` decodes every block on every read again.
+- **Full-text scoring does less work per candidate.** The MaxScore scorer
+  of `search.bm25` recomputed each queued document's upper bound twice more
+  while completing it, looked each of its remaining terms up in an ordered
+  map and binary-searched that term's block for it, cloned and re-sorted
+  its term frequencies to score it, and checked each document's bound only
+  after reading its remaining terms. A queued document now keeps the bound
+  it was queued with (the same value: its remaining terms stay
+  non-essential), a document the risen threshold rules out is skipped
+  before any read, each remaining term's block is walked forward once for
+  the documents of a round, frequencies live in one list per queue, and the
+  score sums the same frequencies in the same term order, so rankings and
+  scores are bit-identical. With the decoded-block cache, on the corpus
+  above, searches use about 0.93 instead of 1.2 ms of CPU each at 16
+  connections and about 2,200 instead of 1,300 complete per second there.
+- **Vector search over a fresh delta re-scores from resident rows.** A
+  vector index's newest rows sit in unclustered delta segments until they
+  are folded into its clustered base (at 32Ki rows, or after a minute
+  without writes). A query bounds each delta row from a resident int8 code
+  and re-scores exactly only the rows that can reach the top-k, but it read
+  them from their 256-row pages, and the few hundred such rows of a typical
+  query fall on nearly every page: every query decompressed and decoded
+  about the whole delta. A delta whose decoded rows fit a new process-wide
+  budget (`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, default 128 MiB, outside
+  `NAMIDB_CACHE_MAX_BYTES` like the codes' 64 MiB, emptied with them under
+  memory pressure; rows in use are never evicted to admit others) now keeps
+  them next to its codes, built by the first query's exact scan, and its
+  candidates are re-scored from them with the same score and tie order,
+  reading no page. Hits and scores are unchanged. On 20,000 freshly loaded
+  768-dimension rows (3 CPUs), a `k = 10` search went from about 130 ms to
+  about 17 ms; `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES=0` re-scores from the
+  pages again.
+- **A clustered vector base prepares each probed page in fewer passes.** A
+  base codes its rows against their page's center, so a query rotates its
+  residual and builds a 1-bit lookup table on every page it probes: about
+  40% of a search's CPU at the 128-page probe floor. The table is now
+  filled from fixed operands instead of a data-dependent index, the first
+  two transform stages run together, and each rotation round's scale rides
+  on the next round's signed gather. Every value is the same floating-point
+  operation on the same operands, so the tables, the rotation and every
+  answer are bitwise unchanged (tests compare them bit for bit with the
+  previous code). On 20,000 768-dimension rows the server spends about
+  18% less CPU per `k = 10` search (5.0 to 4.1 ms).
+- **`NAMIDB_VECTOR_MIN_NPROBE` sets the clustered-base page floor.** Every
+  probe reads at least 128 leaf pages (64 without RaBitQ codes), which sits
+  above `ef / 4` for every `ef` up to 512: on a small or mid-sized base an
+  ordinary search is close to exhaustive, and `ef` cannot lower its cost
+  or its recall. The setting replaces the floor, so `ef` trades recall for
+  work below it. Unset (the default) nothing changes. On 20,000
+  768-dimension rows at `ef = 64`, a floor of 16 pages gives recall@10
+  0.948 for 1.9 ms of CPU per search, 32 pages 0.989 for 2.4 ms, against
+  0.9995 for 4.2 ms at the default floor.
+### Fixed
+
+Query correctness. A differential pass of about 400 queries against a
+reference openCypher engine (expressions with nulls, mixed numeric types,
+lists, maps and NaN; predicates on indexed and unindexed properties; pattern
+predicates, subqueries, comprehensions and aggregates) found the wrong
+answers below. All of them are also in 3.6.1. The remaining differences are
+the order of `collect()` without `ORDER BY` (unspecified) and the items listed
+under **Known differences**.
+
+- **Chained comparisons.** `1 <= 2 < 3` returned null and `a < b < c` in a
+  `WHERE` matched nothing (the interactive query IC4 of the LDBC benchmark
+  compared a date this way). A chain of comparisons now means the
+  conjunction of its neighbouring pairs, `a < b AND b < c`, for every mix of
+  `=`, `<>`, `<`, `<=`, `>`, `>=`, with the usual null logic, wherever an
+  expression may appear (`WHERE`, `RETURN`, `CASE`, comprehensions,
+  quantifiers). Each operand is evaluated once: a middle operand that can
+  differ between evaluations (`rand()`, the current time, a subquery or
+  pattern expression) is bound once and compared on both sides. A chain over
+  an indexed property is a range and takes the index route like the
+  written-out conjunction.
+- **Operator precedence.** `IN`, `IS [NOT] NULL`, `STARTS WITH`,
+  `ENDS WITH`, `CONTAINS` and `=~` bind tighter than the comparisons
+  (`1 = 1 IN [true]` is `1 = (1 IN [true])`, false); unary minus binds tighter
+  than `^` (`-2^2` is `4.0`) and `^` is left-associative (`2^3^2` is `64.0`);
+  unary `+` is accepted. `-9223372036854775808` is a valid integer literal.
+- **A pattern predicate whose two ends are bound outside it**
+  (`WHERE NOT (f)-[:KNOWS]-(person)`, as in IC10) failed with HTTP 500
+  `Expand back-reference target ... is not a Node`: the correlated subplan
+  carried only the first node. It now carries every outer variable the
+  pattern or the `EXISTS { … WHERE … }` block reads; a variable read only in
+  the block's `WHERE` used to be silently null there.
+- **Arithmetic.** `%` is the truncated remainder (`-7 % 3` is `-1`).
+  Integer overflow in `+`, `-`, `*`, unary minus, `/` and `abs()` is an
+  error instead of a wrapped value. An integer `%` or `/` by zero is an error;
+  `1 % 0` and `-9223372036854775808 % -1` used to abort the server process.
+  A float divided by integer zero is `±Infinity` or `NaN` like float zero.
+- **Equality and ordering.** Lists and maps compare element by element
+  with null logic (`[1, null] = [1, null]` is null, `[1, 2] = [2, null]` is
+  false); an integer and a float compare exactly (`9007199254740993 =
+  9007199254740992.0` is false); `NaN` compared with a number is false;
+  lists compare lexicographically with `<`, `min()` and `max()`. `ORDER BY`
+  over mixed types follows the openCypher global order (maps, nodes,
+  relationships, lists, paths, temporals, strings, booleans, numbers, null),
+  with `NaN` above every other number.
+- **Smaller value fixes.** `null IN []` is false; `single()` with a null
+  element is null when it cannot decide; `range()` with a null bound and a
+  list slice with a null bound are null; `round(x)` of a negative half
+  rounds up (`round(-2.5)` is `-2.0`); `toInteger('4.7')` is `4`;
+  `toString()` of a float always shows a fraction or an exponent (`1.0`,
+  `1.0E20`, `NaN`, `Infinity`), as does a float concatenated to a string.
+- **NaN and Infinity in HTTP results.** A float `NaN`, `Infinity` or
+  `-Infinity` (`0.0/0`, `1.0/0`, `log(0)`, `sqrt(-1)`, `1e308 * 10`) came
+  back as `null` in HTTP JSON responses, indistinguishable from a missing
+  value. JSON numbers cannot hold them, so they are now the strings `"NaN"`,
+  `"Infinity"` and `"-Infinity"` (the spelling the reference engine's HTTP
+  API uses), wherever a float appears: columns, lists, maps, properties and
+  vectors, on `/v0/cypher`, its streaming form and the MCP tools. Bolt
+  returns the float, as before. A client that reads such a column as a
+  float maps the three strings back; `NAMIDB_JSON_NONFINITE_NULL=1`
+  restores the null.
+- **Ordering comparison of maps.** `{a:1} < {a:2}` was null. Maps now
+  compare as in the reference engine: the map with fewer keys first, then
+  the sorted key lists, then the values in key order, the first pair that is
+  not equal deciding (null when that pair is null or of incomparable types).
+  `ORDER BY`, `min()` and `max()` order maps the same way; they compared key
+  and value pair by pair, so `{a:1, b:1}` sorted before `{a:2}`. A `NaN`
+  against a number inside a list or a map makes the comparison null
+  (`[0.0/0] < [1]` was false); at the top level `0.0/0 < 1` stays false.
+  `NAMIDB_MAP_ORDER_LEGACY=1` restores the 3.6 rules.
+- **`normalize()` and `valueType()`.** `normalize(s)` and
+  `normalize(s, NFD | NFKC | NFKD)` return the Unicode normal form (NFC by
+  default; a non-string is an error). `valueType(x)` returns the type name
+  the reference engine returns (`INTEGER NOT NULL`, `NULL`,
+  `LIST<STRING | INTEGER> NOT NULL`, `LIST<NOTHING> NOT NULL`, ...), with the
+  members of a list's element type ordered and merged the same way.
+- **A write that unwinds a long list stops at its timeout.** The write path
+  expanded every element of an `UNWIND` into a row before it checked the
+  statement's deadline. On a host fast enough to build the list itself
+  within the limit (`UNWIND range(1, 50000000) AS i CREATE (:Doc {i: i})`
+  with a 1.5 s write timeout, over Bolt or HTTP) the statement ran on for 19
+  to 92 s and grew to 27 GB before it answered the timeout. The expansion
+  now checks the deadline as it goes and answers within the limit. A server
+  test that failed on a 96-core build host found this.
+- **New functions.** `startNode`, `endNode`, `lower`, `upper`,
+  `char_length`, `character_length`, `isEmpty`, `btrim`, `toStringList`,
+  `toIntegerList`, `toFloatList`, `toBooleanList`. `startNode(r)` and
+  `endNode(r)` read the node from the graph (a relationship value holds its
+  endpoints' ids); in a `MATCH ... WHERE` whose relationship is bound before
+  the `MATCH` (IC14), the node is read once per input row.
+- **Pattern forms that were refused.** `exists((a)-->(b))`, `EXISTS { … }`,
+  pattern predicates and pattern comprehensions are accepted in any
+  expression position: in `RETURN` and `WITH` items (`not((a)-[:KNOWS]-(b))
+  AS isNew`, as in IC7), inside `CASE`, list comprehensions and quantifiers
+  (`[p IN posts WHERE (p)-[:HAS_TAG]->()<-[:HAS_INTEREST]-(person)]`, as in
+  IC10), and nested in one another (IC14). An aggregate inside a list or
+  comprehension (`[x IN collect(n.v) WHERE x > 0]`, `{c: count(*)}`) is
+  extracted like any other aggregate.
+- **Pattern forms that start at a new node.** A pattern predicate,
+  `exists()`, `EXISTS { MATCH … }` or pattern comprehension whose first node
+  is new and which names a variable bound outside it further on
+  (`exists((:A)-->(b))`, `[(m)-->(b) | m.id]`), or whose `WHERE` or
+  projection reads one (`[(c)-->(x) WHERE x.k = b.k | x.id]`,
+  `EXISTS { MATCH (m)-->() WHERE m.id = b.id }`), failed with an internal
+  error (`Expand back-reference target ... is not a Node`, `binding ... not
+  bound`). Such a subplan now starts from the outer row, crossed with the
+  scan of its first node.
+- **Comprehension items whose body reads the graph.** A pattern
+  comprehension that is a whole `RETURN` or `WITH` item and whose `WHERE`
+  or projection itself holds a pattern predicate, `EXISTS`, `COUNT { }`, a
+  nested comprehension or `startNode()` / `endNode()` was refused (`not
+  supported in this position`). It is now planned as the same comprehension
+  nested in an expression already was.
+- **shortestPath without an upper bound.** `shortestPath((a)-[*]-(b))`,
+  `-[*1..]-` and `allShortestPaths((a)-[*0..]-(b))` (IC13, IC14) used to be
+  refused. A lower bound of 0 or 1 now searches breadth-first until the
+  target is reached or the reachable graph is exhausted, each node expanded
+  once, under the query's deadline and memory limit (the bidirectional
+  search now checks both); a lower bound of 2 or more keeps the 64-hop cap
+  of open variable-length patterns. The endpoints may be declared inline
+  (`shortestPath((a:Person {id: 1})-[*]-(b:Person {id: 2}))`) or be new
+  variables: they are matched first, and the answer is one shortest path per
+  pair of endpoints (an endpoint that was not bound before used to be
+  refused).
+- **shortestPath to several targets, and allShortestPaths.** With the path
+  bound (`p = shortestPath(...)`), the breadth-first search from one start
+  node to two or more targets, and every `allShortestPaths`, read the node
+  record of every node it reached, one storage read at a time, to build
+  trails it mostly discarded: IC1 (one person to the 20 persons of a first
+  name, at most 3 hops) timed out at 30 s on a graph of 330,000 nodes, and
+  IC14 with it. The search now keeps node ids and reads the nodes of the
+  paths it returns only.
+- **shortestPath to several targets over a deleted node.** The search from
+  one start node to two or more targets could step through a node deleted
+  without its relationships (left by older data or the embedded
+  `tombstone_node` API), and return a path through it with a null node.
+  Like the single-pair search, it now checks the nodes of the paths it
+  returns and searches again without the deleted ones.
+- **A pattern that starts at a new unlabelled node and reaches a bound
+  one** (the `OPTIONAL MATCH
+  (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum)` of IC5, with
+  `forum` bound) scanned every node of the graph for each outer row, and was
+  refused with `query_memory_limit` on small graphs. The pattern now starts
+  at the first bound node and walks back to the head with each hop
+  inverted. The matches are the same; rows without `ORDER BY` can come in
+  another order. A labelled head (left to the statistics-based choice of
+  3.6, which covers one hop), a head with inline properties or a `WHERE`
+  pin on its id, a named path, a shortest path and a variable-length hop on
+  the inverted side keep the written order.
+- **An `OR` of equalities anchors.** `WHERE (a.id = x AND b.id = y) OR
+  (a.id = y AND b.id = x)` keeps only rows whose `a.id` is `x` or `y`, but no
+  conjunct said so: the pattern was enumerated in full and filtered at the
+  end (each weight comprehension of IC14 read every comment reply in the
+  graph and did not finish in 30 s). For a property of a variable the
+  `MATCH` introduces that every disjunct of a top-level `OR` pins with an
+  equality, the `MATCH` now adds the implied `a.id IN [x, y]`, which an index
+  lookup anchors on; on that comprehension it took 0.46 s. The `OR` stays and
+  the rows are the same. The values must be literals, parameters, variables,
+  property reads, `id()`, `elementId()`, `startNode()` or `endNode()`.
+
+- **shortestPath and allShortestPaths with a lower bound of 2 or more.**
+  The search for `-[*2..6]-` keeps a few walks per node and length (it needs
+  walks longer than the shortest), and kept one: a relationship already on
+  that walk could block it where another walk was free, and the search
+  returned a longer path than the shortest, or none (85 of 7,328 searches on
+  small generated graphs, adjacent endpoints among them). The search now
+  proves that no dropped walk could have gone further than a kept one, and
+  otherwise repeats itself keeping 8, then 64 walks per node and length,
+  then every walk, under the query's deadline and memory limit. On graphs
+  with cycles, parallel relationships, self-loops and adjacent or equal
+  endpoints, every answer equals an exhaustive search's. `allShortestPaths`
+  with such a bound finds each target's shortest length that way first and
+  then enumerates the paths of that length only, so a target it cannot reach
+  no longer runs into the query timeout when the pattern has no upper bound;
+  a search also ends once a level reaches no new node and no target was
+  reached. `NAMIDB_SHORTEST_EXACT_LOWER_BOUND=0` restores the 3.6 search.
+- **A stored NaN matched comparisons folded into a scan.** `WHERE p.x =
+  1.0`, `<= 1.0` and `>= 1.0` returned nodes whose `x` is NaN when the
+  comparison ran inside the scan, and not when it ran as a filter (as in a
+  chain walked from a bound node), so the answer depended on the plan.
+  openCypher compares NaN with nothing; both plans now give that answer.
+  Cypher stores a NaN result as null, so only values written through the
+  storage API or Python were affected.
+- **MERGE rows counted against the query's memory budget.** A `MERGE` that
+  matches several existing patterns per input row multiplied its rows
+  without counting them: `UNWIND range(1, 6000) AS i MERGE (n:N) RETURN
+  count(*)` over 2,000 `N` nodes grew to 3.6 GB under a 256 MiB budget and
+  stopped only at the write timeout. Its rows, and a writing `CALL`
+  subquery's, are now counted as they accumulate, as `UNWIND`'s are. Every
+  other write-path row generator (`UNWIND`, `FOREACH`, the write cross
+  product, `SET`, `REMOVE` and `DELETE` over a large match) was checked to
+  stop at the deadline and under the budget, and each has a test.
+- **Read replicas refused current reads as `replica_stale` under a read
+  flood.** A replica read planned against the snapshot published when it
+  arrived and then waited for a read slot. While the primary kept
+  committing, that snapshot aged during the wait, and once the wait passed
+  `NAMIDB_REPLICA_MAX_STALENESS` (5 s) the answer-time check refused the
+  read, although the replica had confirmed the head within the bound the
+  whole time. The answers were truly that old, so the cause was the read
+  queue, not the head check: during the flood `/v0/health` showed the head
+  confirmed within 1.3 to 3.4 s, under the bound. In a mixed load (reads at
+  4,096 connections to a 3-CPU replica, 100 writes per second to the
+  primary), every read in four runs was refused, nearly all as
+  `replica_stale` (4,962 to 6,007 a run) and none served.
+  - A replica read now moves to the snapshot published when it gets its
+    read slot, planned again against it, and is judged by that snapshot's
+    age. This covers HTTP and Bolt auto-commit reads; an explicit
+    transaction keeps the snapshot of its `BEGIN`. In the same load the
+    reads were then served, 130 to 780 statements per second on a shared
+    machine, with no `replica_stale`. The only refusals left were
+    `overloaded` (0 to 421 a run). At 1,024 connections throughput was
+    unchanged.
+    `NAMIDB_REPLICA_PIN_AFTER_ADMISSION=0` restores the 3.6 behaviour. The
+    new metric is `namidb_replica_reads_repinned_total`.
+  - A replica read that the read admission turned away (no slot or no
+    memory headroom within its window) still answers `replica_stale` when
+    the head is past the bound, so a gateway falls back to the primary
+    instead of retrying a replica that cannot vouch for its data; while the
+    head is within the bound it answers `overloaded` or `memory_pressure`,
+    as in 3.6.
+  - A replica's follower (head checks, the reads that apply a new version,
+    leases) takes one of `NAMIDB_STORE_FOLLOWER_READS` (4) follower-only
+    object-store read permits when statement reads hold every shared one.
+    Before, it queued behind them. In three alternated pairs at 4,096
+    connections, with 8 read permits and small caches, the head's largest
+    age fell from 1.9 to 7.2 s to 0.7 to 2.6 s, and its median from 0.9 to
+    1.4 s to 0.2 to 0.4 s. In the run where it reached 7.2 s, the replica
+    had refused 894 reads as `replica_stale`; with the lane, none. The new
+    metric is `namidb_store_follower_lane_reads_total`.
+
+  The staleness guarantee is unchanged: an answer whose snapshot is older
+  than the bound is still refused, and so is a read that cannot confirm the
+  head within its refresh budget.
+
+- **`/v0/version` named a build constant as if it were the namespace's
+  storage format.** Its `storage_format` field was always 2 (the format this
+  build stamps a namespace that uses no feature format), so a namespace
+  already stamped 4 by its first node SST with key columns still read as 2.
+  The response now carries the namespace's own stamp as
+  `namespace_storage_format` (`version`, `min_reader_version`,
+  `min_writer_version` and `written_by` from its latest published manifest;
+  omitted on the multi-tenant server). It also carries
+  `build_newest_storage_format` (4, the newest format this build reads and
+  writes), `build_writes_storage_format` (the format a node SST written now
+  raises a namespace to: 4 with `NAMIDB_NODE_KEY_COLUMNS` on, 2 with it off)
+  and `build_base_storage_format` (2). `storage_format` and
+  `newest_storage_format` keep their values for older clients and are
+  deprecated. `/v0/health` carries the namespace's stamp as
+  `namespace_storage_format` too, on single-tenant and multi-tenant servers
+  and on replicas (the stamp of the version the replica serves).
+- **Equality lookups during writes kept about 1.6 KB per buffered node.**
+  A statement that finds nodes by an indexed or unique property while rows
+  are buffered (`MATCH (n:L {key: $k})`, `MERGE`, a `CREATE` checked against
+  a unique constraint) builds a map from each value to the buffered nodes
+  that hold it. A value held by one node, which is every value of a unique
+  key, still got a 64-slot persistent set, about 1.6 KB, so the map over
+  300,000 buffered nodes took about 500 MB. One node is now stored inline
+  (16 bytes). `NAMIDB_CLAIMANT_INLINE=0` restores the set.
+- **Concurrent writers each built their own copy of that map.**
+  Statements that started on the same committed rows built it at the same
+  moment, one copy each, so 16 connections writing batches held 16 copies.
+  The map of a committed state is now built once; the other statements wait
+  for it (each within its own deadline and cancel) and share it. `NAMIDB_CLAIMANT_BUILD_SINGLE_FLIGHT=0` restores one
+  build per statement.
+- **Under steady batched writes the map was rebuilt from every buffered
+  row after each commit.** A commit that lands while the map is being built
+  starts the next state without it, and with 16 connections writing
+  batches that was every state: each one decoded every buffered row again,
+  so throughput fell and memory rose as the buffer grew. A build now starts
+  from the last map of the same label and property and applies only the
+  rows that differ (the two states share every subtree no commit touched).
+  The last map is kept per label and property and dropped at the next flush,
+  and at a memory-pressure pass unless that pass keeps the maps (see below).
+  `NAMIDB_CLAIMANT_CATCH_UP=0` restores the full build.
+- **A herd of concurrent-write forks after the population-scan memo
+  expired.** When a fork needs an index population scan over a label, the
+  statements over that label go to the writer for a while (the memo,
+  `NAMIDB_CONCURRENT_WRITES_SCAN_MEMO_SKIPS`, 64 statements), then a fork is
+  tried again. Every statement queued at that moment forked at once: with
+  64 Bolt sessions looping a one-row `CREATE` on a label with a unique key,
+  right after 500-row `UNWIND` batches had filled the memtable, 64 forks
+  started at the same moment, each doing lookup work that grows with the
+  buffered rows, and the primary went from about 3 to 8 GB resident in two to fifteen seconds
+  and was killed by its container limit (the same happened over HTTP, and
+  to 16 batched writers; it is not specific to Bolt). Now an expired entry
+  lets one probe fork through while the other statements keep going to the
+  writer; the probe's answer settles the label (it forks again when the
+  probe ran, and waits again when the probe still needed the scan), and
+  without an answer one more probe may go after
+  `NAMIDB_CONCURRENT_WRITES_SCAN_PROBE_MS` (default 1000). `0` restores the
+  3.6 behaviour. `namidb_concurrent_write_scan_memo_probes_total` counts the
+  probes.
+- **Concurrent-write forks started at any memory level.** The check before
+  a fork looked only at the query memory pool (64 MB reserved while the
+  process was at 8 GB in the case above). A statement now runs on the
+  writer, queued behind it, instead of forking while the process is at or
+  above the reclaim threshold (90% of `NAMIDB_MEMORY_MAX_BYTES`); it is
+  admitted and answered as before, and forks resume when memory comes back
+  down. Counted in
+  `namidb_concurrent_write_fallbacks_total{reason="memory"}`.
+  `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE=0` restores the 3.6 check.
+  An earlier 3.7.0 candidate also assumed that every fork in flight and the
+  new one would each take the live memtable's bytes in lookups. With the
+  lookup maps shared and charged (below) that guard held back 35 to 85% of
+  64 one-row Bolt writers in the reproduction and avoided no kill, so it is
+  now off by default (`NAMIDB_CONCURRENT_WRITES_FORK_MEMTABLE_SHARE=1`
+  turns it on) and the fork ledger below takes its place.
+- **Write-lookup map builds grew where no memory budget saw them.** The map
+  from a property value to the buffered nodes that hold it (built for
+  equality and unique-key lookups while rows are buffered) grows with the
+  buffered rows, and its build was charged to nothing: the per-statement
+  limit, the shared query pool and the process ceiling could not stop a
+  build already under way, whichever statement (a concurrent-write fork or
+  the writer) ran it. A build now charges each entry it adds to the
+  statement's memory budget as it goes and runs the statement's cooperative
+  checks every 1,024 rows, so the budget, the pool or the ceiling stops it
+  mid-way: a fork then hands the statement to the writer, and a statement on
+  the writer is refused with the retryable memory-pressure error instead of
+  the process growing past its limit. The charge is released when the
+  finished map goes to the shared cache. `namidb_claimant_build_stops_total`
+  and `namidb_claimant_build_charged_bytes_total` count them.
+  `NAMIDB_CLAIMANT_BUILD_CHARGE=0` builds unmetered (3.6).
+- **Fork admission did not know what the forks already running would
+  still take.** Every fork in flight now holds a reservation in a
+  process-wide ledger from its start until it ends: the working set recent
+  forks reached (their statement budgets' peak, which includes the staged
+  rows, the read set, decoded rows and lookup-map builds they charge; at
+  least 1 MiB). A fork starts only if resident memory plus every
+  reservation in flight plus its own stays below the reclaim threshold;
+  otherwise the statement runs on the writer. The estimate follows a larger
+  peak at once and decays over about 16 smaller ones.
+  `namidb_concurrent_write_fork_reserved_bytes` and
+  `namidb_concurrent_write_fork_expected_bytes` show it, and
+  `NAMIDB_CONCURRENT_WRITES_FORK_LEDGER=0` leaves the forks in flight out of
+  the check.
+- **Rows a flush released stayed resident under older forks, uncounted.**
+  A fork reads the memtable as it was when the fork started. When a flush
+  installs (or a flush under the writer lock ends), its rows leave the live
+  memtable and `namidb_memtable_bytes`, but stay in memory until every fork
+  that started before has finished. `namidb_flush_rows_in_flight_bytes` now
+  counts them until then, together with the rows a flush under the writer
+  lock holds while it runs (an off-lock flush is not counted between its
+  cut and its install: its rows are still in the live memtable then). The
+  memtable share above, when turned on, adds them to the live memtable;
+  `NAMIDB_CONCURRENT_WRITES_FORK_FLUSH_ROWS=0` leaves them out.
+- **A unique check on a large label loaded the whole label.** A `CREATE`,
+  `MERGE` or `SET` of a unique key that the writer's unique index could not
+  answer yet was seeded from the equality index on disk only while the writer
+  had at most 512 staged rows and the batch had taken fewer than 64 such
+  seeds; past either limit it read every node of the label into memory and
+  kept one entry per node. With 16 connections writing batches into a label of
+  four million nodes the staged rows were always past the limit, so the checks
+  loaded the label again after each memory-pressure pass, and the process ran
+  out of memory (concurrent writes refused that scan and waited for the
+  writer). The unique map now records the key of every staged node of its
+  label (one pass over the staged rows when it is created, then each staged
+  write), so a seed checks only the stored candidates of the requested keys
+  against their staged versions, one point read each, at any number of staged
+  rows; and on a label that may hold more than `NAMIDB_UNIQUE_SCAN_MAX_ROWS`
+  nodes (default 65,536, from the manifest) a check keeps seeding past the
+  64-seed limit instead of loading the label. A label scan remains only for
+  keys the disk index cannot answer (an SST written before numeric keys were
+  indexed, a composite key without an index); it now reads only the key
+  properties and keeps only their values, charged to the statement's memory
+  budget while it runs, so a label too large for that budget stops the
+  statement with a memory error instead of the process. A memory-pressure pass
+  that clears the unique index while a check is seeding is now deferred until
+  that check ends (a few point reads) instead of sending it to the label scan
+  (the pass itself does not wait), and keeps
+  the maps a label scan loaded, up to `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES`
+  (an eighth of the cache limit by default), so the next check does not scan
+  the label again. Uniqueness is as strict as before.
+  `NAMIDB_UNIQUE_STAGED_TRACKING=0`, `NAMIDB_UNIQUE_SCAN_MAX_ROWS=0`,
+  `NAMIDB_UNIQUE_SCAN_PROJECTION=0` and
+  `NAMIDB_UNIQUE_KEEP_COMPLETE_MAX_BYTES=0` restore each part of the 3.6
+  behaviour. New counters on `/v0/metrics`:
+  `namidb_unique_population_scans_total`, `namidb_unique_tracking_maps_total`,
+  `namidb_unique_large_label_seeds_total`,
+  `namidb_unique_deferred_resets_total` and
+  `namidb_unique_complete_maps_kept_total`.
+- **Concurrent writes taken before the last commits rebuilt the write-lookup
+  map in full.** A concurrent-write statement reads the buffered rows as they
+  were when it started. When the map of buffered values its unique and
+  equality checks use had already been built for a newer state, it could not
+  start from that map and built its own from every buffered row, so statements
+  starting together after a burst of commits could each decode every buffered
+  row and hold their own copy of the map. It now starts from the newer map and
+  applies the rows that differ between the two states backwards, which is
+  exact in either direction. `NAMIDB_CLAIMANT_CATCH_UP_FROM_NEWER=0` builds
+  such a map from every buffered row, as before.
+- **A memory-pressure pass made every writing statement rebuild the
+  write-lookup map.** The pass dropped the maps of buffered values that unique
+  and equality checks read, although it changes no row, so every statement
+  running at the time rebuilt one from every buffered row at once, an
+  allocation burst at the moment memory was shortest. The pass now keeps them,
+  and the last maps a build catches up from, while they total at most
+  `NAMIDB_CLAIMANT_KEEP_UNDER_PRESSURE_MAX_BYTES` (an eighth of the cache limit
+  by default); `0` drops them, as before. New
+  counter `namidb_claimant_maps_kept_under_pressure_total` on `/v0/metrics`.
+- **SIGTERM could leave the server running until SIGKILL.** A read still
+  running when shutdown began could ask the object-range cache for a miss
+  after the runtime had closed; the new fetch task was dropped while the
+  cache held that shard's lock, and its drop waited on the same lock, so the
+  process never exited (about one stop in ten when a client disconnected
+  mid-query just before the signal). After the HTTP and Bolt drains the
+  server now waits at most five seconds for the remaining tasks, logs a
+  warning if it had to stop waiting, and exits; what was still running is
+  abandoned as a crash would leave it. Also in 3.6.1.
+- **SIGTERM waited for every open HTTP request.** Without TLS the HTTP
+  drain had no bound, so a request still running at the signal (an admin
+  compaction, backup or sweep, or a long read) kept the server up until it
+  finished: more than 150 s in a test with an admin compaction in flight,
+  where a supervisor's grace then ended it with SIGKILL. The drain now gives
+  up after 10 s, as the TLS listener always has, logs a warning, and the
+  server exits; an abandoned compaction or backup is left as a crash would
+  leave it. Also in 3.6.1.
+- **Batched concurrent writes in a small container.** After a burst of
+  relationship writes (500-row statements matching both endpoints by key,
+  16 connections) resident memory stayed about 1.3 GB above the caches in a
+  2 GiB container, with an empty memtable and no statement running: the
+  allocator kept what the statements had freed in the heaps of the many
+  blocking threads they had run on, and the governor's reclaim collected only
+  on its own thread. Resident memory sat past the reclaim threshold, so the
+  node batches that followed went to the writer one at a time (14-22
+  statements/s instead of about 60), statements were refused, and a third of
+  the runs were killed by the kernel. Three changes:
+  - From 80% of `NAMIDB_MEMORY_MAX_BYTES` until resident memory is back under
+    75%, the allocator returns freed memory at once, and a statement that
+    ends on a blocking thread (a concurrent-write fork, an isolated read)
+    hands that thread's free pages back. New gauges
+    `namidb_allocator_prompt_return` and
+    `namidb_allocator_thread_returns_total`;
+    `NAMIDB_ALLOCATOR_PRESSURE_RETURN=0` restores the 3.6 behaviour.
+  - A write that finds no memory room for a fork releases the writer and
+    waits for room once, at most `NAMIDB_CONCURRENT_WRITES_ROOM_WAIT`
+    milliseconds (default 500, never past its deadline; a cancel answers at
+    once), then forks or runs on the writer as before. Forks still start
+    only when they fit. New counters
+    `namidb_concurrent_write_room_waits_total` and
+    `namidb_concurrent_write_room_waits_admitted_total`; `0` turns the wait
+    off.
+  - An unset `NAMIDB_CACHE_MAX_BYTES` is now 1 GiB or a quarter of the
+    resolved `NAMIDB_MEMORY_MAX_BYTES`, whichever is smaller, so the caches
+    and the statements' working memory (whose pool may reserve 75% of the
+    ceiling) fit under the ceiling together. An explicit value is kept;
+    `NAMIDB_CACHE_MAX_BYTES_FROM_CEILING=0` restores the fixed 1 GiB.
+
+  Measured with the cache at 3/8 of the container and the ceiling at 90%:
+  in a 2 GiB container no run was killed (0 of 6 without a
+  unique key on the batched label, 0 of 6 with one; before: 2 of 6 and 0 of
+  6), and the node batches after the relationship burst ran at a median 44
+  statements/s without the key and 36 with it (before: 16 and 8, with
+  refused and failed statements). At 3, 4 and 8 GiB no run was killed
+  before or after, and the node batches after the burst were as fast or
+  faster (medians 54/38 at 3 GiB, 81/65 at 4 GiB, 107/63 at 8 GiB). With
+  no burst before them they run at about 120 statements/s at 2 and 3 GiB,
+  before and after. A second, independent run of the same probe (eight
+  probes at once on one host) killed no run of this build at 2, 3, 4 or
+  8 GiB, with or without the unique key, including with the derived default
+  cache maximum at 2 GiB; at 2 GiB, 40 relationship statements followed by
+  600 node statements finished in 16 to 27 seconds. After a relationship
+  burst the node batches that follow are slower than without one, at every
+  container size, because the burst's flush and compaction work runs beside
+  them. **2 GiB is the memory floor for this write load as measured**;
+  smaller containers were not measured and are not supported for it.
+
+- **A cold open no longer lists the retained WAL.** A writer claim picks its
+  next WAL segment above every segment in the bucket. When the claimed
+  manifest referenced none (a flushed namespace, the usual state of one that
+  was idle) and neither did its six previous versions (each wake of an idle
+  namespace adds a claim version, and maintenance commits add more), the
+  claim listed the whole `wal/` family, which the restore point window keeps
+  for days: one LIST page per thousand segments, over ten seconds on a
+  namespace with a few hundred thousand of them, although nothing needed
+  replay, and writes (and reads that wait for the claim) waited behind it.
+  Segment keys are fixed-width hex, so key order is seq order: the claim
+  now finds the highest segment with a few rounds of concurrent one-page
+  LISTs that start after a seq (`start-after` on S3 and GCS), narrowing
+  until one reaches the end of the listing. The cost grows with
+  the logarithm of the seq instead of with the number of segments, and the
+  answer is the one a full listing gives, so the next seq, recovery (which
+  replays exactly the segments the manifest references, as before), orphan
+  segments, retried creates and a fenced writer's collisions behave as
+  before. A store that ignores the offset is detected and listed in full;
+  Azure, local file and HTTP stores and S3 Express directory buckets, whose
+  offset listing reads from the start, keep the full listing. A commit whose
+  segment create collides with an orphan lists only above the collided seq.
+  The open log gains
+  `wal_list_route` (`floor`, `seek`, `seek_fallback`, `history`, `full`)
+  and `wal_list_probes`. `NAMIDB_WAL_TAIL_SEEK=off` restores the 3.6 claim
+  (older manifest versions, then the whole family).
+- **A lagging advisory costs one round trip, not one per version.** The
+  first load of an open reads the pointer after the advisory `current.json`
+  instead of only probing it, and probes the one after it alongside; an
+  advisory one version behind (a claim or flush whose advisory PUT was still
+  owed when the process stopped) resolves in three round trips instead of
+  five, and a longer lag probes sixteen pointers per round trip instead of
+  one. An evicted namespace sends the advisory PUT it still owes.
+  `NAMIDB_POINTER_RESOLVE_LOOKAHEAD=0` restores the 3.6 walk.
+
+  Measured on a local S3-compatible store behind 25 ms of added latency per
+  request, opening (deferred claim) a flushed namespace whose last eight
+  versions are idle claims, with its advisory one version behind, three
+  opens per size, before (both settings off, the 3.7.0 open path) and
+  after, medians:
+
+  | Retained segments | Open before | Open after | WAL listing before | WAL listing after | LIST requests before / after |
+  |---|---|---|---|---|---|
+  | 20,000 | 2.49 s | 0.53 s | 2.15 s | 0.28 s | 21 / 31 |
+  | 100,000 | 10.05 s | 1.40 s | 9.72 s | 1.09 s | 101 / 63 |
+  | 300,000 | 29.54 s | 0.78 s | 29.13 s | 0.54 s | 301 / 63 |
+
+  Reads were served after 0.20 to 0.27 s before and 0.14 to 0.22 s after
+  (the pointer resolve went from 135 to 171 ms to 72 to 135 ms); the claim
+  is the same two PUTs. Every open replayed nothing and picked the seq a
+  full listing picks.
+
+### Known differences
+
+- `toString()` of a list is not supported.
+- `toStringList([null])` is `[null]`.
+- An integer and a float compare exactly: `9007199254740993 =
+  9007199254740992.0` is false. The reference engine answers true when both
+  sides are literals (it folds them to floats first) and false through
+  variables.
+- `DISTINCT`, grouping keys and `count(DISTINCT …)` keep an integer apart
+  from the equal float (`1` and `1.0`, also inside lists and maps), although
+  `1 = 1.0` is true; the reference engine treats them as one value. `-0.0`
+  and `0.0` are one value in both.
+- `UNWIND` of a value that is neither a list nor null is an error; the
+  reference engine unwinds it as a list of one. `x IN v` with a `v` that is
+  not a list is null; the reference engine refuses such a parameter.
+- Integer overflow is an error (`abs(-9223372036854775808)`,
+  `-9223372036854775808 / -1`, the negation of the smallest integer, `+`,
+  `-`, `*`); the reference engine returns the wrapped value.
+- `valueType()` of a `localdatetime()` value is `ZONED DATETIME NOT NULL`
+  (it is held as a UTC datetime), of a stored vector
+  `LIST<FLOAT NOT NULL> NOT NULL` and of a byte array
+  `LIST<INTEGER NOT NULL> NOT NULL`.
+- The reference engine refuses a lower bound other than 0 or 1 in
+  `shortestPath` and `allShortestPaths`; NamiDB answers with the shortest
+  paths whose length is at least the bound (see **Fixed**).
+- A `WHERE` on the path of a `shortestPath` (`WHERE all(r IN
+  relationships(p) WHERE r.w > 2)`) filters the shortest path the search
+  found: when that path fails the predicate there is no row. The reference
+  engine instead searches for the shortest path that satisfies it.
+- An unquoted identifier with non-ASCII letters (`n.ζeta`) does not parse;
+  quote it with backticks. The reference engine accepts it. (Also in 3.6.)
+
 ## [3.6.1] - 2026-12-04
 
 3.6.1 is a patch release. Writes hold the writer lock for less time, a write
@@ -7223,7 +9521,8 @@ Change License: Apache License 2.0).
 - LDBC-shaped synthetic benchmark harness with a paired Kùzu runner
   under [`bench/`](./bench/).
 
-[Unreleased]: https://github.com/namidb/namidb/compare/v3.6.1...HEAD
+[Unreleased]: https://github.com/namidb/namidb/compare/v3.7.0...HEAD
+[3.7.0]: https://github.com/namidb/namidb/compare/v3.6.1...v3.7.0
 [3.6.1]: https://github.com/namidb/namidb/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/namidb/namidb/compare/v3.5.5...v3.6.0
 [3.5.5]: https://github.com/namidb/namidb/compare/v3.5.4...v3.5.5

@@ -18,6 +18,7 @@ pub mod background;
 pub mod backup;
 pub mod cache;
 pub mod cache_budget;
+pub mod cache_tiers; // 3.7 per-tier cache metrics
 pub mod cancel;
 pub mod clock_probe;
 pub mod cold_path; // 3.6 fcold
@@ -26,18 +27,23 @@ pub mod compact;
 pub mod concurrent;
 pub mod deferred_counters; // 3.6 c-write
 pub mod deferred_drop;
+pub mod edge_property_pages; // 3.7
 pub mod error;
 pub mod fence;
 pub mod flush;
-// 3.6 p2
+pub mod flush_pool; // 3.7 S2
+                    // 3.6 p2
 pub mod follower;
 pub mod format;
 pub mod fresh_objects; // 3.6 r4-uniq
 pub mod ingest;
 pub mod janitor;
+pub mod label_members; // 3.7 q3-labels
+pub mod label_set; // 3.7 q5-shared
 pub mod load;
 pub mod local;
 pub mod manifest;
+pub mod manifest_slim; // 3.7 S7
 pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write
@@ -67,6 +73,8 @@ pub(crate) mod spooled_object;
 pub mod sst;
 pub mod store_keepalive; // 3.6 fcold
 pub mod store_limit;
+#[cfg(test)]
+pub(crate) mod test_process;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text;
@@ -107,8 +115,9 @@ pub mod search_build;
 pub mod search_build_split;
 
 pub use adjacency::{
-    adjacency_budget_bytes, adjacency_enabled, build_adjacency, shared_adjacency_cache,
-    AdjacencyCache, AdjacencyKey, EdgeAdjacency, EdgeSlice, DEFAULT_ADJACENCY_BUDGET_MIB,
+    adjacency_budget_bytes, adjacency_enabled, adjacency_mode, build_adjacency,
+    shared_adjacency_cache, AdjacencyCache, AdjacencyKey, AdjacencyMode, AdjacencySource,
+    EdgeAdjacency, EdgeSlice, DEFAULT_ADJACENCY_BUDGET_MIB,
 };
 pub use backup::{
     copy_namespace_snapshot, copy_namespace_snapshot_resumable, delete_namespace_objects,
@@ -119,10 +128,12 @@ pub use cache::{
     DEFAULT_SST_CACHE_BUDGET_MIB,
 };
 pub use cache_budget::{
-    cache_max_bytes, search_index_cache_max_bytes, shared_cache_capacities,
-    shared_cache_capacity_bytes, shared_cache_usage_bytes, validate_cache_configuration,
-    CacheCapacities, DEFAULT_CACHE_MAX_BYTES,
+    cache_max_bytes, default_cache_max_bytes, search_index_cache_max_bytes,
+    set_memory_ceiling_bytes, shared_cache_capacities, shared_cache_capacity_bytes,
+    shared_cache_usage_bytes, validate_cache_configuration, CacheCapacities,
+    DEFAULT_CACHE_MAX_BYTES,
 };
+pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};
 #[cfg(feature = "text-index")]
 pub use compact::PreparedTextReanalysis;
 pub use compact::{
@@ -154,6 +165,14 @@ pub use ingest::{
     staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
     unique_point_seed_any_type_enabled, unique_point_seed_any_type_stats,
 };
+// 3.7 o-uniq: unique checks on large labels without label scans.
+pub use ingest::{
+    unique_population_scans, unique_scan_max_rows, unique_scan_projection_enabled,
+    unique_staged_tracking_enabled, unique_staged_tracking_stats,
+};
+pub use unique_index::{
+    unique_complete_maps_kept, unique_deferred_resets, unique_keep_complete_max_bytes,
+};
 // 3.6 cf-writes: staging-cap test hook and counters.
 pub use ingest::{
     flush_parallel_seq_tolerated, set_staging_during_commit_total_cap_for_tests,
@@ -173,10 +192,13 @@ pub use ingest::{
 // 3.6 fmw: concurrent write statements.
 pub use clock_probe::{probe_store_clock, ClockProbe, DEFAULT_MAX_CLOCK_SKEW};
 pub use concurrent::{ConcurrentConflict, ConcurrentLog, ConcurrentStats, ConcurrentWriteSet};
+pub use ingest::flush_rows_in_flight_bytes;
 pub use ingest::ForkOutcome;
 pub use janitor::{
-    descriptor_object_paths, manifest_object_paths, sweep_orphans, sweep_orphans_with,
-    JanitorReport, SweepClass, SweepOptions, DEFAULT_PIN_RECHECK_EVERY, DEFAULT_SUPERSEDED_MIN_AGE,
+    descriptor_mandatory_paths, descriptor_object_paths, manifest_object_paths, sweep_orphans,
+    sweep_orphans_with, JanitorReport, SweepClass, SweepOptions, ThinMark, ThinOptions,
+    DEFAULT_MAX_THIN_DELETES, DEFAULT_PIN_RECHECK_EVERY, DEFAULT_SUPERSEDED_MIN_AGE,
+    DEFAULT_THIN_GRACE, MIN_THIN_GRACE, THIN_MARK_RULE,
 };
 pub use local::LocalFileObjectStore;
 pub use manifest::{
@@ -186,12 +208,14 @@ pub use manifest::{
 pub use memtable::{FrozenMemtable, MemEntry, MemKey, MemOp, Memtable, MemtableSnapshot};
 pub use node_cache::{
     node_cache_budget_bytes, node_cache_enabled, shared_node_cache, CachedNodeView, NodeCacheKey,
-    NodeViewCache, DEFAULT_NODE_CACHE_BUDGET_MIB,
+    NodeKeyScope, NodeKeyScopes, NodeViewCache, DEFAULT_NODE_CACHE_BUDGET_MIB,
 };
 pub use parquet_loader::{
     load_edges as load_edges_from_parquet, load_nodes as load_nodes_from_parquet, LoadOutcome,
 };
-pub use paths::NamespacePaths;
+pub use paths::{
+    accelerator_kind, accelerator_name, AcceleratorKind, AcceleratorName, NamespacePaths,
+};
 pub use pin::{PinLease, PinScope, RetentionPin, DEFAULT_PIN_TTL};
 pub use range_cache::{
     mark_store_paths_immutable, shared_range_cache, ImmutableRangeCache, ImmutableRangeKey,
@@ -200,14 +224,19 @@ pub use range_cache::{
     DEFAULT_RAM_PAGE_CACHE_MAX_BYTES, DEFAULT_RANGE_CACHE_MAX_ENTRY_BYTES,
     DEFAULT_RANGE_CACHE_PAGE_BYTES,
 };
+pub use read::edge_batch_enabled;
 pub use read::EqualitySidecarProbeStats;
 #[cfg(feature = "vector-index")]
 pub use read::VectorFilterSearch;
 pub use read::{
+    csr_fast_partner_reads_on_this_thread, csr_fast_partners_enabled,
+    set_csr_fast_partners_for_tests, NeighbourIds,
+};
+pub use read::{
     equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,
-    EdgeView, IndexedNodeFilter, NodeDataIdentity, NodeDataLineage, NodeScanCursor, NodeSstSpan,
-    NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell, VersionPin,
-    PREFETCH_NODE_SST_LIMIT,
+    EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage, NodeScanCursor,
+    NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell,
+    VersionPin, PREFETCH_NODE_SST_LIMIT,
 };
 // 3.6 l
 pub use read::{
@@ -215,6 +244,15 @@ pub use read::{
     set_equality_sidecar_probe_concurrency_for_tests, PostingBound,
 };
 pub use reader::ReaderSession;
+// 3.7: decoded paged-index pages kept in memory.
+pub use sst::paged_index::{
+    clear_index_page_cache, index_page_cache_bytes, index_page_cache_counts,
+    set_index_page_cache_for_tests, INDEX_PAGE_CACHE_ENV,
+};
+// 3.7: short index postings read and warmed by the 4 KiB value page.
+pub use sst::paged_index::{
+    index_value_pages_enabled, set_index_value_pages_for_tests, INDEX_VALUE_PAGES_ENV,
+};
 // 3.6 p2
 pub use follower::{
     follower_counters, ApplyStats, Follower, FollowerCountersSnapshot, FollowerOptions,

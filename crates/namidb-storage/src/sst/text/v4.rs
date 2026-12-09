@@ -10,7 +10,7 @@
 //! the already-authenticated posting metadata.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::io::{Cursor, Seek, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -39,11 +39,17 @@ use crate::text::{
     avg_len, bm25_term_score, tokenize_with, TextAnalyzer, TextQuery, PREFIX_EXPANSION_LIMIT,
 };
 
+#[path = "v4_block_cache.rs"]
+mod block_cache;
 #[path = "v4_external.rs"]
 mod external;
 #[path = "v4_merge.rs"]
 mod merge;
 
+pub use block_cache::{
+    clear_text_block_cache, set_text_block_cache_for_tests, text_block_cache_bytes,
+    text_block_cache_counts, text_block_cache_env_enabled, TEXT_BLOCK_CACHE_ENV,
+};
 pub use external::{
     ReconciledTextDeltaStats, TextV4ExternalArtifact, TextV4ExternalBuildConfig,
     TextV4ExternalBuildMetrics, TextV4ExternalBuilder,
@@ -616,9 +622,10 @@ struct PostingCursor {
     blocks: Vec<PostingBlockRef>,
     block_upper_bounds: Vec<f64>,
     next_block: usize,
-    /// The decoded current block. Replace it only through
-    /// [`PostingCursor::set_postings`], which keeps `positions_bytes` exact.
-    postings: Vec<Posting>,
+    /// The decoded current block, possibly shared with the decoded-block
+    /// cache. Replace it only through [`PostingCursor::set_postings`] or
+    /// [`PostingCursor::clear_postings`], which keep `positions_bytes` exact.
+    postings: Arc<Vec<Posting>>,
     /// Heap bytes of the position lists in `postings`, measured once when the
     /// block is installed. The workspace model is evaluated after every
     /// scored document; re-summing every posting of every cursor there made
@@ -667,7 +674,13 @@ impl PostingCursor {
         self.prefetched_bytes = 0;
     }
 
-    fn set_postings(&mut self, postings: Vec<Posting>) {
+    /// Release the current block (no allocation: the empty block is shared).
+    fn clear_postings(&mut self) {
+        self.positions_bytes = 0;
+        self.postings = empty_postings();
+    }
+
+    fn set_postings(&mut self, postings: Arc<Vec<Posting>>) {
         self.positions_bytes = postings
             .iter()
             .map(|posting| {
@@ -725,7 +738,7 @@ impl PostingCursor {
             .next_posting
             .saturating_add(remaining.partition_point(|posting| posting.doc <= target));
         if self.next_posting == self.postings.len() {
-            self.set_postings(Vec::new());
+            self.clear_postings();
             self.next_posting = 0;
         }
     }
@@ -863,6 +876,10 @@ pub struct TextV4Reader {
     /// prefix expansion revisits blocks — without this each visit re-fetched
     /// and re-decoded the same block. Bounded; cleared when full.
     dictionary_blocks: std::sync::Mutex<std::collections::HashMap<u64, Arc<Vec<TermEntry>>>>,
+    /// This object's identity in the process-wide decoded-block cache
+    /// (`v4_block_cache.rs`): segment id, the content digest the footer was
+    /// validated against, and the object length.
+    block_object: block_cache::BlockObject,
 }
 
 impl std::fmt::Debug for TextV4Reader {
@@ -1537,6 +1554,8 @@ impl TextV4Reader {
         let version_reader =
             SearchVersionTableReader::open(source.clone(), footer.binding.version_table.clone())
                 .await?;
+        let block_object =
+            block_cache::BlockObject::new(segment.sst_id, segment.content_xxh3, file_len);
         Ok(Self {
             source,
             file_len,
@@ -1544,6 +1563,7 @@ impl TextV4Reader {
             footer,
             version_reader,
             dictionary_blocks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            block_object,
         })
     }
 
@@ -1567,6 +1587,48 @@ impl TextV4Reader {
         self.footer.footer_version == FOOTER_VERSION
             && state.kind == SearchLsmKind::Text
             && self.footer.binding.validate(state, segment).is_ok()
+    }
+
+    /// The decoded-block cache's handle on this object (`None` when off).
+    fn block_cache(&self) -> Option<block_cache::ObjectBlocks> {
+        block_cache::ObjectBlocks::for_object(self.block_object)
+    }
+
+    /// The cached decoded postings (no positions) of `reference`, when the
+    /// cache holds that exact block and it agrees with its directory entry.
+    fn cached_postings(
+        &self,
+        blocks: Option<&block_cache::ObjectBlocks>,
+        reference: &PostingBlockRef,
+        keep_positions: bool,
+    ) -> Option<Arc<Vec<Posting>>> {
+        if keep_positions {
+            return None;
+        }
+        let postings = blocks?.postings(reference.wire.offset, reference.wire.raw_xxh3)?;
+        (postings.len() == reference.posting_count as usize
+            && postings.first().map(|posting| posting.doc) == Some(reference.first_doc)
+            && postings.last().map(|posting| posting.doc) == Some(reference.last_doc))
+        .then_some(postings)
+    }
+
+    /// Authenticate, decompress and decode one posting block, keeping it in
+    /// the decoded-block cache when it carries no positions.
+    fn decode_postings(
+        &self,
+        blocks: Option<&block_cache::ObjectBlocks>,
+        compressed: &[u8],
+        reference: &PostingBlockRef,
+        keep_positions: bool,
+    ) -> Result<(Arc<Vec<Posting>>, usize)> {
+        let raw = decode_block(compressed, &reference.wire, "posting block")?;
+        let decoded = Arc::new(decode_posting_block(&raw, reference, keep_positions)?);
+        if !keep_positions {
+            if let Some(blocks) = blocks {
+                blocks.keep_postings(reference.wire.offset, reference.wire.raw_xxh3, &decoded);
+            }
+        }
+        Ok((decoded, raw.capacity()))
     }
 
     /// Bytes a process-wide reader cache charges for this reader: the
@@ -1846,7 +1908,7 @@ impl TextV4Reader {
                     blocks: entry.blocks,
                     block_upper_bounds: Vec::new(),
                     next_block: 0,
-                    postings: Vec::new(),
+                    postings: empty_postings(),
                     positions_bytes: 0,
                     keep_positions,
                     prefetched: VecDeque::new(),
@@ -2280,7 +2342,7 @@ impl TextV4Reader {
                     blocks: entry.blocks,
                     block_upper_bounds,
                     next_block: 0,
-                    postings: Vec::new(),
+                    postings: empty_postings(),
                     positions_bytes: 0,
                     keep_positions,
                     prefetched: VecDeque::new(),
@@ -2464,7 +2526,7 @@ impl TextV4Reader {
                     let cursor = &mut cursors[cursor_index];
                     cursor.next_posting += 1;
                     if cursor.next_posting == cursor.postings.len() {
-                        cursor.set_postings(Vec::new());
+                        cursor.clear_postings();
                         cursor.next_posting = 0;
                         crossed_block_boundary = true;
                     } else if let Some(posting) = cursor.current() {
@@ -2649,9 +2711,19 @@ impl TextV4Reader {
         let mut pending: Vec<MaxScoreCandidate> = Vec::new();
         let mut fetch_limit = MAXSCORE_FETCH_BLOCKS;
         let mut matched = Vec::with_capacity(terms);
+        // The current document's known term frequencies; copied into a
+        // pending candidate only when it is queued.
+        let mut scratch_tfs: Vec<(usize, u32)> = Vec::with_capacity(terms);
+        // The known term frequencies of every queued candidate, back to back.
+        let mut pending_tfs: Vec<(usize, u32)> = Vec::new();
+        let mut essential_bits = essential_mask(&essential);
         let mut documents_evaluated = 0usize;
         let mut partition_dirty = true;
         let mut peak_bytes = 0usize;
+        // The modeled live bytes grow only when blocks load, the pending
+        // queue reallocates or the batch cache changes; between those the
+        // maximum cannot move, so it is evaluated only then.
+        let mut modeled_inputs: Option<(usize, usize)> = None;
 
         loop {
             if partition_dirty && top_k.len() == retained_k {
@@ -2675,7 +2747,7 @@ impl TextV4Reader {
                     // Lookups read non-essential blocks through the batch
                     // cache; the walking state is released.
                     let cursor = &mut cursors[term];
-                    cursor.set_postings(Vec::new());
+                    cursor.clear_postings();
                     cursor.next_posting = 0;
                     cursor.skip_through = None;
                     cursor.clear_prefetched();
@@ -2684,6 +2756,7 @@ impl TextV4Reader {
                     break;
                 }
                 if moved {
+                    essential_bits = essential_mask(&essential);
                     merge_heap.clear();
                     for (index, cursor) in cursors.iter().enumerate() {
                         if essential[index] {
@@ -2698,7 +2771,7 @@ impl TextV4Reader {
                 }
             }
 
-            let (transient, _) = self
+            let (transient, loaded) = self
                 .load_block_max_heads(
                     cursors,
                     Some(&essential),
@@ -2707,12 +2780,16 @@ impl TextV4Reader {
                     posting_blocks_fetched,
                 )
                 .await?;
-            peak_bytes = peak_bytes.max(
-                cursor_live_bytes(cursors)
-                    .saturating_add(transient)
-                    .saturating_add(state.cache_bytes)
-                    .saturating_add(maxscore_pending_bytes(&pending, terms)),
-            );
+            let inputs = (pending.capacity(), state.cache_bytes);
+            if loaded || modeled_inputs != Some(inputs) {
+                modeled_inputs = Some(inputs);
+                peak_bytes = peak_bytes.max(
+                    cursor_live_bytes(cursors)
+                        .saturating_add(transient)
+                        .saturating_add(state.cache_bytes)
+                        .saturating_add(maxscore_pending_bytes(&pending, terms)),
+                );
+            }
             let Some(head) = merge_heap.pop() else {
                 break;
             };
@@ -2737,7 +2814,7 @@ impl TextV4Reader {
                 .current()
                 .ok_or_else(|| Error::invariant("text v4 MaxScore head lost its posting"))?
                 .doc_len;
-            let mut tfs = Vec::with_capacity(matched.len());
+            scratch_tfs.clear();
             for &index in &matched {
                 let posting = cursors[index]
                     .current()
@@ -2747,13 +2824,13 @@ impl TextV4Reader {
                         "text v4 postings disagree on a document length",
                     ));
                 }
-                tfs.push((index, posting.tf));
+                scratch_tfs.push((index, posting.tf));
             }
             for &index in &matched {
                 let cursor = &mut cursors[index];
                 cursor.next_posting += 1;
                 if cursor.next_posting == cursor.postings.len() {
-                    cursor.set_postings(Vec::new());
+                    cursor.clear_postings();
                     cursor.next_posting = 0;
                 } else if let Some(posting) = cursor.current() {
                     merge_heap.push(CursorHead {
@@ -2765,35 +2842,44 @@ impl TextV4Reader {
             if allowed.is_some_and(|mask| !mask.contains(doc)) {
                 continue;
             }
-            let known = essential
-                .iter()
-                .enumerate()
-                .filter(|(_, essential)| **essential)
-                .fold(0u64, |bits, (term, _)| bits | (1u64 << term));
-            let candidate = MaxScoreCandidate {
-                doc,
-                doc_len,
-                known,
-                tfs,
-            };
             if non_essential == 0 {
                 let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
                 push_ranked(
                     top_k,
                     retained_k,
                     doc,
-                    candidate.score(cursors, corpus_avg_len),
+                    score_tfs(&scratch_tfs, cursors, doc_len, corpus_avg_len),
                 );
                 partition_dirty |= previous != top_k.peek().map(|ranked| ranked.score.to_bits());
                 continue;
             }
             let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
-            let bound =
-                candidate.upper_bound(cursors, &essential, &mut queue_hints, corpus_avg_len)?;
+            let bound = maxscore_upper_bound(
+                doc,
+                partial_bound_tfs(&scratch_tfs, cursors, doc_len, corpus_avg_len)?,
+                essential_bits,
+                cursors,
+                &essential,
+                &mut queue_hints,
+            )?;
             if top_k.len() == retained_k && maxscore_margin(bound) < theta {
                 continue;
             }
-            pending.push(candidate);
+            let tfs_start = pending_tfs.len();
+            pending.push(MaxScoreCandidate {
+                doc,
+                doc_len,
+                known: essential_bits,
+                tfs: tfs_start..tfs_start + scratch_tfs.len(),
+                upper_bound: bound,
+            });
+            // At most `terms` frequencies per queued candidate: sized with
+            // the queue, so the modeled pending bytes stay exact.
+            let wanted = pending.capacity().saturating_mul(terms);
+            if pending_tfs.capacity() < wanted {
+                pending_tfs.reserve_exact(wanted - pending_tfs.len());
+            }
+            pending_tfs.extend_from_slice(&scratch_tfs);
             if pending.len() >= fetch_limit * MAXSCORE_PENDING_PER_FETCH_BLOCK {
                 let frontier = essential_frontier(cursors, &essential);
                 let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
@@ -2801,6 +2887,7 @@ impl TextV4Reader {
                     cursors,
                     &essential,
                     &mut pending,
+                    &mut pending_tfs,
                     &mut state,
                     frontier,
                     fetch_limit,
@@ -2818,6 +2905,7 @@ impl TextV4Reader {
             cursors,
             &essential,
             &mut pending,
+            &mut pending_tfs,
             &mut state,
             None,
             fetch_limit,
@@ -2848,6 +2936,7 @@ impl TextV4Reader {
         cursors: &[PostingCursor],
         essential: &[bool],
         pending: &mut Vec<MaxScoreCandidate>,
+        pending_tfs: &mut Vec<(usize, u32)>,
         state: &mut MaxScoreState,
         frontier: Option<u64>,
         fetch_limit: usize,
@@ -2863,14 +2952,26 @@ impl TextV4Reader {
             let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
             let full = top_k.len() == retained_k;
             let mut needed: Vec<(usize, usize)> = Vec::new();
-            let mut needed_set: HashSet<(usize, usize)> = HashSet::new();
+            // Candidates come in document order, so the blocks one term
+            // needs never go back: the last one needed per term is the set.
+            let mut last_needed: Vec<Option<usize>> = vec![None; cursors.len()];
             let mut needed_bytes = 0usize;
             let mut end = start;
             let mut hints = state.fetch_hints.clone();
+            let mut wanted = Vec::new();
+            // Per term, the last block looked up and whether this round's
+            // batch cache holds it (the cache does not change while planning).
+            let mut held: Vec<Option<(usize, bool)>> = vec![None; cursors.len()];
             while end < pending.len() {
                 let candidate = &pending[end];
-                let mut wanted = Vec::new();
-                let mut bound = candidate.partial_bound(cursors, corpus_avg_len)?;
+                // The bound the candidate was queued with: the same known
+                // terms and the same covering blocks of the same terms.
+                let bound = candidate.upper_bound;
+                if full && maxscore_margin(bound) < theta {
+                    end += 1;
+                    continue;
+                }
+                wanted.clear();
                 for (term, cursor) in cursors.iter().enumerate() {
                     if essential[term] || candidate.has(term) {
                         continue;
@@ -2878,22 +2979,22 @@ impl TextV4Reader {
                     if let Some(block) =
                         block_covering(&cursor.blocks, &mut hints[term], candidate.doc)
                     {
-                        bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
-                            .ok_or_else(|| {
-                                Error::invariant("text v4 MaxScore bound became non-finite")
-                            })?;
-                        if !state.cache.contains_key(&(term, block)) {
+                        let present = match held[term] {
+                            Some((known, present)) if known == block => present,
+                            _ => {
+                                let present = state.cache.contains_key(&(term, block));
+                                held[term] = Some((block, present));
+                                present
+                            }
+                        };
+                        if !present {
                             wanted.push((term, block));
                         }
                     }
                 }
-                if full && maxscore_margin(bound) < theta {
-                    end += 1;
-                    continue;
-                }
                 let (fresh, fresh_bytes) = wanted
                     .iter()
-                    .filter(|key| !needed_set.contains(key))
+                    .filter(|(term, block)| last_needed[*term] != Some(*block))
                     .fold((0usize, 0usize), |(count, bytes), (term, block)| {
                         (
                             count + 1,
@@ -2909,19 +3010,30 @@ impl TextV4Reader {
                     break;
                 }
                 needed_bytes = needed_bytes.saturating_add(fresh_bytes);
-                for key in wanted {
-                    if needed_set.insert(key) {
-                        needed.push(key);
+                for &(term, block) in &wanted {
+                    if last_needed[term] != Some(block) {
+                        last_needed[term] = Some(block);
+                        needed.push((term, block));
                     }
                 }
                 end += 1;
             }
             self.fetch_maxscore_blocks(cursors, &needed, state, postings_decoded)
                 .await?;
+            let mut fetched_tfs: Vec<(usize, u32)> = Vec::with_capacity(cursors.len());
+            // Per term, the block the last candidate read and the position
+            // after the postings before it: candidates come in document
+            // order, so each block is walked forward once.
+            let mut current: Vec<Option<WalkedBlock>> = vec![None; cursors.len()];
             for candidate in &pending[start..end] {
                 let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
-                let mut bound = candidate.partial_bound(cursors, corpus_avg_len)?;
-                let mut tfs = candidate.tfs.clone();
+                let bound = candidate.upper_bound;
+                // Blocks are fetched only for candidates that could still
+                // enter when the round was planned; the threshold only rises.
+                if top_k.len() == retained_k && maxscore_margin(bound) < theta {
+                    continue;
+                }
+                fetched_tfs.clear();
                 let mut missing = false;
                 for (term, cursor) in cursors.iter().enumerate() {
                     if essential[term] || candidate.has(term) {
@@ -2932,49 +3044,48 @@ impl TextV4Reader {
                     else {
                         continue;
                     };
-                    bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
-                        .ok_or_else(|| {
-                            Error::invariant("text v4 MaxScore bound became non-finite")
-                        })?;
-                    let Some(postings) = state.cache.get(&(term, block)) else {
-                        // Not fetched: this round's threshold already ruled the
-                        // candidate out (checked again below).
+                    let slot = &mut current[term];
+                    if slot.as_ref().map(|(known, _, _)| *known) != Some(block) {
+                        *slot = state
+                            .cache
+                            .get(&(term, block))
+                            .map(|postings| (block, postings.clone(), 0));
+                    }
+                    let Some((_, postings, position)) = slot.as_mut() else {
                         missing = true;
                         continue;
                     };
-                    if let Ok(position) =
-                        postings.binary_search_by(|posting| posting.doc.cmp(&candidate.doc))
+                    while *position < postings.len() && postings[*position].doc < candidate.doc {
+                        *position += 1;
+                    }
+                    if let Some(posting) = postings
+                        .get(*position)
+                        .filter(|posting| posting.doc == candidate.doc)
                     {
-                        if postings[position].doc_len != candidate.doc_len {
+                        if posting.doc_len != candidate.doc_len {
                             return Err(Error::invariant(
                                 "text v4 postings disagree on a document length",
                             ));
                         }
-                        tfs.push((term, postings[position].tf));
+                        fetched_tfs.push((term, posting.tf));
                     }
-                }
-                // Blocks are fetched only for candidates that could still
-                // enter when the round was planned; the threshold only rises.
-                if top_k.len() == retained_k && maxscore_margin(bound) < theta {
-                    continue;
                 }
                 if missing {
                     return Err(Error::invariant(
                         "text v4 MaxScore candidate lost a non-essential block",
                     ));
                 }
-                tfs.sort_unstable_by_key(|(term, _)| *term);
-                let scored = MaxScoreCandidate {
-                    doc: candidate.doc,
-                    doc_len: candidate.doc_len,
-                    known: u64::MAX,
-                    tfs,
-                };
                 push_ranked(
                     top_k,
                     retained_k,
                     candidate.doc,
-                    scored.score(cursors, corpus_avg_len),
+                    score_merged_tfs(
+                        candidate.tfs(pending_tfs),
+                        &fetched_tfs,
+                        cursors,
+                        candidate.doc_len,
+                        corpus_avg_len,
+                    ),
                 );
             }
             // Later candidates have larger ordinals: blocks that end before
@@ -2984,6 +3095,7 @@ impl TextV4Reader {
             start = end;
         }
         pending.clear();
+        pending_tfs.clear();
         Ok(())
     }
 
@@ -2994,6 +3106,30 @@ impl TextV4Reader {
         state: &mut MaxScoreState,
         postings_decoded: &mut usize,
     ) -> Result<()> {
+        if needed.is_empty() {
+            return Ok(());
+        }
+        // Blocks the decoded-block cache holds are taken from it; only the
+        // rest are read and decoded.
+        let blocks = self.block_cache();
+        let mut misses = Vec::with_capacity(needed.len());
+        for &(term, block) in needed {
+            let reference = &cursors[term].blocks[block];
+            match self.cached_postings(blocks.as_ref(), reference, false) {
+                Some(decoded) => {
+                    state.cache_bytes = state.cache_bytes.saturating_add(
+                        decoded
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Posting>()),
+                    );
+                    state.cache.insert((term, block), decoded);
+                    state.blocks_fetched = state.blocks_fetched.saturating_add(1);
+                }
+                None => misses.push((term, block)),
+            }
+        }
+        state.peak_bytes = state.peak_bytes.max(state.cache_bytes);
+        let needed = misses.as_slice();
         if needed.is_empty() {
             return Ok(());
         }
@@ -3017,9 +3153,9 @@ impl TextV4Reader {
         let mut largest_raw = 0usize;
         for ((term, block), compressed) in needed.iter().zip(fetched) {
             let reference = &cursors[*term].blocks[*block];
-            let raw = decode_block(&compressed, &reference.wire, "posting block")?;
-            largest_raw = largest_raw.max(raw.capacity());
-            let decoded = decode_posting_block(&raw, reference, false)?;
+            let (decoded, raw_bytes) =
+                self.decode_postings(blocks.as_ref(), &compressed, reference, false)?;
+            largest_raw = largest_raw.max(raw_bytes);
             *postings_decoded = postings_decoded
                 .checked_add(decoded.len())
                 .ok_or_else(|| Error::invariant("text v4 decoded posting count overflows"))?;
@@ -3053,6 +3189,16 @@ impl TextV4Reader {
         cursors: &mut [PostingCursor],
         plan: FirstPostingRound,
     ) -> Result<()> {
+        // Blocks the decoded-block cache holds need no read: the cursor
+        // takes them from the cache when it reaches them.
+        let mut plan = plan;
+        if let Some(blocks) = self.block_cache() {
+            plan.blocks.retain(|(cursor, block)| {
+                let cursor = &cursors[*cursor];
+                self.cached_postings(Some(&blocks), &cursor.blocks[*block], cursor.keep_positions)
+                    .is_none()
+            });
+        }
         if plan.blocks.is_empty() {
             return Ok(());
         }
@@ -3440,15 +3586,30 @@ impl TextV4Reader {
         {
             return Ok(cached.clone());
         }
-        // Read as one exact block: a warmed segment (see
-        // `prefetch_read_metadata`) answers from the range cache.
-        let compressed = self
-            .source
-            .read_blocks_coalesced(&[reference.wire.range()?])
-            .await?
-            .pop()
-            .ok_or_else(|| Error::invariant("text v4 source returned no dictionary block"))?;
-        let entries = Arc::new(self.decode_dictionary_block(&compressed, reference)?);
+        let blocks = self.block_cache();
+        let entries = match blocks
+            .as_ref()
+            .and_then(|blocks| blocks.dictionary(key, reference.wire.raw_xxh3))
+        {
+            Some(entries) => entries,
+            None => {
+                // Read as one exact block: a warmed segment (see
+                // `prefetch_read_metadata`) answers from the range cache.
+                let compressed = self
+                    .source
+                    .read_blocks_coalesced(&[reference.wire.range()?])
+                    .await?
+                    .pop()
+                    .ok_or_else(|| {
+                        Error::invariant("text v4 source returned no dictionary block")
+                    })?;
+                let entries = Arc::new(self.decode_dictionary_block(&compressed, reference)?);
+                if let Some(blocks) = &blocks {
+                    blocks.keep_dictionary(key, reference.wire.raw_xxh3, &entries);
+                }
+                entries
+            }
+        };
         let mut cache = self
             .dictionary_blocks
             .lock()
@@ -3482,6 +3643,14 @@ impl TextV4Reader {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        let blocks = self.block_cache();
+        if let Some(blocks) = &blocks {
+            for (slot, reference) in out.iter_mut().zip(references) {
+                if slot.is_none() {
+                    *slot = blocks.dictionary(reference.wire.offset, reference.wire.raw_xxh3);
+                }
+            }
+        }
         let missing = out
             .iter()
             .zip(references)
@@ -3504,6 +3673,13 @@ impl TextV4Reader {
                     .next()
                     .ok_or_else(|| Error::invariant("text v4 dictionary block missing"))?;
                 let entries = Arc::new(self.decode_dictionary_block(&body, reference)?);
+                if let Some(blocks) = &blocks {
+                    blocks.keep_dictionary(
+                        reference.wire.offset,
+                        reference.wire.raw_xxh3,
+                        &entries,
+                    );
+                }
                 let mut cache = self
                     .dictionary_blocks
                     .lock()
@@ -3560,6 +3736,10 @@ impl TextV4Reader {
 
         let mut jobs = Vec::<(usize, PostingBlockRef)>::with_capacity(cursor_indices.len());
         let mut compressed_blocks = Vec::<Option<Bytes>>::with_capacity(cursor_indices.len());
+        // Blocks the decoded-block cache already holds: neither read nor
+        // decoded again.
+        let blocks = self.block_cache();
+        let mut cached = Vec::<Option<Arc<Vec<Posting>>>>::with_capacity(cursor_indices.len());
         // `(job, block, byte range)` of every block in the read-ahead window
         // of each cursor whose next block was not read ahead. Requested block
         // by block so blocks already in the range cache are served from it;
@@ -3580,7 +3760,7 @@ impl TextV4Reader {
             // Release the previous block before fetching/decompressing the
             // next; `Vec::clear` would retain it beside compressed + raw +
             // decoded successors at every boundary.
-            cursor.set_postings(Vec::new());
+            cursor.clear_postings();
             cursor.next_posting = 0;
             let block = cursor.next_block;
             let Some(reference) = cursor.blocks.get(block).cloned() else {
@@ -3589,8 +3769,11 @@ impl TextV4Reader {
             };
             cursor.next_block += 1;
             // Read-ahead blocks the block-max planner skipped are dropped.
-            let prefetched = cursor.take_prefetched(block);
-            if prefetched.is_none() {
+            let mut prefetched = cursor.take_prefetched(block);
+            let hit = self.cached_postings(blocks.as_ref(), &reference, cursor.keep_positions);
+            if hit.is_some() {
+                prefetched = None;
+            } else if prefetched.is_none() {
                 let start = reference.wire.offset;
                 let mut end = reference.wire.range()?.end;
                 reads.push((jobs.len(), block, reference.wire.range()?));
@@ -3610,6 +3793,7 @@ impl TextV4Reader {
             }
             jobs.push((cursor_index, reference));
             compressed_blocks.push(prefetched);
+            cached.push(hit);
         }
         if jobs.is_empty() {
             return Ok(0);
@@ -3653,8 +3837,11 @@ impl TextV4Reader {
         }
         let compressed_blocks = compressed_blocks
             .into_iter()
-            .map(|bytes| {
-                bytes.ok_or_else(|| Error::invariant("text v4 posting block was not read"))
+            .zip(&cached)
+            .map(|(bytes, hit)| match (bytes, hit) {
+                (_, Some(_)) => Ok(Bytes::new()),
+                (Some(bytes), None) => Ok(bytes),
+                (None, None) => Err(Error::invariant("text v4 posting block was not read")),
             })
             .collect::<Result<Vec<_>>>()?;
         let retained_batch_bytes = jobs
@@ -3674,14 +3861,26 @@ impl TextV4Reader {
             // here, the rest in their cursors' queues (counted there).
             .saturating_add(compressed_blocks.iter().map(Bytes::len).sum::<usize>());
         let mut largest_raw_bytes = 0usize;
-        for ((cursor_index, reference), compressed) in jobs.into_iter().zip(compressed_blocks) {
-            let raw = decode_block(&compressed, &reference.wire, "posting block")?;
-            largest_raw_bytes = largest_raw_bytes.max(raw.capacity());
-            let decoded =
-                decode_posting_block(&raw, &reference, cursors[cursor_index].keep_positions)?;
-            *postings_decoded = postings_decoded
-                .checked_add(decoded.len())
-                .ok_or_else(|| Error::invariant("text v4 decoded posting count overflows"))?;
+        for (((cursor_index, reference), compressed), hit) in
+            jobs.into_iter().zip(compressed_blocks).zip(cached)
+        {
+            let decoded = match hit {
+                Some(decoded) => decoded,
+                None => {
+                    let (decoded, raw_bytes) = self.decode_postings(
+                        blocks.as_ref(),
+                        &compressed,
+                        &reference,
+                        cursors[cursor_index].keep_positions,
+                    )?;
+                    largest_raw_bytes = largest_raw_bytes.max(raw_bytes);
+                    *postings_decoded =
+                        postings_decoded.checked_add(decoded.len()).ok_or_else(|| {
+                            Error::invariant("text v4 decoded posting count overflows")
+                        })?;
+                    decoded
+                }
+            };
             cursors[cursor_index].set_postings(decoded);
             if let Some(target) = cursors[cursor_index].skip_through.take() {
                 cursors[cursor_index].next_posting = cursors[cursor_index]
@@ -4890,6 +5089,12 @@ fn encode_posting_block(postings: &[Posting]) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
+/// The shared empty posting block a cursor holds between blocks.
+fn empty_postings() -> Arc<Vec<Posting>> {
+    static EMPTY: std::sync::OnceLock<Arc<Vec<Posting>>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+}
+
 /// Decode one posting block. Positions are always validated; they are kept
 /// only when `keep_positions` (a phrase reads them), otherwise each posting
 /// carries just its term frequency.
@@ -5435,7 +5640,94 @@ struct MaxScoreCandidate {
     /// Terms whose occurrence in `doc` is known: the essential terms when the
     /// document was reached (bit `i` is term `i`).
     known: u64,
-    tfs: Vec<(usize, u32)>,
+    /// Its known term frequencies: this range of the pending queue's
+    /// frequency list.
+    tfs: Range<usize>,
+    /// The upper bound it was queued with ([`maxscore_upper_bound`]): its
+    /// known contributions plus the covering block bounds of the terms not
+    /// known for it. Those terms stay non-essential, so it never changes.
+    upper_bound: f64,
+}
+
+/// Bit `i` set for every essential term `i`.
+fn essential_mask(essential: &[bool]) -> u64 {
+    essential
+        .iter()
+        .enumerate()
+        .filter(|(_, essential)| **essential)
+        .fold(0u64, |bits, (term, _)| bits | (1u64 << term))
+}
+
+/// Exact score of `tfs` (in term order), summed like the other scorers.
+fn score_tfs(tfs: &[(usize, u32)], cursors: &[PostingCursor], doc_len: u32, avg: f64) -> f64 {
+    let mut score = 0.0f64;
+    for (term, tf) in tfs {
+        score += bm25_term_score(cursors[*term].idf, *tf, doc_len as usize, avg);
+    }
+    score
+}
+
+/// [`score_tfs`] of the union of two disjoint lists each in term order,
+/// summed in term order (the order sorting their concatenation gives).
+fn score_merged_tfs(
+    left: &[(usize, u32)],
+    right: &[(usize, u32)],
+    cursors: &[PostingCursor],
+    doc_len: u32,
+    avg: f64,
+) -> f64 {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut score = 0.0f64;
+    while i < left.len() || j < right.len() {
+        let (term, tf) = if j == right.len() || (i < left.len() && left[i].0 < right[j].0) {
+            i += 1;
+            left[i - 1]
+        } else {
+            j += 1;
+            right[j - 1]
+        };
+        score += bm25_term_score(cursors[term].idf, tf, doc_len as usize, avg);
+    }
+    score
+}
+
+/// Conservative upper bound of the contributions of `tfs`.
+fn partial_bound_tfs(
+    tfs: &[(usize, u32)],
+    cursors: &[PostingCursor],
+    doc_len: u32,
+    avg: f64,
+) -> Result<f64> {
+    let mut bound = 0.0f64;
+    for (term, tf) in tfs {
+        let value = bm25_term_score(cursors[*term].idf, *tf, doc_len as usize, avg);
+        bound = next_up_nonnegative(bound + value.max(0.0))
+            .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
+    }
+    Ok(bound)
+}
+
+/// `partial` plus the block bounds of every non-essential term not in
+/// `known` whose block covers `doc`.
+fn maxscore_upper_bound(
+    doc: u64,
+    partial: f64,
+    known: u64,
+    cursors: &[PostingCursor],
+    essential: &[bool],
+    hints: &mut [usize],
+) -> Result<f64> {
+    let mut bound = partial;
+    for (term, cursor) in cursors.iter().enumerate() {
+        if essential[term] || known & (1u64 << term) != 0 {
+            continue;
+        }
+        if let Some(block) = block_covering(&cursor.blocks, &mut hints[term], doc) {
+            bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
+                .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
+        }
+    }
+    Ok(bound)
 }
 
 impl MaxScoreCandidate {
@@ -5443,63 +5735,19 @@ impl MaxScoreCandidate {
         self.known & (1u64 << term) != 0
     }
 
-    /// Exact score, summed in term (lexical) order like the other scorers.
-    fn score(&self, cursors: &[PostingCursor], corpus_avg_len: f64) -> f64 {
-        let mut score = 0.0f64;
-        for (term, tf) in &self.tfs {
-            score += bm25_term_score(
-                cursors[*term].idf,
-                *tf,
-                self.doc_len as usize,
-                corpus_avg_len,
-            );
-        }
-        score
-    }
-
-    /// Conservative upper bound of the known terms' contributions.
-    fn partial_bound(&self, cursors: &[PostingCursor], corpus_avg_len: f64) -> Result<f64> {
-        let mut bound = 0.0f64;
-        for (term, tf) in &self.tfs {
-            let value = bm25_term_score(
-                cursors[*term].idf,
-                *tf,
-                self.doc_len as usize,
-                corpus_avg_len,
-            );
-            bound = next_up_nonnegative(bound + value.max(0.0))
-                .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
-        }
-        Ok(bound)
-    }
-
-    /// Known contributions plus the block bounds of every non-essential term
-    /// whose block covers this document.
-    fn upper_bound(
-        &self,
-        cursors: &[PostingCursor],
-        essential: &[bool],
-        hints: &mut [usize],
-        corpus_avg_len: f64,
-    ) -> Result<f64> {
-        let mut bound = self.partial_bound(cursors, corpus_avg_len)?;
-        for (term, cursor) in cursors.iter().enumerate() {
-            if essential[term] || self.has(term) {
-                continue;
-            }
-            if let Some(block) = block_covering(&cursor.blocks, &mut hints[term], self.doc) {
-                bound = next_up_nonnegative(bound + cursor.block_upper_bounds[block])
-                    .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
-            }
-        }
-        Ok(bound)
+    fn tfs<'a>(&self, pending_tfs: &'a [(usize, u32)]) -> &'a [(usize, u32)] {
+        &pending_tfs[self.tfs.clone()]
     }
 }
+
+/// A non-essential block MaxScore is completing candidates from: its index,
+/// its postings and the position after the postings already passed.
+type WalkedBlock = (usize, Arc<Vec<Posting>>, usize);
 
 /// Decoded non-essential blocks, keyed by `(term, block)`.
 struct MaxScoreState {
     fetch_hints: Vec<usize>,
-    cache: BTreeMap<(usize, usize), Vec<Posting>>,
+    cache: BTreeMap<(usize, usize), Arc<Vec<Posting>>>,
     cache_bytes: usize,
     peak_bytes: usize,
     blocks_fetched: usize,
@@ -5530,6 +5778,8 @@ impl MaxScoreState {
     }
 }
 
+/// The pending queue's bytes: each queued candidate and room for `terms`
+/// frequencies of it (the frequency list is sized with the queue).
 fn maxscore_pending_bytes(pending: &Vec<MaxScoreCandidate>, terms: usize) -> usize {
     pending.capacity().saturating_mul(
         std::mem::size_of::<MaxScoreCandidate>()
@@ -6774,6 +7024,222 @@ mod tests {
         );
     }
 
+    /// MaxScore's merged scoring sums the known and the fetched term
+    /// frequencies in term order, exactly as sorting their concatenation
+    /// and summing did (bit for bit). The MaxScore-against-exhaustive tests
+    /// above check the whole scorer bit for bit.
+    #[test]
+    fn maxscore_merged_scores_equal_the_sorted_concatenation() {
+        let cursors = (0..12u32)
+            .map(|term| PostingCursor {
+                term: format!("t{term}"),
+                idf: 0.1 + f64::from(term).sqrt() * 1.37,
+                blocks: Vec::new(),
+                block_upper_bounds: Vec::new(),
+                next_block: 0,
+                postings: empty_postings(),
+                positions_bytes: 0,
+                keep_positions: false,
+                prefetched: VecDeque::new(),
+                prefetched_bytes: 0,
+                readahead_bytes: 0,
+                next_posting: 0,
+                skip_through: None,
+            })
+            .collect::<Vec<_>>();
+        for case in 0..2_000u64 {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            for term in 0..12usize {
+                let pick = (case.wrapping_mul(2_654_435_761) >> (term * 2)) & 3;
+                let tf = 1 + ((case >> term) % 7) as u32;
+                match pick {
+                    1 => left.push((term, tf)),
+                    2 => right.push((term, tf)),
+                    _ => {}
+                }
+            }
+            let doc_len = 5 + (case % 90) as u32;
+            let mut sorted = left.iter().chain(&right).copied().collect::<Vec<_>>();
+            sorted.sort_unstable_by_key(|(term, _)| *term);
+            assert_eq!(
+                score_merged_tfs(&left, &right, &cursors, doc_len, 41.5).to_bits(),
+                score_tfs(&sorted, &cursors, doc_len, 41.5).to_bits()
+            );
+        }
+        let essential = [true, false, true, true, false];
+        assert_eq!(essential_mask(&essential), 0b01101);
+    }
+
+    /// The decoded-block cache (`v4_block_cache.rs`): a repeated search is
+    /// answered with the same hits and scores bit for bit, reads no posting
+    /// or dictionary byte and decodes no posting; a small budget is never
+    /// exceeded; with the cache off every search decodes again.
+    #[tokio::test]
+    async fn decoded_block_cache_answers_repeat_searches_identically_within_budget() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "decoded_block_cache_answers_repeat_searches_identically_within_budget",
+        ) {
+            return;
+        }
+        fn mix(mut x: u64) -> u64 {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        }
+        let word = |seed: u64| format!("w{}", (mix(seed) % 300) * (mix(seed ^ 7) % 300) / 300);
+        let documents = (1..=3_000u64)
+            .map(|doc| {
+                let len = 10 + mix(doc) % 50;
+                let text = (0..len)
+                    .map(|position| word(doc * 1_000 + position))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                TextV4Mutation {
+                    node_id: node(doc),
+                    lsn: doc,
+                    before: None,
+                    after: Some(payload(&text, doc % 2 == 0, "civil")),
+                }
+            })
+            .collect::<Vec<_>>();
+        let artifact = build_base_v4(
+            &base_state(),
+            base_context(0xB10C),
+            documents,
+            TextV4BuildOptions {
+                postings_per_block: 32,
+                terms_per_dictionary_block: 8,
+                compression_level: 1,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let source = Arc::new(MemorySource {
+            body: artifact.body.clone(),
+            ranges: Mutex::new(Vec::new()),
+        });
+        let reader = TextV4Reader::open(
+            source.clone(),
+            artifact.body.len() as u64,
+            &base_state(),
+            &artifact.output.segment,
+        )
+        .await
+        .unwrap();
+        let postings_start = reader.footer.postings_region.offset;
+        let postings_end = postings_start + reader.footer.postings_region.len;
+        let dictionary = reader
+            .footer
+            .dictionary
+            .iter()
+            .map(|block| block.wire.range().unwrap())
+            .collect::<Vec<_>>();
+        let block_reads = |ranges: &[Range<u64>]| {
+            ranges
+                .iter()
+                .filter(|range| {
+                    (range.start >= postings_start && range.end <= postings_end)
+                        || dictionary.contains(range)
+                })
+                .count()
+        };
+        let queries = (0..40u64)
+            .map(|case| {
+                let terms = 2 + (mix(case ^ 0xF00D) % 8) as usize;
+                (0..terms)
+                    .map(|position| word(case * 7_919 + position as u64 + 3))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>();
+        let same = |left: &TextV4SearchResult, right: &TextV4SearchResult| {
+            left.hits
+                .iter()
+                .map(|hit| (hit.node_id, hit.score.to_bits()))
+                .eq(right
+                    .hits
+                    .iter()
+                    .map(|hit| (hit.node_id, hit.score.to_bits())))
+        };
+
+        // Off: the reference answers, every search decodes.
+        set_text_block_cache_for_tests(Some(0));
+        clear_text_block_cache();
+        let mut reference = Vec::new();
+        for text in &queries {
+            let query = parse_query(text);
+            let global = base_global_stats(&reader, &query).await;
+            let result = reader
+                .search_query_base_block_max_exact(&query, &global, 10, &[])
+                .await
+                .unwrap();
+            let again = reader
+                .search_query_base_block_max_exact(&query, &global, 10, &[])
+                .await
+                .unwrap();
+            assert!(same(&result, &again));
+            assert_eq!(result.postings_decoded, again.postings_decoded, "{text}");
+            reference.push((query, global, result));
+        }
+        assert_eq!(text_block_cache_bytes(), 0);
+
+        // On, with room for everything: the first pass fills the cache, the
+        // second reads and decodes nothing of postings or dictionary.
+        set_text_block_cache_for_tests(Some(64 << 20));
+        for pass in 0..2 {
+            source.ranges.lock().unwrap().clear();
+            for (query, global, expected) in &reference {
+                let result = reader
+                    .search_query_base_block_max_exact(query, global, 10, &[])
+                    .await
+                    .unwrap();
+                assert!(same(expected, &result), "pass {pass}");
+                let exhaustive = reader
+                    .search_query_exact(query, global, 10, &[])
+                    .await
+                    .unwrap();
+                assert_search_parity(&exhaustive, &result);
+                if pass == 1 {
+                    assert_eq!(result.postings_decoded, 0);
+                    assert_eq!(exhaustive.postings_decoded, 0);
+                }
+            }
+            let reads = block_reads(&source.ranges.lock().unwrap());
+            if pass == 1 {
+                assert_eq!(reads, 0, "a warm repeat read posting or dictionary bytes");
+            } else {
+                assert!(reads > 0);
+            }
+        }
+        assert!(text_block_cache_bytes() > 0);
+        let (hits, _) = text_block_cache_counts();
+        assert!(hits > 0);
+
+        // A budget far below the working set: answers unchanged, bytes held
+        // never above it.
+        clear_text_block_cache();
+        assert_eq!(text_block_cache_bytes(), 0);
+        let budget = 64 * 1024;
+        set_text_block_cache_for_tests(Some(budget));
+        for _ in 0..2 {
+            for (query, global, expected) in &reference {
+                let result = reader
+                    .search_query_base_block_max_exact(query, global, 10, &[])
+                    .await
+                    .unwrap();
+                assert!(same(expected, &result));
+                assert!(text_block_cache_bytes() <= budget);
+            }
+        }
+        clear_text_block_cache();
+        set_text_block_cache_for_tests(None);
+    }
+
     #[tokio::test]
     async fn block_max_fallback_is_exact_and_corrupt_bound_metadata_fails_closed() {
         let documents = vec![
@@ -6832,6 +7298,10 @@ mod tests {
         let reference = reader.footer.dictionary[0].wire.clone();
         let mut corrupt = artifact.body.to_vec();
         corrupt[reference.offset as usize] ^= 0x40;
+        // The same object identity: blocks the healthy reader decoded would
+        // answer for it (they were validated from this object's bytes).
+        // This checks the decode of corrupt bytes, so nothing is cached.
+        clear_text_block_cache();
         let corrupt_reader = TextV4Reader::open(
             Arc::new(MemorySource {
                 body: Bytes::from(corrupt),

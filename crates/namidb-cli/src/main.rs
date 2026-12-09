@@ -203,6 +203,12 @@ enum Cmd {
     /// 2.x left in its old layout (embeddings inside the overflow JSON) into
     /// the current one.
     ///
+    /// It also rewrites every node SST whose property pages are not in the
+    /// layout this process writes: with key columns on (the default since
+    /// 3.7) every SST without them, which makes the namespace storage format
+    /// 4 (3.6.x then refuses it); with `NAMIDB_NODE_KEY_COLUMNS=0` every SST
+    /// with them, which lowers the format again so 3.6.x opens it.
+    ///
     /// Each SST is rewritten with exactly the same rows, read back and
     /// compared row by row, then swapped in by its own manifest commit. A
     /// crash or Ctrl-C keeps every SST already swapped; run it again to
@@ -399,6 +405,16 @@ fn print_format(inspection: &FormatInspection) {
         legacy.iter().map(|sst| sst.row_count).sum::<u64>(),
         legacy.iter().map(|sst| sst.size_bytes).sum::<u64>(),
     );
+    let with_key_columns = inspection
+        .node_ssts
+        .iter()
+        .filter(|sst| sst.property_pages_version == Some(2))
+        .count();
+    println!(
+        "node SSTs with key columns (3.7 layout): {with_key_columns}; to rewrite for the \
+         layout this process writes (NAMIDB_NODE_KEY_COLUMNS): {}",
+        inspection.rewrite_node_ssts().count()
+    );
 }
 
 async fn migrate_cmd(uri: &str, dry_run: bool) -> anyhow::Result<()> {
@@ -408,7 +424,7 @@ async fn migrate_cmd(uri: &str, dry_run: bool) -> anyhow::Result<()> {
         .await?;
     let inspection = inspect_storage_format(&store, &paths, &loaded.manifest).await?;
     print_format(&inspection);
-    let total = inspection.legacy_node_ssts().count();
+    let total = inspection.rewrite_node_ssts().count();
     if total == 0 {
         println!("nothing to migrate");
         return Ok(());
@@ -419,7 +435,7 @@ async fn migrate_cmd(uri: &str, dry_run: bool) -> anyhow::Result<()> {
     }
     // Running this command is the explicit upgrade.
     let mut writer = WriterSession::open(store, paths).await?;
-    let legacy = writer.compaction_basis().legacy_node_ssts().await?;
+    let legacy = writer.compaction_basis().rewrite_node_ssts().await?;
     let started = std::time::Instant::now();
     let (mut migrated, mut skipped) = (0usize, 0usize);
     for (index, sst) in legacy.iter().enumerate() {
@@ -446,9 +462,9 @@ async fn migrate_cmd(uri: &str, dry_run: bool) -> anyhow::Result<()> {
             step.elapsed().as_secs_f64(),
         );
     }
-    let remaining = writer.compaction_basis().legacy_node_ssts().await?.len();
+    let remaining = writer.compaction_basis().rewrite_node_ssts().await?.len();
     println!(
-        "migrated {migrated} node SST(s){} in {:.1}s; {remaining} left in the 2.x layout; \
+        "migrated {migrated} node SST(s){} in {:.1}s; {remaining} left to rewrite; \
          manifest v{}",
         if skipped > 0 {
             format!(" ({skipped} merged away meanwhile)")
@@ -944,7 +960,7 @@ fn print_rows(plan: Option<&namidb_query::LogicalPlan>, rows: &[namidb_query::Ro
     }
     let ordered: Vec<String> = match plan {
         Some(plan) => namidb_query::result_columns(plan, rows),
-        None => rows[0].bindings.keys().cloned().collect(),
+        None => rows[0].bindings.keys().map(|k| k.to_string()).collect(),
     };
     let columns: Vec<&String> = ordered.iter().collect();
     println!(

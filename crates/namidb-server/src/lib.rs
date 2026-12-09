@@ -16,6 +16,8 @@ pub mod bolt_timeout;
 mod build_sweep;
 // 3.6 fcy: CALL { } IN TRANSACTIONS and multi-statement requests.
 mod in_transactions;
+// 3.7: short HTTP reads on the runtime worker.
+mod inline_reads;
 // 3.6 fddl
 mod drop_constraint;
 // 3.6 fmw: concurrent auto-commit write statements.
@@ -53,7 +55,12 @@ mod rv_commit_tests;
 #[cfg(test)]
 mod s1_outcome_tests; // 3.6 S1
 pub mod shared;
+#[doc(hidden)]
+pub mod short_reads;
 mod single_tenant_warm;
+pub mod statement_cache;
+#[cfg(test)]
+pub(crate) mod test_process;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
 // on disconnect, per-request timeouts, inline group commit, trivial reads,
 // packed vector parameters).
@@ -88,10 +95,9 @@ use tracing::{error, info, warn};
 
 #[cfg(test)]
 use namidb_query::execute_write_staged_with_deadline;
-use namidb_query::{
-    execute_with_limits, parse as cypher_parse, plan as build_plan, Params, RuntimeValue,
-    StatsCatalog, WriteOutcome,
-};
+use namidb_query::{execute_with_limits, Params, RuntimeValue, StatsCatalog, WriteOutcome};
+#[cfg(test)]
+use namidb_query::{parse as cypher_parse, plan as build_plan};
 use namidb_storage::{Manifest, ManifestStore, SnapshotCell, SweepOptions, WriterSession};
 
 use crate::auth::{AuthConfig, Principal};
@@ -354,6 +360,9 @@ pub struct AppState {
     /// scratch. Shared across cloned `AppState`s (the router clones it per
     /// request) via the inner `Arc`, so all handlers hit one cache.
     catalog_cache: CatalogCache,
+    /// Parsed statements and their plans (3.7), per namespace like
+    /// `catalog_cache`.
+    statement_cache: Arc<statement_cache::StatementCache>,
     /// Accepted bearer tokens and their roles. Empty = open (no auth). Shared
     /// with the Bolt serving path so a read-only token cannot write over
     /// either protocol.
@@ -481,6 +490,7 @@ impl AppState {
             snapshot,
             compaction_scheduler: Arc::new(CompactionScheduler::new()),
             catalog_cache: Arc::new(std::sync::Mutex::new(None)),
+            statement_cache: Arc::default(),
             auth: Arc::new(auth),
             namespace,
             query_timeout: Duration::ZERO,
@@ -560,6 +570,7 @@ impl AppState {
             snapshot: ns.snapshot.clone(),
             compaction_scheduler: ns.compaction_scheduler.clone(),
             catalog_cache: ns.catalog_cache.clone(),
+            statement_cache: ns.statement_cache.clone(),
             auth: shared.auth.clone(),
             namespace: ns.namespace.clone(),
             query_timeout: shared.query_timeout,
@@ -727,7 +738,7 @@ impl AppState {
         let bytes = writer.memtable_bytes();
         self.memtable_bytes_gauge
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
-        if self.memtable_flush_bytes > 0 && bytes >= self.memtable_flush_bytes {
+        if flush_due(bytes, self.memtable_flush_bytes, self.memtable_stall_bytes) {
             self.flush_notify.notify_one();
         }
         self.write_stall_for(writer.max_l0_bucket_len(), bytes)
@@ -1102,7 +1113,7 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         .memory
         .attach_query_registry(Arc::clone(shared.metrics.queries()));
     let public = Router::new()
-        .route("/v0/version", get(version))
+        .route("/v0/version", get(version_multi))
         .route("/v0/metrics", get(metrics_handler_multi));
 
     // Multi-tenant namespace-scoped routes: /:namespace/v0/...
@@ -1396,6 +1407,19 @@ pub async fn run_with_memory_limits(
         );
         config.http_max_body_bytes = http_max_body_bytes;
     }
+    // 3.7 S2: size the flush build pool for this process's CPUs and memory.
+    let (flush_build_threads, flush_threads_explicit) =
+        namidb_storage::flush_pool::configure_flush_build_threads(memory_max_bytes);
+    info!(
+        flush_build_threads,
+        explicit = flush_threads_explicit,
+        soft_flush_trigger_bytes = memtable_flush_trigger(
+            config.memtable_flush_bytes,
+            config.memtable_stall_bytes,
+            soft_flush_enabled(),
+        ),
+        "flush build pool"
+    );
     // The restore point window is kept by the maintenance loop, before each
     // sweep. Without the loop nothing would keep it, and restore points
     // would silently never exist.
@@ -2334,6 +2358,20 @@ async fn serve_http(
     tls_config: Option<Arc<rustls::ServerConfig>>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    serve_http_with_grace(app, config, tls_config, shutdown_rx, HTTP_DRAIN_GRACE).await
+}
+
+/// How long the HTTP drain waits for requests still running after a
+/// shutdown signal, over TLS or not.
+const HTTP_DRAIN_GRACE: Duration = Duration::from_secs(10);
+
+async fn serve_http_with_grace(
+    app: Router,
+    config: Config,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_grace: Duration,
+) -> anyhow::Result<()> {
     let mut http_shutdown = shutdown_rx;
     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -2347,7 +2385,7 @@ async fn serve_http(
                     drain_signalled.store(true, std::sync::atomic::Ordering::Release);
                 }
                 info!("shutdown signalled, draining HTTPS requests…");
-                drain.graceful_shutdown(Some(Duration::from_secs(10)));
+                drain.graceful_shutdown(Some(drain_grace));
             });
             let rustls = axum_server::tls_rustls::RustlsConfig::from_config(server_config);
             info!(addr = %config.listen, "namidb-server listening (TLS)");
@@ -2360,14 +2398,32 @@ async fn serve_http(
             let listener = TcpListener::bind(config.listen).await?;
             info!(addr = %config.listen, "namidb-server listening");
             let drain_signalled = Arc::clone(&signalled);
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    if http_shutdown.wait_for(|stop| *stop).await.is_ok() {
-                        drain_signalled.store(true, std::sync::atomic::Ordering::Release);
+            let mut drain_deadline = http_shutdown.clone();
+            let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+                if http_shutdown.wait_for(|stop| *stop).await.is_ok() {
+                    drain_signalled.store(true, std::sync::atomic::Ordering::Release);
+                }
+                info!("shutdown signalled, draining HTTP requests…");
+            });
+            // The graceful drain alone waits for every open request, and an
+            // admin compaction, backup or long read can run for minutes: a
+            // SIGTERM then ended only with the supervisor's SIGKILL. Bound it
+            // as the TLS listener always has; what is still running is left to
+            // the runtime shutdown in `main`.
+            tokio::select! {
+                served = std::future::IntoFuture::into_future(serve) => served?,
+                () = async move {
+                    if drain_deadline.wait_for(|stop| *stop).await.is_err() {
+                        std::future::pending::<()>().await;
                     }
-                    info!("shutdown signalled, draining HTTP requests…");
-                })
-                .await?;
+                    tokio::time::sleep(drain_grace).await;
+                } => {
+                    warn!(
+                        grace_secs = drain_grace.as_secs_f64(),
+                        "HTTP requests still running after the drain grace; stopping without them"
+                    );
+                }
+            }
         }
     }
     if !signalled.load(std::sync::atomic::Ordering::Acquire) {
@@ -2844,6 +2900,10 @@ fn plan_error_response(e: &namidb_query::LowerError) -> Response {
 ///
 /// `NAMIDB_MAX_CONCURRENT_SCANS` overrides the default of 4; `0` disables
 /// the gate.
+///
+/// Since 3.7 only a scan that can hold a large working set takes a permit
+/// ([`scan_needs_permit`]): a scan of a label the statistics catalog counts
+/// below `NAMIDB_SCAN_GATE_MIN_ROWS` nodes passes free.
 fn scan_gate() -> Option<&'static tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Option<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
@@ -2862,6 +2922,76 @@ fn scan_gate() -> Option<&'static tokio::sync::Semaphore> {
 pub(crate) fn plan_contains_node_scan(plan: &namidb_query::LogicalPlan) -> bool {
     matches!(plan, namidb_query::LogicalPlan::NodeScan { .. })
         || plan.children().into_iter().any(plan_contains_node_scan)
+}
+
+/// Env knob: the smallest scan, in nodes of the scanned label, that takes a
+/// permit of the scan gate ([`scan_gate`]).
+const SCAN_GATE_MIN_ROWS_ENV: &str = "NAMIDB_SCAN_GATE_MIN_ROWS";
+
+/// Default of [`SCAN_GATE_MIN_ROWS_ENV`]. The gate exists for scans of
+/// about a million rows (several of them at once collapsed a server); a
+/// label a tenth of that size holds tens of MiB at most, which the read
+/// admission gate and the memory governor already bound, while metering it
+/// queued small lookups (a few thousand tags or countries) behind each
+/// other for no protection at all.
+const DEFAULT_SCAN_GATE_MIN_ROWS: u64 = 100_000;
+
+/// [`SCAN_GATE_MIN_ROWS_ENV`], read once. `0` meters every scan, as before
+/// 3.7.
+fn scan_gate_min_rows() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var(SCAN_GATE_MIN_ROWS_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SCAN_GATE_MIN_ROWS)
+    })
+}
+
+/// The node count of the largest label the plan scans (subplans included),
+/// from the statistics catalog: `Some(0)` when the plan has no `NodeScan`,
+/// `None` when a scanned label is unknown to the catalog (no flushed node
+/// of that label yet, or no catalog at all), which the caller must treat as
+/// large. A scan without a label counts every node.
+///
+/// The catalog counts flushed nodes only. What it misses is the unflushed
+/// memtable, which `NAMIDB_MEMTABLE_FLUSH_BYTES` and the write stall bound
+/// on their own.
+pub(crate) fn largest_scanned_label(
+    plan: &namidb_query::LogicalPlan,
+    catalog: Option<&StatsCatalog>,
+) -> Option<u64> {
+    let own = match plan {
+        namidb_query::LogicalPlan::NodeScan { label, .. } => {
+            let catalog = catalog?;
+            match label {
+                Some(label) => catalog.label(label)?.node_count,
+                None if catalog.label_names().next().is_none() => return None,
+                None => catalog.total_nodes(),
+            }
+        }
+        _ => 0,
+    };
+    plan.children().into_iter().try_fold(own, |largest, child| {
+        Some(largest.max(largest_scanned_label(child, catalog)?))
+    })
+}
+
+/// Whether a read with this plan takes a scan permit: it scans a label of
+/// at least `min_rows` nodes, or a label the catalog cannot size. With
+/// `min_rows == 0` every plan holding a `NodeScan` does.
+pub(crate) fn scan_needs_permit(
+    plan: &namidb_query::LogicalPlan,
+    catalog: Option<&StatsCatalog>,
+    min_rows: u64,
+) -> bool {
+    if !plan_contains_node_scan(plan) {
+        return false;
+    }
+    if min_rows == 0 {
+        return true;
+    }
+    largest_scanned_label(plan, catalog).is_none_or(|rows| rows >= min_rows)
 }
 
 /// Process-wide bound on CONCURRENT READ EXECUTION (fourth field report,
@@ -3084,6 +3214,18 @@ pub struct ReadAdmission {
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
     /// Counts this read in [`namidb_storage::load`] while it executes.
     _load: namidb_storage::load::AdmittedRead,
+    /// A short-read-lane candidate's learning ticket: records how long the
+    /// read held its slot when the admission is dropped. Declared after the
+    /// permits so it is dropped after them; it only measures.
+    _short: Option<short_reads::Ticket>,
+}
+
+impl ReadAdmission {
+    /// Whether this read holds a permit of the scan gate.
+    #[doc(hidden)]
+    pub fn holds_scan_permit(&self) -> bool {
+        self._scan.is_some()
+    }
 }
 
 /// Admit one read: bounded wait on the namespace's own gate (when one is
@@ -3113,10 +3255,7 @@ pub async fn acquire_read_admission_until(
 ) -> Result<ReadAdmission, &'static str> {
     acquire_read_admission_with_memory(plan, namespace_gate, None, deadline)
         .await
-        .map_err(|refusal| match refusal {
-            AdmissionRefused::Queue(gate) => gate,
-            AdmissionRefused::Memory(_) => "NAMIDB_MEMORY_MAX_BYTES",
-        })
+        .map_err(AdmissionRefused::knob)
 }
 
 /// Why a read left the admission queue without a slot.
@@ -3127,6 +3266,17 @@ pub enum AdmissionRefused {
     Queue(&'static str),
     /// A slot, but no memory headroom within the window.
     Memory(memory::MemoryPressure),
+}
+
+impl AdmissionRefused {
+    /// The knob of the gate that turned the read away.
+    #[doc(hidden)]
+    pub fn knob(self) -> &'static str {
+        match self {
+            AdmissionRefused::Queue(gate) => gate,
+            AdmissionRefused::Memory(_) => "NAMIDB_MEMORY_MAX_BYTES",
+        }
+    }
 }
 
 /// [`acquire_read_admission_until`] that also waits, holding its slot, for
@@ -3141,7 +3291,26 @@ pub async fn acquire_read_admission_with_memory(
     memory: Option<&Arc<memory::MemoryGovernor>>,
     deadline: tokio::time::Instant,
 ) -> Result<ReadAdmission, AdmissionRefused> {
-    let admission = acquire_read_slots(plan, namespace_gate, deadline)
+    acquire_read_admission_for_statement(plan, None, namespace_gate, memory, deadline, None).await
+}
+
+/// [`acquire_read_admission_with_memory`] for a statement whose text is
+/// known: `statement_key` ([`short_reads::statement_key`]) lets an anchored
+/// read that has run short recently take the short-read lane
+/// ([`short_reads`]) while every read slot is taken. `catalog` is the
+/// statistics catalog the plan was optimized against: with it, a scan of a
+/// small label takes no scan permit ([`scan_needs_permit`]); without it,
+/// every scan does.
+#[doc(hidden)]
+pub async fn acquire_read_admission_for_statement(
+    plan: &namidb_query::LogicalPlan,
+    statement_key: Option<u64>,
+    namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
+    memory: Option<&Arc<memory::MemoryGovernor>>,
+    deadline: tokio::time::Instant,
+    catalog: Option<&StatsCatalog>,
+) -> Result<ReadAdmission, AdmissionRefused> {
+    let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
         .await
         .map_err(AdmissionRefused::Queue)?;
     if let Some(memory) = memory {
@@ -3155,8 +3324,10 @@ pub async fn acquire_read_admission_with_memory(
 
 async fn acquire_read_slots(
     plan: &namidb_query::LogicalPlan,
+    statement_key: Option<u64>,
     namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
     deadline: tokio::time::Instant,
+    catalog: Option<&StatsCatalog>,
 ) -> Result<ReadAdmission, &'static str> {
     // A storage-free read never waits for a slot behind heavy reads.
     if let Some(trivial) = statement::try_trivial_admission(plan) {
@@ -3166,8 +3337,11 @@ async fn acquire_read_slots(
             _admission: None,
             _scan: None,
             _load: namidb_storage::load::AdmittedRead::enter(),
+            _short: None,
         });
     }
+    let mut short = short_reads::Ticket::for_plan(plan, statement_key);
+    let mut on_short_lane = false;
     // A read counts as queued (`namidb_storage::load`) only while it
     // actually waits: a gate with a free permit hands it over at once.
     let namespace = match namespace_gate {
@@ -3187,22 +3361,85 @@ async fn acquire_read_slots(
         None => None,
         Some(gate) => match gate.try_acquire() {
             Ok(permit) => Some(permit),
-            Err(_) => {
-                let _queued = namidb_storage::load::QueuedRead::enter();
-                match tokio::time::timeout_at(deadline, gate.acquire()).await {
-                    Ok(permit) => Some(permit.expect("read admission gate is never closed")),
-                    Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
-                }
-            }
+            // Every read slot is taken: a bounded point read takes a slot
+            // of the point-read lane instead, now or as soon as either a
+            // read slot or a lane slot frees up.
+            Err(_) => match statement::point_read_lane(plan) {
+                Some(lane) => match lane.try_acquire() {
+                    Ok(permit) => {
+                        statement::count_point_read_on_lane();
+                        Some(permit)
+                    }
+                    Err(_) => {
+                        let _queued = namidb_storage::load::QueuedRead::enter();
+                        let either = async {
+                            tokio::select! {
+                                permit = gate.acquire() => permit,
+                                permit = lane.acquire() => {
+                                    statement::count_point_read_on_lane();
+                                    permit
+                                }
+                            }
+                        };
+                        match tokio::time::timeout_at(deadline, either).await {
+                            Ok(permit) => {
+                                Some(permit.expect("read admission gates are never closed"))
+                            }
+                            Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                        }
+                    }
+                },
+                // Not a point read: an anchored read that has run short
+                // recently takes a slot of the short-read lane instead.
+                None => match short_reads::short_read_gate()
+                    .filter(|_| short.as_ref().is_some_and(short_reads::Ticket::eligible))
+                {
+                    Some(lane) => match lane.try_acquire() {
+                        Ok(permit) => {
+                            on_short_lane = true;
+                            Some(permit)
+                        }
+                        Err(_) => {
+                            let _queued = namidb_storage::load::QueuedRead::enter();
+                            let either = async {
+                                tokio::select! {
+                                    permit = gate.acquire() => (permit, false),
+                                    permit = lane.acquire() => (permit, true),
+                                }
+                            };
+                            match tokio::time::timeout_at(deadline, either).await {
+                                Ok((permit, lane)) => {
+                                    on_short_lane = lane;
+                                    Some(permit.expect("read admission gates are never closed"))
+                                }
+                                Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                            }
+                        }
+                    },
+                    None => {
+                        let _queued = namidb_storage::load::QueuedRead::enter();
+                        match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                            Ok(permit) => {
+                                Some(permit.expect("read admission gate is never closed"))
+                            }
+                            Err(_) => return Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
+                        }
+                    }
+                },
+            },
         },
     };
-    let scan = acquire_scan_permit(plan).await;
+    let scan = acquire_scan_permit(plan, catalog).await;
+    if let Some(short) = short.as_mut() {
+        short.admitted(on_short_lane);
+    }
     Ok(ReadAdmission {
         _trivial: None,
         _namespace: namespace,
         _admission: admission,
         _scan: scan,
         _load: namidb_storage::load::AdmittedRead::enter(),
+        _short: short,
     })
 }
 
@@ -3251,13 +3488,15 @@ pub(crate) fn admission_exhausted_observation(
     }
 }
 
-/// Acquire a scan permit when the plan needs one. Holding the returned
-/// guard for the duration of execution is the whole contract.
+/// Acquire a scan permit when the plan needs one ([`scan_needs_permit`]).
+/// Holding the returned guard for the duration of execution is the whole
+/// contract.
 pub(crate) async fn acquire_scan_permit(
     plan: &namidb_query::LogicalPlan,
+    catalog: Option<&StatsCatalog>,
 ) -> Option<tokio::sync::SemaphorePermit<'static>> {
     let gate = scan_gate()?;
-    if !plan_contains_node_scan(plan) {
+    if !scan_needs_permit(plan, catalog, scan_gate_min_rows()) {
         return None;
     }
     // The semaphore is never closed, so acquire cannot fail.
@@ -3383,6 +3622,46 @@ const MEMTABLE_HARD_FACTOR: usize = 2;
 /// (`0` = no bound).
 pub(crate) fn memtable_hard_bytes(stall_bytes: usize) -> usize {
     stall_bytes.saturating_mul(MEMTABLE_HARD_FACTOR)
+}
+
+/// `NAMIDB_MEMTABLE_SOFT_FLUSH`: `0`/`false`/`off`/`no` restores the 3.6
+/// trigger (only `--memtable-flush-bytes` starts an early flush).
+pub(crate) const MEMTABLE_SOFT_FLUSH_ENV: &str = "NAMIDB_MEMTABLE_SOFT_FLUSH";
+
+fn soft_flush_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var(MEMTABLE_SOFT_FLUSH_ENV)
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// The memtable size at which a committed write starts a flush (`0` =
+/// never): `--memtable-flush-bytes`, and (3.7 S2) at the latest half of the
+/// hard bound, so a flush is under way well before writes have to wait for
+/// one, also when the byte trigger is off or set above the stall threshold.
+pub(crate) fn memtable_flush_trigger(flush_bytes: usize, stall_bytes: usize, soft: bool) -> usize {
+    let soft_bytes = if soft {
+        memtable_hard_bytes(stall_bytes) / 2
+    } else {
+        0
+    };
+    match (flush_bytes, soft_bytes) {
+        (0, soft) => soft,
+        (bytes, 0) => bytes,
+        (bytes, soft) => bytes.min(soft),
+    }
+}
+
+/// Whether a memtable of `bytes` should wake the flush task now.
+pub(crate) fn flush_due(bytes: usize, flush_bytes: usize, stall_bytes: usize) -> bool {
+    let trigger = memtable_flush_trigger(flush_bytes, stall_bytes, soft_flush_enabled());
+    trigger > 0 && bytes >= trigger
 }
 
 /// How often a write held back by a full memtable re-checks it.
@@ -4261,6 +4540,9 @@ struct HealthResponse {
     /// checkpoint on the next open (`NAMIDB_SEARCH_BUILD_CHECKPOINT_SECS`), but
     /// loses the work since that checkpoint, and other builds start over.
     search_builds_in_flight: Vec<SearchBuildHealth>,
+    /// The namespace's storage format stamp (3.7; `null` for a manifest
+    /// written before stamps existed).
+    namespace_storage_format: Option<StorageFormatStamp>,
 }
 
 /// One entry of [`HealthResponse::search_builds_in_flight`].
@@ -4312,6 +4594,7 @@ fn health_response(
         memory_max_bytes: memory.max_bytes(),
         memory_pressure,
         search_builds_in_flight: search_builds_in_flight(),
+        namespace_storage_format: StorageFormatStamp::of(manifest),
     };
     let code = if degraded {
         StatusCode::SERVICE_UNAVAILABLE
@@ -4362,22 +4645,78 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 struct VersionResponse {
     version: &'static str,
     build_target: &'static str,
-    /// Newest storage format this build reads, and the one it writes (see
-    /// `namidb_storage::format`). A namespace whose manifest stamp needs a
-    /// newer `min_reader_version` is refused with 409.
+    /// The storage format stamp of the namespace this server serves, from
+    /// its latest published manifest (3.7). Absent on the multi-tenant
+    /// server, which serves many (each namespace's `/v0/health` carries its
+    /// own), and `null` for a manifest written before stamps existed (3.3.1
+    /// and older).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespace_storage_format: Option<Option<StorageFormatStamp>>,
+    /// The newest storage format this build reads and writes (3.7). A
+    /// namespace whose stamp needs a newer reader is refused with 409.
+    build_newest_storage_format: u32,
+    /// The format a node SST this process writes now raises a namespace to
+    /// (3.7): the key-column format (4) with `NAMIDB_NODE_KEY_COLUMNS` on,
+    /// the base format (2) with it off.
+    build_writes_storage_format: u32,
+    /// The stamp this build gives a namespace that uses no feature format
+    /// (3.7; the 3.6 `storage_format` field under a name that says so).
+    build_base_storage_format: u32,
+    /// Deprecated alias of `build_base_storage_format`, kept for older
+    /// clients: a build constant, not the namespace's format.
     storage_format: u32,
-    /// Newest storage format this build reads (a namespace raises its stamp
-    /// to a feature format only once it uses that feature).
+    /// Deprecated alias of `build_newest_storage_format`.
     newest_storage_format: u32,
 }
 
-async fn version() -> impl IntoResponse {
-    Json(VersionResponse {
+/// A namespace's storage format stamp (`namidb_storage::StorageFormat`), as
+/// `/v0/version` and `/v0/health` report it.
+#[derive(Serialize)]
+pub(crate) struct StorageFormatStamp {
+    /// Format the writer of the latest manifest wrote with.
+    version: u32,
+    /// Oldest format a reader must support to read the namespace.
+    min_reader_version: u32,
+    /// Oldest format a writer must support to commit on top of it.
+    min_writer_version: u32,
+    /// Release that committed the latest manifest.
+    written_by: String,
+}
+
+impl StorageFormatStamp {
+    pub(crate) fn of(manifest: &Manifest) -> Option<Self> {
+        manifest.storage_format.as_ref().map(|stamp| Self {
+            version: stamp.version,
+            min_reader_version: stamp.min_reader_version,
+            min_writer_version: stamp.min_writer_version,
+            written_by: stamp.written_by.clone(),
+        })
+    }
+}
+
+fn version_response(namespace: Option<&Manifest>) -> VersionResponse {
+    let base = namidb_storage::STORAGE_FORMAT_VERSION;
+    let newest = namidb_storage::format::NEWEST_STORAGE_FORMAT_VERSION;
+    VersionResponse {
         version: env!("CARGO_PKG_VERSION"),
         build_target: env!("CARGO_PKG_NAME"),
-        storage_format: namidb_storage::STORAGE_FORMAT_VERSION,
-        newest_storage_format: namidb_storage::format::NEWEST_STORAGE_FORMAT_VERSION,
-    })
+        namespace_storage_format: namespace.map(StorageFormatStamp::of),
+        build_newest_storage_format: newest,
+        build_writes_storage_format: namidb_storage::format::node_sst_write_format(),
+        build_base_storage_format: base,
+        storage_format: base,
+        newest_storage_format: newest,
+    }
+}
+
+async fn version(State(state): State<AppState>) -> impl IntoResponse {
+    let owned = state.snapshot.load();
+    Json(version_response(Some(&owned.manifest().manifest)))
+}
+
+/// `/v0/version` of the multi-tenant server: the build's formats only.
+async fn version_multi() -> impl IntoResponse {
+    Json(version_response(None))
 }
 
 /// Prometheus scrape endpoint. Renders the process query metrics in the text
@@ -5615,21 +5954,25 @@ async fn cypher_one(
         .metrics
         .queries()
         .register(Protocol::Http, &state.namespace, &req.query);
+    // 3.7 o-replica: the snapshot a replica read moves to once it has its
+    // read slot.
+    let repin = replica_answer::RepinSlot::default();
     let obs = namidb_storage::cancel::with_cancel_flag(
         registered.cancel_flag(),
-        run_cypher(state, &req, principal),
+        repin.scope(run_cypher(state, &req, principal)),
     )
     .await;
     drop(registered);
     state
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    let ticket = ticket.map(|admitted| repin.ticket(admitted));
     // Read after the statement finished: at or above the version a write
     // committed or a read served.
     replica::stamp_read(
         version_token::stamp_version(obs.response, state.snapshot.manifest_version()),
         state.replica.as_ref(),
-        ticket,
+        ticket.as_ref(),
     )
 }
 
@@ -5896,7 +6239,7 @@ async fn run_write_section(
 async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal) -> ObservedQuery {
     let started = std::time::Instant::now();
 
-    let parsed = match cypher_parse(&req.query) {
+    let parsed = match state.statement_cache.parse(&req.query) {
         Ok(p) => p,
         Err(errs) => {
             let first = &errs[0];
@@ -6104,7 +6447,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     // Plan against the latest published snapshot — no writer lock yet.
     let owned = state.snapshot.load();
     let catalog = state.catalog_for(&owned.manifest().manifest);
-    let plan = match build_plan(&parsed, &catalog) {
+    let plan = match state.statement_cache.plan(
+        &req.query,
+        &parsed,
+        owned.manifest().manifest.version,
+        &catalog,
+    ) {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
@@ -6210,7 +6558,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let disconnect = statement::DisconnectCancel::arm(&cancel_flag);
         let section = {
             let state = state.clone();
-            let plan = plan.clone();
+            let plan = (*plan).clone();
             tokio::spawn(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section(state, plan, params, writer, write_timeout),
@@ -6288,12 +6636,15 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // actually stopped, so disconnect churn cannot run more reads than
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(state.query_timeout));
+        let statement_key = short_reads::statement_key(&req.query);
         let admission = Arc::new(
-            match acquire_read_admission_with_memory(
+            match acquire_read_admission_for_statement(
                 &plan,
+                Some(statement_key),
                 state.query_gate.as_ref(),
                 Some(&state.memory),
                 request.deadline,
+                Some(&catalog),
             )
             .await
             {
@@ -6301,14 +6652,50 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 Err(refusal) => return admission_refused_observation(started, refusal),
             },
         );
+        // 3.7 o-replica: a replica read that waited for its slot moves to
+        // the snapshot published now (`replica_answer::newer_snapshot`).
+        let (owned, plan) = match replica_answer::newer_snapshot(
+            state.replica.as_ref(),
+            &state.snapshot,
+            owned.manifest().manifest.version,
+        ) {
+            Some(newer) => {
+                let manifest = &newer.snapshot().manifest().manifest;
+                let catalog = state.catalog_for(manifest);
+                match state
+                    .statement_cache
+                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                {
+                    // The plan it runs is the one the authorization hook
+                    // judged: a re-planned read is checked again, and keeps
+                    // its first plan if the hook does not allow it.
+                    Ok(replanned)
+                        if !replanned.contains_write()
+                            && state
+                                .authz
+                                .check(principal, &state.namespace, &replanned)
+                                .await
+                                .is_ok() =>
+                    {
+                        // The planned snapshot is let go at once.
+                        drop(owned);
+                        (newer.commit(), replanned)
+                    }
+                    _ => (owned, plan),
+                }
+            }
+            None => (owned, plan),
+        };
         // Working-memory budget (#203): held until the response body is
         // built below, which charges its own copies of the result.
         let budget = state.memory.query_budget();
         // On a thread of its own: a client that disconnects (or the request
         // timeout) drops this future, which cancels the query.
-        let plan = Arc::new(plan);
         let hints = namidb_query::AutoIndexHints::new();
-        let result = isolate::run_read_isolated({
+        // 3.7 (`inline_reads`): a statement whose recent runs were very
+        // short runs on this worker; every other read on its own thread.
+        let inline = inline_reads::try_inline(&plan, statement_key);
+        let read = {
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
@@ -6323,6 +6710,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             let body_on_thread = read_body::on_query_thread();
             async move {
                 let _admission = admission;
+                let timing = inline_reads::Timing::start(&plan, statement_key);
                 let rows = {
                     let snap = owned.borrow();
                     namidb_query::with_auto_index_hints(
@@ -6340,10 +6728,16 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 // query's thread (`read_body`).
                 let output =
                     rows.and_then(|rows| read_body::ReadOutput::build(&plan, rows, body_on_thread));
+                if let Some(timing) = timing {
+                    timing.finish();
+                }
                 (elapsed, output)
             }
-        })
-        .await;
+        };
+        let result = match inline {
+            Some(_slot) => read.await,
+            None => isolate::run_read_isolated(read).await,
+        };
         auto_index::offer(&state.auto_index_target(), hints.take());
         let (elapsed, result) = result;
         match result {
@@ -6681,6 +7075,13 @@ struct AdminSweepRequest {
     /// `--sweep-delete`.
     #[serde(default)]
     dry_run: Option<bool>,
+    /// Restore point thinning (`--sweep-thin-accelerators`) for this sweep.
+    /// `true` on a dry run reports what thinning would mark and delete even
+    /// when the server's flag is off (with the default grace and cap); a
+    /// deleting sweep may ask for it only when the flag is on. `false` turns
+    /// it off for this sweep. Absent: the server's setting.
+    #[serde(default)]
+    thin_accelerators: Option<bool>,
 }
 
 /// Smallest `min_age` an admin sweep runs with, whatever the request asks
@@ -6711,13 +7112,47 @@ impl AdminSweepRequest {
             .map(Duration::from_secs)
             .unwrap_or(settings.min_age)
             .max(ADMIN_SWEEP_MIN_AGE_FLOOR);
+        let delete = self.delete(&settings);
+        let thin = match self.thin_accelerators {
+            Some(false) => None,
+            Some(true) if !delete => settings
+                .guards
+                .thin
+                .or(Some(namidb_storage::ThinOptions::default())),
+            _ => settings.guards.thin,
+        };
         SweepOptions {
             exact_window: self.exact_window,
             min_age,
             superseded_min_age: settings.superseded_min_age.min(min_age),
-            delete: self.dry_run.map_or(settings.delete, |dry_run| !dry_run),
+            delete,
+            thin,
             ..settings.options(horizon)
         }
+    }
+
+    fn delete(&self, settings: &maintenance::SweepSettings) -> bool {
+        self.dry_run.map_or(settings.delete, |dry_run| !dry_run)
+    }
+
+    /// A deleting sweep cannot turn thinning on: only the server's flag can.
+    #[allow(clippy::result_large_err)] // the Err is the finished HTTP response
+    fn check_thin(&self, settings: &maintenance::SweepSettings) -> Result<(), Response> {
+        if self.thin_accelerators == Some(true)
+            && self.delete(settings)
+            && settings.guards.thin.is_none()
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "restore point thinning is off on this server \
+                            (--sweep-thin-accelerators); only a dry run may ask for it"
+                        .into(),
+                }),
+            )
+                .into_response());
+        }
+        Ok(())
     }
 }
 
@@ -6777,6 +7212,9 @@ async fn admin_sweep_run(
     settings: maintenance::SweepSettings,
     request: &AdminSweepRequest,
 ) -> Response {
+    if let Err(response) = request.check_thin(&settings) {
+        return response;
+    }
     if let Err(response) = await_writer_claim(&target).await {
         return response;
     }
@@ -6827,7 +7265,7 @@ fn admin_sweep_forbidden() -> Response {
 /// `POST /v0/admin/sweep` — run the orphan sweep now and return its report.
 ///
 /// Optional JSON body `{ "exact_window": bool, "min_age_secs": u64,
-/// "dry_run": bool }`. `exact_window` reclaims garbage inside the restore
+/// "dry_run": bool, "thin_accelerators": bool }`. `exact_window` reclaims garbage inside the restore
 /// point window (one manifest read per version in it). Outside the request
 /// timeout like the other maintenance routes: the sweep waits for an
 /// in-flight compaction pass to install first.
@@ -8001,15 +8439,19 @@ async fn dispatch_cypher_multi(
         .metrics
         .queries()
         .register(Protocol::Http, namespace, &req.query);
+    // 3.7 o-replica: the snapshot a replica read moves to once it has its
+    // read slot.
+    let repin = replica_answer::RepinSlot::default();
     let obs = namidb_storage::cancel::with_cancel_flag(
         registered.cancel_flag(),
-        run_cypher_multi(&ns_state, shared, &req, principal),
+        repin.scope(run_cypher_multi(&ns_state, shared, &req, principal)),
     )
     .await;
     drop(registered);
     shared
         .metrics
         .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    let ticket = ticket.map(|admitted| repin.ticket(&admitted));
     replica::stamp_read(
         version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version()),
         ns_state.replica.as_ref(),
@@ -8232,7 +8674,11 @@ async fn run_write_section_multi(
                 let ack = group.register(&writer);
                 drop(arrival);
                 let bytes = writer.memtable_bytes();
-                if shared.memtable_flush_bytes > 0 && bytes >= shared.memtable_flush_bytes {
+                if flush_due(
+                    bytes,
+                    shared.memtable_flush_bytes,
+                    shared.memtable_stall_bytes,
+                ) {
                     ns_state.flush_notify.notify_one();
                 }
                 let stall = shared.write_stall_for(writer.max_l0_bucket_len(), bytes);
@@ -8313,7 +8759,11 @@ async fn run_write_section_multi(
             Ok(_) => {
                 ns_state.snapshot.store(writer.owned_snapshot());
                 let bytes = writer.memtable_bytes();
-                if shared.memtable_flush_bytes > 0 && bytes >= shared.memtable_flush_bytes {
+                if flush_due(
+                    bytes,
+                    shared.memtable_flush_bytes,
+                    shared.memtable_stall_bytes,
+                ) {
                     ns_state.flush_notify.notify_one();
                 }
                 shared.write_stall_for(writer.max_l0_bucket_len(), bytes)
@@ -8359,7 +8809,7 @@ async fn run_cypher_multi(
 ) -> ObservedQuery {
     let started = std::time::Instant::now();
 
-    let parsed = match cypher_parse(&req.query) {
+    let parsed = match ns_state.statement_cache.parse(&req.query) {
         Ok(p) => p,
         Err(errs) => {
             let first = &errs[0];
@@ -8576,7 +9026,12 @@ async fn run_cypher_multi(
     // O(ssts)), so a read-heavy namespace does not rebuild it every query.
     let owned = ns_state.snapshot.load();
     let catalog = ns_state.catalog_for(&owned.manifest().manifest);
-    let plan = match build_plan(&parsed, &catalog) {
+    let plan = match ns_state.statement_cache.plan(
+        &req.query,
+        &parsed,
+        owned.manifest().manifest.version,
+        &catalog,
+    ) {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
@@ -8674,7 +9129,7 @@ async fn run_cypher_multi(
         let section = {
             let ns_state = Arc::clone(ns_state);
             let shared = shared.clone();
-            let plan = plan.clone();
+            let plan = (*plan).clone();
             tokio::spawn(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section_multi(ns_state, shared, plan, params, writer, write_timeout),
@@ -8749,11 +9204,13 @@ async fn run_cypher_multi(
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(shared.query_timeout));
         let admission = Arc::new(
-            match acquire_read_admission_with_memory(
+            match acquire_read_admission_for_statement(
                 &plan,
+                Some(short_reads::statement_key(&req.query)),
                 ns_state.query_gate.as_ref(),
                 Some(&shared.memory),
                 request.deadline,
+                Some(&catalog),
             )
             .await
             {
@@ -8761,12 +9218,44 @@ async fn run_cypher_multi(
                 Err(refusal) => return admission_refused_observation(started, refusal),
             },
         );
+        // 3.7 o-replica: a replica read that waited for its slot moves to
+        // the snapshot published now (`replica_answer::newer_snapshot`).
+        let (owned, plan) = match replica_answer::newer_snapshot(
+            ns_state.replica.as_ref(),
+            &ns_state.snapshot,
+            owned.manifest().manifest.version,
+        ) {
+            Some(newer) => {
+                let manifest = &newer.snapshot().manifest().manifest;
+                let catalog = ns_state.catalog_for(manifest);
+                match ns_state
+                    .statement_cache
+                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                {
+                    // A re-planned read is authorized again (see
+                    // `run_cypher`).
+                    Ok(replanned)
+                        if !replanned.contains_write()
+                            && shared
+                                .authz
+                                .check(principal, &ns_state.namespace, &replanned)
+                                .await
+                                .is_ok() =>
+                    {
+                        // The planned snapshot is let go at once.
+                        drop(owned);
+                        (newer.commit(), replanned)
+                    }
+                    _ => (owned, plan),
+                }
+            }
+            None => (owned, plan),
+        };
         // Working-memory budget (#203): held until the response body is
         // built below, which charges its own copies of the result.
         let budget = shared.memory.query_budget();
         // On a thread of its own: a client that disconnects (or the request
         // timeout) drops this future, which cancels the query.
-        let plan = Arc::new(plan);
         let hints = namidb_query::AutoIndexHints::new();
         let result = isolate::run_read_isolated({
             let plan = Arc::clone(&plan);
@@ -9084,10 +9573,23 @@ fn row_values(rows: &[namidb_query::Row]) -> Vec<serde_json::Map<String, serde_j
         .map(|r| {
             r.bindings
                 .iter()
-                .map(|(k, v)| (k.clone(), runtime_to_json(v)))
+                .map(|(k, v)| (k.to_string(), runtime_to_json(v)))
                 .collect::<serde_json::Map<_, _>>()
         })
         .collect()
+}
+
+/// A float as JSON: a number, or for NaN and the infinities the string
+/// [`namidb_query::exec::value::json_non_finite`] names (null under
+/// `NAMIDB_JSON_NONFINITE_NULL=1`).
+fn json_float(f: f64) -> serde_json::Value {
+    match serde_json::Number::from_f64(f) {
+        Some(n) => serde_json::Value::Number(n),
+        None => namidb_query::exec::value::json_non_finite(f)
+            .map_or(serde_json::Value::Null, |s| {
+                serde_json::Value::String(s.into())
+            }),
+    }
 }
 
 fn runtime_to_json(v: &RuntimeValue) -> serde_json::Value {
@@ -9096,32 +9598,18 @@ fn runtime_to_json(v: &RuntimeValue) -> serde_json::Value {
         RuntimeValue::Null => J::Null,
         RuntimeValue::Bool(b) => J::Bool(*b),
         RuntimeValue::Integer(n) => J::Number((*n).into()),
-        RuntimeValue::Float(f) => serde_json::Number::from_f64(*f)
-            .map(J::Number)
-            .unwrap_or(J::Null),
+        RuntimeValue::Float(f) => json_float(*f),
         RuntimeValue::String(s) => J::String(s.clone()),
         RuntimeValue::Bytes(b) => {
             use base64::Engine as _;
             J::String(base64::engine::general_purpose::STANDARD.encode(b))
         }
-        RuntimeValue::Vector(v) => J::Array(
-            v.iter()
-                .map(|x| {
-                    serde_json::Number::from_f64(*x as f64)
-                        .map(J::Number)
-                        .unwrap_or(J::Null)
-                })
-                .collect(),
-        ),
+        RuntimeValue::Vector(v) => J::Array(v.iter().map(|x| json_float(*x as f64)).collect()),
         // Dequantize int8 to floats so HTTP clients see a float vector.
         RuntimeValue::Vector8 { codes, scale } => J::Array(
             codes
                 .iter()
-                .map(|&c| {
-                    serde_json::Number::from_f64(c as f64 * *scale as f64)
-                        .map(J::Number)
-                        .unwrap_or(J::Null)
-                })
+                .map(|&c| json_float(c as f64 * *scale as f64))
                 .collect(),
         ),
         RuntimeValue::List(items) => J::Array(items.iter().map(runtime_to_json).collect()),
@@ -9165,7 +9653,7 @@ fn runtime_to_json(v: &RuntimeValue) -> serde_json::Value {
             let props: serde_json::Map<String, J> = n
                 .properties
                 .iter()
-                .map(|(k, v)| (k.clone(), runtime_to_json(v)))
+                .map(|(k, v)| (k.to_owned(), runtime_to_json(v)))
                 .collect();
             o.insert("properties".into(), J::Object(props));
             J::Object(o)
@@ -9200,6 +9688,38 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    // 3.7: NaN and the infinities are strings, not null, in JSON rows.
+    #[test]
+    fn non_finite_floats_render_as_strings_in_json() {
+        use serde_json::json;
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Float(f64::NAN)),
+            json!("NaN")
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Float(f64::INFINITY)),
+            json!("Infinity")
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Float(f64::NEG_INFINITY)),
+            json!("-Infinity")
+        );
+        assert_eq!(runtime_to_json(&RuntimeValue::Float(1.5)), json!(1.5));
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::List(vec![
+                RuntimeValue::Float(f64::NAN),
+                RuntimeValue::Map(
+                    [("x".to_string(), RuntimeValue::Float(f64::NEG_INFINITY))].into()
+                ),
+            ])),
+            json!(["NaN", {"x": "-Infinity"}])
+        );
+        assert_eq!(
+            runtime_to_json(&RuntimeValue::Vector(vec![1.0, f32::INFINITY])),
+            json!([1.0, "Infinity"])
+        );
+    }
 
     // 3.6 ffn (B2): temporal values reach HTTP JSON as ISO-8601.
     #[test]
@@ -9261,6 +9781,57 @@ mod tests {
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// 3.7: a repeated statement reuses its plan, sees every commit, and is
+    /// planned again once a commit changes the statistics (here: an index).
+    #[tokio::test]
+    async fn a_repeated_statement_is_replanned_after_a_commit() {
+        let app = fixture(None).await;
+        let q = "MATCH (n:CacheP) WHERE n.k = $k RETURN n.k AS k";
+        let explain = format!("EXPLAIN {q}");
+        let run = |k: i64| serde_json::json!({"query": q, "params": {"k": k}});
+        let (s, _) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "CREATE (:CacheP {k: 1})"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, before) =
+            post_json(&app, "/v0/cypher", serde_json::json!({"query": explain})).await;
+        assert!(!before.contains("NodeByPropertyValue"), "{before}");
+        let (_, a) = post_json(&app, "/v0/cypher", run(1)).await;
+        let hits = statement_cache::statement_plan_hits();
+        let (_, b) = post_json(&app, "/v0/cypher", run(1)).await;
+        assert_eq!(a, b);
+        assert!(a.contains("\"k\":1"), "{a}");
+        assert!(
+            statement_cache::statement_plan_hits() > hits,
+            "the second run reused the plan"
+        );
+        // A commit: the same text sees the new row.
+        let (s, _) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "CREATE (:CacheP {k: 2})"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, c) = post_json(&app, "/v0/cypher", run(2)).await;
+        assert!(c.contains("\"k\":2"), "{c}");
+        // An index: the same text is planned against the new statistics.
+        let (s, body) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "CREATE INDEX cachep_k FOR (n:CacheP) ON (n.k)"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (_, after) = post_json(&app, "/v0/cypher", serde_json::json!({"query": explain})).await;
+        assert!(after.contains("NodeByPropertyValue"), "{after}");
+        let (_, d) = post_json(&app, "/v0/cypher", run(2)).await;
+        assert_eq!(c, d);
     }
 
     async fn get_json(app: &Router, uri: &str) -> (StatusCode, String) {
@@ -9388,6 +9959,52 @@ mod tests {
         )
         .await
         .expect("a signal-driven drain must keep exit code 0");
+    }
+
+    /// A request that never finishes must not hold the plain-HTTP drain
+    /// open: after the grace the server stops anyway, with exit code 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_http_bounds_the_drain_of_a_request_that_never_finishes() {
+        use tokio::io::AsyncWriteExt as _;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut config = shutdown_test_config("serve-http-drain-grace");
+        config.listen = format!("127.0.0.1:{port}").parse().unwrap();
+        let app = Router::new().route("/hang", get(std::future::pending::<&'static str>));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_http_with_grace(
+            app,
+            config,
+            None,
+            shutdown_rx,
+            Duration::from_millis(300),
+        ));
+        let mut stream = None;
+        for _ in 0..250 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let mut stream = stream.expect("the server never listened");
+        stream
+            .write_all(b"GET /hang HTTP/1.1\r\nhost: test\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the drain must give up after its grace")
+            .unwrap()
+            .expect("a signal-driven drain must keep exit code 0");
+        drop(stream);
     }
 
     /// Item 56 end-to-end: a runaway write is listed with its statement and
@@ -10745,6 +11362,29 @@ mod tests {
         );
         // Disabled stays disabled.
         assert_eq!(memtable_thresholds_within(0, 0, max), (0, 0));
+    }
+
+    /// 3.7 S2: a flush starts at the latest at half of the hard bound.
+    #[test]
+    fn memtable_flush_trigger_is_at_most_half_the_hard_bound() {
+        const MIB: usize = 1024 * 1024;
+        // Defaults: the byte trigger is already earlier than half the bound.
+        assert_eq!(memtable_flush_trigger(64 * MIB, 256 * MIB, true), 64 * MIB);
+        // Trigger off or set above the stall threshold: half the hard bound.
+        assert_eq!(memtable_flush_trigger(0, 256 * MIB, true), 256 * MIB);
+        assert_eq!(
+            memtable_flush_trigger(1024 * MIB, 256 * MIB, true),
+            256 * MIB
+        );
+        // No hard bound: only the byte trigger.
+        assert_eq!(memtable_flush_trigger(64 * MIB, 0, true), 64 * MIB);
+        assert_eq!(memtable_flush_trigger(0, 0, true), 0);
+        // The switch off restores 3.6.
+        assert_eq!(memtable_flush_trigger(0, 256 * MIB, false), 0);
+        assert_eq!(
+            memtable_flush_trigger(1024 * MIB, 256 * MIB, false),
+            1024 * MIB
+        );
     }
 
     /// 150 rows of 1024-dimension embeddings: about 3 MiB of JSON.
@@ -12107,6 +12747,71 @@ mod tests {
             guards: maintenance::SweepGuards::default(),
             clock: maintenance::LocalClock::default(),
         }
+    }
+
+    /// S5: `thin_accelerators` on an admin sweep. With the server's flag off
+    /// a dry run may ask for the thinning report (and writes no mark), a
+    /// deleting sweep may not (400, nothing runs); with the flag on the
+    /// deleting sweep marks.
+    #[tokio::test(start_paused = true)]
+    async fn admin_sweep_thin_accelerators_needs_the_flag_to_delete() {
+        use futures::StreamExt;
+        use object_store::ObjectStoreExt;
+        let (state, store, paths) = guard_state("guard-thin", true, guard_settings()).await;
+        let app = build_router(state.clone());
+        let marks = |store: Arc<dyn object_store::ObjectStore>,
+                     paths: namidb_storage::NamespacePaths| async move {
+            store.list(Some(&paths.gc_marks_dir())).count().await
+        };
+        let resp = post_admin_json(
+            &app,
+            "/v0/admin/sweep",
+            "unused",
+            serde_json::json!({ "thin_accelerators": true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            store.head(&paths.clock_probe()).await.is_err(),
+            "nothing ran"
+        );
+        let resp = post_admin_json(
+            &app,
+            "/v0/admin/sweep",
+            "unused",
+            serde_json::json!({ "thin_accelerators": true, "dry_run": true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert!(report["thin_candidates"].is_u64(), "{report}");
+        assert_eq!(report["thin_deleted"], 0, "{report}");
+        assert_eq!(marks(store.clone(), paths.clone()).await, 0);
+
+        let on = maintenance::SweepSettings {
+            guards: maintenance::SweepGuards {
+                thin: Some(namidb_storage::ThinOptions::default()),
+                ..maintenance::SweepGuards::default()
+            },
+            ..guard_settings()
+        };
+        let state = state.with_sweep_settings(on);
+        let app = build_router(state);
+        let resp = post_admin_json(
+            &app,
+            "/v0/admin/sweep",
+            "unused",
+            serde_json::json!({ "thin_accelerators": true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report = body_json(resp).await;
+        assert_eq!(report["thin_deleted"], 0, "{report}");
+        assert_eq!(
+            report["thin_marked"].as_u64().unwrap_or(0) > 0,
+            marks(store, paths).await > 0,
+            "{report}"
+        );
     }
 
     /// G1: an admin sweep on an engine that does not hold the namespace's
@@ -14084,6 +14789,62 @@ mod tests {
             body["storage_format"],
             namidb_storage::STORAGE_FORMAT_VERSION
         );
+    }
+
+    async fn get_value(app: &Router, uri: &str) -> serde_json::Value {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// 3.7: `/v0/version` says the namespace's own stamp next to the build's
+    /// formats, and `/v0/health` carries the stamp too. Before, the only
+    /// field was the build's base format (2), which read like the namespace's
+    /// format even once the namespace was stamped 4.
+    #[tokio::test]
+    async fn version_reports_the_namespace_stamp_and_the_build_formats() {
+        let app = fixture(None).await;
+        let newest = namidb_storage::format::NEWEST_STORAGE_FORMAT_VERSION;
+        let base = namidb_storage::STORAGE_FORMAT_VERSION;
+        let writes = namidb_storage::format::node_sst_write_format();
+
+        let fresh = get_value(&app, "/v0/version").await;
+        assert_eq!(fresh["build_newest_storage_format"], newest);
+        assert_eq!(fresh["build_base_storage_format"], base);
+        assert_eq!(fresh["build_writes_storage_format"], writes);
+        // The 3.6 names keep their values.
+        assert_eq!(fresh["storage_format"], base);
+        assert_eq!(fresh["newest_storage_format"], newest);
+        let stamp = &fresh["namespace_storage_format"];
+        assert_eq!(stamp["version"], base, "{fresh}");
+        assert_eq!(stamp["min_reader_version"], base, "{fresh}");
+
+        let (status, _) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({"query": "UNWIND range(1, 50) AS i CREATE (:P {id: i, name: 'n' + toString(i)})"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post_json(&app, "/v0/admin/flush", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let after = get_value(&app, "/v0/version").await;
+        let stamp = &after["namespace_storage_format"];
+        // A node SST written now raises the namespace to what the build writes.
+        assert_eq!(stamp["version"], writes, "{after}");
+        assert_eq!(stamp["min_reader_version"], writes, "{after}");
+        assert!(stamp["written_by"].as_str().unwrap().starts_with("namidb "));
+        // The build constants did not move.
+        assert_eq!(after["storage_format"], base);
+        assert_eq!(after["build_newest_storage_format"], newest);
+
+        let health = get_value(&app, "/v0/health").await;
+        assert_eq!(health["namespace_storage_format"], *stamp, "{health}");
     }
 
     #[tokio::test]

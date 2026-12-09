@@ -84,6 +84,9 @@ async fn namespace(
     WriterSession,
     Vec<NodeId>,
 ) {
+    // Node key columns (format 4) have their own gate, tested in
+    // node_key_columns.rs; the stamps checked here are the analyzer's.
+    namidb_storage::sst::nodes::property_pages::set_node_key_columns_for_tests(Some(false));
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     let mut writer = WriterSession::open(store.clone(), paths.clone())

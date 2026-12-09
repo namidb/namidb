@@ -243,6 +243,182 @@ async fn primary_app_create(app: &Router, k: i64) {
     assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
 }
 
+/// 3.7 o-replica: a replica read that waits for a read slot while the
+/// primary commits moves to the snapshot published when it gets the slot.
+/// It answers 200 with the data committed during its wait, under a lag of
+/// its new snapshot, where it used to run on the snapshot it planned
+/// against at arrival and be refused `replica_stale` once the wait passed
+/// the bound (its data really was that old).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_queued_for_its_slot_runs_on_the_snapshot_published_when_admitted() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("ra-repin");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    primary_app_create(&primary_app, 1).await;
+    let bound = Duration::from_millis(400);
+    let (mut replica, _) = replica_on(
+        store.clone(),
+        paths.clone(),
+        settings(bound),
+        Duration::ZERO,
+    )
+    .await;
+    // One read slot, held by the test: the read below queues for it.
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    replica.query_gate = Some(Arc::clone(&gate));
+    let held = Arc::clone(&gate).acquire_owned().await.unwrap();
+    let link = replica.replica.clone().unwrap();
+    link.follower.refresh().await.unwrap();
+    let repinned_before = replica_answer::reads_repinned();
+    let app = build_router(replica.clone());
+    let read =
+        tokio::spawn(async move { cypher(&app, "MATCH (d:Doc) RETURN d.k AS k ORDER BY k").await });
+    // The read is admitted fresh and planned against version 1's data.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!read.is_finished());
+    // While it queues, the primary commits twice and the follower keeps
+    // confirming the head, past the staleness bound.
+    primary_app_create(&primary_app, 2).await;
+    link.follower.refresh().await.unwrap();
+    primary_app_create(&primary_app, 3).await;
+    let started = Instant::now();
+    while started.elapsed() < bound + Duration::from_millis(200) {
+        link.follower.refresh().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(link.lag_ms() < 200, "head age {}", link.lag_ms());
+    drop(held);
+    let read = read.await.unwrap();
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
+    let rows = read.body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{:?}", read.body);
+    assert!(read.lag.unwrap() < 300, "lag {:?}", read.lag);
+    assert!(replica_answer::reads_repinned() > repinned_before);
+    // A read that did not queue keeps its snapshot (nothing newer).
+    let app = build_router(replica.clone());
+    let again = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c").await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.body);
+    assert_eq!(again.body["rows"][0]["c"], 3);
+}
+
+/// 3.7 vops: a read the read admission turned away (503 `overloaded`) while
+/// the follower's head is past the staleness bound answers `replica_stale`,
+/// store outage or not: a replica that cannot vouch for its data sends the
+/// client to the primary instead of asking it to retry the replica. Within
+/// the bound the refusal stays `overloaded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_refusal_past_the_bound_answers_replica_stale() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("ra-overload-stale");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    primary_app_create(&primary_app, 1).await;
+    let bound = Duration::from_millis(300);
+    let (replica, _) = replica_on(
+        store.clone(),
+        paths.clone(),
+        settings(bound),
+        Duration::from_millis(400),
+    )
+    .await;
+    let link = replica.replica.clone().unwrap();
+    let overloaded = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"code": "overloaded"})),
+        )
+            .into_response()
+    };
+    let body_of = |answer: axum::response::Response| async move {
+        let status = answer.status();
+        let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    link.follower.refresh().await.unwrap();
+    let fresh = link.ticket();
+    let (status, body) = body_of(replica_answer::answer_http(overloaded(), &link, &fresh)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("overloaded"), "{body}");
+    // Nothing confirms the head (no follow loop here): past the bound, with
+    // the store answering.
+    tokio::time::sleep(bound + Duration::from_millis(150)).await;
+    assert!(link.follower.head_age() > bound);
+    assert!(!link.liveness.as_ref().unwrap().unreachable());
+    let (status, body) = body_of(replica_answer::answer_http(overloaded(), &link, &fresh)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("replica_stale"), "{body}");
+}
+
+/// A policy hook that allows only its first `allowed` checks.
+struct AllowFirst {
+    allowed: usize,
+    checks: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::authz::AuthzHook for AllowFirst {
+    async fn check(
+        &self,
+        _principal: &crate::auth::Principal,
+        _namespace: &str,
+        _plan: &namidb_query::LogicalPlan,
+    ) -> Result<(), crate::authz::Denied> {
+        if self.checks.fetch_add(1, Ordering::SeqCst) < self.allowed {
+            Ok(())
+        } else {
+            Err(crate::authz::Denied::new("denied by policy"))
+        }
+    }
+}
+
+/// 3.7 vops: a replica read that moves to a newer snapshot after its slot
+/// is planned again, and the plan it runs must be one the authorization
+/// hook judged. A hook that allows the first plan but not the second keeps
+/// the read on its first plan and snapshot: it answers the data it was
+/// planned against, never the re-planned read the hook refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_planned_replica_read_passes_the_authorization_hook_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("ra-repin-authz");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    primary_app_create(&primary_app, 1).await;
+    // A bound the queued read cannot pass, so its old snapshot still serves.
+    let bound = Duration::from_secs(30);
+    let (mut replica, _) = replica_on(
+        store.clone(),
+        paths.clone(),
+        settings(bound),
+        Duration::ZERO,
+    )
+    .await;
+    let hook = Arc::new(AllowFirst {
+        allowed: 1,
+        checks: AtomicUsize::new(0),
+    });
+    replica.authz = hook.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    replica.query_gate = Some(Arc::clone(&gate));
+    let held = Arc::clone(&gate).acquire_owned().await.unwrap();
+    let link = replica.replica.clone().unwrap();
+    link.follower.refresh().await.unwrap();
+    let app = build_router(replica.clone());
+    let read =
+        tokio::spawn(async move { cypher(&app, "MATCH (d:Doc) RETURN d.k AS k ORDER BY k").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!read.is_finished());
+    // Newer versions are published while it queues.
+    primary_app_create(&primary_app, 2).await;
+    primary_app_create(&primary_app, 3).await;
+    link.follower.refresh().await.unwrap();
+    drop(held);
+    let read = read.await.unwrap();
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
+    // The re-planned plan was shown to the hook (a second check), refused,
+    // and the read answered from the snapshot of its first plan.
+    assert_eq!(hook.checks.load(Ordering::SeqCst), 2);
+    let rows = read.body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{:?}", read.body);
+}
+
 /// v3-F2: a replica read whose store request hangs (the store drops
 /// packets) answers 503 `replica_stale` once the silence is declared, not
 /// at the statement timeout; while the declaration holds, every further

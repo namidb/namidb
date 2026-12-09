@@ -1381,8 +1381,48 @@ fn lapse_instant(pin: &RetentionPin, ttl: Duration) -> i64 {
 }
 
 fn new_node_cache(options: &FollowerOptions) -> Option<Arc<NodeViewCache>> {
-    (options.read_caches && options.node_cache_bytes > 0)
-        .then(|| Arc::new(NodeViewCache::new(options.node_cache_bytes)))
+    (options.read_caches && options.node_cache_bytes > 0).then(|| {
+        let cache = Arc::new(NodeViewCache::new(options.node_cache_bytes));
+        register_private_node_cache(&cache);
+        cache
+    })
+}
+
+/// Follower-private node-view caches still alive, for the per-tier cache
+/// metrics ([`crate::cache_tiers`]): a replica serves node views from its own
+/// cache, not from the process-wide one. Weak handles only, so the registry
+/// never keeps a cache alive.
+fn private_node_caches() -> &'static std::sync::Mutex<Vec<std::sync::Weak<NodeViewCache>>> {
+    static CACHES: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<NodeViewCache>>>> =
+        std::sync::OnceLock::new();
+    CACHES.get_or_init(Default::default)
+}
+
+fn register_private_node_cache(cache: &Arc<NodeViewCache>) {
+    let mut caches = private_node_caches()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    caches.retain(|cache| cache.strong_count() > 0);
+    caches.push(Arc::downgrade(cache));
+}
+
+/// `(capacity, resident)` bytes summed over the live follower-private
+/// node-view caches. A cache a refresh replaced stays counted while a
+/// statement still holds it, because its views are still resident. No hit or
+/// miss counters: they would go back when a cache is replaced.
+pub fn private_node_cache_bytes() -> (usize, usize) {
+    let live: Vec<Arc<NodeViewCache>> = private_node_caches()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    live.iter().fold((0, 0), |(capacity, resident), cache| {
+        (
+            capacity.saturating_add(cache.capacity_bytes()),
+            resident.saturating_add(cache.used_bytes()),
+        )
+    })
 }
 
 /// A fresh property-index cache whose generation is `version` (every
@@ -2444,13 +2484,30 @@ mod tests {
     /// fresh full replay reads.
     #[tokio::test]
     async fn read_caches_carry_across_steps_that_change_no_node() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "read_caches_carry_across_steps_that_change_no_node",
+        ) {
+            return;
+        }
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let paths = paths("follow-carry");
         let mut writer = WriterSession::open(store.clone(), paths.clone())
             .await
             .unwrap();
+        // The first node flush with key columns on raises the storage format
+        // (a step that drops the caches); take it before they are warmed.
+        let seed = NodeId::from_uuid(Uuid::now_v7());
+        writer
+            .upsert_node("Person", seed, &person("seed", 100))
+            .unwrap();
+        writer.commit_batch().await.unwrap();
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.flush(schema).await.unwrap();
         let mut ids = Vec::new();
-        let mut names = Vec::new();
+        let mut names = vec!["seed".to_string()];
         for i in 0..4 {
             let id = NodeId::from_uuid(Uuid::now_v7());
             let name = format!("p{i}");

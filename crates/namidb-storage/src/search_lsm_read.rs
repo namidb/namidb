@@ -3432,6 +3432,16 @@ mod tests {
     #[cfg(any(feature = "text-index", feature = "vector-index"))]
     use object_store::{ObjectStore, ObjectStoreExt};
 
+    /// A new id for each object a fixture writes. Decoded segments are
+    /// cached process-wide by their immutable SST id, as in production where
+    /// every id is new; fixed ids shared by fixtures of different content
+    /// (or a fixture whose segment a test deletes) would let one test read
+    /// another test's cached segment when they run in one process.
+    #[cfg(any(feature = "text-index", feature = "vector-index"))]
+    fn fixture_object_id() -> Uuid {
+        Uuid::now_v7()
+    }
+
     #[cfg(feature = "vector-index")]
     struct VectorFixture {
         loaded: crate::manifest::LoadedManifest,
@@ -3667,7 +3677,7 @@ mod tests {
         let mut first_segment_path = String::new();
         let mut first_segment_len = 0usize;
         for (ordinal, mutations) in mutation_sets.into_iter().enumerate() {
-            let sst_id = Uuid::from_u128(710 + ordinal as u128);
+            let sst_id = fixture_object_id();
             let artifact = build_delta_v6(
                 &state,
                 &index,
@@ -3698,7 +3708,7 @@ mod tests {
             ));
             segments.push(artifact.output.segment);
         }
-        let barrier_id = Uuid::from_u128(799);
+        let barrier_id = fixture_object_id();
         state.status = SearchLsmStatus::Active;
         state.next_event_seq = segments.len() as u64;
         state.segments = segments;
@@ -3880,7 +3890,7 @@ mod tests {
         let mut segments = Vec::new();
         let mut descriptors = Vec::new();
         for (ordinal, mutations) in mutation_sets.into_iter().enumerate() {
-            let sst_id = Uuid::from_u128(810 + ordinal as u128);
+            let sst_id = fixture_object_id();
             let artifact = build_delta_v4(
                 &state,
                 TextV4BuildContext {
@@ -3908,7 +3918,7 @@ mod tests {
             ));
             segments.push(artifact.output.segment);
         }
-        let barrier_id = Uuid::from_u128(899);
+        let barrier_id = fixture_object_id();
         state.status = SearchLsmStatus::Active;
         state.next_event_seq = segments.len() as u64;
         state.segments = segments;
@@ -3983,7 +3993,7 @@ mod tests {
                 )),
             })
             .collect::<Vec<_>>();
-        let sst_id = Uuid::from_u128(910);
+        let sst_id = fixture_object_id();
         let artifact = build_base_v4(
             &state,
             TextV4BuildContext {
@@ -4011,7 +4021,7 @@ mod tests {
         )];
         state.status = SearchLsmStatus::Active;
         state.segments = vec![artifact.output.segment];
-        let barrier_id = Uuid::from_u128(999);
+        let barrier_id = fixture_object_id();
         state.compat_barrier_sst_id = Some(barrier_id);
         let barrier = encode_search_barrier(&state).unwrap();
         let barrier_path = format!("sst/L0/{barrier_id}.slb");
@@ -4085,7 +4095,7 @@ mod tests {
                 )),
             })
             .collect::<Vec<_>>();
-        let sst_id = Uuid::from_u128(960);
+        let sst_id = fixture_object_id();
         let artifact = build_delta_v4(
             &state,
             TextV4BuildContext {
@@ -4117,7 +4127,7 @@ mod tests {
             .map(|event| SearchEventRange::new(event, event + 1))
             .collect();
         state.next_event_seq = 1 + proven_empty_tail;
-        let barrier_id = Uuid::from_u128(999);
+        let barrier_id = fixture_object_id();
         state.compat_barrier_sst_id = Some(barrier_id);
         let barrier = encode_search_barrier(&state).unwrap();
         let barrier_path = format!("sst/L0/{barrier_id}.slb");
@@ -4666,7 +4676,7 @@ mod tests {
         let mut segments = Vec::new();
         let mut descriptors = Vec::new();
         for (ordinal, mutations) in [first, second].into_iter().enumerate() {
-            let sst_id = Uuid::from_u128(960 + ordinal as u128);
+            let sst_id = fixture_object_id();
             let artifact = build_delta_v4(
                 &state,
                 TextV4BuildContext {
@@ -4694,7 +4704,7 @@ mod tests {
             ));
             segments.push(artifact.output.segment);
         }
-        let barrier_id = Uuid::from_u128(999);
+        let barrier_id = fixture_object_id();
         state.status = SearchLsmStatus::Active;
         state.next_event_seq = segments.len() as u64;
         state.segments = segments;
