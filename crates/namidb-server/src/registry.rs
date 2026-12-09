@@ -2159,6 +2159,12 @@ mod tests {
     /// namespaces' entries must survive untouched.
     #[tokio::test]
     async fn eviction_prunes_shared_caches() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(module_path!(), "eviction_prunes_shared_caches")
+        {
+            return;
+        }
         use namidb_core::NodeId;
         use namidb_storage::{
             shared_adjacency_cache, shared_node_cache, shared_sst_cache, AdjacencyKey,

@@ -5531,6 +5531,14 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_probe_reuses_warm_shared_range_pages() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "pinned_probe_reuses_warm_shared_range_pages",
+        ) {
+            return;
+        }
         // The range pages themselves: decoded pages would answer first.
         set_index_page_cache_for_tests(Some(false));
         let index: BTreeMap<String, [u8; 16]> = (0..20_000u128)
@@ -5571,6 +5579,14 @@ mod tests {
     /// unique and equality sidecars, and a truncated posting read.
     #[tokio::test]
     async fn pinned_probe_answers_from_decoded_pages() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "pinned_probe_answers_from_decoded_pages",
+        ) {
+            return;
+        }
         set_index_page_cache_for_tests(Some(true));
         let index: BTreeMap<String, [u8; 16]> = (0..20_000u128)
             .map(|n| (format!("key-{n:08}"), id(n)))
@@ -5652,6 +5668,14 @@ mod tests {
     /// from their own pages.
     #[tokio::test]
     async fn decoded_pages_are_scoped_to_their_store() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "decoded_pages_are_scoped_to_their_store",
+        ) {
+            return;
+        }
         set_index_page_cache_for_tests(Some(true));
         let path = Path::from("pinned/same-path.pidx");
         let mut sources = Vec::new();
@@ -5762,6 +5786,14 @@ mod tests {
     /// first lookup of a key paid one more GET.
     #[tokio::test]
     async fn neighbouring_postings_share_their_value_page() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "neighbouring_postings_share_their_value_page",
+        ) {
+            return;
+        }
         set_index_page_cache_for_tests(Some(false));
         let body = unique_postings(20_000);
         for (pages, neighbour_gets) in [(true, 0), (false, 1)] {
@@ -5794,6 +5826,14 @@ mod tests {
     /// budget their pages, not a cached block per key.
     #[tokio::test]
     async fn warmed_postings_are_the_pages_probes_read() {
+        // Asserts exact values of process-global state that other tests of this
+        // binary change: runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "warmed_postings_are_the_pages_probes_read",
+        ) {
+            return;
+        }
         set_index_page_cache_for_tests(Some(false));
         let body = unique_postings(20_000);
         let mut charged = Vec::new();
