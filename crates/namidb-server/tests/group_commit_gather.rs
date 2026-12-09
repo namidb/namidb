@@ -211,9 +211,15 @@ async fn run(app: &axum::Router, tag: &str) -> Run {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_pipelined_committer_gathers_the_writers_it_acknowledged() {
-    let (_discard, paths) = namidb_storage::parse_uri("memory://r3w-gather").unwrap();
+/// A namespace of its own on a fresh slow store, its group committer, the
+/// unique constraint the writers rely on, and the router. Each mode gets its
+/// own: the committer reads `NAMIDB_GROUP_COMMIT_ADAPTIVE` once per pass and a
+/// pass lasts as long as statements keep arriving, so a committer whose pass
+/// began before the switch could carry the old mode into the next run (the
+/// next run's writers keep that pass alive). It also starts each mode with no
+/// gathering state left by the other.
+async fn serve(name: &str) -> (axum::Router, Arc<SlowPuts>) {
+    let (_discard, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
     let store = Arc::new(SlowPuts {
         inner: Arc::new(object_store::memory::InMemory::new()),
         delay: PUT_DELAY,
@@ -222,7 +228,7 @@ async fn the_pipelined_committer_gathers_the_writers_it_acknowledged() {
     let writer = namidb_storage::WriterSession::open(store.clone() as Arc<dyn ObjectStore>, paths)
         .await
         .unwrap();
-    let state = namidb_server::AppState::new(writer, None, "r3w-gather".into())
+    let state = namidb_server::AppState::new(writer, None, name.into())
         .with_query_timeout(Duration::ZERO)
         .with_write_timeout(Duration::from_secs(30))
         .with_query_row_cap(0)
@@ -236,10 +242,17 @@ async fn the_pipelined_committer_gathers_the_writers_it_acknowledged() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{json}");
+    (app, store)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pipelined_committer_gathers_the_writers_it_acknowledged() {
+    // The switch is set before the committer of its run starts.
     std::env::set_var("NAMIDB_GROUP_COMMIT_ADAPTIVE", "0");
-    let rc3 = run(&app, "off").await;
+    let (rc3_app, _rc3_store) = serve("r3w-gather-rc3").await;
+    let rc3 = run(&rc3_app, "off").await;
     std::env::remove_var("NAMIDB_GROUP_COMMIT_ADAPTIVE");
+    let (app, store) = serve("r3w-gather").await;
     let puts_before = store.puts.load(Ordering::Relaxed);
     let gathered = run(&app, "on").await;
     let puts = store.puts.load(Ordering::Relaxed) - puts_before;
