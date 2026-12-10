@@ -594,6 +594,47 @@ BM25 corpus statistics are always unfiltered. Native filter bitmaps restrict
 candidates before scoring/WAND, but do not change `N`, `avgdl`, or `df`,
 matching the existing flat scorer.
 
+### Queries with many terms (3.8)
+
+An FT4 segment is scored by one of two exact scorers; both give the same hits
+and the same scores bit for bit:
+
+- **MaxScore** orders terms by their largest block bound. Once the top-k
+  threshold exceeds the summed bounds of the lowest-bound terms, those terms
+  become non-essential: their lists (the long lists of common words) are no
+  longer walked, and a candidate an essential term finds is completed from the
+  non-essential blocks that cover it, fetched for a batch of candidates in one
+  store round. A queued candidate records the partition *generation* it was
+  queued in; the terms it knows are the essential terms of that generation.
+  3.7 kept that set as a 64-bit mask, so a query with 65 distinct terms fell to
+  the window scorer. 3.8 takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (default
+  256). Its memory is bounded per query: the pending candidates' frequency list
+  holds at most 2^20 entries (16 MiB) and a fetch round at most 32 MiB, or
+  1/16 of the search workspace when that is smaller than 512 MiB, so a
+  256-term search on a 256 MiB workspace reserves less than a quarter of it.
+- **The block-max window scorer** walks every list in document order and
+  skips a window of blocks only when the sum of the bounds overlapping it is
+  below the threshold. It scores phrase queries, queries over the MaxScore
+  limit, and everything when `NAMIDB_TEXT_MAXSCORE=0`. Its cursors read ahead
+  in windows that share 8 MiB in proportion to each list's bytes (3.7: 8 MiB /
+  terms each), and a store round that one cursor needs also tops up every other
+  cursor below half its window (3.7: one dependent round trip per cursor and
+  window), unless pruning skipped blocks in the last four loads. When all of a
+  query's lists fit `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an
+  eighth of the search workspace), they are read in the first round.
+
+Before any posting is read, a search fails with `SearchQueryTooExpensive`
+when it has more distinct analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS`
+(1024; prefix expansions are counted once expanded), or when the window
+scorer would have to walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB)
+of one segment's postings in a multi-term query. The error is deterministic;
+the statement must change, not be retried. (3.7 sent a query whose terms did
+not fit the coordinator's term statistics to the exact flat scan of the whole
+label instead.) Every store round of either scorer first checks the
+statement's deadline and cancel flag, and the scoring loops check them every
+1,024 documents, so a search stops at its deadline with only the reads already
+in flight left to finish.
+
 ### Explicitly rejected BM25 shortcut
 
 Summing per-segment `doc_freq` while ignoring updated/deleted older documents,

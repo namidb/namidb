@@ -1861,8 +1861,14 @@ impl TextV4Reader {
             usize::try_from(self.footer.doc_table.row_count)
                 .map_err(|_| Error::invariant("text v4 row count does not fit usize"))?,
         );
-        let workspace_bytes =
-            estimate_exact_search_workspace(&entries, groups, &self.footer.filters, retained_k)?;
+        let windows = equal_readahead_windows(&entries);
+        let workspace_bytes = estimate_exact_search_workspace(
+            &entries,
+            &windows,
+            groups,
+            &self.footer.filters,
+            retained_k,
+        )?;
         let _workspace = shared_search_workspace()
             .reserve("text v4 exact search", workspace_bytes)
             .await?;
@@ -1893,15 +1899,14 @@ impl TextV4Reader {
             );
         }
 
-        let cursor_count = entries.len();
         let mut cursors = entries
             .into_iter()
-            .map(|(term, entry)| {
+            .zip(windows)
+            .map(|((term, entry), readahead_bytes)| {
                 let idf = *idfs
                     .get(&term)
                     .ok_or_else(|| Error::invariant("text v4 IDF cache lost a term"))?;
                 let keep_positions = query.phrases.iter().flatten().any(|word| *word == term);
-                let readahead_bytes = posting_readahead_bytes(cursor_count);
                 Ok(PostingCursor {
                     term,
                     idf,
@@ -1930,6 +1935,7 @@ impl TextV4Reader {
             .load_next_cursor_blocks(
                 &mut cursors,
                 &initial_cursors,
+                Refill::Off,
                 &mut postings_decoded,
                 &mut posting_blocks_fetched,
             )
@@ -2050,6 +2056,7 @@ impl TextV4Reader {
                 .load_next_cursor_blocks(
                     &mut cursors,
                     &next_blocks,
+                    Refill::Off,
                     &mut postings_decoded,
                     &mut posting_blocks_fetched,
                 )
@@ -2290,8 +2297,14 @@ impl TextV4Reader {
             usize::try_from(self.footer.doc_table.row_count)
                 .map_err(|_| Error::invariant("text v4 row count does not fit usize"))?,
         );
-        let workspace_bytes =
-            estimate_exact_search_workspace(&entries, groups, &self.footer.filters, retained_k)?;
+        let windows = posting_readahead_windows(&entries);
+        let workspace_bytes = estimate_exact_search_workspace(
+            &entries,
+            &windows,
+            groups,
+            &self.footer.filters,
+            retained_k,
+        )?;
         let n_docs = usize::try_from(global.document_count)
             .map_err(|_| Error::invariant("global BM25 document count does not fit usize"))?;
         let corpus_avg_len = avg_len(global.total_document_len, n_docs);
@@ -2317,10 +2330,10 @@ impl TextV4Reader {
         }
 
         let mut unsafe_bounds = false;
-        let cursor_count = entries.len();
         let mut cursors = entries
             .into_iter()
-            .map(|(term, entry)| {
+            .zip(windows)
+            .map(|((term, entry), readahead_bytes)| {
                 let idf = *idfs
                     .get(&term)
                     .ok_or_else(|| Error::invariant("text v4 IDF cache lost a term"))?;
@@ -2335,7 +2348,6 @@ impl TextV4Reader {
                     .collect::<Vec<_>>();
                 unsafe_bounds |= block_upper_bounds.is_empty();
                 let keep_positions = query.phrases.iter().flatten().any(|word| *word == term);
-                let readahead_bytes = posting_readahead_bytes(cursor_count);
                 Ok(PostingCursor {
                     term,
                     idf,
@@ -2376,21 +2388,70 @@ impl TextV4Reader {
                 .await;
         }
 
-        // MaxScore needs no positions, and keeps one bit per term per pending
-        // candidate.
-        // An unbounded scan can prune nothing before it fails, so MaxScore's
-        // bookkeeping would only cost.
+        // MaxScore needs no positions. An unbounded scan can prune nothing
+        // before it fails, so MaxScore's bookkeeping would only cost.
         let use_maxscore = query.phrases.is_empty()
             && fail_above.is_none()
             && cursors.len() > 1
-            && cursors.len() <= MAXSCORE_MAX_TERMS
+            && cursors.len() <= maxscore_max_terms()
             && maxscore_enabled();
+        let workspace_capacity = shared_search_workspace().capacity_bytes();
+        let maxscore_budget = MaxScoreBudget::new(cursors.len(), workspace_capacity);
+        // The window scorer walks every list of a multi-term query to its
+        // end (block-max pruning rarely skips with many terms): refuse what
+        // it cannot finish, before reading anything.
+        let walk_bytes = cursors
+            .iter()
+            .map(|cursor| posting_list_bytes(&cursor.blocks))
+            .fold(0u64, u64::saturating_add);
+        if !use_maxscore && cursors.len() > 1 {
+            #[cfg(test)]
+            let walk_limit = test_knobs::get()
+                .walk_limit
+                .or_else(crate::text::search_text_max_walk_bytes);
+            #[cfg(not(test))]
+            let walk_limit = crate::text::search_text_max_walk_bytes();
+            if let Some(limit) = walk_limit {
+                if walk_bytes > limit {
+                    return Err(Error::SearchQueryTooExpensive {
+                        index_kind: "full-text",
+                        measure: "posting_bytes",
+                        value: walk_bytes,
+                        limit,
+                        setting: crate::text::SEARCH_TEXT_MAX_WALK_BYTES_ENV,
+                        detail: format!(
+                            "{} terms whose {walk_bytes} posting bytes in one index segment \
+                             must all be read{}",
+                            cursors.len(),
+                            if query.phrases.is_empty() {
+                                ""
+                            } else {
+                                " (a phrase query)"
+                            }
+                        ),
+                    });
+                }
+            }
+        }
         let workspace_bytes = if use_maxscore {
-            workspace_bytes.saturating_add(maxscore_workspace_bytes(&cursors))
+            workspace_bytes.saturating_add(maxscore_workspace_bytes(&cursors, maxscore_budget))
         } else {
             workspace_bytes
         };
-        let first_round = plan_first_posting_round(&cursors)?;
+        // The window scorer walks every list of a multi-term query: when the
+        // whole query fits its prefetch budget, all of it comes in the first
+        // round. A single term keeps the lazy reads, which its block-max
+        // pruning skips well.
+        let whole_query_budget = if use_maxscore || cursors.len() < 2 {
+            0
+        } else {
+            query_prefetch_bytes(workspace_capacity)
+        };
+        let first_round = plan_first_posting_round(
+            &cursors,
+            whole_query_budget,
+            first_round_bytes(workspace_capacity),
+        )?;
         let workspace_bytes = workspace_bytes.saturating_add(first_round.bytes);
         let _workspace = shared_search_workspace()
             .reserve("text v4 base block-max search", workspace_bytes)
@@ -2418,6 +2479,7 @@ impl TextV4Reader {
                     allowed.as_ref(),
                     retained_k,
                     corpus_avg_len,
+                    maxscore_budget,
                     &mut top_k,
                     &mut postings_decoded,
                     &mut posting_blocks_fetched,
@@ -2426,10 +2488,21 @@ impl TextV4Reader {
                 .await?;
             peak_live_bytes = peak_live_bytes.max(maxscore_peak.saturating_add(mask_bytes));
         } else {
+            let mut frontier = UnloadedFrontier::default();
+            // Loads left before a store round may top up the other cursors
+            // again: blocks the planner skips are dropped unread, so read-ahead
+            // beyond the due cursors pauses while pruning is skipping.
+            let mut refill_hold = 0usize;
+            // The cursors' modeled bytes as of the last load. Between loads
+            // they only shrink (cursors drop blocks), so this bounds them
+            // without a pass over every cursor per scored document.
+            let mut cursor_bytes = cursor_live_bytes(&cursors);
             loop {
                 if top_k.len() == retained_k && pruning_dirty {
                     if try_prune_block_window(&mut cursors, &top_k, &mut posting_blocks_skipped)? {
                         rebuild_cursor_heap(&cursors, &mut merge_heap);
+                        frontier.invalidate();
+                        refill_hold = WINDOW_REFILL_HOLD_LOADS;
                         pruning_dirty = true;
                         continue;
                     }
@@ -2441,11 +2514,15 @@ impl TextV4Reader {
                         &mut cursors,
                         None,
                         &mut merge_heap,
+                        &mut frontier,
+                        refill_hold == 0,
                         &mut postings_decoded,
                         &mut posting_blocks_fetched,
                     )
                     .await?;
                 if loaded_blocks {
+                    refill_hold = refill_hold.saturating_sub(1);
+                    cursor_bytes = cursor_live_bytes(&cursors);
                     pruning_dirty = true;
                     peak_live_bytes = peak_live_bytes.max(
                         exact_query_live_bytes(
@@ -2529,6 +2606,7 @@ impl TextV4Reader {
                         cursor.clear_postings();
                         cursor.next_posting = 0;
                         crossed_block_boundary = true;
+                        frontier.unloaded(cursor.potential_doc());
                     } else if let Some(posting) = cursor.current() {
                         merge_heap.push(CursorHead {
                             doc: posting.doc,
@@ -2539,8 +2617,8 @@ impl TextV4Reader {
                 let threshold_changed =
                     previous_threshold != top_k.peek().map(|ranked| ranked.score.to_bits());
                 pruning_dirty |= crossed_block_boundary || threshold_changed;
-                peak_live_bytes = peak_live_bytes.max(exact_query_live_bytes(
-                    &cursors,
+                peak_live_bytes = peak_live_bytes.max(query_live_bytes(
+                    cursor_bytes,
                     allowed.as_ref(),
                     &merge_heap,
                     &matched_cursors,
@@ -2675,6 +2753,7 @@ impl TextV4Reader {
         allowed: Option<&QueryMask>,
         retained_k: usize,
         corpus_avg_len: f64,
+        budget: MaxScoreBudget,
         top_k: &mut BinaryHeap<RankedOrdinal>,
         postings_decoded: &mut usize,
         posting_blocks_fetched: &mut usize,
@@ -2698,6 +2777,13 @@ impl TextV4Reader {
                 .then_with(|| left.cmp(right))
         });
         let mut essential = vec![true; terms];
+        // The partition generation each term left the essential set in
+        // (`u32::MAX` while it is essential). A candidate queued in
+        // generation `g` knows exactly the terms that were essential then:
+        // those whose entry is above `g` (3.8: replaces a 64-bit mask, which
+        // limited MaxScore to 64 terms).
+        let mut non_essential_since = vec![u32::MAX; terms];
+        let mut generation = 0u32;
         let mut non_essential = 0usize;
         let mut queue_hints = vec![0usize; terms];
         let mut state = MaxScoreState {
@@ -2716,20 +2802,24 @@ impl TextV4Reader {
         let mut scratch_tfs: Vec<(usize, u32)> = Vec::with_capacity(terms);
         // The known term frequencies of every queued candidate, back to back.
         let mut pending_tfs: Vec<(usize, u32)> = Vec::new();
-        let mut essential_bits = essential_mask(&essential);
         let mut documents_evaluated = 0usize;
+        let mut frontier = UnloadedFrontier::default();
         let mut partition_dirty = true;
         let mut peak_bytes = 0usize;
         // The modeled live bytes grow only when blocks load, the pending
         // queue reallocates or the batch cache changes; between those the
         // maximum cannot move, so it is evaluated only then.
-        let mut modeled_inputs: Option<(usize, usize)> = None;
+        let mut modeled_inputs: Option<(usize, usize, usize)> = None;
 
         loop {
             if partition_dirty && top_k.len() == retained_k {
                 partition_dirty = false;
                 let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
                 let mut moved = false;
+                let next_generation = generation
+                    .checked_add(1)
+                    .filter(|next| *next < u32::MAX)
+                    .ok_or_else(|| Error::invariant("text v4 MaxScore generation overflows"))?;
                 while non_essential < terms {
                     let bound = conservative_upper_bound_sum(
                         order[..=non_essential]
@@ -2742,6 +2832,7 @@ impl TextV4Reader {
                     }
                     let term = order[non_essential];
                     essential[term] = false;
+                    non_essential_since[term] = next_generation;
                     non_essential += 1;
                     moved = true;
                     // Lookups read non-essential blocks through the batch
@@ -2756,7 +2847,8 @@ impl TextV4Reader {
                     break;
                 }
                 if moved {
-                    essential_bits = essential_mask(&essential);
+                    generation = next_generation;
+                    frontier.invalidate();
                     merge_heap.clear();
                     for (index, cursor) in cursors.iter().enumerate() {
                         if essential[index] {
@@ -2776,18 +2868,24 @@ impl TextV4Reader {
                     cursors,
                     Some(&essential),
                     &mut merge_heap,
+                    &mut frontier,
+                    true,
                     postings_decoded,
                     posting_blocks_fetched,
                 )
                 .await?;
-            let inputs = (pending.capacity(), state.cache_bytes);
+            let inputs = (
+                pending.capacity(),
+                pending_tfs.capacity(),
+                state.cache_bytes,
+            );
             if loaded || modeled_inputs != Some(inputs) {
                 modeled_inputs = Some(inputs);
                 peak_bytes = peak_bytes.max(
                     cursor_live_bytes(cursors)
                         .saturating_add(transient)
                         .saturating_add(state.cache_bytes)
-                        .saturating_add(maxscore_pending_bytes(&pending, terms)),
+                        .saturating_add(maxscore_pending_bytes(&pending, &pending_tfs)),
                 );
             }
             let Some(head) = merge_heap.pop() else {
@@ -2832,6 +2930,7 @@ impl TextV4Reader {
                 if cursor.next_posting == cursor.postings.len() {
                     cursor.clear_postings();
                     cursor.next_posting = 0;
+                    frontier.unloaded(cursor.potential_doc());
                 } else if let Some(posting) = cursor.current() {
                     merge_heap.push(CursorHead {
                         doc: posting.doc,
@@ -2857,7 +2956,6 @@ impl TextV4Reader {
             let bound = maxscore_upper_bound(
                 doc,
                 partial_bound_tfs(&scratch_tfs, cursors, doc_len, corpus_avg_len)?,
-                essential_bits,
                 cursors,
                 &essential,
                 &mut queue_hints,
@@ -2869,28 +2967,40 @@ impl TextV4Reader {
             pending.push(MaxScoreCandidate {
                 doc,
                 doc_len,
-                known: essential_bits,
+                generation,
                 tfs: tfs_start..tfs_start + scratch_tfs.len(),
                 upper_bound: bound,
             });
-            // At most `terms` frequencies per queued candidate: sized with
-            // the queue, so the modeled pending bytes stay exact.
-            let wanted = pending.capacity().saturating_mul(terms);
-            if pending_tfs.capacity() < wanted {
-                pending_tfs.reserve_exact(wanted - pending_tfs.len());
+            // The frequency list grows in explicit steps up to its cap, so
+            // its capacity (what the workspace model charges) never passes
+            // `budget.pending_tfs`; the queue is scored before a candidate
+            // could overflow it.
+            let needed = pending_tfs.len().saturating_add(scratch_tfs.len());
+            if pending_tfs.capacity() < needed {
+                let grown = pending_tfs
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(needed)
+                    .max(MAXSCORE_PENDING_TFS_MIN)
+                    .min(budget.pending_tfs.max(needed));
+                pending_tfs.reserve_exact(grown - pending_tfs.len());
             }
             pending_tfs.extend_from_slice(&scratch_tfs);
-            if pending.len() >= fetch_limit * MAXSCORE_PENDING_PER_FETCH_BLOCK {
+            if pending.len() >= fetch_limit * MAXSCORE_PENDING_PER_FETCH_BLOCK
+                || pending_tfs.len().saturating_add(terms) > budget.pending_tfs
+            {
                 let frontier = essential_frontier(cursors, &essential);
                 let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
                 self.score_maxscore_batch(
                     cursors,
                     &essential,
+                    &non_essential_since,
                     &mut pending,
                     &mut pending_tfs,
                     &mut state,
                     frontier,
                     fetch_limit,
+                    budget.fetch_round_bytes,
                     retained_k,
                     corpus_avg_len,
                     top_k,
@@ -2904,11 +3014,13 @@ impl TextV4Reader {
         self.score_maxscore_batch(
             cursors,
             &essential,
+            &non_essential_since,
             &mut pending,
             &mut pending_tfs,
             &mut state,
             None,
             fetch_limit,
+            budget.fetch_round_bytes,
             retained_k,
             corpus_avg_len,
             top_k,
@@ -2935,11 +3047,13 @@ impl TextV4Reader {
         &self,
         cursors: &[PostingCursor],
         essential: &[bool],
+        non_essential_since: &[u32],
         pending: &mut Vec<MaxScoreCandidate>,
         pending_tfs: &mut Vec<(usize, u32)>,
         state: &mut MaxScoreState,
         frontier: Option<u64>,
         fetch_limit: usize,
+        fetch_round_bytes: usize,
         retained_k: usize,
         corpus_avg_len: f64,
         top_k: &mut BinaryHeap<RankedOrdinal>,
@@ -2973,7 +3087,7 @@ impl TextV4Reader {
                 }
                 wanted.clear();
                 for (term, cursor) in cursors.iter().enumerate() {
-                    if essential[term] || candidate.has(term) {
+                    if essential[term] || candidate.knows(term, non_essential_since) {
                         continue;
                     }
                     if let Some(block) =
@@ -3005,7 +3119,7 @@ impl TextV4Reader {
                     });
                 if !needed.is_empty()
                     && (needed.len() + fresh > fetch_limit
-                        || needed_bytes.saturating_add(fresh_bytes) > MAXSCORE_FETCH_ROUND_BYTES)
+                        || needed_bytes.saturating_add(fresh_bytes) > fetch_round_bytes)
                 {
                     break;
                 }
@@ -3036,7 +3150,7 @@ impl TextV4Reader {
                 fetched_tfs.clear();
                 let mut missing = false;
                 for (term, cursor) in cursors.iter().enumerate() {
-                    if essential[term] || candidate.has(term) {
+                    if essential[term] || candidate.knows(term, non_essential_since) {
                         continue;
                     }
                     let Some(block) =
@@ -3190,13 +3304,15 @@ impl TextV4Reader {
         plan: FirstPostingRound,
     ) -> Result<()> {
         // Blocks the decoded-block cache holds need no read: the cursor
-        // takes them from the cache when it reaches them.
+        // takes them from the cache when it reaches them (and counts that
+        // lookup; this presence check counts none).
         let mut plan = plan;
         if let Some(blocks) = self.block_cache() {
             plan.blocks.retain(|(cursor, block)| {
                 let cursor = &cursors[*cursor];
-                self.cached_postings(Some(&blocks), &cursor.blocks[*block], cursor.keep_positions)
-                    .is_none()
+                let reference = &cursor.blocks[*block];
+                cursor.keep_positions
+                    || !blocks.holds_postings(reference.wire.offset, reference.wire.raw_xxh3)
             });
         }
         if plan.blocks.is_empty() {
@@ -3207,6 +3323,7 @@ impl TextV4Reader {
             .iter()
             .map(|(cursor, block)| cursors[*cursor].blocks[*block].wire.range())
             .collect::<Result<Vec<_>>>()?;
+        crate::cancel::check()?;
         let fetched = self.source.read_blocks_coalesced(&ranges).await?;
         if fetched.len() != ranges.len() {
             return Err(Error::invariant(
@@ -3226,55 +3343,92 @@ impl TextV4Reader {
         Ok(())
     }
 
+    /// Load the next block of every active cursor whose next posting could
+    /// come before the loaded heads, in as few store rounds as possible.
+    ///
+    /// `frontier` is a lower bound on the next document of the active
+    /// cursors that hold no decoded block (see [`UnloadedFrontier`]): while
+    /// it lies past the smallest loaded head nothing is due, and the call
+    /// returns without looking at any cursor (3.7 scanned every cursor
+    /// twice per scored document). `refill` lets a round that goes to the
+    /// store also top up the read-ahead of the other active cursors.
+    #[allow(clippy::too_many_arguments)]
     async fn load_block_max_heads(
         &self,
         cursors: &mut [PostingCursor],
         active: Option<&[bool]>,
         merge_heap: &mut BinaryHeap<CursorHead>,
+        frontier: &mut UnloadedFrontier,
+        refill: bool,
         postings_decoded: &mut usize,
         posting_blocks_fetched: &mut usize,
     ) -> Result<(usize, bool)> {
         let mut transient_peak = 0usize;
         let mut loaded_any = false;
+        let mut due = Vec::new();
         loop {
             let loaded_min = merge_heap.peek().map(|head| head.doc);
-            let is_active = |index: usize| active.is_none_or(|active| active[index]);
-            let unloaded_min = cursors
-                .iter()
-                .enumerate()
-                .filter(|(index, cursor)| is_active(*index) && cursor.current().is_none())
-                .filter_map(|(_, cursor)| cursor.potential_doc())
-                .min();
+            match frontier.lower_bound() {
+                Some(None) => break,
+                Some(Some(unloaded)) if loaded_min.is_some_and(|loaded| loaded < unloaded) => break,
+                _ => {}
+            }
+            // One pass: the smallest next document of the unloaded active
+            // cursors, and the cursors due at it (in index order).
+            due.clear();
+            let mut unloaded_min: Option<u64> = None;
+            for (index, cursor) in cursors.iter().enumerate() {
+                if active.is_some_and(|active| !active[index]) || cursor.current().is_some() {
+                    continue;
+                }
+                let Some(doc) = cursor.potential_doc() else {
+                    continue;
+                };
+                match unloaded_min {
+                    Some(min) if doc > min => {}
+                    Some(min) if doc == min => due.push(index),
+                    _ => {
+                        unloaded_min = Some(doc);
+                        due.clear();
+                        due.push(index);
+                    }
+                }
+            }
+            frontier.set(unloaded_min);
             let Some(unloaded_min) = unloaded_min else {
                 break;
             };
             if loaded_min.is_some_and(|loaded| loaded < unloaded_min) {
                 break;
             }
-            let due = cursors
-                .iter()
-                .enumerate()
-                .filter(|(index, cursor)| is_active(*index) && cursor.current().is_none())
-                .filter(|(_, cursor)| cursor.potential_doc() == Some(unloaded_min))
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
             if due.is_empty() {
                 return Err(Error::invariant(
                     "text v4 block-max planner lost its next posting block",
                 ));
             }
             let due_bytes = due.capacity().saturating_mul(std::mem::size_of::<usize>());
+            #[cfg(test)]
+            let refill = refill && !test_knobs::get().refill_off;
+            let scope = if refill {
+                Refill::Others(active)
+            } else {
+                Refill::Off
+            };
             transient_peak = transient_peak.max(
                 self.load_next_cursor_blocks(
                     cursors,
                     &due,
+                    scope,
                     postings_decoded,
                     posting_blocks_fetched,
                 )
                 .await?
                 .saturating_add(due_bytes),
             );
-            for cursor_index in due {
+            // The due cursors hold blocks now; the next unloaded minimum is
+            // found by the next pass.
+            frontier.invalidate();
+            for &cursor_index in &due {
                 let posting = cursors[cursor_index].current().ok_or_else(|| {
                     Error::invariant("text v4 block-max loaded an empty posting block")
                 })?;
@@ -3727,6 +3881,7 @@ impl TextV4Reader {
         &self,
         cursors: &mut [PostingCursor],
         cursor_indices: &[usize],
+        refill: Refill<'_>,
         postings_decoded: &mut usize,
         posting_blocks_fetched: &mut usize,
     ) -> Result<usize> {
@@ -3802,17 +3957,30 @@ impl TextV4Reader {
             .checked_add(jobs.len())
             .ok_or_else(|| Error::invariant("text v4 fetched block count overflows"))?;
 
+        // A round that goes to the store anyway also tops up the read-ahead
+        // of the other active cursors that are below half their window
+        // (3.8): otherwise each cursor paid one dependent round trip of its
+        // own each time it ran past its window.
+        let refills = match refill {
+            Refill::Others(active) if !reads.is_empty() => {
+                self.plan_cursor_refills(cursors, cursor_indices, active, blocks.as_ref())?
+            }
+            _ => Vec::new(),
+        };
         let ranges = reads
             .iter()
             .map(|(_, _, range)| range.clone())
+            .chain(refills.iter().map(|(_, _, range)| range.clone()))
             .collect::<Vec<_>>();
         let fetched = if ranges.is_empty() {
             Vec::new()
         } else {
+            crate::cancel::check()?;
             tracing::debug!(
                 target: "namidb::search_timing",
                 kind = "cursor_window",
-                reads = ranges.len(),
+                reads = reads.len(),
+                refills = refills.len(),
                 bytes = ranges.iter().map(|range| range.end - range.start).sum::<u64>(),
                 "text posting round"
             );
@@ -3822,6 +3990,16 @@ impl TextV4Reader {
             return Err(Error::invariant(
                 "text v4 source returned wrong posting block count",
             ));
+        }
+        let mut fetched = fetched;
+        let refilled = fetched.split_off(reads.len());
+        for ((cursor, block, range), bytes) in refills.into_iter().zip(refilled) {
+            if bytes.len() as u64 != range.end - range.start {
+                return Err(Error::invariant(
+                    "text v4 source returned a short posting block",
+                ));
+            }
+            cursors[cursor].push_prefetched(block, bytes);
         }
         for ((job, block, range), bytes) in reads.into_iter().zip(fetched) {
             if bytes.len() as u64 != range.end - range.start {
@@ -3894,6 +4072,66 @@ impl TextV4Reader {
             }
         }
         Ok(retained_batch_bytes.saturating_add(largest_raw_bytes))
+    }
+
+    /// The read-ahead top-ups of one store round: `(cursor, block, byte
+    /// range)` for every active cursor outside `due` whose read-ahead holds
+    /// less than half its window, from its first block not yet read ahead,
+    /// contiguous, up to its window. A cursor whose next block the
+    /// decoded-block cache holds is left alone (a warm index needs no read).
+    fn plan_cursor_refills(
+        &self,
+        cursors: &[PostingCursor],
+        due: &[usize],
+        active: Option<&[bool]>,
+        blocks: Option<&block_cache::ObjectBlocks>,
+    ) -> Result<Vec<(usize, usize, Range<u64>)>> {
+        let mut refills = Vec::new();
+        let mut due = due.iter().copied().peekable();
+        for (index, cursor) in cursors.iter().enumerate() {
+            while due.next_if(|due| *due < index).is_some() {}
+            if due.next_if_eq(&index).is_some() || active.is_some_and(|active| !active[index]) {
+                continue;
+            }
+            let window = cursor.readahead_bytes;
+            let held = cursor.prefetched_bytes as u64;
+            if held.saturating_mul(2) >= window {
+                continue;
+            }
+            let first = cursor
+                .prefetched
+                .back()
+                .map(|(block, _)| block + 1)
+                .unwrap_or(0)
+                .max(cursor.next_block);
+            let Some(reference) = cursor.blocks.get(first) else {
+                continue;
+            };
+            if !cursor.keep_positions
+                && blocks.is_some_and(|blocks| {
+                    blocks.holds_postings(reference.wire.offset, reference.wire.raw_xxh3)
+                })
+            {
+                continue;
+            }
+            let room = window - held;
+            let start = reference.wire.offset;
+            let mut end = start;
+            for (block, reference) in cursor.blocks.iter().enumerate().skip(first) {
+                let range = reference.wire.range()?;
+                // The queue stays within the blocks a window may hold (its
+                // bookkeeping is modeled for that many).
+                if range.start != end
+                    || range.end - start > room
+                    || cursor.prefetched.len() + (block - first) >= MAX_READAHEAD_BLOCKS
+                {
+                    break;
+                }
+                end = range.end;
+                refills.push((index, block, range));
+            }
+        }
+        Ok(refills)
     }
 
     async fn load_filter_mask(
@@ -4536,6 +4774,89 @@ impl Ord for RankedOrdinal {
             .score
             .total_cmp(&self.score)
             .then_with(|| self.doc.cmp(&other.doc))
+    }
+}
+
+/// Per-thread overrides for this module's tests (a `#[tokio::test]` runs its
+/// future on the test's own thread, so tests do not see each other's).
+#[cfg(test)]
+mod test_knobs {
+    use std::cell::Cell;
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(super) struct Knobs {
+        pub(super) maxscore_max_terms: Option<usize>,
+        pub(super) query_prefetch_bytes: Option<u64>,
+        pub(super) refill_off: bool,
+        pub(super) window_bytes: Option<u64>,
+        pub(super) first_round_off: bool,
+        pub(super) walk_limit: Option<u64>,
+    }
+
+    thread_local! {
+        static KNOBS: Cell<Knobs> = const {
+            Cell::new(Knobs {
+                maxscore_max_terms: None,
+                query_prefetch_bytes: None,
+                refill_off: false,
+                window_bytes: None,
+                first_round_off: false,
+                walk_limit: None,
+            })
+        };
+    }
+
+    pub(super) fn get() -> Knobs {
+        KNOBS.with(Cell::get)
+    }
+
+    pub(super) fn set(knobs: Knobs) {
+        KNOBS.with(|cell| cell.set(knobs));
+    }
+}
+
+/// Whether a store round of [`TextV4Reader::load_next_cursor_blocks`] also
+/// tops up the read-ahead of the cursors it does not load.
+#[derive(Clone, Copy)]
+enum Refill<'a> {
+    Off,
+    /// The other cursors that are active (all of them for `None`).
+    Others(Option<&'a [bool]>),
+}
+
+/// A lower bound on the next document of the active cursors that hold no
+/// decoded block, kept across scored documents so the block-max loop looks
+/// at its cursors only when one of them may be due.
+///
+/// Invalid until a full pass sets it. Afterwards it stays a lower bound as
+/// long as every cursor that drops its block reports its next document
+/// ([`Self::unloaded`]); anything else that moves cursors or changes the
+/// active set (pruning, a MaxScore partition) invalidates it.
+#[derive(Debug, Default)]
+struct UnloadedFrontier {
+    /// `None`: unknown. `Some(None)`: no unloaded active cursor.
+    known: Option<Option<u64>>,
+}
+
+impl UnloadedFrontier {
+    fn lower_bound(&self) -> Option<Option<u64>> {
+        self.known
+    }
+
+    fn set(&mut self, min: Option<u64>) {
+        self.known = Some(min);
+    }
+
+    fn invalidate(&mut self) {
+        self.known = None;
+    }
+
+    /// A cursor dropped its block; `next` is its next document (`None`
+    /// when its list is done).
+    fn unloaded(&mut self, next: Option<u64>) {
+        if let (Some(known), Some(next)) = (self.known.as_mut(), next) {
+            *known = Some(known.map_or(next, |min| min.min(next)));
+        }
     }
 }
 
@@ -5259,7 +5580,24 @@ fn exact_query_live_bytes(
     matched_cursors: &[usize],
     top_k: &BinaryHeap<RankedOrdinal>,
 ) -> usize {
-    cursor_live_bytes(cursors)
+    query_live_bytes(
+        cursor_live_bytes(cursors),
+        allowed,
+        merge_heap,
+        matched_cursors,
+        top_k,
+    )
+}
+
+/// [`exact_query_live_bytes`] with the cursors' bytes given.
+fn query_live_bytes(
+    cursor_bytes: usize,
+    allowed: Option<&QueryMask>,
+    merge_heap: &BinaryHeap<CursorHead>,
+    matched_cursors: &[usize],
+    top_k: &BinaryHeap<RankedOrdinal>,
+) -> usize {
+    cursor_bytes
         .saturating_add(allowed.map(QueryMask::resident_bytes).unwrap_or(0))
         .saturating_add(
             merge_heap
@@ -5323,14 +5661,38 @@ fn phrases_match_cursors(doc: u64, phrases: &[Vec<String>], cursors: &[PostingCu
 const POSTING_READAHEAD_MAX_BYTES: u64 = 1 << 20;
 /// Read-ahead budget shared by all cursors of one query.
 const POSTING_READAHEAD_TOTAL_BYTES: u64 = 8 << 20;
+/// Smallest read-ahead window of a block-max cursor (see
+/// [`posting_readahead_windows`]).
+const POSTING_READAHEAD_MIN_BYTES: u64 = 16 << 10;
 /// Blocks one read-ahead covers at most (bounds the per-cursor queue).
 const MAX_READAHEAD_BLOCKS: usize = 1024;
+/// Cursor loads after a pruning skip before the window scorer's store
+/// rounds top up the other cursors' read-ahead again.
+const WINDOW_REFILL_HOLD_LOADS: usize = 4;
 
 /// A term whose whole posting list is at most this many bytes is read in
 /// the first round.
 const FIRST_ROUND_WHOLE_LIST_BYTES: u64 = 1 << 20;
-/// Bytes the planned first round reads at most across all terms.
+/// Bytes the planned first round reads at most across all terms; a search
+/// workspace under 512 MiB lowers it to 1/32 of the workspace (see
+/// [`first_round_bytes`]).
 const FIRST_ROUND_MAX_BYTES: u64 = 16 << 20;
+/// The first round's share of the search workspace (1/32).
+const FIRST_ROUND_WORKSPACE_DIVISOR: usize = 32;
+
+/// The first round's byte budget for a search workspace of
+/// `workspace_capacity` bytes: 16 MiB, or 1/32 of a smaller workspace
+/// (3.8: a 256-term search on a 2-CPU plan's 256 MiB workspace stays under a
+/// quarter of it).
+fn first_round_bytes(workspace_capacity: usize) -> u64 {
+    FIRST_ROUND_MAX_BYTES
+        .min(u64::try_from(workspace_capacity / FIRST_ROUND_WORKSPACE_DIVISOR).unwrap_or(u64::MAX))
+        .max(1 << 20)
+}
+/// Blocks of one list a whole-query first round queues at most (a longer
+/// list is read through its window: the queue's bookkeeping is modeled per
+/// window, see `estimate_exact_search_workspace`).
+const MAX_WHOLE_QUERY_BLOCKS: usize = MAX_READAHEAD_BLOCKS;
 
 /// The posting blocks a query reads before scoring: `(cursor, block)` in
 /// cursor-then-block order.
@@ -5339,13 +5701,44 @@ struct FirstPostingRound {
     bytes: usize,
 }
 
-/// Plan the first posting round: every term's whole list when it is at most
-/// [`FIRST_ROUND_WHOLE_LIST_BYTES`], otherwise its first read-ahead window,
-/// smallest lists first within [`FIRST_ROUND_MAX_BYTES`]. Scoring loads
-/// cursors lazily in document order, one store round trip per cursor
+/// `NAMIDB_TEXT_QUERY_PREFETCH_BYTES`: the most posting bytes a search
+/// scored by the window scorer reads in its first round when that covers
+/// every list of the query (`0` turns it off). Default: 64 MiB, at most an
+/// eighth of the search workspace.
+pub const TEXT_QUERY_PREFETCH_BYTES_ENV: &str = "NAMIDB_TEXT_QUERY_PREFETCH_BYTES";
+/// Default ceiling of [`TEXT_QUERY_PREFETCH_BYTES_ENV`].
+const TEXT_QUERY_PREFETCH_BYTES_DEFAULT: u64 = 64 << 20;
+
+/// The window scorer's whole-query first-round budget for a search
+/// workspace of `workspace_capacity` bytes.
+fn query_prefetch_bytes(workspace_capacity: usize) -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = test_knobs::get().query_prefetch_bytes {
+        return bytes;
+    }
+    let share = u64::try_from(workspace_capacity / 8).unwrap_or(u64::MAX);
+    match std::env::var(TEXT_QUERY_PREFETCH_BYTES_ENV) {
+        Ok(value) => match value.trim().replace('_', "").parse::<u64>() {
+            Ok(bytes) => bytes.min(share),
+            Err(_) => TEXT_QUERY_PREFETCH_BYTES_DEFAULT.min(share),
+        },
+        Err(_) => TEXT_QUERY_PREFETCH_BYTES_DEFAULT.min(share),
+    }
+}
+
+/// Plan the first posting round. When every list of the query together is
+/// at most `whole_query_budget` bytes, all of them (3.8: the window scorer,
+/// which reads them all anyway). Otherwise every term's whole list when it
+/// is at most [`FIRST_ROUND_WHOLE_LIST_BYTES`], else its first read-ahead
+/// window, smallest lists first within `head_budget` bytes. Scoring
+/// loads cursors lazily in document order, one store round trip per cursor
 /// window; reading every term's head up front makes that one round.
 /// `NAMIDB_TEXT_FIRST_ROUND=0` disables it.
-fn plan_first_posting_round(cursors: &[PostingCursor]) -> Result<FirstPostingRound> {
+fn plan_first_posting_round(
+    cursors: &[PostingCursor],
+    whole_query_budget: u64,
+    head_budget: u64,
+) -> Result<FirstPostingRound> {
     let mut plan = FirstPostingRound {
         blocks: Vec::new(),
         bytes: 0,
@@ -5358,14 +5751,29 @@ fn plan_first_posting_round(cursors: &[PostingCursor]) -> Result<FirstPostingRou
     ) {
         return Ok(plan);
     }
-    let mut order = (0..cursors.len()).collect::<Vec<_>>();
-    let list_bytes = |cursor: &PostingCursor| {
-        cursor
-            .blocks
+    #[cfg(test)]
+    if test_knobs::get().first_round_off {
+        return Ok(plan);
+    }
+    let list_bytes = |cursor: &PostingCursor| posting_list_bytes(&cursor.blocks);
+    let whole_query = cursors
+        .iter()
+        .map(list_bytes)
+        .fold(0u64, u64::saturating_add);
+    if whole_query <= whole_query_budget
+        && cursors
             .iter()
-            .map(|block| u64::from(block.wire.len))
-            .sum::<u64>()
-    };
+            .all(|cursor| cursor.blocks.len() <= MAX_WHOLE_QUERY_BLOCKS)
+    {
+        plan.blocks = cursors
+            .iter()
+            .enumerate()
+            .flat_map(|(index, cursor)| (0..cursor.blocks.len()).map(move |block| (index, block)))
+            .collect();
+        plan.bytes = usize::try_from(whole_query).unwrap_or(usize::MAX);
+        return Ok(plan);
+    }
+    let mut order = (0..cursors.len()).collect::<Vec<_>>();
     order.sort_by_key(|index| list_bytes(&cursors[*index]));
     let mut total = 0u64;
     let mut chosen: Vec<(usize, usize)> = Vec::new();
@@ -5389,7 +5797,7 @@ fn plan_first_posting_round(cursors: &[PostingCursor]) -> Result<FirstPostingRou
                 bytes += len;
             }
         }
-        if take == 0 || total + bytes > FIRST_ROUND_MAX_BYTES {
+        if take == 0 || total + bytes > head_budget {
             continue;
         }
         total += bytes;
@@ -5567,8 +5975,22 @@ fn posting_head(blocks: &[PostingBlockRef]) -> Result<Option<Range<u64>>> {
 /// Documents a scoring loop evaluates between yields to the executor.
 const SCORING_YIELD_STRIDE: usize = 4096;
 
-/// Query terms the MaxScore scorer handles at most (one bit per term).
-const MAXSCORE_MAX_TERMS: usize = 64;
+/// Query terms the MaxScore scorer handles at most by default (3.7: 64,
+/// the width of its term bitmask). Above it a segment is scored by the
+/// block-max window scorer. `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` changes it.
+const MAXSCORE_MAX_TERMS_DEFAULT: usize = 256;
+/// Largest accepted `NAMIDB_TEXT_MAXSCORE_MAX_TERMS`.
+const MAXSCORE_MAX_TERMS_CEILING: usize = 4096;
+/// `NAMIDB_TEXT_MAXSCORE_MAX_TERMS`: MaxScore's term limit (2..=4096).
+pub const MAXSCORE_MAX_TERMS_ENV: &str = "NAMIDB_TEXT_MAXSCORE_MAX_TERMS";
+/// Frequencies (16 bytes each) the pending MaxScore candidates hold at
+/// most: 8 MiB. A candidate holds one per essential term that matched it, so
+/// the candidate count (16,384) nearly always binds first, as in 3.7; a
+/// query whose candidates match many terms each scores its queue early
+/// instead of growing it with the term count.
+const MAXSCORE_PENDING_TFS_MAX: usize = 1 << 19;
+/// First allocation of the pending frequency list.
+const MAXSCORE_PENDING_TFS_MIN: usize = 1024;
 /// Non-essential posting blocks fetched in the first store round. Later
 /// rounds double it, up to [`MAXSCORE_FETCH_BLOCKS_MAX`]: the first round
 /// sets the threshold, after which fewer, larger rounds cost fewer dependent
@@ -5578,12 +6000,58 @@ const MAXSCORE_FETCH_BLOCKS: usize = 1024;
 const MAXSCORE_FETCH_BLOCKS_MAX: usize = 8192;
 /// Bytes one round's fetched blocks may hold (compressed, then decoded
 /// without positions) at most; a round closes early when it would exceed it.
+/// A search workspace smaller than 512 MiB lowers it to 1/16 of the
+/// workspace (see [`MaxScoreBudget`]).
 const MAXSCORE_FETCH_ROUND_BYTES: usize = 32 << 20;
+/// The fetch-round share of the search workspace (1/16).
+const MAXSCORE_FETCH_ROUND_WORKSPACE_DIVISOR: usize = 16;
 /// Candidates waiting for non-essential blocks before a fetch round, per
 /// block of the round's fetch limit.
 const MAXSCORE_PENDING_PER_FETCH_BLOCK: usize = 2;
 /// `NAMIDB_TEXT_MAXSCORE=0` keeps the block-max window scorer instead.
 const MAXSCORE_ENV: &str = "NAMIDB_TEXT_MAXSCORE";
+
+/// MaxScore's term limit: `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (2..=4096),
+/// default 256. Read per query (a cheap environment lookup next to a
+/// search), so tests and operators can change it at run time.
+pub fn maxscore_max_terms() -> usize {
+    #[cfg(test)]
+    if let Some(terms) = test_knobs::get().maxscore_max_terms {
+        return terms;
+    }
+    match std::env::var(MAXSCORE_MAX_TERMS_ENV) {
+        Ok(value) => match value.trim().parse::<usize>() {
+            Ok(terms) => terms.clamp(2, MAXSCORE_MAX_TERMS_CEILING),
+            Err(_) => MAXSCORE_MAX_TERMS_DEFAULT,
+        },
+        Err(_) => MAXSCORE_MAX_TERMS_DEFAULT,
+    }
+}
+
+/// The per-query memory bounds of a MaxScore search, from the query's term
+/// count and the search workspace's capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MaxScoreBudget {
+    /// Bytes one fetch round's blocks may hold.
+    fetch_round_bytes: usize,
+    /// Frequencies the pending candidates may hold.
+    pending_tfs: usize,
+}
+
+impl MaxScoreBudget {
+    fn new(terms: usize, workspace_capacity: usize) -> Self {
+        let candidates = MAXSCORE_FETCH_BLOCKS_MAX * MAXSCORE_PENDING_PER_FETCH_BLOCK;
+        Self {
+            fetch_round_bytes: MAXSCORE_FETCH_ROUND_BYTES
+                .min(workspace_capacity / MAXSCORE_FETCH_ROUND_WORKSPACE_DIVISOR)
+                .max(1 << 20),
+            pending_tfs: candidates
+                .saturating_mul(terms.max(1))
+                .min(MAXSCORE_PENDING_TFS_MAX)
+                .max(terms.max(1)),
+        }
+    }
+}
 
 fn maxscore_enabled() -> bool {
     !matches!(
@@ -5637,9 +6105,10 @@ fn push_ranked(top_k: &mut BinaryHeap<RankedOrdinal>, retained_k: usize, doc: u6
 struct MaxScoreCandidate {
     doc: u64,
     doc_len: u32,
-    /// Terms whose occurrence in `doc` is known: the essential terms when the
-    /// document was reached (bit `i` is term `i`).
-    known: u64,
+    /// The partition generation it was queued in: the terms whose
+    /// occurrence in `doc` is known are the essential terms of that
+    /// generation (see [`MaxScoreCandidate::knows`]).
+    generation: u32,
     /// Its known term frequencies: this range of the pending queue's
     /// frequency list.
     tfs: Range<usize>,
@@ -5647,15 +6116,6 @@ struct MaxScoreCandidate {
     /// known contributions plus the covering block bounds of the terms not
     /// known for it. Those terms stay non-essential, so it never changes.
     upper_bound: f64,
-}
-
-/// Bit `i` set for every essential term `i`.
-fn essential_mask(essential: &[bool]) -> u64 {
-    essential
-        .iter()
-        .enumerate()
-        .filter(|(_, essential)| **essential)
-        .fold(0u64, |bits, (term, _)| bits | (1u64 << term))
 }
 
 /// Exact score of `tfs` (in term order), summed like the other scorers.
@@ -5707,19 +6167,19 @@ fn partial_bound_tfs(
     Ok(bound)
 }
 
-/// `partial` plus the block bounds of every non-essential term not in
-/// `known` whose block covers `doc`.
+/// `partial` plus the block bounds of every non-essential term whose block
+/// covers `doc`. A document is queued with the essential terms of the
+/// moment known, so the terms not known for it are the non-essential ones.
 fn maxscore_upper_bound(
     doc: u64,
     partial: f64,
-    known: u64,
     cursors: &[PostingCursor],
     essential: &[bool],
     hints: &mut [usize],
 ) -> Result<f64> {
     let mut bound = partial;
     for (term, cursor) in cursors.iter().enumerate() {
-        if essential[term] || known & (1u64 << term) != 0 {
+        if essential[term] {
             continue;
         }
         if let Some(block) = block_covering(&cursor.blocks, &mut hints[term], doc) {
@@ -5731,8 +6191,10 @@ fn maxscore_upper_bound(
 }
 
 impl MaxScoreCandidate {
-    fn has(&self, term: usize) -> bool {
-        self.known & (1u64 << term) != 0
+    /// Whether `term`'s occurrence in the document is known: the term was
+    /// essential in the generation the candidate was queued in.
+    fn knows(&self, term: usize, non_essential_since: &[u32]) -> bool {
+        non_essential_since[term] > self.generation
     }
 
     fn tfs<'a>(&self, pending_tfs: &'a [(usize, u32)]) -> &'a [(usize, u32)] {
@@ -5778,13 +6240,19 @@ impl MaxScoreState {
     }
 }
 
-/// The pending queue's bytes: each queued candidate and room for `terms`
-/// frequencies of it (the frequency list is sized with the queue).
-fn maxscore_pending_bytes(pending: &Vec<MaxScoreCandidate>, terms: usize) -> usize {
-    pending.capacity().saturating_mul(
-        std::mem::size_of::<MaxScoreCandidate>()
-            .saturating_add(terms.saturating_mul(std::mem::size_of::<(usize, u32)>())),
-    )
+/// The pending queue's bytes: its candidates and its frequency list.
+fn maxscore_pending_bytes(
+    pending: &Vec<MaxScoreCandidate>,
+    pending_tfs: &Vec<(usize, u32)>,
+) -> usize {
+    pending
+        .capacity()
+        .saturating_mul(std::mem::size_of::<MaxScoreCandidate>())
+        .saturating_add(
+            pending_tfs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(usize, u32)>()),
+        )
 }
 
 /// Workspace MaxScore adds to the block-max reservation: a fetch round of
@@ -5816,7 +6284,7 @@ fn maxscore_fetched_bytes(block: &PostingBlockRef) -> usize {
     )
 }
 
-fn maxscore_workspace_bytes(cursors: &[PostingCursor]) -> usize {
+fn maxscore_workspace_bytes(cursors: &[PostingCursor], budget: MaxScoreBudget) -> usize {
     let cap = MAXSCORE_FETCH_BLOCKS_MAX;
     let largest_fetched = cursors
         .iter()
@@ -5830,22 +6298,28 @@ fn maxscore_workspace_bytes(cursors: &[PostingCursor]) -> usize {
     maxscore_block_bytes(cursors)
         .saturating_mul(cursors.len().saturating_add(1))
         .saturating_add(
+            // A round's first candidate may pass the byte bound by its own
+            // blocks: one per term at most (3.7 charged 64 terms' worth to
+            // every query, whatever its term count).
             largest_fetched.saturating_mul(cap).min(
-                MAXSCORE_FETCH_ROUND_BYTES
-                    .saturating_add(largest_fetched.saturating_mul(MAXSCORE_MAX_TERMS)),
+                budget
+                    .fetch_round_bytes
+                    .saturating_add(largest_fetched.saturating_mul(cursors.len())),
             ),
         )
         .saturating_add(
             cap.saturating_mul(MAXSCORE_PENDING_PER_FETCH_BLOCK)
                 .next_power_of_two()
                 .saturating_mul(2)
-                .saturating_mul(
-                    std::mem::size_of::<MaxScoreCandidate>().saturating_add(
-                        cursors
-                            .len()
-                            .saturating_mul(std::mem::size_of::<(usize, u32)>()),
-                    ),
-                ),
+                .saturating_mul(std::mem::size_of::<MaxScoreCandidate>()),
+        )
+        // The frequency list never grows past its cap (one candidate's
+        // worth beyond it at most, see `run_maxscore`).
+        .saturating_add(
+            budget
+                .pending_tfs
+                .saturating_add(cursors.len())
+                .saturating_mul(std::mem::size_of::<(usize, u32)>()),
         )
         .saturating_add(
             cap.saturating_mul(std::mem::size_of::<Range<u64>>() + std::mem::size_of::<Bytes>()),
@@ -5856,58 +6330,122 @@ fn posting_readahead_bytes(cursors: usize) -> u64 {
     (POSTING_READAHEAD_TOTAL_BYTES / cursors.max(1) as u64).min(POSTING_READAHEAD_MAX_BYTES)
 }
 
+/// The exhaustive scorer's windows: [`posting_readahead_bytes`] each.
+fn equal_readahead_windows(entries: &BTreeMap<String, TermEntry>) -> Vec<u64> {
+    vec![posting_readahead_bytes(entries.len()); entries.len()]
+}
+
+/// Compressed bytes of a term's whole posting list.
+fn posting_list_bytes(blocks: &[PostingBlockRef]) -> u64 {
+    blocks
+        .iter()
+        .map(|block| u64::from(block.wire.len))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// The block-max scorers' read-ahead windows, in `entries` order (3.8):
+/// [`POSTING_READAHEAD_TOTAL_BYTES`] shared in proportion to each list's
+/// bytes, each between [`POSTING_READAHEAD_MIN_BYTES`] and
+/// [`POSTING_READAHEAD_MAX_BYTES`] and never past its own list. Cursors
+/// consume their lists in document order, so a long list runs through its
+/// window as often as a short one runs through a proportionally smaller
+/// one; 3.7 gave every term `8 MiB / terms`, which made the long lists of
+/// common words refill many times more often than the rest.
+fn posting_readahead_windows(entries: &BTreeMap<String, TermEntry>) -> Vec<u64> {
+    let lists = entries
+        .values()
+        .map(|entry| posting_list_bytes(&entry.blocks))
+        .collect::<Vec<_>>();
+    #[cfg(test)]
+    if let Some(window) = test_knobs::get().window_bytes {
+        return lists.iter().map(|list| window.min(*list).max(1)).collect();
+    }
+    let total = lists.iter().copied().fold(0u64, u64::saturating_add);
+    lists
+        .iter()
+        .map(|&list| {
+            let share = if total == 0 {
+                0
+            } else {
+                u64::try_from(
+                    u128::from(POSTING_READAHEAD_TOTAL_BYTES) * u128::from(list)
+                        / u128::from(total),
+                )
+                .unwrap_or(u64::MAX)
+            };
+            share
+                .clamp(POSTING_READAHEAD_MIN_BYTES, POSTING_READAHEAD_MAX_BYTES)
+                .min(list.max(1))
+        })
+        .collect()
+}
+
 fn estimate_exact_search_workspace(
     entries: &BTreeMap<String, TermEntry>,
+    windows: &[u64],
     groups: &[(String, Vec<SearchFilterValue>)],
     filters: &[FilterBlockRef],
     k: usize,
 ) -> Result<usize> {
-    // A cursor holds at most one read-ahead window beyond its current block.
-    let readahead = usize::try_from(posting_readahead_bytes(entries.len()))
-        .unwrap_or(usize::MAX)
-        .saturating_add(
-            MAX_READAHEAD_BLOCKS
+    if windows.len() != entries.len() {
+        return Err(Error::invariant(
+            "text v4 read-ahead windows do not match the query terms",
+        ));
+    }
+    // A cursor holds at most one read-ahead window beyond its current block,
+    // queued as at most `MAX_READAHEAD_BLOCKS` entries and never more than
+    // its list has blocks (3.8: 3.7 charged every term a 1,024-entry queue).
+    let posting_bytes = entries
+        .values()
+        .zip(windows)
+        .fold(0usize, |total, (entry, window)| {
+            let readahead_queue = entry
+                .blocks
+                .len()
+                // A growing queue allocates four entries at least.
+                .clamp(4, MAX_READAHEAD_BLOCKS)
                 .next_power_of_two()
-                .saturating_mul(std::mem::size_of::<(usize, Bytes)>()),
-        );
-    let posting_bytes = entries.values().fold(0usize, |total, entry| {
-        let largest = entry
-            .blocks
-            .iter()
-            .map(|block| {
-                (block.wire.len as usize)
-                    // The raw block and its decoded position vectors can
-                    // coexist while the cursor installs the successor.
-                    .saturating_add((block.wire.raw_len as usize).saturating_mul(2))
-                    .saturating_add(
-                        (block.posting_count as usize)
-                            .saturating_mul(std::mem::size_of::<Posting>()),
-                    )
-            })
-            .max()
-            .unwrap_or(0);
-        total
-            .saturating_add(largest)
-            .saturating_add(readahead)
-            .saturating_add(std::mem::size_of::<PostingCursor>())
-            .saturating_add(std::mem::size_of::<usize>())
-            .saturating_add(std::mem::size_of::<(usize, PostingBlockRef)>())
-            .saturating_add(std::mem::size_of::<Range<u64>>())
-            .saturating_add(std::mem::size_of::<Bytes>())
-            .saturating_add(
-                entry
-                    .blocks
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PostingBlockRef>()),
-            )
-            .saturating_add(
-                entry
-                    .blocks
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<f64>()),
-            )
-            .saturating_add(entry.term.capacity())
-    });
+                .saturating_mul(std::mem::size_of::<(usize, Bytes)>());
+            let readahead = usize::try_from(*window)
+                .unwrap_or(usize::MAX)
+                .saturating_add(readahead_queue);
+            let largest = entry
+                .blocks
+                .iter()
+                .map(|block| {
+                    (block.wire.len as usize)
+                        // The raw block and its decoded position vectors can
+                        // coexist while the cursor installs the successor.
+                        .saturating_add((block.wire.raw_len as usize).saturating_mul(2))
+                        .saturating_add(
+                            (block.posting_count as usize)
+                                .saturating_mul(std::mem::size_of::<Posting>()),
+                        )
+                })
+                .max()
+                .unwrap_or(0);
+            total
+                .saturating_add(largest)
+                .saturating_add(readahead)
+                .saturating_add(std::mem::size_of::<PostingCursor>())
+                .saturating_add(std::mem::size_of::<usize>())
+                .saturating_add(std::mem::size_of::<(usize, PostingBlockRef)>())
+                .saturating_add(std::mem::size_of::<Range<u64>>())
+                .saturating_add(std::mem::size_of::<Bytes>())
+                .saturating_add(
+                    entry
+                        .blocks
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<PostingBlockRef>()),
+                )
+                .saturating_add(
+                    entry
+                        .blocks
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<f64>()),
+                )
+                .saturating_add(entry.term.capacity())
+        });
     let mut combined_bytes = 0usize;
     let mut filter_peak = 0usize;
     for (property, alternatives) in groups {
@@ -7067,8 +7605,6 @@ mod tests {
                 score_tfs(&sorted, &cursors, doc_len, 41.5).to_bits()
             );
         }
-        let essential = [true, false, true, true, false];
-        assert_eq!(essential_mask(&essential), 0b01101);
     }
 
     /// The decoded-block cache (`v4_block_cache.rs`): a repeated search is
@@ -7982,6 +8518,711 @@ mod tests {
                 batched_reads * 2 <= serial_reads,
                 "batched {batched_reads} reads vs serial {serial_reads}"
             );
+        }
+    }
+
+    /// 3.8 many-term searches: MaxScore past 64 terms, the window scorer's
+    /// store rounds, the cost bound and the deadline.
+    mod many_terms {
+        use super::*;
+
+        /// Counts the posting rounds a reader makes: coalesced reads that
+        /// ask for at least one posting block of `postings`.
+        #[derive(Debug)]
+        struct RoundSource {
+            body: Bytes,
+            postings: Mutex<BTreeSet<u64>>,
+            rounds: Mutex<usize>,
+            posting_bytes: Mutex<u64>,
+            delay: Option<std::time::Duration>,
+        }
+
+        impl RoundSource {
+            fn new(body: Bytes, delay: Option<std::time::Duration>) -> Arc<Self> {
+                Arc::new(Self {
+                    body,
+                    postings: Mutex::new(BTreeSet::new()),
+                    rounds: Mutex::new(0),
+                    posting_bytes: Mutex::new(0),
+                    delay,
+                })
+            }
+
+            fn slice(&self, range: &Range<u64>) -> Result<Bytes> {
+                self.body
+                    .get(range.start as usize..range.end as usize)
+                    .map(Bytes::copy_from_slice)
+                    .ok_or_else(|| Error::invariant("test range leaves text v4 body"))
+            }
+
+            /// `(posting rounds, posting bytes)` since the last call.
+            fn take(&self) -> (usize, u64) {
+                (
+                    std::mem::take(&mut *self.rounds.lock().unwrap()),
+                    std::mem::take(&mut *self.posting_bytes.lock().unwrap()),
+                )
+            }
+        }
+
+        #[async_trait]
+        impl SearchVersionRangeSource for RoundSource {
+            async fn read_range(&self, range: Range<u64>) -> Result<Bytes> {
+                self.slice(&range)
+            }
+
+            async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+                ranges.iter().map(|range| self.slice(range)).collect()
+            }
+
+            async fn read_blocks_coalesced(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+                let posting = {
+                    let postings = self.postings.lock().unwrap();
+                    ranges
+                        .iter()
+                        .filter(|range| postings.contains(&range.start))
+                        .map(|range| range.end - range.start)
+                        .collect::<Vec<_>>()
+                };
+                if !posting.is_empty() {
+                    *self.rounds.lock().unwrap() += 1;
+                    *self.posting_bytes.lock().unwrap() += posting.iter().sum::<u64>();
+                    if let Some(delay) = self.delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                ranges.iter().map(|range| self.slice(range)).collect()
+            }
+
+            async fn read_blocks_warm(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+                self.read_ranges(ranges).await
+            }
+        }
+
+        fn mix(mut x: u64) -> u64 {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        }
+
+        const COMMON: usize = 40;
+        const VOCABULARY: usize = 900;
+
+        /// About half of every document is drawn from 40 common words
+        /// (`c<i>`, in almost every document), the rest Zipf-like over 900
+        /// content words (`w<i>`): the shape of the app's legal text.
+        fn corpus(documents: u64) -> Vec<TextV4Mutation> {
+            let weights = (0..VOCABULARY)
+                .map(|i| 1.0 / (i as f64 + 1.0).powf(1.05))
+                .collect::<Vec<_>>();
+            let total = weights.iter().sum::<f64>();
+            let content = |seed: u64| {
+                let mut target = (mix(seed) % 1_000_000) as f64 / 1_000_000.0 * total;
+                for (index, weight) in weights.iter().enumerate() {
+                    if target < *weight {
+                        return index;
+                    }
+                    target -= weight;
+                }
+                VOCABULARY - 1
+            };
+            (1..=documents)
+                .map(|doc| {
+                    let len = 30 + mix(doc) % 50;
+                    let text = (0..len)
+                        .map(|position| {
+                            let seed = doc * 1_000 + position;
+                            if mix(seed ^ 0x55) % 100 < 45 {
+                                format!("c{}", mix(seed ^ 0x77) % COMMON as u64)
+                            } else {
+                                format!("w{}", content(seed))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    TextV4Mutation {
+                        node_id: node(doc),
+                        lsn: doc,
+                        before: None,
+                        after: Some(payload(&text, doc % 3 != 0, "laboral")),
+                    }
+                })
+                .collect()
+        }
+
+        async fn reader(
+            documents: u64,
+            delay: Option<std::time::Duration>,
+        ) -> (Arc<RoundSource>, TextV4Reader) {
+            let artifact = build_base_v4(
+                &base_state(),
+                base_context(0x38_5A),
+                corpus(documents),
+                TextV4BuildOptions {
+                    postings_per_block: 32,
+                    terms_per_dictionary_block: 16,
+                    compression_level: 1,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let source = RoundSource::new(artifact.body.clone(), delay);
+            let reader = TextV4Reader::open(
+                source.clone(),
+                artifact.body.len() as u64,
+                &base_state(),
+                &artifact.output.segment,
+            )
+            .await
+            .unwrap();
+            (source, reader)
+        }
+
+        /// `terms` distinct words: every common word, then content words.
+        fn query_text(terms: usize, seed: u64) -> String {
+            let mut words = (0..COMMON.min(terms))
+                .map(|i| format!("c{i}"))
+                .collect::<Vec<_>>();
+            let mut content = BTreeSet::new();
+            let mut draw = seed;
+            while words.len() + content.len() < terms {
+                draw = mix(draw);
+                content.insert((draw % VOCABULARY as u64) as usize);
+            }
+            words.extend(content.into_iter().map(|i| format!("w{i}")));
+            words.join(" ")
+        }
+
+        /// Register every posting block of `query`'s terms with the source.
+        async fn track_postings(source: &RoundSource, reader: &TextV4Reader, query: &TextQuery) {
+            let terms = query
+                .base_terms()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let entries = reader.lookup_terms(&terms).await.unwrap();
+            let mut postings = source.postings.lock().unwrap();
+            for entry in entries.values() {
+                for block in &entry.blocks {
+                    postings.insert(block.wire.offset);
+                }
+            }
+        }
+
+        /// Round counts depend on the process-wide decoded-block cache
+        /// (a cached block is not read): such a test runs in its own
+        /// process with the cache off. `false`: this is the parent, done.
+        fn alone_without_block_cache(test: &str) -> bool {
+            if !crate::test_process::run_in_own_process(module_path!(), test) {
+                return false;
+            }
+            set_text_block_cache_for_tests(Some(0));
+            true
+        }
+
+        fn with_knobs<T>(knobs: test_knobs::Knobs, run: impl FnOnce() -> T) -> T {
+            let before = test_knobs::get();
+            test_knobs::set(knobs);
+            let out = run();
+            test_knobs::set(before);
+            out
+        }
+
+        async fn block_max(
+            reader: &TextV4Reader,
+            query: &TextQuery,
+            global: &TextV4GlobalStats,
+            k: usize,
+            knobs: test_knobs::Knobs,
+        ) -> Result<TextV4SearchResult> {
+            let before = test_knobs::get();
+            test_knobs::set(knobs);
+            let out = reader
+                .search_query_base_block_max_exact(query, global, k, &[])
+                .await;
+            test_knobs::set(before);
+            out
+        }
+
+        /// MaxScore past 64 terms gives the exhaustive scorer's hits and
+        /// scores bit for bit (65, 121 and 256 terms, 40 common words), on
+        /// an authoritative base and on a segment of a larger generation,
+        /// and reads fewer posting rounds than the window scorer.
+        #[tokio::test]
+        async fn maxscore_past_64_terms_matches_exhaustive() {
+            if !alone_without_block_cache("maxscore_past_64_terms_matches_exhaustive") {
+                return;
+            }
+            let (source, reader) = reader(4_000, None).await;
+            let mut skipped = 0usize;
+            let mut fetched = (0usize, 0usize);
+            for (case, terms) in [65usize, 121, 256].into_iter().enumerate() {
+                let text = query_text(terms, case as u64 + 1);
+                let query = parse_query(&text);
+                assert_eq!(query.base_terms().len(), terms);
+                track_postings(&source, &reader, &query).await;
+                let global = base_global_stats(&reader, &query).await;
+                for k in [1usize, 10, 40] {
+                    let exhaustive = reader
+                        .search_query_exact(&query, &global, k, &[])
+                        .await
+                        .unwrap();
+                    source.take();
+                    let geometry = test_knobs::Knobs {
+                        window_bytes: Some(2 << 10),
+                        first_round_off: true,
+                        ..Default::default()
+                    };
+                    let maxscore = block_max(&reader, &query, &global, k, geometry)
+                        .await
+                        .unwrap();
+                    let (maxscore_rounds, _) = source.take();
+                    assert_search_parity(&exhaustive, &maxscore);
+                    assert_eq!(maxscore.block_max_fallback, None);
+                    skipped += maxscore.posting_blocks_skipped;
+                    fetched.0 += exhaustive.posting_blocks_fetched;
+                    fetched.1 += maxscore.posting_blocks_fetched;
+                    let default = block_max(&reader, &query, &global, k, Default::default())
+                        .await
+                        .unwrap();
+                    assert_search_parity(&exhaustive, &default);
+                    source.take();
+                    // The 3.7 route for this query: the window scorer with
+                    // one window per due cursor and round. Both scorers read
+                    // through 2 KiB windows with no first round here, the
+                    // geometry of lists far longer than their windows.
+                    let legacy = test_knobs::Knobs {
+                        maxscore_max_terms: Some(64),
+                        query_prefetch_bytes: Some(0),
+                        refill_off: true,
+                        ..geometry
+                    };
+                    let window = block_max(&reader, &query, &global, k, legacy)
+                        .await
+                        .unwrap();
+                    let (window_rounds, _) = source.take();
+                    assert_search_parity(&exhaustive, &window);
+                    assert!(
+                        maxscore_rounds < window_rounds,
+                        "{terms} terms k={k}: MaxScore {maxscore_rounds} rounds, window \
+                         {window_rounds}"
+                    );
+                }
+                // A segment of a larger generation (non-authoritative
+                // statistics) takes the same scorer.
+                let mut wider = global.clone();
+                wider.document_count += 3_000;
+                wider.total_document_len += 3_000 * 50;
+                for df in wider.document_frequency.values_mut() {
+                    *df += 11;
+                }
+                let exhaustive = reader
+                    .search_query_exact(&query, &wider, 10, &[])
+                    .await
+                    .unwrap();
+                let segment = reader
+                    .search_query_segment_block_max_exact(&query, &wider, 10, &[])
+                    .await
+                    .unwrap();
+                assert_search_parity(&exhaustive, &segment);
+            }
+            // On a 4,000-document corpus whose 40 common words each bound a
+            // good share of a top score, few terms become non-essential and
+            // MaxScore reads about as many blocks as the exhaustive scorer
+            // (block savings at scale are measured on the benchmark corpus);
+            // what it saves here is dependent store rounds (asserted above).
+            println!(
+                "MaxScore fetched {} blocks, exhaustive {} (skipped {skipped})",
+                fetched.1, fetched.0
+            );
+        }
+
+        /// The window scorer (a phrase query, more terms than MaxScore
+        /// takes, or MaxScore off) tops up every cursor's read-ahead in the
+        /// round a due cursor goes to the store: far fewer dependent rounds,
+        /// the same answers. With the whole query under the prefetch
+        /// budget, one round reads every list.
+        #[tokio::test]
+        async fn window_scorer_refills_all_cursors_in_one_round() {
+            if !alone_without_block_cache("window_scorer_refills_all_cursors_in_one_round") {
+                return;
+            }
+            let (source, reader) = reader(4_000, None).await;
+            let text = query_text(121, 7);
+            let query = parse_query(&text);
+            track_postings(&source, &reader, &query).await;
+            let global = base_global_stats(&reader, &query).await;
+            let window = test_knobs::Knobs {
+                maxscore_max_terms: Some(64),
+                query_prefetch_bytes: Some(0),
+                first_round_off: true,
+                window_bytes: Some(2 << 10),
+                ..Default::default()
+            };
+            let exhaustive = reader
+                .search_query_exact(&query, &global, 40, &[])
+                .await
+                .unwrap();
+            source.take();
+            let legacy = block_max(
+                &reader,
+                &query,
+                &global,
+                40,
+                test_knobs::Knobs {
+                    refill_off: true,
+                    ..window
+                },
+            )
+            .await
+            .unwrap();
+            let (legacy_rounds, legacy_bytes) = source.take();
+            let refilled = block_max(&reader, &query, &global, 40, window)
+                .await
+                .unwrap();
+            let (rounds, bytes) = source.take();
+            assert_search_parity(&exhaustive, &legacy);
+            assert_search_parity(&exhaustive, &refilled);
+            assert!(
+                rounds * 4 <= legacy_rounds,
+                "refilled {rounds} rounds ({bytes} B) vs one cursor per round \
+                 {legacy_rounds} ({legacy_bytes} B)"
+            );
+            // Read-ahead past what is scored is bounded by one window per
+            // cursor.
+            assert!(
+                bytes <= legacy_bytes + 121 * (2 << 10),
+                "{bytes} vs {legacy_bytes}"
+            );
+
+            let whole = block_max(
+                &reader,
+                &query,
+                &global,
+                40,
+                test_knobs::Knobs {
+                    maxscore_max_terms: Some(64),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_search_parity(&exhaustive, &whole);
+            assert_eq!(source.take().0, 1, "the whole query fits one round");
+
+            // A phrase keeps the window scorer whatever the term count.
+            let phrase = parse_query(&format!("\"c0 c1\" {}", query_text(30, 3)));
+            track_postings(&source, &reader, &phrase).await;
+            let global = base_global_stats(&reader, &phrase).await;
+            let exhaustive = reader
+                .search_query_exact(&phrase, &global, 10, &[])
+                .await
+                .unwrap();
+            let refilled = block_max(&reader, &phrase, &global, 10, window)
+                .await
+                .unwrap();
+            assert_search_parity(&exhaustive, &refilled);
+        }
+
+        /// The read-ahead windows share 8 MiB in proportion to each list's
+        /// bytes, within their floor and ceiling and never past the list.
+        #[test]
+        fn readahead_windows_follow_list_bytes() {
+            fn entry(term: &str, blocks: usize, len: u32) -> (String, TermEntry) {
+                let blocks = (0..blocks)
+                    .map(|i| PostingBlockRef {
+                        first_doc: i as u64 * 10,
+                        last_doc: i as u64 * 10 + 9,
+                        posting_count: 10,
+                        max_tf: 1,
+                        min_doc_len: 1,
+                        wire: BlockRef {
+                            offset: i as u64 * u64::from(len),
+                            len,
+                            raw_len: len * 2,
+                            compressed_crc32: 0,
+                            raw_xxh3: 0,
+                        },
+                    })
+                    .collect();
+                (
+                    term.to_string(),
+                    TermEntry {
+                        term: term.to_string(),
+                        delta_df: 0,
+                        live_doc_freq: 0,
+                        blocks,
+                    },
+                )
+            }
+            let entries = BTreeMap::from([
+                entry("big", 4_000, 4_000), // 16 MB
+                entry("mid", 1_000, 4_000), // 4 MB
+                entry("small", 2, 1_000),   // 2 KB
+                entry("tiny", 1, 100),      // 100 B
+            ]);
+            let windows = posting_readahead_windows(&entries);
+            // BTreeMap order: big, mid, small, tiny.
+            assert_eq!(windows[0], POSTING_READAHEAD_MAX_BYTES);
+            assert!(windows[1] > 1 << 20 >> 1 && windows[1] <= POSTING_READAHEAD_MAX_BYTES);
+            assert_eq!(windows[2], 2_000);
+            assert_eq!(windows[3], 100);
+            assert!(windows.iter().sum::<u64>() <= POSTING_READAHEAD_TOTAL_BYTES);
+        }
+
+        /// The reservation of a 256-term MaxScore search on a 256 MiB
+        /// search workspace (a 2-CPU plan) stays under a quarter of it, and
+        /// a 2-term search is not charged for 64 terms (3.7 charged every
+        /// query as if it had 64).
+        #[test]
+        fn maxscore_reservation_stays_within_a_quarter_of_a_small_pool() {
+            fn cursor(term: usize, blocks: usize) -> PostingCursor {
+                PostingCursor {
+                    term: format!("t{term:03}"),
+                    idf: 1.0,
+                    blocks: (0..blocks)
+                        .map(|i| PostingBlockRef {
+                            first_doc: i as u64 * 256,
+                            last_doc: i as u64 * 256 + 255,
+                            posting_count: 256,
+                            max_tf: 4,
+                            min_doc_len: 10,
+                            wire: BlockRef {
+                                offset: (term * blocks + i) as u64 * 1_200,
+                                len: 1_200,
+                                raw_len: 2_600,
+                                compressed_crc32: 0,
+                                raw_xxh3: 0,
+                            },
+                        })
+                        .collect(),
+                    block_upper_bounds: vec![1.0; blocks],
+                    next_block: 0,
+                    postings: empty_postings(),
+                    positions_bytes: 0,
+                    keep_positions: false,
+                    prefetched: VecDeque::new(),
+                    prefetched_bytes: 0,
+                    readahead_bytes: 0,
+                    next_posting: 0,
+                    skip_through: None,
+                }
+            }
+            let pool = 256usize << 20;
+            let entry_of = |cursor: &PostingCursor| TermEntry {
+                term: cursor.term.clone(),
+                delta_df: 0,
+                live_doc_freq: 0,
+                blocks: cursor.blocks.clone(),
+            };
+            // `terms` terms, the first 40 common (`common_blocks` blocks of
+            // 256 postings each), the rest rare: (3.8 reservation, 3.7's).
+            let reservation = |terms: usize, common_blocks: usize| {
+                let mut cursors = (0..terms)
+                    .map(|term| cursor(term, if term < 40 { common_blocks } else { 20 }))
+                    .collect::<Vec<_>>();
+                let entries = cursors
+                    .iter()
+                    .map(|cursor| (cursor.term.clone(), entry_of(cursor)))
+                    .collect::<BTreeMap<_, _>>();
+                let windows = posting_readahead_windows(&entries);
+                for (cursor, window) in cursors.iter_mut().zip(&windows) {
+                    cursor.readahead_bytes = *window;
+                }
+                let budget = MaxScoreBudget::new(terms, pool);
+                let now = estimate_exact_search_workspace(&entries, &windows, &[], &[], 40)
+                    .unwrap()
+                    .saturating_add(maxscore_workspace_bytes(&cursors, budget))
+                    .saturating_add(
+                        plan_first_posting_round(&cursors, 0, first_round_bytes(pool))
+                            .unwrap()
+                            .bytes,
+                    );
+                // 3.7: equal windows, a 1,024-entry queue per term, 64 terms'
+                // worth of round overshoot and 32,768 candidates with room
+                // for every term's frequency.
+                let equal = equal_readahead_windows(&entries);
+                for (cursor, window) in cursors.iter_mut().zip(&equal) {
+                    cursor.readahead_bytes = *window;
+                }
+                let queue = |blocks: usize| {
+                    blocks.clamp(4, MAX_READAHEAD_BLOCKS).next_power_of_two()
+                        * std::mem::size_of::<(usize, Bytes)>()
+                };
+                let largest = cursors
+                    .iter()
+                    .flat_map(|cursor| cursor.blocks.iter())
+                    .map(maxscore_fetched_bytes)
+                    .max()
+                    .unwrap();
+                let legacy = estimate_exact_search_workspace(&entries, &equal, &[], &[], 40)
+                    .unwrap()
+                    + entries
+                        .values()
+                        .map(|entry| queue(MAX_READAHEAD_BLOCKS) - queue(entry.blocks.len()))
+                        .sum::<usize>()
+                    + maxscore_block_bytes(&cursors) * (terms + 1)
+                    + (largest * MAXSCORE_FETCH_BLOCKS_MAX)
+                        .min(MAXSCORE_FETCH_ROUND_BYTES + largest * 64)
+                    + 32_768 * (48 + terms * 16)
+                    + MAXSCORE_FETCH_BLOCKS_MAX
+                        * (std::mem::size_of::<Range<u64>>() + std::mem::size_of::<Bytes>())
+                    + plan_first_posting_round(&cursors, 0, FIRST_ROUND_MAX_BYTES)
+                        .unwrap()
+                        .bytes;
+                (now, legacy)
+            };
+            // The app's corpus (about 420,000 legal passages: 1,640 blocks
+            // per common word): 256 terms within a quarter of the 2-CPU pool.
+            let (at_256, _) = reservation(256, 1_640);
+            assert!(at_256 <= pool / 4, "256 terms reserve {at_256} bytes");
+            let (at_2, legacy_2) = reservation(2, 1_640);
+            assert!(at_2 < legacy_2, "2 terms: {at_2} vs 3.7 {legacy_2}");
+            let (at_64, legacy_64) = reservation(64, 1_640);
+            assert!(
+                at_64 < legacy_64 && at_64 <= at_256,
+                "64 terms: {at_64} vs {legacy_64}"
+            );
+            // Ten times larger (2M documents): the term directory itself
+            // grows, yet 256 terms reserve less than 3.7 did for 64.
+            let (big_256, _) = reservation(256, 7_800);
+            let (_, big_legacy_64) = reservation(64, 7_800);
+            assert!(
+                big_256 < big_legacy_64,
+                "{big_256} vs 3.7 at 64 terms {big_legacy_64}"
+            );
+            println!(
+                "reservation bytes: 2 terms {at_2} (3.7 {legacy_2}), 64 terms {at_64} (3.7 \
+                 {legacy_64}), 256 terms {at_256}; 2M documents: 256 terms {big_256}, 3.7 at \
+                 64 terms {big_legacy_64}"
+            );
+        }
+
+        /// More posting bytes than the window scorer may walk fails with the
+        /// typed error before any posting is read; MaxScore is not bounded.
+        #[tokio::test]
+        async fn walk_limit_refuses_window_searches_before_reading() {
+            if !alone_without_block_cache("walk_limit_refuses_window_searches_before_reading") {
+                return;
+            }
+            let (source, reader) = reader(1_000, None).await;
+            let text = query_text(121, 9);
+            let query = parse_query(&text);
+            track_postings(&source, &reader, &query).await;
+            let global = base_global_stats(&reader, &query).await;
+            let walk = reader
+                .lookup_terms(
+                    &query
+                        .base_terms()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+                .await
+                .unwrap()
+                .values()
+                .map(|entry| posting_list_bytes(&entry.blocks))
+                .sum::<u64>();
+            assert!(walk > 0 && walk < crate::text::SEARCH_TEXT_MAX_WALK_BYTES_DEFAULT);
+            source.take();
+            // The default limit (1 GiB) never refuses this corpus.
+            let window = test_knobs::Knobs {
+                maxscore_max_terms: Some(64),
+                ..Default::default()
+            };
+            block_max(&reader, &query, &global, 10, window)
+                .await
+                .unwrap();
+            assert!(source.take().0 > 0);
+            // A limit below the query's bytes refuses it, unread.
+            let limited = test_knobs::Knobs {
+                walk_limit: Some(walk - 1),
+                ..window
+            };
+            let error = block_max(&reader, &query, &global, 10, limited)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::SearchQueryTooExpensive {
+                        measure: "posting_bytes",
+                        value,
+                        limit,
+                        ..
+                    } if value == walk && limit == walk - 1
+                ),
+                "{error:?}"
+            );
+            assert_eq!(source.take(), (0, 0), "nothing read before the refusal");
+            // MaxScore under the same limit answers.
+            block_max(
+                &reader,
+                &query,
+                &global,
+                10,
+                test_knobs::Knobs {
+                    walk_limit: Some(walk - 1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        /// A search on a slow store stops at its deadline: the scorer checks
+        /// it before each store round and every 1,024 documents.
+        #[tokio::test]
+        async fn window_search_stops_at_the_deadline() {
+            if !alone_without_block_cache("window_search_stops_at_the_deadline") {
+                return;
+            }
+            let (source, reader) = reader(4_000, Some(std::time::Duration::from_millis(5))).await;
+            let text = query_text(121, 5);
+            let query = parse_query(&text);
+            track_postings(&source, &reader, &query).await;
+            let global = base_global_stats(&reader, &query).await;
+            let slow = test_knobs::Knobs {
+                maxscore_max_terms: Some(64),
+                query_prefetch_bytes: Some(0),
+                refill_off: true,
+                first_round_off: true,
+                window_bytes: Some(1 << 10),
+                walk_limit: None,
+            };
+            // Unbounded it takes many 5 ms rounds.
+            source.take();
+            block_max(&reader, &query, &global, 10, slow).await.unwrap();
+            let (rounds, _) = source.take();
+            assert!(rounds >= 60, "{rounds} rounds");
+            let started = std::time::Instant::now();
+            let deadline = started + std::time::Duration::from_millis(60);
+            let result = crate::cancel::with_deadline(
+                Some(deadline),
+                block_max(&reader, &query, &global, 10, slow),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(60 + 200),
+                "stopped after {elapsed:?}"
+            );
+            let (after, _) = source.take();
+            assert!(
+                after < rounds,
+                "{after} of {rounds} rounds before the deadline"
+            );
+        }
+
+        #[test]
+        fn with_knobs_restores_the_previous_knobs() {
+            let knobs = test_knobs::Knobs {
+                refill_off: true,
+                ..Default::default()
+            };
+            with_knobs(knobs, || assert!(test_knobs::get().refill_off));
+            assert!(!test_knobs::get().refill_off);
         }
     }
 }

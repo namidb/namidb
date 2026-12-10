@@ -2101,10 +2101,33 @@ async fn globally_expanded_text_query(
     generation: &OpenedTextGeneration,
     query: &crate::text::TextQuery,
 ) -> Result<Option<crate::text::TextQuery>> {
+    // 3.8: a query over either limit fails before any posting is read; 3.7
+    // answered the workspace cap with `None`, which sent it to the exact
+    // flat scan of the whole label, a far costlier route.
     let term_cap = crate::search_workspace::shared_search_workspace()
         .capacity_bytes()
         .checked_div(COORDINATOR_TEXT_TERM_BYTES)
         .unwrap_or(0);
+    let within_workspace = |terms: usize| -> Result<()> {
+        if terms > term_cap {
+            return Err(Error::SearchQueryTooExpensive {
+                index_kind: "full-text",
+                measure: "terms",
+                value: u64::try_from(terms).unwrap_or(u64::MAX),
+                limit: u64::try_from(term_cap).unwrap_or(u64::MAX),
+                setting: "NAMIDB_SEARCH_WORKSPACE_MAX_BYTES",
+                detail: format!(
+                    "the statistics of {terms} terms do not fit the search workspace \
+                     ({COORDINATOR_TEXT_TERM_BYTES} bytes per term)"
+                ),
+            });
+        }
+        Ok(())
+    };
+    let within_caps = |terms: usize| -> Result<()> {
+        crate::text::check_text_query_term_count(terms)?;
+        within_workspace(terms)
+    };
     let mut expanded = query.clone();
     expanded.prefixes.clear();
     let mut terms = query
@@ -2112,9 +2135,7 @@ async fn globally_expanded_text_query(
         .into_iter()
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    if terms.len() > term_cap {
-        return Ok(None);
-    }
+    within_caps(terms.len())?;
     for prefix in &query.prefixes {
         use futures::{StreamExt, TryStreamExt};
 
@@ -2137,9 +2158,9 @@ async fn globally_expanded_text_query(
             every_segment_exhausted &= values.len() < crate::text::PREFIX_EXPANSION_LIMIT;
             for value in values {
                 prefix_terms.insert(value);
-                if prefix_terms.len() > term_cap {
-                    return Ok(None);
-                }
+                // The union of every segment's candidates, before the first
+                // 64 are selected: only its memory is bounded here.
+                within_workspace(prefix_terms.len())?;
             }
         }
         if prefix_terms.len() < crate::text::PREFIX_EXPANSION_LIMIT && !every_segment_exhausted {
@@ -2176,9 +2197,7 @@ async fn globally_expanded_text_query(
                 return Ok(None);
             }
             terms.insert(term);
-            if terms.len() > term_cap {
-                return Ok(None);
-            }
+            within_caps(terms.len())?;
         }
     }
     expanded.terms = terms.into_iter().collect();

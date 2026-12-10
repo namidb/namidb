@@ -7477,6 +7477,7 @@ async fn bm25_search(
                 text_analyzer_for(snapshot, &options.label, &props),
                 &options.query,
             );
+            namidb_storage::text::check_text_query_cost(&parsed)?;
             bm25_ranked_filtered_unbounded(
                 snapshot,
                 &options.label,
@@ -8051,6 +8052,9 @@ async fn bm25_ranked(
     if parsed.is_empty() {
         return Ok(Vec::new());
     }
+    // 3.8: a query with more distinct terms than NAMIDB_SEARCH_TEXT_MAX_TERMS
+    // fails here, before the index or the flat scan reads anything.
+    namidb_storage::text::check_text_query_cost(&parsed)?;
 
     // (`text-index`): serve from a registered full-text index that covers
     // (label, props); `text_search` merges unflushed documents in exactly, and
@@ -8555,6 +8559,7 @@ async fn bm25_ranked_filtered(
     if parsed.is_empty() {
         return Ok(Vec::new());
     }
+    namidb_storage::text::check_text_query_cost(&parsed)?;
 
     // Why the exact scan below answers, for the fallback counter.
     #[cfg_attr(not(feature = "text-index"), allow(unused_mut))]
