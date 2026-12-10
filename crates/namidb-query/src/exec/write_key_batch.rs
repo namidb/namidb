@@ -36,6 +36,10 @@ use namidb_core::value::Value as CoreValue;
 use namidb_storage::{NodeView, Snapshot, UniqueProbe, WriterSession};
 
 use super::correlated_probe::{probe_key, ProbeMemo};
+
+/// 3.8 W2: see `correlated_probe` (`NAMIDB_CORRELATED_SINGLE_HYDRATION`).
+#[doc(hidden)]
+pub use super::correlated_probe::set_single_hydration_for_tests;
 use super::expr::is_equal;
 use super::value::RuntimeValue;
 use super::walker::ExecError;
