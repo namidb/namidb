@@ -307,7 +307,7 @@ fn default_vector_base_max_input_bytes() -> u64 {
 }
 
 /// Finite cgroup v2 (then v1) memory limit of this process, if any.
-pub(crate) fn cgroup_memory_limit_bytes() -> Option<u64> {
+fn cgroup_memory_limit_bytes() -> Option<u64> {
     let own = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|groups| {

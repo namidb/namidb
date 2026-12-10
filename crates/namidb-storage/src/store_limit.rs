@@ -13,9 +13,7 @@
 //! compaction upload:
 //!
 //! * reads: `get_opts` (ranged and whole GETs, HEADs) and `get_ranges`;
-//!   `NAMIDB_STORE_MAX_INFLIGHT_READS`, default `clamp(32 * cpus, 256, 1024)`
-//!   (3.8; 3.7: at least 64), lowered to one per 2 MiB of the memory limit
-//!   but never below 64;
+//!   `NAMIDB_STORE_MAX_INFLIGHT_READS`, default `clamp(32 * cpus, 64, 1024)`;
 //! * writes: puts, multipart parts, copies, renames and deletes;
 //!   `NAMIDB_STORE_MAX_INFLIGHT_WRITES`, default 64.
 //!
@@ -97,56 +95,15 @@ impl StoreClass {
     }
 }
 
-/// 3.8 W1: floor of the default read cap, whatever the CPU count.
+/// Default read cap for `cpus` CPUs: 32 per CPU, at least 64, at most 1024.
 ///
-/// A read waits on the network, not on a CPU: on a 2-CPU engine the 3.7
-/// floor of 64 turned a cold full-text query's ~2,600 page GETs into ~41
-/// dependent waves. Each permit is one connection and at most one GET body
-/// in flight, so the floor is also bounded by memory
-/// ([`READ_PERMIT_MEMORY_BYTES`]).
-pub const DEFAULT_STORE_MIN_INFLIGHT_READS: usize = 256;
-
-/// Memory set aside per default read permit when the process has a memory
-/// limit: a 512 MiB engine gets 256 permits, a 128 MiB one 64.
-pub const READ_PERMIT_MEMORY_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Smallest default read cap (the 3.7 floor), however little memory.
-const MIN_DEFAULT_INFLIGHT_READS: usize = 64;
-
-/// Default read cap for `cpus` CPUs without a memory limit: 32 per CPU, at
-/// least [`DEFAULT_STORE_MIN_INFLIGHT_READS`], at most 1024.
+/// 3.8 W1 measured whether this floor (64 on 2 CPUs) slows cold full-text
+/// queries on a store with 30 ms of latency: one query never waited for a
+/// permit, sixteen at once waited little, and a higher floor did not change
+/// their latency beyond run-to-run noise. The serial posting rounds were the
+/// cost. `namidb_store_waits_total{class="read"}` shows when it binds.
 pub fn default_max_inflight_reads(cpus: usize) -> usize {
-    default_max_inflight_reads_for(cpus, None)
-}
-
-/// Default read cap for `cpus` CPUs and a process memory limit of
-/// `memory_limit` bytes: [`default_max_inflight_reads`], lowered to one
-/// permit per [`READ_PERMIT_MEMORY_BYTES`] (never below 64, the 3.7 floor).
-pub fn default_max_inflight_reads_for(cpus: usize, memory_limit: Option<u64>) -> usize {
-    let by_cpu = cpus
-        .saturating_mul(32)
-        .clamp(DEFAULT_STORE_MIN_INFLIGHT_READS, 1024);
-    match memory_limit {
-        Some(limit) => {
-            let by_memory = usize::try_from(limit / READ_PERMIT_MEMORY_BYTES).unwrap_or(usize::MAX);
-            by_cpu.min(by_memory.max(MIN_DEFAULT_INFLIGHT_READS))
-        }
-        None => by_cpu,
-    }
-}
-
-/// The process's memory limit for sizing defaults: `NAMIDB_MEMORY_MAX_BYTES`
-/// when set, else the cgroup limit, the smaller of both.
-fn process_memory_limit() -> Option<u64> {
-    let configured = std::env::var("NAMIDB_MEMORY_MAX_BYTES")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|bytes| *bytes > 0);
-    let cgroup = crate::compact::cgroup_memory_limit_bytes();
-    match (configured, cgroup) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    cpus.saturating_mul(32).clamp(64, 1024)
 }
 
 /// 3.6 c-cold: environment variable sizing the statement-only read lane
@@ -287,7 +244,7 @@ impl StoreLimits {
         LIMITS.get_or_init(|| {
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
             let reads = env_limit(STORE_MAX_INFLIGHT_READS_ENV)
-                .unwrap_or_else(|| default_max_inflight_reads_for(cpus, process_memory_limit()));
+                .unwrap_or_else(|| default_max_inflight_reads(cpus));
             let writes = env_limit(STORE_MAX_INFLIGHT_WRITES_ENV)
                 .unwrap_or(DEFAULT_STORE_MAX_INFLIGHT_WRITES);
             let small_puts = env_limit(STORE_SMALL_PUT_BYPASS_ENV)
@@ -1477,17 +1434,10 @@ mod tests {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let limited = LimitedStore::new(inner.clone(), StoreLimits::new(1, 1));
         assert_eq!(limited.to_string(), inner.to_string());
-        // 3.8 W1: at least 256 whatever the CPUs, bounded by memory.
-        assert_eq!(default_max_inflight_reads(1), 256);
-        assert_eq!(default_max_inflight_reads(2), 256);
+        assert_eq!(default_max_inflight_reads(1), 64);
+        assert_eq!(default_max_inflight_reads(2), 64);
         assert_eq!(default_max_inflight_reads(16), 512);
         assert_eq!(default_max_inflight_reads(64), 1024);
-        let gib = 1024 * 1024 * 1024;
-        assert_eq!(default_max_inflight_reads_for(2, Some(6 * gib)), 256);
-        assert_eq!(default_max_inflight_reads_for(2, Some(gib / 4)), 128);
-        assert_eq!(default_max_inflight_reads_for(2, Some(1024 * 1024)), 64);
-        assert_eq!(default_max_inflight_reads_for(64, Some(gib)), 512);
-        assert_eq!(default_foreground_reads(256), 64);
         assert!(!StoreLimits::new(0, 0).is_bounded());
         assert_eq!(StoreLimits::new(0, 5).limit(StoreClass::Write), 5);
     }

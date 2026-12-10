@@ -57,13 +57,15 @@ crates.io release will establish and document that API explicitly.
   warned about. If a value still fails to parse at run time, a full
   compaction pass now merges the node and edge buckets and skips only the
   search consolidations (logged as an error).
-- **Object-store read limit on small machines.** The default of
-  `NAMIDB_STORE_MAX_INFLIGHT_READS` is now `clamp(32 x CPUs, 256, 1024)`
-  (was `clamp(32 x CPUs, 64, 1024)`), lowered to one read per 2 MiB of the
-  process memory limit (`NAMIDB_MEMORY_MAX_BYTES` or the cgroup limit, the
-  smaller), never below 64. On 2 CPUs a cold BM25 query with many terms waited
-  for read slots behind a 64-wide cap (16 for the foreground lane) on a
-  store with round-trip latency. Set the variable to keep the old value.
+- **Per-object read cap is a setting.** `NAMIDB_STORE_OBJECT_RANGE_READS`
+  (default 16, as before) bounds the concurrent page-range and coalesced
+  span GETs of one SST object, and `namidb_store_object_cap_waits_total{cap}`
+  / `namidb_store_object_cap_wait_seconds_total{cap}` count the reads that
+  waited for it. The read limiter defaults are unchanged: on 2 CPUs with a
+  30 ms store, a cold 121-term BM25 query never waited for one of the 64
+  read permits, sixteen at once did not get faster with 256 permits or with
+  64 per object (64 per object was slower), and the time went to about 240
+  dependent posting rounds instead.
 - Object-store requests are now always routed through the limiter's wrapper,
   also when every limit is off, so they are timed; with the limits off it
   admits every request at once, as before.

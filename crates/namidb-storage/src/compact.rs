@@ -146,11 +146,6 @@ mod search_lsm_compact;
 use search_lsm_compact::PreparedSearchCompaction;
 pub(crate) use search_lsm_compact::DEFAULT_SEARCH_LSM_MAX_SEGMENTS;
 
-/// The process's cgroup memory limit, if finite (for sizing defaults).
-pub(crate) fn cgroup_memory_limit_bytes() -> Option<u64> {
-    search_lsm_compact::cgroup_memory_limit_bytes()
-}
-
 /// 3.8 W1 (ingest-stall fix 7): check every `NAMIDB_SEARCH_LSM_*` variable
 /// once, at startup. A malformed or zero value is an error naming the
 /// variable (3.7 only found it inside every compaction pass, and stopped

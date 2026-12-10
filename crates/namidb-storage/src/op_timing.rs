@@ -494,24 +494,28 @@ pub fn note_search_round() {
 
 // ─── Per-object read caps ────────────────────────────────────────────────
 
-static OBJECT_CAP_WAITS: AtomicU64 = AtomicU64::new(0);
-static OBJECT_CAP_WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
+static OBJECT_CAP_WAITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static OBJECT_CAP_WAIT_NANOS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// One read that waited for a per-object permit of a pinned range source
-/// (`MAX_PINNED_OBJECT_RANGE_READS` / `MAX_PINNED_OBJECT_SMALL_READS`).
-pub(crate) fn note_object_cap_wait(waited: Duration) {
-    OBJECT_CAP_WAITS.fetch_add(1, Ordering::Relaxed);
-    OBJECT_CAP_WAIT_NANOS.fetch_add(
+/// One read that waited for a per-object permit of a pinned range source:
+/// the page-range/span cap (`small == false`,
+/// `NAMIDB_STORE_OBJECT_RANGE_READS`) or the small-read cap (128).
+pub(crate) fn note_object_cap_wait(small: bool, waited: Duration) {
+    let slot = usize::from(small);
+    OBJECT_CAP_WAITS[slot].fetch_add(1, Ordering::Relaxed);
+    OBJECT_CAP_WAIT_NANOS[slot].fetch_add(
         u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
 }
 
-/// Reads that waited for a per-object permit, and the seconds they waited.
-pub fn object_cap_waits() -> (u64, f64) {
+/// Reads that waited for a per-object permit, and the seconds they waited,
+/// for the range cap and the small-read cap.
+pub fn object_cap_waits(small: bool) -> (u64, f64) {
+    let slot = usize::from(small);
     (
-        OBJECT_CAP_WAITS.load(Ordering::Relaxed),
-        OBJECT_CAP_WAIT_NANOS.load(Ordering::Relaxed) as f64 / 1e9,
+        OBJECT_CAP_WAITS[slot].load(Ordering::Relaxed),
+        OBJECT_CAP_WAIT_NANOS[slot].load(Ordering::Relaxed) as f64 / 1e9,
     )
 }
 

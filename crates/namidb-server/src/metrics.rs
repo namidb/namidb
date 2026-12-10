@@ -4357,14 +4357,20 @@ fn render_w1_timing(out: &mut String) {
         "namidb_search_build_start_delay_seconds",
         "scope=\"process\"",
     );
-    let (waits, waited) = t::object_cap_waits();
     let _ = writeln!(
         out,
         "# HELP namidb_store_object_cap_waits_total Reads that waited for a per-object permit \
-         of a pinned SST source (16 page-range or 128 small reads per object)."
+         of a pinned SST source: cap=range (NAMIDB_STORE_OBJECT_RANGE_READS page ranges and \
+         coalesced spans) or cap=small (128 small reads)."
     );
     let _ = writeln!(out, "# TYPE namidb_store_object_cap_waits_total counter");
-    let _ = writeln!(out, "namidb_store_object_cap_waits_total {waits}");
+    for (cap, small) in [("range", false), ("small", true)] {
+        let _ = writeln!(
+            out,
+            "namidb_store_object_cap_waits_total{{cap=\"{cap}\"}} {}",
+            t::object_cap_waits(small).0
+        );
+    }
     let _ = writeln!(
         out,
         "# HELP namidb_store_object_cap_wait_seconds_total Time reads waited for a per-object permit."
@@ -4373,10 +4379,13 @@ fn render_w1_timing(out: &mut String) {
         out,
         "# TYPE namidb_store_object_cap_wait_seconds_total counter"
     );
-    let _ = writeln!(
-        out,
-        "namidb_store_object_cap_wait_seconds_total {waited:.6}"
-    );
+    for (cap, small) in [("range", false), ("small", true)] {
+        let _ = writeln!(
+            out,
+            "namidb_store_object_cap_wait_seconds_total{{cap=\"{cap}\"}} {:.6}",
+            t::object_cap_waits(small).1
+        );
+    }
     let eq = t::equality_confirmations();
     let _ = writeln!(
         out,

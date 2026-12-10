@@ -933,10 +933,13 @@ how long it waited after its `CREATE ... INDEX`. With
 and object-store reads; with `namidb::write_timing=debug` every write logs
 its phases. The slow-query warning (`--slow-query-threshold`) carries both.
 
-`NAMIDB_STORE_MAX_INFLIGHT_READS` caps concurrent object-store reads. The
-default is `clamp(32 x CPUs, 256, 1024)`, lowered to one read per 2 MiB of the
-memory limit, never below 64. A malformed `NAMIDB_SEARCH_LSM_*` setting stops
-the server at start-up with the variable's name.
+`NAMIDB_STORE_MAX_INFLIGHT_READS` (default `clamp(32 x CPUs, 64, 1024)`) caps
+concurrent object-store reads; `namidb_store_waits_total{class="read"}`
+counts the reads that waited for a slot. `NAMIDB_STORE_OBJECT_RANGE_READS`
+(default 16) caps the concurrent range reads of one SST object;
+`namidb_store_object_cap_waits_total{cap}` counts the reads that waited for
+it. A malformed `NAMIDB_SEARCH_LSM_*` setting stops the server at start-up
+with the variable's name.
 
 <br />
 
