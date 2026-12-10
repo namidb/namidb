@@ -318,6 +318,24 @@ duplicate/non-unique postings to a set, so 1.5M distinct keys do not allocate
 `MERGE`/correlated `MATCH` remain O(1) or O(matches) after one population while
 retaining exact residual confirmation.
 
+Equality sidecars are per property across every label, so a labelled lookup
+(`MATCH (p:Person {id: $k})` when `Event` nodes also carry `id`) is posted
+the other labels' nodes too. Since 3.8 the lookup first asks the per-SST
+label sidecars (`(LabelId, NodeId)` trees, resident ids when loaded, else a
+paged probe) which candidates hold the label, and confirms by their records
+only the rest. A candidate is dropped only when no SST that posted it holds
+it under the label and the memtable has no entry for it; a missing,
+unreadable or legacy sidecar keeps every candidate, so the answer is the
+exact one in every case and the prefilter only saves reads
+(`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns it off). The remaining candidates
+of one lookup are confirmed in one batched record read
+(`NAMIDB_EQUALITY_CONFIRM_BATCH`, `0` = one batch; 3.7 read 256 at a time,
+one batch after the other), and a write statement whose two endpoint
+`MATCH`es look up the same label and property
+(`UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`)
+resolves both endpoint key lists in one batched lookup
+(`NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves them one after the other).
+
 ### Ranged reads and pushdown (RFC-003/011/013/015)
 
 `RangedMode` (`read.rs:229`) is `Auto` or `Force(bool)`; `Auto` issues a full-body GET when `desc.size_bytes < ranged_threshold_bytes` (default `DEFAULT_RANGED_THRESHOLD_BYTES = 16 MiB`) and a ranged GET otherwise — full-body wins when RTT dominates transfer (small SSTs), ranged wins when transfer dominates (large SSTs). A cold ranged lookup fetches footer + Parquet page index + only the column pages of the straddling row group (~50–100 KB / 3–4 round trips vs a whole-body GET). Row-group pruning (`row_groups_for_keys`, `sst/nodes.rs:714`) exploits the writer's strict-ascending `node_id` (default row group = `128 Ki` rows): for a sorted probe set it uses `partition_point` against each group's `min_bytes/max_bytes` stats to admit only groups that can contain a key. Predicate pushdown (`scan_with_predicates_and_projection`, `sst/nodes.rs:474`) synthesises per-column stats and skips any row group where `eval_row_group == Absent`; surviving rows still get a per-row three-valued-logic recheck because pruning is conservative. Projection pushdown builds a `ProjectionMask::leaves` over the requested property columns plus the six engine leaves (`node_id`, `tombstone`, `lsn`, `__schema_version`, `__overflow_json`, `__labels`); an **empty projection** (`Some(&[])`) reads engine columns only and additionally skips the per-row `serde_json` overflow parse — the id-only fast path.

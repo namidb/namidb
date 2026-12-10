@@ -69,6 +69,30 @@ crates.io release will establish and document that API explicitly.
 - Object-store requests are now always routed through the limiter's wrapper,
   also when every limit is off, so they are timed; with the limits off it
   admits every request at once, as before.
+- **Relationship endpoint lookups read less (W2).** An equality lookup of
+  one label (a write statement's `MATCH (a:Person {id: row.s})`, `MERGE`,
+  correlated `MATCH`) no longer confirms the nodes of other labels that hold
+  the same value by reading their records: the per-SST label sidecars drop
+  them first (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). The
+  remaining candidates are confirmed in one batched read instead of 256 at a
+  time, one batch after the other (`NAMIDB_EQUALITY_CONFIRM_BATCH=256` gives
+  the 3.7 behaviour); a lookup of 64 nodes or fewer probes the record
+  locators of up to 32 SSTs at once instead of 8
+  (`NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`); the two endpoint `MATCH`es of
+  `UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`
+  resolve both key lists in one batched lookup
+  (`NAMIDB_SIBLING_LOOKUP_MERGE=0` turns this off); and a correlated batch
+  lookup no longer reads the nodes it matched a second time
+  (`NAMIDB_CORRELATED_SINGLE_HYDRATION=0` turns this off). Answers are
+  unchanged. `/v0/metrics` gains the `label_filtered` outcome of
+  `namidb_equality_confirmations_total` and
+  `namidb_equality_label_prefilter_total{answer=resident|paged|skipped}`, and
+  `RUST_LOG=namidb::store_get=trace` logs every object-store GET. Measured
+  locally against an S3-compatible store with 30 ms added latency, 500-row
+  relationship batches at 16 connections went from 1,750-2,008 to
+  2,742-2,875 rows/s; at 4 connections, where that store's throughput was the
+  limit, they did not change (about 900-1,100 rows/s before and after); a
+  single `MERGE` update kept its p50 (274 ms before, 266 ms after).
 
 ## [3.7.0] - 2026-12-08
 
