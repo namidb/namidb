@@ -8232,6 +8232,8 @@ async fn run_admin_flush(state: AppState) -> Response {
     let Some(mut w) = lock_writer_bounded(&state.writer, bound).await else {
         return writer_busy_response();
     };
+    // 3.8 W1: the admin flush's hold of the writer.
+    let hold = state.metrics.writer_hold(WriterLockKind::Flush);
     // Settle a staged group batch before `flush` commits it (see
     // `commit_group_locked`).
     if let Some(group) = &state.group_commit {
@@ -8265,6 +8267,7 @@ async fn run_admin_flush(state: AppState) -> Response {
             // process RSS indefinitely. Drop the writer lock before asking the
             // allocator to return wholly free pages, and keep that potentially
             // expensive operation off the async serving workers.
+            drop(hold);
             drop(w);
             if flush_needs_allocator_trim(outcome.ssts_written) {
                 trim_allocator_after_flush(Arc::clone(&state.memory), flush_permit).await;
@@ -9438,6 +9441,8 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
         drop(w);
         return namespace_retired_response();
     }
+    // 3.8 W1: the admin flush's hold of the writer.
+    let hold = shared.metrics.writer_hold(WriterLockKind::Flush);
     // Settle a staged group batch before `flush` commits it (see
     // `commit_group_locked`).
     if let Some(group) = &ns_state.group_commit {
@@ -9463,6 +9468,7 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
                 bloom_sidecars_written: outcome.bloom_sidecars_written,
                 manifest_version: outcome.committed.manifest.version,
             };
+            drop(hold);
             drop(w);
             if flush_needs_allocator_trim(outcome.ssts_written) {
                 trim_allocator_after_flush(Arc::clone(&shared.memory), flush_permit).await;
