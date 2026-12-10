@@ -701,6 +701,14 @@ impl ObjectStore for LimitedStore {
         // 3.8 W1: `namidb_store_request_seconds`, from the permit to the
         // end of the body (how long the request held its connection).
         let size = get_request_size(&options);
+        // 3.8 W2: `RUST_LOG=namidb::store_get=trace` lists every GET (the
+        // dependent reads of one statement show as their timestamps).
+        tracing::trace!(
+            target: "namidb::store_get",
+            path = %location,
+            range = ?options.range,
+            "store get"
+        );
         crate::op_timing::note_store_read(match size {
             (_, Some(bytes)) => bytes,
             _ => 0,

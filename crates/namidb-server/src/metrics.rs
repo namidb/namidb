@@ -4391,7 +4391,8 @@ fn render_w1_timing(out: &mut String) {
         out,
         "# HELP namidb_equality_confirmations_total Candidates labelled equality lookups read \
          back to confirm: confirmed, other_label (no live node of the label: the value belongs \
-         to another label), other_value (another value or a filter)."
+         to another label), other_value (another value or a filter), label_filtered (dropped by the \
+         label sidecars before any record read; not counted in candidates)."
     );
     let _ = writeln!(out, "# TYPE namidb_equality_confirmations_total counter");
     for (outcome, value) in [
@@ -4399,10 +4400,29 @@ fn render_w1_timing(out: &mut String) {
         ("confirmed", eq.confirmed),
         ("other_label", eq.other_label),
         ("other_value", eq.other_value),
+        ("label_filtered", eq.label_filtered),
     ] {
         let _ = writeln!(
             out,
             "namidb_equality_confirmations_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let prefilter = namidb_storage::equality_label_prefilter_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_equality_label_prefilter_total How the label prefilter of equality \
+         candidates answered per SST: resident (label ids in memory), paged (label sidecar pages \
+         read), skipped (not resident and too few candidates to read pages for)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_equality_label_prefilter_total counter");
+    for (answer, value) in [
+        ("resident", prefilter.resident),
+        ("paged", prefilter.paged),
+        ("skipped", prefilter.skipped),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_equality_label_prefilter_total{{answer=\"{answer}\"}} {value}"
         );
     }
 }

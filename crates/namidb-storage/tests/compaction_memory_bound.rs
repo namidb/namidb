@@ -326,9 +326,15 @@ async fn batch_lookup_over_many_overlapping_ssts_folds_in_waves() {
     let mut writer = WriterSession::open(store, paths).await.unwrap();
     let (ids, model) = overlapping_backlog(&mut writer, 30).await;
     assert_eq!(l0_nodes(&writer), 30);
-    let waves_before = namidb_storage::read::batch_lookup_probe_waves();
     let snapshot = writer.snapshot();
-    let views = snapshot.batch_lookup_nodes("Chunk", &ids).await.unwrap();
+    // 3.8 W2: a lookup of more than 64 ids probes 8 SSTs per wave (a
+    // smaller one up to `NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`, default 32), so
+    // pad the 40 ids with 40 absent ones.
+    let mut padded = ids.clone();
+    padded.extend((0..40).map(|_| NodeId::new()));
+    let waves_before = namidb_storage::read::batch_lookup_probe_waves();
+    let views = snapshot.batch_lookup_nodes("Chunk", &padded).await.unwrap();
+    let waves = namidb_storage::read::batch_lookup_probe_waves() - waves_before;
     for (key, view) in views.iter().enumerate() {
         assert_eq!(
             version_of(view),
@@ -336,7 +342,6 @@ async fn batch_lookup_over_many_overlapping_ssts_folds_in_waves() {
             "key {key}"
         );
     }
-    let waves = namidb_storage::read::batch_lookup_probe_waves() - waves_before;
     if !matches!(
         std::env::var("NAMIDB_BATCH_LOOKUP_WAVES").as_deref(),
         Ok("0")
@@ -344,6 +349,9 @@ async fn batch_lookup_over_many_overlapping_ssts_folds_in_waves() {
         // 30 overlapping SSTs, 8 per wave.
         assert!(waves >= 4, "waves {waves}");
     }
+    // The 40 ids alone, folded in fewer waves, give the same versions.
+    let small = snapshot.batch_lookup_nodes("Chunk", &ids).await.unwrap();
+    assert_eq!(small, views[..ids.len()].to_vec());
 }
 
 /// Right after an open, with overlapping SSTs and unflushed writes (no

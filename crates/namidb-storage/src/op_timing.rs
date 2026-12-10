@@ -525,6 +525,7 @@ static EQ_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static EQ_CONFIRMED: AtomicU64 = AtomicU64::new(0);
 static EQ_OTHER_LABEL: AtomicU64 = AtomicU64::new(0);
 static EQ_OTHER_VALUE: AtomicU64 = AtomicU64::new(0);
+static EQ_LABEL_FILTERED: AtomicU64 = AtomicU64::new(0);
 
 /// Counters of the candidates labelled equality lookups confirmed by reading
 /// the record back.
@@ -540,6 +541,15 @@ pub struct EqualityConfirmations {
     /// Dropped: the node has the label, but another value (a lossy index
     /// key) or a filter refused it.
     pub other_value: u64,
+    /// 3.8 W2: dropped BEFORE any record read, because the label sidecars of
+    /// the SSTs that posted them show no node of the lookup's label (not
+    /// counted in `candidates`).
+    pub label_filtered: u64,
+}
+
+/// 3.8 W2: record candidates the label prefilter dropped.
+pub(crate) fn note_equality_label_filtered(dropped: usize) {
+    EQ_LABEL_FILTERED.fetch_add(dropped as u64, Ordering::Relaxed);
 }
 
 /// Record one confirmation batch.
@@ -562,6 +572,7 @@ pub fn equality_confirmations() -> EqualityConfirmations {
         confirmed: EQ_CONFIRMED.load(Ordering::Relaxed),
         other_label: EQ_OTHER_LABEL.load(Ordering::Relaxed),
         other_value: EQ_OTHER_VALUE.load(Ordering::Relaxed),
+        label_filtered: EQ_LABEL_FILTERED.load(Ordering::Relaxed),
     }
 }
 
