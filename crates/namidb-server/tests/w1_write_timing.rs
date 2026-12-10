@@ -175,14 +175,17 @@ async fn write_phases_commit_io_and_compaction_buckets_are_measured() {
         "flush hold"
     );
     // The Event ids collide with the Person ids in the shared sidecar: some
-    // candidates were read back and dropped for their label.
+    // candidates were dropped for their label, by the label sidecars before
+    // any read (3.8 W2) or after reading them back.
     assert!(
         delta("namidb_equality_confirmations_total{outcome=\"candidates\"}") > 0.0,
         "candidates"
     );
     assert!(
-        delta("namidb_equality_confirmations_total{outcome=\"other_label\"}") > 0.0,
-        "other_label"
+        delta("namidb_equality_confirmations_total{outcome=\"other_label\"}")
+            + delta("namidb_equality_confirmations_total{outcome=\"label_filtered\"}")
+            > 0.0,
+        "other_label / label_filtered"
     );
     assert!(
         delta("namidb_equality_confirmations_total{outcome=\"confirmed\"}") > 0.0,
