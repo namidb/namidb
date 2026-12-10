@@ -492,7 +492,10 @@ async fn hydrate_pair_nodes(
         for (id, view) in chunk.iter().zip(views) {
             if let Some(view) = view {
                 let value = RuntimeValue::Node(Arc::new(crate::exec::NodeValue::from(view)));
-                let bytes = crate::exec::memory::estimate_value_bytes(&value);
+                // Per holder, as in 3.7: the procedure's own byte cap
+                // (NAMIDB_ALGO_NODE_SIMILARITY_MAX_BYTES) counts each pair's
+                // node in full.
+                let bytes = crate::exec::memory::estimate_value_bytes_per_holder(&value);
                 out.insert(*id, (value, bytes));
             }
         }

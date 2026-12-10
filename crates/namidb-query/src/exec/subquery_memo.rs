@@ -424,16 +424,19 @@ pub(crate) fn store(snapshot: &Snapshot<'_>, key: MemoKey, answer: Memoised) {
     let Some(memo) = current(snapshot) else {
         return;
     };
+    // 3.8 (Q2): the memo's room is counted as in 3.7, every node value in
+    // full for each holder, so what the memo admits does not change with
+    // the node ledger.
     let answer_bytes = match &answer {
         Memoised::Exists(_) => 0,
-        Memoised::Rows(rows) => super::memory::estimate_row_vec_bytes(rows),
-        Memoised::List(list) => super::memory::estimate_values_bytes(list),
+        Memoised::Rows(rows) => super::memory::estimate_row_vec_bytes_per_holder(rows),
+        Memoised::List(list) => super::memory::estimate_values_bytes_per_holder(list),
     };
     let key_bytes = key
         .values
         .iter()
         .flatten()
-        .map(super::memory::estimate_value_bytes)
+        .map(super::memory::estimate_value_bytes_per_holder)
         .sum::<usize>();
     if !memo.admit(answer_bytes + key_bytes + 64) {
         return;
@@ -675,7 +678,11 @@ pub(crate) fn values_store(
     };
     let bytes: usize = values
         .iter()
-        .map(|(_, v)| 48 + v.as_ref().map_or(0, super::memory::estimate_value_bytes))
+        .map(|(_, v)| {
+            48 + v
+                .as_ref()
+                .map_or(0, super::memory::estimate_value_bytes_per_holder)
+        })
         .sum();
     if !memo.admit(bytes) {
         return;

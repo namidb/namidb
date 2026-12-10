@@ -9550,8 +9550,13 @@ fn charge_json_rows(
     rows: &Vec<namidb_query::Row>,
 ) -> Result<(), namidb_query::exec::ExecError> {
     if let Some(budget) = budget {
-        use namidb_query::exec::memory::{estimate_row_vec_bytes, estimate_rows_text_bytes};
-        let bytes = estimate_row_vec_bytes(rows).saturating_add(estimate_rows_text_bytes(rows));
+        // 3.8 (Q2): per holder, whatever the executor charged once: the
+        // JSON tree copies a shared node for every row that holds it.
+        use namidb_query::exec::memory::{
+            estimate_row_vec_bytes_per_holder, estimate_rows_text_bytes,
+        };
+        let bytes =
+            estimate_row_vec_bytes_per_holder(rows).saturating_add(estimate_rows_text_bytes(rows));
         budget
             .charge(bytes)
             .map_err(namidb_query::exec::ExecError::MemoryLimit)?;
@@ -11027,6 +11032,45 @@ mod tests {
             1000
         );
         assert_eq!(charge_json_response(None, rows).unwrap().len(), 1000);
+    }
+
+    /// 3.8 (Q2): the executor charges a node value shared by many rows
+    /// once, but the JSON body copies it for every row, so the response
+    /// charge still counts it per holder.
+    #[tokio::test]
+    async fn json_response_charges_a_shared_node_per_holder() {
+        use namidb_query::exec::memory::{
+            estimate_row_vec_bytes, estimate_row_vec_bytes_per_holder,
+        };
+        let budget = std::sync::Arc::new(namidb_query::QueryMemoryBudget::new(usize::MAX));
+        namidb_query::with_query_memory(Some(std::sync::Arc::clone(&budget)), async {
+            let node = std::sync::Arc::new(namidb_query::exec::NodeValue::new(
+                namidb_core::id::NodeId::new(),
+                ["Big".to_string()]
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into(),
+                [("s".to_string(), RuntimeValue::String("x".repeat(1 << 20)))]
+                    .into_iter()
+                    .collect(),
+            ));
+            let rows: Vec<namidb_query::Row> = (0..100)
+                .map(|i| {
+                    namidb_query::Row::new()
+                        .with("h", RuntimeValue::Node(std::sync::Arc::clone(&node)))
+                        .with("i", RuntimeValue::Integer(i))
+                })
+                .collect();
+            let executor = estimate_row_vec_bytes(&rows);
+            assert!(executor < 1 << 20, "the rows hold references: {executor}");
+            assert!(budget.node_bytes() > 1 << 20, "the node is charged once");
+            let per_holder = estimate_row_vec_bytes_per_holder(&rows);
+            assert!(per_holder > 100 << 20, "{per_holder}");
+            let response = namidb_query::QueryMemoryBudget::new(50 << 20);
+            let err = charge_json_response(Some(&response), rows).unwrap_err();
+            assert!(matches!(err, namidb_query::exec::ExecError::MemoryLimit(_)));
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -595,8 +595,13 @@ struct HopState<'r> {
     /// scan decision extrapolates from).
     ran: usize,
     handed: usize,
-    /// What `values` holds, as charged.
+    /// What `values` holds, every node counted in full: what the memo's
+    /// bound is checked against (3.8: as in 3.7).
     memo_bytes: usize,
+    /// What `values` holds, as charged to the budget (3.8: node values are
+    /// charged once to the statement's node ledger, so they count only
+    /// their reference here).
+    memo_charged: usize,
     /// Endpoints the hop reached, and those of them not in its memo.
     probes: u64,
     misses: u64,
@@ -779,6 +784,7 @@ impl<'a> Run<'a> {
                     ran: 0,
                     handed: 0,
                     memo_bytes: 0,
+                    memo_charged: 0,
                     probes: 0,
                     misses: 0,
                     stub_labels: hop.target_labels.iter().cloned().collect(),
@@ -979,7 +985,8 @@ impl<'a> Run<'a> {
         {
             let state = &mut self.states[hop];
             state.values = crate::exec::id_hash::id_map(0);
-            let bytes = std::mem::take(&mut state.memo_bytes);
+            state.memo_bytes = 0;
+            let bytes = std::mem::take(&mut state.memo_charged);
             self.discharge(bytes)?;
         }
         Ok(())
@@ -1108,16 +1115,20 @@ impl<'a> Run<'a> {
                     }
                 }
             }
-            let mut bytes = 0usize;
+            let (mut bytes, mut held) = (0usize, 0usize);
             for (id, value) in resolved {
-                bytes = bytes.saturating_add(ENTRY_BYTES).saturating_add(
-                    value
-                        .as_ref()
-                        .map_or(0, crate::exec::memory::estimate_value_bytes),
-                );
+                if let Some(value) = &value {
+                    bytes = bytes.saturating_add(crate::exec::memory::estimate_value_bytes(value));
+                    held = held.saturating_add(
+                        crate::exec::memory::estimate_value_bytes_per_holder(value),
+                    );
+                }
+                bytes = bytes.saturating_add(ENTRY_BYTES);
+                held = held.saturating_add(ENTRY_BYTES);
                 self.states[hop].values.insert(id, value);
             }
-            self.states[hop].memo_bytes += bytes;
+            self.states[hop].memo_bytes += held;
+            self.states[hop].memo_charged += bytes;
             crate::exec::memory::release_storage_since(mark);
             self.charge(bytes)?;
         }

@@ -590,3 +590,116 @@ async fn flat_k1_vector_search_is_bounded_by_k_not_by_the_label() {
     );
     assert!(budget.peak_bytes() <= limit, "peak {}", budget.peak_bytes());
 }
+
+// ─── 3.8 Q2: node values are charged once, not once per holder ───
+
+async fn seed_nodes(
+    name: &str,
+    label: &str,
+    count: usize,
+    props: impl Fn(usize) -> BTreeMap<String, CoreValue>,
+) -> WriterSession {
+    let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
+    let mut writer = WriterSession::open(Arc::new(InMemory::new()), paths)
+        .await
+        .unwrap();
+    for i in 0..count {
+        writer
+            .upsert_node(
+                label,
+                NodeId::new(),
+                &NodeWriteRecord {
+                    properties: props(i),
+                    schema_version: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    writer.commit_batch().await.unwrap();
+    writer
+}
+
+/// Run `cypher` under a fresh `limit`-byte budget with node values charged
+/// once (`true`) or to every holder (`false`, the 3.7 rule), returning the
+/// rows and the budget's peak.
+async fn run_charging(
+    writer: &WriterSession,
+    cypher: &str,
+    limit: usize,
+    once: bool,
+) -> (Result<Vec<Row>, ExecError>, usize) {
+    namidb_query::exec::memory::set_node_charge_once_for_tests(Some(once));
+    let budget = Arc::new(QueryMemoryBudget::new(limit));
+    let rows = run(writer, cypher, Some(Arc::clone(&budget)), None).await;
+    namidb_query::exec::memory::set_node_charge_once_for_tests(None);
+    (rows, budget.peak_bytes())
+}
+
+fn count_of(rows: &[Row]) -> i64 {
+    match rows[0].bindings.values().next() {
+        Some(namidb_query::RuntimeValue::Integer(n)) => *n,
+        other => panic!("not a count: {other:?}"),
+    }
+}
+
+/// 10,000 rows holding one node with a 1 MiB property: 3.7 estimated
+/// 10 GiB and refused the statement; charged once it needs a few MiB.
+#[tokio::test(flavor = "current_thread")]
+async fn rows_sharing_a_large_node_charge_it_once() {
+    let writer = seed_nodes("q2-big", "Big", 1, |_| {
+        BTreeMap::from([("s".to_string(), CoreValue::Str("x".repeat(MIB)))])
+    })
+    .await;
+    let cypher = "MATCH (h:Big) UNWIND range(1, 10000) AS i \
+                  WITH h, i ORDER BY i DESC RETURN count(h) AS c";
+    let limit = 64 * MIB;
+    let (rows, peak) = run_charging(&writer, cypher, limit, true).await;
+    let rows = rows.unwrap();
+    assert_eq!(count_of(&rows), 10_000);
+    assert!(peak < 20 * MIB, "estimated peak {peak} B");
+    let (legacy, _) = run_charging(&writer, cypher, limit, false).await;
+    expect_query_scope(legacy.unwrap_err(), limit);
+}
+
+/// The cross product of 200 nodes carrying 1,024-float lists: 3.7 refused
+/// it before materialising (2.9 GB estimated for 40,000 rows of two shared
+/// nodes); charged once it fits a small budget.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cross_product_of_shared_nodes_charges_each_node_once() {
+    let writer = seed_nodes("q2-emb", "E", 200, |i| {
+        BTreeMap::from([
+            ("i".to_string(), CoreValue::I64(i as i64)),
+            (
+                "emb".to_string(),
+                CoreValue::List(
+                    (0..1024)
+                        .map(|x| CoreValue::F64(x as f64 + i as f64))
+                        .collect(),
+                ),
+            ),
+        ])
+    })
+    .await;
+    let cypher = "MATCH (a:E), (b:E) RETURN count(*) AS c";
+    let limit = 256 * MIB;
+    let (rows, peak) = run_charging(&writer, cypher, limit, true).await;
+    assert_eq!(count_of(&rows.unwrap()), 40_000);
+    // 40,000 rows of two references, estimated as the map rows were before
+    // 3.7 and checked twice by the product's up-front check: ~70 MiB, not
+    // 2.9 GB.
+    assert!(peak < 128 * MIB, "estimated peak {peak} B");
+    let (legacy, _) = run_charging(&writer, cypher, limit, false).await;
+    expect_query_scope(legacy.unwrap_err(), limit);
+    // The rows are those of an unbudgeted run (charged per holder, the
+    // product's up-front check refuses this one too).
+    let cypher = "MATCH (a:E), (b:E) WHERE a.i < 20 AND b.i < 20 RETURN a.i AS x, b.i AS y";
+    let (once, _) = run_charging(&writer, cypher, limit, true).await;
+    let mut once = once.unwrap();
+    let mut free = run(&writer, cypher, None, None).await.unwrap();
+    assert_eq!(once.len(), 400);
+    let key = |r: &Row| format!("{:?}", r.bindings);
+    once.sort_by_key(key);
+    free.sort_by_key(key);
+    assert_eq!(once, free);
+}

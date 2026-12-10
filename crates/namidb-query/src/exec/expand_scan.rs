@@ -246,7 +246,10 @@ pub(crate) fn targets_from_scan(
 /// The estimated bytes of an endpoint value already kept to its properties
 /// (the counterpart of [`projected_bytes`] for `ExpandTargets::Bound`).
 fn projected_value_bytes(value: &crate::exec::value::RuntimeValue) -> usize {
-    std::mem::size_of::<NodeView>().saturating_add(crate::exec::memory::estimate_value_bytes(value))
+    // Per holder (3.8): the scan decision compares the endpoints' own size
+    // with the label's, whatever the node ledger charged.
+    std::mem::size_of::<NodeView>()
+        .saturating_add(crate::exec::memory::estimate_value_bytes_per_holder(value))
 }
 
 /// Estimated bytes of `view` kept to the `keep` properties.

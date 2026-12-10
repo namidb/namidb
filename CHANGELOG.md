@@ -42,6 +42,22 @@ crates.io release will establish and document that API explicitly.
   - The hash join and the id-only chain walk of `OPTIONAL MATCH` also run
     under a `LIMIT` (they stop at the limit, like the row-by-row path).
 
+- **Node values are charged once to the per-query memory budget (Q2).**
+  A node value shared by many rows (an expansion's input node, the same
+  node in every row after an `UNWIND`, a `collect()` list or a cross
+  product) was charged in full to every row that held it, so statements
+  far below the real memory they used were refused with 413
+  `query_memory_limit` or 503 `memory_pressure`. Now each node is charged
+  once, when the statement first sizes it, and credited when its last
+  holder drops it; the holders count only their reference. Measured on a
+  local build with a 1 GiB per-query budget:
+  `MATCH (a:E),(b:E) RETURN count(*)` over 200 nodes with 1,024-float lists
+  and 10,000 rows holding one node with a 1 MiB property no longer get a
+  413 (see the 3.8 release notes for the figures). The HTTP response still
+  charges every row's copy of a node, since the JSON body copies it, and
+  the statement memo admits answers by the per-holder size as before.
+  `NAMIDB_NODE_CHARGE=holder` restores the 3.7 rule.
+
 ### Added
 
 - Metrics for the correlated-subquery routes (they were not exported):

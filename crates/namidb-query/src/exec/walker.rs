@@ -18421,17 +18421,15 @@ pub(crate) fn cross_product(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>,
     if left.is_empty() || right.is_empty() {
         return Ok(Vec::new());
     }
-    // Every output row clones one left and one right row, so the product
-    // costs about |R| copies of the left side plus |L| copies of the right.
-    // Check that before allocating it (#203).
+    // Every output row copies one left row's and one right row's entries
+    // into one row, so the product costs about |R| copies of the left
+    // side's entries plus |L| copies of the right's, plus a row map per
+    // pair. Check that before allocating it (#203; 3.8 Q2: one map per
+    // output row, not one per side).
     if crate::exec::memory::memory_scoped() {
-        let left_bytes = crate::exec::memory::estimate_row_vec_bytes(&left);
-        let right_bytes = crate::exec::memory::estimate_row_vec_bytes(&right);
-        crate::exec::memory::check_transient(
-            left_bytes
-                .saturating_mul(right.len())
-                .saturating_add(right_bytes.saturating_mul(left.len())),
-        )?;
+        crate::exec::memory::check_transient(crate::exec::memory::estimate_cross_product_bytes(
+            &left, &right,
+        ))?;
     }
     // `|L| x |R|` can exceed what the process can ever allocate (two
     // 100k-row sides make 10^10 rows): reserving it up front aborted the

@@ -149,6 +149,9 @@ pub struct NodeValue {
     /// code that changes a node in place calls [`NodeValue::properties_mut`]
     /// or [`NodeHeapMemo::forget`]. Not part of the value: ignored by
     /// equality and `Debug`.
+    ///
+    /// 3.8: it also carries the node's charge on the working-memory budget
+    /// of the statement that built it (see [`NodeHeapMemo`]).
     pub heap: NodeHeapMemo,
 }
 
@@ -166,13 +169,51 @@ impl std::fmt::Debug for NodeValue {
 /// node's estimate is never 0). Cloning yields an unknown memo, so a copy
 /// made to be changed (`Arc::make_mut` on a shared node) never inherits a
 /// size; equality ignores it.
-#[derive(Default)]
-pub struct NodeHeapMemo(std::sync::atomic::AtomicUsize);
+///
+/// 3.8 (Q2): a node built while a statement's working-memory budget is in
+/// scope also carries that statement's node ledger
+/// ([`crate::exec::memory::NodeLedger`]). The accounting then charges the
+/// node's heap to the ledger once, the first time it sizes the node, and
+/// the drop of the node (its last `Arc`) credits it back; the rows, lists
+/// and operator states that hold the node count only their reference to
+/// it. A copy is a new allocation: it is charged again, to the budget in
+/// scope where it is made. `NAMIDB_NODE_CHARGE=holder` builds nodes without
+/// a ledger, which charges every holder the whole node, as 3.7 did.
+pub struct NodeHeapMemo {
+    size: std::sync::atomic::AtomicUsize,
+    /// Bytes this node has charged to `ledger` (0 without one).
+    charged: std::sync::atomic::AtomicUsize,
+    ledger: Option<Arc<crate::exec::memory::NodeLedger>>,
+}
+
+impl Default for NodeHeapMemo {
+    /// An unknown size, and the node ledger of the budget in scope (none
+    /// outside a statement, or with `NAMIDB_NODE_CHARGE=holder`).
+    #[inline]
+    fn default() -> Self {
+        NodeHeapMemo::with_ledger(crate::exec::memory::ambient_node_ledger())
+    }
+}
 
 impl NodeHeapMemo {
     #[inline]
+    fn with_ledger(ledger: Option<Arc<crate::exec::memory::NodeLedger>>) -> Self {
+        NodeHeapMemo {
+            size: std::sync::atomic::AtomicUsize::new(0),
+            charged: std::sync::atomic::AtomicUsize::new(0),
+            ledger,
+        }
+    }
+
+    /// A memo with no node ledger: the node is charged to every holder, as
+    /// in 3.7, whatever budget is in scope.
+    pub fn per_holder() -> Self {
+        NodeHeapMemo::with_ledger(None)
+    }
+
+    #[inline]
     pub fn get(&self) -> Option<usize> {
-        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.size.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,
             bytes => Some(bytes),
         }
@@ -180,20 +221,57 @@ impl NodeHeapMemo {
 
     #[inline]
     pub fn set(&self, bytes: usize) {
-        self.0.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.size.store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Drop the remembered estimate (the node changed in place).
+    /// Drop the remembered estimate (the node changed in place). What the
+    /// node charged stays charged until it is sized again, which charges or
+    /// credits the difference.
     #[inline]
     pub fn forget(&mut self) {
-        *self.0.get_mut() = 0;
+        *self.size.get_mut() = 0;
+    }
+
+    /// Whether the node is charged once to a statement's node ledger (its
+    /// holders then count only their reference to it).
+    #[inline]
+    pub fn charged_once(&self) -> bool {
+        self.ledger.is_some()
+    }
+
+    /// Bytes the node has charged to its ledger.
+    #[inline]
+    pub fn charged_bytes(&self) -> usize {
+        self.charged.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Bring the node's charge on its ledger to `bytes` (its heap as just
+    /// sized): the first sizing charges it, a later one after an in-place
+    /// change charges or credits the difference. No-op without a ledger.
+    #[inline]
+    pub(crate) fn charge(&self, bytes: usize) {
+        if let Some(ledger) = &self.ledger {
+            crate::exec::memory::charge_node(ledger, &self.charged, bytes);
+        }
+    }
+}
+
+impl Drop for NodeHeapMemo {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(ledger) = &self.ledger {
+            crate::exec::memory::credit_node(ledger, *self.charged.get_mut());
+        }
     }
 }
 
 impl Clone for NodeHeapMemo {
+    /// A copy is a new node: unknown size, nothing charged yet, and the
+    /// ledger of the budget in scope where it is made (the original's when
+    /// none is in scope).
     #[inline]
     fn clone(&self) -> Self {
-        NodeHeapMemo::default()
+        NodeHeapMemo::with_ledger(crate::exec::memory::copy_node_ledger(self.ledger.as_ref()))
     }
 }
 
