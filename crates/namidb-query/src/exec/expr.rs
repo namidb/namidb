@@ -240,20 +240,29 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
         // not supported yet: say so as a client-facing `unsupported`, like
         // the planner's own rejection, not as an evaluation error with
         // internal wording.
+        // 3.8: lowering hoists them out of RETURN, WITH, WHERE, ORDER BY,
+        // UNWIND, SET, CREATE / MERGE property maps and MERGE actions,
+        // inline MATCH property maps, FOREACH lists and procedure
+        // arguments, also inside CASE, function calls and list
+        // comprehensions. What is left is a reduce() body, the clauses
+        // inside a FOREACH body and DELETE targets.
         ExpressionKind::PatternComprehension(_) => Err(EvalError::unsupported(
-            "pattern comprehensions are only supported as top-level \
-             projection items (RETURN or WITH)",
+            "a pattern comprehension is not supported inside a reduce() body, a \
+             FOREACH body or a DELETE target; compute the list in a WITH first",
             span,
         )),
-        ExpressionKind::Exists(_) | ExpressionKind::ExistsSubquery(_) => Err(
-            EvalError::unsupported("EXISTS is not supported in this position", span),
-        ),
+        ExpressionKind::Exists(_) | ExpressionKind::ExistsSubquery(_) => {
+            Err(EvalError::unsupported(
+                "EXISTS is not supported inside a reduce() body, a FOREACH body or a \
+                 DELETE target; compute it in a WITH first",
+                span,
+            ))
+        }
         // Lowering hoists COUNT/COLLECT subqueries out of the positions it
         // supports; one that reaches evaluation sits elsewhere.
         ExpressionKind::Subquery(_) => Err(EvalError::unsupported(
-            "COUNT { … } / COLLECT { … } is supported in WHERE, WITH, RETURN, \
-             ORDER BY, UNWIND and SET (not inside a list comprehension, \
-             quantifier or reduce body); compute it in a WITH first",
+            "COUNT { … } / COLLECT { … } is not supported inside a reduce() body, \
+             a FOREACH body or a DELETE target; compute it in a WITH first",
             span,
         )),
     }

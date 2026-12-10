@@ -312,7 +312,14 @@ impl fmt::Display for ForeachClause {
 
 impl fmt::Display for CallSubqueryClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CALL {{ {} }}", self.query)?;
+        if self.optional {
+            f.write_str("OPTIONAL ")?;
+        }
+        if self.import_all {
+            write!(f, "CALL (*) {{ {} }}", self.query)?;
+        } else {
+            write!(f, "CALL {{ {} }}", self.query)?;
+        }
         if let Some(itx) = &self.in_transactions {
             f.write_str(" IN TRANSACTIONS")?;
             if let Some(n) = &itx.batch_rows {
@@ -325,6 +332,9 @@ impl fmt::Display for CallSubqueryClause {
 
 impl fmt::Display for CallClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.optional {
+            f.write_str("OPTIONAL ")?;
+        }
         f.write_str("CALL ")?;
         if let Some(ns) = &self.namespace {
             write!(f, "{ns}.")?;
@@ -872,6 +882,17 @@ mod tests {
     #[test]
     fn unwind_round_trip() {
         round_trip("UNWIND [1, 2, 3] AS x RETURN x");
+    }
+
+    #[test]
+    fn optional_call_and_call_scope_round_trip() {
+        // 3.8.
+        round_trip("UNWIND [1] AS q OPTIONAL CALL search.bm25({query: q}) YIELD node WHERE node.x > 1 RETURN node");
+        round_trip("MATCH (a) OPTIONAL CALL (a) { MATCH (a)-->(b) RETURN b } RETURN b");
+        round_trip("MATCH (a) CALL (*) { MATCH (a)-->(b) RETURN b } RETURN b");
+        round_trip("MATCH (a) OPTIONAL CALL (*) { RETURN a.x AS x } RETURN x");
+        let q = parse("MATCH (a) OPTIONAL CALL (*) { RETURN a.x AS x } RETURN x").unwrap();
+        assert!(q.to_string().contains("OPTIONAL CALL (*) {"), "{q}");
     }
 
     #[test]

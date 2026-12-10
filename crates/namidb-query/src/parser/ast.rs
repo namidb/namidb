@@ -586,6 +586,15 @@ pub struct CallSubqueryClause {
     /// `CALL { … }`.
     #[serde(default)]
     pub in_transactions: Option<InTransactions>,
+    /// `OPTIONAL CALL { … }` (3.8): an outer row whose subquery yields no
+    /// row is kept once, with the subquery's RETURN columns set to NULL.
+    #[serde(default)]
+    pub optional: bool,
+    /// `CALL (*) { … }` (3.8): the body sees every variable of the outer
+    /// scope. Only the ones it names are imported. (`CALL (a, b) { … }` is
+    /// held as a body that starts with `WITH a, b`.)
+    #[serde(default)]
+    pub import_all: bool,
     pub span: SourceSpan,
 }
 
@@ -617,6 +626,11 @@ pub struct CallClause {
     /// `YIELD … WHERE <pred>` (3.6): a filter over the yielded rows.
     #[serde(default)]
     pub where_: Option<Expression>,
+    /// `OPTIONAL CALL` (3.8): an input row the procedure yields no record
+    /// for (or none that passes `YIELD … WHERE`) is kept once, with the
+    /// YIELD columns set to NULL.
+    #[serde(default)]
+    pub optional: bool,
     pub span: SourceSpan,
 }
 

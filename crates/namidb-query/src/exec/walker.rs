@@ -2082,9 +2082,15 @@ fn apply_rows_routed<'a>(
 ) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
     async move {
         // 3.6 fpl: rows with equal procedure arguments share one invocation.
-        if optional.is_none() && crate::exec::procedure_apply::is_row_procedure(subplan) {
+        // 3.8: so do the rows of an `OPTIONAL CALL proc(...)`, constant
+        // arguments included (its YIELD WHERE may read the row).
+        let procedure = match optional {
+            None => crate::exec::procedure_apply::is_row_procedure(subplan),
+            Some(_) => crate::exec::procedure_apply::is_optional_procedure(subplan),
+        };
+        if procedure {
             return crate::exec::procedure_apply::apply_procedure_rows(
-                rows, subplan, snapshot, params, routing, cap,
+                rows, subplan, optional, snapshot, params, routing, cap,
             )
             .await;
         }

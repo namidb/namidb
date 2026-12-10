@@ -387,10 +387,24 @@ impl<'src> Parser<'src> {
             Some(Token::Optional) => {
                 let opt_span = self.peek_span();
                 self.bump();
+                // 3.8: `OPTIONAL CALL` (Neo4j 5.24) — a procedure or a
+                // subquery whose empty answer keeps the row with NULLs.
+                if matches!(self.peek(), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("CALL")) {
+                    if matches!(self.peek_at(1), Some(Token::LBrace | Token::LParen)) {
+                        let mut call = self.parse_call_subquery()?;
+                        call.optional = true;
+                        call.span = SourceSpan::new(opt_span.start, call.span.end);
+                        return Ok(Clause::CallSubquery(call));
+                    }
+                    let mut call = self.parse_call_clause()?;
+                    call.optional = true;
+                    call.span = SourceSpan::new(opt_span.start, call.span.end);
+                    return Ok(Clause::Call(call));
+                }
                 if !self.check(&Token::Match) {
                     return Err(ParseError::new(
                         ErrorCode::UnexpectedToken,
-                        "expected `MATCH` after `OPTIONAL`",
+                        "expected `MATCH` or `CALL` after `OPTIONAL`",
                         self.peek_span(),
                     ));
                 }
@@ -1598,18 +1612,14 @@ impl<'src> Parser<'src> {
         self.expect_soft_keyword("CALL")?;
         // Variable scope clause (Neo4j 5): `CALL (a, b) { … }` imports `a`
         // and `b` exactly like a leading `WITH a, b` inside the body;
-        // `CALL () { … }` imports nothing.
+        // `CALL () { … }` imports nothing; `CALL (*) { … }` (3.8) sees the
+        // whole outer scope.
+        let mut import_all = false;
         let scope = if self.eat(&Token::LParen).is_some() {
             let mut vars = Vec::new();
-            if let Some(star) = self.eat(&Token::Star) {
-                return Err(ParseError::new(
-                    ErrorCode::UnexpectedToken,
-                    "CALL (*) { … } is not supported; list the imported variables, \
-                     e.g. `CALL (a, b) { … }`",
-                    star.span,
-                ));
-            }
-            if !self.check(&Token::RParen) {
+            if self.eat(&Token::Star).is_some() {
+                import_all = true;
+            } else if !self.check(&Token::RParen) {
                 vars.push(self.expect_identifier()?);
                 while self.eat(&Token::Comma).is_some() {
                     vars.push(self.expect_identifier()?);
@@ -1716,6 +1726,8 @@ impl<'src> Parser<'src> {
                 span: qspan,
             },
             in_transactions,
+            optional: false,
+            import_all,
             span: SourceSpan::new(start, end),
         })
     }
@@ -1846,6 +1858,7 @@ impl<'src> Parser<'src> {
             args,
             yield_items,
             where_,
+            optional: false,
             span: SourceSpan::new(start, end),
         })
     }
@@ -4653,6 +4666,91 @@ mod tests {
                 assert_eq!(c.yield_items[1].binding_name(), "comp");
             }
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn optional_call_procedure_and_subquery_parse() {
+        // 3.8: OPTIONAL CALL (Neo4j 5.24).
+        let q = ok(
+            "UNWIND [1] AS x OPTIONAL CALL search.bm25({query: 'a'}) YIELD node \
+                    WHERE node.k > 1 RETURN node",
+        );
+        match &q.head.clauses[1] {
+            Clause::Call(c) => {
+                assert!(c.optional);
+                assert_eq!(c.yield_items.len(), 1);
+                assert!(c.where_.is_some());
+            }
+            other => panic!("expected CALL, got {other:?}"),
+        }
+        for src in [
+            "MATCH (a) OPTIONAL CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b",
+            "MATCH (a) OPTIONAL CALL (a) { MATCH (a)-->(b) RETURN b } RETURN b",
+            "MATCH (a) OPTIONAL CALL (*) { MATCH (a)-->(b) RETURN b } RETURN b",
+            "MATCH (a) OPTIONAL CALL () { MATCH (b) RETURN b } RETURN b",
+        ] {
+            let q = ok(src);
+            match &q.head.clauses[1] {
+                Clause::CallSubquery(c) => {
+                    assert!(c.optional, "{src}");
+                    assert_eq!(c.import_all, src.contains("(*)"), "{src}");
+                }
+                other => panic!("{src}: expected CALL {{}}, got {other:?}"),
+            }
+        }
+        // Not optional unless written so.
+        match &ok("MATCH (a) CALL (a) { RETURN 1 AS one } RETURN one")
+            .head
+            .clauses[1]
+        {
+            Clause::CallSubquery(c) => assert!(!c.optional && !c.import_all),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn call_scope_forms_parse() {
+        // `(*)` is accepted (3.8) and imports the whole scope; `(a, b)` is a
+        // leading WITH; `()` imports nothing.
+        let q = ok("MATCH (a), (b) CALL (*) { RETURN a.x AS ax } RETURN ax");
+        match &q.head.clauses[1] {
+            Clause::CallSubquery(c) => {
+                assert!(c.import_all);
+                assert!(matches!(c.query.head.clauses[0], Clause::Return(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+        let q = ok("MATCH (a), (b) CALL (a, b) { RETURN a.x AS ax } RETURN ax");
+        match &q.head.clauses[1] {
+            Clause::CallSubquery(c) => {
+                assert!(!c.import_all);
+                assert!(matches!(&c.query.head.clauses[0], Clause::With(w) if w.items.len() == 2));
+            }
+            other => panic!("{other:?}"),
+        }
+        let q = ok("CALL () { RETURN 1 AS one } RETURN one");
+        match &q.head.clauses[0] {
+            Clause::CallSubquery(c) => {
+                assert!(!c.import_all);
+                assert!(matches!(c.query.head.clauses[0], Clause::Return(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn optional_must_be_followed_by_match_or_call() {
+        for src in ["OPTIONAL WITH 1 AS x RETURN x", "OPTIONAL RETURN 1"] {
+            let errs = parse(src).expect_err("expected an error");
+            assert_eq!(errs[0].code, ErrorCode::UnexpectedToken, "{src}");
+            assert!(
+                errs[0]
+                    .message
+                    .contains("expected `MATCH` or `CALL` after `OPTIONAL`"),
+                "{src}: {}",
+                errs[0].message
+            );
         }
     }
 

@@ -63,8 +63,47 @@ crates.io release will establish and document that API explicitly.
   `NodeSimilarity`'s byte cap keep their per-holder sizes.
   `NAMIDB_NODE_CHARGE=holder` restores the 3.7 rule.
 
+- **`size()` of a pattern comprehension or of `COLLECT { }` counts the
+  matches instead of building the list (Q3).** `size([(l)-[:T]->(a) | a.num])`
+  and `size(COLLECT { ... RETURN e })` are planned as `COUNT { ... }` over the
+  same body (`e` is still evaluated for every match, so its errors stay).
+  Measured on a local build, file store: `RETURN l.nombre, size([(l)-[:TIENE]->(a)
+  | a.num])` over 700 rows sharing one `l` with 700 neighbours went from
+  146 ms to 8 ms.
+
 ### Added
 
+- **`OPTIONAL CALL` (Q3).** `OPTIONAL CALL proc(...) YIELD ...` and
+  `OPTIONAL CALL { ... }` / `OPTIONAL CALL (x) { ... }` / `OPTIONAL CALL (*)
+  { ... }` (Neo4j 5.24): an input row the call answers with no row is kept
+  once with the call's columns NULL, so it no longer has to be emulated
+  with `OPTIONAL MATCH` or `UNION`. The `YIELD ... WHERE` of an optional
+  procedure call is part of the optional call (a row whose records it all
+  rejects is kept with NULLs, as with `OPTIONAL MATCH ... WHERE`). Rows with
+  equal procedure arguments share one invocation, and constant arguments
+  run the procedure once per statement. A body that aggregates answers 0,
+  not NULL, as in Neo4j. Refused with 400: an optional body that writes, an
+  optional body without `RETURN`, `OPTIONAL CALL { } IN TRANSACTIONS`, an
+  `OPTIONAL CALL` without `YIELD`. The parse error for `OPTIONAL` followed
+  by anything else now reads "expected `MATCH` or `CALL` after `OPTIONAL`".
+- **`CALL (*) { ... }` (Q3).** The Neo4j 5 scope clause that makes the whole
+  outer scope visible to the subquery (3.7 answered 400). Only the outer
+  variables the body names are imported, so a large list in scope that the
+  body never reads is not copied for every row, and internal names never
+  leak in. A `RETURN` column named like an outer variable is refused, as in
+  Neo4j. Works with `IN TRANSACTIONS` too.
+- **Pattern comprehensions and `COUNT` / `COLLECT` / `EXISTS` subqueries in
+  the remaining clause positions (Q3):** procedure arguments
+  (`CALL search.bm25({query: head([(d)-[:T]->(x) | x.title])}) YIELD ...`),
+  `CREATE` and `MERGE` property maps, `MERGE ... ON CREATE / ON MATCH SET`,
+  inline `MATCH` property maps (`MATCH (a {n: size([(l)-->(x) | x])})`) and
+  `FOREACH` lists. These answered 400 "pattern comprehensions are only
+  supported as top-level projection items" before. In `CREATE` and `MERGE`
+  the value is computed before the clause writes and may read only
+  variables bound before it (a value that reads one the clause introduces
+  is refused with a message that says so). The one position left (a
+  `reduce()` body, a `FOREACH` body, a `DELETE` target) is named in the
+  error. See `docs/architecture/correlated-subqueries.md`.
 - Metrics for the correlated-subquery routes (they were not exported):
   `namidb_apply_join_total{event="rows"|"build_evaluations"|"probe_evaluations"}`,
   `namidb_subquery_memo_total{event="hits"|"stores"|"end_sets"|"end_skips"|"batched_rows"}`,
