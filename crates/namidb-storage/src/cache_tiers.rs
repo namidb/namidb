@@ -147,7 +147,8 @@ use TierBudget::{CacheMax, Own};
 /// answer (an NVMe hit or a fetch from the store); for the relationship
 /// property pages a miss is a page decoded into the cache; for the full-text
 /// blocks a miss is a block decoded from its bytes on a read the cache could
-/// serve.
+/// serve; for the vector scan pages a miss is a probed page decoded from its
+/// code block.
 #[rustfmt::skip]
 pub static TIERS: &[Tier] = &[
     // Inside NAMIDB_CACHE_MAX_BYTES.
@@ -197,6 +198,10 @@ pub static TIERS: &[Tier] = &[
     Tier::new("parallel_relationship_meta", Own, || crate::parallel_meta::cache_bytes().0, || crate::parallel_meta::cache_bytes().1),
     #[cfg(feature = "vector-index")]
     Tier::new("vector_codes", Own, || crate::sst::vector::v6::resident_code_cache_bytes().0, || crate::sst::vector::v6::resident_code_cache_bytes().1),
+    #[cfg(feature = "vector-index")]
+    Tier::new("vector_scan_pages", Own, || crate::sst::vector::v5::scan_page_cache_bytes().0, || crate::sst::vector::v5::scan_page_cache_bytes().1)
+        .lookups(|| crate::sst::vector::v5::scan_page_cache_counts().0, || crate::sst::vector::v5::scan_page_cache_counts().1)
+        .evictions(|| crate::sst::vector::v5::scan_page_cache_counts().2),
     #[cfg(feature = "vector-index")]
     Tier::new("vector_delta_rows", Own, || crate::sst::vector::v6::resident_exact_row_cache_bytes().0, || crate::sst::vector::v6::resident_exact_row_cache_bytes().1),
 ];

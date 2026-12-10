@@ -77,8 +77,27 @@ permutation and a blockwise normalized Walsh-Hadamard transform; the
 dimension is padded to a multiple of 64) and stored as its sign bits plus
 three `f32` factors. Cosine rows and queries are normalized first.
 
-A query rotates `q - c` once per probed page and scores every row of the
-page from a 256-entry lookup table per code byte. The RaBitQ estimator is
+Up to 3.7 a query rotated `q - c` once per probed page and scored every row
+of the page from a 256-entry `f32` lookup table per code byte. Since 3.8
+(`NAMIDB_VECTOR_FASTSCAN`, on by default) the rotation's linearity is used:
+`P(q - c) = Pq - Pc`, so the query is rotated once per search and each page
+contributes its rotated center `Pc`. A page is decoded once into a scan page
+(code block checksummed, codes transposed into blocks of 32 rows, factors as
+`f32`, `Pc`) and kept in the cache tier `vector_scan_pages`
+(`NAMIDB_VECTOR_SCAN_CACHE_BYTES`, default a sixteenth of
+`NAMIDB_CACHE_MAX_BYTES`, in addition to it; clock eviction across readers,
+emptied by the memory guard), so a resident page costs neither a range-cache
+lookup nor a CRC per query. A page the tier cannot hold is scanned the 3.7
+way: decoding it for a single search costs more than the scan saves. Per page the query builds 16-entry tables per
+4-bit group of `P(q - c)`, exactly (`f32`) and quantized to bytes; the
+quantized tables score 32 rows at a time with byte shuffles (`tbl` on
+aarch64, `vpshufb` on x86-64 when the CPU has AVX2, chosen at run time; a
+portable loop otherwise; all three return the same sums). The quantization
+error has a computed bound per page, and a row is skipped only when its
+quantized estimate cannot reach `τ` even with that bound added; every other
+row is scored from the exact table. Skipped rows are rows the exact table
+rejects too, so the candidates and their estimates are those of the exact
+table, and the bound below is unchanged (no widening). The RaBitQ estimator is
 unbiased, and its error is bounded by `ε0 · |r| · sqrt(1 - α²) / α ·
 |q - c| / sqrt(D - 1)` with confidence set by `ε0` (1.9 by default:
 about 94% per pair; the unit tests check the observed failure rate of
@@ -102,7 +121,15 @@ read whether or not its bound holds. 3.8 measured smaller first waves
 by 0.1-0.5%, so the default stays `8k`. A page
 stored at exactly the raw-frame length of its rows is read as raw without
 first reading its frame header; every row is checked against its code, and
-a page whose rows do not check out is re-read whole.
+a page whose rows do not check out is re-read whole. Since 3.8 a re-ranked
+row is scored in one pass: its exact score and the quality the bound is
+compared with come from the same sums, in the same order as before (so the
+same bits), and the check against its code sums in four lanes without a
+division per coordinate. The four-lane `f64` loops (the page's `Pq - Pc`
+and its sums, the row check) run with NEON on aarch64 and with AVX2 on
+x86-64 CPUs that have it, chosen at run time; they add the same lanes in
+the same order as the portable loop and fuse no multiply-add, so every CPU
+returns the same bits.
 
 A base with the section probes at least 128 leaf pages (`ef / 4` above
 that; 3.8: below `ef = 64` the floor shrinks in proportion, so `ef: 16`

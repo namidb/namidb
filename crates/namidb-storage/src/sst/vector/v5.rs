@@ -21,6 +21,7 @@ mod rabitq;
 
 #[doc(hidden)]
 pub use rabitq::override_epsilon_for_benchmarks as override_rabitq_epsilon_for_benchmarks;
+pub use rabitq::scan::{clear_scan_page_cache, scan_page_cache_bytes, scan_page_cache_counts};
 pub use rabitq::VectorV5CodePrefetch;
 pub(crate) use rabitq::{
     base_lacks_section as base_lacks_rabitq, note_base_without_section as note_base_without_rabitq,

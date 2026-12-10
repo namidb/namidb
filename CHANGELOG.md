@@ -34,6 +34,33 @@ crates.io release will establish and document that API explicitly.
 - Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
   in rows instead of leaf pages (unset keeps the 128-page floor), the setting
   to calibrate a narrower default on a real corpus.
+- Vector search (S2): the RaBitQ probe rotates the query once per search
+  (`P(q - c) = Pq - Pc`) and scans each probed page from 4-bit lookup tables
+  quantized to bytes, 32 rows per shuffle (NEON on aarch64; AVX2 on x86-64
+  when the CPU has it, chosen at run time; a portable loop otherwise). A row
+  is skipped only when its quantized estimate, with the table's computed
+  error bound added, cannot reach the threshold; every other row is scored
+  from the exact table, so the candidates, their bounds and the answers are
+  those of the exact table (no bound widening). `NAMIDB_VECTOR_FASTSCAN=0`
+  restores the 3.7 scan.
+- Vector search (S2): probed pages are kept decoded (codes transposed,
+  factors, rotated centre; checksummed once) in a new cache tier
+  `vector_scan_pages`, `NAMIDB_VECTOR_SCAN_CACHE_BYTES` (default a sixteenth
+  of `NAMIDB_CACHE_MAX_BYTES`, in addition to it; about 120 bytes per 768-d
+  row), evicted by a clock across readers and emptied by the memory guard. A
+  page the tier cannot hold is scanned the 3.7 way.
+- Vector search (S2): a re-ranked row is scored in one pass (exact score and
+  estimator quality from the same sums, the same bits as before) and its
+  check against its code sums in four lanes without a division per
+  coordinate; those loops and the page preparation use NEON or AVX2 and
+  return the portable loop's bits.
+- Measured (S2) on two 200k x 768 sets (single thread, aarch64, warm cache,
+  300 queries, same bases and truth, interleaved runs): warm p50 at `k = 10`
+  9.8 ms to 3.5 ms and 10.5 ms to 4.7 ms, at `k = 100` 20.2 ms to 9.8 ms
+  and 25.6 ms to 15.3 ms; recall@k and re-ranked rows unchanged (0.9353,
+  0.9143, 0.8926, 0.8720); cold queries unchanged (they are bound by store
+  round trips). The scan stage (probe scoring with page preparation) went
+  from 7.8-9.0 ms to 2.3-3.4 ms per query.
 
 ## [3.7.0] - 2026-12-08
 

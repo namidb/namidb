@@ -211,6 +211,13 @@ fn own_accounting(name: &str) -> (usize, usize, Option<u64>, Option<u64>, Option
             (capacity, resident, None, None, None)
         }
         #[cfg(feature = "vector-index")]
+        "vector_scan_pages" => {
+            let (capacity, resident) = namidb_storage::sst::vector::v5::scan_page_cache_bytes();
+            let (hits, misses, evictions) =
+                namidb_storage::sst::vector::v5::scan_page_cache_counts();
+            (capacity, resident, Some(hits), Some(misses), Some(evictions))
+        }
+        #[cfg(feature = "vector-index")]
         "vector_delta_rows" => {
             let (capacity, resident) =
                 namidb_storage::sst::vector::v6::resident_exact_row_cache_bytes();

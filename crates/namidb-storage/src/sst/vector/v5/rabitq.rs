@@ -56,20 +56,24 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::Ordering as AtomicOrdering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use namidb_core::Value;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    deserialize, metric_score, plan_raw_rows, prepare_groups, raw_frame_header,
-    raw_frame_header_range, require_len, serialize, shared_search_workspace, BoundedExactHits,
-    Footer, PageFilter, RabitqState, VectorMetric, VectorV5Reader, VectorV5SearchOptions,
-    VectorV5SearchResult, MAX_EXACT_BATCH_PAGES, MAX_NAV_BATCH_PAGES, NAV_DECODE_WORKSPACE_FACTOR,
-    RAW_NO, RAW_UNKNOWN, RAW_YES,
+    deserialize, plan_raw_rows, prepare_groups, raw_frame_header, raw_frame_header_range,
+    require_len, serialize, shared_search_workspace, BoundedExactHits, Footer, PageFilter,
+    RabitqState, VectorMetric, VectorV5Reader, VectorV5SearchOptions, VectorV5SearchResult,
+    MAX_EXACT_BATCH_PAGES, MAX_NAV_BATCH_PAGES, NAV_DECODE_WORKSPACE_FACTOR, RAW_NO, RAW_UNKNOWN,
+    RAW_YES,
 };
 use crate::error::Error;
+
+mod fastscan;
+pub(crate) mod scan;
+mod wide;
 
 /// Magic of the fixed-size locator written immediately before the footer.
 pub(crate) const LOCATOR_MAGIC: &[u8; 8] = b"NVRBQ1LC";
@@ -860,6 +864,8 @@ pub(crate) struct RabitqIndex {
     /// Footer node of each page's leaf.
     page_leaf: Vec<u32>,
     code_bytes: usize,
+    /// Decoded pages kept for scanning (3.8, [`scan`]).
+    scan: scan::ScanPages,
 }
 
 impl RabitqIndex {
@@ -928,11 +934,13 @@ impl RabitqIndex {
         if page_leaf.contains(&u32::MAX) {
             return Err(Error::invariant("vector v5 rabitq page has no leaf"));
         }
+        let scan = scan::ScanPages::new(directory.pages.len());
         Ok(Self {
             directory,
             rotation,
             page_leaf,
             code_bytes,
+            scan,
         })
     }
 
@@ -940,6 +948,7 @@ impl RabitqIndex {
         self.directory.pages.capacity() * size_of::<PageEntry>()
             + self.page_leaf.capacity() * size_of::<u32>()
             + self.rotation.resident_bytes()
+            + self.scan.slot_bytes()
             + size_of::<Self>()
     }
 
@@ -962,6 +971,55 @@ impl RabitqIndex {
             .first()
             .map_or(footer_offset, |page| page.codes.offset);
         footer_offset.saturating_sub(start)
+    }
+
+    /// Decode a page's checksummed code block for scanning
+    /// ([`scan::ScanPage`]): its CRC is verified here, once per page kept
+    /// resident instead of once per query.
+    fn decode_scan_page(
+        &self,
+        footer: &Footer,
+        page: usize,
+        wire: &Bytes,
+        center: &mut Vec<f32>,
+        scratch: &mut [f32],
+    ) -> Result<scan::ScanPage, Error> {
+        let entry = &self.directory.pages[page];
+        let rows = footer.pages[page].row_count as usize;
+        let block = {
+            namidb_core::profile_scope!("v5.rabitq.verify");
+            verify_block(wire, &entry.codes, "code block")?
+        };
+        namidb_core::profile_scope!("v5.rabitq.decode");
+        let factor_base = rows * self.code_bytes;
+        let mut codes = Vec::new();
+        fastscan::transpose_codes(&block[..factor_base], rows, self.code_bytes, &mut codes);
+        let padded_rows = rows.div_ceil(fastscan::BLOCK_ROWS) * fastscan::BLOCK_ROWS;
+        let (mut additive, mut b, mut e) = (
+            vec![0.0f32; padded_rows],
+            vec![0.0f32; padded_rows],
+            vec![0.0f32; padded_rows],
+        );
+        for row in 0..rows {
+            let [a_row, b_row, e_row] = read_factors(block, factor_base + row * FACTOR_BYTES);
+            if !(a_row.is_finite() && b_row.is_finite() && e_row.is_finite()) {
+                return Err(Error::invariant("vector v5 rabitq factors are not finite"));
+            }
+            additive[row] = a_row;
+            b[row] = b_row;
+            e[row] = e_row;
+        }
+        self.center(footer, page, center);
+        let mut rotated_center = vec![0.0f32; self.rotation.padded];
+        self.rotation.apply(center, &mut rotated_center, scratch);
+        Ok(scan::ScanPage {
+            rows,
+            codes,
+            additive,
+            b,
+            e,
+            rotated_center,
+        })
     }
 
     fn center(&self, footer: &Footer, page: usize, out: &mut Vec<f32>) {
@@ -1046,6 +1104,13 @@ struct QueryScorer {
     inv_sqrt_d: f32,
     /// `ε0 · |q - c| / sqrt(D - 1)`, doubled for squared distances.
     bound_scale: f32,
+    /// FastScan path (3.8): the rotated query `Pq`, computed once per search,
+    /// and the current page's tables of `P(q - c) = Pq - Pc`.
+    rotated_query: Vec<f32>,
+    table: fastscan::PageTable,
+    /// Per page: bound on the error of a quantized `code_dot`, per unit of a
+    /// row's `|b|` (see [`Self::block_upper_bounds`]).
+    dot_error: f32,
 }
 
 impl QueryScorer {
@@ -1063,11 +1128,105 @@ impl QueryScorer {
             sum_rotated: 0.0,
             inv_sqrt_d: 1.0 / (padded as f32).sqrt(),
             bound_scale: 0.0,
+            rotated_query: Vec::new(),
+            table: fastscan::PageTable::default(),
+            dot_error: 0.0,
         }
     }
 
     fn workspace_bytes(dim: usize, padded: usize) -> usize {
-        (dim * 2 + padded * 2 + padded / 8 * 256) * size_of::<f32>()
+        (dim * 2 + padded * 3 + padded / 8 * 256) * size_of::<f32>()
+            + fastscan::PageTable::workspace_bytes(padded)
+    }
+
+    /// Rotate the query once for [`Self::prepare_scan_page`].
+    fn rotate_query(&mut self, rotation: &Rotation) {
+        self.rotated_query.resize(rotation.padded, 0.0);
+        rotation.apply(&self.query, &mut self.rotated_query, &mut self.scratch);
+        self.table = fastscan::PageTable::new(rotation.padded);
+    }
+
+    /// [`Self::prepare_page`] for a decoded page: `P(q - c)` is `Pq - Pc`
+    /// (the rotation is linear), so the page costs one pass over the padded
+    /// dimension and its 4-bit tables instead of a rotation and a byte
+    /// table.
+    fn prepare_scan_page(&mut self, page: &scan::ScanPage) {
+        debug_assert_eq!(page.rotated_center.len(), self.rotated_query.len());
+        self.rotated.clear();
+        self.rotated.resize(self.rotated_query.len(), 0.0);
+        // `x = Pq - Pc` with `Σ x²`, `<Pc, Pq>`, `Σ x` (four f64 lanes) and
+        // `Σ |x|` in one pass.
+        let (squares, cross, sum, magnitude) =
+            residual_sums(&self.rotated_query, &page.rotated_center, &mut self.rotated);
+        let lanes = |v: [f64; 4]| (v[0] + v[1]) + (v[2] + v[3]);
+        let residual_sq = lanes(squares);
+        self.base = if self.metric == VectorMetric::Euclidean {
+            residual_sq as f32
+        } else {
+            lanes(cross) as f32
+        };
+        let padded = self.rotated.len() as f32;
+        let mut scale = epsilon() * residual_sq.sqrt() as f32 / (padded - 1.0).max(1.0).sqrt();
+        if self.metric == VectorMetric::Euclidean {
+            scale *= 2.0;
+        }
+        self.bound_scale = scale;
+        self.sum_rotated = lanes(sum) as f32;
+        let magnitude = (magnitude[0] + magnitude[1]) + (magnitude[2] + magnitude[3]);
+        self.table.build(&self.rotated, magnitude);
+        self.dot_error = 2.0 * self.table.scale().2 * self.inv_sqrt_d;
+    }
+
+    /// Upper bounds, from the quantized sums of one block, that the exact
+    /// estimate plus `bound` cannot exceed: `upper[r] = estimate_q + bound +
+    /// slack`, where the slack covers the quantization error (`|b|` times
+    /// the page's `code_dot` error, doubled for squared distances) and the
+    /// f32 rounding of both estimates; `bound[r]` is the row's bound, as
+    /// the selector is offered it.
+    #[inline]
+    fn block_upper_bounds(
+        &self,
+        sums: &[u32; fastscan::BLOCK_ROWS],
+        factors: &scan::BlockFactors<'_>,
+        widening: f32,
+        bound: &mut [f32; fastscan::BLOCK_ROWS],
+        upper: &mut [f32; fastscan::BLOCK_ROWS],
+    ) {
+        let (delta, offset, _) = self.table.scale();
+        let (base, sum_rotated, inv) = (self.base, self.sum_rotated, self.inv_sqrt_d);
+        let (bound_scale, dot_error) = (self.bound_scale, self.dot_error);
+        let euclidean = self.metric == VectorMetric::Euclidean;
+        let metric_factor = if euclidean { 2.0 } else { 1.0 };
+        for lane in 0..fastscan::BLOCK_ROWS {
+            let additive = factors.additive[lane];
+            let b = factors.b[lane];
+            let total = delta * sums[lane] as f32 + offset;
+            let inner = b * ((2.0 * total - sum_rotated) * inv);
+            let estimate = if euclidean {
+                -(additive + base - 2.0 * inner)
+            } else {
+                base + additive + inner
+            };
+            let row_bound = factors.e[lane] * bound_scale * widening;
+            let slack = metric_factor * b.abs() * dot_error
+                + 1e-5 * (base.abs() + additive.abs() + estimate.abs() + row_bound.abs())
+                + f32::MIN_POSITIVE;
+            bound[lane] = row_bound;
+            upper[lane] = estimate + row_bound + slack;
+        }
+    }
+
+    /// The estimate of a row from the sum of the rotated residual
+    /// coordinates its code selects (exact or quantized).
+    #[inline]
+    fn estimate_from_sum(&self, total: f32, factors: [f32; 3]) -> f32 {
+        let [additive, b, _] = factors;
+        let inner = b * ((2.0 * total - self.sum_rotated) * self.inv_sqrt_d);
+        if self.metric == VectorMetric::Euclidean {
+            -(additive + self.base - 2.0 * inner)
+        } else {
+            self.base + additive + inner
+        }
     }
 
     fn prepare_page(&mut self, rotation: &Rotation, center: &[f32]) {
@@ -1139,6 +1298,58 @@ impl QueryScorer {
         };
         (estimate, e * self.bound_scale)
     }
+}
+
+/// Little-endian `f32` row bytes into `out` (reused across rows).
+fn f32_row_into(bytes: &[u8], out: &mut Vec<f32>) {
+    out.clear();
+    out.extend(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|value| f32::from_le_bytes(*value)),
+    );
+}
+
+/// [`wide::residual_sums_portable`], with SIMD where the CPU has it.
+fn residual_sums(query: &[f32], center: &[f32], out: &mut [f32]) -> wide::ResidualSums {
+    #[cfg(target_arch = "x86_64")]
+    if fastscan::wide_x86() {
+        // SAFETY: the CPU has AVX2 (checked above).
+        return unsafe { wide::residual_sums_avx2(query, center, out) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    return wide::residual_sums_neon(query, center, out);
+    #[allow(unreachable_code)]
+    wide::residual_sums_portable(query, center, out)
+}
+
+/// `Σ v²` in four `f64` lanes ([`wide::sum_squares_portable`], with SIMD
+/// where the CPU has it).
+fn sum_squares_f64(values: &[f32]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if fastscan::wide_x86() {
+        // SAFETY: the CPU has AVX2 (checked above).
+        return unsafe { wide::sum_squares_avx2(values) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    return wide::sum_squares_neon(values);
+    #[allow(unreachable_code)]
+    wide::sum_squares_portable(values)
+}
+
+/// [`wide::row_sums_portable`], with SIMD where the CPU has it.
+fn row_sums(row: &[f32], center: &[f32], scale: Option<f64>) -> (f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    if fastscan::wide_x86() {
+        // SAFETY: the CPU has AVX2 (checked above).
+        return unsafe { wide::row_sums_avx2(row, center, scale) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    return wide::row_sums_neon(row, center, scale);
+    #[allow(unreachable_code)]
+    wide::row_sums_portable(row, center, scale)
 }
 
 fn read_factors(block: &[u8], offset: usize) -> [f32; 3] {
@@ -1218,6 +1429,13 @@ impl Selector {
 
     fn workspace_bytes(k: usize, cap: usize) -> usize {
         (k + 1) * size_of::<MinF32>() + cap.saturating_mul(4) * size_of::<Candidate>()
+    }
+
+    /// The `k`-th largest lower bound seen (`-∞` until `k` rows were
+    /// offered): a row whose upper bound is below it is rejected.
+    #[inline]
+    fn threshold(&self) -> f32 {
+        self.threshold
     }
 
     /// Offer one row and say what it did to the candidate set.
@@ -1321,9 +1539,104 @@ impl KthQuality {
     }
 }
 
+/// The query side of [`exact_scores`]: `Σ q²` in the order
+/// `metric_score` sums it.
+fn query_square_sum(query: &[f32]) -> f64 {
+    let mut sum = -0.0f64;
+    for value in query {
+        sum += *value as f64 * *value as f64;
+    }
+    sum
+}
+
+/// `(metric_score(row, query) as f32, estimated_quality(row, query))` in
+/// one pass (3.8): the same sums in the same order as those two functions
+/// (so the same bits; a test checks it), computed once instead of twice and
+/// interleaved, where they were up to six dependent passes. `query_squares`
+/// is [`query_square_sum`] of `query`.
+fn exact_scores(
+    metric: VectorMetric,
+    row: &[f32],
+    query: &[f32],
+    query_squares: f64,
+) -> (f32, f32) {
+    match metric {
+        VectorMetric::Cosine => {
+            let (mut dot, mut rows) = (-0.0f64, -0.0f64);
+            for (x, q) in row.iter().zip(query) {
+                let (x, q) = (*x as f64, *q as f64);
+                dot += x * q;
+                rows += x * x;
+            }
+            let (row_norm, query_norm) = (rows.sqrt(), query_squares.sqrt());
+            let score = if row_norm == 0.0 || query_norm == 0.0 {
+                0.0
+            } else {
+                (dot / (row_norm * query_norm)) as f32
+            };
+            (score, score)
+        }
+        VectorMetric::Euclidean => {
+            let mut sum = -0.0f64;
+            for (x, q) in row.iter().zip(query) {
+                let d = *x as f64 - *q as f64;
+                sum += d * d;
+            }
+            (sum.sqrt() as f32, -(sum as f32))
+        }
+        _ => {
+            let mut dot = -0.0f64;
+            for (x, q) in row.iter().zip(query) {
+                dot += *x as f64 * *q as f64;
+            }
+            (dot as f32, dot as f32)
+        }
+    }
+}
+
+/// [`exact_row_matches_code`] without the per-element divisions and with
+/// its sums in four lanes (3.8): the check compares within `1e-4`, so the
+/// summation order does not matter to it.
+fn exact_row_matches_code_fast(
+    metric: VectorMetric,
+    row: &[f32],
+    center: &[f32],
+    factors: [f32; 3],
+) -> bool {
+    let squares = sum_squares_f64(row);
+    if !squares.is_finite() {
+        return false;
+    }
+    // `effective_into`: cosine rows are compared normalized (a zero row
+    // stays zero).
+    let scale = if metric == VectorMetric::Cosine {
+        if squares > 0.0 {
+            Some(1.0 / squares.sqrt())
+        } else {
+            Some(0.0)
+        }
+    } else {
+        None
+    };
+    let (norm_sq, inner) = row_sums(row, center, scale);
+    let norm = norm_sq.sqrt();
+    let stats_additive = if metric == VectorMetric::Euclidean {
+        norm_sq
+    } else {
+        inner
+    };
+    let [additive, b, e] = factors.map(|v| v as f64);
+    let stored_norm = (b * b - e * e).max(0.0).sqrt();
+    let close = |a: f64, b: f64, scale: f64| (a - b).abs() <= 1e-4 * scale.max(1e-6) + 1e-6;
+    close(stats_additive, additive, stats_additive.abs().max(norm))
+        && close(norm, stored_norm, norm)
+}
+
 /// The exact value [`QueryScorer::estimate`] estimates for a row: the inner
 /// product of the effective (for cosine, normalized) row and query, or the
-/// negated squared distance.
+/// negated squared distance. Served by [`exact_scores`]; kept as its
+/// reference.
+#[cfg(test)]
 fn estimated_quality(metric: VectorMetric, row: &[f32], query: &[f32]) -> f32 {
     match metric {
         VectorMetric::Euclidean => {
@@ -1491,9 +1804,9 @@ struct RerankWaveData {
 /// Per-search buffers of the exact re-rank.
 struct RerankScratch {
     row_bytes: usize,
+    /// The row being scored, decoded.
+    vector: Vec<f32>,
     center: Vec<f32>,
-    effective: Vec<f32>,
-    residual: Vec<f32>,
     row: Vec<u8>,
 }
 
@@ -1501,9 +1814,8 @@ impl RerankScratch {
     fn new(dim: usize, row_bytes: usize) -> Self {
         Self {
             row_bytes,
+            vector: Vec::with_capacity(dim),
             center: Vec::with_capacity(dim),
-            effective: Vec::with_capacity(dim),
-            residual: Vec::with_capacity(dim),
             row: Vec::with_capacity(row_bytes),
         }
     }
@@ -1630,7 +1942,9 @@ fn decode_filters(
 /// Whether an exact row read by range is the row a code was built from: the
 /// residual statistics recomputed from it must equal the checksummed
 /// factors (they are computed by the same code from the same bytes, so only
-/// a row from the wrong place or damaged bytes differ).
+/// a row from the wrong place or damaged bytes differ). Served by
+/// [`exact_row_matches_code_fast`]; kept as its reference.
+#[cfg(test)]
 fn exact_row_matches_code(
     metric: VectorMetric,
     row: &[f32],
@@ -1770,6 +2084,12 @@ impl VectorV5Reader {
         };
 
         let mut scorer = QueryScorer::new(self.metric, query, index.rotation.padded);
+        let fast = scan::fastscan_enabled();
+        if fast {
+            scorer.rotate_query(&index.rotation);
+        }
+        let mut rotate_scratch = vec![0.0f32; index.rotation.padded];
+        let (mut scan_hits, mut scan_misses) = (0u64, 0u64);
         let mut selector = Selector::new(final_k, cap);
         let mut center = Vec::with_capacity(self.footer.dim as usize);
         let code_bytes = index.code_bytes;
@@ -1812,10 +2132,25 @@ impl VectorV5Reader {
                     tokio::task::consume_budget().await;
                 }
                 scored_pages += batch.len();
+                // 3.8 FastScan: pages decoded by an earlier search are
+                // scanned from the resident tier, without reading their
+                // code block again.
+                let resident: Vec<Option<Arc<scan::ScanPage>>> = batch
+                    .iter()
+                    .map(|&page| {
+                        if fast {
+                            index.scan.get(page as usize)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 let mut ranges = Vec::with_capacity(batch.len() * 2);
-                for &page in batch {
+                for (&page, resident) in batch.iter().zip(&resident) {
                     let entry = &index.directory.pages[page as usize];
-                    ranges.push(entry.codes.range());
+                    if resident.is_none() {
+                        ranges.push(entry.codes.range());
+                    }
                     if filtered {
                         ranges.push(entry.filters.range());
                     }
@@ -1823,7 +2158,9 @@ impl VectorV5Reader {
                         ranges.push(entry.ids.range());
                     }
                 }
-                let blocks = {
+                let blocks = if ranges.is_empty() {
+                    Vec::new()
+                } else {
                     namidb_core::profile_scope!("v5.rabitq.read");
                     self.source.read_blocks(&ranges).await?
                 };
@@ -1832,44 +2169,41 @@ impl VectorV5Reader {
                         "vector v5 range source returned wrong rabitq block count",
                     ));
                 }
-                let per_page = 1 + usize::from(filtered) + usize::from(members.is_some());
                 namidb_core::profile_scope!("v5.rabitq.score");
-                for (&page, wires) in batch.iter().zip(blocks.chunks_exact(per_page)) {
+                let mut wires = blocks.iter();
+                let mut next_wire = || {
+                    wires.next().ok_or_else(|| {
+                        Error::invariant("vector v5 range source returned too few rabitq blocks")
+                    })
+                };
+                for (&page, resident) in batch.iter().zip(resident) {
                     let entry = &index.directory.pages[page as usize];
                     let rows = self.footer.pages[page as usize].row_count as usize;
-                    let block = {
-                        namidb_core::profile_scope!("v5.rabitq.verify");
-                        verify_block(&wires[0], &entry.codes, "code block")?
+                    let code_wire = match resident {
+                        Some(_) => None,
+                        None => Some(next_wire()?),
                     };
                     let filters = if filtered {
-                        Some(decode_filters(&wires[1], &entry.filters, rows)?)
+                        Some(decode_filters(next_wire()?, &entry.filters, rows)?)
                     } else {
                         None
                     };
                     let ids = match members {
-                        Some(_) => {
-                            Some(verify_block(&wires[per_page - 1], &entry.ids, "id block")?)
-                        }
+                        Some(_) => Some(verify_block(next_wire()?, &entry.ids, "id block")?),
                         None => None,
                     };
-                    {
-                        namidb_core::profile_scope!("v5.rabitq.prepare");
-                        index.center(&self.footer, page as usize, &mut center);
-                        scorer.prepare_page(&index.rotation, &center);
-                    }
-                    let factor_base = rows * code_bytes;
-                    let mut admitted = 0u32;
-                    let mut improved = 0u32;
                     let page_filter = filters
                         .as_ref()
                         .map(|filters| PageFilter::new(rows, filters, &supported_groups));
-                    for row in 0..rows {
+                    // Whether a row is eligible: the native filter admits it
+                    // and (a member search) its NodeId is a member.
+                    let eligible = |row: usize| -> Result<bool, Error> {
                         if let Some(page_filter) = &page_filter {
                             if !page_filter.admits(row) {
-                                continue;
+                                return Ok(false);
                             }
                         }
-                        if let (Some(members), Some(ids)) = (members, ids.as_ref()) {
+                        if let (Some(members), Some(ids)) = (members, ids) {
                             let id: &[u8; ID_BYTES] = ids
                                 .get(row * ID_BYTES..(row + 1) * ID_BYTES)
                                 .and_then(|bytes| bytes.try_into().ok())
@@ -1877,18 +2211,24 @@ impl VectorV5Reader {
                                     Error::invariant("vector v5 rabitq id out of range")
                                 })?;
                             if !members(id) {
-                                continue;
+                                return Ok(false);
                             }
                         }
-                        eligible_rows_seen += 1;
-                        let code = &block[row * code_bytes..(row + 1) * code_bytes];
-                        let factors = read_factors(block, factor_base + row * FACTOR_BYTES);
-                        let (estimate, bound) = scorer.estimate(code, factors);
-                        let bound = if members.is_some() {
-                            bound * MEMBER_BOUND_WIDENING
-                        } else {
-                            bound
-                        };
+                        Ok(true)
+                    };
+                    let widening = if members.is_some() {
+                        MEMBER_BOUND_WIDENING
+                    } else {
+                        1.0
+                    };
+                    let mut admitted = 0u32;
+                    let mut improved = 0u32;
+                    let mut offer = |selector: &mut Selector,
+                                     row: usize,
+                                     estimate: f32,
+                                     bound: f32,
+                                     factors: [f32; 3]|
+                     -> Result<(), Error> {
                         if !estimate.is_finite() || !bound.is_finite() {
                             return Err(Error::invariant(
                                 "vector v5 rabitq estimate is not finite",
@@ -1901,6 +2241,128 @@ impl VectorV5Reader {
                                 admitted += 1;
                                 improved += 1;
                             }
+                        }
+                        Ok(())
+                    };
+                    // A page not resident is decoded and kept when the scan
+                    // tier can hold it; otherwise it is scanned the 3.7 way
+                    // (no decode to throw away).
+                    let scan_page = match resident {
+                        Some(scan_page) => {
+                            scan_hits += 1;
+                            Some(scan_page)
+                        }
+                        None if fast => {
+                            scan_misses += 1;
+                            let bytes =
+                                scan::ScanPage::bytes_for(rows, code_bytes, index.rotation.padded);
+                            if index.scan.reserve(bytes) {
+                                let wire = code_wire.ok_or_else(|| {
+                                    Error::invariant("vector v5 rabitq code block missing")
+                                })?;
+                                match index.decode_scan_page(
+                                    &self.footer,
+                                    page as usize,
+                                    wire,
+                                    &mut center,
+                                    &mut rotate_scratch,
+                                ) {
+                                    Ok(decoded) => {
+                                        let decoded = Arc::new(decoded);
+                                        index.scan.install(page as usize, &decoded, bytes);
+                                        Some(decoded)
+                                    }
+                                    Err(error) => {
+                                        index.scan.release(bytes);
+                                        return Err(error);
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some(scan_page) = scan_page {
+                        if scan_page.rows != rows {
+                            return Err(Error::invariant(
+                                "vector v5 rabitq scan page disagrees with its directory",
+                            ));
+                        }
+                        {
+                            namidb_core::profile_scope!("v5.rabitq.prepare");
+                            scorer.prepare_scan_page(&scan_page);
+                        }
+                        let every_row = page_filter.is_none() && members.is_none();
+                        let block_bytes = fastscan::BLOCK_ROWS * code_bytes;
+                        let mut sums = [0u32; fastscan::BLOCK_ROWS];
+                        let mut bounds = [0.0f32; fastscan::BLOCK_ROWS];
+                        let mut upper = [0.0f32; fastscan::BLOCK_ROWS];
+                        for (number, block) in scan_page.codes.chunks_exact(block_bytes).enumerate()
+                        {
+                            let first = number * fastscan::BLOCK_ROWS;
+                            let lanes = (rows - first).min(fastscan::BLOCK_ROWS);
+                            sums.fill(0);
+                            scorer.table.block_sums(block, &mut sums);
+                            let factors = scan_page.block_factors(number);
+                            scorer.block_upper_bounds(
+                                &sums,
+                                &factors,
+                                widening,
+                                &mut bounds,
+                                &mut upper,
+                            );
+                            if every_row {
+                                eligible_rows_seen += lanes;
+                            }
+                            for lane in 0..lanes {
+                                let row = first + lane;
+                                if !every_row {
+                                    if !eligible(row)? {
+                                        continue;
+                                    }
+                                    eligible_rows_seen += 1;
+                                }
+                                // A row whose quantized upper bound (the
+                                // quantization error included) is below the
+                                // threshold is one the exact estimate
+                                // rejects too, without changing the
+                                // candidate set.
+                                if upper[lane] < selector.threshold() {
+                                    continue;
+                                }
+                                let row_factors =
+                                    [factors.additive[lane], factors.b[lane], factors.e[lane]];
+                                let estimate = scorer.estimate_from_sum(
+                                    scorer.table.exact_sum(block, lane),
+                                    row_factors,
+                                );
+                                offer(&mut selector, row, estimate, bounds[lane], row_factors)?;
+                            }
+                        }
+                    } else {
+                        let wire = code_wire.ok_or_else(|| {
+                            Error::invariant("vector v5 rabitq code block missing")
+                        })?;
+                        let block = {
+                            namidb_core::profile_scope!("v5.rabitq.verify");
+                            verify_block(wire, &entry.codes, "code block")?
+                        };
+                        {
+                            namidb_core::profile_scope!("v5.rabitq.prepare");
+                            index.center(&self.footer, page as usize, &mut center);
+                            scorer.prepare_page(&index.rotation, &center);
+                        }
+                        let factor_base = rows * code_bytes;
+                        for row in 0..rows {
+                            if !eligible(row)? {
+                                continue;
+                            }
+                            eligible_rows_seen += 1;
+                            let code = &block[row * code_bytes..(row + 1) * code_bytes];
+                            let factors = read_factors(block, factor_base + row * FACTOR_BYTES);
+                            let (estimate, bound) = scorer.estimate(code, factors);
+                            offer(&mut selector, row, estimate, bound * widening, factors)?;
                         }
                     }
                     if member_probe {
@@ -1969,6 +2431,9 @@ impl VectorV5Reader {
             target = fetched.saturating_mul(2).max(fetched + 1).min(max_nprobe);
         }
         crate::vector_telemetry::record_probe(self.probed_rows(&leaf_order, fetched), extended);
+        if fast {
+            index.scan.cache().record(scan_hits, scan_misses);
+        }
 
         let _rerank_profile = if namidb_core::profile::enabled() {
             Some(namidb_core::profile::ProfileGuard::new("v5.rabitq.rerank"))
@@ -2457,6 +2922,7 @@ impl VectorV5Reader {
         kth: &mut KthQuality,
     ) -> Result<(), Error> {
         let row_bytes = scratch.row_bytes;
+        let query_squares = query_square_sum(query);
         let RerankWaveData {
             id_wires,
             parts,
@@ -2523,24 +2989,19 @@ impl VectorV5Reader {
                         consistent = false;
                         break;
                     }
-                    let vector = super::f32_row(&scratch.row);
-                    if !exact_row_matches_code(
+                    f32_row_into(&scratch.row, &mut scratch.vector);
+                    if !exact_row_matches_code_fast(
                         self.metric,
-                        &vector,
+                        &scratch.vector,
                         &scratch.center,
                         candidate.factors,
-                        &mut scratch.effective,
-                        &mut scratch.residual,
                     ) {
                         consistent = false;
                         break;
                     }
-                    let score = metric_score(self.metric, &vector, query).0 as f32;
-                    scored.push((
-                        id_of(slot, candidate.row)?,
-                        score,
-                        estimated_quality(self.metric, &vector, query),
-                    ));
+                    let (score, exact_quality) =
+                        exact_scores(self.metric, &scratch.vector, query, query_squares);
+                    scored.push((id_of(slot, candidate.row)?, score, exact_quality));
                 }
                 if consistent {
                     if *speculative {
@@ -2588,10 +3049,11 @@ impl VectorV5Reader {
                 let bytes = raw
                     .get(offset..offset + row_bytes)
                     .ok_or_else(|| Error::invariant("vector v5 exact row out of range"))?;
-                let vector = super::f32_row(bytes);
-                let score = metric_score(self.metric, &vector, query).0 as f32;
+                f32_row_into(bytes, &mut scratch.vector);
+                let (score, exact_quality) =
+                    exact_scores(self.metric, &scratch.vector, query, query_squares);
                 exact_hits.insert(self.metric, id_of(slot, candidate.row)?, score);
-                kth.offer(estimated_quality(self.metric, &vector, query));
+                kth.offer(exact_quality);
             }
         }
         Ok(())
@@ -2638,7 +3100,11 @@ impl VectorV5Reader {
             let Some(entry) = index.directory.pages.get(page as usize) else {
                 return Err(Error::invariant("vector v5 rabitq page out of range"));
             };
-            blocks.push(entry.codes.range());
+            // 3.8: a page the scan tier holds is scanned without its code
+            // block.
+            if !(scan::fastscan_enabled() && index.scan.contains(page as usize)) {
+                blocks.push(entry.codes.range());
+            }
             blocks.push(entry.ids.range());
             if filtered && entry.filters.len > 0 {
                 blocks.push(entry.filters.range());
@@ -2773,6 +3239,7 @@ mod kernel_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::super::metric_score;
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -3135,6 +3602,89 @@ mod tests {
     }
 
     #[test]
+    fn the_fused_rerank_scores_are_the_bits_of_the_separate_ones() {
+        let mut rng = ChaCha8Rng::seed_from_u64(17);
+        for metric in [
+            VectorMetric::Dot,
+            VectorMetric::Cosine,
+            VectorMetric::Euclidean,
+        ] {
+            for dim in [1usize, 7, 100, 768] {
+                let query = gaussian(&mut rng, dim);
+                let squares = query_square_sum(&query);
+                let mut rows = vec![vec![0.0f32; dim], vec![-0.0f32; dim], query.clone()];
+                rows.extend((0..50).map(|_| gaussian(&mut rng, dim)));
+                for row in &rows {
+                    let (score, quality) = exact_scores(metric, row, &query, squares);
+                    let expected = metric_score(metric, row, &query).0 as f32;
+                    assert_eq!(score.to_bits(), expected.to_bits(), "{metric:?} {dim}");
+                    let expected = estimated_quality(metric, row, &query);
+                    assert_eq!(quality.to_bits(), expected.to_bits(), "{metric:?} {dim}");
+                }
+                let zero = vec![0.0f32; dim];
+                let (score, _) = exact_scores(metric, &query, &zero, query_square_sum(&zero));
+                let expected = metric_score(metric, &query, &zero).0 as f32;
+                assert_eq!(score.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn the_fast_row_check_agrees_with_the_exact_one() {
+        let mut rng = ChaCha8Rng::seed_from_u64(23);
+        for metric in [
+            VectorMetric::Dot,
+            VectorMetric::Cosine,
+            VectorMetric::Euclidean,
+        ] {
+            for dim in [3usize, 100, 768] {
+                let mut encoder = Encoder::new(metric, dim).unwrap();
+                let center: Vec<f32> = gaussian(&mut rng, dim).iter().map(|v| v * 0.1).collect();
+                let (mut effective, mut residual) = (Vec::new(), Vec::new());
+                for _ in 0..20 {
+                    let x = gaussian(&mut rng, dim);
+                    let (mut codes, mut factors) = (Vec::new(), Vec::new());
+                    encoder
+                        .encode_row(&x, &center, &mut codes, &mut factors)
+                        .unwrap();
+                    let factors = [factors[0], factors[1], factors[2]];
+                    assert!(exact_row_matches_code_fast(metric, &x, &center, factors));
+                    let y = gaussian(&mut rng, dim);
+                    assert_eq!(
+                        exact_row_matches_code_fast(metric, &y, &center, factors),
+                        exact_row_matches_code(
+                            metric,
+                            &y,
+                            &center,
+                            factors,
+                            &mut effective,
+                            &mut residual
+                        )
+                    );
+                    let mut bad = x.clone();
+                    bad[dim / 2] = f32::NAN;
+                    assert!(!exact_row_matches_code_fast(metric, &bad, &center, factors));
+                    bad[dim / 2] = f32::INFINITY;
+                    assert!(!exact_row_matches_code_fast(metric, &bad, &center, factors));
+                    let mut moved = x.clone();
+                    moved[0] += 4.0;
+                    assert_eq!(
+                        exact_row_matches_code_fast(metric, &moved, &center, factors),
+                        exact_row_matches_code(
+                            metric,
+                            &moved,
+                            &center,
+                            factors,
+                            &mut effective,
+                            &mut residual
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn locator_round_trips_and_rejects_damage() {
         let bytes = locator(123_456, 789, 0xDEAD_BEEF);
         assert_eq!(parse_locator(&bytes), Some((123_456, 789, 0xDEAD_BEEF)));
@@ -3303,6 +3853,141 @@ mod tests {
             );
             assert!(reranked <= 8.0 * 10.0 * CANDIDATE_CAP_FACTOR as f64);
         }
+    }
+
+    /// Search with FastScan on or off (the 3.7 per-page rotation and byte
+    /// table), on this thread.
+    async fn search_with_fastscan(
+        fast: bool,
+        reader: &VectorV5Reader,
+        query: &[f32],
+        k: usize,
+        options: VectorV5SearchOptions,
+    ) -> VectorV5SearchResult {
+        scan::FASTSCAN_FOR_TESTS.with(|flag| flag.set(Some(fast)));
+        let result = reader.search_filter_groups(query, k, options, &[]).await;
+        scan::FASTSCAN_FOR_TESTS.with(|flag| flag.set(None));
+        result.unwrap()
+    }
+
+    #[tokio::test]
+    async fn fastscan_selects_the_rows_the_byte_table_path_selects() {
+        for (count, dim, seed) in [(3_000u32, 96usize, 31u64), (1_500, 200, 37)] {
+            let members = clustered(count, dim, 12, seed);
+            for metric in [
+                VectorMetric::Dot,
+                VectorMetric::Cosine,
+                VectorMetric::Euclidean,
+            ] {
+                let body = build(metric, &members, true, VectorFilterPostings::new());
+                let reader = open(&body).await;
+                assert!(reader.has_rabitq());
+                let pages = reader.page_count();
+                let (mut same, mut total, mut rerank_fast, mut rerank_table) = (0, 0, 0, 0);
+                for nprobe in [2usize, pages / 3, pages] {
+                    let options = VectorV5SearchOptions {
+                        nprobe,
+                        max_nprobe: nprobe,
+                        rerank_factor: 8,
+                        ..VectorV5SearchOptions::default()
+                    };
+                    for (_, query) in members.iter().step_by(53) {
+                        for k in [1usize, 10, 40] {
+                            let fast = search_with_fastscan(true, &reader, query, k, options).await;
+                            let table =
+                                search_with_fastscan(false, &reader, query, k, options).await;
+                            assert_eq!(fast.eligible_rows_seen, table.eligible_rows_seen);
+                            assert_eq!(fast.probed_pages, table.probed_pages);
+                            assert_eq!(fast.hits.len(), table.hits.len());
+                            let ids: HashSet<[u8; 16]> =
+                                table.hits.iter().map(|(id, _)| *id).collect();
+                            same += fast.hits.iter().filter(|(id, _)| ids.contains(id)).count();
+                            total += table.hits.len();
+                            rerank_fast += fast.reranked_rows;
+                            rerank_table += table.reranked_rows;
+                            // Both return exact scores.
+                            for (id, score) in &fast.hits {
+                                if let Some((_, other)) =
+                                    table.hits.iter().find(|(other, _)| other == id)
+                                {
+                                    assert_eq!(score.to_bits(), other.to_bits());
+                                }
+                            }
+                        }
+                    }
+                }
+                let agreement = same as f64 / total as f64;
+                assert!(
+                    agreement >= 0.995,
+                    "{metric:?} {dim}: {agreement} of the hits agree"
+                );
+                // The exact table selects the same candidates up to rounding:
+                // the re-rank does as much work.
+                let ratio = rerank_fast as f64 / rerank_table.max(1) as f64;
+                assert!(
+                    (0.97..=1.03).contains(&ratio),
+                    "{metric:?} {dim}: re-ranked {rerank_fast} against {rerank_table}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resident_scan_page_is_scanned_without_its_code_block() {
+        if scan::shared().budget() == 0 {
+            // NAMIDB_CACHE_MAX_BYTES=0 (or a zero scan budget) keeps none.
+            return;
+        }
+        let members = clustered(3_000, 96, 12, 41);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let source = Arc::new(CountingSource(
+            body.clone(),
+            std::sync::atomic::AtomicU64::new(0),
+        ));
+        let reader = VectorV5Reader::open(source.clone(), body.len() as u64)
+            .await
+            .unwrap();
+        let RabitqState::Present(index) = &reader.rabitq else {
+            panic!("no section");
+        };
+        let pages = reader.page_count();
+        let options = VectorV5SearchOptions {
+            nprobe: pages / 2,
+            max_nprobe: pages / 2,
+            rerank_factor: 8,
+            ..VectorV5SearchOptions::default()
+        };
+        let query = &members[123].1;
+        let opened = source.reads();
+        let first = search_with_fastscan(true, &reader, query, 10, options).await;
+        let first_reads = source.reads() - opened;
+        assert!(index.scan.resident() > 0);
+        let before = source.reads();
+        let second = search_with_fastscan(true, &reader, query, 10, options).await;
+        let second_reads = source.reads() - before;
+        assert_eq!(first.hits, second.hits);
+        // Every probed page's code block was read once, by the first search.
+        assert!(
+            second_reads + first.probed_pages as u64 <= first_reads,
+            "first {first_reads} second {second_reads} pages {}",
+            first.probed_pages
+        );
+        // The table path reads them all again and answers the same.
+        let before = source.reads();
+        let table = search_with_fastscan(false, &reader, query, 10, options).await;
+        assert!(source.reads() - before >= second_reads + first.probed_pages as u64);
+        assert_eq!(
+            table.hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            first.hits.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        // The memory guard's reclamation empties the tier.
+        index.scan.cache().clear();
+        assert_eq!(index.scan.resident(), 0);
     }
 
     #[tokio::test]
@@ -3757,6 +4442,11 @@ mod tests {
             .await
             .unwrap();
         let full = unguarded.elapsed();
+        // A fresh reader: the first one keeps its decoded scan pages (3.8),
+        // and a search that reads nothing has no read to stop at.
+        let reader = VectorV5Reader::open(Arc::new(SlowSource(body.clone())), body.len() as u64)
+            .await
+            .unwrap();
         let started = std::time::Instant::now();
         let deadline = started + full / 4;
         let result = crate::cancel::with_deadline(

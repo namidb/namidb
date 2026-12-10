@@ -114,6 +114,9 @@ pub struct PathReport {
     /// keeps resident to stay warm (code or navigation blocks plus re-rank
     /// rows touched).
     pub warm_block_bytes: u64,
+    /// Bytes of decoded scan pages (3.8 tier `vector_scan_pages`) the warm
+    /// reader holds after the timed pass.
+    pub scan_page_bytes: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -767,6 +770,7 @@ async fn run_path(
         warm_us.push(started.elapsed().as_micros() as u64);
     }
     namidb_core::profile::pause();
+    let scan_page_bytes = namidb_storage::sst::vector::v5::scan_page_cache_bytes().1;
     // Cold: a fresh reader and empty cache per query, simulated store.
     let mut cold_ms = Vec::new();
     let mut cold_bytes = Vec::new();
@@ -809,6 +813,7 @@ async fn run_path(
         probed_rows_mean: probed_rows as f64 / n,
         probed_pages_mean: probed_pages as f64 / n,
         warm_block_bytes: warm_source.cached_bytes(),
+        scan_page_bytes,
     })
 }
 
