@@ -49,13 +49,18 @@ crates.io release will establish and document that API explicitly.
   far below the real memory they used were refused with 413
   `query_memory_limit` or 503 `memory_pressure`. Now each node is charged
   once, when the statement first sizes it, and credited when its last
-  holder drops it; the holders count only their reference. Measured on a
-  local build with a 1 GiB per-query budget:
-  `MATCH (a:E),(b:E) RETURN count(*)` over 200 nodes with 1,024-float lists
-  and 10,000 rows holding one node with a 1 MiB property no longer get a
-  413 (see the 3.8 release notes for the figures). The HTTP response still
-  charges every row's copy of a node, since the JSON body copies it, and
-  the statement memo admits answers by the per-holder size as before.
+  holder drops it; the holders count only their reference. The cross
+  product's up-front check also counts one binding map per output row
+  instead of a whole left row plus a whole right row. Measured on a local
+  build with a 1 GiB per-query budget: `MATCH (a:E),(b:E) RETURN count(*)`
+  over 200 nodes with 1,024-float lists went from 413 (2.7 GB estimated)
+  to an answer with a 44 MB estimated peak; 10,000 rows holding one node
+  with a 1 MiB property (sorted or collected) from 413 to 3-9 MB; the
+  900 x 1,100 node cross product from 413 (2.6 GB) to an answer (734 MB
+  estimated, 268 MB resident growth). The HTTP response still charges
+  every row's copy of a node, since the JSON body copies it, and the
+  statement memo, the columnar aggregate's endpoint memo and
+  `NodeSimilarity`'s byte cap keep their per-holder sizes.
   `NAMIDB_NODE_CHARGE=holder` restores the 3.7 rule.
 
 ### Added
