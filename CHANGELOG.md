@@ -61,6 +61,49 @@ crates.io release will establish and document that API explicitly.
   0.9143, 0.8926, 0.8720); cold queries unchanged (they are bound by store
   round trips). The scan stage (probe scoring with page preparation) went
   from 7.8-9.0 ms to 2.3-3.4 ms per query.
+- Full-text search (S3): MaxScore now takes queries of up to
+  `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` distinct terms (default 256, range
+  2-4096; 3.7: a fixed 64). A 65-term query no longer falls to the block-max
+  window scorer, which walked the whole posting list of every common word one
+  store round trip at a time. Hits and scores are unchanged, bit for bit.
+  Queries of up to 64 terms keep 3.7's round sizes; beyond 64 terms on a
+  search workspace under 512 MiB the rounds shrink with the term count, so a
+  256-term query reserves under a quarter of a 256 MiB workspace.
+- Full-text search (S3): the window scorer (phrase queries, queries over the
+  MaxScore limit, `NAMIDB_TEXT_MAXSCORE=0`) sizes each cursor's read-ahead
+  in proportion to its list's bytes (3.7: 8 MiB / terms each), a store round
+  that one cursor needs also tops up every other cursor below half its window
+  (paused while pruning skips blocks), and when all of a query's lists fit
+  `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an eighth of the search
+  workspace) they are read in the first round. It no longer scans every
+  cursor twice per scored document to find the next due block.
+- Full-text search (S3): new storage error `SearchQueryTooExpensive`
+  (deterministic; change the query, do not retry), raised before any posting
+  is read when a query has more distinct analysed terms than
+  `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default 1024; `0` = no limit; phrase words
+  and prefix expansions count), when a multi-term window-scorer search would
+  walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB; `0` = no limit)
+  of one segment's postings, or when the query's term statistics do not fit
+  the search workspace (3.7 sent that last case to the exact flat scan of the
+  whole label). Its HTTP/Bolt mapping (422 `query_too_expensive`) belongs to
+  the error contract (W6); until it is wired the server answers 500. Every
+  posting store round now checks the statement deadline and cancel flag
+  first.
+- Full-text search (S3): the decoded-block cache takes read locks for
+  lookups, counts hits and misses per shard, marks an entry referenced only
+  when the clock cleared it, and the first-round planner checks presence
+  without counting a lookup: 1,195 lookups per NQ query instead of 2,020.
+- Measured (S3) on 200,000 synthetic passages (45 % function words) behind a
+  store with 20 ms added latency, engine on 2 CPUs, k = 40, cold engine,
+  median of 3 interleaved runs (lane head before S3 / after): 64 terms 2.9 s
+  / 2.4 s (same 8 store rounds); 65 terms 5.6 s / 2.8 s; 90 terms 8.6 s /
+  3.7 s; 121 terms 16.0 s / 6.5 s (307 dependent window rounds / 20 MaxScore
+  batches and 1); 200 terms 26.8 s / 9.1 s; 300 terms 40.8 s / 9.2 s (1,063
+  window rounds / 11); 1,100 terms more than 120 s / refused in 42 ms with no
+  store read. `NAMIDB_TEXT_MAXSCORE=0` at 121 terms: 12.8-15.2 s / 5.2-5.6 s
+  (307 window rounds / 12). On BEIR NQ (200,000 passages, 1,000 queries,
+  k = 100) the top-10 hits and scores of every query are identical and
+  nDCG@10 stays 0.5718.
 
 ## [3.7.0] - 2026-12-08
 
