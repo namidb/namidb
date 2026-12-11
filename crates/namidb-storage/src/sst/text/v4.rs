@@ -2450,7 +2450,7 @@ impl TextV4Reader {
         let first_round = plan_first_posting_round(
             &cursors,
             whole_query_budget,
-            first_round_bytes(workspace_capacity),
+            first_round_bytes(workspace_capacity, cursors.len()),
         )?;
         let workspace_bytes = workspace_bytes.saturating_add(first_round.bytes);
         let _workspace = shared_search_workspace()
@@ -5673,21 +5673,48 @@ const WINDOW_REFILL_HOLD_LOADS: usize = 4;
 /// A term whose whole posting list is at most this many bytes is read in
 /// the first round.
 const FIRST_ROUND_WHOLE_LIST_BYTES: u64 = 1 << 20;
-/// Bytes the planned first round reads at most across all terms; a search
-/// workspace under 512 MiB lowers it to 1/32 of the workspace (see
-/// [`first_round_bytes`]).
+/// Bytes the planned first round reads at most across all terms; a query
+/// with more terms than 3.7 took on a search workspace under 512 MiB reads
+/// less (see [`first_round_bytes`]).
 const FIRST_ROUND_MAX_BYTES: u64 = 16 << 20;
 /// The first round's share of the search workspace (1/32).
 const FIRST_ROUND_WORKSPACE_DIVISOR: usize = 32;
+/// Terms up to which a round keeps its full 3.7 size on any workspace: 3.7
+/// took MaxScore queries of up to 64 terms with these round sizes.
+const FULL_ROUND_TERMS: usize = 64;
 
-/// The first round's byte budget for a search workspace of
-/// `workspace_capacity` bytes: 16 MiB, or 1/32 of a smaller workspace
-/// (3.8: a 256-term search on a 2-CPU plan's 256 MiB workspace stays under a
-/// quarter of it).
-fn first_round_bytes(workspace_capacity: usize) -> u64 {
-    FIRST_ROUND_MAX_BYTES
-        .min(u64::try_from(workspace_capacity / FIRST_ROUND_WORKSPACE_DIVISOR).unwrap_or(u64::MAX))
-        .max(1 << 20)
+/// A per-round byte budget of `max` bytes on a search workspace of
+/// `workspace_capacity` bytes, for a query of `terms` terms: `max` up to
+/// [`FULL_ROUND_TERMS`] terms or when `workspace_capacity / divisor` holds
+/// it; beyond that it shrinks in proportion to the term count, never below
+/// `workspace_capacity / divisor` nor 1 MiB (3.8: a 256-term search on a
+/// 2-CPU plan's 256 MiB workspace stays under a quarter of it, while queries
+/// 3.7 already served keep its round count: smaller rounds cost one more
+/// dependent store round trip each).
+fn term_scaled_round_bytes(
+    max: usize,
+    workspace_capacity: usize,
+    divisor: usize,
+    terms: usize,
+) -> usize {
+    let share = workspace_capacity / divisor;
+    let by_terms = max
+        .saturating_mul(FULL_ROUND_TERMS)
+        .checked_div(terms.max(FULL_ROUND_TERMS))
+        .unwrap_or(max);
+    max.min(share.max(by_terms)).max(1 << 20)
+}
+
+/// The first round's byte budget for a query of `terms` terms on a search
+/// workspace of `workspace_capacity` bytes (see [`term_scaled_round_bytes`]).
+fn first_round_bytes(workspace_capacity: usize, terms: usize) -> u64 {
+    u64::try_from(term_scaled_round_bytes(
+        usize::try_from(FIRST_ROUND_MAX_BYTES).unwrap_or(usize::MAX),
+        workspace_capacity,
+        FIRST_ROUND_WORKSPACE_DIVISOR,
+        terms,
+    ))
+    .unwrap_or(FIRST_ROUND_MAX_BYTES)
 }
 /// Blocks of one list a whole-query first round queues at most (a longer
 /// list is read through its window: the queue's bookkeeping is modeled per
@@ -6000,8 +6027,8 @@ const MAXSCORE_FETCH_BLOCKS: usize = 1024;
 const MAXSCORE_FETCH_BLOCKS_MAX: usize = 8192;
 /// Bytes one round's fetched blocks may hold (compressed, then decoded
 /// without positions) at most; a round closes early when it would exceed it.
-/// A search workspace smaller than 512 MiB lowers it to 1/16 of the
-/// workspace (see [`MaxScoreBudget`]).
+/// A query with more than 64 terms on a search workspace smaller than
+/// 512 MiB uses smaller rounds (see [`term_scaled_round_bytes`]).
 const MAXSCORE_FETCH_ROUND_BYTES: usize = 32 << 20;
 /// The fetch-round share of the search workspace (1/16).
 const MAXSCORE_FETCH_ROUND_WORKSPACE_DIVISOR: usize = 16;
@@ -6042,9 +6069,12 @@ impl MaxScoreBudget {
     fn new(terms: usize, workspace_capacity: usize) -> Self {
         let candidates = MAXSCORE_FETCH_BLOCKS_MAX * MAXSCORE_PENDING_PER_FETCH_BLOCK;
         Self {
-            fetch_round_bytes: MAXSCORE_FETCH_ROUND_BYTES
-                .min(workspace_capacity / MAXSCORE_FETCH_ROUND_WORKSPACE_DIVISOR)
-                .max(1 << 20),
+            fetch_round_bytes: term_scaled_round_bytes(
+                MAXSCORE_FETCH_ROUND_BYTES,
+                workspace_capacity,
+                MAXSCORE_FETCH_ROUND_WORKSPACE_DIVISOR,
+                terms,
+            ),
             pending_tfs: candidates
                 .saturating_mul(terms.max(1))
                 .min(MAXSCORE_PENDING_TFS_MAX)
@@ -9034,7 +9064,7 @@ mod tests {
                     .unwrap()
                     .saturating_add(maxscore_workspace_bytes(&cursors, budget))
                     .saturating_add(
-                        plan_first_posting_round(&cursors, 0, first_round_bytes(pool))
+                        plan_first_posting_round(&cursors, 0, first_round_bytes(pool, terms))
                             .unwrap()
                             .bytes,
                     );
@@ -9079,10 +9109,10 @@ mod tests {
             let (at_2, legacy_2) = reservation(2, 1_640);
             assert!(at_2 < legacy_2, "2 terms: {at_2} vs 3.7 {legacy_2}");
             let (at_64, legacy_64) = reservation(64, 1_640);
-            assert!(
-                at_64 < legacy_64 && at_64 <= at_256,
-                "64 terms: {at_64} vs {legacy_64}"
-            );
+            // Up to 64 terms the rounds keep 3.7's sizes (and its round
+            // count), so the reservation may pass a quarter of the pool as
+            // 3.7's did; it stays below 3.7's.
+            assert!(at_64 < legacy_64, "64 terms: {at_64} vs {legacy_64}");
             // Ten times larger (2M documents): the term directory itself
             // grows, yet 256 terms reserve less than 3.7 did for 64.
             let (big_256, _) = reservation(256, 7_800);
@@ -9096,6 +9126,43 @@ mod tests {
                  {legacy_64}), 256 terms {at_256}; 2M documents: 256 terms {big_256}, 3.7 at \
                  64 terms {big_legacy_64}"
             );
+        }
+
+        /// Round budgets keep 3.7's sizes up to 64 terms on any workspace
+        /// and shrink with the term count beyond, never below the
+        /// workspace share nor 1 MiB.
+        #[test]
+        fn round_budgets_keep_3_7_sizes_up_to_64_terms() {
+            let small = 256usize << 20;
+            let large = 1usize << 30;
+            for terms in [1, 2, 30, 64] {
+                assert_eq!(
+                    MaxScoreBudget::new(terms, small).fetch_round_bytes,
+                    MAXSCORE_FETCH_ROUND_BYTES
+                );
+                assert_eq!(first_round_bytes(small, terms), FIRST_ROUND_MAX_BYTES);
+            }
+            // 128 terms: half of 32 MiB is the 256 MiB workspace's share.
+            assert_eq!(MaxScoreBudget::new(128, small).fetch_round_bytes, 16 << 20);
+            assert_eq!(MaxScoreBudget::new(256, small).fetch_round_bytes, 16 << 20);
+            assert_eq!(first_round_bytes(small, 256), 8 << 20);
+            // 96 terms: two thirds of the full round, above the share.
+            assert_eq!(
+                MaxScoreBudget::new(96, small).fetch_round_bytes,
+                (32usize << 20) * 64 / 96
+            );
+            // A large workspace holds the full rounds whatever the terms.
+            assert_eq!(
+                MaxScoreBudget::new(4096, large).fetch_round_bytes,
+                MAXSCORE_FETCH_ROUND_BYTES
+            );
+            assert_eq!(first_round_bytes(large, 4096), FIRST_ROUND_MAX_BYTES);
+            // Tiny workspaces keep 1 MiB rounds.
+            assert_eq!(
+                MaxScoreBudget::new(4096, 1 << 20).fetch_round_bytes,
+                1 << 20
+            );
+            assert_eq!(first_round_bytes(1 << 20, 4096), 1 << 20);
         }
 
         /// More posting bytes than the window scorer may walk fails with the

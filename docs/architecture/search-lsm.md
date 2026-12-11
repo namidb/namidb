@@ -609,8 +609,11 @@ and the same scores bit for bit:
   3.7 kept that set as a 64-bit mask, so a query with 65 distinct terms fell to
   the window scorer. 3.8 takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (default
   256). Its memory is bounded per query: the pending candidates' frequency list
-  holds at most 2^20 entries (16 MiB) and a fetch round at most 32 MiB, or
-  1/16 of the search workspace when that is smaller than 512 MiB, so a
+  holds at most 2^19 entries (8 MiB) and a fetch round at most 32 MiB (the
+  first round 16 MiB). Up to 64 terms the rounds keep these 3.7 sizes, so
+  queries 3.7 served make no more store rounds; beyond 64 terms, on a search
+  workspace smaller than 512 MiB, the rounds shrink in proportion to the term
+  count down to 1/16 (1/32 for the first round) of the workspace, so a
   256-term search on a 256 MiB workspace reserves less than a quarter of it.
 - **The block-max window scorer** walks every list in document order and
   skips a window of blocks only when the sum of the bounds overlapping it is
