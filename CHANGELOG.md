@@ -93,6 +93,42 @@ crates.io release will establish and document that API explicitly.
   2,742-2,875 rows/s; at 4 connections, where that store's throughput was the
   limit, they did not change (about 900-1,100 rows/s before and after); a
   single `MERGE` update kept its p50 (274 ms before, 266 ms after).
+- **A new full-text or vector index starts building at once (W3).**
+  `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the rows
+  still in the memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, default
+  1 GiB; `NAMIDB_INDEX_DDL_FLUSH_FIRST=0` turns this off), so the index's
+  Building generation starts with the DDL instead of at the next flush, and
+  its first base covers every row without a delta build. The DDL then
+  requests compaction; when the compaction worker is busy (a Nodes merge
+  after a bulk load can take minutes) the first base is built in a lane of
+  its own beside it (`NAMIDB_SEARCH_FIRST_BUILD_LANE=0` turns the lane
+  off). Only the first base of a Building generation goes to the lane; the
+  two never build the same base. A Nodes merge prepared before the
+  activation is abandoned at its install and redone, as before when a DDL
+  changed the catalog. The DDL statement now takes as long as that flush.
+- **Faster full-text base builds (W3).** The base scan decides from the raw
+  labels whether a row belongs to the index before decoding it, decodes a
+  member without re-encoding its properties, tokenizes each member once
+  instead of three times, and fetches up to
+  `NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY` (default 8, at most 1 GiB in
+  flight) Nodes SST bodies at once instead of one after the other. The
+  external FT4 builder keeps each distinct term once in its sort buffer
+  instead of one string per term occurrence, and writes each spilled record
+  with one write. A base build whose label holds less than
+  `NAMIDB_SEARCH_BUILD_CHECKPOINT_MIN_BYTES` (default 2 GiB, estimated from
+  the label's share of each Nodes SST; `0` checkpoints every build as in
+  3.7) writes no durable checkpoints: it is cheaper to redo than to upload.
+  The FT4 output is byte for byte the 3.7 output, and answers are
+  unchanged. Measured locally against an S3-compatible store with
+  30 ms added latency, the engine on 4 CPUs of a shared, busy machine, after
+  loading 200,000 vectors of another label and 200,000 NQ passages:
+  `CREATE FULLTEXT INDEX` to ONLINE went from 208 s (3.7.0: the build
+  started 74 s after the DDL, at the next flush) to 101-128 s over three
+  runs (the build starts within 0.5 s of the DDL; scan 44-67 s and finish
+  47-53 s, beside a Nodes merge on the same CPUs). The 30 s goal for 200,000
+  passages is not reached: the single-threaded FT4 builder (one record per
+  term occurrence, then posting-block compression) is most of what is left.
+  The DDL statement itself took 3.8-7.8 s, most of it the flush.
 
 ## [3.7.0] - 2026-12-08
 

@@ -268,6 +268,27 @@ A sweep is split so the single writer lock is held only for the cheap manifest C
 
 `install_prepared` re-takes the lock only to fold the plan into the manifest **current at commit time** (which may have advanced) and run the fence-checked CAS. It asserts the epoch is still alive, then verifies **every** `removed_id` is still referenced by `current` (writes and flushes only ADD SSTs, so a missing input means another compaction already merged it away); a missing input aborts with `Error::Precondition`, leaving the manifest untouched. Otherwise it builds `next = current.next_version(writer_id)`, retains SSTs not in `removed_set`, extends with `new_descs`, and commits. A flush that interleaved during the prepare simply contributed new L0 SSTs that survive into `next` and merge on a later sweep — and any index rebuilt by this prepare is older than that L0, so the LSN freshness gate already routes those reads to the flat scan. An **abandoned prepare is safe by construction**: its outputs are unreferenced UUID-named garbage that the orphan sweep reclaims once past `min_age`.
 
+Search-index base builds are compactions too. Since 3.8 a `CREATE FULLTEXT
+INDEX` / `CREATE VECTOR INDEX` flushes the memtable first (so the new index's
+Building generation starts with the DDL and its first base covers every row),
+then requests compaction. A busy worker (a Nodes merge after a bulk load) does
+not delay that first base: a first-build lane per namespace runs a base-only
+pass restricted to Building generations beside it. The worker's base passes
+and the lane share one in-flight set of indexes (`search_in_flight` in the
+server's `CompactionScheduler`); a pass protects, plans and registers its
+bases under one lock of that set, so the two never build the same base, and
+the delta passes leave the in-flight prefixes alone. The lane's install is an
+ordinary search install; a Nodes merge prepared before the activation fails
+its generation check at install and is redone by the worker's next pass.
+
+The full-text base scan decides membership from the raw label column before
+it decodes a row (non-members only feed the winner digest), tokenizes each
+member once, and fetches the Nodes SST bodies up to
+`NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY` at once. The external FT4 builder's
+sort buffer holds each distinct term once with its records' bodies; a spill
+sorts the terms and writes each term's records in their order, the same run
+bytes a one-by-one sort wrote, so the artifact is unchanged.
+
 ### The k-way streaming merge
 
 `merge_node_sources` / `merge_edge_sources` never materialise the whole decoded bucket. Node inputs begin as file-backed mappings. `NodeSourceCursor::open` parses metadata but does not decode a row; sources remain in an unopened min-heap until their manifest `min_key` reaches the active winner frontier, and an activated source retains at most one 64-row Arrow batch (`NODE_MERGE_INPUT_BATCH_ROWS = 64`), never a complete row group. `EdgeSourceCursor` walks one partner block plus one IPC mini-batch per property stream, decoding zstd through a streaming `Read`. A `BinaryHeap<Reverse<HeapEntry>>` is keyed **(key asc, lsn desc, source order)** — for nodes `key = node_id`, for edges `key = (key_id, partner_id)`. Popping yields, per key, the highest-LSN observation first (its winner), exact ties broken toward the earlier source, reproducing the stable `sort_by(key, lsn desc)` a materialised merge would produce. The first pop of a key is the winner: it is materialised (for nodes, the JSON property-map re-encode, typically 3–10× the Parquet size, is paid **only** for winners) and pushed into an `IncrementalNodeSstWriter` in bounded chunks of `NAMIDB_COMPACTION_MERGE_CHUNK_ROWS` rows (default `NODE_SST_BATCH_ROWS = 16·1024 = 16384`). Shadowed duplicates and, when `gc`, winning tombstones are skipped without ever being converted (`cursor.advance()` / `pop(false)` still steps the property streams in lockstep). Complexity is O(N log k) for N total input rows across k sources. Streaming collectors observe the winner stream in one pass: `UniqueSidecarCollector`, `EqualitySidecarCollector`, `LabelIndexCollector`, `PerLabelStatsCollector` (RFC-025), and — only for a stale authoritative search generation — the `VectorMemberCollector`/`TextMemberCollector` member harvesters. **Residual memory per bucket** (by design): file-backed input/output mappings, one 64-row decoded batch per activated node source, one winner chunk, compact sidecar maps/pages and multipart windows, plus the embeddings/documents only when a Vamana/BM25 rebuild inherently needs the complete corpus.
