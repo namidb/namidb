@@ -45,6 +45,10 @@ mod block_cache;
 mod external;
 #[path = "v4_merge.rs"]
 mod merge;
+#[path = "v4_postings.rs"]
+mod postings;
+
+use postings::{PostingAt, PostingBlock, PostingBlockBuilder, MODELED_POSTING_BYTES};
 
 pub use block_cache::{
     clear_text_block_cache, set_text_block_cache_for_tests, text_block_cache_bytes,
@@ -354,11 +358,9 @@ struct EffectiveMutation {
 struct Posting {
     doc: u64,
     doc_len: u32,
-    /// Term frequency: the number of positions on the wire.
-    tf: u32,
-    /// Token positions. Always present on the build side; on the read side
-    /// only for terms a phrase constraint checks (see
-    /// `PostingCursor::keep_positions`). Scoring needs only `tf`.
+    /// Token positions; their count is the term frequency. Searches read
+    /// decoded blocks as [`PostingBlock`] columns; this row form is the
+    /// build, merge and scrub side's.
     positions: Vec<u32>,
 }
 
@@ -623,14 +625,8 @@ struct PostingCursor {
     block_upper_bounds: Vec<f64>,
     next_block: usize,
     /// The decoded current block, possibly shared with the decoded-block
-    /// cache. Replace it only through [`PostingCursor::set_postings`] or
-    /// [`PostingCursor::clear_postings`], which keep `positions_bytes` exact.
-    postings: Arc<Vec<Posting>>,
-    /// Heap bytes of the position lists in `postings`, measured once when the
-    /// block is installed. The workspace model is evaluated after every
-    /// scored document; re-summing every posting of every cursor there made
-    /// scoring quadratic in the block size.
-    positions_bytes: usize,
+    /// cache (3.8: columns, see [`PostingBlock`]).
+    postings: Arc<PostingBlock>,
     /// Whether a phrase constraint of the query reads this term's positions.
     /// Other terms decode only their term frequencies: allocating a position
     /// list per posting dominated scoring of long documents.
@@ -676,24 +672,15 @@ impl PostingCursor {
 
     /// Release the current block (no allocation: the empty block is shared).
     fn clear_postings(&mut self) {
-        self.positions_bytes = 0;
         self.postings = empty_postings();
     }
 
-    fn set_postings(&mut self, postings: Arc<Vec<Posting>>) {
-        self.positions_bytes = postings
-            .iter()
-            .map(|posting| {
-                posting
-                    .positions
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u32>())
-            })
-            .fold(0usize, usize::saturating_add);
+    fn set_postings(&mut self, postings: Arc<PostingBlock>) {
         self.postings = postings;
     }
 
-    fn current(&self) -> Option<&Posting> {
+    #[inline]
+    fn current(&self) -> Option<PostingAt> {
         self.postings.get(self.next_posting)
     }
 
@@ -733,10 +720,7 @@ impl PostingCursor {
         if self.current().is_none() {
             return;
         }
-        let remaining = &self.postings[self.next_posting..];
-        self.next_posting = self
-            .next_posting
-            .saturating_add(remaining.partition_point(|posting| posting.doc <= target));
+        self.next_posting = self.postings.seek_past(self.next_posting, target);
         if self.next_posting == self.postings.len() {
             self.clear_postings();
             self.next_posting = 0;
@@ -782,12 +766,7 @@ impl PostingCursor {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<f64>()),
             )
-            .saturating_add(
-                self.postings
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Posting>())
-                    .saturating_add(self.positions_bytes),
-            )
+            .saturating_add(self.postings.heap_bytes())
             .saturating_add(
                 self.prefetched
                     .capacity()
@@ -1474,11 +1453,11 @@ fn write_doc_table_and_collect_postings<W: Write + Seek>(
                 .delta_df
                 .checked_add(1)
                 .ok_or_else(|| Error::invariant("text v4 term delta_df overflows"))?;
+            u32::try_from(positions.len())
+                .map_err(|_| Error::invariant("text v4 term frequency exceeds u32"))?;
             entry.postings.push(Posting {
                 doc: ordinal,
                 doc_len,
-                tf: u32::try_from(positions.len())
-                    .map_err(|_| Error::invariant("text v4 term frequency exceeds u32"))?,
                 positions,
             });
         }
@@ -1601,14 +1580,14 @@ impl TextV4Reader {
         blocks: Option<&block_cache::ObjectBlocks>,
         reference: &PostingBlockRef,
         keep_positions: bool,
-    ) -> Option<Arc<Vec<Posting>>> {
+    ) -> Option<Arc<PostingBlock>> {
         if keep_positions {
             return None;
         }
         let postings = blocks?.postings(reference.wire.offset, reference.wire.raw_xxh3)?;
         (postings.len() == reference.posting_count as usize
-            && postings.first().map(|posting| posting.doc) == Some(reference.first_doc)
-            && postings.last().map(|posting| posting.doc) == Some(reference.last_doc))
+            && postings.first_doc() == Some(reference.first_doc)
+            && postings.last_doc() == Some(reference.last_doc))
         .then_some(postings)
     }
 
@@ -1620,9 +1599,9 @@ impl TextV4Reader {
         compressed: &[u8],
         reference: &PostingBlockRef,
         keep_positions: bool,
-    ) -> Result<(Arc<Vec<Posting>>, usize)> {
+    ) -> Result<(Arc<PostingBlock>, usize)> {
         let raw = decode_block(compressed, &reference.wire, "posting block")?;
-        let decoded = Arc::new(decode_posting_block(&raw, reference, keep_positions)?);
+        let decoded = Arc::new(decode_posting_columns(&raw, reference, keep_positions)?);
         if !keep_positions {
             if let Some(blocks) = blocks {
                 blocks.keep_postings(reference.wire.offset, reference.wire.raw_xxh3, &decoded);
@@ -1914,7 +1893,6 @@ impl TextV4Reader {
                     block_upper_bounds: Vec::new(),
                     next_block: 0,
                     postings: empty_postings(),
-                    positions_bytes: 0,
                     keep_positions,
                     prefetched: VecDeque::new(),
                     prefetched_bytes: 0,
@@ -2355,7 +2333,6 @@ impl TextV4Reader {
                     block_upper_bounds,
                     next_block: 0,
                     postings: empty_postings(),
-                    positions_bytes: 0,
                     keep_positions,
                     prefetched: VecDeque::new(),
                     prefetched_bytes: 0,
@@ -3169,9 +3146,7 @@ impl TextV4Reader {
                         missing = true;
                         continue;
                     };
-                    while *position < postings.len() && postings[*position].doc < candidate.doc {
-                        *position += 1;
-                    }
+                    *position = postings.seek(*position, candidate.doc);
                     if let Some(posting) = postings
                         .get(*position)
                         .filter(|posting| posting.doc == candidate.doc)
@@ -3231,11 +3206,7 @@ impl TextV4Reader {
             let reference = &cursors[term].blocks[block];
             match self.cached_postings(blocks.as_ref(), reference, false) {
                 Some(decoded) => {
-                    state.cache_bytes = state.cache_bytes.saturating_add(
-                        decoded
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<Posting>()),
-                    );
+                    state.cache_bytes = state.cache_bytes.saturating_add(decoded.heap_bytes());
                     state.cache.insert((term, block), decoded);
                     state.blocks_fetched = state.blocks_fetched.saturating_add(1);
                 }
@@ -3273,11 +3244,7 @@ impl TextV4Reader {
             *postings_decoded = postings_decoded
                 .checked_add(decoded.len())
                 .ok_or_else(|| Error::invariant("text v4 decoded posting count overflows"))?;
-            state.cache_bytes = state.cache_bytes.saturating_add(
-                decoded
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Posting>()),
-            );
+            state.cache_bytes = state.cache_bytes.saturating_add(decoded.heap_bytes());
             state.cache.insert((*term, *block), decoded);
             state.blocks_fetched = state.blocks_fetched.saturating_add(1);
         }
@@ -3894,7 +3861,7 @@ impl TextV4Reader {
         // Blocks the decoded-block cache already holds: neither read nor
         // decoded again.
         let blocks = self.block_cache();
-        let mut cached = Vec::<Option<Arc<Vec<Posting>>>>::with_capacity(cursor_indices.len());
+        let mut cached = Vec::<Option<Arc<PostingBlock>>>::with_capacity(cursor_indices.len());
         // `(job, block, byte range)` of every block in the read-ahead window
         // of each cursor whose next block was not read ahead. Requested block
         // by block so blocks already in the range cache are served from it;
@@ -4061,9 +4028,8 @@ impl TextV4Reader {
             };
             cursors[cursor_index].set_postings(decoded);
             if let Some(target) = cursors[cursor_index].skip_through.take() {
-                cursors[cursor_index].next_posting = cursors[cursor_index]
-                    .postings
-                    .partition_point(|posting| posting.doc <= target);
+                cursors[cursor_index].next_posting =
+                    cursors[cursor_index].postings.seek_past(0, target);
                 if cursors[cursor_index].next_posting == cursors[cursor_index].postings.len() {
                     return Err(Error::invariant(
                         "text v4 block-max seek target disagrees with posting metadata",
@@ -5411,26 +5377,52 @@ fn encode_posting_block(postings: &[Posting]) -> Result<Vec<u8>> {
 }
 
 /// The shared empty posting block a cursor holds between blocks.
-fn empty_postings() -> Arc<Vec<Posting>> {
-    static EMPTY: std::sync::OnceLock<Arc<Vec<Posting>>> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+fn empty_postings() -> Arc<PostingBlock> {
+    static EMPTY: std::sync::OnceLock<Arc<PostingBlock>> = std::sync::OnceLock::new();
+    EMPTY
+        .get_or_init(|| Arc::new(PostingBlock::empty()))
+        .clone()
 }
 
-/// Decode one posting block. Positions are always validated; they are kept
-/// only when `keep_positions` (a phrase reads them), otherwise each posting
-/// carries just its term frequency.
-fn decode_posting_block(
+/// Decode one posting block into columns (3.8, see [`PostingBlock`]).
+/// Positions are always validated; they are kept only when
+/// `keep_positions` (a phrase reads them), otherwise each posting carries
+/// just its term frequency.
+fn decode_posting_columns(
     raw: &[u8],
     reference: &PostingBlockRef,
     keep_positions: bool,
-) -> Result<Vec<Posting>> {
+) -> Result<PostingBlock> {
     if raw.len() < POSTING_HEADER_LEN || read_u32(raw, 0)? != reference.posting_count {
         return Err(Error::invariant(
             "text v4 posting block header is inconsistent",
         ));
     }
+    let disagrees = || Error::invariant("text v4 posting block disagrees with directory");
+    let count = reference.posting_count as usize;
+    // Every position takes four bytes after the posting prefixes, so this
+    // bounds (and for a valid block equals) the positions the block holds.
+    let position_capacity = if keep_positions {
+        raw.len()
+            .saturating_sub(POSTING_HEADER_LEN)
+            .saturating_sub(count.saturating_mul(POSTING_PREFIX_LEN))
+            / 4
+    } else {
+        0
+    };
+    let mut builder = PostingBlockBuilder::new(
+        count,
+        reference.first_doc,
+        reference.last_doc,
+        reference.max_tf,
+        keep_positions,
+        position_capacity,
+    );
     let mut cursor = POSTING_HEADER_LEN;
-    let mut postings = Vec::with_capacity(reference.posting_count as usize);
+    let mut first_doc: Option<u64> = None;
+    let mut previous_doc: Option<u64> = None;
+    let mut max_tf: Option<u32> = None;
+    let mut min_doc_len: Option<u32> = None;
     for _ in 0..reference.posting_count {
         let prefix_end = cursor
             .checked_add(POSTING_PREFIX_LEN)
@@ -5453,11 +5445,6 @@ fn decode_posting_block(
         if positions_end > raw.len() {
             return Err(Error::invariant("text v4 posting positions are truncated"));
         }
-        let mut positions = if keep_positions {
-            Vec::with_capacity(tf as usize)
-        } else {
-            Vec::new()
-        };
         let mut previous: Option<u32> = None;
         while cursor < positions_end {
             let position = read_u32(raw, cursor)?;
@@ -5468,29 +5455,46 @@ fn decode_posting_block(
             }
             previous = Some(position);
             if keep_positions {
-                positions.push(position);
+                builder.push_position(position);
             }
             cursor += 4;
         }
-        postings.push(Posting {
-            doc,
-            doc_len,
-            tf,
-            positions,
-        });
+        if previous_doc.is_some_and(|previous| previous >= doc) {
+            return Err(disagrees());
+        }
+        builder.push(doc, doc_len, tf).map_err(|_| disagrees())?;
+        first_doc.get_or_insert(doc);
+        previous_doc = Some(doc);
+        max_tf = Some(max_tf.map_or(tf, |max| max.max(tf)));
+        min_doc_len = Some(min_doc_len.map_or(doc_len, |min| min.min(doc_len)));
     }
     if cursor != raw.len()
-        || postings.first().map(|posting| posting.doc) != Some(reference.first_doc)
-        || postings.last().map(|posting| posting.doc) != Some(reference.last_doc)
-        || postings.windows(2).any(|pair| pair[0].doc >= pair[1].doc)
-        || postings.iter().map(|posting| posting.tf).max() != Some(reference.max_tf)
-        || postings.iter().map(|posting| posting.doc_len).min() != Some(reference.min_doc_len)
+        || first_doc != Some(reference.first_doc)
+        || previous_doc != Some(reference.last_doc)
+        || max_tf != Some(reference.max_tf)
+        || min_doc_len != Some(reference.min_doc_len)
     {
-        return Err(Error::invariant(
-            "text v4 posting block disagrees with directory",
-        ));
+        return Err(disagrees());
     }
-    Ok(postings)
+    debug_assert_eq!(builder.keeps_positions(), keep_positions);
+    Ok(builder.finish())
+}
+
+/// [`decode_posting_columns`] as rows (merges and integrity scrubs, which
+/// re-encode or walk positions posting by posting).
+fn decode_posting_block(
+    raw: &[u8],
+    reference: &PostingBlockRef,
+    keep_positions: bool,
+) -> Result<Vec<Posting>> {
+    let block = decode_posting_columns(raw, reference, keep_positions)?;
+    Ok((0..block.len())
+        .map(|index| Posting {
+            doc: block.doc(index),
+            doc_len: block.doc_len(index),
+            positions: block.positions(index).to_vec(),
+        })
+        .collect())
 }
 
 fn validate_dictionary_block(
@@ -5616,17 +5620,20 @@ fn query_live_bytes(
         )
 }
 
-fn current_cursor_posting<'a>(
+/// The positions of `term` in `doc` when its cursor stands on `doc`.
+fn current_cursor_positions<'a>(
     cursors: &'a [PostingCursor],
     term: &str,
     doc: u64,
-) -> Option<&'a Posting> {
+) -> Option<&'a [u32]> {
     let index = cursors
         .binary_search_by(|cursor| cursor.term.as_str().cmp(term))
         .ok()?;
-    cursors[index]
+    let cursor = &cursors[index];
+    cursor
         .current()
         .filter(|posting| posting.doc == doc)
+        .map(|_| cursor.postings.positions(cursor.next_posting))
 }
 
 fn phrases_match_cursors(doc: u64, phrases: &[Vec<String>], cursors: &[PostingCursor]) -> bool {
@@ -5636,18 +5643,18 @@ fn phrases_match_cursors(doc: u64, phrases: &[Vec<String>], cursors: &[PostingCu
             // fail-closed behaviour for a manually constructed query.
             return false;
         };
-        let Some(first_posting) = current_cursor_posting(cursors, first, doc) else {
+        let Some(first_positions) = current_cursor_positions(cursors, first, doc) else {
             return false;
         };
-        first_posting.positions.iter().any(|start| {
+        first_positions.iter().any(|start| {
             rest.iter().enumerate().all(|(offset, term)| {
                 let expected = u32::try_from(offset)
                     .ok()
                     .and_then(|offset| start.checked_add(offset))
                     .and_then(|position| position.checked_add(1));
                 expected.is_some_and(|expected| {
-                    current_cursor_posting(cursors, term, doc)
-                        .is_some_and(|posting| posting.positions.binary_search(&expected).is_ok())
+                    current_cursor_positions(cursors, term, doc)
+                        .is_some_and(|positions| positions.binary_search(&expected).is_ok())
                 })
             })
         })
@@ -6234,12 +6241,12 @@ impl MaxScoreCandidate {
 
 /// A non-essential block MaxScore is completing candidates from: its index,
 /// its postings and the position after the postings already passed.
-type WalkedBlock = (usize, Arc<Vec<Posting>>, usize);
+type WalkedBlock = (usize, Arc<PostingBlock>, usize);
 
 /// Decoded non-essential blocks, keyed by `(term, block)`.
 struct MaxScoreState {
     fetch_hints: Vec<usize>,
-    cache: BTreeMap<(usize, usize), Arc<Vec<Posting>>>,
+    cache: BTreeMap<(usize, usize), Arc<PostingBlock>>,
     cache_bytes: usize,
     peak_bytes: usize,
     blocks_fetched: usize,
@@ -6252,16 +6259,12 @@ impl MaxScoreState {
         let mut kept = BTreeMap::new();
         let mut bytes = 0usize;
         for ((term, block), postings) in before {
-            let keep = match (doc, postings.last()) {
-                (Some(doc), Some(last)) => last.doc >= doc,
+            let keep = match (doc, postings.last_doc()) {
+                (Some(doc), Some(last)) => last >= doc,
                 _ => false,
             };
             if keep {
-                bytes = bytes.saturating_add(
-                    postings
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Posting>()),
-                );
+                bytes = bytes.saturating_add(postings.heap_bytes());
                 kept.insert((term, block), postings);
             }
         }
@@ -6298,7 +6301,7 @@ fn maxscore_block_bytes(cursors: &[PostingCursor]) -> usize {
             (block.wire.len as usize)
                 .saturating_add(block.wire.raw_len as usize)
                 .saturating_add(
-                    (block.posting_count as usize).saturating_mul(std::mem::size_of::<Posting>()),
+                    (block.posting_count as usize).saturating_mul(MODELED_POSTING_BYTES),
                 )
         })
         .max()
@@ -6309,9 +6312,8 @@ fn maxscore_block_bytes(cursors: &[PostingCursor]) -> usize {
 /// compressed, then decoded without positions. Its raw form lives only
 /// while it is decoded, one block at a time.
 fn maxscore_fetched_bytes(block: &PostingBlockRef) -> usize {
-    (block.wire.len as usize).saturating_add(
-        (block.posting_count as usize).saturating_mul(std::mem::size_of::<Posting>()),
-    )
+    (block.wire.len as usize)
+        .saturating_add((block.posting_count as usize).saturating_mul(MODELED_POSTING_BYTES))
 }
 
 fn maxscore_workspace_bytes(cursors: &[PostingCursor], budget: MaxScoreBudget) -> usize {
@@ -6448,8 +6450,7 @@ fn estimate_exact_search_workspace(
                         // coexist while the cursor installs the successor.
                         .saturating_add((block.wire.raw_len as usize).saturating_mul(2))
                         .saturating_add(
-                            (block.posting_count as usize)
-                                .saturating_mul(std::mem::size_of::<Posting>()),
+                            (block.posting_count as usize).saturating_mul(MODELED_POSTING_BYTES),
                         )
                 })
                 .max()
@@ -7592,6 +7593,128 @@ mod tests {
         );
     }
 
+    /// 3.8: the column decoder returns the values the 3.7 row decoder did
+    /// (ordinals, document lengths, term frequencies and, when kept,
+    /// positions) on random blocks, including blocks spanning more than
+    /// `u32::MAX` ordinals and term frequencies past `u16::MAX`, and a
+    /// directory entry that disagrees with the block still fails closed.
+    #[test]
+    fn posting_columns_match_the_rows_on_random_blocks() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound.max(1)
+        };
+        for round in 0..240u64 {
+            let count = 1 + next(300) as usize;
+            let mut doc = next(1 << 40);
+            let mut postings = Vec::with_capacity(count);
+            for index in 0..count {
+                let doc_len = 1 + next(200) as u32;
+                let mut tf = 1 + next(u64::from(doc_len)) as u32;
+                let mut doc_len = doc_len;
+                if round % 11 == 0 && index == count / 2 {
+                    tf = 70_000;
+                    doc_len = 70_001;
+                }
+                let step = doc_len / tf;
+                postings.push(Posting {
+                    doc,
+                    doc_len,
+                    positions: (0..tf).map(|position| position * step).collect(),
+                });
+                let gap = if round % 7 == 0 && index == count / 3 {
+                    u64::from(u32::MAX) + 1 + next(1 << 20)
+                } else {
+                    1 + next(1_000)
+                };
+                doc += gap;
+            }
+            let raw = encode_posting_block(&postings).expect("encode");
+            let reference = PostingBlockRef {
+                first_doc: postings[0].doc,
+                last_doc: postings[count - 1].doc,
+                posting_count: count as u32,
+                max_tf: postings
+                    .iter()
+                    .map(|posting| posting.positions.len() as u32)
+                    .max()
+                    .unwrap(),
+                min_doc_len: postings
+                    .iter()
+                    .map(|posting| posting.doc_len)
+                    .min()
+                    .unwrap(),
+                wire: BlockRef {
+                    offset: 0,
+                    len: 0,
+                    raw_len: 0,
+                    compressed_crc32: 0,
+                    raw_xxh3: 0,
+                },
+            };
+            let rows = decode_posting_block(&raw, &reference, true).expect("rows");
+            assert_eq!(rows.len(), count);
+            for (decoded, expected) in rows.iter().zip(&postings) {
+                assert_eq!(decoded.doc, expected.doc);
+                assert_eq!(decoded.doc_len, expected.doc_len);
+                assert_eq!(decoded.positions, expected.positions);
+            }
+            for keep in [false, true] {
+                let columns = decode_posting_columns(&raw, &reference, keep).expect("columns");
+                assert_eq!(columns.len(), count);
+                assert_eq!(columns.has_positions(), keep);
+                for (index, expected) in postings.iter().enumerate() {
+                    assert_eq!(
+                        columns.get(index),
+                        Some(PostingAt {
+                            doc: expected.doc,
+                            doc_len: expected.doc_len,
+                            tf: expected.positions.len() as u32,
+                        })
+                    );
+                    let positions: &[u32] = if keep { &expected.positions } else { &[] };
+                    assert_eq!(columns.positions(index), positions);
+                }
+                if !keep {
+                    let wide_docs = reference.last_doc - reference.first_doc > u64::from(u32::MAX);
+                    let wide_tfs = reference.max_tf > u32::from(u16::MAX);
+                    let per_posting =
+                        if wide_docs { 8 } else { 4 } + if wide_tfs { 4 } else { 2 } + 4;
+                    assert_eq!(columns.heap_bytes(), per_posting * count, "round {round}");
+                }
+            }
+            let mut wrong = Vec::new();
+            let mut bad = reference.clone();
+            bad.max_tf += 1;
+            wrong.push(bad);
+            let mut bad = reference.clone();
+            bad.min_doc_len += 1;
+            wrong.push(bad);
+            let mut bad = reference.clone();
+            bad.last_doc += 1;
+            wrong.push(bad);
+            let mut bad = reference.clone();
+            bad.first_doc += 1;
+            wrong.push(bad);
+            if reference.first_doc > 0 {
+                let mut bad = reference.clone();
+                bad.first_doc -= 1;
+                wrong.push(bad);
+            }
+            for bad in &wrong {
+                for keep in [false, true] {
+                    assert!(
+                        decode_posting_columns(&raw, bad, keep).is_err(),
+                        "round {round}: {bad:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// MaxScore's merged scoring sums the known and the fetched term
     /// frequencies in term order, exactly as sorting their concatenation
     /// and summing did (bit for bit). The MaxScore-against-exhaustive tests
@@ -7606,7 +7729,6 @@ mod tests {
                 block_upper_bounds: Vec::new(),
                 next_block: 0,
                 postings: empty_postings(),
-                positions_bytes: 0,
                 keep_positions: false,
                 prefetched: VecDeque::new(),
                 prefetched_bytes: 0,
@@ -9029,7 +9151,6 @@ mod tests {
                     block_upper_bounds: vec![1.0; blocks],
                     next_block: 0,
                     postings: empty_postings(),
-                    positions_bytes: 0,
                     keep_positions: false,
                     prefetched: VecDeque::new(),
                     prefetched_bytes: 0,

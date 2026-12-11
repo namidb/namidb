@@ -41,7 +41,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use uuid::Uuid;
 
-use super::{Posting, TermEntry};
+use super::{PostingBlock, TermEntry};
 
 /// Environment switch; `0` / `off` / `false` decodes every block per read.
 pub const TEXT_BLOCK_CACHE_ENV: &str = "NAMIDB_TEXT_BLOCK_CACHE";
@@ -150,7 +150,7 @@ enum Slot {
 
 #[derive(Clone)]
 enum Cached {
-    Postings(Arc<Vec<Posting>>),
+    Postings(Arc<PostingBlock>),
     Dictionary(Arc<Vec<TermEntry>>),
 }
 
@@ -242,16 +242,12 @@ fn shard_of(object: &BlockObject, slot: Slot) -> usize {
     (mixed >> 32) as usize % SHARDS
 }
 
-fn postings_weight(postings: &Vec<Posting>) -> usize {
+/// A decoded block's columns, its header and the entry bookkeeping (3.8:
+/// about 10 bytes per posting; 3.7's rows took 40).
+fn postings_weight(postings: &PostingBlock) -> usize {
     postings
-        .capacity()
-        .saturating_mul(std::mem::size_of::<Posting>())
-        .saturating_add(
-            postings
-                .iter()
-                .map(|posting| posting.positions.capacity() * std::mem::size_of::<u32>())
-                .fold(0usize, usize::saturating_add),
-        )
+        .heap_bytes()
+        .saturating_add(std::mem::size_of::<PostingBlock>())
         .saturating_add(ENTRY_OVERHEAD)
 }
 
@@ -384,7 +380,7 @@ impl ObjectBlocks {
 
     /// The decoded postings (without positions) of the block at `offset`
     /// whose raw bytes hash to `raw_xxh3`.
-    pub(super) fn postings(&self, offset: u64, raw_xxh3: u64) -> Option<Arc<Vec<Posting>>> {
+    pub(super) fn postings(&self, offset: u64, raw_xxh3: u64) -> Option<Arc<PostingBlock>> {
         match self.get(Slot::Postings(offset), raw_xxh3)? {
             Cached::Postings(postings) => Some(postings),
             Cached::Dictionary(_) => None,
@@ -398,8 +394,8 @@ impl ObjectBlocks {
     }
 
     /// Keep a validated posting block decoded without positions.
-    pub(super) fn keep_postings(&self, offset: u64, raw_xxh3: u64, postings: &Arc<Vec<Posting>>) {
-        debug_assert!(postings.iter().all(|posting| posting.positions.is_empty()));
+    pub(super) fn keep_postings(&self, offset: u64, raw_xxh3: u64, postings: &Arc<PostingBlock>) {
+        debug_assert!(!postings.has_positions());
         let weight = postings_weight(postings);
         self.insert(
             Slot::Postings(offset),
@@ -453,12 +449,9 @@ mod tests {
         set_text_block_cache_for_tests(Some(1 << 20));
         let blocks = ObjectBlocks::for_object(BlockObject::new(Uuid::from_u128(0x38), 7, 4_096))
             .expect("cache on");
-        let postings = Arc::new(vec![Posting {
-            doc: 3,
-            doc_len: 9,
-            tf: 2,
-            positions: Vec::new(),
-        }]);
+        let mut builder = super::super::PostingBlockBuilder::new(1, 3, 3, 2, false, 0);
+        builder.push(3, 9, 2).expect("fits");
+        let postings = Arc::new(builder.finish());
         let before = text_block_cache_counts();
         assert!(!blocks.holds_postings(128, 0xABCD));
         blocks.keep_postings(128, 0xABCD, &postings);
