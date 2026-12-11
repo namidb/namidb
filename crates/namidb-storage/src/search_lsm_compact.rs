@@ -39,7 +39,6 @@ use crate::error::{Error, Result};
 use crate::manifest::{
     KindSpecificStats, LoadedManifest, Manifest, SstDescriptor, SstKind, SstLevel,
 };
-use crate::memtable::MemOp;
 use crate::memtable::MemtableSnapshot;
 use crate::paths::NamespacePaths;
 use crate::search_lsm::{
@@ -89,6 +88,36 @@ const MIN_SEARCH_LSM_SEGMENTS: usize = 2;
 /// fetch latency with build CPU, small enough that lookahead residency stays
 /// a constant, not a corpus fraction.
 const SEARCH_BASE_FETCH_LOOKAHEAD: usize = 2;
+/// Nodes bodies a base build fetches at once (3.8 W3; 3.7 fetched them one
+/// at a time). `1` restores the serial fetch.
+pub const SEARCH_BASE_FETCH_CONCURRENCY_ENV: &str = "NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY";
+const DEFAULT_SEARCH_BASE_FETCH_CONCURRENCY: usize = 8;
+/// Bytes of Nodes bodies a base build has in flight at most (one body is
+/// always allowed, whatever its size). The bodies are spooled to disk.
+const SEARCH_BASE_FETCH_INFLIGHT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// [`SEARCH_BASE_FETCH_CONCURRENCY_ENV`], clamped to 1..=64.
+fn base_fetch_concurrency() -> usize {
+    std::env::var(SEARCH_BASE_FETCH_CONCURRENCY_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SEARCH_BASE_FETCH_CONCURRENCY)
+        .clamp(1, 64)
+}
+
+fn base_fetch_inflight_bytes() -> u64 {
+    SEARCH_BASE_FETCH_INFLIGHT_BYTES
+}
+
+/// A spawned fetch that is aborted when its handle is dropped unconsumed
+/// (the builder failed, or the pass was dropped).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 const EMPTY_BASE_CLASSIFIER_VERSION: u16 = 2;
 const EMPTY_DELTA_CLASSIFIER_VERSION: u16 = 3;
 
@@ -3259,6 +3288,7 @@ async fn prepare_search_compactions_with(
         #[cfg(any(feature = "vector-index", feature = "text-index"))]
         let checkpoint = match checkpoint
             .filter(|_| base_selections.len() == 1)
+            .filter(|request| checkpoint_worthwhile(manifest, &base_selections[0], request))
             .and_then(|request| checkpoint_request_for(paths, &base_selections[0], request))
         {
             Some(request) => {
@@ -3325,20 +3355,54 @@ async fn prepare_search_compactions_with(
             )
         });
         let fetch_progress = progress.clone();
+        // 3.8 W3: up to `base_fetch_concurrency()` bodies are fetched at
+        // once (3.7: one after another, a store round trip plus a transfer
+        // per Nodes SST on the build's critical path), still delivered in
+        // activation order. Bodies are spooled to disk, and the bytes in
+        // flight are bounded too, so the scratch stays a constant.
         let producer_result: Result<()> = async {
-            for ordinal in fetch_order {
-                let fetching = Instant::now();
-                let body =
-                    super::get_sst_body(store.as_ref(), paths, &descriptors[ordinal]).await?;
+            let concurrency = base_fetch_concurrency();
+            let byte_cap = base_fetch_inflight_bytes();
+            let mut pending = fetch_order.into_iter().peekable();
+            // Spawned, so the fetches progress while the producer waits for
+            // the builder to take the next body; aborted when dropped early.
+            let mut in_flight = std::collections::VecDeque::new();
+            let mut in_flight_bytes = 0u64;
+            loop {
+                while let Some(&ordinal) = pending.peek() {
+                    let size = descriptors[ordinal].size_bytes;
+                    if !in_flight.is_empty()
+                        && (in_flight.len() >= concurrency
+                            || in_flight_bytes.saturating_add(size) > byte_cap)
+                    {
+                        break;
+                    }
+                    pending.next();
+                    in_flight_bytes = in_flight_bytes.saturating_add(size);
+                    let descriptor = descriptors[ordinal].clone();
+                    let (store, paths) = (store.clone(), paths.clone());
+                    in_flight.push_back(AbortOnDrop(tokio::spawn(async move {
+                        let fetching = Instant::now();
+                        let body = super::get_sst_body(store.as_ref(), &paths, &descriptor).await;
+                        (ordinal, body, fetching.elapsed())
+                    })));
+                }
+                let Some(mut next) = in_flight.pop_front() else {
+                    return Ok(());
+                };
+                let (ordinal, body, elapsed) = (&mut next.0).await.map_err(|error| {
+                    Error::invariant(format!("Search-LSM base fetch task failed: {error}"))
+                })?;
+                in_flight_bytes = in_flight_bytes.saturating_sub(descriptors[ordinal].size_bytes);
+                let body = body?;
                 if let Some(progress) = &fetch_progress {
-                    progress.add_time("fetch", fetching.elapsed());
+                    progress.add_time("fetch", elapsed);
                 }
                 if sender.send((ordinal, body)).await.is_err() {
                     // The builder hung up early; its own error surfaces below.
                     return Ok(());
                 }
             }
-            Ok(())
         }
         .await;
         drop(sender);
@@ -4349,12 +4413,82 @@ fn carries_label(
     record: &crate::flush::NodeWriteRecord,
     bucket_scope: &str,
 ) -> bool {
+    carries_label_ids(label_id, label, &record.labels, bucket_scope)
+}
+
+/// [`carries_label`] on a row's raw `LabelId`s, before its record is decoded.
+fn carries_label_ids(
+    label_id: Option<u32>,
+    label: &str,
+    labels: &[u32],
+    bucket_scope: &str,
+) -> bool {
     match label_id {
         Some(label_id) => {
-            record.labels.contains(&label_id) || (record.labels.is_empty() && bucket_scope == label)
+            labels.contains(&label_id) || (labels.is_empty() && bucket_scope == label)
         }
-        None => record.labels.is_empty() && bucket_scope == label,
+        None => labels.is_empty() && bucket_scope == label,
     }
+}
+
+/// The 3.7 base scan, kept for the parity tests of the 3.8 one: decode and
+/// re-encode every winner, then tokenize each member three times.
+#[cfg(all(test, feature = "text-index"))]
+fn observe_winner_reference(
+    source: &mut SearchNodeCursor,
+    works: &mut [SearchBuildWork],
+) -> Result<()> {
+    let (row, record) = source.cursor.materialize_current(&source.label_def)?;
+    let record = if matches!(row.op, crate::memtable::MemOp::Tombstone) {
+        None
+    } else {
+        record.as_ref()
+    };
+    for work in works.iter_mut() {
+        match work {
+            SearchBuildWork::Text(text) => {
+                text.observe_reference(row.id, row.lsn, record, &source.scope)?
+            }
+            #[allow(unreachable_patterns)]
+            other => other.observe(row.id, row.lsn, record, &source.scope)?,
+        }
+    }
+    Ok(())
+}
+
+/// Observe the winning version of one node id in every base being built
+/// (3.8 W3): a tombstone or a row no build indexes (another label) feeds
+/// only the winner digests, exactly as [`SearchBuildWork::observe`] would,
+/// without decoding its properties. Only member rows are decoded, and
+/// without the payload re-encode a merge output needs.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn observe_winner(
+    source: &SearchNodeCursor,
+    node_id: [u8; 16],
+    lsn: u64,
+    works: &mut [SearchBuildWork],
+) -> Result<()> {
+    if source.cursor.current_is_tombstone()? {
+        for work in works.iter_mut() {
+            work.observe(node_id, lsn, None, &source.scope)?;
+        }
+        return Ok(());
+    }
+    let labels = source.cursor.current_labels()?;
+    if !works
+        .iter()
+        .any(|work| work.is_member(&labels, &source.scope))
+    {
+        for work in works.iter_mut() {
+            work.observe_non_member(node_id, lsn);
+        }
+        return Ok(());
+    }
+    let record = source.cursor.current_record(&source.label_def)?;
+    for work in works.iter_mut() {
+        work.observe(node_id, lsn, record.as_ref(), &source.scope)?;
+    }
+    Ok(())
 }
 
 fn native_filter_payload(
@@ -4396,6 +4530,33 @@ impl SearchBuildWork {
             #[cfg(feature = "text-index")]
             Self::Text(work) => work.observe(node_id, lsn, record, bucket_scope),
         }
+    }
+
+    /// Whether a live row with these raw labels is a member of this base's
+    /// label (the test [`Self::observe`] applies to the decoded record).
+    fn is_member(&self, labels: &[u32], bucket_scope: &str) -> bool {
+        match self {
+            #[cfg(feature = "vector-index")]
+            Self::Vector(work) => {
+                carries_label_ids(work.label_id, &work.descriptor.label, labels, bucket_scope)
+            }
+            #[cfg(feature = "text-index")]
+            Self::Text(work) => {
+                carries_label_ids(work.label_id, &work.descriptor.label, labels, bucket_scope)
+            }
+        }
+    }
+
+    /// [`Self::observe`] of a live row that is not a member: the winner
+    /// digest records a live id without a payload.
+    fn observe_non_member(&mut self, node_id: [u8; 16], lsn: u64) {
+        let digest = match self {
+            #[cfg(feature = "vector-index")]
+            Self::Vector(work) => &mut work.digest,
+            #[cfg(feature = "text-index")]
+            Self::Text(work) => &mut work.digest,
+        };
+        update_winner_digest(digest, node_id, lsn, true, None);
     }
 
     fn finish(self, input_bytes: u64, started: Instant) -> Result<Option<BuiltSearchCompaction>> {
@@ -4916,6 +5077,92 @@ fn checkpoint_request_for(
     }
 }
 
+/// Whether the base build of `selection` is large enough to checkpoint
+/// (3.8 W3): a durable job to resume always is; otherwise its estimated
+/// member payload ([`estimated_member_bytes`]) must reach the request's
+/// `min_member_bytes`. A small build skips the lease, the run and document
+/// uploads and the ranged reads of its runs; a stop restarts it.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn checkpoint_worthwhile(
+    manifest: &Manifest,
+    selection: &SearchCompactionSelection,
+    request: &BuildCheckpointRequest,
+) -> bool {
+    if request.resume.is_some() || request.config.min_member_bytes == 0 {
+        return true;
+    }
+    let estimate = estimated_member_bytes(manifest, selection);
+    let worthwhile = estimate >= request.config.min_member_bytes;
+    if !worthwhile {
+        tracing::info!(
+            index = %selection.captured_state.index_name,
+            estimated_member_bytes = estimate,
+            min_member_bytes = request.config.min_member_bytes,
+            "small search index base build: no durable checkpoints"
+        );
+    }
+    worthwhile
+}
+
+/// An estimate of the bytes of the Nodes rows of the index's label: per
+/// Nodes SST, the label's share of its rows (from the label-index counts)
+/// times the SST's bytes; a whole SST scoped to the label, or one without
+/// counts, counts in full (an over-estimate, which only keeps checkpoints).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn estimated_member_bytes(manifest: &Manifest, selection: &SearchCompactionSelection) -> u64 {
+    let name = &selection.captured_state.index_name;
+    let label = match selection.captured_state.kind {
+        SearchLsmKind::Vector => manifest
+            .vector_indexes
+            .iter()
+            .find(|descriptor| &descriptor.name == name)
+            .map(|descriptor| descriptor.label.as_str()),
+        SearchLsmKind::Text => manifest
+            .text_indexes
+            .iter()
+            .find(|descriptor| &descriptor.name == name)
+            .map(|descriptor| descriptor.label.as_str()),
+    };
+    let Some(label) = label else {
+        return u64::MAX;
+    };
+    let label_id = manifest.label_dict.id(label).map(|id| id.get());
+    manifest
+        .ssts
+        .iter()
+        .filter(|descriptor| descriptor.kind == SstKind::Nodes)
+        .fold(0u64, |total, descriptor| {
+            let share = if !descriptor.scope.is_empty() {
+                if descriptor.scope == label {
+                    descriptor.size_bytes
+                } else {
+                    0
+                }
+            } else {
+                match &descriptor.label_index {
+                    Some(index)
+                        if !index.per_label_counts.is_empty() && descriptor.row_count > 0 =>
+                    {
+                        let rows = label_id
+                            .and_then(|id| {
+                                index
+                                    .per_label_counts
+                                    .iter()
+                                    .find(|(label, _)| *label == id)
+                                    .map(|(_, count)| *count)
+                            })
+                            .unwrap_or(0);
+                        let share = u128::from(descriptor.size_bytes) * u128::from(rows)
+                            / u128::from(descriptor.row_count);
+                        u64::try_from(share).unwrap_or(u64::MAX)
+                    }
+                    _ => descriptor.size_bytes,
+                }
+            };
+            total.saturating_add(share)
+        })
+}
+
 /// C2 (3.6 gate 3): the base selections a pass keeps when its checkpoints
 /// are on and the corpus has at least
 /// [`crate::search_build_split::split_min_rows`] Nodes rows: every base
@@ -5413,23 +5660,89 @@ impl TextBaseWork {
             text: parts.join(" "),
             filters: native_filter_payload(&record.properties, &self.filters),
         };
+        // 3.8 W3: tokenize once. The fingerprint, the BM25 length and the
+        // builder's postings all come from the same token list (3.7 ran the
+        // analyzer three times per document); the artifact is unchanged.
+        let prepared = crate::sst::text::v4::TextV4PreparedPayload::new(
+            &payload,
+            self.descriptor.effective_analyzer(),
+        )?;
+        self.observe_prepared(node_id, lsn, prepared)
+    }
+
+    /// 3.7's [`Self::observe`] (three tokenizations), for parity tests.
+    #[cfg(test)]
+    fn observe_reference(
+        &mut self,
+        node_id: [u8; 16],
+        lsn: u64,
+        record: Option<&crate::flush::NodeWriteRecord>,
+        bucket_scope: &str,
+    ) -> Result<()> {
+        let Some(record) = record else {
+            update_winner_digest(&mut self.digest, node_id, lsn, false, None);
+            return Ok(());
+        };
+        if !carries_label(self.label_id, &self.descriptor.label, record, bucket_scope) {
+            update_winner_digest(&mut self.digest, node_id, lsn, true, None);
+            return Ok(());
+        }
+        let parts = self
+            .descriptor
+            .properties
+            .iter()
+            .filter_map(|property| match record.properties.get(property) {
+                Some(Value::Str(value)) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if parts.is_empty() {
+            update_winner_digest(&mut self.digest, node_id, lsn, true, None);
+            return Ok(());
+        }
+        let payload = crate::sst::text::v4::TextV4Payload {
+            text: parts.join(" "),
+            filters: native_filter_payload(&record.properties, &self.filters),
+        };
         let analyzer = self.descriptor.effective_analyzer();
         let fingerprint = crate::sst::text::v4::text_v4_payload_fingerprint(&payload, analyzer)?;
         update_winner_digest(&mut self.digest, node_id, lsn, true, Some(fingerprint));
-        self.live_rows = self
-            .live_rows
-            .checked_add(1)
-            .ok_or_else(|| Error::invariant("FT4 Search-LSM base row count overflows"))?;
-        self.live_total_len = self
-            .live_total_len
-            .checked_add(crate::text::visit_tokens_with(analyzer, &payload.text, |_| {}) as u64)
-            .ok_or_else(|| Error::invariant("FT4 Search-LSM base token count overflows"))?;
+        self.live_rows += 1;
+        self.live_total_len +=
+            crate::text::visit_tokens_with(analyzer, &payload.text, |_| {}) as u64;
         self.builder.push(crate::sst::text::v4::TextV4Mutation {
             node_id,
             lsn,
             before: None,
             after: Some(payload),
         })
+    }
+
+    /// The member half of [`Self::observe`] for a payload already tokenized
+    /// (by this thread or by the parallel tokenizer of the base scan).
+    fn observe_prepared(
+        &mut self,
+        node_id: [u8; 16],
+        lsn: u64,
+        prepared: crate::sst::text::v4::TextV4PreparedPayload,
+    ) -> Result<()> {
+        update_winner_digest(
+            &mut self.digest,
+            node_id,
+            lsn,
+            true,
+            Some(prepared.fingerprint),
+        );
+        self.live_rows = self
+            .live_rows
+            .checked_add(1)
+            .ok_or_else(|| Error::invariant("FT4 Search-LSM base row count overflows"))?;
+        self.live_total_len = self
+            .live_total_len
+            .checked_add(prepared.token_count() as u64)
+            .ok_or_else(|| Error::invariant("FT4 Search-LSM base token count overflows"))?;
+        self.builder
+            .push_prepared(node_id, lsn, None, Some(prepared))
     }
 
     /// Make everything observed so far durable (see
@@ -5856,6 +6169,8 @@ fn build_search_compactions_blocking(
                         .as_ref()
                         .map(|setup| setup.session.state.sst_id)
                         .unwrap_or_else(Uuid::now_v7);
+                    #[cfg(test)]
+                    let sst_id = text_scan_tests::fixed_sst_id().unwrap_or(sst_id);
                     let mut config = crate::sst::text::v4::TextV4ExternalBuildConfig::from_env(
                         crate::sst::text::v4::TextV4BuildOptions::default(),
                     )?;
@@ -6045,15 +6360,14 @@ fn build_search_compactions_blocking(
                 .ok_or_else(|| Error::invariant("Search-LSM merge popped an inactive source"))?;
             if !consumed && last_id != Some(entry.id) {
                 last_id = Some(entry.id);
-                let (row, record) = source.cursor.materialize_current(&source.label_def)?;
-                let record = if matches!(row.op, MemOp::Tombstone) {
-                    None
+                #[cfg(all(test, feature = "text-index"))]
+                if text_scan_tests::reference_scan() {
+                    observe_winner_reference(source, &mut works)?;
                 } else {
-                    record.as_ref()
-                };
-                for work in &mut works {
-                    work.observe(row.id, row.lsn, record, &source.scope)?;
+                    observe_winner(source, entry.id, entry.lsn, &mut works)?;
                 }
+                #[cfg(not(all(test, feature = "text-index")))]
+                observe_winner(source, entry.id, entry.lsn, &mut works)?;
             }
             source.cursor.advance()?;
             match source.cursor.peek() {
@@ -7500,3 +7814,7 @@ mod tests {
 #[cfg(all(test, feature = "vector-index"))]
 #[path = "search_lsm_compact_vector_merge_tests.rs"]
 mod vector_merge_tests;
+
+#[cfg(all(test, feature = "text-index"))]
+#[path = "search_lsm_compact_text_scan_tests.rs"]
+mod text_scan_tests;

@@ -62,6 +62,22 @@ pub(crate) struct CompactionScheduler {
     /// worker, not inside it, and outside `maintenance_gate`.
     #[cfg(feature = "text-index")]
     text_reanalysis: StdMutex<Option<TextReanalysisSlot>>,
+    /// Search indexes some pass of this namespace is building a base for
+    /// (the worker's search pass or the first-build lane's), with the
+    /// segment prefix that base replaces. A search pass leaves them alone.
+    search_in_flight: StdMutex<SearchKeys>,
+    /// 3.8 W3: whether the first-build lane of this namespace is running,
+    /// and whether a DDL asked for it again while it ran.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    first_build_lane: std::sync::atomic::AtomicBool,
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    first_build_again: std::sync::atomic::AtomicBool,
 }
 
 /// What [`CompactionScheduler::text_reanalysis`] records about the running
@@ -892,6 +908,154 @@ pub(crate) fn request_compaction(
     }))
 }
 
+/// Schedule the base build of a full-text or vector index a DDL just
+/// created (3.8 W3). The DDL already started its Building generation
+/// (when the memtable was empty after its flush), so a search pass can build
+/// the base now instead of at the next flush or maintenance tick.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+pub(crate) fn schedule_new_search_index_build(
+    scheduler: &Arc<CompactionScheduler>,
+    writer: &Arc<Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    metrics: &Arc<Metrics>,
+) {
+    let started = request_compaction(
+        scheduler,
+        CompactionTrigger::Ddl,
+        writer,
+        snapshot,
+        writer_health,
+        namespace,
+        metrics,
+        None,
+    );
+    // An idle worker starts with the search passes: the base is built first.
+    // A busy one (a Nodes merge after a bulk load can take minutes) would
+    // build it only after its pass; the first-build lane builds it now.
+    if started.is_some() || !env_flag_on(FIRST_BUILD_LANE_ENV) {
+        return;
+    }
+    use std::sync::atomic::Ordering;
+    if scheduler.first_build_lane.swap(true, Ordering::AcqRel) {
+        scheduler.first_build_again.store(true, Ordering::Release);
+        return;
+    }
+    let scheduler = Arc::clone(scheduler);
+    let writer = Arc::clone(writer);
+    let snapshot = Arc::clone(snapshot);
+    let writer_health = Arc::clone(writer_health);
+    let metrics = Arc::clone(metrics);
+    let namespace = namespace.to_owned();
+    tokio::spawn(async move {
+        run_first_build_lane(
+            &scheduler,
+            &writer,
+            &snapshot,
+            &writer_health,
+            &namespace,
+            &metrics,
+        )
+        .await;
+    });
+}
+
+/// `NAMIDB_SEARCH_FIRST_BUILD_LANE` (default on): the first base of an index
+/// a DDL created is built beside a busy compaction worker (3.8 W3).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const FIRST_BUILD_LANE_ENV: &str = "NAMIDB_SEARCH_FIRST_BUILD_LANE";
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn env_flag_on(name: &str) -> bool {
+    !matches!(
+        std::env::var(name)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
+
+/// Most first-build passes one run of the lane makes (each builds the bases
+/// planned when it starts; a DDL during one asks for another).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const FIRST_BUILD_LANE_MAX_PASSES: usize = 16;
+
+/// Build the first base of every Building generation, beside the worker
+/// (3.8 W3). Only those bases: opportunistic rebuilds, delta runs and the
+/// Nodes and edge merges stay with the worker, and a base either builds is
+/// registered in [`CompactionScheduler::search_in_flight`], so the two never
+/// build the same one. The install is an ordinary search compaction install:
+/// it rebases over whatever the worker installed meanwhile. A Nodes merge
+/// the worker prepared before the activation is abandoned at its install
+/// (its captured generation changed status) and redone by its next pass.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn run_first_build_lane(
+    scheduler: &Arc<CompactionScheduler>,
+    writer: &Arc<Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    metrics: &Arc<Metrics>,
+) {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    let mut passes = 0usize;
+    loop {
+        scheduler.first_build_again.store(false, Ordering::Release);
+        let mut progress = false;
+        while passes < FIRST_BUILD_LANE_MAX_PASSES {
+            passes += 1;
+            let _maintenance_guard = scheduler.compaction_guard().await;
+            match run_scoped_pass(
+                scheduler,
+                PassScope::FirstBuilds,
+                CompactionTrigger::Ddl,
+                writer,
+                snapshot,
+                writer_health,
+                namespace,
+                metrics,
+                None,
+                &scheduler.search_in_flight,
+            )
+            .await
+            {
+                Ok(CompactionPass::Applied { .. }) => progress = true,
+                Ok(CompactionPass::Noop | CompactionPass::Cancelled) => break,
+                Err(error) => {
+                    // The worker's next search pass plans the same base.
+                    warn!(namespace, %error, "first search base build failed; the compaction worker retries it");
+                    break;
+                }
+            }
+        }
+        // A DDL that found the lane running asked for one more round.
+        if passes < FIRST_BUILD_LANE_MAX_PASSES
+            && scheduler.first_build_again.swap(false, Ordering::AcqRel)
+        {
+            continue;
+        }
+        scheduler.first_build_lane.store(false, Ordering::Release);
+        // One that arrived between the check and the reset runs the lane
+        // again rather than waiting for the worker.
+        if passes < FIRST_BUILD_LANE_MAX_PASSES
+            && scheduler.first_build_again.swap(false, Ordering::AcqRel)
+            && !scheduler.first_build_lane.swap(true, Ordering::AcqRel)
+        {
+            continue;
+        }
+        info!(
+            namespace,
+            passes,
+            progress,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "first search base build lane done"
+        );
+        return;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_worker(
     mut lease: WorkerLease,
@@ -1148,7 +1312,7 @@ async fn run_compaction_pass(
     // an indexed label adds one, and neither a Nodes merge (which reads and
     // rewrites the corpus) nor a base build may hold back the cheap delta
     // consolidations that keep each index below its segment ceiling.
-    let in_flight = StdMutex::new(SearchKeys::new());
+    let in_flight = &scheduler.search_in_flight;
     let mut applied = None;
     match run_scoped_pass(
         scheduler,
@@ -1160,7 +1324,7 @@ async fn run_compaction_pass(
         namespace,
         metrics,
         cancel,
-        &in_flight,
+        in_flight,
     )
     .await
     {
@@ -1191,7 +1355,7 @@ async fn run_compaction_pass(
             namespace,
             metrics,
             cancel,
-            &in_flight,
+            in_flight,
         )
         .await
         {
@@ -1218,7 +1382,7 @@ async fn run_compaction_pass(
             namespace,
             metrics,
             cancel,
-            &in_flight,
+            in_flight,
         )
         .await;
         long_done.store(true, std::sync::atomic::Ordering::Release);
@@ -1245,7 +1409,7 @@ async fn run_compaction_pass(
                 namespace,
                 metrics,
                 cancel,
-                &in_flight,
+                in_flight,
             )
             .await
             {
@@ -1713,6 +1877,13 @@ enum PassScope {
     /// Nodes and edges (`CompactionBasis::prepare_without_search`); the
     /// search passes above already ran.
     WithoutSearch,
+    /// 3.8 W3: [`Self::SearchOnly`] for the first base of Building
+    /// generations only, run by the first-build lane beside the worker.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    FirstBuilds,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1746,35 +1917,45 @@ async fn run_scoped_pass(
     // A search pass leaves alone the segment prefix another in-flight pass is
     // building a base over; a SearchOnly pass registers its own for the delta
     // passes that run while it builds.
-    let basis = match scope {
-        PassScope::WithoutSearch => basis,
-        PassScope::SearchDeltas | PassScope::SearchOnly => {
-            let mut protected = in_flight
-                .lock()
-                .expect("in-flight search set poisoned")
-                .clone();
+    // A base pass protects, plans and registers under one lock of the set,
+    // so two base passes (the worker's and the first-build lane's) never
+    // plan the same base.
+    let (basis, _in_flight_guard) = match scope {
+        PassScope::WithoutSearch => (basis, None),
+        PassScope::SearchDeltas | PassScope::SearchOnly | PassScope::FirstBuilds => {
+            let mut set = in_flight.lock().expect("in-flight search set poisoned");
+            let mut protected = set.clone();
             for (key, prefix) in scheduler.reanalysis_protected(&basis, namespace) {
                 protected.entry(key).or_insert(prefix);
             }
-            basis.protecting_search_prefixes(protected)
+            if scope == PassScope::FirstBuilds {
+                // Only the first base of a Building generation: every
+                // other generation is left to the worker.
+                for state in &basis.base_manifest().search_lsm {
+                    if state.status != namidb_storage::search_lsm::SearchLsmStatus::Building {
+                        protected
+                            .entry((state.kind, state.index_name.clone()))
+                            .or_insert(0);
+                    }
+                }
+            }
+            let basis = basis.protecting_search_prefixes(protected);
+            let guard = (scope != PassScope::SearchDeltas).then(|| {
+                let keys = basis.planned_search_bases();
+                set.extend(keys.iter().cloned());
+                InFlightSearch {
+                    set: in_flight,
+                    keys,
+                }
+            });
+            (basis, guard)
         }
     };
-    let _in_flight_guard = (scope == PassScope::SearchOnly).then(|| {
-        let keys = basis.planned_search_bases();
-        in_flight
-            .lock()
-            .expect("in-flight search set poisoned")
-            .extend(keys.iter().cloned());
-        InFlightSearch {
-            set: in_flight,
-            keys,
-        }
-    });
 
     let l0_before = basis.max_l0_bucket_len();
     let due = match scope {
         PassScope::SearchDeltas => basis.search_delta_compaction_due(),
-        PassScope::SearchOnly => !basis.planned_search_bases().is_empty(),
+        PassScope::SearchOnly | PassScope::FirstBuilds => !basis.planned_search_bases().is_empty(),
         PassScope::WithoutSearch => basis.needs_compaction(),
     };
     if !due {
@@ -1822,7 +2003,7 @@ async fn run_scoped_pass(
         (scope != PassScope::SearchDeltas).then(|| scheduler.enter_long_prepare());
     let prepared = match scope {
         PassScope::SearchDeltas => basis.prepare_search_deltas(&schema).await,
-        PassScope::SearchOnly => basis.prepare_search_bases(&schema).await,
+        PassScope::SearchOnly | PassScope::FirstBuilds => basis.prepare_search_bases(&schema).await,
         PassScope::WithoutSearch => basis.prepare_without_search(&schema).await,
     };
     drop(in_flight_prepare);
@@ -2551,6 +2732,7 @@ mod tests {
             ttl: Duration::from_secs(3600),
             max_resumes: 3,
             remote_runs: true,
+            min_member_bytes: 0,
             every_ids: Some(15),
             stop_after,
         };

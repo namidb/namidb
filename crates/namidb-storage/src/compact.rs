@@ -4744,7 +4744,7 @@ impl NodeBatchView {
         label_def: &LabelDef,
     ) -> Result<(NodeRow, Option<NodeWriteRecord>)> {
         let (id, lsn) = self.key(row)?;
-        if self.tombstones.value(row) {
+        let Some(rec) = self.record(row, label_def)? else {
             return Ok((
                 NodeRow {
                     id,
@@ -4753,6 +4753,36 @@ impl NodeBatchView {
                 },
                 None,
             ));
+        };
+        let payload = rec.encode()?;
+        Ok((
+            NodeRow {
+                id,
+                lsn,
+                op: MemOp::Upsert(payload),
+            },
+            Some(rec),
+        ))
+    }
+
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    /// Whether `row` is a tombstone, without decoding anything else.
+    fn is_tombstone(&self, row: usize) -> bool {
+        self.tombstones.value(row)
+    }
+
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    /// The raw `LabelId`s of `row` (empty for legacy SSTs without a
+    /// `__labels` column), without decoding its properties.
+    fn labels(&self, row: usize) -> Vec<u32> {
+        raw_labels_from_batch(&self.batch, row)
+    }
+
+    /// Decode one row's record (`None` for a tombstone) without the payload
+    /// re-encode [`Self::materialize`] adds for merge outputs.
+    fn record(&self, row: usize, label_def: &LabelDef) -> Result<Option<NodeWriteRecord>> {
+        if self.tombstones.value(row) {
+            return Ok(None);
         }
         // Rebuild properties: declared columns + overflow_json.
         let mut properties: BTreeMap<String, Value> = BTreeMap::new();
@@ -4771,7 +4801,7 @@ impl NodeBatchView {
             row,
             None,
         )?);
-        let rec = NodeWriteRecord {
+        Ok(Some(NodeWriteRecord {
             properties,
             schema_version: self.schema_versions.value(row),
             // Preserve the on-row label set (raw LabelIds) so the merged
@@ -4779,16 +4809,7 @@ impl NodeBatchView {
             // empty set; their output stays scope-typed and reads via
             // fallback.
             labels: raw_labels_from_batch(&self.batch, row),
-        };
-        let payload = rec.encode()?;
-        Ok((
-            NodeRow {
-                id,
-                lsn,
-                op: MemOp::Upsert(payload),
-            },
-            Some(rec),
-        ))
+        }))
     }
 }
 
@@ -5041,6 +5062,39 @@ impl NodeSourceCursor {
             .as_ref()
             .ok_or_else(|| Error::invariant("node merge cursor materialised past its end"))?;
         view.materialize(self.row, label_def)
+    }
+
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    /// The current row's view and index (see [`Self::materialize_current`]).
+    fn current_view(&self) -> Result<(&NodeBatchView, usize)> {
+        let view = self
+            .view
+            .as_ref()
+            .ok_or_else(|| Error::invariant("node merge cursor read past its end"))?;
+        Ok((view, self.row))
+    }
+
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    /// Whether the current row is a tombstone (3.8 W3: a search base build
+    /// decides membership before decoding a row).
+    fn current_is_tombstone(&self) -> Result<bool> {
+        let (view, row) = self.current_view()?;
+        Ok(view.is_tombstone(row))
+    }
+
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    /// The current row's raw `LabelId`s, without decoding its properties.
+    fn current_labels(&self) -> Result<Vec<u32>> {
+        let (view, row) = self.current_view()?;
+        Ok(view.labels(row))
+    }
+
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    /// The current row's decoded record (`None` for a tombstone), without
+    /// the payload re-encode of [`Self::materialize_current`].
+    fn current_record(&self, label_def: &LabelDef) -> Result<Option<NodeWriteRecord>> {
+        let (view, row) = self.current_view()?;
+        view.record(row, label_def)
     }
 
     fn advance(&mut self) -> Result<()> {

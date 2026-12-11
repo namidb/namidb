@@ -6023,7 +6023,7 @@ fn write_compressed_block<W: Write + Seek>(
             "text v4 {what} raw length is invalid"
         )));
     }
-    let compressed = zstd::stream::encode_all(Cursor::new(raw), compression_level)
+    let compressed = compress_block(raw, compression_level)
         .map_err(|error| Error::invariant(format!("text v4 {what} compression failed: {error}")))?;
     if compressed.is_empty() || compressed.len() as u64 > MAX_COMPRESSED_BLOCK_BYTES {
         return Err(Error::invariant(format!(
@@ -6041,6 +6041,88 @@ fn write_compressed_block<W: Write + Seek>(
         compressed_crc32: crc32fast::hash(&compressed),
         raw_xxh3: non_zero_xxh3(raw),
     })
+}
+
+thread_local! {
+    /// 3.8 W3: one zstd compression context per thread and level, reset
+    /// between blocks. A build writes a block per term (hundreds of
+    /// thousands); 3.7 created and freed a context for each.
+    static BLOCK_COMPRESSOR: std::cell::RefCell<Option<(i32, zstd::zstd_safe::CCtx<'static>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `zstd::stream::encode_all(raw, level)` (a streaming frame without a
+/// content size, as 3.7 wrote) on a reused context: the same bytes.
+fn compress_block(raw: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
+    BLOCK_COMPRESSOR.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return zstd::stream::encode_all(Cursor::new(raw), level);
+        };
+        if slot.as_ref().is_none_or(|(cached, _)| *cached != level) {
+            let mut context = zstd::zstd_safe::CCtx::create();
+            context
+                .set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level))
+                .map_err(|code| std::io::Error::other(zstd::zstd_safe::get_error_name(code)))?;
+            *slot = Some((level, context));
+        }
+        let (_, context) = slot.as_mut().expect("context set above");
+        context
+            .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+            .map_err(|code| std::io::Error::other(zstd::zstd_safe::get_error_name(code)))?;
+        let mut encoder = zstd::stream::write::Encoder::with_context(Vec::new(), context);
+        let written =
+            std::io::copy(&mut Cursor::new(raw), &mut encoder).and_then(|_| encoder.finish());
+        if written.is_err() {
+            // Leave no half-used session behind.
+            *slot = None;
+        }
+        written
+    })
+}
+
+#[cfg(test)]
+mod block_compressor_tests {
+    use super::*;
+
+    /// The reused context writes exactly what a fresh `encode_all` wrote,
+    /// for any size (across the 8 KiB copy chunks and the 128 KiB zstd
+    /// blocks), any content, after any earlier block and level.
+    #[test]
+    fn the_reused_context_writes_the_encode_all_bytes() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let sizes = [
+            1usize, 7, 64, 255, 1_000, 4_096, 8_191, 8_192, 8_193, 70_000, 131_071, 131_072,
+            131_073, 400_000, 1_100_000,
+        ];
+        for round in 0..3 {
+            for &size in &sizes {
+                for level in [1, 3, 9] {
+                    // Compressible (small alphabet) and incompressible bytes.
+                    let raw = (0..size)
+                        .map(|index| {
+                            if round == 1 {
+                                next() as u8
+                            } else {
+                                (index as u64 % 13 + next() % 3) as u8
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let expected = zstd::stream::encode_all(Cursor::new(&raw[..]), level).unwrap();
+                    let actual = compress_block(&raw, level).unwrap();
+                    assert!(
+                        actual == expected,
+                        "size {size} level {level} round {round}: bytes differ"
+                    );
+                }
+            }
+        }
+    }
 }
 
 thread_local! {

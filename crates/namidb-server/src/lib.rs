@@ -4906,6 +4906,90 @@ fn vector_index_descriptor_from(
     }
 }
 
+/// `NAMIDB_INDEX_DDL_FLUSH_FIRST` (default on): a `CREATE FULLTEXT INDEX` /
+/// `CREATE VECTOR INDEX` that creates an index flushes the memtable before it
+/// commits (3.8 W3).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const INDEX_DDL_FLUSH_FIRST_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_FIRST";
+/// `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` (default 1 GiB): a memtable larger than
+/// this is not flushed by the DDL (it would hold the writer too long); the
+/// periodic flush takes it as in 3.7.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const INDEX_DDL_FLUSH_MAX_BYTES_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES";
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES: usize = 1024 * 1024 * 1024;
+
+/// What [`prepare_search_index_ddl`] did, for the log line of the DDL.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[derive(Debug, Default, Clone, Copy)]
+struct SearchDdlFlush {
+    flushed_bytes: usize,
+    flush_ms: u64,
+    skipped_bytes: usize,
+}
+
+/// Before a search index DDL that creates `name` commits (3.8 W3): flush the
+/// memtable so that every existing row is in a Nodes SST. The index's
+/// Building generation then starts at once over a complete corpus and the
+/// base build covers every row; in 3.7 the first flush after the DDL built
+/// a full-text or vector delta of every unflushed row (about a minute for
+/// 200,000 passages), which the base then replaced, and the DDL commit
+/// superseded the background flush in flight. Best effort: a failed or
+/// skipped flush leaves the 3.7 behaviour.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn prepare_search_index_ddl(writer: &mut WriterSession, creates: bool) -> SearchDdlFlush {
+    let mut outcome = SearchDdlFlush::default();
+    let bytes = writer.memtable_bytes();
+    if !creates || bytes == 0 || !env_flag_on(INDEX_DDL_FLUSH_FIRST_ENV) {
+        return outcome;
+    }
+    let max = std::env::var(INDEX_DDL_FLUSH_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES);
+    if bytes > max {
+        outcome.skipped_bytes = bytes;
+        return outcome;
+    }
+    let started = std::time::Instant::now();
+    let schema = writer.snapshot().manifest().manifest.schema.clone();
+    match writer.try_flush(schema).await {
+        Ok(_) => {
+            outcome.flushed_bytes = bytes;
+            outcome.flush_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+        }
+    }
+    outcome
+}
+
+/// After a search index DDL committed (3.8 W3): start the Building
+/// generation of every index created over existing nodes now, instead of at
+/// the next flush tick, when the memtable is empty (no flush would start it
+/// otherwise). Best effort, like [`prepare_search_index_ddl`].
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn start_search_generations_after_ddl(writer: &mut WriterSession) {
+    if writer.memtable_bytes() != 0 {
+        return;
+    }
+    if let Err(error) = writer.start_idle_search_generations().await {
+        tracing::warn!(%error, "starting the new search index generation failed; the next flush starts it");
+    }
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+/// `0`, `false`, `off` or `no` turn a default-on flag off.
+fn env_flag_on(name: &str) -> bool {
+    !matches!(
+        std::env::var(name)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
+
 /// Build the descriptor, commit it via the writer (metadata-only), and
 /// republish the snapshot so subsequent reads see the new index. Shared by
 /// the HTTP and Bolt DDL paths.
@@ -4916,12 +5000,37 @@ async fn apply_create_vector_index(
     cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = vector_index_descriptor_from(cvi);
+    let creates = !writer
+        .snapshot()
+        .manifest()
+        .manifest
+        .vector_indexes
+        .iter()
+        .any(|existing| {
+            existing.name == desc.name || existing.matches(&desc.label, &desc.property, desc.metric)
+        });
+    let flush = prepare_search_index_ddl(writer, creates).await;
     let version = writer
         .register_vector_index(desc, cvi.if_not_exists)
         .await?;
+    if creates {
+        start_search_generations_after_ddl(writer).await;
+        log_search_ddl(&cvi.name.name, flush);
+    }
     // Refresh the published snapshot (catalog_for rebuilds on version bump).
     snapshot.store(writer.owned_snapshot());
     Ok(version)
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn log_search_ddl(index: &str, flush: SearchDdlFlush) {
+    tracing::info!(
+        index,
+        flushed_bytes = flush.flushed_bytes,
+        flush_ms = flush.flush_ms,
+        unflushed_bytes_left = flush.skipped_bytes,
+        "search index created; its base build is scheduled now"
+    );
 }
 
 /// HTTP shape for a `CREATE VECTOR INDEX`: classify (write), gate on role,
@@ -4938,6 +5047,8 @@ async fn run_create_vector_index(
     namespace: &str,
     namespace_state: Option<&NamespaceState>,
     authz: &Arc<dyn authz::AuthzHook>,
+    compaction_scheduler: &Arc<CompactionScheduler>,
+    metrics: &Arc<metrics::Metrics>,
     cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
     principal: &Principal,
     started: std::time::Instant,
@@ -5001,6 +5112,18 @@ async fn run_create_vector_index(
         }
     }
     drop(w);
+    if result.is_ok() {
+        // 3.8 W3: the new index's base build is scheduled now, not at the
+        // next maintenance tick or flush.
+        maintenance::schedule_new_search_index_build(
+            compaction_scheduler,
+            writer,
+            snapshot,
+            writer_health,
+            namespace,
+            metrics,
+        );
+    }
     let elapsed = started.elapsed();
     match result {
         Ok(_) => ObservedQuery {
@@ -5061,7 +5184,21 @@ async fn apply_create_fulltext_index(
     cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = text_index_descriptor_from(cfi);
+    let creates = !writer
+        .snapshot()
+        .manifest()
+        .manifest
+        .text_indexes
+        .iter()
+        .any(|existing| {
+            existing.name == desc.name || existing.matches(&desc.label, &desc.properties)
+        });
+    let flush = prepare_search_index_ddl(writer, creates).await;
     let version = writer.register_text_index(desc, cfi.if_not_exists).await?;
+    if creates {
+        start_search_generations_after_ddl(writer).await;
+        log_search_ddl(&cfi.name.name, flush);
+    }
     snapshot.store(writer.owned_snapshot());
     Ok(version)
 }
@@ -5079,6 +5216,8 @@ async fn run_create_fulltext_index(
     namespace: &str,
     namespace_state: Option<&NamespaceState>,
     authz: &Arc<dyn authz::AuthzHook>,
+    compaction_scheduler: &Arc<CompactionScheduler>,
+    metrics: &Arc<metrics::Metrics>,
     cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
     principal: &Principal,
     started: std::time::Instant,
@@ -5140,6 +5279,18 @@ async fn run_create_fulltext_index(
         }
     }
     drop(w);
+    if result.is_ok() {
+        // 3.8 W3: the new index's base build is scheduled now, not at the
+        // next maintenance tick or flush.
+        maintenance::schedule_new_search_index_build(
+            compaction_scheduler,
+            writer,
+            snapshot,
+            writer_health,
+            namespace,
+            metrics,
+        );
+    }
     let elapsed = started.elapsed();
     match result {
         Ok(_) => ObservedQuery {
@@ -6315,6 +6466,8 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             &state.namespace,
             None,
             &state.authz,
+            &state.compaction_scheduler,
+            &state.metrics,
             cvi,
             principal,
             started,
@@ -6332,6 +6485,8 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             &state.namespace,
             None,
             &state.authz,
+            &state.compaction_scheduler,
+            &state.metrics,
             cfi,
             principal,
             started,
@@ -8894,6 +9049,8 @@ async fn run_cypher_multi(
             &ns_state.namespace,
             Some(ns_state),
             &shared.authz,
+            &ns_state.compaction_scheduler,
+            &shared.metrics,
             cvi,
             principal,
             started,
@@ -8911,6 +9068,8 @@ async fn run_cypher_multi(
             &ns_state.namespace,
             Some(ns_state),
             &shared.authz,
+            &ns_state.compaction_scheduler,
+            &shared.metrics,
             cfi,
             principal,
             started,

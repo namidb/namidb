@@ -336,6 +336,9 @@ impl ServerBackend {
             .await;
         }
         drop(writer);
+        if result.is_ok() {
+            self.schedule_new_search_index_build();
+        }
         let elapsed = started.elapsed();
         match result {
             Ok(_) => RunObservation {
@@ -368,6 +371,19 @@ impl ServerBackend {
                 }
             }
         }
+    }
+
+    /// 3.8 W3: schedule the base build of an index this session created.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    fn schedule_new_search_index_build(&self) {
+        crate::maintenance::schedule_new_search_index_build(
+            &self.state.compaction_scheduler,
+            &self.state.writer,
+            &self.state.snapshot,
+            &self.state.writer_health,
+            &self.state.namespace,
+            &self.state.metrics,
+        );
     }
 
     /// Bolt shape for `CREATE FULLTEXT INDEX` (mirrors `run_create_vector_index`).
@@ -419,6 +435,9 @@ impl ServerBackend {
         let result =
             crate::apply_create_fulltext_index(&mut writer, &self.state.snapshot, cfi).await;
         drop(writer);
+        if result.is_ok() {
+            self.schedule_new_search_index_build();
+        }
         let elapsed = started.elapsed();
         match result {
             Ok(_) => RunObservation {
