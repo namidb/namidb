@@ -12616,13 +12616,22 @@ mod tests {
             .iter()
             .map(|c| c.as_str().unwrap())
             .collect();
+        assert_eq!(
+            cols[5..8],
+            ["state", "populationPercent", "migrationPercent"],
+            "{cols:?}"
+        );
+        // 3.8 appends the analyzer columns after them.
         assert!(
-            cols.ends_with(&["state", "populationPercent", "migrationPercent"]),
+            cols.ends_with(&["analyzer", "analyzerState", "options"]),
             "{cols:?}"
         );
         assert_eq!(doc["state"], "ONLINE");
         assert_eq!(doc["populationPercent"], 100.0);
         assert!(doc["migrationPercent"].is_null());
+        assert!(doc["analyzer"].is_null());
+        assert!(doc["analyzerState"].is_null());
+        assert_eq!(doc["options"]["indexProvider"], "range-1.0");
     }
 
     #[cfg(feature = "text-index")]
