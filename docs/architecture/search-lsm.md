@@ -626,6 +626,45 @@ and the same scores bit for bit:
   query's lists fit `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an
   eighth of the search workspace), they are read in the first round.
 
+#### Bulk MaxScore and decoded posting columns (3.8)
+
+MaxScore walks its essential terms **window by window** (Lucene's
+`MaxScoreBulkScorer` shape) instead of merging their cursors document by
+document through a heap. A window starts at the smallest document an essential
+cursor can produce and spans at most 4,096 ordinals, cut at the end of the
+block every participating essential cursor stands in, so each essential term
+meets the window with exactly one block. When the top k is full and the
+window's bound (those blocks' bounds plus, per non-essential term, the largest
+bound of its blocks overlapping the window) cannot reach the threshold, the
+essential cursors skip the window without reading its blocks: block-max
+pruning on the essential lists, which the 3.7 loop did not do. Otherwise the
+due cursors load their blocks in one store round, their postings in the window
+are bucketed by document (a counting sort for dense windows, a comparison sort
+of the few entries of a sparse one), and each document takes exactly the 3.7
+path: ranked at once while no term is non-essential, else bounded and queued
+for the batch that completes it from the non-essential lists; a document whose
+known score plus the window's non-essential bound cannot reach the threshold is
+dropped before the per-term bound. Documents are visited in increasing order
+and scored from the same term frequencies in lexical term order, so hits and
+scores are identical, bit for bit, to the 3.7 loop's; the essential set is
+revised between windows. `NAMIDB_TEXT_BULK_SCORER=0` restores the
+document-at-a-time loop. `namidb_text_postings_scored_total` counts the
+postings the block-max scorers walk and `namidb_text_bulk_windows_total
+{outcome="scored"|"skipped"}` the windows.
+
+A decoded posting block (what cursors hold and the decoded-block cache keeps)
+is a set of columns: document ordinals as `u32` offsets from the block's first
+ordinal (`u64` when a block spans more than `u32::MAX` ordinals), term
+frequencies as `u16` (`u32` when the block's largest does not fit), document
+lengths as `u32`, and positions only for the terms a phrase reads, as one flat
+array. That is 10 bytes per posting instead of 3.7's 40 (a `Vec` header per
+posting for positions scoring never reads), so the `text_blocks` tier holds
+about four times as many blocks in the same budget; the search workspace models
+16 bytes per decoded posting (the widest layout). The column widths are chosen
+from the block's directory entry and a posting that does not fit them cannot
+agree with it, so such a block fails closed exactly as before. Nothing on disk
+changed.
+
 Before any posting is read, a search fails with `SearchQueryTooExpensive`
 when it has more distinct analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS`
 (1024; prefix expansions are counted once expanded), or when the window

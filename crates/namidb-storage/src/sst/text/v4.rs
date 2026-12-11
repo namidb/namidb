@@ -2410,8 +2410,14 @@ impl TextV4Reader {
                 }
             }
         }
+        // 3.8: MaxScore scores its essential terms window by window (see
+        // `run_maxscore_windows`); `NAMIDB_TEXT_BULK_SCORER=0` keeps 3.7's
+        // document-at-a-time merge.
+        let bulk = use_maxscore && bulk_scorer_enabled();
         let workspace_bytes = if use_maxscore {
-            workspace_bytes.saturating_add(maxscore_workspace_bytes(&cursors, maxscore_budget))
+            workspace_bytes
+                .saturating_add(maxscore_workspace_bytes(&cursors, maxscore_budget))
+                .saturating_add(if bulk { bulk_window_bytes(&cursors) } else { 0 })
         } else {
             workspace_bytes
         };
@@ -2449,7 +2455,22 @@ impl TextV4Reader {
         let mut documents_evaluated = 0usize;
         let mut pruning_dirty = true;
 
-        if use_maxscore {
+        if bulk {
+            let maxscore_peak = self
+                .run_maxscore_windows(
+                    &mut cursors,
+                    allowed.as_ref(),
+                    retained_k,
+                    corpus_avg_len,
+                    maxscore_budget,
+                    &mut top_k,
+                    &mut postings_decoded,
+                    &mut posting_blocks_fetched,
+                    &mut posting_blocks_skipped,
+                )
+                .await?;
+            peak_live_bytes = peak_live_bytes.max(maxscore_peak.saturating_add(mask_bytes));
+        } else if use_maxscore {
             let maxscore_peak = self
                 .run_maxscore(
                     &mut cursors,
@@ -2474,6 +2495,7 @@ impl TextV4Reader {
             // they only shrink (cursors drop blocks), so this bounds them
             // without a pass over every cursor per scored document.
             let mut cursor_bytes = cursor_live_bytes(&cursors);
+            let mut postings_scored = 0u64;
             loop {
                 if top_k.len() == retained_k && pruning_dirty {
                     if try_prune_block_window(&mut cursors, &top_k, &mut posting_blocks_skipped)? {
@@ -2543,6 +2565,7 @@ impl TextV4Reader {
                     matched_cursors.windows(2).all(|pair| pair[0] < pair[1]),
                     "equal-doc block-max cursor heads must retain lexical term order"
                 );
+                postings_scored += matched_cursors.len() as u64;
                 let previous_threshold = top_k.peek().map(|ranked| ranked.score.to_bits());
                 if allowed.as_ref().is_some_and(|mask| !mask.contains(doc))
                     || !phrases_match_cursors(doc, &query.phrases, &cursors)
@@ -2602,6 +2625,7 @@ impl TextV4Reader {
                     &top_k,
                 ));
             }
+            note_postings_scored(postings_scored);
         }
         drop(cursors);
         drop(allowed);
@@ -2787,6 +2811,7 @@ impl TextV4Reader {
         // queue reallocates or the batch cache changes; between those the
         // maximum cannot move, so it is evaluated only then.
         let mut modeled_inputs: Option<(usize, usize, usize)> = None;
+        let mut postings_scored = 0u64;
 
         loop {
             if partition_dirty && top_k.len() == retained_k {
@@ -2885,6 +2910,7 @@ impl TextV4Reader {
                 matched.push(merge_heap.pop().expect("peeked MaxScore head").cursor);
             }
             matched.sort_unstable();
+            postings_scored += matched.len() as u64;
             let doc_len = cursors[matched[0]]
                 .current()
                 .ok_or_else(|| Error::invariant("text v4 MaxScore head lost its posting"))?
@@ -3004,6 +3030,415 @@ impl TextV4Reader {
             postings_decoded,
         )
         .await?;
+        note_postings_scored(postings_scored);
+        *posting_blocks_fetched = posting_blocks_fetched
+            .checked_add(state.blocks_fetched)
+            .ok_or_else(|| Error::invariant("text v4 fetched block count overflows"))?;
+        let total_blocks = cursors
+            .iter()
+            .map(|cursor| cursor.blocks.len())
+            .sum::<usize>();
+        *posting_blocks_skipped = posting_blocks_skipped
+            .saturating_add(total_blocks.saturating_sub(*posting_blocks_fetched));
+        Ok(peak_bytes.max(state.peak_bytes))
+    }
+
+    /// [`Self::run_maxscore`] with the essential terms scored window by
+    /// window instead of document by document (3.8, Lucene's
+    /// `MaxScoreBulkScorer` shape).
+    ///
+    /// A window starts at the smallest document an essential cursor can
+    /// produce and ends after at most [`BULK_WINDOW_ORDINALS`] ordinals, cut
+    /// at the end of the block each participating essential cursor stands
+    /// in, so every essential term meets the window with one block. When the
+    /// top k is full and the window's bound (the participating essential
+    /// blocks plus the non-essential blocks that overlap it) cannot reach
+    /// the threshold, the essential cursors skip the window without reading
+    /// it: block-max pruning on the essential lists, which the
+    /// document-at-a-time loop did not do. Otherwise every essential cursor
+    /// due in the window loads its block (one store round for all of them),
+    /// its postings in the window are bucketed by document with a counting
+    /// sort (no heap operation per posting), and each document then takes
+    /// exactly the path it took in [`Self::run_maxscore`]: ranked at once
+    /// when no term is non-essential, else bounded and queued for the batch
+    /// that completes it from the non-essential lists. A document whose
+    /// known score plus the window's non-essential bound cannot reach the
+    /// threshold is dropped without a per-term bound.
+    ///
+    /// Documents are visited in increasing order and scored from the same
+    /// term frequencies in lexical term order, so results and scores are
+    /// identical to the document-at-a-time loop's. The partition between
+    /// essential and non-essential terms is revised between windows only.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_maxscore_windows(
+        &self,
+        cursors: &mut [PostingCursor],
+        allowed: Option<&QueryMask>,
+        retained_k: usize,
+        corpus_avg_len: f64,
+        budget: MaxScoreBudget,
+        top_k: &mut BinaryHeap<RankedOrdinal>,
+        postings_decoded: &mut usize,
+        posting_blocks_fetched: &mut usize,
+        posting_blocks_skipped: &mut usize,
+    ) -> Result<usize> {
+        let terms = cursors.len();
+        if terms > usize::from(u16::MAX) {
+            return Err(Error::invariant(
+                "text v4 bulk scorer term index exceeds u16",
+            ));
+        }
+        let term_bounds = cursors
+            .iter()
+            .map(|cursor| {
+                cursor
+                    .block_upper_bounds
+                    .iter()
+                    .copied()
+                    .fold(0.0f64, f64::max)
+            })
+            .collect::<Vec<_>>();
+        let mut order = (0..terms).collect::<Vec<_>>();
+        order.sort_by(|left, right| {
+            term_bounds[*left]
+                .total_cmp(&term_bounds[*right])
+                .then_with(|| left.cmp(right))
+        });
+        let mut essential = vec![true; terms];
+        let mut non_essential_since = vec![u32::MAX; terms];
+        let mut generation = 0u32;
+        let mut non_essential = 0usize;
+        let mut queue_hints = vec![0usize; terms];
+        // Per non-essential term, the first block that may still overlap a
+        // window (windows only move forward).
+        let mut window_hints = vec![0usize; terms];
+        let mut state = MaxScoreState {
+            fetch_hints: vec![0usize; terms],
+            cache: BTreeMap::new(),
+            cache_bytes: 0,
+            peak_bytes: 0,
+            blocks_fetched: 0,
+        };
+        let mut pending: Vec<MaxScoreCandidate> = Vec::new();
+        let mut fetch_limit = MAXSCORE_FETCH_BLOCKS;
+        let mut scratch_tfs: Vec<(usize, u32)> = Vec::with_capacity(terms);
+        let mut pending_tfs: Vec<(usize, u32)> = Vec::new();
+        let mut window = BulkWindow::new(cursors);
+        let mut due = Vec::with_capacity(terms);
+        let mut documents_evaluated = 0usize;
+        let mut windows_seen = 0usize;
+        let mut windows_skipped = 0u64;
+        let mut postings_scored = 0u64;
+        let mut ignored_skips = 0usize;
+        let mut partition_dirty = true;
+        let mut peak_bytes = 0usize;
+
+        loop {
+            if partition_dirty && top_k.len() == retained_k {
+                partition_dirty = false;
+                let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
+                let mut moved = false;
+                let next_generation = generation
+                    .checked_add(1)
+                    .filter(|next| *next < u32::MAX)
+                    .ok_or_else(|| Error::invariant("text v4 MaxScore generation overflows"))?;
+                while non_essential < terms {
+                    let bound = conservative_upper_bound_sum(
+                        order[..=non_essential]
+                            .iter()
+                            .map(|term| &term_bounds[*term]),
+                    )
+                    .ok_or_else(|| Error::invariant("text v4 MaxScore bound became non-finite"))?;
+                    if maxscore_margin(bound) >= theta {
+                        break;
+                    }
+                    let term = order[non_essential];
+                    essential[term] = false;
+                    non_essential_since[term] = next_generation;
+                    non_essential += 1;
+                    moved = true;
+                    let cursor = &mut cursors[term];
+                    cursor.clear_postings();
+                    cursor.next_posting = 0;
+                    cursor.skip_through = None;
+                    cursor.clear_prefetched();
+                }
+                if non_essential == terms {
+                    break;
+                }
+                if moved {
+                    generation = next_generation;
+                }
+            }
+
+            windows_seen = windows_seen.wrapping_add(1);
+            if windows_seen & 63 == 0 {
+                crate::cancel::check()?;
+            }
+            let Some(base) = essential_frontier(cursors, &essential) else {
+                break;
+            };
+            // The window: at most BULK_WINDOW_ORDINALS ordinals, cut at the
+            // end of the block of every essential cursor that meets it.
+            let mut last = base.saturating_add(BULK_WINDOW_ORDINALS - 1);
+            for (index, cursor) in cursors.iter().enumerate() {
+                if !essential[index] {
+                    continue;
+                }
+                if let (Some(doc), Some(block)) = (cursor.potential_doc(), cursor.current_block()) {
+                    if doc <= last {
+                        last = last.min(block.last_doc);
+                    }
+                }
+            }
+            if last < base {
+                return Err(Error::invariant(
+                    "text v4 bulk scorer window boundaries are inconsistent",
+                ));
+            }
+            // The non-essential terms' bound over the window: the largest
+            // bound of their blocks that overlap it.
+            let mut non_essential_bound = 0.0f64;
+            if non_essential > 0 {
+                for (index, cursor) in cursors.iter().enumerate() {
+                    if essential[index] {
+                        continue;
+                    }
+                    let hint = &mut window_hints[index];
+                    while cursor
+                        .blocks
+                        .get(*hint)
+                        .is_some_and(|block| block.last_doc < base)
+                    {
+                        *hint += 1;
+                    }
+                    let mut largest = None::<f64>;
+                    for (block, upper) in cursor.blocks[*hint..]
+                        .iter()
+                        .zip(&cursor.block_upper_bounds[*hint..])
+                    {
+                        if block.first_doc > last {
+                            break;
+                        }
+                        largest = Some(largest.map_or(*upper, |known| known.max(*upper)));
+                    }
+                    if let Some(largest) = largest {
+                        non_essential_bound = next_up_nonnegative(non_essential_bound + largest)
+                            .ok_or_else(|| {
+                                Error::invariant("text v4 MaxScore bound became non-finite")
+                            })?;
+                    }
+                }
+            }
+            let full = top_k.len() == retained_k;
+            if full {
+                let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
+                let mut window_bound = non_essential_bound;
+                for (index, cursor) in cursors.iter().enumerate() {
+                    if essential[index] && cursor.potential_doc().is_some_and(|doc| doc <= last) {
+                        let upper = cursor.current_block_upper_bound().ok_or_else(|| {
+                            Error::invariant("text v4 bulk scorer cursor lost its block bound")
+                        })?;
+                        window_bound =
+                            next_up_nonnegative(window_bound + upper).ok_or_else(|| {
+                                Error::invariant("text v4 MaxScore bound became non-finite")
+                            })?;
+                    }
+                }
+                if maxscore_margin(window_bound) < theta {
+                    for (index, cursor) in cursors.iter_mut().enumerate() {
+                        if essential[index] && cursor.potential_doc().is_some_and(|doc| doc <= last)
+                        {
+                            cursor.advance_loaded_through(last);
+                            // The skipped total is derived at the end from
+                            // the blocks fetched.
+                            cursor.skip_unloaded_through(last, &mut ignored_skips)?;
+                        }
+                    }
+                    windows_skipped += 1;
+                    continue;
+                }
+            }
+
+            // Load every essential cursor due in the window: one round.
+            due.clear();
+            for (index, cursor) in cursors.iter().enumerate() {
+                if essential[index]
+                    && cursor.current().is_none()
+                    && cursor.potential_doc().is_some_and(|doc| doc <= last)
+                {
+                    due.push(index);
+                }
+            }
+            let mut transient = 0usize;
+            if !due.is_empty() {
+                transient = self
+                    .load_next_cursor_blocks(
+                        cursors,
+                        &due,
+                        Refill::Others(Some(&essential)),
+                        postings_decoded,
+                        posting_blocks_fetched,
+                    )
+                    .await?
+                    .saturating_add(due.capacity().saturating_mul(std::mem::size_of::<usize>()));
+            }
+            // Bucket the window's postings by document, terms in order.
+            window.clear(base, last);
+            for (index, cursor) in cursors.iter_mut().enumerate() {
+                if !essential[index] || cursor.current().is_none() {
+                    continue;
+                }
+                let start = cursor.next_posting;
+                let end = cursor.postings.seek_past(start, last);
+                window.push_postings(index as u16, &cursor.postings, start..end)?;
+                cursor.next_posting = end;
+                if end == cursor.postings.len() {
+                    cursor.clear_postings();
+                    cursor.next_posting = 0;
+                    if cursor.potential_doc().is_some_and(|doc| doc <= last) {
+                        return Err(Error::invariant(
+                            "text v4 bulk scorer window passed a block end",
+                        ));
+                    }
+                }
+            }
+            postings_scored += window.len() as u64;
+            window.sort();
+            peak_bytes = peak_bytes.max(
+                cursor_live_bytes(cursors)
+                    .saturating_add(transient)
+                    .saturating_add(state.cache_bytes)
+                    .saturating_add(maxscore_pending_bytes(&pending, &pending_tfs))
+                    .saturating_add(window.resident_bytes()),
+            );
+
+            let mut slot = 0usize;
+            while let Some((doc, run)) = window.next_document(&mut slot) {
+                documents_evaluated = documents_evaluated.saturating_add(1);
+                if documents_evaluated & (crate::cancel::CHECK_STRIDE - 1) == 0 {
+                    crate::cancel::check()?;
+                    if documents_evaluated & (SCORING_YIELD_STRIDE - 1) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                if allowed.is_some_and(|mask| !mask.contains(doc)) {
+                    continue;
+                }
+                let doc_len = run[0].doc_len;
+                scratch_tfs.clear();
+                for entry in run {
+                    if entry.doc_len != doc_len {
+                        return Err(Error::invariant(
+                            "text v4 postings disagree on a document length",
+                        ));
+                    }
+                    scratch_tfs.push((usize::from(entry.term), entry.tf));
+                }
+                if non_essential == 0 {
+                    let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
+                    push_ranked(
+                        top_k,
+                        retained_k,
+                        doc,
+                        score_tfs(&scratch_tfs, cursors, doc_len, corpus_avg_len),
+                    );
+                    partition_dirty |=
+                        previous != top_k.peek().map(|ranked| ranked.score.to_bits());
+                    continue;
+                }
+                let theta = top_k.peek().map(|ranked| ranked.score).unwrap_or(0.0);
+                let full = top_k.len() == retained_k;
+                let partial = partial_bound_tfs(&scratch_tfs, cursors, doc_len, corpus_avg_len)?;
+                if full {
+                    let quick =
+                        next_up_nonnegative(partial + non_essential_bound).ok_or_else(|| {
+                            Error::invariant("text v4 MaxScore bound became non-finite")
+                        })?;
+                    if maxscore_margin(quick) < theta {
+                        continue;
+                    }
+                }
+                let bound =
+                    maxscore_upper_bound(doc, partial, cursors, &essential, &mut queue_hints)?;
+                if full && maxscore_margin(bound) < theta {
+                    continue;
+                }
+                let tfs_start = pending_tfs.len();
+                pending.push(MaxScoreCandidate {
+                    doc,
+                    doc_len,
+                    generation,
+                    tfs: tfs_start..tfs_start + scratch_tfs.len(),
+                    upper_bound: bound,
+                });
+                let needed = pending_tfs.len().saturating_add(scratch_tfs.len());
+                if pending_tfs.capacity() < needed {
+                    let grown = pending_tfs
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(needed)
+                        .max(MAXSCORE_PENDING_TFS_MIN)
+                        .min(budget.pending_tfs.max(needed));
+                    pending_tfs.reserve_exact(grown - pending_tfs.len());
+                }
+                pending_tfs.extend_from_slice(&scratch_tfs);
+                if pending.len() >= fetch_limit * MAXSCORE_PENDING_PER_FETCH_BLOCK
+                    || pending_tfs.len().saturating_add(terms) > budget.pending_tfs
+                {
+                    peak_bytes = peak_bytes.max(
+                        cursor_live_bytes(cursors)
+                            .saturating_add(state.cache_bytes)
+                            .saturating_add(maxscore_pending_bytes(&pending, &pending_tfs))
+                            .saturating_add(window.resident_bytes()),
+                    );
+                    let previous = top_k.peek().map(|ranked| ranked.score.to_bits());
+                    // The rest of this window's documents come next.
+                    self.score_maxscore_batch(
+                        cursors,
+                        &essential,
+                        &non_essential_since,
+                        &mut pending,
+                        &mut pending_tfs,
+                        &mut state,
+                        doc.checked_add(1),
+                        fetch_limit,
+                        budget.fetch_round_bytes,
+                        retained_k,
+                        corpus_avg_len,
+                        top_k,
+                        postings_decoded,
+                    )
+                    .await?;
+                    fetch_limit = fetch_limit.saturating_mul(2).min(MAXSCORE_FETCH_BLOCKS_MAX);
+                    partition_dirty |=
+                        previous != top_k.peek().map(|ranked| ranked.score.to_bits());
+                }
+            }
+            peak_bytes = peak_bytes.max(
+                cursor_live_bytes(cursors)
+                    .saturating_add(state.cache_bytes)
+                    .saturating_add(maxscore_pending_bytes(&pending, &pending_tfs))
+                    .saturating_add(window.resident_bytes()),
+            );
+        }
+        self.score_maxscore_batch(
+            cursors,
+            &essential,
+            &non_essential_since,
+            &mut pending,
+            &mut pending_tfs,
+            &mut state,
+            None,
+            fetch_limit,
+            budget.fetch_round_bytes,
+            retained_k,
+            corpus_avg_len,
+            top_k,
+            postings_decoded,
+        )
+        .await?;
+        note_bulk_scoring(postings_scored, windows_seen as u64, windows_skipped);
         *posting_blocks_fetched = posting_blocks_fetched
             .checked_add(state.blocks_fetched)
             .ok_or_else(|| Error::invariant("text v4 fetched block count overflows"))?;
@@ -4757,6 +5192,7 @@ mod test_knobs {
         pub(super) window_bytes: Option<u64>,
         pub(super) first_round_off: bool,
         pub(super) walk_limit: Option<u64>,
+        pub(super) bulk_scorer: Option<bool>,
     }
 
     thread_local! {
@@ -4768,6 +5204,7 @@ mod test_knobs {
                 window_bytes: None,
                 first_round_off: false,
                 walk_limit: None,
+                bulk_scorer: None,
             })
         };
     }
@@ -6134,6 +6571,226 @@ fn push_ranked(top_k: &mut BinaryHeap<RankedOrdinal>, retained_k: usize, doc: u6
         if top_k.len() > retained_k {
             top_k.pop();
         }
+    }
+}
+
+/// Ordinals one window of the bulk MaxScore scorer spans at most (3.8; see
+/// [`TextV4Reader::run_maxscore_windows`]).
+const BULK_WINDOW_ORDINALS: u64 = 4096;
+/// `0` / `off` / `false` / `no` keeps 3.7's document-at-a-time MaxScore.
+pub const TEXT_BULK_SCORER_ENV: &str = "NAMIDB_TEXT_BULK_SCORER";
+
+fn bulk_scorer_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = test_knobs::get().bulk_scorer {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var(TEXT_BULK_SCORER_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+static POSTINGS_SCORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BULK_WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BULK_WINDOWS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_postings_scored(postings: u64) {
+    POSTINGS_SCORED.fetch_add(postings, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn note_bulk_scoring(postings: u64, windows: u64, skipped: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    POSTINGS_SCORED.fetch_add(postings, Relaxed);
+    BULK_WINDOWS.fetch_add(windows, Relaxed);
+    BULK_WINDOWS_SKIPPED.fetch_add(skipped, Relaxed);
+}
+
+/// Process-wide scoring counters of the block-max scorers (3.8): postings
+/// the scorers walked (essential and window-scorer cursors; MaxScore's
+/// non-essential lookups are not walks), bulk MaxScore windows, and the
+/// windows skipped by their block bounds without reading them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextScoringCounts {
+    pub postings_scored: u64,
+    pub bulk_windows: u64,
+    pub bulk_windows_skipped: u64,
+}
+
+pub fn text_scoring_counts() -> TextScoringCounts {
+    use std::sync::atomic::Ordering::Relaxed;
+    TextScoringCounts {
+        postings_scored: POSTINGS_SCORED.load(Relaxed),
+        bulk_windows: BULK_WINDOWS.load(Relaxed),
+        bulk_windows_skipped: BULK_WINDOWS_SKIPPED.load(Relaxed),
+    }
+}
+
+/// One essential posting inside a bulk window: its document as an offset
+/// from the window's base, its term index and the values its score needs.
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowEntry {
+    slot: u16,
+    term: u16,
+    tf: u32,
+    doc_len: u32,
+}
+
+/// The postings the essential cursors produce inside one bulk window,
+/// bucketed by document (terms in increasing order within a document).
+struct BulkWindow {
+    base: u64,
+    span: usize,
+    /// In push order: term by term, documents increasing within a term.
+    entries: Vec<WindowEntry>,
+    /// By document, then term.
+    sorted: Vec<WindowEntry>,
+    /// Counting-sort offsets, one per window ordinal plus one.
+    starts: Vec<u32>,
+    /// Entries a window can hold: allocated once, never grown.
+    capacity: usize,
+}
+
+/// Entries one bulk window can hold for `cursors`: each essential cursor
+/// meets a window with one block (the window is cut at its end), so at
+/// most that block's postings, and never more than the window's ordinals.
+fn bulk_window_entries(cursors: &[PostingCursor]) -> usize {
+    cursors
+        .iter()
+        .map(|cursor| {
+            cursor
+                .blocks
+                .iter()
+                .map(|block| block.posting_count as usize)
+                .max()
+                .unwrap_or(0)
+                .min(BULK_WINDOW_ORDINALS as usize)
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Workspace the bulk scorer's window adds to a MaxScore search.
+fn bulk_window_bytes(cursors: &[PostingCursor]) -> usize {
+    bulk_window_entries(cursors)
+        .saturating_mul(2 * std::mem::size_of::<WindowEntry>())
+        .saturating_add((BULK_WINDOW_ORDINALS as usize + 1) * std::mem::size_of::<u32>())
+        .saturating_add(std::mem::size_of::<BulkWindow>())
+}
+
+impl BulkWindow {
+    fn new(cursors: &[PostingCursor]) -> Self {
+        let capacity = bulk_window_entries(cursors);
+        Self {
+            base: 0,
+            span: 0,
+            entries: Vec::with_capacity(capacity),
+            sorted: Vec::with_capacity(capacity),
+            starts: Vec::with_capacity(BULK_WINDOW_ORDINALS as usize + 1),
+            capacity,
+        }
+    }
+
+    fn clear(&mut self, base: u64, last: u64) {
+        self.base = base;
+        self.span = usize::try_from(last - base + 1).unwrap_or(usize::MAX);
+        self.entries.clear();
+        self.sorted.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Append `term`'s postings `range` of `block` (all inside the window).
+    fn push_postings(
+        &mut self,
+        term: u16,
+        block: &PostingBlock,
+        range: Range<usize>,
+    ) -> Result<()> {
+        if self.entries.len().saturating_add(range.len()) > self.capacity {
+            return Err(Error::invariant(
+                "text v4 bulk scorer window holds more postings than modeled",
+            ));
+        }
+        for index in range {
+            let slot = block
+                .doc(index)
+                .checked_sub(self.base)
+                .and_then(|slot| u16::try_from(slot).ok())
+                .filter(|slot| usize::from(*slot) < self.span)
+                .ok_or_else(|| Error::invariant("text v4 bulk scorer posting leaves its window"))?;
+            self.entries.push(WindowEntry {
+                slot,
+                term,
+                tf: block.tf(index),
+                doc_len: block.doc_len(index),
+            });
+        }
+        Ok(())
+    }
+
+    /// Order the entries by document, then term: a counting sort when the
+    /// window is dense, a comparison sort of the few entries otherwise.
+    fn sort(&mut self) {
+        if self.entries.len().saturating_mul(4) < self.span {
+            self.sorted.extend_from_slice(&self.entries);
+            self.sorted
+                .sort_unstable_by_key(|entry| (entry.slot, entry.term));
+            return;
+        }
+        self.starts.clear();
+        self.starts.resize(self.span + 1, 0);
+        for entry in &self.entries {
+            self.starts[usize::from(entry.slot) + 1] += 1;
+        }
+        for slot in 1..self.starts.len() {
+            self.starts[slot] += self.starts[slot - 1];
+        }
+        self.sorted
+            .resize(self.entries.len(), WindowEntry::default());
+        // Stable: entries were pushed term by term, so each document's run
+        // keeps its terms in increasing order.
+        for entry in &self.entries {
+            let at = &mut self.starts[usize::from(entry.slot)];
+            self.sorted[*at as usize] = *entry;
+            *at += 1;
+        }
+    }
+
+    /// The next document of the sorted window at or after `*position`, with
+    /// its entries; advances `*position` past them.
+    fn next_document(&self, position: &mut usize) -> Option<(u64, &[WindowEntry])> {
+        let start = *position;
+        let first = self.sorted.get(start)?;
+        let mut end = start + 1;
+        while self
+            .sorted
+            .get(end)
+            .is_some_and(|entry| entry.slot == first.slot)
+        {
+            end += 1;
+        }
+        *position = end;
+        Some((self.base + u64::from(first.slot), &self.sorted[start..end]))
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_add(self.sorted.capacity())
+            .saturating_mul(std::mem::size_of::<WindowEntry>())
+            .saturating_add(
+                self.starts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(std::mem::size_of::<BulkWindow>())
     }
 }
 
@@ -8896,6 +9553,207 @@ mod tests {
             out
         }
 
+        async fn block_max_filtered(
+            reader: &TextV4Reader,
+            query: &TextQuery,
+            global: &TextV4GlobalStats,
+            k: usize,
+            groups: &[(String, Vec<SearchFilterValue>)],
+            knobs: test_knobs::Knobs,
+        ) -> Result<TextV4SearchResult> {
+            let before = test_knobs::get();
+            test_knobs::set(knobs);
+            let out = reader
+                .search_query_base_block_max_exact(query, global, k, groups)
+                .await;
+            test_knobs::set(before);
+            out
+        }
+
+        /// A query of `common` common words and content words drawn by
+        /// rank (rare and frequent ones).
+        fn mixed_query(terms: usize, common: usize, seed: u64) -> String {
+            let mut words = BTreeSet::new();
+            let mut draw = seed;
+            while words.len() < common.min(terms) {
+                draw = mix(draw);
+                words.insert(format!("c{}", draw % COMMON as u64));
+            }
+            while words.len() < terms {
+                draw = mix(draw);
+                // Square the draw towards the frequent ranks now and then.
+                let rank = if draw.is_multiple_of(3) {
+                    (draw >> 8) % 40
+                } else {
+                    (draw >> 8) % VOCABULARY as u64
+                };
+                words.insert(format!("w{rank}"));
+            }
+            words.into_iter().collect::<Vec<_>>().join(" ")
+        }
+
+        /// 3.8 bulk MaxScore: the window scorer returns the hits and scores
+        /// of 3.7's document-at-a-time MaxScore and of the exhaustive
+        /// scorer bit for bit, for 2 to 121 terms, k from 1 to 100, with and
+        /// without a native filter; it skips windows by their block bounds,
+        /// walks no more essential postings than the 3.7 loop, and stays
+        /// within its reservation (the search fails if it does not).
+        #[tokio::test]
+        async fn bulk_maxscore_matches_the_document_at_a_time_loop() {
+            if !alone_without_block_cache("bulk_maxscore_matches_the_document_at_a_time_loop") {
+                return;
+            }
+            let (_source, reader) = reader(4_000, None).await;
+            let before = text_scoring_counts();
+            let mut walked = (0u64, 0u64);
+            let mut fetched = (0usize, 0usize);
+            for case in 0..42u64 {
+                let terms = [2usize, 3, 5, 8, 12, 30, 121][case as usize % 7];
+                let common = [0usize, 1, 2][case as usize % 3];
+                let text = mixed_query(terms, common, case * 7_919 + 3);
+                let query = parse_query(&text);
+                let global = base_global_stats(&reader, &query).await;
+                let groups = if case % 4 == 1 {
+                    vec![("vigente".into(), vec![SearchFilterValue::Bool(true)])]
+                } else {
+                    Vec::new()
+                };
+                for k in [1usize, 10, 40, 100] {
+                    let exhaustive = reader
+                        .search_query_exact(&query, &global, k, &groups)
+                        .await
+                        .unwrap();
+                    let on = test_knobs::Knobs {
+                        bulk_scorer: Some(true),
+                        ..Default::default()
+                    };
+                    let off = test_knobs::Knobs {
+                        bulk_scorer: Some(false),
+                        ..Default::default()
+                    };
+                    let start = text_scoring_counts().postings_scored;
+                    let bulk = block_max_filtered(&reader, &query, &global, k, &groups, on)
+                        .await
+                        .unwrap();
+                    let middle = text_scoring_counts().postings_scored;
+                    let document = block_max_filtered(&reader, &query, &global, k, &groups, off)
+                        .await
+                        .unwrap();
+                    let end = text_scoring_counts().postings_scored;
+                    assert_search_parity(&exhaustive, &bulk);
+                    assert_search_parity(&document, &bulk);
+                    assert_eq!(bulk.block_max_fallback, None, "{text} k={k}");
+                    walked.0 += middle - start;
+                    walked.1 += end - middle;
+                    fetched.0 += bulk.posting_blocks_fetched;
+                    fetched.1 += document.posting_blocks_fetched;
+                }
+            }
+            let after = text_scoring_counts();
+            println!(
+                "bulk walked {} postings in {} windows ({} skipped), fetched {} blocks; \
+                 3.7 loop walked {}, fetched {}",
+                walked.0,
+                after.bulk_windows - before.bulk_windows,
+                after.bulk_windows_skipped - before.bulk_windows_skipped,
+                fetched.0,
+                walked.1,
+                fetched.1
+            );
+            assert!(
+                after.bulk_windows_skipped > before.bulk_windows_skipped,
+                "block bounds must skip some windows"
+            );
+            assert!(walked.0 < walked.1, "{walked:?}");
+            assert!(fetched.0 <= fetched.1, "{fetched:?}");
+        }
+
+        /// The window's bucketing: a dense window takes the counting sort,
+        /// a sparse one the comparison sort, and both give each document's
+        /// entries in increasing term order.
+        #[test]
+        fn bulk_windows_bucket_documents_with_terms_in_order() {
+            let block = |docs: &[u64]| {
+                let mut builder = PostingBlockBuilder::new(
+                    docs.len(),
+                    docs[0],
+                    *docs.last().unwrap(),
+                    3,
+                    false,
+                    0,
+                );
+                for (index, doc) in docs.iter().enumerate() {
+                    builder.push(*doc, 50, 1 + (index as u32 % 3)).unwrap();
+                }
+                builder.finish()
+            };
+            for (base, last, lists) in [
+                // Dense: 3 lists over 8 ordinals.
+                (
+                    100u64,
+                    107u64,
+                    vec![
+                        vec![100u64, 101, 103, 107],
+                        vec![101, 102, 107],
+                        vec![100, 107],
+                    ],
+                ),
+                // Sparse: 3 postings over 4,096 ordinals.
+                (0, 4_095, vec![vec![4_095], vec![17], vec![17, 4_095]]),
+            ] {
+                let blocks = lists.iter().map(|docs| block(docs)).collect::<Vec<_>>();
+                let mut window = BulkWindow {
+                    base: 0,
+                    span: 0,
+                    entries: Vec::with_capacity(16),
+                    sorted: Vec::with_capacity(16),
+                    starts: Vec::new(),
+                    capacity: 16,
+                };
+                window.clear(base, last);
+                for (term, block) in blocks.iter().enumerate() {
+                    window
+                        .push_postings(term as u16, block, 0..block.len())
+                        .unwrap();
+                }
+                window.sort();
+                let mut expected = BTreeMap::<u64, Vec<(u16, u32)>>::new();
+                for (term, block) in blocks.iter().enumerate() {
+                    for index in 0..block.len() {
+                        expected
+                            .entry(block.doc(index))
+                            .or_default()
+                            .push((term as u16, block.tf(index)));
+                    }
+                }
+                let mut position = 0;
+                let mut seen = BTreeMap::new();
+                while let Some((doc, run)) = window.next_document(&mut position) {
+                    let terms = run
+                        .iter()
+                        .map(|entry| (entry.term, entry.tf))
+                        .collect::<Vec<_>>();
+                    assert!(seen.insert(doc, terms).is_none(), "{doc} twice");
+                }
+                assert_eq!(seen, expected);
+                // A posting outside the window, or past the capacity, fails.
+                window.clear(base, last);
+                let outside = block(&[last + 1]);
+                assert!(window.push_postings(0, &outside, 0..1).is_err());
+            }
+            let mut full = BulkWindow {
+                base: 0,
+                span: 0,
+                entries: Vec::new(),
+                sorted: Vec::new(),
+                starts: Vec::new(),
+                capacity: 1,
+            };
+            full.clear(0, 10);
+            let two = block(&[1, 2]);
+            assert!(full.push_postings(0, &two, 0..2).is_err());
+        }
+
         /// MaxScore past 64 terms gives the exhaustive scorer's hits and
         /// scores bit for bit (65, 121 and 256 terms, 40 common words), on
         /// an authoritative base and on a segment of a larger generation,
@@ -9377,6 +10235,7 @@ mod tests {
                 first_round_off: true,
                 window_bytes: Some(1 << 10),
                 walk_limit: None,
+                bulk_scorer: None,
             };
             // Unbounded it takes many 5 ms rounds.
             source.take();

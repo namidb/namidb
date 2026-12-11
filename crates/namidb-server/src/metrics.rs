@@ -1902,6 +1902,38 @@ fn render_warm(out: &mut String) {
         "namidb_text_head_walk_dictionary_reads_total {}",
         warm.text_head_dictionary_reads
     );
+    let scoring = namidb_storage::sst::text::v4::text_scoring_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_postings_scored_total Postings the full-text block-max scorers walked \
+         (MaxScore essential terms and the window scorer)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_postings_scored_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_text_postings_scored_total {}",
+        scoring.postings_scored
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_text_bulk_windows_total Bulk MaxScore windows, by outcome (scored, or \
+         skipped by their block bounds without reading them)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_text_bulk_windows_total counter");
+    for (outcome, value) in [
+        (
+            "scored",
+            scoring
+                .bulk_windows
+                .saturating_sub(scoring.bulk_windows_skipped),
+        ),
+        ("skipped", scoring.bulk_windows_skipped),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_text_bulk_windows_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
     let _ = writeln!(
         out,
         "# HELP namidb_text_prefix_expand_total Full-text prefix expansions per segment, by mode \
