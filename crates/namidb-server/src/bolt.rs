@@ -633,6 +633,114 @@ impl ServerBackend {
         }
     }
 
+    /// Bolt shape for `ALTER FULLTEXT INDEX` (3.8; mirrors
+    /// `run_drop_fulltext_index`).
+    #[cfg(feature = "text-index")]
+    async fn run_alter_fulltext_index(
+        &self,
+        afi: &namidb_query::parser::ast::AlterFulltextIndexClause,
+        started: std::time::Instant,
+    ) -> RunObservation {
+        if let Some(err) = self.write_forbidden() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(err),
+            };
+        }
+        let op = crate::authz::SchemaOp::AlterFulltextIndex {
+            name: &afi.name.name,
+            analyzer: afi.analyzer.map_or("", |analyzer| analyzer.as_str()),
+        };
+        if let Err(denied) = self
+            .state
+            .authz
+            .check_schema(&self.principal(), &self.state.namespace, op)
+            .await
+        {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Forbidden(denied.to_string())),
+            };
+        }
+        if let Some(reason) = self.state.writer_health.persistence_degraded_reason() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(persistence_degraded_error(&reason)),
+            };
+        }
+        let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let result = crate::apply_alter_fulltext_index(
+            &mut writer,
+            &self.state.snapshot,
+            &self.state.namespace,
+            afi,
+        )
+        .await;
+        if let Err(e) = &result {
+            // Reopen a fenced/poisoned session in place under the held lock
+            // (no-op for user errors like a duplicate index name).
+            crate::recovery::recover_writer_if_needed(
+                &mut writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                e,
+            )
+            .await;
+        }
+        drop(writer);
+        if let Ok((_, namidb_storage::TextAnalyzerChange::Pending)) = &result {
+            // Start the rebuild now rather than at the next maintenance tick.
+            let _ = crate::maintenance::maybe_start_text_reanalysis(
+                &self.state.compaction_scheduler,
+                &self.state.writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                None,
+            );
+        }
+        let elapsed = started.elapsed();
+        match result {
+            Ok(_) => RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed,
+                result: Ok(RunOutcome {
+                    fields: vec![],
+                    rows: vec![],
+                    statement_type: StatementType::Schema,
+                    counters: BTreeMap::new(),
+                    retained: None,
+                }),
+            },
+            Err(e) => {
+                let is_user = matches!(
+                    &e,
+                    namidb_storage::Error::Precondition(_) | namidb_storage::Error::Invariant(_)
+                );
+                let err = if is_user {
+                    BackendError::Semantic(e.to_string())
+                } else {
+                    map_storage_err(e)
+                };
+                RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed,
+                    result: Err(err),
+                }
+            }
+        }
+    }
+
     /// Bolt shape for `DROP CONSTRAINT` (3.6 fddl; mirrors
     /// `run_drop_fulltext_index`).
     async fn run_drop_constraint(
@@ -992,6 +1100,12 @@ impl ServerBackend {
             return self.run_drop_fulltext_index(dfi, started).await;
         }
 
+        // 3.8: `ALTER FULLTEXT INDEX`: schema DDL, intercept pre-plan.
+        #[cfg(feature = "text-index")]
+        if let Some(afi) = parsed.as_alter_fulltext_index() {
+            return self.run_alter_fulltext_index(afi, started).await;
+        }
+
         // `CREATE CONSTRAINT` / `CREATE INDEX`: schema DDL, intercept pre-plan.
         if let Some(c) = parsed.as_create_constraint() {
             let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
@@ -1034,7 +1148,11 @@ impl ServerBackend {
             let manifest = &owned.manifest().manifest;
             let rows = match c.kind {
                 ShowKind::Constraints => namidb_query::show_constraints_rows(&manifest.schema),
-                ShowKind::Indexes => namidb_query::show_indexes_rows(manifest),
+                ShowKind::Indexes => crate::show_indexes_rows_live(
+                    manifest,
+                    &self.state.compaction_scheduler,
+                    &self.state.namespace,
+                ),
             };
             return RunObservation {
                 kind: Some(QueryKind::Read),
@@ -1832,6 +1950,16 @@ impl ServerBackend {
                 elapsed: started.elapsed(),
                 result: Err(BackendError::Unsupported(
                     "DROP INDEX cannot run inside a transaction".into(),
+                )),
+            };
+        }
+        #[cfg(feature = "text-index")]
+        if parsed.as_alter_fulltext_index().is_some() {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Unsupported(
+                    "ALTER FULLTEXT INDEX cannot run inside a transaction".into(),
                 )),
             };
         }

@@ -440,8 +440,9 @@ impl BuildCheckpoint {
     /// Whether the job can still install into `manifest`: the generation it
     /// rebuilds is unchanged (id, published signature, status) and still
     /// starts with the segments the new base replaces, and (for a
-    /// re-analysis) the index still uses the pre-folding analyzer. A dropped,
-    /// re-created, migrated or filter-re-signed index fails this.
+    /// re-analysis) the index still waits for one (a legacy analyzer, or an
+    /// `ALTER`'s pending one). A dropped, re-created, migrated or
+    /// filter-re-signed index fails this.
     pub fn applies_to(&self, manifest: &crate::manifest::Manifest) -> bool {
         if self.kind == BuildKind::VectorBase {
             if !manifest
@@ -459,7 +460,7 @@ impl BuildCheckpoint {
             else {
                 return false;
             };
-            if self.kind == BuildKind::TextReanalysis && !descriptor.is_legacy_analyzer() {
+            if self.kind == BuildKind::TextReanalysis && !descriptor.needs_reanalysis() {
                 return false;
             }
         }

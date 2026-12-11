@@ -110,6 +110,49 @@ crates.io release will establish and document that API explicitly.
   `namidb_id_chain_total{event="walked"|"reused"|"semi_rows"|"optional_rows"|"tail_rows"|"declined"}`
   and `namidb_apply_subplan_runs_total{path="concurrent"|"serial",outcome="run"|"reused"}`.
   See `docs/architecture/correlated-subqueries.md`.
+- **`SHOW INDEXES` reports each full-text index's analyzer (Q4).** Three
+  columns are appended after `migrationPercent` (positional clients keep
+  working): `analyzer` (`exact`, `folded`, `spanish` or `english` for a
+  `FULLTEXT` index, null otherwise), `analyzerState` (`CHOSEN`; `LEGACY` for
+  an index created before 3.5.2 with no analyzer chosen, which serves
+  `exact` until the background migration to `folded`; `PENDING` while an
+  `ALTER` waits for its rebuild; and, on the server that runs the
+  migration, `MIGRATING`, `MIGRATION_FAILED` after five failed attempts, or
+  `MIGRATION_OFF` under `NAMIDB_TEXT_REANALYSIS=0`), and `options` in
+  Neo4j's shape (`{indexProvider, indexConfig}` with
+  `fulltext.analyzer` / `fulltext.stopwords` / `fulltext.stopword_gaps`,
+  `vector.dimensions` / `vector.similarity_function`, or `{}` for a range
+  index). Neo4j lists `options` only under `YIELD *`; here it is a default
+  column. Before, an index created before 3.5.2 could not be told from one
+  created with `analyzer: 'exact'`, and a migration that had stopped was
+  invisible.
+- **`ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: ..., stopwords: ...}`
+  (Q4)** changes a full-text index's analyzer without dropping it. The
+  options take the keys and spellings of `CREATE FULLTEXT INDEX` (including
+  `indexConfig: {`fulltext.analyzer`: ...}`); a key left out keeps its
+  current value. An index that serves natively keeps serving with its old
+  analyzer while a background rebuild (the legacy migration's machinery,
+  one at a time per process, under the index-build memory budget) builds it
+  with the new one, and switches in one commit together with a catch-up of
+  the writes made meanwhile: there is no window of flat-scan answers, unlike
+  `DROP` + `CREATE`. An index that does not serve natively yet switches at
+  once and its build starts over. Asking for the analyzer it already uses
+  changes nothing, or cancels a pending change; `analyzer: 'exact'` on a
+  pre-3.5.2 index records the choice and stops its migration (metadata
+  only). The requested analyzer is stored in the manifest as the new
+  optional `pending_analyzer` field of the full-text descriptor, so a
+  restart resumes the rebuild (from its durable checkpoint when it wrote
+  one). Releases before 3.8 ignore the field and drop it when they rewrite
+  the manifest, which only cancels the pending change; no storage format
+  change. A language analyzer raises the namespace's storage format when
+  the index starts using it (at the switch), never while it is pending.
+  Refused with 400: an unknown index (the `DROP INDEX` error), an unknown
+  option or analyzer, `stopwords` without a language analyzer, and a
+  change of analyzer while `NAMIDB_TEXT_REANALYSIS=0` keeps the rebuild
+  from running. Also over Bolt and in the embedded Python client (which
+  rebuilds before the call returns). New metric
+  `namidb_text_reanalysis_total{outcome="started"|"done"|"failed"|"gave_up"}`
+  covers both the legacy migration and ALTER rebuilds.
 
 ## [3.7.0] - 2026-12-08
 

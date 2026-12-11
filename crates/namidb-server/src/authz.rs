@@ -92,6 +92,9 @@ pub enum SchemaOp<'a> {
     DropVectorIndex { name: &'a str },
     /// `DROP INDEX <name>` / `DROP FULLTEXT INDEX <name>`.
     DropFulltextIndex { name: &'a str },
+    /// `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: …}` (3.8);
+    /// `analyzer` is the analyzer name the index is asked to use.
+    AlterFulltextIndex { name: &'a str, analyzer: &'a str },
     /// `CREATE CONSTRAINT … IS UNIQUE` over `(label, properties)` — one entry
     /// for a single-property constraint, several for a composite one.
     CreateConstraint {

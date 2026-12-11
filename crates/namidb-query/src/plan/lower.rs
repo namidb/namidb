@@ -317,6 +317,20 @@ fn lower_clause_seq(
                     clause.span(),
                 ));
             }
+            Clause::AlterFulltextIndex(_) => {
+                return Err(LowerError::new(
+                    LowerErrorKind::UnsupportedFeature,
+                    if cfg!(feature = "text-index") {
+                        "ALTER FULLTEXT INDEX is a schema command and must be the sole \
+                         statement; it cannot be lowered to a query plan"
+                    } else {
+                        "this server was built without the text-index feature; \
+                         the official Docker image and release binaries include \
+                         it — rebuild with --features text-index"
+                    },
+                    clause.span(),
+                ));
+            }
             Clause::CreateConstraint(_) => {
                 return Err(LowerError::new(
                     LowerErrorKind::UnsupportedFeature,

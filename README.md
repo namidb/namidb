@@ -370,6 +370,16 @@ CREATE FULLTEXT INDEX code_ft ON :Doc(code) OPTIONS {analyzer: 'exact'};
 
 An unknown option or analyzer name is rejected. Indexes created before 3.5.2 keep their lowercase-only analyzer — queries against them are analyzed the same way, so their results do not change — and are rebuilt with accent folding in the background, one at a time per process, beside routine compaction; the old index serves until the rebuilt one is swapped in with a single commit, together with a catch-up of the writes made to its documents during the rebuild. `NAMIDB_TEXT_REANALYSIS=off` disables that rebuild. On a rollback to an earlier release, such an index answers by exact scan until that release's next flush rebuilds it with its own analyzer; results stay correct, and an explicit `analyzer: 'exact'` is forgotten by the older release (the index is folded again after the next upgrade).
 
+`SHOW INDEXES` tells which analyzer each full-text index serves with (`analyzer`) and how it got it (`analyzerState`): `CHOSEN`, `LEGACY` (created before 3.5.2: it serves `exact` and waits for that rebuild), `PENDING` (an `ALTER` waits for its rebuild), or, on the server running the rebuild, `MIGRATING`, `MIGRATION_FAILED` (five failed attempts; the process retries after a restart or an `ALTER`) and `MIGRATION_OFF`. Its `options` column holds the full configuration (`fulltext.analyzer`, `fulltext.stopwords`, …). To change an index's analyzer without dropping it (3.8):
+
+```cypher
+ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyzer: 'folded'};
+ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyzer: 'spanish', stopwords: true};
+ALTER FULLTEXT INDEX legacy_ft SET OPTIONS {analyzer: 'exact'};  -- keep exact, stop the migration
+```
+
+The index keeps answering with its current analyzer while the same background rebuild builds it with the new one, then switches in one commit; an index that is not online yet switches at once. Options left out keep their current value. With `NAMIDB_TEXT_REANALYSIS=off` an `ALTER` that changes the analyzer is refused. A release before 3.8 forgets a change that is still pending.
+
 The first base is built during migration/compaction. Subsequent node flushes
 publish immutable FT4 deltas and their exact update/delete suppress records in
 the same manifest commit; `CALL search.bm25` uses the active base+delta

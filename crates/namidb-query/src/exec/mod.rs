@@ -78,7 +78,8 @@ pub use memory::{
 };
 pub use row::Row;
 pub use show::{
-    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_schema_columns,
+    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_indexes_rows_with,
+    show_schema_columns, text_analyzer_state,
 };
 pub use spatial::CypherPoint;
 pub use temporal::CypherDuration;

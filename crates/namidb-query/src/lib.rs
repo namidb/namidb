@@ -47,11 +47,11 @@ pub use exec::{
     process_resident_bytes, resident_memory_probe, set_filter_membership_carry_for_tests,
     set_filter_membership_seek_cap_for_tests, set_filter_membership_seek_enabled,
     set_filter_membership_seek_population_divisor, set_vector_member_scan_enabled,
-    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_schema_columns,
-    system_memory_bytes, vector_member_scans, with_auto_index_hints, with_query_memory,
-    AutoIndexHints, EvalError, ExecError, FilterMembershipCarries, MemoryProbe, Params,
-    QueryMemoryBudget, QueryMemoryExceeded, QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue,
-    WriteOutcome,
+    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_indexes_rows_with,
+    show_schema_columns, system_memory_bytes, text_analyzer_state, vector_member_scans,
+    with_auto_index_hints, with_query_memory, AutoIndexHints, EvalError, ExecError,
+    FilterMembershipCarries, MemoryProbe, Params, QueryMemoryBudget, QueryMemoryExceeded,
+    QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue, WriteOutcome,
 };
 pub use exec::{merge_lookup_stats, MergeLookupStats};
 // 3.6 l

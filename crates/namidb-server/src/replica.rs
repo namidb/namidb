@@ -448,6 +448,7 @@ pub(crate) fn refuses_before_plan(parsed: &CypherQuery) -> bool {
         || parsed.as_create_fulltext_index().is_some()
         || parsed.as_drop_vector_index().is_some()
         || parsed.as_drop_fulltext_index().is_some()
+        || parsed.as_alter_fulltext_index().is_some()
         || parsed.as_create_constraint().is_some()
         || parsed.as_drop_constraint().is_some()
         || parsed.as_create_index().is_some()

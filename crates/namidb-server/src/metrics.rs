@@ -2138,6 +2138,23 @@ fn render_ftxt(out: &mut String) {
         "namidb_text_language_analyzer_queries_total {}",
         namidb_storage::text::language_analyzer_queries()
     );
+    // 3.8 Q4: background full-text re-analyses (legacy migration and ALTER).
+    #[cfg(feature = "text-index")]
+    {
+        let _ = writeln!(
+            out,
+            "# HELP namidb_text_reanalysis_total Full-text index re-analyses (a legacy index \
+             migrating to the folded analyzer, or an ALTER FULLTEXT INDEX) started, installed, \
+             failed, and failures after which this process stopped trying the index."
+        );
+        let _ = writeln!(out, "# TYPE namidb_text_reanalysis_total counter");
+        for (outcome, count) in crate::maintenance::text_reanalysis_counters() {
+            let _ = writeln!(
+                out,
+                "namidb_text_reanalysis_total{{outcome=\"{outcome}\"}} {count}"
+            );
+        }
+    }
     let (calls, memory_stops) = namidb_query::exec::walker::node_similarity::counters();
     let _ = writeln!(
         out,

@@ -771,6 +771,56 @@ scan, so uncertainty cannot become a false negative or stale result.
 No in-place object rewrite is required. Rollback is selecting an older
 manifest version.
 
+## Changing a full-text index's analyzer (re-analysis, 3.5.2 and 3.8)
+
+A full-text descriptor's `analyzer` is absent for an index created before
+3.5.2 (it was built lowercase-only and serves `exact`). Such a *legacy* index
+is rebuilt with the folded analyzer in the background, and since 3.8 the same
+machinery serves `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: ...,
+stopwords: ...}`. The re-analysis target of a descriptor is its
+`pending_analyzer` (written by an ALTER), else `folded` for a legacy one, else
+none (`TextIndexDescriptor::reanalysis_target`).
+
+1. **ALTER** (`WriterSession::alter_text_index_analyzer`, metadata only):
+   the serving analyzer again cancels a pending change, or records `exact`
+   as chosen on a legacy index (which stops its migration); an index with an
+   Active generation with segments gets `pending_analyzer = target`; an index
+   that does not serve natively yet switches at once (descriptor changed,
+   its generation, build state and `.ft` SSTs dropped in the same commit, as
+   `DROP` + `CREATE` would).
+2. **Prepare**, off-lock (`CompactionBasis::prepare_text_reanalysis`): a copy
+   of the basis manifest in which the descriptor uses the target and the
+   generation carries the matching catalog signature; a complete base is
+   built against it (durable checkpoints, the index-build memory budget, one
+   re-analysis per process). The live index keeps serving its old analyzer.
+3. **Catch up**: deltas flushed meanwhile (old analyzer) are replaced by one
+   delta of the new analyzer, reading only the documents they touch.
+4. **Install**: base + catch-up commit together, provided the descriptor
+   (including `pending_analyzer`), the generation and its basis prefix are
+   unchanged. The commit sets `analyzer = target` and clears
+   `pending_analyzer`. Anything else is refused with `Precondition`; the
+   server counts a refusal whose descriptor no longer asks for that target
+   (a later ALTER) as superseded, not failed.
+
+The catalog signature hashes the *effective* analyzer only, so writing or
+clearing `pending_analyzer`, or recording `exact` on a legacy index, never
+re-signs a generation. The language-analyzer storage format (3) is derived
+from the effective analyzer, so it rises at the install (or the immediate
+switch), never while a change is pending. Releases before 3.8 ignore
+`pending_analyzer` and drop it on their next manifest rewrite; that cancels
+the pending change and nothing else.
+
+The server runs the rebuild beside compaction
+(`maintenance::maybe_start_text_reanalysis`, also started right after an
+ALTER), stops trying an index after five failures until a restart or an
+ALTER, and exports `namidb_text_reanalysis_total{outcome}`. `SHOW INDEXES`
+shows the state in `analyzerState`: `CHOSEN`, `LEGACY`, `PENDING` from the
+manifest, overlaid by the server with `MIGRATING`, `MIGRATION_FAILED` and
+`MIGRATION_OFF` (`NAMIDB_TEXT_REANALYSIS=0`, under which an ALTER that
+changes the analyzer is refused). The embedded Python client runs no
+background maintenance, so its ALTER rebuilds before the call returns
+(`WriterSession::reanalyze_text_index_now`).
+
 ## Minimum safe implementation path
 
 The following order is deliberately useful at every commit and never exposes a

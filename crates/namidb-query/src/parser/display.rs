@@ -61,6 +61,7 @@ impl fmt::Display for Clause {
             Clause::CreateFulltextIndex(c) => fmt::Display::fmt(c, f),
             Clause::DropVectorIndex(c) => fmt::Display::fmt(c, f),
             Clause::DropFulltextIndex(c) => fmt::Display::fmt(c, f),
+            Clause::AlterFulltextIndex(c) => fmt::Display::fmt(c, f),
             Clause::CreateConstraint(c) => fmt::Display::fmt(c, f),
             Clause::DropConstraint(c) => fmt::Display::fmt(c, f),
             Clause::CreateIndex(c) => fmt::Display::fmt(c, f),
@@ -189,6 +190,20 @@ impl fmt::Display for CreateFulltextIndexClause {
             }
         }
         Ok(())
+    }
+}
+
+impl fmt::Display for AlterFulltextIndexClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ALTER FULLTEXT INDEX {} SET OPTIONS {{", self.name)?;
+        let mut parts = Vec::new();
+        if let Some(analyzer) = self.analyzer {
+            parts.push(format!("analyzer: '{}'", analyzer.as_str()));
+        }
+        if let Some(on) = self.stopwords {
+            parts.push(format!("stopwords: {on}"));
+        }
+        write!(f, "{}}}", parts.join(", "))
     }
 }
 

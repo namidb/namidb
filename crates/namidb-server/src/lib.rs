@@ -5408,6 +5408,210 @@ async fn run_drop_fulltext_index(
     }
 }
 
+/// `SHOW INDEXES` rows with this process's re-analysis state overlaid on the
+/// `analyzerState` of full-text indexes (`MIGRATING`, `MIGRATION_FAILED`,
+/// `MIGRATION_OFF`; see `namidb_query::show_indexes_rows_with`).
+pub(crate) fn show_indexes_rows_live(
+    manifest: &namidb_storage::manifest::Manifest,
+    scheduler: &CompactionScheduler,
+    namespace: &str,
+) -> Vec<namidb_query::Row> {
+    #[cfg(feature = "text-index")]
+    {
+        namidb_query::show_indexes_rows_with(manifest, &|name| {
+            manifest
+                .text_indexes
+                .iter()
+                .find(|descriptor| descriptor.name == name)
+                .and_then(|descriptor| {
+                    maintenance::text_reanalysis_state(scheduler, namespace, descriptor)
+                })
+        })
+    }
+    #[cfg(not(feature = "text-index"))]
+    {
+        let _ = (scheduler, namespace);
+        namidb_query::show_indexes_rows(manifest)
+    }
+}
+
+/// Run an `ALTER FULLTEXT INDEX` (3.8) and republish the snapshot. Shared by
+/// the HTTP and Bolt DDL paths. Resolves the options against the analyzer the
+/// index serves with now ([`AlterFulltextIndexClause::resolve`]), refuses a
+/// change while `NAMIDB_TEXT_REANALYSIS=0` keeps the rebuild from running,
+/// and clears this process's failure count for the index so the new rebuild
+/// is tried at once.
+///
+/// [`AlterFulltextIndexClause::resolve`]: namidb_query::parser::ast::AlterFulltextIndexClause::resolve
+#[cfg(feature = "text-index")]
+async fn apply_alter_fulltext_index(
+    writer: &mut WriterSession,
+    snapshot: &SnapshotCell,
+    namespace: &str,
+    afi: &namidb_query::parser::ast::AlterFulltextIndexClause,
+) -> Result<(u64, namidb_storage::TextAnalyzerChange), namidb_storage::Error> {
+    let name = afi.name.name.as_str();
+    let Some(current) = writer
+        .current_manifest()
+        .text_indexes
+        .iter()
+        .find(|descriptor| descriptor.name == name)
+        .map(|descriptor| descriptor.effective_analyzer())
+    else {
+        return Err(namidb_storage::Error::precondition(format!(
+            "no text index named `{name}` exists"
+        )));
+    };
+    let target = afi
+        .resolve(current)
+        .map_err(namidb_storage::Error::precondition)?;
+    if target != current && !maintenance::text_reanalysis_enabled() {
+        return Err(namidb_storage::Error::precondition(format!(
+            "full-text re-analysis is disabled on this server ({}=0), and switching index \
+             `{name}` from '{}' to '{}' needs it; enable it, or DROP and CREATE the index",
+            maintenance::TEXT_REANALYSIS_ENV,
+            current.as_str(),
+            target.as_str()
+        )));
+    }
+    let (version, change) = writer.alter_text_index_analyzer(name, target).await?;
+    if change != namidb_storage::TextAnalyzerChange::Unchanged {
+        snapshot.store(writer.owned_snapshot());
+    }
+    maintenance::reset_text_reanalysis_failures(namespace, name);
+    tracing::info!(
+        namespace,
+        index = name,
+        analyzer = target.as_str(),
+        stopwords = target.stopwords(),
+        change = change.as_str(),
+        version,
+        "ALTER FULLTEXT INDEX"
+    );
+    Ok((version, change))
+}
+
+/// HTTP shape for an `ALTER FULLTEXT INDEX` (3.8): gate on role + authz, run
+/// the DDL, return an empty `CypherResponse` on success, and start the
+/// background re-analysis it asked for. Mirrors `run_drop_fulltext_index`.
+#[cfg(feature = "text-index")]
+// The DDL params are all distinct (session, publish cell, health, authz,
+// clause, principal, clock); bundling them would not aid readability.
+#[allow(clippy::too_many_arguments)]
+async fn run_alter_fulltext_index(
+    writer: &Arc<tokio::sync::Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    namespace_state: Option<&NamespaceState>,
+    authz: &Arc<dyn authz::AuthzHook>,
+    compaction_scheduler: &Arc<CompactionScheduler>,
+    afi: &namidb_query::parser::ast::AlterFulltextIndexClause,
+    principal: &Principal,
+    started: std::time::Instant,
+) -> ObservedQuery {
+    if !principal.allows_write() {
+        return ObservedQuery {
+            kind: Some(QueryKind::Write),
+            ok: false,
+            elapsed: started.elapsed(),
+            response: (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "this token is read-only; schema commands are forbidden".into(),
+                }),
+            )
+                .into_response(),
+        };
+    }
+    let op = authz::SchemaOp::AlterFulltextIndex {
+        name: &afi.name.name,
+        analyzer: afi.analyzer.map_or("", |analyzer| analyzer.as_str()),
+    };
+    if let Err(denied) = authz.check_schema(principal, namespace, op).await {
+        return ObservedQuery {
+            kind: None,
+            ok: false,
+            elapsed: started.elapsed(),
+            response: (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: denied.to_string(),
+                }),
+            )
+                .into_response(),
+        };
+    }
+    if let Some(rejection) = write_intake_rejection(writer_health) {
+        return ObservedQuery {
+            kind: None,
+            ok: false,
+            elapsed: started.elapsed(),
+            response: rejection,
+        };
+    }
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(NamespaceState::is_retired) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_alter_fulltext_index(&mut w, snapshot, namespace, afi).await;
+    if let Err(e) = &result {
+        // A fenced/poisoned session would fail every later write; reopen it
+        // in place under the lock we already hold (no-op for user errors
+        // like a duplicate index name).
+        if !namespace_state.is_some_and(NamespaceState::is_retired) {
+            recovery::recover_writer_if_needed(&mut w, snapshot, writer_health, namespace, e).await;
+        }
+    }
+    drop(w);
+    if let Ok((_, namidb_storage::TextAnalyzerChange::Pending)) = &result {
+        // Start the rebuild now rather than at the next maintenance tick.
+        let _ = maintenance::maybe_start_text_reanalysis(
+            compaction_scheduler,
+            writer,
+            snapshot,
+            writer_health,
+            namespace,
+            None,
+        );
+    }
+    let elapsed = started.elapsed();
+    match result {
+        Ok(_) => ObservedQuery {
+            kind: Some(QueryKind::Write),
+            ok: true,
+            elapsed,
+            response: Json(CypherResponse {
+                columns: vec![],
+                rows: vec![],
+                write_outcome: None,
+            })
+            .into_response(),
+        },
+        Err(e) => {
+            let status = match &e {
+                namidb_storage::Error::Precondition(_) | namidb_storage::Error::Invariant(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            ObservedQuery {
+                kind: Some(QueryKind::Write),
+                ok: false,
+                elapsed,
+                response: (
+                    status,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+    }
+}
+
 /// Apply a `CREATE CONSTRAINT … IS UNIQUE` (single- or multi-property) and
 /// republish the snapshot. A metadata-only schema commit in the writer.
 async fn apply_create_constraint(
@@ -6346,6 +6550,24 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         .await;
     }
 
+    // 3.8: `ALTER FULLTEXT INDEX` is schema DDL: intercept pre-plan.
+    #[cfg(feature = "text-index")]
+    if let Some(afi) = parsed.as_alter_fulltext_index() {
+        return run_alter_fulltext_index(
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            None,
+            &state.authz,
+            &state.compaction_scheduler,
+            afi,
+            principal,
+            started,
+        )
+        .await;
+    }
+
     // `CREATE CONSTRAINT` / `CREATE INDEX` are schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_create_constraint() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
@@ -6417,7 +6639,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 namidb_query::show_constraints_rows(&manifest.schema)
             }
             namidb_query::parser::ast::ShowKind::Indexes => {
-                namidb_query::show_indexes_rows(manifest)
+                show_indexes_rows_live(manifest, &state.compaction_scheduler, &state.namespace)
             }
         };
         let json_rows = row_values(&rows);
@@ -8916,6 +9138,24 @@ async fn run_cypher_multi(
         .await;
     }
 
+    // 3.8: `ALTER FULLTEXT INDEX` is schema DDL: intercept pre-plan.
+    #[cfg(feature = "text-index")]
+    if let Some(afi) = parsed.as_alter_fulltext_index() {
+        return run_alter_fulltext_index(
+            &ns_state.writer,
+            &ns_state.snapshot,
+            &ns_state.writer_health,
+            &ns_state.namespace,
+            Some(ns_state),
+            &shared.authz,
+            &ns_state.compaction_scheduler,
+            afi,
+            principal,
+            started,
+        )
+        .await;
+    }
+
     // `CREATE CONSTRAINT` / `CREATE INDEX` are schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_create_constraint() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
@@ -8986,9 +9226,11 @@ async fn run_cypher_multi(
             namidb_query::parser::ast::ShowKind::Constraints => {
                 namidb_query::show_constraints_rows(&manifest.schema)
             }
-            namidb_query::parser::ast::ShowKind::Indexes => {
-                namidb_query::show_indexes_rows(manifest)
-            }
+            namidb_query::parser::ast::ShowKind::Indexes => show_indexes_rows_live(
+                manifest,
+                &ns_state.compaction_scheduler,
+                &ns_state.namespace,
+            ),
         };
         let json_rows = row_values(&rows);
         return ObservedQuery {

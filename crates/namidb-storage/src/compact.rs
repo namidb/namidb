@@ -646,10 +646,13 @@ impl CompactionBasis {
 /// Indexes created before accent folding keep the lowercase-only analyzer
 /// (their descriptor has no `analyzer` field) and stay fully usable: queries
 /// against them are parsed with that analyzer. The migration rebuilds such an
-/// index off-manifest and swaps it in with one manifest commit:
+/// index off-manifest and swaps it in with one manifest commit. Since 3.8 the
+/// same machinery serves `ALTER FULLTEXT INDEX … SET OPTIONS {analyzer: …}`:
+/// the descriptor records the requested analyzer as `pending_analyzer`, and
+/// the rebuild targets it instead of the folding analyzer:
 ///
 /// 1. [`CompactionBasis::prepare_text_reanalysis`] takes a basis manifest,
-///    derives a copy in which the descriptor names the folding analyzer and
+///    derives a copy in which the descriptor names the target analyzer and
 ///    the generation carries the matching catalog signature, and builds a
 ///    complete base from the node corpus against that copy (bounded by the
 ///    index-build memory budget, one re-analysis per process at a time). The
@@ -706,6 +709,11 @@ impl PreparedTextReanalysis {
     /// The index this rebuild replaces.
     pub fn index_name(&self) -> &str {
         &self.index_name
+    }
+
+    /// The analyzer the rebuilt index uses.
+    pub fn target(&self) -> crate::text::TextAnalyzer {
+        self.target
     }
 
     /// Manifest version the rebuild was planned against.
@@ -836,6 +844,9 @@ fn reanalyzed_manifest(
         .iter_mut()
         .find(|descriptor| descriptor.name == index_name)?;
     descriptor.analyzer = Some(target);
+    // The install commit is the switch an `ALTER` asked for: nothing is
+    // pending after it.
+    descriptor.pending_analyzer = None;
     let signature = crate::search_lsm::catalog_signature(
         &next,
         crate::search_lsm::SearchLsmKind::Text,
@@ -850,10 +861,12 @@ fn reanalyzed_manifest(
 
 #[cfg(feature = "text-index")]
 impl CompactionBasis {
-    /// Full-text indexes still on the pre-folding analyzer that
-    /// [`Self::prepare_text_reanalysis`] can rebuild from this basis: legacy
-    /// descriptor, valid Active generation with segments. Metadata only.
-    pub fn legacy_text_indexes(&self) -> Vec<String> {
+    /// Full-text indexes waiting for a re-analysis that
+    /// [`Self::prepare_text_reanalysis`] can rebuild from this basis: a
+    /// legacy (pre-folding) descriptor or one with a pending `ALTER`
+    /// ([`crate::manifest::TextIndexDescriptor::reanalysis_target`]), with a
+    /// valid Active generation with segments. Metadata only.
+    pub fn reanalysis_text_indexes(&self) -> Vec<String> {
         let manifest = &self.base.manifest;
         if crate::search_lsm::validate_search_lsm(manifest).is_err() {
             return Vec::new();
@@ -861,7 +874,7 @@ impl CompactionBasis {
         manifest
             .text_indexes
             .iter()
-            .filter(|descriptor| descriptor.is_legacy_analyzer())
+            .filter(|descriptor| descriptor.needs_reanalysis())
             .filter(|descriptor| {
                 matches!(
                     search_lsm_compact::select_text_reanalysis(manifest, &descriptor.name),
@@ -872,8 +885,17 @@ impl CompactionBasis {
             .collect()
     }
 
-    /// Build a folded base for the legacy text index `index_name` off-lock.
-    /// `Ok(None)` when the index is no longer a candidate.
+    /// The 3.7 name of [`Self::reanalysis_text_indexes`], which since 3.8
+    /// also lists indexes with a pending `ALTER FULLTEXT INDEX`.
+    pub fn legacy_text_indexes(&self) -> Vec<String> {
+        self.reanalysis_text_indexes()
+    }
+
+    /// Build a base with the re-analysis target
+    /// ([`crate::manifest::TextIndexDescriptor::reanalysis_target`]: the
+    /// pending `ALTER` analyzer, or the folded one for a legacy index) for
+    /// the text index `index_name` off-lock. `Ok(None)` when the index is no
+    /// longer a candidate.
     ///
     /// The base build checkpoints durably ([`crate::search_build`]): when an
     /// earlier process left a job for this index that still applies, the
@@ -965,13 +987,16 @@ impl CompactionBasis {
         index_name: &str,
         checkpoint: Option<search_lsm_compact::BuildCheckpointRequest>,
     ) -> Result<Option<PreparedTextReanalysis>> {
-        let target = crate::text::TextAnalyzer::Folded;
         let manifest = &base.manifest;
-        let Some(basis_descriptor) = manifest
+        let Some((basis_descriptor, target)) = manifest
             .text_indexes
             .iter()
-            .find(|descriptor| descriptor.name == index_name && descriptor.is_legacy_analyzer())
-            .cloned()
+            .find(|descriptor| descriptor.name == index_name)
+            .and_then(|descriptor| {
+                descriptor
+                    .reanalysis_target()
+                    .map(|target| (descriptor.clone(), target))
+            })
         else {
             return Ok(None);
         };

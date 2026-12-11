@@ -47,7 +47,7 @@ constant (2 in 3.7), not the namespace's format; it and
 |--------|----------|-----------------|
 | 1 | 2.x | every ad-hoc property, embeddings included, in the `__overflow_json` text column; JSON exact records in `.nloc2` |
 | 2 | 3.x | numeric arrays and byte strings in a binary `__binary_props` column; binary exact records |
-| 3 | 3.6 | feature format, only once used: a full-text index with a language analyzer, parallel relationship rows or relationship-property index sidecars |
+| 3 | 3.6 | feature format, only once used: a full-text index with a language analyzer (since 3.8 also through `ALTER FULLTEXT INDEX`, from the commit that switches the index, not while the change is pending), parallel relationship rows or relationship-property index sidecars |
 | 4 | 3.7 | feature format, only while present: a node SST whose property pages (`.npp`) carry typed key columns (property-page format 2, below) |
 
 Manifests committed by 3.3.1 and older carry no stamp. For those the engine
