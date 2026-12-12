@@ -1748,9 +1748,11 @@ pub(super) async fn vector_search_where(
 ) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
     // 3.8: the segments searched at once share one statement's read-ahead
     // share (see `StatementSearchShare`).
-    crate::search_workspace::with_statement_search_share(vector_search_where_in_share(
+    // Boxed: the search's state machine is large, and a hybrid leg polls it
+    // on a thread with a bounded stack.
+    crate::search_workspace::with_statement_search_share(Box::pin(vector_search_where_in_share(
         snapshot, index_name, query, k, ef, groups, members, exhaustive,
-    ))
+    )))
     .await
 }
 
@@ -2851,9 +2853,11 @@ async fn text_search_with(
 ) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
     // 3.8: the segments searched at once share one statement's read-ahead
     // share (see `StatementSearchShare`).
-    crate::search_workspace::with_statement_search_share(text_search_in_share(
+    // Boxed: the search's state machine is large, and a hybrid leg polls it
+    // on a thread with a bounded stack.
+    crate::search_workspace::with_statement_search_share(Box::pin(text_search_in_share(
         snapshot, index_name, query, k, groups, fresh, members,
-    ))
+    )))
     .await
 }
 

@@ -3812,6 +3812,54 @@ mod tests {
             .contains("namidb_search_workspace_reservations_total{outcome=\"rejected\"} "));
     }
 
+    // 3.8 S5
+    #[test]
+    fn search_workspace_readahead_and_hybrid_parts_are_exported() {
+        let mut out = String::new();
+        render_search_workspace_readahead(&mut out, None);
+        for series in [
+            "namidb_search_workspace_readahead_trimmed_total 0",
+            "namidb_search_workspace_readahead_bytes_total{kind=\"wanted\"} 0",
+            "namidb_search_workspace_readahead_bytes_total{kind=\"granted\"} 0",
+            "namidb_search_workspace_wait_seconds_bucket{le=\"0.0005\"} 0",
+            "namidb_search_workspace_wait_seconds_bucket{le=\"+Inf\"} 0",
+            "namidb_search_workspace_wait_seconds_count 0",
+        ] {
+            assert!(out.contains(series), "missing {series}:\n{out}");
+        }
+        let mut snapshot = namidb_storage::search_workspace::SecondsHistogramSnapshot::default();
+        snapshot.counts[2] = 2;
+        snapshot.counts[namidb_storage::search_workspace::SECONDS_BUCKET_BOUNDS_S.len()] = 1;
+        snapshot.count = 3;
+        snapshot.sum_micros = 2_500_000;
+        let mut out = String::new();
+        render_seconds_snapshot(&mut out, "h", "part=\"total\"", &snapshot);
+        assert!(
+            out.contains("h_bucket{part=\"total\",le=\"0.001\"} 0\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("h_bucket{part=\"total\",le=\"0.005\"} 2\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("h_bucket{part=\"total\",le=\"300.0\"} 2\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("h_bucket{part=\"total\",le=\"+Inf\"} 3\n"),
+            "{out}"
+        );
+        assert!(out.contains("h_sum{part=\"total\"} 2.5\n"), "{out}");
+        assert!(out.contains("h_count{part=\"total\"} 3\n"), "{out}");
+        let mut out = String::new();
+        render_search_tiers_c_v2(&mut out);
+        for part in ["dense", "sparse", "hydrate", "total"] {
+            let series = format!("namidb_search_hybrid_seconds_count{{part=\"{part}\"}} ");
+            assert!(out.contains(&series), "missing {series}");
+        }
+    }
+
     // 3.6 v1
     #[test]
     fn vector_core_counters_are_exported() {
