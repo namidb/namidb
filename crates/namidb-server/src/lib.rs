@@ -1606,6 +1606,9 @@ pub async fn run_with_memory_limits(
     // Process CPU sampling for load-aware reads (`NAMIDB_LOAD_AWARE=0` starts
     // nothing). Detached like the watchdog; shutdown stops it.
     drop(namidb_storage::load::spawn_cpu_sampler(shutdown_rx.clone()));
+    // 3.8: the elastic cache budget (lending between cache tiers, idle
+    // ageing, superseded node-view generations). One thread per process.
+    namidb_storage::cache_governor::start();
 
     // Multi-tenant mode: create a registry and build the multi-tenant router.
     // The registry lazily creates WriterSessions per namespace on first access.

@@ -289,6 +289,58 @@ at pressure, rejects new work at the hard limit, and never treats `flush` as
 memory-free: flush and compaction have their own serialization and workspace
 gates.
 
+### Elastic cache budget (3.8)
+
+The plan in `cache_budget` gives each tier a fixed share of
+`NAMIDB_CACHE_MAX_BYTES`. A workload rarely needs every tier at once: in the
+paid 3-node test a search-only node left 17 GiB of a 64 GiB plan idle in the
+node-view and CSR shares while its range pages evicted. Since 3.8 a governor
+thread (`cache_governor`) lets four tiers lend and borrow inside the same sum:
+the RAM tier of the range cache (resized through the same lock and capacity
+word as the NVMe index reservation), decoded full-text blocks, node views
+(on a replica, its followers' private caches) and CSR adjacency.
+
+Every second (`NAMIDB_CACHE_REBALANCE_MS`) a tier is hungry when it holds at
+least 90 % of its capacity and missed at least `max(16, lookups / 100)`
+lookups since the last tick. The hungry tier with the highest miss cost
+(misses times a fixed weight: 8 for a range page, 4 for a CSR, 1 for a decode)
+gets up to 2 % of the cache maximum, from, in order: bytes no tier holds
+(given up by idle decay); when it is below its planned share, the bytes of
+tiers above theirs, evicting if need be; the free room of the other tiers
+(capacity not in use, less a sixteenth), never below a tier's floor of a
+quarter of its share. The sum of the targets never exceeds the sum of the
+shares. A lender that fills what it kept and starts missing takes its share
+back through the second rule; nothing else moves, so the system settles
+instead of oscillating. Targets are reported as the tiers' capacities and as
+`namidb_cache_tier_target_bytes`.
+
+Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, 900 s): node views, decoded text blocks
+and CSRs carry the epoch of their last use, and a sweep every quarter period
+evicts those unused for the whole period while the tier holds more than its
+floor. The range RAM tier cannot stamp entries, so once per period its target
+drops by a tenth of its share (to its floor) while it missed at most one
+lookup in a thousand; the bytes go to the unassigned pool.
+
+Node views are keyed by the logical node-data generation. A node commit moves
+later snapshots to a higher one, so every older view is dead once the
+snapshots that were open finish, but 3.7 kept them until capacity eviction. A
+sweep every `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS` (30 s) drops the views whose
+generation is below the highest one the previous sweep saw for the same
+namespace (writer and flushed-corpus generations apart); a snapshot still open
+one interval later re-reads what it needs.
+
+Under memory pressure the watchdog first sheds part of these tiers (the least
+valuable first, at most half of each, `namidb_memory_reclaim_passes_total
+{outcome="shed"}`) and clears every cache only when that is not enough.
+
+A replica process (`--role replica`) creates no process-wide node-view cache:
+its followers' private caches divide the node-view share between them, inside
+the maximum, instead of each taking a share on top of it (`replica_node_views`
+reports `budget="cache_max"` there). Search procedures that bind only some
+properties of a hit (`RETURN node.id`) read those through the projected route
+and no longer leave whole records, text and embedding included, in a node-view
+cache.
+
 ### Search workspace (3.8)
 
 Every object-native search reserves its transient memory (compressed ranges,

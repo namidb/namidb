@@ -1470,6 +1470,20 @@ impl RangeCacheBackend {
         }
     }
 
+    /// Resize the RAM tier (3.8, elastic cache budget). Foyer evicts down
+    /// to the new capacity synchronously, so callers keep this off the
+    /// request path.
+    fn resize_memory(&self, capacity: usize) -> Result<(), String> {
+        match self.current() {
+            Some(Self::Memory(cache)) => cache.resize(capacity.max(1)).map_err(|e| e.to_string()),
+            Some(Self::Hybrid(cache)) => cache
+                .memory()
+                .resize(capacity.max(1))
+                .map_err(|e| e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     fn disk_read_bytes(&self) -> usize {
         match self.current() {
             Some(Self::Hybrid(cache)) => cache.statistics().disk_read_bytes(),
@@ -1674,6 +1688,10 @@ struct IndexReservation {
     resizes: AtomicU64,
     last_refresh_ms: AtomicU64,
     resizing: std::sync::Mutex<()>,
+    /// RAM budget in effect when the elastic cache budget (3.8,
+    /// [`crate::cache_governor`]) moved it away from the configured one;
+    /// `0` = the configured budget.
+    elastic_budget: AtomicUsize,
 }
 
 impl IndexReservation {
@@ -1931,7 +1949,7 @@ impl ImmutableRangeCache {
         if !(force || grow || shrink) || target == current {
             return;
         }
-        let capacity = config.memory_capacity_with_index(target);
+        let capacity = cache.memory_capacity_for(target);
         if let Err(error) = hybrid.memory().resize(capacity.max(1)) {
             tracing::warn!(%error, capacity, "range cache RAM tier was not resized");
             return;
@@ -1947,6 +1965,87 @@ impl ImmutableRangeCache {
             range_cache_memory_bytes = capacity,
             "range cache RAM tier resized to follow the NVMe index"
         );
+    }
+
+    /// The RAM budget in effect (3.8): the configured one, or the one the
+    /// elastic cache budget ([`crate::cache_governor`]) set.
+    pub fn ram_budget_now_bytes(&self) -> usize {
+        let cache = self.served();
+        match cache.index.elastic_budget.load(Ordering::Relaxed) {
+            0 => cache.config.ram_budget_bytes,
+            bytes => bytes,
+        }
+    }
+
+    /// RAM pages left by the budget in effect when `index_reserved` bytes
+    /// are reserved for the persistent index next to both write buffers.
+    fn memory_capacity_for(&self, index_reserved: usize) -> usize {
+        self.ram_budget_now_bytes()
+            .saturating_sub(self.config.write_buffer_reservation_bytes())
+            .saturating_sub(index_reserved)
+    }
+
+    /// Move the RAM budget to `bytes` (3.8, the elastic cache budget): the
+    /// RAM tier is resized to what the new budget leaves after the write
+    /// buffers and the persistent-index reservation in effect, through the
+    /// same lock and capacity word as the index reservation's resizes.
+    /// Foyer evicts down synchronously, so this runs on the cache
+    /// governor's thread, never on a read. Returns whether the tier was
+    /// resized (false while a deferred open is still recovering, or when
+    /// the budget is already in effect).
+    pub fn set_ram_budget(&self, bytes: usize) -> bool {
+        let cache = self.served();
+        if cache.cache.current().is_none() {
+            return false;
+        }
+        let state = &cache.index;
+        let _resizing = state
+            .resizing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = if bytes == cache.config.ram_budget_bytes {
+            0
+        } else {
+            bytes.max(1)
+        };
+        if state.elastic_budget.swap(stored, Ordering::Relaxed) == stored {
+            return false;
+        }
+        let capacity = cache.memory_capacity_for(state.reserved.load(Ordering::Relaxed));
+        if let Err(error) = cache.cache.resize_memory(capacity) {
+            tracing::warn!(%error, capacity, "range cache RAM tier was not resized");
+            return false;
+        }
+        state.memory_capacity.store(capacity, Ordering::Relaxed);
+        state.resizes.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Evict about `bytes` from the RAM tier (3.8, partial reclaim under
+    /// memory pressure) by resizing it below what it holds and back.
+    /// Returns the bytes it released. The device keeps its entries.
+    pub fn shed_memory(&self, bytes: usize) -> usize {
+        let cache = self.served();
+        if cache.cache.current().is_none() || bytes == 0 {
+            return 0;
+        }
+        let state = &cache.index;
+        let _resizing = state
+            .resizing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = cache.cache.usage();
+        let capacity = state.memory_capacity.load(Ordering::Relaxed);
+        if before == 0 {
+            return 0;
+        }
+        if let Err(error) = cache.cache.resize_memory(before.saturating_sub(bytes)) {
+            tracing::warn!(%error, "range cache RAM tier was not shed");
+        }
+        if let Err(error) = cache.cache.resize_memory(capacity) {
+            tracing::warn!(%error, capacity, "range cache RAM tier was not restored after a shed");
+        }
+        before.saturating_sub(cache.cache.usage())
     }
 
     /// The configuration in effect: for a deferred open, the opened cache's
@@ -5300,6 +5399,43 @@ pub fn shared_range_cache_snapshot() -> Option<SharedRangeCacheSnapshot> {
         })
 }
 
+/// Move the shared range cache's RAM budget (3.8, [`crate::cache_governor`]),
+/// without initializing it. Returns whether the tier was resized.
+pub(crate) fn set_shared_range_cache_ram_budget(bytes: usize) -> bool {
+    SHARED_RANGE_CACHE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|cache| cache.set_ram_budget(bytes))
+}
+
+/// What the elastic cache budget (3.8) reads of the shared range cache, when
+/// it is open and serving: `(RAM budget in effect, RAM tier capacity, RAM
+/// tier usage, lookups the RAM tier did not answer, all lookups)`.
+pub(crate) fn shared_range_cache_elastic_view() -> Option<(usize, usize, usize, u64, u64)> {
+    let cache = SHARED_RANGE_CACHE.get().and_then(Option::as_ref)?;
+    if !cache.is_ready() {
+        return None;
+    }
+    let stats = cache.stats();
+    let missed = stats.disk_hits.saturating_add(stats.misses);
+    Some((
+        cache.ram_budget_now_bytes(),
+        cache.memory_capacity_bytes(),
+        cache.memory_usage_bytes(),
+        missed,
+        missed.saturating_add(stats.memory_hits),
+    ))
+}
+
+/// Shed about `bytes` from the shared range cache's RAM tier (3.8), without
+/// initializing it. Returns the bytes released.
+pub(crate) fn shed_shared_range_cache_memory(bytes: usize) -> usize {
+    SHARED_RANGE_CACHE
+        .get()
+        .and_then(Option::as_ref)
+        .map_or(0, |cache| cache.shed_memory(bytes))
+}
+
 /// Reclaim the shared range cache's RAM tier without initializing it and
 /// without destroying its persistent NVMe contents.
 pub(crate) fn clear_shared_range_cache_memory() {
@@ -5877,6 +6013,52 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// 3.8 (elastic cache budget): moving the RAM budget resizes the RAM
+    /// tier at once (evicting down when it shrinks), a shed releases bytes
+    /// and keeps the capacity, and the configured budget comes back.
+    #[tokio::test]
+    async fn the_ram_budget_moves_and_sheds_without_changing_the_configuration() {
+        let cache = ImmutableRangeCache::open(memory_config(256 * 1024))
+            .await
+            .unwrap();
+        let configured = cache.memory_capacity_bytes();
+        assert_eq!(cache.ram_budget_now_bytes(), 256 * 1024);
+        for i in 0..48u64 {
+            let value = Bytes::from(vec![i as u8; 4096]);
+            assert!(cache
+                .insert(&format!("objects/{i}"), "v1", 0..4096, value)
+                .unwrap());
+        }
+        let full = cache.memory_usage_bytes();
+        assert!(full > 128 * 1024, "{full}");
+
+        assert!(cache.set_ram_budget(64 * 1024));
+        assert_eq!(cache.ram_budget_now_bytes(), 64 * 1024);
+        assert_eq!(cache.memory_capacity_bytes(), 64 * 1024);
+        assert!(cache.memory_usage_bytes() <= 64 * 1024);
+        assert!(!cache.set_ram_budget(64 * 1024), "already in effect");
+
+        assert!(cache.set_ram_budget(512 * 1024));
+        assert_eq!(cache.memory_capacity_bytes(), 512 * 1024);
+        for i in 0..96u64 {
+            let value = Bytes::from(vec![i as u8; 4096]);
+            cache
+                .insert(&format!("objects/{i}"), "v1", 0..4096, value)
+                .unwrap();
+        }
+        let grown = cache.memory_usage_bytes();
+        assert!(grown > 256 * 1024, "the borrowed room is used: {grown}");
+
+        let released = cache.shed_memory(128 * 1024);
+        assert!(released >= 64 * 1024, "{released}");
+        assert_eq!(cache.memory_capacity_bytes(), 512 * 1024);
+        assert!(cache.memory_usage_bytes() <= grown - released + 4096 + 64);
+
+        assert!(cache.set_ram_budget(256 * 1024));
+        assert_eq!(cache.memory_capacity_bytes(), configured);
+        assert_eq!(cache.config().ram_budget_bytes, 256 * 1024);
     }
 
     #[tokio::test]

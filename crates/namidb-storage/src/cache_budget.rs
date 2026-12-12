@@ -641,6 +641,27 @@ pub fn validate_cache_configuration() -> Result<(), String> {
     Ok(())
 }
 
+/// 3.8: the process serves as a replica (`--role replica`): set by the
+/// server binary at boot, before any cache exists.
+static REPLICA_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Declare that this process serves only follower namespaces (3.8). The
+/// server binary calls it at boot for `--role replica`, before storage
+/// opens. The process-wide node-view cache is then never created (a
+/// replica reads node views through its followers' private caches), and
+/// those private caches share the node-view tier's place inside
+/// `NAMIDB_CACHE_MAX_BYTES` instead of each taking a budget of its own on
+/// top of it. Embedded users and tests that run primaries and followers in
+/// one process leave it unset and keep the 3.7 sizing.
+pub fn set_replica_process(replica: bool) {
+    REPLICA_PROCESS.store(replica, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_replica_process`] declared a replica process.
+pub fn replica_process() -> bool {
+    REPLICA_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 3.7: the process memory ceiling (`NAMIDB_MEMORY_MAX_BYTES`, resolved)
 /// the server runs under, `0` when none; see [`set_memory_ceiling_bytes`].
 static MEMORY_CEILING_BYTES: std::sync::atomic::AtomicUsize =

@@ -63,6 +63,8 @@ pub struct CacheTierStats {
 pub struct Tier {
     name: &'static str,
     budget: TierBudget,
+    /// 3.8: a budget that depends on the process (see `replica_budget`).
+    budget_fn: Option<fn() -> TierBudget>,
     capacity: fn() -> usize,
     resident: fn() -> usize,
     hits: Option<fn() -> u64>,
@@ -90,6 +92,7 @@ impl Tier {
         Self {
             name,
             budget,
+            budget_fn: None,
             capacity,
             resident,
             hits: None,
@@ -115,10 +118,15 @@ impl Tier {
         self
     }
 
+    const fn budget_by(mut self, budget: fn() -> TierBudget) -> Self {
+        self.budget_fn = Some(budget);
+        self
+    }
+
     fn read(&self) -> CacheTierStats {
         CacheTierStats {
             name: self.name,
-            budget: self.budget,
+            budget: self.budget_fn.map_or(self.budget, |budget| budget()),
             capacity_bytes: (self.capacity)(),
             resident_bytes: (self.resident)(),
             hits: self.hits.map(|f| f()),
@@ -131,6 +139,54 @@ impl Tier {
 
 fn plan() -> CacheCapacities {
     shared_cache_capacities()
+}
+
+use crate::cache_governor::{effective_capacity, ElasticTier};
+
+/// 3.8: a tier the elastic cache budget governs reports its target.
+fn range_capacity() -> usize {
+    effective_capacity(ElasticTier::RangePages, plan().range_page_capacity_bytes())
+}
+
+#[cfg(feature = "text-index")]
+fn text_capacity() -> usize {
+    effective_capacity(ElasticTier::TextBlocks, plan().text_block_capacity_bytes())
+}
+
+fn node_view_share() -> usize {
+    effective_capacity(ElasticTier::NodeViews, plan().node_view_capacity_bytes())
+}
+
+/// The process-wide node-view tier: none in a replica process, where the
+/// followers' private caches hold its share.
+fn node_view_capacity() -> usize {
+    if crate::cache_budget::replica_process() {
+        0
+    } else {
+        node_view_share()
+    }
+}
+
+fn adjacency_capacity() -> usize {
+    effective_capacity(ElasticTier::Adjacency, plan().adjacency_capacity_bytes())
+}
+
+/// Follower-private node views: inside the maximum (the node-view share) in
+/// a replica process, a budget of their own otherwise.
+fn replica_budget() -> TierBudget {
+    if crate::cache_budget::replica_process() {
+        TierBudget::CacheMax
+    } else {
+        TierBudget::Own
+    }
+}
+
+fn replica_capacity() -> usize {
+    if crate::cache_budget::replica_process() {
+        node_view_share()
+    } else {
+        crate::follower::private_node_cache_bytes().0
+    }
 }
 
 fn sst_bytes(f: fn(&SstCache) -> usize) -> usize {
@@ -195,15 +251,15 @@ pub static TIERS: &[Tier] = &[
     Tier::new("search_indexes", CacheMax, || plan().search_index_bytes, || sst_bytes(SstCache::search_index_usage_bytes))
         .oversize(|| oversize(SST_TIER_SEARCH_INDEXES)),
     Tier::new("cache_path_registry", CacheMax, || plan().path_registry_bytes, || sst_bytes(SstCache::path_registry_usage_bytes)),
-    Tier::new("range_pages", CacheMax, || plan().range_page_capacity_bytes(), crate::range_cache::shared_range_cache_usage_bytes)
+    Tier::new("range_pages", CacheMax, range_capacity, crate::range_cache::shared_range_cache_usage_bytes)
         .lookups(|| range_stats().memory_hits, || { let s = range_stats(); s.disk_hits.saturating_add(s.misses) })
         .oversize(|| range_stats().admission_rejections),
     Tier::new("index_pages", CacheMax, || plan().index_page_capacity_bytes(), crate::sst::paged_index::index_page_cache_bytes)
         .lookups(|| crate::sst::paged_index::index_page_cache_counts().0, || crate::sst::paged_index::index_page_cache_counts().1),
-    Tier::new("node_views", CacheMax, || plan().node_view_capacity_bytes(), || crate::node_cache::shared_node_cache().as_ref().map_or(0, |c| c.used_bytes()))
+    Tier::new("node_views", CacheMax, node_view_capacity, || crate::node_cache::shared_node_cache().as_ref().map_or(0, |c| c.used_bytes()))
         .lookups(|| crate::node_cache::shared_node_cache().as_ref().map_or(0, |c| c.hits()), || crate::node_cache::shared_node_cache().as_ref().map_or(0, |c| c.misses()))
         .evictions(|| crate::node_cache::shared_node_cache().as_ref().map_or(0, |c| c.evictions())),
-    Tier::new("adjacency", CacheMax, || plan().adjacency_capacity_bytes(), || crate::adjacency::shared_adjacency_cache().as_ref().map_or(0, |c| c.used_bytes()))
+    Tier::new("adjacency", CacheMax, adjacency_capacity, || crate::adjacency::shared_adjacency_cache().as_ref().map_or(0, |c| c.used_bytes()))
         .lookups(|| crate::adjacency::shared_adjacency_cache().as_ref().map_or(0, |c| c.hits()), || crate::adjacency::shared_adjacency_cache().as_ref().map_or(0, |c| c.misses()))
         .evictions(|| crate::adjacency::shared_adjacency_cache().as_ref().map_or(0, |c| c.evictions())),
     Tier::new("label_members", CacheMax, || plan().label_member_capacity_bytes(), crate::label_members::label_members_cache_bytes)
@@ -212,10 +268,12 @@ pub static TIERS: &[Tier] = &[
         .lookups(|| crate::read::projected_read_cache_counters().0, || crate::read::projected_read_cache_counters().1)
         .evictions(|| crate::read::projected_read_cache_counters().2),
     #[cfg(feature = "text-index")]
-    Tier::new("text_blocks", CacheMax, || plan().text_block_capacity_bytes(), crate::sst::text::v4::text_block_cache_bytes)
+    Tier::new("text_blocks", CacheMax, text_capacity, crate::sst::text::v4::text_block_cache_bytes)
         .lookups(|| crate::sst::text::v4::text_block_cache_counts().0, || crate::sst::text::v4::text_block_cache_counts().1),
+    // Inside NAMIDB_CACHE_MAX_BYTES in a replica process (3.8), else a budget of its own.
+    Tier::new("replica_node_views", Own, replica_capacity, || crate::follower::private_node_cache_bytes().1)
+        .budget_by(replica_budget),
     // Budgets of their own, in addition to NAMIDB_CACHE_MAX_BYTES.
-    Tier::new("replica_node_views", Own, || crate::follower::private_node_cache_bytes().0, || crate::follower::private_node_cache_bytes().1),
     Tier::new("edge_property_pages", Own, crate::edge_property_pages::edge_property_page_cache_budget_bytes, crate::edge_property_pages::edge_property_page_cache_usage_bytes)
         .lookups(|| crate::edge_property_pages::edge_property_page_cache_counters().0, || crate::edge_property_pages::edge_property_page_cache_counters().1),
     Tier::new("paged_edge_readers", Own, || crate::read::shared_edge_reader_cache_bytes().0, || crate::read::shared_edge_reader_cache_bytes().1),
@@ -259,6 +317,10 @@ mod tests {
 
     #[test]
     fn the_tiers_inside_the_maximum_add_up_to_the_plan() {
+        // 3.8: the elastic tiers report their targets, whose sum the
+        // governor keeps at or below the planned shares' (equal until an
+        // idle decay gives bytes back to the pool); in this unit-test
+        // process it never governs, so the sum is exact.
         let inside: usize = cache_tiers()
             .iter()
             .filter(|tier| tier.budget == TierBudget::CacheMax)

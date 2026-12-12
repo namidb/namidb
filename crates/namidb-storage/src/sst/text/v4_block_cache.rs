@@ -36,7 +36,7 @@
 //! reports are the sums over the shards.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use uuid::Uuid;
@@ -87,7 +87,87 @@ fn budget_bytes() -> usize {
     if !text_block_cache_env_enabled() {
         return 0;
     }
-    crate::cache_budget::shared_cache_capacities().text_block_capacity_bytes()
+    // 3.8: the elastic cache budget's target when it governs this tier.
+    crate::cache_governor::effective_capacity(
+        crate::cache_governor::ElasticTier::TextBlocks,
+        crate::cache_budget::shared_cache_capacities().text_block_capacity_bytes(),
+    )
+}
+
+/// The cache's byte ceiling now (3.8).
+pub fn text_block_cache_budget_bytes() -> usize {
+    budget_bytes()
+}
+
+/// Evict down to the budget now (3.8: after the elastic cache budget
+/// lowered it), keeping recently read blocks first. Returns the bytes
+/// evicted.
+pub fn trim_text_block_cache() -> usize {
+    let shard_budget = budget_bytes() / SHARDS;
+    evict_shards(|bytes| bytes.saturating_sub(shard_budget), |_| true)
+}
+
+/// Evict about `bytes` (3.8, partial reclaim under memory pressure),
+/// blocks not read since the last sweep first. Returns the bytes evicted.
+pub fn shed_text_block_cache(bytes: usize) -> usize {
+    let share = bytes.div_ceil(SHARDS);
+    evict_shards(|_| share, |_| true)
+}
+
+/// Evict the blocks no search read for at least
+/// [`crate::cache_governor::IDLE_AGE_SWEEPS`] idle sweeps (3.8) while the
+/// cache holds more than `floor_bytes`. Returns `(entries, bytes)`.
+pub fn evict_idle_text_blocks(floor_bytes: usize) -> (usize, usize) {
+    let floor = floor_bytes / SHARDS;
+    let now = crate::cache_governor::idle_epoch();
+    let mut entries = 0usize;
+    let bytes = evict_shards(
+        |bytes| bytes.saturating_sub(floor),
+        |entry: &Entry| {
+            let idle = crate::cache_governor::is_idle(now, entry.touched.load(Ordering::Relaxed));
+            entries += usize::from(idle);
+            idle
+        },
+    );
+    (entries, bytes)
+}
+
+/// For each shard, evict up to `over(shard bytes)` bytes of entries that
+/// `eligible` accepts: unreferenced entries in a first pass, any in a
+/// second. Returns the bytes evicted.
+fn evict_shards(over: impl Fn(usize) -> usize, mut eligible: impl FnMut(&Entry) -> bool) -> usize {
+    let mut total = 0usize;
+    for shard in &cache().shards {
+        let mut shard = shard
+            .map
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut left = over(shard.bytes);
+        if left == 0 {
+            continue;
+        }
+        let mut freed = 0usize;
+        for pass in 0..2 {
+            if left == 0 {
+                break;
+            }
+            shard.entries.retain(|_, entry| {
+                if left == 0 || (pass == 0 && entry.referenced.load(Ordering::Relaxed)) {
+                    return true;
+                }
+                if !eligible(entry) {
+                    return true;
+                }
+                left = left.saturating_sub(entry.weight);
+                freed += entry.weight;
+                false
+            });
+        }
+        shard.bytes -= freed;
+        BYTES.fetch_sub(freed, Ordering::Relaxed);
+        total += freed;
+    }
+    total
 }
 
 /// `(blocks served from the cache, blocks decoded from their bytes)` since
@@ -160,6 +240,9 @@ struct Entry {
     value: Cached,
     weight: usize,
     referenced: AtomicBool,
+    /// Idle epoch of the last read or insert (3.8, see
+    /// [`crate::cache_governor::idle_epoch`]).
+    touched: AtomicU8,
 }
 
 /// A multiply-rotate hasher for the cache's keys (segment ids, lengths and
@@ -299,6 +382,7 @@ impl ObjectBlocks {
                 if !entry.referenced.load(Ordering::Relaxed) {
                     entry.referenced.store(true, Ordering::Relaxed);
                 }
+                crate::cache_governor::touch(&entry.touched);
                 entry.value.clone()
             });
         drop(map);
@@ -374,6 +458,7 @@ impl ObjectBlocks {
                 value,
                 weight,
                 referenced: AtomicBool::new(false),
+                touched: AtomicU8::new(crate::cache_governor::idle_epoch()),
             },
         );
     }

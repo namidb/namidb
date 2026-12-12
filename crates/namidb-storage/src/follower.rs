@@ -1384,8 +1384,78 @@ fn new_node_cache(options: &FollowerOptions) -> Option<Arc<NodeViewCache>> {
     (options.read_caches && options.node_cache_bytes > 0).then(|| {
         let cache = Arc::new(NodeViewCache::new(options.node_cache_bytes));
         register_private_node_cache(&cache);
+        if crate::cache_budget::replica_process() {
+            // 3.8: in a replica process the private caches share the
+            // node-view tier's place inside the cache maximum.
+            rebalance_private_node_caches();
+        }
         cache
     })
+}
+
+/// 3.8: the node-view share the private caches of a replica process divide
+/// between them (`usize::MAX` = not set yet: the planned share).
+static PRIVATE_NODE_SHARE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The node-view tier's share in a replica process (3.8): the elastic cache
+/// budget's target, or the planned share.
+pub fn private_node_cache_share() -> usize {
+    match PRIVATE_NODE_SHARE.load(Ordering::Relaxed) {
+        usize::MAX => crate::cache_budget::shared_cache_capacities().node_view_capacity_bytes(),
+        share => share,
+    }
+}
+
+/// Give the private node-view caches of a replica process `share` bytes in
+/// all (3.8), divided equally between the live ones.
+pub(crate) fn set_private_node_cache_share(share: usize) {
+    PRIVATE_NODE_SHARE.store(share, Ordering::Relaxed);
+    rebalance_private_node_caches();
+}
+
+/// Size every live private cache to an equal part of
+/// [`private_node_cache_share`]. A cache a refresh replaced counts while a
+/// statement still holds it.
+pub(crate) fn rebalance_private_node_caches() {
+    let live = live_private_node_caches();
+    if live.is_empty() {
+        return;
+    }
+    let each = private_node_cache_share() / live.len();
+    for cache in &live {
+        if cache.capacity_bytes() != each {
+            cache.set_capacity(each);
+        }
+    }
+}
+
+/// The live follower-private node-view caches (3.8).
+pub(crate) fn live_private_node_caches() -> Vec<Arc<NodeViewCache>> {
+    private_node_caches()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect()
+}
+
+/// `(capacity, resident, misses, lookups)` summed over the live private
+/// caches (3.8, for the elastic cache budget). The counters go back when a
+/// cache is replaced; the governor reads their increase only.
+pub(crate) fn private_node_cache_elastic_view() -> (usize, usize, u64, u64) {
+    live_private_node_caches().iter().fold(
+        (0, 0, 0, 0),
+        |(capacity, used, misses, lookups), cache| {
+            let cache_misses = cache.misses();
+            (
+                capacity.saturating_add(cache.capacity_bytes()),
+                used.saturating_add(cache.used_bytes()),
+                misses.saturating_add(cache_misses),
+                lookups.saturating_add(cache_misses.saturating_add(cache.hits())),
+            )
+        },
+    )
 }
 
 /// Follower-private node-view caches still alive, for the per-tier cache
@@ -1411,12 +1481,7 @@ fn register_private_node_cache(cache: &Arc<NodeViewCache>) {
 /// statement still holds it, because its views are still resident. No hit or
 /// miss counters: they would go back when a cache is replaced.
 pub fn private_node_cache_bytes() -> (usize, usize) {
-    let live: Vec<Arc<NodeViewCache>> = private_node_caches()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
+    let live = live_private_node_caches();
     live.iter().fold((0, 0), |(capacity, resident), cache| {
         (
             capacity.saturating_add(cache.capacity_bytes()),

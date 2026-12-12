@@ -7758,6 +7758,12 @@ fn effective_node_projection(projection: &ProcNodeProjection) -> ProcNodeProject
     }
 }
 
+/// Whether ranked hits under a property projection are read through the
+/// projected route (3.8, `NAMIDB_SEARCH_HYDRATE_PROJECTED`, default on).
+fn search_hydrate_projected_enabled() -> bool {
+    namidb_storage::search_query_telemetry::env_flag("NAMIDB_SEARCH_HYDRATE_PROJECTED", true)
+}
+
 /// How a hit set of `hits` ids is hydrated under a non-`All` projection.
 fn hydrate_mode_for(
     snapshot: &Snapshot<'_>,
@@ -7868,9 +7874,34 @@ async fn hydrate_ranked(
         _ => Vec::new(),
     };
     if mode == HydrateMode::Point {
+        // 3.8: read only the kept properties through the projected route
+        // (`Snapshot::try_batch_lookup_nodes_projected`), so `RETURN
+        // node.id` neither decodes a hit's text and embedding nor leaves
+        // its whole record in a node-view cache (on a replica, 2-3 GiB of
+        // views per node in the paid test). A chunk the route declines is
+        // read whole, as before. `NAMIDB_SEARCH_HYDRATE_PROJECTED=0`
+        // always reads whole records.
+        let keep: Option<BTreeSet<String>> =
+            search_hydrate_projected_enabled().then(|| keys.iter().cloned().collect());
         for chunk in ids.chunks(POINT_BATCH) {
             crate::exec::limits::check_deadline()?;
-            let views = snapshot.batch_lookup_nodes(label, chunk).await?;
+            let projected = match &keep {
+                Some(keep) => {
+                    snapshot
+                        .try_batch_lookup_nodes_projected(chunk, keep)
+                        .await?
+                }
+                None => None,
+            };
+            let views = match projected {
+                // The point reader is label-scoped: a node that no longer
+                // carries the searched label is absent, as there.
+                Some(views) => views
+                    .into_iter()
+                    .map(|view| view.filter(|view| label.is_empty() || view.labels.contains(label)))
+                    .collect(),
+                None => snapshot.batch_lookup_nodes(label, chunk).await?,
+            };
             for view in views {
                 let node = view.map(|view| keys_projected_node(view, &keys));
                 if meter.active() {

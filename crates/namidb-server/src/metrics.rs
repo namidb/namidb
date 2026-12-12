@@ -3229,6 +3229,76 @@ fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]
             "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} {bytes}"
         );
     }
+    render_cache_governor(out);
+}
+
+/// 3.8: the elastic cache budget (`namidb_storage::cache_governor`).
+fn render_cache_governor(out: &mut String) {
+    use namidb_storage::cache_governor::{cache_governor_stats, target_bytes, ElasticTier};
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_target_bytes Byte target the elastic cache budget set for a \
+         tier it governs (absent while it governs none: the planned share applies)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_target_bytes gauge");
+    for tier in ElasticTier::ALL {
+        if let Some(target) = target_bytes(tier) {
+            let _ = writeln!(
+                out,
+                "namidb_cache_tier_target_bytes{{tier=\"{}\"}} {target}",
+                tier.name()
+            );
+        }
+    }
+    let stats = cache_governor_stats();
+    let counters: [(&str, &str, u64); 8] = [
+        (
+            "namidb_cache_governor_moves_total",
+            "Rebalancing ticks that moved bytes to a hungry cache tier.",
+            stats.moves,
+        ),
+        (
+            "namidb_cache_governor_moved_bytes_total",
+            "Bytes the elastic cache budget moved to hungry cache tiers.",
+            stats.moved_bytes,
+        ),
+        (
+            "namidb_cache_governor_idle_decays_total",
+            "Idle periods that lowered the RAM range tier's target.",
+            stats.decays,
+        ),
+        (
+            "namidb_cache_governor_idle_evicted_entries_total",
+            "Cache entries evicted because no statement used them for NAMIDB_CACHE_IDLE_SECS.",
+            stats.idle_entries,
+        ),
+        (
+            "namidb_cache_governor_idle_evicted_bytes_total",
+            "Bytes of cache entries evicted as idle.",
+            stats.idle_bytes,
+        ),
+        (
+            "namidb_node_cache_dead_generation_entries_total",
+            "Node views of superseded node-data generations dropped by the dead-generation sweep.",
+            stats.dead_entries,
+        ),
+        (
+            "namidb_node_cache_dead_generation_bytes_total",
+            "Bytes of node views of superseded generations dropped.",
+            stats.dead_bytes,
+        ),
+        (
+            "namidb_cache_governor_shed_bytes_total",
+            "Bytes partial memory reclaims released from the elastic cache tiers.",
+            stats.shed_bytes,
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 /// 3.7: the sampled resident memory split into what the cache tiers charge
@@ -5045,7 +5115,7 @@ fn render_c_cold(out: &mut String) {
     let _ = writeln!(
         out,
         "# HELP namidb_memory_reclaim_passes_total Resident-memory reclaims, by what they did \
-         (trim_only kept the read caches)."
+         (trim_only kept the read caches; shed evicted part of the elastic cache tiers)."
     );
     let _ = writeln!(out, "# TYPE namidb_memory_reclaim_passes_total counter");
     let _ = writeln!(
@@ -5055,6 +5125,11 @@ fn render_c_cold(out: &mut String) {
     let _ = writeln!(
         out,
         "namidb_memory_reclaim_passes_total{{outcome=\"cleared\"}} {cleared}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_memory_reclaim_passes_total{{outcome=\"shed\"}} {}",
+        crate::memory::reclaim_sheds()
     );
     let _ = writeln!(
         out,

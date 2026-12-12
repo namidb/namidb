@@ -51,8 +51,10 @@ mod postings;
 use postings::{PostingAt, PostingBlock, PostingBlockBuilder, MODELED_POSTING_BYTES};
 
 pub use block_cache::{
-    clear_text_block_cache, set_text_block_cache_for_tests, text_block_cache_bytes,
-    text_block_cache_counts, text_block_cache_env_enabled, TEXT_BLOCK_CACHE_ENV,
+    clear_text_block_cache, evict_idle_text_blocks, set_text_block_cache_for_tests,
+    shed_text_block_cache, text_block_cache_budget_bytes, text_block_cache_bytes,
+    text_block_cache_counts, text_block_cache_env_enabled, trim_text_block_cache,
+    TEXT_BLOCK_CACHE_ENV,
 };
 pub use external::{
     ReconciledTextDeltaStats, TextV4ExternalArtifact, TextV4ExternalBuildConfig,
