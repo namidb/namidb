@@ -112,7 +112,7 @@ pub(crate) const CONTRACT: &[CodeContract] = &[
     row("memory_pressure", 503, true, TRANSIENT, "53000", 2_000, true,
         "The process memory ceiling or the shared query working-memory pool is full, at admission or while running, or live memory outside the caches stayed at its read bound for the whole admission window (details.reason: live_memory). Retry-After: the average statement time plus the next reclaim, 1-30 s."),
     row("warming", 503, true, TRANSIENT, "53000", 5_000, true,
-        "The deadline passed while the statement waited on a shared warm-up build that is really running (details.what, eta_ms). Retry-After: at least as long as the build has already run, 1-60 s."),
+        "The deadline passed while the statement waited on a shared warm-up build that is really running (details.what, eta_ms), or /v0/health?ready=warm was asked while the namespace's open-time warm-up still holds readiness (details.what namespace_warm_up, waiting_for, elapsed_ms, max_wait_ms; body.warm). Retry-After: for a statement at least as long as the build has already run, 1-60 s; for the probe 0.1-5 s, never past NAMIDB_READY_MAX_WAIT."),
     row("index_building", 503, true, TRANSIENT, "53000", 5_000, true,
         "A vector search whose index is still building ran out of time on the exact scan it fell back to."),
     row("timeout", 504, false, TIMED_OUT, "57014", 0, true,

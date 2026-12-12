@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use namidb_storage::read::SnapshotCell;
+use namidb_storage::warm_status::{self, WarmStatus};
 
 /// Env knob: `0` (or `off`/`false`/`no`) restores the single-tenant start
 /// without any warm-up.
@@ -35,12 +36,21 @@ pub fn single_tenant_warm_enabled() -> bool {
     !env_off(SINGLE_TENANT_WARM_ENV) && !env_off("NAMIDB_PREFETCH")
 }
 
-/// Start the warm-up for the single-tenant namespace behind `cell`. Reads
-/// metadata only, in the background; never delays a statement (the bulk
-/// tiers yield to running statements, see `namidb_storage::warm`). The
-/// follow loop holds the cell for the process lifetime, as the server does.
-pub fn spawn(cell: Arc<SnapshotCell>, namespace: String) {
-    if !single_tenant_warm_enabled() {
+/// The warm-up state a single-tenant server reports in `/v0/health`
+/// (3.8 W8): `off` when the warm-up does not run.
+pub fn status_for_open() -> Arc<WarmStatus> {
+    WarmStatus::for_open(single_tenant_warm_enabled())
+}
+
+/// Start the warm-up for the single-tenant namespace behind `cell`,
+/// recording its phases on `status` (from [`status_for_open`]). Reads
+/// metadata and, within their RAM budgets, the vector codes and full-text
+/// metadata; seeds the label counts the manifest cannot answer (bounded,
+/// see `namidb_storage::warm_status::CountSeedBudget`). Never delays a
+/// statement; `/v0/health?ready=warm` waits for it. The follow loop holds
+/// the cell for the process lifetime, as the server does.
+pub fn spawn(cell: Arc<SnapshotCell>, namespace: String, status: Arc<WarmStatus>) {
+    if !single_tenant_warm_enabled() || !status.is_on() {
         return;
     }
     crate::metrics::count_single_tenant_warm("started");
@@ -53,9 +63,17 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String) {
         // The open-time pass must not pin this snapshot's memtable for
         // longer than it runs.
         drop(pinned);
-        let outcome = {
+        let seed_cell = Arc::clone(&cell);
+        let (outcome, ()) = {
             let snapshot = owned.borrow();
-            snapshot.prefetch_read_metadata().await
+            tokio::join!(
+                snapshot.prefetch_read_metadata_with(Some(&status)),
+                warm_status::warm_count_seeds(
+                    move || Some(seed_cell.load()),
+                    &status,
+                    warm_status::CountSeedBudget::from_env(),
+                )
+            )
         };
         drop(owned);
         match outcome {
@@ -78,6 +96,7 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String) {
             }
             Err(error) => {
                 crate::metrics::count_single_tenant_warm("failed");
+                status.fail_unfinished(warm_status::PREFETCH_PHASES, &error.to_string());
                 tracing::warn!(
                     namespace = %namespace,
                     error = %error,

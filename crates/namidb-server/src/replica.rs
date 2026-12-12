@@ -956,6 +956,8 @@ pub(crate) fn stale_at_response_enabled() -> bool {
 pub(crate) async fn health_response(
     link: &Arc<ReplicaLink>,
     memory: &crate::memory::MemoryGovernor,
+    warm: &namidb_storage::warm_status::WarmStatus,
+    wants_warm: bool,
 ) -> Response {
     let _ = memory.sample();
     // 3.6 cf-replica (REP-3): single-flight, with a non-zero budget.
@@ -971,6 +973,13 @@ pub(crate) async fn health_response(
     };
     let memory_pressure = memory.over_limit();
     let ready = fresh && !memory_pressure;
+    // 3.8 W8: a replica that has not warmed up yet answers `warming` to
+    // `?ready=warm` (a stale or memory-pressed one answers its own 503).
+    if ready {
+        if let Some(warming) = crate::warming_refusal(&link.namespace, warm, wants_warm) {
+            return stamp(warming, Some(link));
+        }
+    }
     // 3.7: the stamp of the version this replica serves.
     let storage_format =
         crate::StorageFormatStamp::of(&link.follower.snapshot().manifest().manifest);
@@ -986,6 +995,7 @@ pub(crate) async fn health_response(
         "memory_max_bytes": memory.max_bytes(),
         "memory_pressure": memory_pressure,
         "namespace_storage_format": storage_format,
+        "warm": warm.report(),
     });
     let code = if ready {
         StatusCode::OK

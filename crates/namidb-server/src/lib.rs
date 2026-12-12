@@ -461,6 +461,9 @@ pub struct AppState {
     /// follower (`--role replica`): reads come from its cell and every
     /// write is refused.
     pub(crate) replica: Option<Arc<replica::ReplicaLink>>,
+    /// 3.8 W8: the open-time warm-up of this namespace, reported by
+    /// `/v0/health` (`warm`) and awaited by `/v0/health?ready=warm`.
+    pub(crate) warm: Arc<namidb_storage::warm_status::WarmStatus>,
 }
 
 /// See [`AppState::backup`].
@@ -521,7 +524,41 @@ impl AppState {
             sweep: Arc::new(maintenance::SweepSettings::default()),
             incarnation: None,
             replica: None,
+            // No warm-up runs unless the server starts one (`run`).
+            warm: namidb_storage::warm_status::WarmStatus::off(),
         }
+    }
+
+    /// 3.8 W8: start this namespace's open-time warm-up (read metadata,
+    /// vector codes, full-text metadata, label count seeds, then the
+    /// published-state follow loop) and report it in `/v0/health`; with
+    /// `NAMIDB_PREFETCH=0` or `NAMIDB_SINGLE_TENANT_WARM=0` nothing runs and
+    /// the state is `off`. Needs a Tokio runtime. `run` calls it.
+    pub fn with_warm_up(self) -> Self {
+        let warm = single_tenant_warm::status_for_open();
+        self.with_warm_status(warm)
+    }
+
+    /// [`Self::with_warm_up`] with an explicit readiness bound, for tests
+    /// (`enabled = false` is the `off` state).
+    #[doc(hidden)]
+    pub fn with_warm_up_for_tests(self, enabled: bool, max_wait: Duration) -> Self {
+        let warm = if enabled {
+            namidb_storage::warm_status::WarmStatus::started(max_wait)
+        } else {
+            namidb_storage::warm_status::WarmStatus::off()
+        };
+        self.with_warm_status(warm)
+    }
+
+    fn with_warm_status(mut self, warm: Arc<namidb_storage::warm_status::WarmStatus>) -> Self {
+        self.warm = warm;
+        single_tenant_warm::spawn(
+            Arc::clone(&self.snapshot),
+            self.namespace.clone(),
+            Arc::clone(&self.warm),
+        );
+        self
     }
 
     /// Enable RFC-034 group commit with the given coalescing window
@@ -603,6 +640,7 @@ impl AppState {
             sweep: Arc::new(shared.registry.sweep_settings()),
             incarnation: Some(Arc::downgrade(ns)),
             replica: ns.replica.clone(),
+            warm: ns.warm.clone(),
         }
     }
 
@@ -1969,7 +2007,8 @@ pub async fn run_with_memory_limits(
     };
     // 3.6 c-cold: warm the namespace's read metadata and follow what each
     // flush or compaction publishes, as the multi-tenant registry does.
-    single_tenant_warm::spawn(Arc::clone(&state.snapshot), state.namespace.clone());
+    // 3.8 W8: `/v0/health` reports its phases; `?ready=warm` waits for it.
+    let state = state.with_warm_up();
 
     // Periodic flush task — keeps the WAL bounded and L0 SSTs current.
     // 3.6 c-replica: a replica runs no maintenance; it follows instead.
@@ -4884,6 +4923,77 @@ struct HealthResponse {
     /// The namespace's storage format stamp (3.7; `null` for a manifest
     /// written before stamps existed).
     namespace_storage_format: Option<StorageFormatStamp>,
+    /// 3.8 W8: the open-time warm-up (state, phases, bytes, time to ready).
+    /// `/v0/health?ready=warm` answers 503 `warming` until it is ready.
+    warm: namidb_storage::warm_status::WarmReport,
+}
+
+/// 3.8 W8: `GET /v0/health` query. `?ready=warm` also waits for the
+/// namespace's warm-up (503 `warming` until then, bounded by
+/// `NAMIDB_READY_MAX_WAIT`); without it the probe answers as before.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct HealthQuery {
+    ready: Option<String>,
+}
+
+impl HealthQuery {
+    pub(crate) fn wants_warm(&self) -> bool {
+        self.ready
+            .as_deref()
+            .is_some_and(|ready| ready.trim().eq_ignore_ascii_case("warm"))
+    }
+}
+
+/// 3.8 W8: the 503 `warming` of `?ready=warm` while the warm-up holds
+/// readiness, `None` once it does not (or when not asked).
+pub(crate) fn warming_refusal(
+    namespace: &str,
+    warm: &namidb_storage::warm_status::WarmStatus,
+    wants_warm: bool,
+) -> Option<Response> {
+    if !wants_warm {
+        return None;
+    }
+    let verdict = warm.readiness();
+    if verdict.ready {
+        return None;
+    }
+    let report = warm.report();
+    let running: Vec<&str> = report
+        .phases
+        .iter()
+        .filter(|phase| {
+            phase.before_ready
+                && matches!(
+                    phase.state,
+                    namidb_storage::warm_status::PhaseState::Pending
+                        | namidb_storage::warm_status::PhaseState::Running
+                )
+        })
+        .map(|phase| phase.name)
+        .collect();
+    let message = format!(
+        "namespace `{namespace}` is warming up ({} ms so far; waiting for: {}); retry",
+        report.elapsed_ms,
+        if running.is_empty() {
+            "shared builds".to_string()
+        } else {
+            running.join(", ")
+        }
+    );
+    let warm_json = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+    Some(
+        refusal::Refusal::new("warming", message)
+            .detail("what", "namespace_warm_up")
+            .detail("waiting_for", running)
+            .detail("elapsed_ms", report.elapsed_ms)
+            .detail("max_wait_ms", report.max_wait_ms)
+            .field("status", "warming")
+            .field("namespace", namespace)
+            .field("warm", warm_json)
+            .retry_after(verdict.retry_after)
+            .into_response(),
+    )
 }
 
 /// One entry of [`HealthResponse::search_builds_in_flight`].
@@ -4918,11 +5028,19 @@ fn health_response(
     writer_health: &WriterHealth,
     memtable_bytes: Option<usize>,
     memory: &memory::MemoryGovernor,
+    warm: &namidb_storage::warm_status::WarmStatus,
+    wants_warm: bool,
 ) -> Response {
     let writer_error = writer_health.degraded_reason();
     let writer_degraded = writer_error.is_some();
     let memory_pressure = memory.over_limit();
     let degraded = writer_degraded || memory_pressure;
+    // 3.8 W8: a degraded namespace answers its own 503 first.
+    if !degraded {
+        if let Some(warming) = warming_refusal(&namespace, warm, wants_warm) {
+            return warming;
+        }
+    }
     let body = HealthResponse {
         status: if degraded { "degraded" } else { "ok" },
         namespace,
@@ -4936,6 +5054,7 @@ fn health_response(
         memory_pressure,
         search_builds_in_flight: search_builds_in_flight(),
         namespace_storage_format: StorageFormatStamp::of(manifest),
+        warm: warm.report(),
     };
     let code = if degraded {
         StatusCode::SERVICE_UNAVAILABLE
@@ -4961,10 +5080,14 @@ async fn livez() -> impl IntoResponse {
 /// ([`WriterHealth`]) rides along: a fenced/poisoned writer whose automatic
 /// reopen has not yet landed turns the probe 503 so writes are not routed
 /// to a server that can only fail them.
-async fn health(State(state): State<AppState>) -> impl IntoResponse {
+async fn health(
+    State(state): State<AppState>,
+    query: Option<axum::extract::Query<HealthQuery>>,
+) -> impl IntoResponse {
+    let wants_warm = query.is_some_and(|query| query.wants_warm());
     // 3.6 c-replica: readiness of a replica is its bounded staleness.
     if let Some(link) = &state.replica {
-        return replica::health_response(link, &state.memory).await;
+        return replica::health_response(link, &state.memory, &state.warm, wants_warm).await;
     }
     let _ = state.memory.sample();
     let owned = state.snapshot.load();
@@ -4979,6 +5102,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
                 .load(std::sync::atomic::Ordering::Relaxed),
         ),
         &state.memory,
+        &state.warm,
+        wants_warm,
     )
 }
 
@@ -8845,8 +8970,10 @@ async fn livez_multi() -> impl IntoResponse {
 async fn health_multi(
     Path(namespace): Path<String>,
     State(shared): State<SharedAppState>,
+    query: Option<axum::extract::Query<HealthQuery>>,
 ) -> Response {
-    dispatch_health_multi(&shared, namespace).await
+    let wants_warm = query.is_some_and(|query| query.wants_warm());
+    dispatch_health_multi(&shared, namespace, wants_warm).await
 }
 
 /// Unprefixed readiness probe: resolve the namespace from the
@@ -8854,11 +8981,22 @@ async fn health_multi(
 async fn health_multi_unprefixed(
     State(shared): State<SharedAppState>,
     headers: axum::http::HeaderMap,
+    query: Option<axum::extract::Query<HealthQuery>>,
 ) -> Response {
-    dispatch_health_multi(&shared, namespace_from_header(&shared, &headers)).await
+    let wants_warm = query.is_some_and(|query| query.wants_warm());
+    dispatch_health_multi(
+        &shared,
+        namespace_from_header(&shared, &headers),
+        wants_warm,
+    )
+    .await
 }
 
-async fn dispatch_health_multi(shared: &SharedAppState, namespace: String) -> Response {
+async fn dispatch_health_multi(
+    shared: &SharedAppState,
+    namespace: String,
+    wants_warm: bool,
+) -> Response {
     let _ = shared.memory.sample();
     if shared.memory.over_limit() {
         return (
@@ -8878,14 +9016,23 @@ async fn dispatch_health_multi(shared: &SharedAppState, namespace: String) -> Re
         Ok(ns_state) => {
             // 3.6 c-replica: readiness of a replica is its bounded staleness.
             if let Some(link) = &ns_state.replica {
-                return replica::health_response(link, &shared.memory).await;
+                return replica::health_response(link, &shared.memory, &ns_state.warm, wants_warm)
+                    .await;
             }
             // Opening/recovery can itself move RSS over the limit. Refresh the
             // gauge so readiness reports that immediately.
             let _ = shared.memory.sample();
             let owned = ns_state.snapshot.load();
             let m = &owned.manifest().manifest;
-            health_response(namespace, m, &ns_state.writer_health, None, &shared.memory)
+            health_response(
+                namespace,
+                m,
+                &ns_state.writer_health,
+                None,
+                &shared.memory,
+                &ns_state.warm,
+                wants_warm,
+            )
         }
         Err(e) => namespace_open_error(e),
     }
@@ -16401,6 +16548,57 @@ mod tests {
         let health: serde_json::Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(health["writer"], "ok");
+    }
+
+    /// 3.8 W8: a multi-tenant namespace's probe reports its warm-up, and
+    /// `?ready=warm` answers 200 once the warm-up is done (503 `warming`
+    /// before that, never another status).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_tenant_health_reports_the_warm_up() {
+        let app = multi_tenant_app_auth(Arc::new(AuthConfig::open()), "default").await;
+        assert_eq!(
+            mt_cypher(&app, "/w8mt/v0/cypher", None, "CREATE (:P {n: 1}) RETURN 1").await,
+            StatusCode::OK
+        );
+        let started = std::time::Instant::now();
+        let health = loop {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/w8mt/v0/health?ready=warm")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            match status {
+                StatusCode::OK => break body,
+                StatusCode::SERVICE_UNAVAILABLE => assert_eq!(body["code"], "warming", "{body}"),
+                other => panic!("unexpected {other}: {body}"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{body}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(health["warm"]["ready"], true, "{health}");
+        assert_eq!(health["warm"]["state"], "warm", "{health}");
+        assert_eq!(health["warm"]["phases"].as_array().unwrap().len(), 5);
+        // The unprefixed probe resolves the namespace from the header.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/health?ready=warm")
+                    .header("x-namidb-namespace", "w8mt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     async fn multi_tenant_app_auth(auth: Arc<AuthConfig>, default_ns: &str) -> Router {

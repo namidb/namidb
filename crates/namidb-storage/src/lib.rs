@@ -89,7 +89,8 @@ pub(crate) mod vector_tail;
 pub mod wal;
 // 3.6 p
 pub mod warm;
-// 3.6 t1
+pub mod warm_status; // 3.8 W8
+                     // 3.6 t1
 pub mod search_query_telemetry;
 // 3.6 r
 pub mod row_route;

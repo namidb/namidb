@@ -13963,7 +13963,22 @@ impl<'mt> Snapshot<'mt> {
     /// so its memory is what the caches it fills already bound. Errors stop
     /// the prefetch and are returned; nothing depends on it having run.
     pub async fn prefetch_read_metadata(&self) -> Result<PrefetchSummary> {
+        self.prefetch_read_metadata_with(None).await
+    }
+
+    /// [`Self::prefetch_read_metadata`], recording each phase on `status`
+    /// (3.8 W8: the readiness of `/v0/health?ready=warm`). On an error the
+    /// caller marks the unfinished phases failed.
+    pub async fn prefetch_read_metadata_with(
+        &self,
+        status: Option<&crate::warm_status::WarmStatus>,
+    ) -> Result<PrefetchSummary> {
+        use crate::warm_status as ws;
         let started = std::time::Instant::now();
+        if let Some(status) = status {
+            status.set_key(self.paths.namespace_prefix().as_ref());
+            status.begin(ws::PHASE_METADATA);
+        }
         // Search indexes come first in a query's critical path, then node
         // hydration: warm all three concurrently.
         // Node SST footers and node-record index pages: independent reads
@@ -14108,6 +14123,13 @@ impl<'mt> Snapshot<'mt> {
         let (node_ssts, node_record_pages, (vector_indexes, text_indexes), edge_ssts, sidecars) =
             futures::try_join!(node_ssts, node_records, search, edges, sidecars)?;
         let metadata_elapsed = started.elapsed();
+        if let Some(status) = status {
+            status.finish(
+                ws::PHASE_METADATA,
+                0,
+                (node_ssts + edge_ssts + vector_indexes + text_indexes) as u64,
+            );
+        }
         // Phase 2, the bulk tiers (see `crate::warm`): by default four
         // spans in flight with no waiting, as 3.5.5 (3.6 r3); with
         // `NAMIDB_WARM_OPEN_YIELD=1` every span waits for running statements
@@ -14123,7 +14145,10 @@ impl<'mt> Snapshot<'mt> {
                 let text_first = crate::cold_path::warm_text_first();
                 #[cfg(feature = "text-index")]
                 let early_text = if text_first {
-                    Some(self.prefetch_text_metadata(&text_segments).await?)
+                    Some(
+                        self.prefetch_text_metadata_phase(&text_segments, status)
+                            .await?,
+                    )
                 } else {
                     None
                 };
@@ -14149,12 +14174,19 @@ impl<'mt> Snapshot<'mt> {
                 let nav_descs = &sidecar_descs;
                 let sidecar_tier = |sidecars: Vec<_>| {
                     crate::warm::background_scope(async move {
+                        if let Some(status) = status {
+                            status.begin(ws::PHASE_SIDECAR_LEAVES);
+                        }
                         let sidecars = if defer_sidecars {
                             self.prefetch_node_sidecar_navigation(nav_descs).await?
                         } else {
                             sidecars
                         };
-                        self.prefetch_node_sidecar_leaves(sidecars).await
+                        let leaves = self.prefetch_node_sidecar_leaves(sidecars).await;
+                        if let (Some(status), Ok(bytes)) = (status, &leaves) {
+                            status.finish(ws::PHASE_SIDECAR_LEAVES, *bytes, nav_descs.len() as u64);
+                        }
+                        leaves
                     })
                 };
                 let sidecars = if sidecars_early {
@@ -14163,17 +14195,38 @@ impl<'mt> Snapshot<'mt> {
                 } else {
                     Some(sidecars)
                 };
+                if let Some(status) = status {
+                    status.begin(ws::PHASE_VECTOR_CODES);
+                }
                 #[cfg(feature = "vector-index")]
                 let vector_code_bytes = self.prefetch_vector_codes(&vector_bases).await?;
                 #[cfg(not(feature = "vector-index"))]
                 let vector_code_bytes = 0;
+                if let Some(status) = status {
+                    #[cfg(feature = "vector-index")]
+                    status.finish(
+                        ws::PHASE_VECTOR_CODES,
+                        vector_code_bytes,
+                        vector_bases.len() as u64,
+                    );
+                    #[cfg(not(feature = "vector-index"))]
+                    status.skip(ws::PHASE_VECTOR_CODES, "built without vector-index");
+                }
                 #[cfg(feature = "text-index")]
                 let text = match early_text {
                     Some(text) => text,
-                    None => self.prefetch_text_metadata(&text_segments).await?,
+                    None => {
+                        self.prefetch_text_metadata_phase(&text_segments, status)
+                            .await?
+                    }
                 };
                 #[cfg(not(feature = "text-index"))]
-                let text = (0, 0);
+                let text = {
+                    if let Some(status) = status {
+                        status.skip(ws::PHASE_TEXT_METADATA, "built without text-index");
+                    }
+                    (0, 0)
+                };
                 if let Some(sidecars) = sidecars {
                     sidecar_tier(sidecars).await?;
                 }
@@ -14244,6 +14297,27 @@ impl<'mt> Snapshot<'mt> {
     /// `TextV4Reader::prefetch_read_metadata_partial`).
     /// `NAMIDB_TEXT_METADATA_PREFETCH=0` turns it off. Returns the metadata
     /// and head bytes loaded.
+    /// [`Self::prefetch_text_metadata`] as the text phase of `status`.
+    #[cfg(feature = "text-index")]
+    async fn prefetch_text_metadata_phase(
+        &self,
+        segments: &[Arc<crate::sst::text::v4::TextV4Reader>],
+        status: Option<&crate::warm_status::WarmStatus>,
+    ) -> Result<(u64, u64)> {
+        if let Some(status) = status {
+            status.begin(crate::warm_status::PHASE_TEXT_METADATA);
+        }
+        let text = self.prefetch_text_metadata(segments).await?;
+        if let Some(status) = status {
+            status.finish(
+                crate::warm_status::PHASE_TEXT_METADATA,
+                text.0.saturating_add(text.1),
+                segments.len() as u64,
+            );
+        }
+        Ok(text)
+    }
+
     #[cfg(feature = "text-index")]
     async fn prefetch_text_metadata(
         &self,
@@ -18303,8 +18377,15 @@ pub(crate) fn spawn_count_seed(
         cache: cache.clone(),
         id,
     };
+    // 3.8 W8: listed in the namespace's `/v0/health` while it runs.
+    let listed = crate::warm_status::begin_shared_build(
+        owned.paths.namespace_prefix().as_ref(),
+        "count_seed",
+        false,
+    );
     runtime.spawn(async move {
         let _unregister = unregister;
+        let _listed = listed;
         let started = std::time::Instant::now();
         let snapshot = owned.borrow();
         // A seed reads every page of the properties it counts: let queries

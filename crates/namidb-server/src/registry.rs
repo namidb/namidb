@@ -632,6 +632,7 @@ impl NamespaceRegistry {
                 ))
             }),
             replica: None,
+            warm: namidb_storage::warm_status::WarmStatus::for_open(metadata_prefetch_enabled()),
         });
 
         if claim_pending {
@@ -735,6 +736,7 @@ impl NamespaceRegistry {
             }),
             group_commit: None,
             replica: Some(Arc::clone(&link)),
+            warm: namidb_storage::warm_status::WarmStatus::for_open(metadata_prefetch_enabled()),
         });
         let follow = crate::replica::spawn_follow_loop(link, state.cancel_tx.subscribe());
         if let Some(late) = state.track_maintenance_task(follow) {
@@ -1318,6 +1320,9 @@ pub struct NamespaceState {
     /// 3.6 c-replica: the follower this namespace is served from on a read
     /// replica; `None` on a primary.
     pub(crate) replica: Option<Arc<crate::replica::ReplicaLink>>,
+    /// 3.8 W8: the open-time warm-up, reported by this namespace's
+    /// `/v0/health` and awaited by `?ready=warm`.
+    pub(crate) warm: Arc<namidb_storage::warm_status::WarmStatus>,
 }
 
 impl NamespaceState {
@@ -1712,12 +1717,16 @@ async fn complete_deferred_claim(
 /// start or wake do not pay those round trips one at a time. Reads metadata
 /// only and stops on eviction.
 fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
-    if !metadata_prefetch_enabled() {
+    if !metadata_prefetch_enabled() || !state.warm.is_on() {
         return;
     }
     let snapshot = state.snapshot.load();
     let namespace = state.namespace.clone();
     let mut cancel = state.cancel_tx.subscribe();
+    let status = Arc::clone(&state.warm);
+    // 3.8 W8: label count seeds, from the namespace's current snapshot.
+    // Held weakly, like the follow loop.
+    let seed_state = Arc::downgrade(state);
     // 3.6 fcold: after the open-time warm-up, keep warming what each flush
     // or compaction publishes (`NAMIDB_WARM_PUBLISHED`). Held weakly: the
     // loop never keeps an evicted namespace alive.
@@ -1729,7 +1738,15 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
         let owned = snapshot.arc();
         let work = async {
             let snapshot = owned.borrow();
-            snapshot.prefetch_read_metadata().await
+            let (prefetched, ()) = tokio::join!(
+                snapshot.prefetch_read_metadata_with(Some(&status)),
+                namidb_storage::warm_status::warm_count_seeds(
+                    move || seed_state.upgrade().map(|state| state.snapshot.load()),
+                    &status,
+                    namidb_storage::warm_status::CountSeedBudget::from_env(),
+                )
+            );
+            prefetched
         };
         tokio::select! {
             biased;
@@ -1751,11 +1768,17 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
                     deferred_ms = summary.deferred.as_millis() as u64,
                     "prefetched namespace read metadata"
                 ),
-                Err(error) => tracing::warn!(
-                    namespace = %namespace,
-                    error = %error,
-                    "namespace metadata prefetch stopped"
-                ),
+                Err(error) => {
+                    status.fail_unfinished(
+                        namidb_storage::warm_status::PREFETCH_PHASES,
+                        &error.to_string(),
+                    );
+                    tracing::warn!(
+                        namespace = %namespace,
+                        error = %error,
+                        "namespace metadata prefetch stopped"
+                    );
+                }
             },
         }
         // The follow loop below must not keep this snapshot (its memtable)
