@@ -1164,16 +1164,19 @@ impl NamespaceRegistry {
                         }
                     }
                     if sweep.sweep_due(tick_index) {
-                        // Do not sweep immutable compaction outputs while an
-                        // active or pending pass can still be between upload
-                        // and manifest install.
-                        s.compaction_scheduler.wait_idle().await;
-                        // A trigger can arrive immediately after `wait_idle`.
-                        // The fair write guard closes that race: compaction
-                        // holds a read guard across prepare+install, so no
-                        // unreferenced output can be uploaded while deletion
-                        // is in progress.
-                        let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
+                        // The fair write guard keeps every compaction pass
+                        // out while the sweep deletes: a pass holds the read
+                        // side across prepare+install, so no unreferenced
+                        // output can be uploaded meanwhile. The sweep waits
+                        // a bounded time for the burst to drain and then
+                        // runs between two passes (3.8 W11: an unbounded
+                        // wait for idle never ended under sustained ingest).
+                        let entry = s
+                            .compaction_scheduler
+                            .periodic_sweep_guard(crate::maintenance::sweep_idle_wait())
+                            .await;
+                        entry.observe(&ns, &metrics);
+                        let _sweep_guard = entry.guard;
                         // Orphan sweep — no writer lock; the retention horizon
                         // (RFC-027) keeps it from deleting a body a live
                         // reader still references. The clock probe, then the

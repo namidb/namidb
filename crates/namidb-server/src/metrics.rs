@@ -390,6 +390,12 @@ struct SweepGuardMetrics {
     thin_deleted: AtomicU64,
     thin_bytes_deleted: AtomicU64,
     thin_skipped_live: AtomicU64,
+    /// 3.8 W11: periodic sweeps by how they entered (`[idle, between_passes]`).
+    periodic_entries: [AtomicU64; 2],
+    /// 3.8 W11: time periodic sweeps waited for their guard, in microseconds.
+    periodic_wait_us: AtomicU64,
+    /// 3.8 W11: when the latest periodic sweep started (Unix seconds).
+    periodic_last_unix: AtomicU64,
 }
 
 /// One namespace's object-store footprint as its last sweep listed it.
@@ -459,6 +465,22 @@ impl Metrics {
         self.sweep_guards
             .unclaimed_admin_sweeps
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 3.8 W11: count one periodic sweep that got its guard after `waited`,
+    /// with the compaction scheduler idle or between two passes of a burst
+    /// that had not drained within `NAMIDB_SWEEP_IDLE_WAIT`.
+    pub fn observe_periodic_sweep_entry(&self, between_passes: bool, waited: Duration) {
+        let g = &self.sweep_guards;
+        g.periodic_entries[usize::from(between_passes)].fetch_add(1, Ordering::Relaxed);
+        g.periodic_wait_us.fetch_add(
+            u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        g.periodic_last_unix.store(now, Ordering::Relaxed);
     }
 
     /// Cycles skipped for `reason` so far (tests and the admin surface).
@@ -1091,6 +1113,41 @@ impl Metrics {
             let _ = writeln!(out, "# TYPE {name}_total counter");
             let _ = writeln!(out, "{name}_total {}", value.load(Ordering::Relaxed));
         }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_periodic_total Periodic orphan sweeps by how they started: with the compaction scheduler idle, or between two passes of a burst that did not drain within NAMIDB_SWEEP_IDLE_WAIT."
+        );
+        let _ = writeln!(out, "# TYPE namidb_sweep_periodic_total counter");
+        for (entry, i) in [("idle", 0), ("between_passes", 1)] {
+            let _ = writeln!(
+                out,
+                "namidb_sweep_periodic_total{{entry=\"{entry}\"}} {}",
+                guards.periodic_entries[i].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_periodic_wait_seconds_total Time periodic sweeps waited for the compaction scheduler before they started."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE namidb_sweep_periodic_wait_seconds_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "namidb_sweep_periodic_wait_seconds_total {:.6}",
+            guards.periodic_wait_us.load(Ordering::Relaxed) as f64 / 1e6
+        );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_periodic_last_start_seconds Unix time the latest periodic orphan sweep started (0 = none yet)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_sweep_periodic_last_start_seconds gauge");
+        let _ = writeln!(
+            out,
+            "namidb_sweep_periodic_last_start_seconds {}",
+            guards.periodic_last_unix.load(Ordering::Relaxed)
+        );
 
         out
     }

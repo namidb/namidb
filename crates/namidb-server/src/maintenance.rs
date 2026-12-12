@@ -13,7 +13,7 @@
 //! compaction basis from retaining a large manifest while it waits.
 
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use namidb_storage::{CompactionOutcome, JanitorReport, SnapshotCell, SweepOptions, WriterSession};
 use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -95,6 +95,58 @@ struct TextReanalysisSlot {
     /// Segments of that index the new base replaces.
     prefix: usize,
     started: Instant,
+}
+
+/// What [`CompactionScheduler::periodic_sweep_guard`] got (3.8 W11).
+pub(crate) struct PeriodicSweepEntry<'a> {
+    /// The sweep guard: no compaction pass runs while it is held.
+    pub(crate) guard: RwLockWriteGuard<'a, ()>,
+    /// The burst had not drained within the idle wait (or a pass was queued
+    /// when the guard came): the sweep runs between two passes.
+    pub(crate) between_passes: bool,
+    /// From the start of the wait to the guard.
+    pub(crate) waited: Duration,
+}
+
+impl PeriodicSweepEntry<'_> {
+    /// Count the entry and log a sweep that runs between passes.
+    pub(crate) fn observe(&self, namespace: &str, metrics: &Metrics) {
+        metrics.observe_periodic_sweep_entry(self.between_passes, self.waited);
+        if self.between_passes {
+            info!(
+                namespace,
+                waited_ms = self.waited.as_millis() as u64,
+                "compaction is still busy; the orphan sweep runs between two passes"
+            );
+        }
+    }
+}
+
+/// Default of `NAMIDB_SWEEP_IDLE_WAIT` (3.8 W11).
+pub(crate) const DEFAULT_SWEEP_IDLE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a periodic sweep waits for the compaction scheduler to go idle
+/// before it runs between two passes instead (`NAMIDB_SWEEP_IDLE_WAIT`, a
+/// duration such as `30s`; default 30 s; `0s` never waits for idle).
+pub(crate) fn sweep_idle_wait() -> Duration {
+    static WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        parse_sweep_idle_wait(std::env::var("NAMIDB_SWEEP_IDLE_WAIT").ok().as_deref())
+    })
+}
+
+fn parse_sweep_idle_wait(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => DEFAULT_SWEEP_IDLE_WAIT,
+        Some(raw) => humantime::parse_duration(raw).unwrap_or_else(|e| {
+            warn!(
+                value = raw,
+                error = %e,
+                "NAMIDB_SWEEP_IDLE_WAIT is not a duration; using the default"
+            );
+            DEFAULT_SWEEP_IDLE_WAIT
+        }),
+    }
 }
 
 /// Extra age a sweep must leave to objects while a re-analysis runs, beyond
@@ -266,6 +318,44 @@ impl CompactionScheduler {
     /// caller lists and deletes orphaned immutable objects.
     pub(crate) async fn sweep_guard(&self) -> RwLockWriteGuard<'_, ()> {
         self.maintenance_gate.write().await
+    }
+
+    /// The sweep guard for a periodic sweep (3.8 W11). Waits at most
+    /// `idle_wait` for the current burst to drain, then takes the guard
+    /// whether or not it drained.
+    ///
+    /// What makes the sweep safe is the guard, not idleness: every pass
+    /// (worker, first-build lane, admin drain) holds the read side of
+    /// `maintenance_gate` from its basis to its install, or to the discard
+    /// of an abandoned prepare's uploads, so while the write side is held no
+    /// pass is between an upload and its install. The gate is fair, so the
+    /// guard comes as soon as the running pass ends and the next pass waits
+    /// only for the sweep itself. Waiting for idle first only spares a short
+    /// burst that pause. Under sustained ingest the scheduler never goes
+    /// idle: 3.7 waited for it without a bound, so the sweep never ran and
+    /// superseded objects piled up in the store (and the restore point
+    /// window refresh and the read-fence probe of the same loop stopped
+    /// with it).
+    pub(crate) async fn periodic_sweep_guard(&self, idle_wait: Duration) -> PeriodicSweepEntry<'_> {
+        let started = Instant::now();
+        let drained = tokio::time::timeout(idle_wait, self.wait_idle())
+            .await
+            .is_ok();
+        let guard = self.sweep_guard().await;
+        let between_passes = !drained || self.worker_active();
+        PeriodicSweepEntry {
+            guard,
+            between_passes,
+            waited: started.elapsed(),
+        }
+    }
+
+    /// Whether a compaction worker of this namespace is running or queued.
+    fn worker_active(&self) -> bool {
+        self.state
+            .lock()
+            .expect("compaction scheduler poisoned")
+            .worker_active
     }
 
     /// `options` for a sweep of this namespace now. A running re-analysis
@@ -3501,6 +3591,264 @@ mod tests {
         {
             self.inner.delete_stream(locations)
         }
+    }
+
+    /// 3.8 W11: `NAMIDB_SWEEP_IDLE_WAIT` parses durations; anything else
+    /// keeps the default.
+    #[test]
+    fn the_sweep_idle_wait_parses_durations() {
+        assert_eq!(parse_sweep_idle_wait(None), DEFAULT_SWEEP_IDLE_WAIT);
+        assert_eq!(parse_sweep_idle_wait(Some(" ")), DEFAULT_SWEEP_IDLE_WAIT);
+        assert_eq!(parse_sweep_idle_wait(Some("0s")), Duration::ZERO);
+        assert_eq!(parse_sweep_idle_wait(Some("2m")), Duration::from_secs(120));
+        assert_eq!(parse_sweep_idle_wait(Some("soon")), DEFAULT_SWEEP_IDLE_WAIT);
+    }
+
+    /// 3.8 W11: under sustained ingest the scheduler never goes idle. The
+    /// periodic sweep still gets its guard, between two passes: it waits
+    /// for the running pass to end (never starts during one) and keeps the
+    /// next pass out until it is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_periodic_sweep_runs_between_passes_when_compaction_never_goes_idle() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let metrics = Metrics::new("test", Duration::ZERO);
+
+        // Idle: the guard comes at once.
+        let entry = tokio::time::timeout(
+            Duration::from_secs(5),
+            scheduler.periodic_sweep_guard(Duration::from_secs(60)),
+        )
+        .await
+        .expect("an idle scheduler gives the guard at once");
+        assert!(!entry.between_passes);
+        entry.observe("ns", &metrics);
+        drop(entry);
+
+        // A worker that always has another pass to run, as under sustained
+        // ingest: the 3.7 wait for idle never ends.
+        assert_eq!(
+            scheduler.admit(CompactionTrigger::Reactive),
+            Admission::StartWorker
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), scheduler.wait_idle())
+                .await
+                .is_err(),
+            "the scheduler must look busy"
+        );
+
+        // A pass runs: it holds the read side from its basis to its install.
+        let (in_pass_tx, in_pass_rx) = tokio::sync::oneshot::channel();
+        let pass_done = Arc::new(AtomicBool::new(false));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let _guard = scheduler.compaction_guard().await;
+                in_pass_tx.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                pass_done.store(true, Ordering::SeqCst);
+            })
+        };
+        in_pass_rx.await.unwrap();
+        let entry = tokio::time::timeout(
+            Duration::from_secs(10),
+            scheduler.periodic_sweep_guard(Duration::from_millis(50)),
+        )
+        .await
+        .expect("the sweep must not wait for an idle that never comes");
+        assert!(
+            pass_done.load(Ordering::SeqCst),
+            "the sweep started while a pass was between its basis and its install"
+        );
+        assert!(entry.between_passes);
+        assert!(
+            entry.waited >= Duration::from_millis(200),
+            "{:?}",
+            entry.waited
+        );
+        pass.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), scheduler.compaction_guard())
+                .await
+                .is_err(),
+            "the next pass must wait for the sweep"
+        );
+        entry.observe("ns", &metrics);
+        drop(entry);
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), scheduler.compaction_guard())
+                .await
+                .expect("the next pass starts once the sweep ends"),
+        );
+        scheduler.worker_dropped();
+
+        let text = metrics.render();
+        assert!(
+            text.contains("namidb_sweep_periodic_total{entry=\"idle\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("namidb_sweep_periodic_total{entry=\"between_passes\"} 1"),
+            "{text}"
+        );
+        assert!(!text.contains("namidb_sweep_periodic_last_start_seconds 0\n"));
+    }
+
+    /// 3.8 W11, end to end: while compaction stays busy, the periodic sweep
+    /// waits for the running pass to install, keeps what a reader pinned to
+    /// an older manifest still needs, and reclaims the merged-away inputs
+    /// once that reader lets go. The data stays readable throughout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_periodic_sweep_reclaims_merged_inputs_while_compaction_stays_busy() {
+        let (_unused, paths) =
+            namidb_storage::parse_uri("memory://maintenance-sweep-under-load").unwrap();
+        let blocking = Arc::new(BlockFirstSstGet {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            should_block: AtomicBool::new(false),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let store: Arc<dyn ObjectStore> = blocking.clone();
+        let writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let state = Arc::new(AppState::new(
+            writer,
+            None,
+            "maintenance-sweep-under-load".into(),
+        ));
+        let ids = [NodeId::new(), NodeId::new()];
+        for (id, name) in ids.iter().zip(["first", "second"]) {
+            tokio::time::timeout(Duration::from_secs(30), commit_and_flush(&state, *id, name))
+                .await
+                .expect("setup flush must not block on the SST barrier");
+        }
+        let inputs =
+            namidb_storage::manifest_object_paths(state.writer.lock().await.current_manifest());
+        assert!(!inputs.is_empty());
+        let listed = || async {
+            use futures::TryStreamExt;
+            store
+                .list(None)
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        let present = |all: &[String], rel: &str| all.iter().any(|path| path.ends_with(rel));
+        // A reader that started before the merge.
+        let pinned = state.snapshot.load();
+
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        blocking.should_block.store(true, Ordering::SeqCst);
+        let worker = request_for_state(&state, &scheduler, CompactionTrigger::Reactive)
+            .expect("the trigger starts the worker");
+        tokio::time::timeout(Duration::from_secs(10), blocking.started.notified())
+            .await
+            .expect("the pass reaches its first input GET");
+
+        let manifest_store = namidb_storage::ManifestStore::new(store.clone(), paths.clone());
+        let settings = SweepSettings {
+            superseded_min_age: Duration::ZERO,
+            ..SweepSettings::default()
+        };
+        let sweep_once = {
+            let state = Arc::clone(&state);
+            let manifest_store = manifest_store.clone();
+            move || {
+                let state = Arc::clone(&state);
+                let manifest_store = manifest_store.clone();
+                async move {
+                    let entry = state
+                        .compaction_scheduler
+                        .periodic_sweep_guard(Duration::from_millis(50))
+                        .await;
+                    let horizon = state.snapshot.retention_horizon();
+                    let report = run_sweep(
+                        &manifest_store,
+                        settings.options(horizon),
+                        &state.namespace,
+                        &state.metrics,
+                    )
+                    .await
+                    .expect("sweep");
+                    (entry.between_passes, report)
+                }
+            }
+        };
+        let first = tokio::spawn(sweep_once());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !first.is_finished(),
+            "the sweep must not run while a pass is between its basis and its install"
+        );
+        blocking.release.notify_one();
+        let (between_passes, report) = tokio::time::timeout(Duration::from_secs(30), first)
+            .await
+            .expect("the sweep runs once the pass has installed")
+            .unwrap();
+        assert!(between_passes, "the worker was still active");
+        // Only what no retained version needs (the flushed WAL segments, the
+        // retired manifest bodies) may go; the inputs are checked below.
+        assert_eq!(report.orphans_deleted, 0, "{report:?}");
+        tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .expect("the worker ends")
+            .unwrap();
+        let merged =
+            namidb_storage::manifest_object_paths(state.writer.lock().await.current_manifest());
+        assert!(
+            inputs.iter().any(|rel| !merged.contains(rel)),
+            "the pass must have merged its inputs away"
+        );
+        let all = listed().await;
+        for rel in &inputs {
+            assert!(
+                present(&all, rel),
+                "{rel} is still needed by the pinned reader"
+            );
+        }
+        for id in ids {
+            assert!(pinned
+                .borrow()
+                .lookup_node("Person", id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        drop(pinned);
+
+        // Compaction stays busy: the scheduler never goes idle again.
+        assert_eq!(
+            scheduler.admit(CompactionTrigger::Periodic),
+            Admission::StartWorker
+        );
+        let (between_passes, report) = tokio::time::timeout(Duration::from_secs(30), sweep_once())
+            .await
+            .expect("the sweep must not wait for an idle that never comes");
+        assert!(between_passes);
+        assert!(report.superseded_reclaimed > 0, "{report:?}");
+        let all = listed().await;
+        for rel in inputs.iter().filter(|rel| !merged.contains(*rel)) {
+            assert!(
+                !present(&all, rel),
+                "merged-away input {rel} must be reclaimed"
+            );
+        }
+        for rel in &merged {
+            assert!(present(&all, rel), "live object {rel} must stay");
+        }
+        let current = state.snapshot.load();
+        for id in ids {
+            assert!(current
+                .borrow()
+                .lookup_node("Person", id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        scheduler.worker_dropped();
     }
 
     async fn run_nodes_pass(state: &AppState) -> namidb_storage::Result<CompactionPass> {

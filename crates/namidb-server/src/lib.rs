@@ -2401,19 +2401,25 @@ pub async fn run_with_memory_limits(
                     None,
                 );
                 let sweep_due = sweep.sweep_due(tick_index);
-                // Sweep only after the entire active+pending burst is idle;
-                // otherwise it can race immutable outputs uploaded by the
-                // off-lock prepare before their manifest install.
-                if sweep_due {
-                    state_for_maint.compaction_scheduler.wait_idle().await;
-                }
-                // `wait_idle` is only a point-in-time observation. Take the
-                // scheduler's fair write guard as well so a reactive trigger
-                // racing this boundary either finishes before the sweep or
-                // waits until deletion has completed. A tick that only
-                // refreshes the window takes it too, so the refresh never
-                // races an admin sweep's.
-                let _sweep_guard = state_for_maint.compaction_scheduler.sweep_guard().await;
+                // The scheduler's fair write guard keeps every compaction
+                // pass out while the sweep lists and deletes: a pass holds
+                // the read side from its basis to its install, so none is
+                // between an upload and its install. A sweep first waits a
+                // bounded time for the burst to drain, then runs between
+                // two passes (3.8 W11: 3.7 waited for idle without a bound,
+                // and under sustained ingest the sweep never ran). A tick
+                // that only refreshes the window takes the guard too, so
+                // the refresh never races an admin sweep's.
+                let _sweep_guard = if sweep_due {
+                    let entry = state_for_maint
+                        .compaction_scheduler
+                        .periodic_sweep_guard(maintenance::sweep_idle_wait())
+                        .await;
+                    entry.observe(&state_for_maint.namespace, &state_for_maint.metrics);
+                    entry.guard
+                } else {
+                    state_for_maint.compaction_scheduler.sweep_guard().await
+                };
                 // Orphan sweep — no writer lock. The `max_level` arg is only a
                 // floor now: sweep_orphans scans up to the deepest level any
                 // retained manifest occupies, so L2+ compaction outputs are

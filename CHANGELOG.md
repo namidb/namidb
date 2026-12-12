@@ -473,6 +473,22 @@ crates.io release will establish and document that API explicitly.
     the current pointer, whatever their age.
   - Multi-tenant eviction settles an owed pointer before it lets the
     namespace go.
+- **The periodic orphan sweep also runs under sustained ingest (W11).**
+  Before, it waited for the compaction scheduler to go idle with no limit.
+  During a long load the scheduler never goes idle, so the sweep never ran
+  and superseded objects (merged-away SSTs, flushed WAL segments, retired
+  manifest versions) piled up in the store. The restore point window
+  refresh and the read-fence probe of the same loop stopped with it. Now
+  the sweep waits at most
+  `NAMIDB_SWEEP_IDLE_WAIT` (default `30s`) for idle. After that it takes the
+  same fair guard as before, which comes as soon as the running pass has
+  installed. The sweep then runs between two passes, and the next pass
+  waits for it. Every pass holds that guard from its basis to its install,
+  so no pass is between an upload and its install while the sweep deletes.
+  The retention horizon, the age guards and the restore point window are
+  unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"}`,
+  `namidb_sweep_periodic_wait_seconds_total` and
+  `namidb_sweep_periodic_last_start_seconds`.
 
 ## [3.7.0] - 2026-12-08
 
