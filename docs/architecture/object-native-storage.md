@@ -293,8 +293,9 @@ gates.
 
 The plan in `cache_budget` gives each tier a fixed share of
 `NAMIDB_CACHE_MAX_BYTES`. A workload rarely needs every tier at once: in the
-paid 3-node test a search-only node left 17 GiB of a 64 GiB plan idle in the
-node-view and CSR shares while its range pages evicted. Since 3.8 a governor
+paid 3-node test's text cell on 64 GiB nodes, 17 GiB of the 24 GiB cache
+maximum sat idle, most of it in the empty node-view and CSR shares, while the
+range tier was full. Since 3.8 a governor
 thread (`cache_governor`) lets four tiers lend and borrow inside the same sum:
 the RAM tier of the range cache (resized through the same lock and capacity
 word as the NVMe index reservation), decoded full-text blocks, node views

@@ -3,8 +3,9 @@
 //! [`crate::cache_budget`] gives every tier of `NAMIDB_CACHE_MAX_BYTES` a
 //! fixed share. A workload rarely needs every tier at once: a search-only
 //! process leaves the node-view and graph-topology (CSR) shares empty while
-//! its range pages and decoded posting blocks evict, and the paid 3-node
-//! test measured 17 GiB of a 64 GiB plan idle while the range tier was full.
+//! its range pages and decoded posting blocks evict (in the paid 3-node
+//! test's text cell, 17 GiB of a 24 GiB cache maximum sat idle while the
+//! range tier was full).
 //! The governor here lets four tiers lend and borrow inside the same sum:
 //!
 //! | tier          | how it is resized                                  |

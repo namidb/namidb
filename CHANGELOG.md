@@ -334,6 +334,81 @@ crates.io release will establish and document that API explicitly.
   `namidb_filter_membership_partition_total{outcome}`,
   `namidb_filter_membership_warm_total{outcome}` and the gauge
   `namidb_filter_membership_builds{state}`.
+- Elastic cache budget (S9): the cache tiers inside
+  `NAMIDB_CACHE_MAX_BYTES` now lend unused room to a tier that is full and
+  missing. In 3.7 each tier kept a fixed share: in the paid 3-node test's
+  text cell on 64 GiB nodes, 17 GiB of the 24 GiB cache maximum sat idle,
+  most of it in the empty node-view and CSR shares, while the range tier was
+  full. A governor thread moves at most 2 % of the maximum per second
+  (`NAMIDB_CACHE_REBALANCE_MS`) between the RAM range pages, decoded
+  full-text blocks, node views and CSR adjacency. Only free room is lent, never below a quarter of a tier's
+  planned share, and a lender that fills up and misses takes its share back,
+  so the targets settle instead of oscillating. The sum never exceeds the
+  plan. The SST, search-index, index-page, label-member and projected-read
+  tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores 3.7.
+  Also new:
+  - Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, default 900, `0` off): node views,
+    decoded text blocks and CSRs unused for the period are evicted while the
+    tier holds more than a quarter of its share. The range RAM tier's target
+    drops by a tenth of its share per idle period, to that quarter, while it
+    misses at most one lookup in a thousand.
+  - Node views of superseded node-data generations are dropped by a sweep
+    every `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS` (default 5, `0` off). Every node
+    commit moves later snapshots to a new generation, so their views are read
+    again, and 3.7 kept the old ones until capacity eviction.
+  - Under memory pressure the watchdog first sheds part of these tiers (least
+    valuable first, at most half of each) and clears every cache only if that
+    is not enough (`NAMIDB_CACHE_RECLAIM_SHED=0` restores 3.7).
+  - A replica process no longer creates the process-wide node-view cache. Its
+    followers' private caches divide the node-view share inside the maximum
+    (`replica_node_views` now reports `budget="cache_max"`). In 3.7 each
+    follower took a share on top of the maximum.
+  - `NAMIDB_SEARCH_HYDRATE_PROJECTED=1` (opt-in) makes id-only search
+    (`RETURN node.id`) try the projected property route before whole
+    records. It stays off: on the set below the route declined every top-k
+    chunk, and the attempt cost 2-7 % of engine CPU.
+
+  Measured on the build box against a store with 20 ms added latency: 200k NQ
+  passages paired with 768-d Cohere embeddings, FULLTEXT and VECTOR indexes, a
+  1 GiB cache with a RAM-only range tier, the engine on 16 cores, 16
+  connections, 40 s per kind after a warm pass. Before is the lane head
+  before S9 (`24a17fbe`).
+
+  | Measure | before | 3.8 | 3.8, `NAMIDB_CACHE_ELASTIC=off` |
+  |---|---|---|---|
+  | BM25: statements/s, p99, GETs per statement | 1678, 74.5 ms, 0.101 | 4184, 20.5 ms, 0.019 | 1555, 78.3 ms, 0.110 |
+  | Vector: statements/s, p99, GETs per statement | 183, 175 ms, 27.4 | 403, 85.9 ms, 10.6 | 166, 191 ms, 27.5 |
+  | Hybrid: statements/s, p99, GETs per statement | 46.0, 804 ms, 106.5 | 71.1, 418 ms, 71.3 | 43.7, 823 ms, 107.1 |
+  | Tier targets after the run: range pages / text blocks / node views / adjacency | 163 / 25 / 268 / 58 MB (fixed) | 329 / 87 / 84 / 15 MB | 163 / 25 / 268 / 58 MB |
+
+  The governor moved 231 MB in the warm pass, mostly from the node-view and
+  CSR shares, which this workload barely used, to the range and text tiers.
+  Store reads per statement fell by 81 % for BM25 and by 61 % for vector
+  search. With the switch off the binary measured within 10 % of before
+  (single runs).
+
+  Superseded generations: 20,000 `:Item` nodes, one 50-node `SET` and then
+  3 s of 8-thread reads of the whole label, 40 rounds. Before, the node-view
+  tier filled to its 268 MB share by round 8 and stayed full. With the 5 s
+  sweep it held 64-128 MB, and RSS peaked at 807 MB instead of 1144 MB (796
+  instead of 976 MB at the end). Reads were 274 statements/s over rounds
+  11-40, against 270 before. With a 30 s sweep the tier borrowed from the
+  idle range and text tiers, grew to 394 MB and stayed full, which is why
+  the default is 5 s. Idle ageing with `NAMIDB_CACHE_IDLE_SECS=60`,
+  after the warm pass and 150 s idle: decoded text blocks went from 82 to
+  6 MB, node views from 82 to 67 MB and the range target from 329 to 313 MB.
+  RSS fell by 191 MB, against 178 MB before with nothing evicted, so most of
+  the RSS drop is the allocator's, not the eviction's. New series:
+  `namidb_cache_tier_target_bytes{tier}`,
+  `namidb_cache_governor_moves_total`,
+  `namidb_cache_governor_moved_bytes_total`,
+  `namidb_cache_governor_idle_decays_total`,
+  `namidb_cache_governor_idle_evicted_entries_total`,
+  `namidb_cache_governor_idle_evicted_bytes_total`,
+  `namidb_node_cache_dead_generation_entries_total`,
+  `namidb_node_cache_dead_generation_bytes_total`,
+  `namidb_cache_governor_shed_bytes_total` and
+  `namidb_memory_reclaim_passes_total{outcome="shed"}`.
 
 ## [3.7.0] - 2026-12-08
 
