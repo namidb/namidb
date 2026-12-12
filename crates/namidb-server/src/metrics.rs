@@ -1556,6 +1556,7 @@ impl Metrics {
         render_rel_read(&mut out);
         render_traversal_shapes(&mut out);
         render_ic_routes(&mut out);
+        render_late_bind(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
         render_label_members(&mut out);
@@ -4047,6 +4048,30 @@ fn render_ic_routes(out: &mut String) {
         "namidb_id_chain_late_proof_total {}",
         namidb_query::exec::id_chain::late_proof_counter()
     );
+}
+
+fn render_late_bind(out: &mut String) {
+    use std::fmt::Write as _;
+    let c = namidb_query::exec::late_bind::late_bind_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_late_bind_total Expand targets bound below a grouping or a top-k with \
+         only what is read there and hydrated where they are read (3.8): hydrations = \
+         (alias, operator) hydrations run; nodes = distinct nodes they read; rows = rows they \
+         rewrote; pruned = rows a top-k left out by its leading keys before hydrating; \
+         fallbacks = top-ks that went back to their plain routes (input past the row cap or \
+         the memory budget)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_late_bind_total counter");
+    for (event, value) in [
+        ("hydrations", c.hydrations),
+        ("nodes", c.nodes),
+        ("rows", c.rows),
+        ("pruned", c.pruned),
+        ("fallbacks", c.fallbacks),
+    ] {
+        let _ = writeln!(out, "namidb_late_bind_total{{event=\"{event}\"}} {value}");
+    }
 }
 
 fn render_correlated_reuse(out: &mut String) {

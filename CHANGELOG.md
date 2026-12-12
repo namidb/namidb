@@ -175,6 +175,44 @@ crates.io release will establish and document that API explicitly.
   from a 30 s timeout to 25.4 s; warm runs on that store, Interactive 10
   from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL MATCH`
   stage from 2,215 ms to 1,785 ms.
+- **Nodes read below a grouping or a top-k only by identity or a few
+  properties are hydrated where the statement reads them (Q8).** An
+  expansion bound its target with every property the whole statement reads,
+  on every row. Now a target that, below a grouping (as its key or inside a
+  `FirstBy` fold) or a `LIMIT`ed `ORDER BY`, is compared, counted, grouped,
+  deduplicated, expanded from or read through a few properties is bound
+  there with only those properties (an id-only stub when none, labels still
+  proved) and hydrated, in one batched read of the distinct nodes, in the
+  rows that operator hands up; when the `ORDER BY` itself reads the node,
+  in the rows it ranks, after leaving out those behind the window by its
+  leading keys when the keys after them cannot raise (`ORDER BY postCount
+  DESC, forum.id`). The value then held is the one the plain path binds, so
+  answers, order and errors are unchanged. LDBC Interactive 7's liker and
+  message, 11's friend and company, 5's forum, 4's tag and 10's city and
+  friend are bound late. A top-k whose materialised input would pass the
+  row cap or the memory budget goes back to its 3.7 routes. Not with
+  `NAMIDB_FACTORIZE=1`, nor in writing statements, UNION, procedures or
+  vector search. EXPLAIN adds a `# late binding:` line per alias.
+  `NAMIDB_LATE_BIND=0` restores 3.7. See
+  `docs/architecture/late-binding.md`.
+- Measured for the entry above on the LDBC SF1 subset with posts and
+  comments (3.18 M nodes, 9.03 M relationships), release builds, server
+  pinned to 30 cores of a shared 96-core arm64 host, first 10
+  official parameters; base = the build before this change. Warm, local
+  file store (3 rounds x 3 passes, median): Interactive 2 from 144 ms to
+  106 ms, 7 from 31.1 to 25.2 ms, 10 from 124 to 120 ms, 11 from 23.6 to
+  17.5 ms; 1, 4, 5, 6, 12 and 14 unchanged (within 2%), and with
+  `NAMIDB_LATE_BIND=0` every statement within noise of the base. Nodes
+  hydrated over the measured passes of those ten statements: 2.77 M to
+  1.72 M. Answers identical
+  for all 210 statement x parameter pairs of Interactive 1-14 and Short
+  1-7. Against an S3-compatible store with 20 ms added per request (first 5
+  parameters, a fresh server per run): the first run of each statement,
+  Interactive 5 from 86.8 s to 64.8 s in all, 7 from 15.8 to 13.7 s, 11
+  from 1.19 to 0.81 s, 2, 4 and 10 within 5%; repeated runs (median),
+  Interactive 7 from 136 to 76 ms, 10 from 531 to 270 ms, 11 from 18.6 to
+  14.1 ms, 5 from 1,243 to 1,304 ms (the late read of the twenty ranked
+  forums is one more dependent store request), 2 and 4 within 5%.
 
 ### Added
 
@@ -271,6 +309,10 @@ crates.io release will establish and document that API explicitly.
   windows handed back to the row-by-row loop) and
   `namidb_id_chain_late_proof_total` (id-only chain walks with the late
   proof) (Q7).
+- Metric `namidb_late_bind_total{event="hydrations"|"nodes"|"rows"|"pruned"|"fallbacks"}`
+  (late-binding hydrations run, distinct nodes they read, rows they
+  rewrote, rows a top-k left out before hydrating, top-ks that went back to
+  their 3.7 routes) (Q8).
 
 ### Fixed
 

@@ -261,6 +261,12 @@ pub async fn execute_factor_path(
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     let routing = crate::exec::routing_cache::routing(plan);
+    // 3.8: the factorised operators do not run late-binding hydrations.
+    let routing = if routing.late.is_empty() {
+        routing
+    } else {
+        Arc::new(PlanRouting::analyze_without_late(plan))
+    };
     let mem_base = crate::exec::memory::frame_base();
     let set = execute_factor_inner_with_routing(plan, snapshot, params, None, &routing).await?;
     crate::exec::limits::check_row_cap(set.cardinality())?;
@@ -297,9 +303,16 @@ pub(crate) fn execute_inner_with_routing<'a>(
         // boundary; only what this operator hands over as it returns.
         crate::exec::memory::clear_handed();
         // 3.6 fpl: a memory stop names the operator it happened in.
-        let result = execute_operator(plan, snapshot, params, outer, routing)
+        let mut result = execute_operator(plan, snapshot, params, outer, routing)
             .await
             .map_err(|e| crate::exec::memory::attribute(e, plan.operator_name(), None));
+        // 3.8 (`exec::late_bind`): the nodes bound late below this operator
+        // are hydrated in the rows it hands up.
+        if let Some(hydrations) = routing.late.hook(plan) {
+            if let Ok(rows) = result {
+                result = crate::exec::late_bind::hydrate(rows, hydrations, snapshot).await;
+            }
+        }
         // Row-cap guard: bound the rows any single operator hands up. This
         // covers every operator uniformly (NodeScan, Expand, CrossProduct,
         // HashJoin, Unwind, ...); the most explosive producers also fail
@@ -1549,6 +1562,32 @@ pub(crate) fn execute_topn_window<'a>(
     routing: &'a PlanRouting,
 ) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
     async move {
+        // 3.8 (`exec::late_bind`): keys that read nodes bound late below
+        // rank the materialised input after those nodes are hydrated.
+        if let Some(hydrations) = routing.late_plan().pre_hook(input) {
+            match execute_inner_with_routing(input, snapshot, params, outer, routing).await {
+                Ok(rows) => {
+                    let rows = crate::exec::late_bind::prune_for_window(
+                        rows, keys, skip, limit, hydrations, params,
+                    )?;
+                    let rows = crate::exec::late_bind::hydrate(rows, hydrations, snapshot).await?;
+                    return topn_sort_window(rows, keys, skip, limit, params);
+                }
+                // Too large to hold: the 3.7 routes (streamed, paged) with
+                // the plain bindings.
+                Err(ExecError::RowCap(_) | ExecError::MemoryLimit(_))
+                    if routing.late_fallback().is_some() =>
+                {
+                    crate::exec::late_bind::record_fallback();
+                    let fallback = routing.late_fallback().expect("checked above");
+                    return execute_topn_window(
+                        input, keys, skip, limit, snapshot, params, outer, fallback,
+                    )
+                    .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         // LIMIT-pushdown: with no ORDER BY (keys empty) and a finite
         // limit, the child only needs its first `skip + limit` rows.
         // Run it under a row budget (`execute_capped`) so an
@@ -1650,12 +1689,26 @@ pub(crate) fn execute_topn_window<'a>(
                 return Ok(rows);
             }
         }
-        let mut rows = if keys.is_empty() && limit != u64::MAX {
+        let rows = if keys.is_empty() && limit != u64::MAX {
             let cap = row_window_bound(skip, limit);
             execute_capped(input, snapshot, params, outer, routing, cap).await?
         } else {
             execute_inner_with_routing(input, snapshot, params, outer, routing).await?
         };
+        topn_sort_window(rows, keys, skip, limit, params)
+    }
+    .boxed()
+}
+
+/// The window `skip`/`limit` (`u64::MAX`: none) of `rows` in `keys` order.
+fn topn_sort_window(
+    mut rows: Vec<Row>,
+    keys: &[OrderKey],
+    skip: u64,
+    limit: u64,
+    params: &Params,
+) -> Result<Vec<Row>, ExecError> {
+    {
         if !keys.is_empty() {
             // Bounded top-k when a finite LIMIT keeps fewer rows than the
             // input has: O(n log k) heap instead of a full O(n log n)
@@ -1690,7 +1743,6 @@ pub(crate) fn execute_topn_window<'a>(
         }
         Ok(out)
     }
-    .boxed()
 }
 
 /// Execute `plan` under an order-insensitive row budget `cap`, used ONLY
@@ -18943,7 +18995,7 @@ pub(crate) fn sort_rows(
     Ok(())
 }
 
-fn compare_keys(a: &[RuntimeValue], b: &[RuntimeValue], keys: &[OrderKey]) -> Ordering {
+pub(crate) fn compare_keys(a: &[RuntimeValue], b: &[RuntimeValue], keys: &[OrderKey]) -> Ordering {
     for (i, k) in keys.iter().enumerate() {
         let desc = matches!(k.direction, crate::parser::OrderDirection::Desc);
         let o = order_for_sort(&a[i], &b[i], desc);
@@ -23644,10 +23696,39 @@ pub(crate) struct PlanRouting {
     /// relationship variable (keyed by its address in the analysed plan),
     /// the predicates of the Filters right above it, innermost first.
     rel_filters: HashMap<usize, Vec<Expression>>,
+    /// 3.8 (`exec::late_bind`): Expand targets bound below a grouping or a
+    /// top-k with only what is read there, and hydrated in the rows that
+    /// operator hands up.
+    late: crate::exec::late_bind::LatePlan,
+    /// 3.8: the same analysis without late binding, when a top-k hydrates
+    /// the rows it ranks: that top-k reads its input materialised, and goes
+    /// back to its 3.7 routes with this analysis if the materialised input
+    /// would pass the row cap or the memory budget.
+    late_fallback: Option<Arc<PlanRouting>>,
 }
 
 impl PlanRouting {
     pub(crate) fn analyze(plan: &LogicalPlan) -> Self {
+        Self::analyze_with(plan, true)
+    }
+
+    /// [`Self::analyze`] without late binding, for executors that do not
+    /// run its hydrations (the factorised path, the write executor).
+    pub(crate) fn analyze_without_late(plan: &LogicalPlan) -> Self {
+        Self::analyze_with(plan, false)
+    }
+
+    /// 3.8: the late bindings of the analysed plan (`exec::late_bind`).
+    pub(crate) fn late_plan(&self) -> &crate::exec::late_bind::LatePlan {
+        &self.late
+    }
+
+    /// 3.8: see `late_fallback`.
+    pub(crate) fn late_fallback(&self) -> Option<&PlanRouting> {
+        self.late_fallback.as_deref()
+    }
+
+    fn analyze_with(plan: &LogicalPlan, late: bool) -> Self {
         let mut refs: BTreeSet<String> = BTreeSet::new();
         collect_plan_referenced_variables(plan, &mut refs);
         let mut value_refs: BTreeSet<String> = BTreeSet::new();
@@ -23657,6 +23738,26 @@ impl PlanRouting {
         let mut identity_only_aliases = collect_identity_only_aliases(plan, &refs);
         // 3.8: targets collected into lists read only by identity.
         identity_only_aliases.extend(crate::exec::id_lists::identity_list_aliases(plan));
+        let target_projection =
+            crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::TargetProjection);
+        let mut node_projection = if target_projection {
+            crate::optimize::projection_pushdown::required_node_properties(plan)
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        // 3.8: a late alias is bound below its operator with what is read
+        // there only (an id-only stub when nothing is).
+        let late = if late && target_projection {
+            crate::exec::late_bind::analyze(plan, &node_projection, &row_label_aliases)
+        } else {
+            Default::default()
+        };
+        for (alias, below) in &late.below {
+            if below.is_empty() {
+                identity_only_aliases.insert(alias.clone());
+            }
+            node_projection.insert(alias.clone(), Some(below.clone()));
+        }
         Self {
             identity_only_aliases,
             referenced_aliases: refs,
@@ -23665,13 +23766,10 @@ impl PlanRouting {
             transactional_property_reads: plan_requires_transactional_property_reads(plan),
             dead_unwind_sources: collect_dead_unwind_sources(plan),
             unwind_keep: collect_unwind_keep(plan),
-            node_projection: if crate::exec::graph_routes::enabled(
-                crate::exec::graph_routes::Switch::TargetProjection,
-            ) {
-                crate::optimize::projection_pushdown::required_node_properties(plan)
-            } else {
-                std::collections::BTreeMap::new()
-            },
+            node_projection,
+            late_fallback: (!late.pre_hooks.is_empty())
+                .then(|| Arc::new(Self::analyze_with(plan, false))),
+            late,
             length_only_paths: crate::exec::path_length::length_only_paths(plan),
             rel_filters: {
                 let mut out = HashMap::new();

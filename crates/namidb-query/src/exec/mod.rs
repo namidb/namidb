@@ -25,6 +25,7 @@ pub mod id_chain; // 3.7
 pub(crate) mod id_hash; // 3.7
 pub mod id_lists; // 3.8
 pub mod id_pipe; // 3.7
+pub mod late_bind; // 3.8
 pub mod late_expand; // 3.7
 pub mod late_topn;
 pub mod leapfrog;

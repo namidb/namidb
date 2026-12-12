@@ -1136,6 +1136,8 @@ pub fn explain_plan_lines(
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     if !parsed.explain_raw {
         collect_route_notes(plan, snapshot, &mut lines);
+        // 3.8: nodes bound below a grouping or top-k and hydrated above it.
+        lines.extend(crate::exec::late_bind::explain_notes(plan));
     }
     lines
 }

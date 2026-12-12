@@ -424,6 +424,9 @@ async fn memberships() -> WriterSession {
 
 async fn hydrated(w: &WriterSession, q: &str, on: bool) -> (Vec<String>, u64) {
     let _switches = Switches::set(on, on);
+    // 3.8 (Q8): late binding would defer the forum past the grouping and
+    // hide what the prefilter saves; this measures the prefilter alone.
+    namidb_query::exec::late_bind::set_for_tests(Some(false));
     let plan = plan_of(w, q);
     let snapshot = w.snapshot();
     let mut p = Params::new();
@@ -432,6 +435,7 @@ async fn hydrated(w: &WriterSession, q: &str, on: bool) -> (Vec<String>, u64) {
     let rows = execute_with_limits(&plan, &snapshot, &p, None, None)
         .await
         .unwrap();
+    namidb_query::exec::late_bind::set_for_tests(None);
     (rows_text(&rows), thread_expand_hydrated_ids() - before)
 }
 
