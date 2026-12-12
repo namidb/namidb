@@ -324,7 +324,7 @@ lookup in a thousand; the bytes go to the unassigned pool.
 Node views are keyed by the logical node-data generation. A node commit moves
 later snapshots to a higher one, so every older view is dead once the
 snapshots that were open finish, but 3.7 kept them until capacity eviction. A
-sweep every `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS` (30 s) drops the views whose
+sweep every `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS` (5 s) drops the views whose
 generation is below the highest one the previous sweep saw for the same
 namespace (writer and flushed-corpus generations apart); a snapshot still open
 one interval later re-reads what it needs.

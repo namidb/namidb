@@ -42,7 +42,7 @@
 //!
 //! **Dead generations**: node views of superseded node-data generations are
 //! dropped every [`NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS`](NODE_CACHE_DEAD_SWEEP_SECS_ENV)
-//! (30 s; see [`crate::node_cache::NodeViewCache::sweep_dead_generations`]).
+//! (5 s; see [`crate::node_cache::NodeViewCache::sweep_dead_generations`]).
 //!
 //! **Partial reclaim**: [`shed`] evicts part of these tiers, lowest value
 //! first; the server's memory guard calls it before it clears every cache.
@@ -73,7 +73,11 @@ pub const CACHE_RECLAIM_SHED_ENV: &str = "NAMIDB_CACHE_RECLAIM_SHED";
 
 pub const DEFAULT_REBALANCE_MS: u64 = 1_000;
 pub const DEFAULT_IDLE_SECS: u64 = 900;
-pub const DEFAULT_DEAD_SWEEP_SECS: u64 = 30;
+/// 5 s: with a 30 s sweep, a workload that commits nodes every few seconds
+/// kept the node-view tier full of superseded views (the build box run in
+/// the 3.8 changelog); one sweep holds each shard's lock for a scan of its
+/// entries, well under a millisecond per shard.
+pub const DEFAULT_DEAD_SWEEP_SECS: u64 = 5;
 
 /// One tick moves at most `cache max / STEP_DIVISOR` (2 %).
 const STEP_DIVISOR: usize = 50;
