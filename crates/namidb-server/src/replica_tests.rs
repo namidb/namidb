@@ -1168,3 +1168,93 @@ async fn a_released_link_never_writes_a_lease_again() {
     assert_eq!(log.leases.load(Ordering::SeqCst), leases);
     assert!(link.follower.lease_version().await.is_none());
 }
+
+/// 3.8 W8: a replica has no background count seeds, so its warm-up runs the
+/// count reconciliation the first counting statement would run: once
+/// `?ready=warm` answers 200, the first count of a label the manifest cannot
+/// count (two overlapping node SSTs) reads nothing from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_warm_up_reconciles_counts_before_ready() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let paths = paths("rep-warm");
+    let primary_app = build_router(primary(store.clone(), paths.clone()).await);
+    let flush = |app: Router| async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v0/admin/flush")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(send(&app, request).await.status, StatusCode::OK);
+    };
+    cypher(
+        &primary_app,
+        "UNWIND range(1, 300) AS k CREATE (:Doc {k: k})",
+        None,
+    )
+    .await;
+    flush(primary_app.clone()).await;
+    cypher(
+        &primary_app,
+        "MATCH (d:Doc) WHERE d.k = 1 SET d.touched = true",
+        None,
+    )
+    .await;
+    let written = cypher(
+        &primary_app,
+        "UNWIND range(301, 400) AS k CREATE (:Doc {k: k})",
+        None,
+    )
+    .await;
+    flush(primary_app.clone()).await;
+    assert!(written.version.is_some());
+
+    let (replica, log) = replica_on(store.clone(), paths.clone(), settings()).await;
+    let replica = replica.with_warm_up_for_tests(true, Duration::from_secs(60));
+    let app = build_router(replica);
+    let started = std::time::Instant::now();
+    let health = loop {
+        let request = Request::builder()
+            .uri("/v0/health?ready=warm")
+            .body(Body::empty())
+            .unwrap();
+        let answer = send(&app, request).await;
+        if answer.status == StatusCode::OK {
+            break answer.body;
+        }
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            answer.body
+        );
+        assert_eq!(answer.body["code"], "warming", "{}", answer.body);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{}",
+            answer.body
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(health["role"], "replica");
+    let seeds = health["warm"]["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|phase| phase["name"] == "count_seeds")
+        .unwrap()
+        .clone();
+    assert_eq!(seeds["state"], "done", "{health}");
+    assert_eq!(
+        seeds["items"], 1,
+        "the replica reconciled its counts: {seeds}"
+    );
+    let before = log.reads.load(Ordering::SeqCst);
+    let count = cypher(&app, "MATCH (d:Doc) RETURN count(d) AS c", None).await;
+    assert_eq!(int(&count, "c"), 400);
+    assert_eq!(
+        log.reads.load(Ordering::SeqCst) - before,
+        0,
+        "the first count after ready read the store"
+    );
+}

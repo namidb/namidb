@@ -576,12 +576,20 @@ pub const COUNT_SEED_MAX_WAIT_ENV: &str = "NAMIDB_WARM_COUNT_SEED_MAX_WAIT";
 /// Seeds of one label tried at open before it is left to statements.
 const COUNT_SEED_ATTEMPTS: u32 = 3;
 
+/// Env: a read replica reconciles its label counts at open when its node
+/// SSTs hold at most this many rows (default 5,000,000; the reconciliation
+/// keeps every node's id and labels while it runs, about 100 bytes a node).
+pub const COUNT_RECONCILE_MAX_ROWS_ENV: &str = "NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS";
+
 /// Bounds of the open-time count seeds.
 #[derive(Clone, Copy, Debug)]
 pub struct CountSeedBudget {
     pub max_rows: u64,
     pub max_bytes: u64,
     pub max_wait: Duration,
+    /// Replica only: the node rows above which the warm-up does not
+    /// reconcile the label counts.
+    pub max_reconcile_rows: u64,
 }
 
 impl CountSeedBudget {
@@ -590,7 +598,68 @@ impl CountSeedBudget {
             max_rows: env_u64(COUNT_SEED_MAX_ROWS_ENV, 50_000_000),
             max_bytes: env_u64(COUNT_SEED_MAX_BYTES_ENV, 8 << 30),
             max_wait: env_duration(COUNT_SEED_MAX_WAIT_ENV, Duration::from_secs(20)),
+            max_reconcile_rows: env_u64(COUNT_RECONCILE_MAX_ROWS_ENV, 5_000_000),
         }
+    }
+}
+
+/// The replica side of [`warm_count_seeds`]: one `count_nodes` of the first
+/// label the snapshot cannot count, which reconciles and installs every
+/// label's count at the snapshot's version. It runs in a task of its own:
+/// readiness waits for it at most `budget.max_wait`, then it finishes in the
+/// background.
+async fn warm_count_reconcile(
+    pinned: PinnedSnapshot,
+    status: &Arc<WarmStatus>,
+    budget: CountSeedBudget,
+) {
+    const PHASE: &str = PHASE_COUNT_SEEDS;
+    let unknown: Option<String> = {
+        let snapshot = pinned.borrow();
+        snapshot
+            .observed_labels()
+            .into_iter()
+            .find(|label| snapshot.cached_node_count(Some(label)).is_none())
+    };
+    let Some(label) = unknown else {
+        status.finish(PHASE, 0, 0);
+        return;
+    };
+    let rows: u64 = pinned
+        .manifest
+        .index
+        .node_descriptors()
+        .into_iter()
+        .map(|idx| pinned.manifest.manifest.ssts[idx].row_count)
+        .fold(0, u64::saturating_add);
+    if budget.max_reconcile_rows == 0 || rows > budget.max_reconcile_rows {
+        status.skip(
+            PHASE,
+            format!(
+                "replica: {rows} node rows over {COUNT_RECONCILE_MAX_ROWS_ENV} ({}); counts \
+                 left to statements",
+                budget.max_reconcile_rows
+            ),
+        );
+        return;
+    }
+    if memory_tight() {
+        status.skip(PHASE, "memory pressure: counts left to statements");
+        return;
+    }
+    status.begin(PHASE);
+    let task_status = Arc::clone(status);
+    let task = tokio::spawn(async move {
+        let counted = pinned.borrow().count_nodes(Some(&label)).await;
+        match counted {
+            Ok(_) => task_status.finish(PHASE, 0, 1),
+            Err(error) => task_status.fail(PHASE, format!("replica count reconciliation: {error}")),
+        }
+    });
+    if tokio::time::timeout(budget.max_wait, task).await.is_err() {
+        // Still counting: readiness no longer waits; the task records the
+        // phase when it ends.
+        status.release(PHASE);
     }
 }
 
@@ -642,9 +711,16 @@ fn memory_tight() -> bool {
 /// `budget`, recording the [`PHASE_COUNT_SEEDS`] phase on `status`. `load`
 /// returns the namespace's current published snapshot (`None` once it is
 /// gone). Each seed is the same background seed a counting statement starts
-/// (see `Snapshot::count_nodes`), so a statement that counts a label while
-/// its seed runs joins it.
-pub async fn warm_count_seeds<L>(mut load: L, status: &WarmStatus, budget: CountSeedBudget)
+/// (see `Snapshot::count_nodes`); a statement that counts a label before its
+/// seed has finished counts it itself, as before (or, with
+/// `NAMIDB_COUNT_WAIT_FOR_SEED=1`, waits for the seed).
+///
+/// A read replica's snapshot has no background seeds (its cache belongs to
+/// one manifest version): there the warm-up runs, once, the reconciliation
+/// the first counting statement would run (every node's id and labels, all
+/// label counts installed at that version), when the namespace's node rows
+/// are at most [`CountSeedBudget::max_reconcile_rows`].
+pub async fn warm_count_seeds<L>(mut load: L, status: &Arc<WarmStatus>, budget: CountSeedBudget)
 where
     L: FnMut() -> Option<PinnedSnapshot> + Send,
 {
@@ -662,7 +738,7 @@ where
         return;
     };
     if cache.count_seeds_off() {
-        status.skip(PHASE, "count seeds are off");
+        warm_count_reconcile(pinned, status, budget).await;
         return;
     }
     let mut labels: Vec<(u64, String)> = Vec::new();

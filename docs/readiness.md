@@ -83,8 +83,14 @@ Phases that decide readiness:
    the phase stops holding readiness, a seed running then finishes in the
    background and labels not started are left to statements; a label whose
    seed failed three times is left to statements; under memory pressure the
-   phase stops. A statement that counts a label while its seed runs joins it,
-   and one whose deadline passes there gets 503 `warming`, not a 504.
+   phase stops. A statement that counts a label before its seed has finished
+   counts it itself, as before (with `NAMIDB_COUNT_WAIT_FOR_SEED=1` it waits
+   for the seed, and a deadline that passes there is a 503 `warming`, not a
+   504). A read replica has no background seeds (its counts belong to one
+   manifest version): there the phase runs, once, the reconciliation the
+   first counting statement would run, installing every label's count, when
+   the namespace holds at most `NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`
+   (5,000,000) node rows.
 
 The background phase `sidecar_leaves` (paged sidecar navigation and leaves)
 does not hold readiness: no statement waits on it the way searches wait on
@@ -107,6 +113,7 @@ warming holds readiness until it ends, within the same bound.
 | `NAMIDB_WARM_COUNT_SEED_MAX_ROWS` | `50000000` | Largest label (rows, an upper bound) seeded at open; `0` turns the phase off. |
 | `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` | `8589934592` | Largest label (SST bytes attributable to it) seeded at open. |
 | `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` | `20s` | The longest the count seeds hold readiness. |
+| `NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS` | `5000000` | Replica only: the most node rows for which the warm-up reconciles the label counts. |
 | `NAMIDB_PREFETCH` | on | `0` turns the open-time warm-up off (state `off`). |
 
 ## Measured (3.8 W8)
