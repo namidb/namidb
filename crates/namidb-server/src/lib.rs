@@ -1515,6 +1515,17 @@ pub async fn run_with_memory_limits(
     {
         warn!(env = %name, "unknown NAMIDB_SEARCH_LSM_* variable ignored (a typo?)");
     }
+    // 3.8 W10: the commit acknowledgement point (one or two round trips).
+    namidb_storage::commit_ack::validate_commit_ack_env().map_err(anyhow::Error::msg)?;
+    if namidb_storage::commit_ack::body_ack_enabled() {
+        warn!(
+            commit_ack = "body",
+            storage_format = namidb_storage::format::BODY_ACK_COMMIT_FORMAT,
+            "write commits are acknowledged after the WAL segment and manifest body (one round \
+             trip; opt-in). Namespaces this server writes are stamped storage format 5: NamiDB \
+             3.7 refuses them until a 3.8 server with NAMIDB_COMMIT_ACK=pointer opened them once"
+        );
+    }
     let (flush_bytes, stall_bytes) = memtable_thresholds_within(
         config.memtable_flush_bytes,
         config.memtable_stall_bytes,
@@ -5147,6 +5158,10 @@ struct VersionResponse {
     storage_format: u32,
     /// Deprecated alias of `build_newest_storage_format`.
     newest_storage_format: u32,
+    /// 3.8 W10: where this process acknowledges write commits
+    /// (`NAMIDB_COMMIT_ACK`): `pointer` (two round trips) or `body` (one;
+    /// namespaces it writes are stamped storage format 5).
+    build_commit_ack: &'static str,
 }
 
 /// A namespace's storage format stamp (`namidb_storage::StorageFormat`), as
@@ -5186,6 +5201,7 @@ fn version_response(namespace: Option<&Manifest>) -> VersionResponse {
         build_base_storage_format: base,
         storage_format: base,
         newest_storage_format: newest,
+        build_commit_ack: namidb_storage::commit_ack::commit_ack().as_str(),
     }
 }
 

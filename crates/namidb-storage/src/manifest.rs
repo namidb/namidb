@@ -250,6 +250,8 @@ impl Manifest {
         // pass on a claim that every SST of a type has one.
         crate::parallel_meta::drop_claims_when_disabled(&mut next);
         crate::format::stamp_feature_formats(&mut next);
+        // 3.8 W10: format 5 while commits are acknowledged on the body.
+        crate::format::apply_commit_ack_format(&mut next);
         next
     }
 }
@@ -1169,6 +1171,22 @@ pub struct ManifestStore {
     /// The advisory `current.json` this store has written and the one it
     /// still owes (see [`Self::cas_pointer_deferring_advisory`]).
     advisory: Arc<std::sync::Mutex<AdvisoryState>>,
+    /// 3.8 W10: the pointer a body-acknowledged commit still owes (see
+    /// [`crate::commit_ack`]), shared by every clone of this store.
+    owed: Arc<std::sync::Mutex<OwedPointerState>>,
+}
+
+/// The owed pointer's completion: `Err` carries the reason it never landed.
+type OwedPointerDone =
+    futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<(), Arc<str>>>>;
+
+#[derive(Default)]
+struct OwedPointerState {
+    /// The version whose pointer create is in flight, and its completion.
+    owed: Option<(u64, OwedPointerDone)>,
+    /// A pointer that could not be published: every later commit on this
+    /// store fails (the session must be reopened; the claim publishes it).
+    failed: Option<(u64, Arc<str>)>,
 }
 
 #[derive(Debug, Default)]
@@ -1276,6 +1294,7 @@ impl ManifestStore {
             store,
             paths,
             advisory: Arc::new(std::sync::Mutex::new(AdvisoryState::default())),
+            owed: Arc::default(),
         }
     }
 
@@ -2136,6 +2155,9 @@ impl ManifestStore {
         pointer: ManifestPointer,
         defer_advisory: bool,
     ) -> Result<LoadedManifest> {
+        // 3.8 W10: `p<v>` never lands before an owed `p<v-1>` (the family
+        // stays contiguous for the forward probes).
+        self.settle_owed_pointer().await?;
         let pointer_path = self.paths.pointer_version(pointer.version);
         let pointer_bytes: Bytes = serde_json::to_vec(&pointer)?.into();
         let put_res = match self.put_create(&pointer_path, pointer_bytes.clone()).await {
@@ -2987,6 +3009,191 @@ impl ManifestStore {
         }
     }
 
+    /// 3.8 W10: the error every commit on this store returns once an owed
+    /// pointer could not be published (`None` while none failed).
+    pub(crate) fn owed_pointer_failure(&self) -> Option<Error> {
+        let state = self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .failed
+            .as_ref()
+            .map(|(version, reason)| owed_pointer_error(*version, reason))
+    }
+
+    /// Whether a body-acknowledged commit's pointer is still in flight.
+    pub fn has_owed_pointer(&self) -> bool {
+        self.owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owed
+            .is_some()
+    }
+
+    /// 3.8 W10: wait until the pointer a body-acknowledged commit owes has
+    /// landed (`Ok` at once when none is owed). Every pointer create runs it
+    /// first, and the next body-acknowledged commit runs it beside its own
+    /// first round. Cancel-safe: the pointer create is its own task, and the
+    /// owed entry stays until a settle sees it finish.
+    ///
+    /// An owed pointer that could not be published fails this and every
+    /// later call with [`Error::CommitOutcomeUnknown`]: the commit it belongs
+    /// to is durable (its body and WAL segment landed) and the next claim's
+    /// stall repair publishes it, but this session must not commit on top.
+    pub async fn settle_owed_pointer(&self) -> Result<()> {
+        let (version, done) = {
+            let state = self
+                .owed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((version, reason)) = &state.failed {
+                return Err(owed_pointer_error(*version, reason));
+            }
+            match &state.owed {
+                Some((version, done)) => (*version, done.clone()),
+                None => return Ok(()),
+            }
+        };
+        let started = std::time::Instant::now();
+        let outcome = done.await;
+        crate::commit_ack::note_wait(started.elapsed());
+        let mut state = self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .owed
+            .as_ref()
+            .is_some_and(|(owed, _)| *owed == version)
+        {
+            state.owed = None;
+        }
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                if state.failed.is_none() {
+                    state.failed = Some((version, reason.clone()));
+                }
+                Err(owed_pointer_error(version, &reason))
+            }
+        }
+    }
+
+    /// 3.8 W10: a body-acknowledged commit at `pointer.version` owes its
+    /// pointer: create it in its own task (in the commit zone, retried, never
+    /// resolved by deleting the body) and register it as owed. The caller
+    /// settled the previous owed pointer and holds this version's
+    /// create-only body, so the advisory still owed now (the previous
+    /// version's) is proven the newest and rides beside the create, as in
+    /// the 3.7 commit.
+    pub(crate) fn owe_pointer(&self, pointer: &ManifestPointer) -> Result<()> {
+        let bytes: Bytes = serde_json::to_vec(pointer)?.into();
+        let version = pointer.version;
+        let advisory = self.pending_advisory();
+        let this = self.clone();
+        let task = tokio::spawn(crate::store_limit::commit_zone(async move {
+            let created = this.publish_owed_pointer(version, bytes.clone());
+            let advisory = async {
+                match advisory {
+                    Some((owed, owed_bytes)) => this.write_advisory_current(owed, owed_bytes).await,
+                    None => Ok(()),
+                }
+            };
+            let (created, advisory) = tokio::join!(created, advisory);
+            if let Err(error) = advisory {
+                warn!(
+                    error = %error,
+                    "advisory current.json PUT failed; it stays owed to the next commit"
+                );
+            }
+            created?;
+            this.defer_advisory(version, bytes);
+            Ok::<(), Error>(())
+        }));
+        let done: OwedPointerDone = futures::FutureExt::shared(Box::pin(async move {
+            match task.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(Arc::<str>::from(error.to_string())),
+                Err(join) => Err(Arc::<str>::from(format!(
+                    "the pointer task failed ({join})"
+                ))),
+            }
+        })
+            as futures::future::BoxFuture<'static, _>);
+        let mut state = self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(
+            state.owed.is_none(),
+            "a body-acknowledged commit owes a pointer while another is still owed"
+        );
+        state.owed = Some((version, done));
+        Ok(())
+    }
+
+    /// Create the owed pointer `p<version>` with `bytes`, retrying transport
+    /// errors. `AlreadyExists` with the same bytes is success (a peer's stall
+    /// repair published this commit, or an earlier attempt landed with its
+    /// answer lost); with other bytes it is a terminal error (only a
+    /// namespace dropped and recreated under the same name can do that).
+    async fn publish_owed_pointer(&self, version: u64, bytes: Bytes) -> Result<()> {
+        use crate::op_timing::{timed_commit_io, CommitIoPart};
+        let path = self.paths.pointer_version(version);
+        let mut backoff = crate::commit_ack::OWED_POINTER_FIRST_BACKOFF;
+        let mut last: Option<Error> = None;
+        for attempt in 0..crate::commit_ack::owed_pointer_attempts() {
+            if attempt > 0 {
+                crate::commit_ack::note_retry();
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(crate::commit_ack::OWED_POINTER_MAX_BACKOFF);
+            }
+            match timed_commit_io(
+                CommitIoPart::PointerCas,
+                self.put_create(&path, bytes.clone()),
+            )
+            .await
+            {
+                Ok(_) => {
+                    crate::commit_ack::note_published(false);
+                    return Ok(());
+                }
+                Err(Error::ObjectStore(object_store::Error::AlreadyExists { .. })) => {
+                    let existing = match self.store.get(&path).await {
+                        Ok(got) => got.bytes().await,
+                        Err(error) => Err(error),
+                    };
+                    match existing {
+                        Ok(existing) if existing == bytes => {
+                            crate::commit_ack::note_published(true);
+                            return Ok(());
+                        }
+                        Ok(_) => {
+                            crate::commit_ack::note_failure();
+                            return Err(Error::invariant(format!(
+                                "the pointer p{version} of a body-acknowledged commit exists with \
+                                 other bytes (was the namespace dropped and recreated?)"
+                            )));
+                        }
+                        Err(error) => last = Some(Error::ObjectStore(error)),
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        version,
+                        attempt,
+                        error = %error,
+                        "owed manifest pointer create failed; retrying"
+                    );
+                    last = Some(error);
+                }
+            }
+        }
+        crate::commit_ack::note_failure();
+        Err(last.unwrap_or_else(|| Error::invariant("owed pointer create never ran")))
+    }
+
     fn pending_advisory(&self) -> Option<(u64, Bytes)> {
         self.advisory
             .lock()
@@ -3018,6 +3225,19 @@ pub fn commit_outcome_unknown(version: u64, detail: String) -> Error {
         Error::CommitOutcomeUnknown { version, detail }
     } else {
         Error::precondition(format!("commit outcome indeterminate: {detail}"))
+    }
+}
+
+/// 3.8 W10: the error of a commit made on a store whose owed pointer (of
+/// the body-acknowledged commit at `version`) could not be published.
+fn owed_pointer_error(version: u64, reason: &str) -> Error {
+    Error::CommitOutcomeUnknown {
+        version,
+        detail: format!(
+            "the pointer of the body-acknowledged commit at version {version} could not be \
+             published ({reason}); that commit is durable and the next claim publishes it, but \
+             this writer session must be reopened"
+        ),
     }
 }
 

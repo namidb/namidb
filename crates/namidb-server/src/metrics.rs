@@ -4876,6 +4876,84 @@ fn render_commit_path(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
+    render_w10_commit_ack(out);
+}
+
+/// 3.8 W10: the body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`).
+fn render_w10_commit_ack(out: &mut String) {
+    use std::fmt::Write as _;
+    let ack = namidb_storage::commit_ack::commit_ack();
+    let stats = namidb_storage::commit_ack::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_ack_mode Where write commits are acknowledged (1 on the active mode): \
+         pointer = after the pointer create (two round trips), body = after the WAL segment and \
+         manifest body (one round trip)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_commit_ack_mode gauge");
+    for mode in [
+        namidb_storage::commit_ack::CommitAck::Pointer,
+        namidb_storage::commit_ack::CommitAck::Body,
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_commit_ack_mode{{mode=\"{}\"}} {}",
+            mode.as_str(),
+            u8::from(mode == ack)
+        );
+    }
+    let counters: [(&str, &str, u64); 3] = [
+        (
+            "namidb_commit_body_acks_total",
+            "Write commits acknowledged after the WAL segment and manifest body alone.",
+            stats.body_acks,
+        ),
+        (
+            "namidb_commit_owed_pointer_retries_total",
+            "Owed pointer creates retried after a store error.",
+            stats.owed_retries,
+        ),
+        (
+            "namidb_commit_owed_pointer_waits_total",
+            "Commits, flushes or claims that found a pointer still owed and waited for it.",
+            stats.owed_waits,
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_owed_pointers_total Owed pointers of body-acknowledged commits, by \
+         outcome: published by this process, found published with the same bytes (a peer's repair \
+         or a lost answer), or given up on (the session was poisoned; the next claim publishes it)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_commit_owed_pointers_total counter");
+    for (outcome, value) in [
+        ("published", stats.owed_published),
+        ("published_by_peer", stats.owed_published_by_peer),
+        ("failed", stats.owed_failures),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_commit_owed_pointers_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_owed_pointer_wait_seconds_total Time spent waiting for owed pointers."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_commit_owed_pointer_wait_seconds_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_commit_owed_pointer_wait_seconds_total {}",
+        stats.owed_wait_seconds
+    );
 }
 
 // 3.6 fd

@@ -546,9 +546,26 @@ impl DurableIo {
         // the next manifest commit overwrites the reference, and the janitor
         // sweeps the orphan.
         let next = self.next(base_seq);
+        // 3.8 W10: with `NAMIDB_COMMIT_ACK=body` the commit is acknowledged
+        // once the WAL segment and the body landed; the pointer the previous
+        // such commit still owes is settled in this same round.
+        let body_ack = crate::commit_ack::body_ack_enabled();
+        if let Some(error) = self.manifest_store.owed_pointer_failure() {
+            // A previous commit's pointer never landed: commit nothing on
+            // top of it (the reopen's claim publishes it).
+            self.poisoned = true;
+            return Err(error);
+        }
+        let owed = async {
+            if body_ack {
+                self.manifest_store.settle_owed_pointer().await
+            } else {
+                Ok(())
+            }
+        };
         // 3.8 W1: each request of the two round trips is timed
         // (`namidb_commit_io_seconds`).
-        let (wal_result, body_result) = tokio::join!(
+        let (wal_result, body_result, owed_result) = tokio::join!(
             timed_commit_io(
                 CommitIoPart::WalPut,
                 self.wal_store
@@ -558,7 +575,15 @@ impl DurableIo {
                 CommitIoPart::BodyPut,
                 self.manifest_store.put_body(&self.fence, &self.base, &next),
             ),
+            owed,
         );
+        if let Err(error) = owed_result {
+            // This commit's own WAL segment and body may have landed on top
+            // of the unpublished one: the claim's repair would publish both,
+            // so its outcome is unknown.
+            self.poisoned = true;
+            return Err(error);
+        }
         // Inspect `wal_result` by value WITHOUT `?` so an orphan-WAL
         // `Precondition` routes to the retry instead of propagating.
         match wal_result {
@@ -580,6 +605,20 @@ impl DurableIo {
                     }
                     Err(error) => return Err(error),
                 };
+                if body_ack {
+                    // 3.8 W10: the body owns the version and the WAL segment
+                    // matches it, so the commit is durable now (a claim's
+                    // stall repair publishes exactly this pointer). The
+                    // pointer is created off the acknowledgement path.
+                    if let Err(error) = self.manifest_store.owe_pointer(&pointer) {
+                        return Err(self.unknown_outcome(
+                            next.version,
+                            format!("the owed pointer could not be scheduled ({error})"),
+                        ));
+                    }
+                    crate::commit_ack::note_body_ack();
+                    return Ok((base_seq, LoadedManifest::new(pointer, None, None, next)));
+                }
                 let version = next.version;
                 let probe = PointerCasProbe::for_manifest(&next);
                 // Two round trips, not three: the advisory for this version is

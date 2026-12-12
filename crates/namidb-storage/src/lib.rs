@@ -22,6 +22,7 @@ pub mod cache_tiers; // 3.7 per-tier cache metrics
 pub mod cancel;
 pub mod clock_probe;
 pub mod cold_path; // 3.6 fcold
+pub mod commit_ack; // 3.8 W10
 pub mod compact;
 // 3.6 fmw
 pub mod concurrent;

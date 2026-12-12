@@ -1083,6 +1083,34 @@ pub async fn sweep_orphans_with(
     };
     live.mark(&current.manifest);
     report.live_versions_loaded += 1;
+    // 3.8 W10: a manifest body above the current pointer is a commit whose
+    // pointer is not created yet: a body-acknowledged commit (acknowledged,
+    // its pointer owed or left to the next claim's repair, see
+    // `crate::commit_ack`) or one whose pointer CAS is in flight. Whatever
+    // their age, everything such a body references is kept, so the repair
+    // that publishes it never finds its WAL segment swept. Bodies above
+    // current are transient (the next commit or claim publishes or deletes
+    // them), so this costs nothing in steady state.
+    for &version in body_modified.keys().filter(|v| **v > current_version) {
+        let path = paths.manifest_version(version);
+        let body = match store.get(&path).await {
+            Ok(got) => got.bytes().await.map_err(Error::ObjectStore)?,
+            // Deleted by a claim's repair since the listing.
+            Err(object_store::Error::NotFound { .. }) => continue,
+            Err(error) => return Err(Error::ObjectStore(error)),
+        };
+        match serde_json::from_slice::<crate::manifest::Manifest>(&body) {
+            Ok(unpublished) => {
+                debug!(
+                    version,
+                    "keeping what an unpublished manifest body references"
+                );
+                live.mark(&unpublished);
+            }
+            // Not a manifest: no protocol writer made it, nothing to keep.
+            Err(error) => debug!(version, error = %error, "unparsable manifest body above current"),
+        }
+    }
     for_each_manifest_version(
         manifest_store,
         horizon..current_version,

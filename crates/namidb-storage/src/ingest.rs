@@ -3166,6 +3166,19 @@ impl WriterSession {
         .await
     }
 
+    /// 3.8 W10: wait until the pointer of the last body-acknowledged commit
+    /// (`NAMIDB_COMMIT_ACK=body`, see [`crate::commit_ack`]) has landed, so
+    /// other processes see every acknowledged commit. A no-op when none is
+    /// owed. A pointer that could not be published poisons the session (the
+    /// commit is durable; the next claim publishes it).
+    pub async fn settle_owed_pointer(&mut self) -> Result<()> {
+        let settled = self.manifest_store.settle_owed_pointer().await;
+        if settled.is_err() {
+            self.poisoned = true;
+        }
+        settled
+    }
+
     #[instrument(skip(self), fields(
  manifest_version = self.current.manifest.version,
  pending = self.pending.records.len(),
