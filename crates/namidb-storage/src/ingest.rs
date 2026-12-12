@@ -3285,6 +3285,7 @@ impl WriterSession {
             fence: self.fence,
             base: self.current.clone(),
             protected_search: Default::default(),
+            write_pressure: false,
         }
     }
 

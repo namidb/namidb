@@ -172,6 +172,9 @@ fn text_base_selections(manifest: &Manifest) -> Vec<SearchCompactionSelection> {
         force_base: true,
         vector_base_delta_rows: u64::MAX,
         vector_base_max_input_bytes: u64::MAX,
+        vector_base_growth_percent: 0,
+        vector_base_max_delta_rows: u64::MAX,
+        write_pressure: false,
     };
     select_search_compactions(manifest, policy)
         .unwrap()

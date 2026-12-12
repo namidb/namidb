@@ -60,6 +60,15 @@ const SEARCH_LSM_FORCE_BASE_COMPACTION_ENV: &str = "NAMIDB_SEARCH_LSM_FORCE_BASE
 const SEARCH_LSM_VECTOR_BASE_DELTA_ROWS_ENV: &str = "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS";
 const SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV: &str =
     "NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES";
+/// 3.8 W4 (ingest-stall fix 3): flat delta rows, as a percent of the base's
+/// rows, that make a vector base rebuild due (`0` = only the fixed row bound,
+/// the 3.7 rule).
+const SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV: &str =
+    "NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT";
+/// 3.8 W4: the absolute cap on the flat delta tail. At this many rows a
+/// rebuild is due whatever the base size or write pressure.
+const SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV: &str =
+    "NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS";
 /// Flush ceiling. Compaction is due long before it (see
 /// [`default_delta_trigger`]); the room between the two absorbs the flushes
 /// that land while a compaction runs, so a flush is not refused merely because
@@ -71,6 +80,15 @@ const DEFAULT_SEARCH_LSM_TIER_SEGMENTS: usize = 4;
 /// they are folded into its clustered base. Every query scans the deltas in
 /// full, so this bounds the per-query cost of the unclustered tail.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS: u64 = 32 * 1024;
+/// Geometric trigger (3.8 W4): a rebuild is due once the flat tail reaches
+/// this percent of the base, so each rebuild grows the base by a constant
+/// factor and the total rebuild work over a load of N vectors is O(N) times a
+/// constant instead of O(N^2 / 32k). 3.7 rebuilt every 32k rows, whatever
+/// the base size: 0.58 ms per stored row on every rebuild at AWS scale.
+const DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT: u64 = 25;
+/// The flat tail never grows past this many rows (every query scans the
+/// deltas exactly): 4x the 3.7 row bound.
+const DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS: u64 = 128 * 1024;
 /// A generation whose newest delta is at least this old has stopped taking
 /// writes: its remaining flat tail is folded into the base even below
 /// [`DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS`].
@@ -146,6 +164,21 @@ pub(super) struct SearchCompactionPolicy {
     /// may read: the generation's segments when it folds them, else the Nodes
     /// corpus, a large share of which a node scan holds in memory.
     pub(super) vector_base_max_input_bytes: u64,
+    /// 3.8 W4: flat delta rows, in percent of the base rows, at which a
+    /// rebuild is due when that is above `vector_base_delta_rows` (`0` =
+    /// the fixed bound only).
+    pub(super) vector_base_growth_percent: u64,
+    /// 3.8 W4: the flat tail's absolute cap: a rebuild is due at this many
+    /// delta rows (or `vector_base_delta_rows` when larger) whatever else
+    /// holds, write pressure included.
+    pub(super) vector_base_max_delta_rows: u64,
+    /// 3.8 W4 (ingest-stall fix 2): writes are being held back by L0 debt.
+    /// Opportunistic vector rebuilds (row bound, idle rule, layout or RaBitQ
+    /// upgrades) wait, so the Nodes and edge merges that make room for the
+    /// writes are not queued behind a corpus-sized rebuild; and a generation
+    /// that took no delta for a while is not "idle" (the stall stopped its
+    /// flushes). Repairs, the segment cap and the flat-tail cap still fire.
+    pub(super) write_pressure: bool,
 }
 
 impl SearchCompactionPolicy {
@@ -174,6 +207,14 @@ impl SearchCompactionPolicy {
                 Some(_) => parse_positive_u64_env(SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV, 1)?,
                 None => default_vector_base_max_input_bytes(),
             };
+        let vector_base_growth_percent = parse_u64_env(
+            SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV,
+            DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
+        )?;
+        let vector_base_max_delta_rows = parse_positive_u64_env(
+            SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV,
+            DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
+        )?;
         Ok(Self {
             delta_trigger_segments,
             hard_segment_cap,
@@ -182,7 +223,19 @@ impl SearchCompactionPolicy {
             force_base,
             vector_base_delta_rows,
             vector_base_max_input_bytes,
+            vector_base_growth_percent,
+            vector_base_max_delta_rows,
+            write_pressure: false,
         })
+    }
+
+    /// This policy for a basis captured while writes are held back by L0
+    /// debt (see [`Self::write_pressure`]).
+    pub(super) fn under_write_pressure(self, write_pressure: bool) -> Self {
+        Self {
+            write_pressure,
+            ..self
+        }
     }
 
     /// Scheduling cannot surface configuration errors through its boolean
@@ -204,6 +257,9 @@ impl SearchCompactionPolicy {
                     force_base: false,
                     vector_base_delta_rows: DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS,
                     vector_base_max_input_bytes: default_vector_base_max_input_bytes(),
+                    vector_base_growth_percent: DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
+                    vector_base_max_delta_rows: DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
+                    write_pressure: false,
                 }
             }
         }
@@ -211,7 +267,7 @@ impl SearchCompactionPolicy {
 }
 
 /// Every `NAMIDB_SEARCH_LSM_*` variable this engine reads.
-const KNOWN_SEARCH_LSM_ENV: [&str; 7] = [
+const KNOWN_SEARCH_LSM_ENV: [&str; 9] = [
     SEARCH_LSM_MAX_SEGMENTS_ENV,
     SEARCH_LSM_COMPACT_SEGMENTS_ENV,
     SEARCH_LSM_BASE_COMPACT_BYTES_ENV,
@@ -219,6 +275,8 @@ const KNOWN_SEARCH_LSM_ENV: [&str; 7] = [
     SEARCH_LSM_FORCE_BASE_COMPACTION_ENV,
     SEARCH_LSM_VECTOR_BASE_DELTA_ROWS_ENV,
     SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV,
+    SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV,
+    SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV,
 ];
 
 /// 3.8 W1: names of set `NAMIDB_SEARCH_LSM_*` variables the engine does not
@@ -439,6 +497,16 @@ fn vector_base_rebuild_due(
             SearchSegmentRole::Base => base_rows = segment.live_payload_count,
         }
     }
+    // 3.8 W4: the flat tail's absolute cap holds whatever else does (every
+    // query scans the deltas exactly).
+    if newest_delta.is_some() && delta_rows >= vector_flat_tail_cap(policy) {
+        return Ok(true);
+    }
+    // 3.8 W4 (ingest-stall fix 2): while writes wait for L0 room, every
+    // other rebuild is opportunistic and waits for the pressure to end.
+    if policy.write_pressure {
+        return Ok(false);
+    }
     // A base written before k-means splits is rebuilt once, from its own
     // segments when they fold, within the same input bound as any rebuild.
     if vector_base_layout_stale(state, descriptors) {
@@ -450,13 +518,36 @@ fn vector_base_rebuild_due(
     let Some(newest_delta) = newest_delta else {
         return Ok(false);
     };
-    if delta_rows >= policy.vector_base_delta_rows {
+    if delta_rows >= vector_base_due_rows(policy, base_rows) {
         return Ok(true);
     }
     let idle = now.signed_duration_since(newest_delta).num_seconds() >= VECTOR_BASE_IDLE_SECS;
     Ok(idle
         && delta_rows >= VECTOR_BASE_IDLE_MIN_ROWS
         && delta_rows >= base_rows / VECTOR_BASE_IDLE_BASE_FRACTION)
+}
+
+/// Flat delta rows at which a busy generation's base rebuild is due: the
+/// fixed row bound, or (3.8 W4, ingest-stall fix 3) the growth percent of the
+/// base when that is larger, never above the flat-tail cap.
+fn vector_base_due_rows(policy: SearchCompactionPolicy, base_rows: u64) -> u64 {
+    let geometric = u64::try_from(
+        u128::from(base_rows).saturating_mul(u128::from(policy.vector_base_growth_percent)) / 100,
+    )
+    .unwrap_or(u64::MAX);
+    policy
+        .vector_base_delta_rows
+        .max(geometric)
+        .min(vector_flat_tail_cap(policy))
+}
+
+/// The flat tail's absolute cap: the configured cap, but never below the
+/// fixed row bound (an operator who raised that bound keeps it).
+fn vector_flat_tail_cap(policy: SearchCompactionPolicy) -> u64 {
+    policy
+        .vector_base_max_delta_rows
+        .max(policy.vector_base_delta_rows)
+        .max(1)
 }
 
 fn parse_positive_u64_env(name: &str, default: u64) -> Result<u64> {
@@ -472,6 +563,21 @@ fn parse_positive_u64_env(name: &str, default: u64) -> Result<u64> {
             }
             Ok(parsed)
         }
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(Error::precondition(format!("{name} is not valid UTF-8")))
+        }
+    }
+}
+
+/// A `u64` setting that may be zero.
+fn parse_u64_env(name: &str, default: u64) -> Result<u64> {
+    match std::env::var(name) {
+        Ok(value) => value.trim().parse::<u64>().map_err(|error| {
+            Error::precondition(format!(
+                "{name} must be an exact non-negative integer: {error}"
+            ))
+        }),
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(Error::precondition(format!("{name} is not valid UTF-8")))
@@ -6947,6 +7053,75 @@ mod tests {
             .is_empty());
     }
 
+    /// 3.8 W4 (ingest-stall fix 3): the rebuild row bound grows with the
+    /// base, within the flat-tail cap.
+    #[test]
+    fn the_vector_rebuild_bound_grows_with_the_base_up_to_the_flat_tail_cap() {
+        let policy = SearchCompactionPolicy {
+            vector_base_delta_rows: 32 * 1024,
+            vector_base_growth_percent: 25,
+            vector_base_max_delta_rows: 128 * 1024,
+            ..delta_policy(4, 24)
+        };
+        assert_eq!(vector_base_due_rows(policy, 0), 32 * 1024);
+        assert_eq!(vector_base_due_rows(policy, 100_000), 32 * 1024);
+        assert_eq!(vector_base_due_rows(policy, 400_000), 100_000);
+        assert_eq!(vector_base_due_rows(policy, 10_000_000), 128 * 1024);
+        // 0 % is the 3.7 fixed bound.
+        let fixed = SearchCompactionPolicy {
+            vector_base_growth_percent: 0,
+            ..policy
+        };
+        assert_eq!(vector_base_due_rows(fixed, 10_000_000), 32 * 1024);
+        // An operator's larger fixed bound is kept above the cap.
+        let raised = SearchCompactionPolicy {
+            vector_base_delta_rows: 1 << 20,
+            ..policy
+        };
+        assert_eq!(vector_base_due_rows(raised, 0), 1 << 20);
+        assert_eq!(vector_flat_tail_cap(raised), 1 << 20);
+    }
+
+    /// 3.8 W4 (ingest-stall fix 2): under write pressure the row bound and
+    /// the idle rule wait; the flat-tail cap does not.
+    #[test]
+    fn write_pressure_defers_opportunistic_vector_rebuilds_but_not_the_cap() {
+        let policy = SearchCompactionPolicy {
+            vector_base_delta_rows: 500,
+            vector_base_max_delta_rows: 1_000,
+            vector_base_max_input_bytes: u64::MAX,
+            ..delta_policy(4, 24)
+        };
+        let pressed = policy.under_write_pressure(true);
+        let base_selected = |manifest: &Manifest, policy| {
+            select_search_compactions(manifest, policy)
+                .unwrap()
+                .iter()
+                .any(|selection| selection.mode == SearchCompactionMode::BasePrefix)
+        };
+        // Past the row bound, below the cap: due, but not under pressure.
+        let busy = sized_delta_fixture(&[(100, 300), (100, 300)], 0);
+        assert!(base_selected(&busy, policy));
+        assert!(!base_selected(&busy, pressed));
+        // At the cap: due under pressure too.
+        let capped = sized_delta_fixture(&[(100, 600), (100, 600)], 0);
+        assert!(base_selected(&capped, pressed));
+        // An idle tail is not idle while writes are held back.
+        let relaxed = SearchCompactionPolicy {
+            vector_base_delta_rows: u64::MAX,
+            ..policy
+        };
+        let idle = sized_delta_fixture(
+            &[
+                (100, VECTOR_BASE_IDLE_MIN_ROWS / 2),
+                (100, VECTOR_BASE_IDLE_MIN_ROWS / 2),
+            ],
+            VECTOR_BASE_IDLE_SECS + 5,
+        );
+        assert!(base_selected(&idle, relaxed));
+        assert!(!base_selected(&idle, relaxed.under_write_pressure(true)));
+    }
+
     #[test]
     #[cfg(feature = "vector-index")]
     fn a_base_built_before_kmeans_splits_is_rebuilt_once() {
@@ -7095,6 +7270,9 @@ mod tests {
             force_base: false,
             vector_base_delta_rows: u64::MAX,
             vector_base_max_input_bytes: u64::MAX,
+            vector_base_growth_percent: 0,
+            vector_base_max_delta_rows: u64::MAX,
+            write_pressure: false,
         }
     }
 
@@ -7388,6 +7566,9 @@ mod tests {
             force_base: false,
             vector_base_delta_rows: u64::MAX,
             vector_base_max_input_bytes: u64::MAX,
+            vector_base_growth_percent: 0,
+            vector_base_max_delta_rows: u64::MAX,
+            write_pressure: false,
         };
         let selection = select_search_compactions(&manifest, policy)
             .unwrap()

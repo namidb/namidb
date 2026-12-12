@@ -197,6 +197,7 @@ fn versioned(key: u64, version: u64) -> NodeWriteRecord {
 async fn capped_l0_merges_converge_and_keep_last_writer_wins() {
     let _serial = SERIAL.lock().await;
     std::env::set_var("NAMIDB_COMPACTION_MAX_L0_INPUTS", "4");
+    let drains_before = namidb_storage::compact::tiered_l0_drains();
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFileObjectStore::new(dir.path()).unwrap());
     let paths = NamespacePaths::new("tenants", NamespaceId::new("capped-l0").unwrap());
@@ -279,6 +280,13 @@ async fn capped_l0_merges_converge_and_keep_last_writer_wins() {
     assert!(l0 <= 1, "the backlog drained, {l0} L0 left");
     let (tiered, _) = namidb_storage::compact::compaction_bound_stats();
     assert!(tiered >= 2, "tiered merges counted: {tiered}");
+    // 3.8 W4 (ingest-stall fix 6): once the oldest L0 is a tiered output,
+    // the next capped pass merges the oldest run into the levels, and every
+    // read above stayed last-writer-wins while it did.
+    assert!(
+        namidb_storage::compact::tiered_l0_drains() > drains_before,
+        "a tiered output at the head of L0 was drained into the levels"
+    );
 }
 
 /// Write `files` L0 flushes over the same 40 ids (rewrites and deletes),

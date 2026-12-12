@@ -87,7 +87,7 @@ use arrow_array::{
 use arrow_ipc::reader::StreamReader;
 use bytes::Bytes;
 use chrono::Utc;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use memmap2::MmapOptions;
 use object_store::path::Path;
 use object_store::{GetResultPayload, ObjectStore, ObjectStoreExt};
@@ -331,6 +331,9 @@ pub struct CompactionBasis {
     /// segment prefix that build replaces (see
     /// [`Self::protecting_search_prefixes`]).
     pub(crate) protected_search: HashMap<(crate::search_lsm::SearchLsmKind, String), usize>,
+    /// 3.8 W4: writes are held back by L0 debt (see
+    /// [`Self::under_write_pressure`]).
+    pub(crate) write_pressure: bool,
 }
 
 impl CompactionBasis {
@@ -347,13 +350,25 @@ impl CompactionBasis {
         self
     }
 
+    /// 3.8 W4 (ingest-stall fix 2): the caller saw writes held back by L0
+    /// debt when it captured this basis. Its search passes then plan no
+    /// opportunistic vector base rebuild (row bound, idle rule, layout or
+    /// RaBitQ upgrade), and a generation whose flushes the stall stopped is
+    /// not taken for idle; repairs, Building activations, the segment cap and
+    /// the flat-tail cap still plan. Node and edge merges are unaffected.
+    pub fn under_write_pressure(mut self, write_pressure: bool) -> Self {
+        self.write_pressure = write_pressure;
+        self
+    }
+
     fn scoped_search_selections(
         &self,
         scope: CompactionScope,
     ) -> Result<Vec<search_lsm_compact::SearchCompactionSelection>> {
         scoped_search_selections(
             &self.base.manifest,
-            search_lsm_compact::SearchCompactionPolicy::for_scheduling(),
+            search_lsm_compact::SearchCompactionPolicy::for_scheduling()
+                .under_write_pressure(self.write_pressure),
             scope,
             &self.protected_search,
         )
@@ -508,6 +523,7 @@ impl CompactionBasis {
             compaction_level_ratio(),
             scope,
             &self.protected_search,
+            self.write_pressure,
             None,
         )
         .await
@@ -632,6 +648,7 @@ impl CompactionBasis {
                 compaction_level_ratio(),
                 CompactionScope::SearchBases,
                 &protected,
+                self.write_pressure,
                 Some(checkpoint),
             )
             .await?;
@@ -1634,6 +1651,7 @@ fn plan_fwd_edge_bucket<'a>(
         inputs: sources.to_vec(),
         target_level,
         is_deepest: true,
+        covers_all_l0: true,
     })
 }
 
@@ -1728,6 +1746,11 @@ struct BucketPlan<'a> {
     /// un-merged deeper level can hold a row a tombstone is shadowing and
     /// tombstone / superseded-version GC is safe.
     is_deepest: bool,
+    /// Whether every L0 of the bucket is an input. A merge that leaves newer
+    /// L0s out (a tiered run, or 3.8 W4's drain of the oldest run) may still
+    /// GC at the deepest level, but it is not the whole corpus, so no search
+    /// index may be rebuilt from its winners.
+    covers_all_l0: bool,
 }
 
 /// Decide the leveled-lite merge for one bucket, or `None` when fewer than
@@ -1769,6 +1792,17 @@ fn plan_bucket_merge_capped<'a>(
     ratio: u64,
     cap: usize,
 ) -> Option<BucketPlan<'a>> {
+    plan_bucket_merge_capped_with(sources, base, ratio, cap, tiered_drain_enabled())
+}
+
+/// [`plan_bucket_merge_capped`] with the tiered drain (3.8 W4) on or off.
+fn plan_bucket_merge_capped_with<'a>(
+    sources: &[&'a SstDescriptor],
+    base: u64,
+    ratio: u64,
+    cap: usize,
+    tiered_drain: bool,
+) -> Option<BucketPlan<'a>> {
     let mut l0: Vec<&SstDescriptor> = Vec::new();
     let mut leveled: BTreeMap<u32, Vec<&SstDescriptor>> = BTreeMap::new();
     for d in sources {
@@ -1780,18 +1814,39 @@ fn plan_bucket_merge_capped<'a>(
         }
     }
     if cap >= 2 && l0.len() > cap {
+        // 3.8 W4 (ingest-stall fix 6): once the oldest L0 is an earlier tiered
+        // output, the oldest run goes down into the levels instead of being
+        // tiered again, so tiered outputs never pile up in L0.
+        if tiered_drain {
+            if let Some(run) = oldest_l0_run_to_drain(&l0, cap) {
+                return leveled_plan(run, &leveled, base, ratio, false);
+            }
+        }
         if let Some(run) = select_l0_run(&l0, cap) {
             return Some(BucketPlan {
                 inputs: run,
                 target_level: 0,
                 is_deepest: false,
+                covers_all_l0: false,
             });
         }
     }
+    leveled_plan(l0, &leveled, base, ratio, true)
+}
+
+/// The leveled-lite cascade of `l0` (every L0 of the bucket when
+/// `covers_all_l0`, else its oldest run) into the bucket's levels.
+fn leveled_plan<'a>(
+    l0: Vec<&'a SstDescriptor>,
+    leveled: &BTreeMap<u32, Vec<&'a SstDescriptor>>,
+    base: u64,
+    ratio: u64,
+    covers_all_l0: bool,
+) -> Option<BucketPlan<'a>> {
     let deepest_present = leveled.keys().copied().max().unwrap_or(0);
 
-    let mut inputs: Vec<&SstDescriptor> = l0.clone();
     let mut cum: u64 = l0.iter().map(|d| d.size_bytes).sum();
+    let mut inputs: Vec<&SstDescriptor> = l0;
     let mut target: u32 = 1;
     loop {
         if let Some(ds) = leveled.get(&target) {
@@ -1826,7 +1881,73 @@ fn plan_bucket_merge_capped<'a>(
         inputs,
         target_level: target,
         is_deepest,
+        covers_all_l0,
     })
+}
+
+/// `NAMIDB_COMPACTION_TIERED_DRAIN` (default on): see
+/// [`oldest_l0_run_to_drain`]. `0` keeps tiering whatever the oldest L0 is
+/// (3.7).
+fn tiered_drain_enabled() -> bool {
+    !crate::background::env_flag_off("NAMIDB_COMPACTION_TIERED_DRAIN")
+}
+
+/// An L0 counts as an earlier tiered output when it holds at least this
+/// many times the median L0's bytes, or spans that many times the median
+/// LSN range: half the run a tiered merge takes (`cap` inputs, less what
+/// the merge dropped), and never under 2.
+fn tiered_output_factor(cap: usize) -> u64 {
+    (cap as u64 / 2).max(2)
+}
+
+/// 3.8 W4 (ingest-stall fix 6). Under sustained writes a bucket stays above
+/// the L0 cap, so every pass tiered the cheapest run back into L0: each pass
+/// left one large output in L0 that later windows stepped around, the
+/// oldest flushes were never merged, and the deeper levels were never
+/// touched. Once L0 holds such an output (at least
+/// [`tiered_output_factor`] times the median L0 in bytes or LSN span), the
+/// pass after a tiered
+/// one levels down instead: return the oldest `cap` L0s, consecutive in LSN
+/// order. Merged into the levels, they leave only newer L0s behind, so
+/// last-writer-wins and tombstone GC at the deepest level stay exact. The
+/// passes drain oldest first until the tiered output itself went down, so
+/// at most one tiered output stays in L0 at a time. `None` when the L0 LSN
+/// ranges overlap, or no L0 is that large.
+fn oldest_l0_run_to_drain<'a>(
+    l0: &[&'a SstDescriptor],
+    cap: usize,
+) -> Option<Vec<&'a SstDescriptor>> {
+    if cap < 2 || l0.len() <= cap {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..l0.len()).collect();
+    order.sort_by_key(|&i| (l0[i].min_lsn, l0[i].max_lsn));
+    for pair in order.windows(2) {
+        if l0[pair[0]].max_lsn >= l0[pair[1]].min_lsn {
+            return None;
+        }
+    }
+    // A tiered output spans the LSNs (and holds the bytes) of the run it
+    // merged; a flush spans one memtable. Either measure, far above the
+    // median, marks one (bytes alone miss outputs of small, footer-heavy
+    // files; spans alone miss flushes of very different lengths).
+    let factor = tiered_output_factor(cap);
+    let far_above = |mut values: Vec<u64>| {
+        values.sort_unstable();
+        let median = values[values.len() / 2].max(1);
+        values.last().copied().unwrap_or(0) >= median.saturating_mul(factor)
+    };
+    let sizes = l0.iter().map(|d| d.size_bytes).collect();
+    let spans = l0
+        .iter()
+        .map(|d| d.max_lsn.saturating_sub(d.min_lsn) + 1)
+        .collect();
+    if !far_above(sizes) && !far_above(spans) {
+        return None;
+    }
+    let mut chosen: Vec<usize> = order[..cap].to_vec();
+    chosen.sort_unstable();
+    Some(chosen.into_iter().map(|i| l0[i]).collect())
 }
 
 /// Default most L0 SSTs one merge takes (`NAMIDB_COMPACTION_MAX_L0_INPUTS`).
@@ -1905,7 +2026,24 @@ fn note_planned_merge(plan: &BucketPlan<'_>) {
             inputs = plan.inputs.len(),
             "compaction: merging a capped run of L0 SSTs back into L0"
         );
+    } else if !plan.covers_all_l0 {
+        TIERED_L0_DRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            kind = ?plan.inputs.first().map(|desc| desc.kind),
+            scope = plan.inputs.first().map(|desc| desc.scope.as_str()).unwrap_or(""),
+            inputs = plan.inputs.len(),
+            target_level = plan.target_level,
+            "compaction: the oldest L0 is a tiered output; draining the oldest L0 run into the levels"
+        );
     }
+}
+
+static TIERED_L0_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 3.8 W4: merges planned since start that drained the oldest L0 run (a
+/// tiered output at its head) into the levels.
+pub fn tiered_l0_drains() -> u64 {
+    TIERED_L0_DRAINS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The run of `cap` L0 SSTs, consecutive in LSN order, with the fewest
@@ -1974,6 +2112,7 @@ fn plan_node_bucket<'a>(
         inputs: sources.to_vec(),
         target_level,
         is_deepest: true,
+        covers_all_l0: true,
     })
 }
 
@@ -2727,6 +2866,7 @@ async fn prepare_leveled(
         ratio,
         CompactionScope::Full,
         &HashMap::new(),
+        false,
         None,
     )
     .await
@@ -2742,6 +2882,7 @@ async fn prepare_leveled_scoped(
     ratio: u64,
     scope: CompactionScope,
     protected_search: &HashMap<(crate::search_lsm::SearchLsmKind, String), usize>,
+    write_pressure: bool,
     resume: Option<crate::search_build::BuildCheckpoint>,
 ) -> Result<PreparedCompaction> {
     fence.assert_alive(base.manifest.epoch)?;
@@ -2815,7 +2956,7 @@ async fn prepare_leveled_scoped(
     // server also refuses to start with such a value
     // ([`validate_search_lsm_env`]).
     let search_policy = match search_lsm_compact::SearchCompactionPolicy::from_env() {
-        Ok(policy) => policy,
+        Ok(policy) => policy.under_write_pressure(write_pressure),
         Err(error)
             if matches!(
                 scope,
@@ -2863,8 +3004,24 @@ async fn prepare_leveled_scoped(
     };
     let rebuild_search = !search_rebuild_set.is_empty();
 
+    // 3.8 W4 (ingest-stall fix 4): every node and edge bucket merge is
+    // independent (its own inputs, its own output), so the merges run
+    // concurrently, up to `compaction_bucket_concurrency()` at once (bounded
+    // by the build slots, and by the memory gate at every pace point), and
+    // each bucket fetches its inputs concurrently. 3.7 merged one bucket at a
+    // time and awaited each input GET in turn. Outcomes are folded in plan
+    // order, so the prepared result does not depend on completion order.
+    let search_rebuild_set = &search_rebuild_set;
+    let vector_buckets = &vector_buckets;
+    let text_buckets = &text_buckets;
+    // Read only by the index-feature arms of the node job.
+    #[cfg(not(all(feature = "vector-index", feature = "text-index")))]
+    let _ = (search_rebuild_set, text_buckets);
+    let mut jobs: Vec<BucketJob<'_>> = Vec::new();
+
     // Nodes.
-    for (label, sources) in node_buckets {
+    for (label, sources) in &node_buckets {
+        let label = label.clone();
         let label_def = schema.label(&label).cloned().unwrap_or_else(|| LabelDef {
             name: label.clone(),
             properties: vec![],
@@ -2881,7 +3038,7 @@ async fn prepare_leveled_scoped(
             label_def.clone()
         };
         let Some(plan) = plan_node_bucket(
-            &sources,
+            sources,
             base_bytes,
             ratio,
             &sidecar_def,
@@ -2895,355 +3052,375 @@ async fn prepare_leveled_scoped(
             continue;
         };
         note_planned_merge(&plan);
-        // A lone, otherwise-current legacy SST needs only its access bundle
-        // (`.nloc2` + `.npp`). Rewriting its complete Parquet body would retain
-        // another multi-gigabyte vector corpus and double disk/network I/O for
-        // no logical data change. Build both sidecars in one bounded source
-        // pass, preserve every existing descriptor/search body, and replace
-        // only the locator bundle in the next manifest.
-        if plan.inputs.len() == 1
-            && (!crate::manifest::node_locator_has_exact_records(plan.inputs[0])
-                || !node_descriptor_has_property_pages(plan.inputs[0]))
-            && !node_descriptor_needs_non_record_migration(
-                plan.inputs[0],
-                &sidecar_def,
-                if label.is_empty() {
-                    &schema.indexes
+        let store = store.clone();
+        jobs.push(Box::pin(async move {
+            let mut outcome = BucketOutcome::default();
+            // A lone, otherwise-current legacy SST needs only its access bundle
+            // (`.nloc2` + `.npp`). Rewriting its complete Parquet body would retain
+            // another multi-gigabyte vector corpus and double disk/network I/O for
+            // no logical data change. Build both sidecars in one bounded source
+            // pass, preserve every existing descriptor/search body, and replace
+            // only the locator bundle in the next manifest.
+            if plan.inputs.len() == 1
+                && (!crate::manifest::node_locator_has_exact_records(plan.inputs[0])
+                    || !node_descriptor_has_property_pages(plan.inputs[0]))
+                && !node_descriptor_needs_non_record_migration(
+                    plan.inputs[0],
+                    &sidecar_def,
+                    if label.is_empty() {
+                        &schema.indexes
+                    } else {
+                        &[]
+                    },
+                )
+                && !rebuild_search
+            {
+                let source = (*plan.inputs[0]).clone();
+                let body = get_sst_body(store.as_ref(), paths, &source).await?;
+                let locator_label = label_def.clone();
+                let parent_sst_id = source.id;
+                let (locator_upload, property_upload) = run_cpu(move || {
+                    build_node_access_sidecars_from_source(body, &locator_label, parent_sst_id)
+                })
+                .await??;
+                if locator_upload.entry_count() != source.row_count
+                    || property_upload.stats().node_count != source.row_count
+                {
+                    return Err(Error::invariant(
+                        "rebuilt node access bundle row count differs from parent Nodes SST",
+                    ));
+                }
+                // Use a fresh sidecar UUID even though the authoritative Parquet
+                // descriptor keeps its id. A failed pre-manifest upload can then be
+                // retried without colliding with a complete orphan from the prior
+                // attempt.
+                let sidecar_id = Uuid::now_v7();
+                let (mut node_locator, (sidecar_path, sidecar_body)) =
+                    crate::flush::prepare_node_locator_upload_sidecar(
+                        paths,
+                        source.level.as_u32(),
+                        &sidecar_id,
+                        locator_upload,
+                    )?;
+                let (property_pages, (property_path, property_body)) =
+                    crate::flush::prepare_node_property_pages_upload_sidecar(
+                        paths,
+                        source.level.as_u32(),
+                        &source.id,
+                        &sidecar_id,
+                        property_upload,
+                    )?;
+                node_locator.property_pages = Some(property_pages);
+                crate::flush::put_sidecar_payload(store.clone(), &sidecar_path, sidecar_body)
+                    .await?;
+                crate::flush::put_sidecar_payload(store.clone(), &property_path, property_body)
+                    .await?;
+                let mut migrated = source.clone();
+                migrated.node_locator = Some(node_locator);
+                outcome.node_rewrites.push(PreparedNodeRewrite {
+                    inputs: vec![source.clone()],
+                    output: Some(migrated.clone()),
+                });
+                outcome.removed_ids.push(source.id);
+                outcome.new_descs.push(migrated);
+                return Ok(outcome);
+            }
+            // GC tombstones only when this merge is authoritative: a single node
+            // scope (no other scope can hold the key) AND the output is the
+            // bucket's deepest level (no older un-merged level below it).
+            let gc = node_gc_safe && plan.is_deepest;
+            // 3.8 W1 (ingest-stall fix 1): per-bucket step timing, logged at INFO.
+            let mut timer = crate::op_timing::BucketTimer::new(
+                crate::op_timing::BucketKind::Nodes,
+                &label,
+                &plan.inputs,
+                plan.target_level,
+            );
+            let fetching = std::time::Instant::now();
+            // GET every input body up front as a file-backed mapping. Even small
+            // L0 files avoid heap residency because their aggregate fan-in can be
+            // large; decoded rows remain bounded by the merge cursor batch size.
+            let bodies: Vec<NodeMergeInput> = get_sst_bodies(store.as_ref(), paths, &plan.inputs)
+                .await?
+                .into_iter()
+                .zip(&plan.inputs)
+                .map(|(body, desc)| NodeMergeInput {
+                    body,
+                    min_key: desc.min_key,
+                })
+                .collect();
+            timer.add(crate::op_timing::BucketStep::Get, fetching.elapsed());
+            // Vector/text member collection happens during the winner stream, and
+            // is gated on both a stale search generation and an authoritative
+            // merge of the FULL corpus: deepest level AND a single node scope
+            // (`gc`). `plan.is_deepest` alone treated a per-bucket deepest merge in
+            // a mixed-scope namespace (legacy per-label + id-primary "" scopes)
+            // as corpus-complete, rebuilding the index from one bucket and
+            // permanently truncating it — the same rule node-tombstone GC uses.
+            // On a partial merge, or a physical-only migration whose durable build
+            // markers are already fresh, the spec list stays empty and the
+            // existing `.vg`/`.ft` remains untouched.
+            // A sidecar-only migration rewrites the physical node SST without
+            // changing the logical search corpus. If the durable build markers
+            // already cover this node generation, retain the existing `.vg` /
+            // `.ft` descriptors instead of cloning every embedding/document and
+            // rebuilding corpus-sized indexes just to attach a new node sidecar.
+            // `gc` is still required: a stale search generation may only rebuild
+            // from an authoritative, full-corpus merge.
+            // 3.8 W4: a drain of the oldest L0 run reaches the deepest level
+            // without the newer L0s, so it is not the full corpus.
+            let rebuild_search_for_bucket = gc && rebuild_search && plan.covers_all_l0;
+            // Rebuild only the indexes that need it: replacing a healthy
+            // generation too would retire it, and any flush appending to it while
+            // this merge runs would abandon the whole compaction.
+            let index_specs = NodeMergeIndexSpecs {
+                #[cfg(feature = "vector-index")]
+                vector: if rebuild_search_for_bucket {
+                    base.manifest
+                        .vector_indexes
+                        .iter()
+                        .filter(|index| {
+                            search_rebuild_set.contains(&(SstKind::VectorGraph, index.name.clone()))
+                        })
+                        .cloned()
+                        .collect()
                 } else {
-                    &[]
+                    Vec::new()
                 },
-            )
-            && !rebuild_search
-        {
-            let source = (*plan.inputs[0]).clone();
-            let body = get_sst_body(store.as_ref(), paths, &source).await?;
-            let locator_label = label_def.clone();
-            let parent_sst_id = source.id;
-            let (locator_upload, property_upload) = run_cpu(move || {
-                build_node_access_sidecars_from_source(body, &locator_label, parent_sst_id)
+                #[cfg(feature = "text-index")]
+                text: if rebuild_search_for_bucket {
+                    base.manifest
+                        .text_indexes
+                        .iter()
+                        .filter(|index| {
+                            search_rebuild_set.contains(&(SstKind::TextIndex, index.name.clone()))
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            };
+            // The whole k-way merge (per-row-group decode, heap, winner
+            // re-encode, incremental Parquet write, sidecar/stat/index-member
+            // harvesting) is pure CPU over the owned bodies; run it on the
+            // blocking pool so a large bucket does not stall the async runtime
+            // for its duration.
+            let merge_def = label_def.clone();
+            let merge_sidecar_def = sidecar_def;
+            let merge_schema = schema.clone();
+            let merge_dict = base.manifest.label_dict.clone();
+            let merge_scope = label.clone();
+            let output_sst_id = Uuid::now_v7();
+            let merging = std::time::Instant::now();
+            let out = run_cpu(move || {
+                merge_node_sources(
+                    bodies,
+                    &merge_def,
+                    &merge_sidecar_def,
+                    gc,
+                    &merge_schema,
+                    &merge_dict,
+                    &merge_scope,
+                    output_sst_id,
+                    index_specs,
+                )
             })
             .await??;
-            if locator_upload.entry_count() != source.row_count
-                || property_upload.stats().node_count != source.row_count
-            {
-                return Err(Error::invariant(
-                    "rebuilt node access bundle row count differs from parent Nodes SST",
-                ));
-            }
-            // Use a fresh sidecar UUID even though the authoritative Parquet
-            // descriptor keeps its id. A failed pre-manifest upload can then be
-            // retried without colliding with a complete orphan from the prior
-            // attempt.
-            let sidecar_id = Uuid::now_v7();
-            let (mut node_locator, (sidecar_path, sidecar_body)) =
-                crate::flush::prepare_node_locator_upload_sidecar(
-                    paths,
-                    source.level.as_u32(),
-                    &sidecar_id,
-                    locator_upload,
-                )?;
-            let (property_pages, (property_path, property_body)) =
-                crate::flush::prepare_node_property_pages_upload_sidecar(
-                    paths,
-                    source.level.as_u32(),
-                    &source.id,
-                    &sidecar_id,
-                    property_upload,
-                )?;
-            node_locator.property_pages = Some(property_pages);
-            crate::flush::put_sidecar_payload(store.clone(), &sidecar_path, sidecar_body).await?;
-            crate::flush::put_sidecar_payload(store.clone(), &property_path, property_body).await?;
-            let mut migrated = source.clone();
-            migrated.node_locator = Some(node_locator);
-            node_rewrites.push(PreparedNodeRewrite {
-                inputs: vec![source.clone()],
-                output: Some(migrated.clone()),
-            });
-            removed_ids.push(source.id);
-            new_descs.push(migrated);
-            continue;
-        }
-        // GC tombstones only when this merge is authoritative: a single node
-        // scope (no other scope can hold the key) AND the output is the
-        // bucket's deepest level (no older un-merged level below it).
-        let gc = node_gc_safe && plan.is_deepest;
-        // 3.8 W1 (ingest-stall fix 1): per-bucket step timing, logged at INFO.
-        let mut timer = crate::op_timing::BucketTimer::new(
-            crate::op_timing::BucketKind::Nodes,
-            &label,
-            &plan.inputs,
-            plan.target_level,
-        );
-        let fetching = std::time::Instant::now();
-        // GET every input body up front as a file-backed mapping. Even small
-        // L0 files avoid heap residency because their aggregate fan-in can be
-        // large; decoded rows remain bounded by the merge cursor batch size.
-        let mut bodies: Vec<NodeMergeInput> = Vec::with_capacity(plan.inputs.len());
-        for desc in &plan.inputs {
-            bodies.push(NodeMergeInput {
-                body: get_sst_body(store.as_ref(), paths, desc).await?,
-                min_key: desc.min_key,
-            });
-        }
-        timer.add(crate::op_timing::BucketStep::Get, fetching.elapsed());
-        // Vector/text member collection happens during the winner stream, and
-        // is gated on both a stale search generation and an authoritative
-        // merge of the FULL corpus: deepest level AND a single node scope
-        // (`gc`). `plan.is_deepest` alone treated a per-bucket deepest merge in
-        // a mixed-scope namespace (legacy per-label + id-primary "" scopes)
-        // as corpus-complete, rebuilding the index from one bucket and
-        // permanently truncating it — the same rule node-tombstone GC uses.
-        // On a partial merge, or a physical-only migration whose durable build
-        // markers are already fresh, the spec list stays empty and the
-        // existing `.vg`/`.ft` remains untouched.
-        // A sidecar-only migration rewrites the physical node SST without
-        // changing the logical search corpus. If the durable build markers
-        // already cover this node generation, retain the existing `.vg` /
-        // `.ft` descriptors instead of cloning every embedding/document and
-        // rebuilding corpus-sized indexes just to attach a new node sidecar.
-        // `gc` is still required: a stale search generation may only rebuild
-        // from an authoritative, full-corpus merge.
-        let rebuild_search_for_bucket = gc && rebuild_search;
-        // Rebuild only the indexes that need it: replacing a healthy
-        // generation too would retire it, and any flush appending to it while
-        // this merge runs would abandon the whole compaction.
-        let index_specs = NodeMergeIndexSpecs {
+            timer.add(crate::op_timing::BucketStep::Merge, merging.elapsed());
+            let searching = std::time::Instant::now();
+            // The highest LSN covered by this authoritative generation. Use the
+            // source high-water mark rather than only the surviving winner rows:
+            // an all-tombstone merge has no output rows, but it still advances the
+            // search corpus to an authoritatively empty generation.
+            let finish_max_lsn = plan
+                .inputs
+                .iter()
+                .map(|source| source.max_lsn)
+                .max()
+                .unwrap_or(out.finish.stats.max_lsn);
+
+            // Rebuild vector/text bodies before the empty-node-body fast path.
+            // An authoritative merge can legitimately reduce an index corpus to
+            // zero (or one vector): that successful empty build must remove the
+            // prior body and persist a generation marker, otherwise compaction
+            // either loops forever or keeps serving a stale pre-delete index.
+            #[allow(unused_mut)]
+            let mut attempted_search_builds: HashSet<(SstKind, String)> = HashSet::new();
+
             #[cfg(feature = "vector-index")]
-            vector: if rebuild_search_for_bucket {
-                base.manifest
-                    .vector_indexes
-                    .iter()
-                    .filter(|index| {
-                        search_rebuild_set.contains(&(SstKind::VectorGraph, index.name.clone()))
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            if rebuild_search_for_bucket {
+                let (new_vg, old_vg_ids, attempted) = build_vector_indexes_from_members(
+                    store.clone(),
+                    paths,
+                    plan.target_level,
+                    finish_max_lsn,
+                    out.vector_members,
+                    vector_buckets,
+                )
+                .await?;
+                outcome.new_descs.extend(new_vg);
+                outcome.removed_ids.extend(old_vg_ids);
+                attempted_search_builds.extend(
+                    attempted
+                        .into_iter()
+                        .map(|name| (SstKind::VectorGraph, name)),
+                );
+            }
+
             #[cfg(feature = "text-index")]
-            text: if rebuild_search_for_bucket {
-                base.manifest
-                    .text_indexes
-                    .iter()
-                    .filter(|index| {
-                        search_rebuild_set.contains(&(SstKind::TextIndex, index.name.clone()))
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            },
-        };
-        // The whole k-way merge (per-row-group decode, heap, winner
-        // re-encode, incremental Parquet write, sidecar/stat/index-member
-        // harvesting) is pure CPU over the owned bodies; run it on the
-        // blocking pool so a large bucket does not stall the async runtime
-        // for its duration.
-        let merge_def = label_def.clone();
-        let merge_sidecar_def = sidecar_def;
-        let merge_schema = schema.clone();
-        let merge_dict = base.manifest.label_dict.clone();
-        let merge_scope = label.clone();
-        let output_sst_id = Uuid::now_v7();
-        let merging = std::time::Instant::now();
-        let out = run_cpu(move || {
-            merge_node_sources(
-                bodies,
-                &merge_def,
-                &merge_sidecar_def,
-                gc,
-                &merge_schema,
-                &merge_dict,
-                &merge_scope,
-                output_sst_id,
-                index_specs,
-            )
-        })
-        .await??;
-        timer.add(crate::op_timing::BucketStep::Merge, merging.elapsed());
-        let searching = std::time::Instant::now();
-        // The highest LSN covered by this authoritative generation. Use the
-        // source high-water mark rather than only the surviving winner rows:
-        // an all-tombstone merge has no output rows, but it still advances the
-        // search corpus to an authoritatively empty generation.
-        let finish_max_lsn = plan
-            .inputs
-            .iter()
-            .map(|source| source.max_lsn)
-            .max()
-            .unwrap_or(out.finish.stats.max_lsn);
+            if rebuild_search_for_bucket {
+                let (new_ft, old_ft_ids, attempted) = build_text_indexes_from_members(
+                    store.clone(),
+                    paths,
+                    plan.target_level,
+                    finish_max_lsn,
+                    out.text_members,
+                    text_buckets,
+                )
+                .await?;
+                outcome.new_descs.extend(new_ft);
+                outcome.removed_ids.extend(old_ft_ids);
+                attempted_search_builds
+                    .extend(attempted.into_iter().map(|name| (SstKind::TextIndex, name)));
+            }
 
-        // Rebuild vector/text bodies before the empty-node-body fast path.
-        // An authoritative merge can legitimately reduce an index corpus to
-        // zero (or one vector): that successful empty build must remove the
-        // prior body and persist a generation marker, otherwise compaction
-        // either loops forever or keeps serving a stale pre-delete index.
-        #[allow(unused_mut)]
-        let mut attempted_search_builds: HashSet<(SstKind, String)> = HashSet::new();
-
-        #[cfg(feature = "vector-index")]
-        if rebuild_search_for_bucket {
-            let (new_vg, old_vg_ids, attempted) = build_vector_indexes_from_members(
-                store.clone(),
-                paths,
-                plan.target_level,
-                finish_max_lsn,
-                out.vector_members,
-                &vector_buckets,
-            )
-            .await?;
-            new_descs.extend(new_vg);
-            removed_ids.extend(old_vg_ids);
-            attempted_search_builds.extend(
-                attempted
-                    .into_iter()
-                    .map(|name| (SstKind::VectorGraph, name)),
-            );
-        }
-
-        #[cfg(feature = "text-index")]
-        if rebuild_search_for_bucket {
-            let (new_ft, old_ft_ids, attempted) = build_text_indexes_from_members(
-                store.clone(),
-                paths,
-                plan.target_level,
-                finish_max_lsn,
-                out.text_members,
-                &text_buckets,
-            )
-            .await?;
-            new_descs.extend(new_ft);
-            removed_ids.extend(old_ft_ids);
-            attempted_search_builds
-                .extend(attempted.into_iter().map(|name| (SstKind::TextIndex, name)));
-        }
-
-        if rebuild_search_for_bucket {
-            search_build_states =
-                catalog_build_states(&base.manifest, finish_max_lsn, &attempted_search_builds);
-            timer.add(crate::op_timing::BucketStep::Search, searching.elapsed());
-        }
-        if out.finish.stats.row_count == 0 {
-            timer.finish(0);
-            if !gc {
-                return Err(Error::invariant(
-                    "non-authoritative node compaction produced an empty output",
+            if rebuild_search_for_bucket {
+                outcome.search_build_states = Some(catalog_build_states(
+                    &base.manifest,
+                    finish_max_lsn,
+                    &attempted_search_builds,
                 ));
+                timer.add(crate::op_timing::BucketStep::Search, searching.elapsed());
             }
-            // Nothing to write; still mark the merged sources for removal so
-            // the bucket truly shrinks.
-            node_rewrites.push(PreparedNodeRewrite {
-                inputs: plan.inputs.iter().map(|source| (*source).clone()).collect(),
-                output: None,
-            });
+            if out.finish.stats.row_count == 0 {
+                timer.finish(0);
+                if !gc {
+                    return Err(Error::invariant(
+                        "non-authoritative node compaction produced an empty output",
+                    ));
+                }
+                // Nothing to write; still mark the merged sources for removal so
+                // the bucket truly shrinks.
+                outcome.node_rewrites.push(PreparedNodeRewrite {
+                    inputs: plan.inputs.iter().map(|source| (*source).clone()).collect(),
+                    output: None,
+                });
+                for src in &plan.inputs {
+                    outcome.removed_ids.push(src.id);
+                }
+                return Ok(outcome);
+            }
+            let putting = std::time::Instant::now();
+            let (mut descriptor, wrote_bloom) = put_node_sst_leveled(
+                store.clone(),
+                paths,
+                plan.target_level,
+                &label,
+                output_sst_id,
+                out.sidecars,
+                out.finish,
+            )
+            .await?;
+            timer.add(crate::op_timing::BucketStep::Put, putting.elapsed());
+            timer.finish(descriptor.size_bytes);
+            // The descriptor is also the corpus freshness fence used by the
+            // vector/text readers. Preserve the source high-water mark even when
+            // the highest-LSN winner was a tombstone removed by authoritative GC;
+            // otherwise the freshly rebuilt search indexes appear to outrun the
+            // node corpus and every read falls back to a flat scan.
+            descriptor.max_lsn = finish_max_lsn;
+            if wrote_bloom {
+                outcome.bloom_count += 1;
+            }
             for src in &plan.inputs {
-                removed_ids.push(src.id);
+                outcome.removed_ids.push(src.id);
             }
-            continue;
-        }
-        let putting = std::time::Instant::now();
-        let (mut descriptor, wrote_bloom) = put_node_sst_leveled(
-            store.clone(),
-            paths,
-            plan.target_level,
-            &label,
-            output_sst_id,
-            out.sidecars,
-            out.finish,
-        )
-        .await?;
-        timer.add(crate::op_timing::BucketStep::Put, putting.elapsed());
-        timer.finish(descriptor.size_bytes);
-        // The descriptor is also the corpus freshness fence used by the
-        // vector/text readers. Preserve the source high-water mark even when
-        // the highest-LSN winner was a tombstone removed by authoritative GC;
-        // otherwise the freshly rebuilt search indexes appear to outrun the
-        // node corpus and every read falls back to a flat scan.
-        descriptor.max_lsn = finish_max_lsn;
-        if wrote_bloom {
-            bloom_count += 1;
-        }
-        for src in &plan.inputs {
-            removed_ids.push(src.id);
-        }
-        node_rewrites.push(PreparedNodeRewrite {
-            inputs: plan.inputs.iter().map(|source| (*source).clone()).collect(),
-            output: Some(descriptor.clone()),
-        });
-        new_descs.push(descriptor);
+            outcome.node_rewrites.push(PreparedNodeRewrite {
+                inputs: plan.inputs.iter().map(|source| (*source).clone()).collect(),
+                output: Some(descriptor.clone()),
+            });
+            outcome.new_descs.push(descriptor);
+            Ok(outcome)
+        }));
     }
 
     // Edges (forward).
     let par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
-    for (edge_type, sources) in fwd_buckets {
+    for (edge_type, sources) in &fwd_buckets {
         let Some(plan) = plan_fwd_edge_bucket(
-            &sources,
+            sources,
             base_bytes,
             ratio,
             &base.manifest.relationship_indexes,
-            crate::parallel_meta::needs_backfill(&base.manifest, &sources),
+            crate::parallel_meta::needs_backfill(&base.manifest, sources),
         ) else {
             continue;
         };
         note_planned_merge(&plan);
-        let (desc, wrote_bloom, removed) = compact_and_write_edges(
-            store.clone(),
-            paths,
-            schema,
-            &edge_type,
-            &plan.inputs,
-            EdgeDirection::Forward,
-            plan.target_level,
-            plan.is_deepest,
-            &base.manifest.relationship_indexes,
-            par_backfill.contains(&edge_type),
-        )
-        .await?;
-        if wrote_bloom {
-            bloom_count += 1;
-        }
-        for id in removed {
-            removed_ids.push(id);
-        }
-        if let Some(d) = desc {
-            new_descs.push(d);
-        }
+        let store = store.clone();
+        let par_force = par_backfill.contains(edge_type);
+        jobs.push(Box::pin(async move {
+            let (desc, wrote_bloom, removed) = compact_and_write_edges(
+                store,
+                paths,
+                schema,
+                edge_type,
+                &plan.inputs,
+                EdgeDirection::Forward,
+                plan.target_level,
+                plan.is_deepest,
+                &base.manifest.relationship_indexes,
+                par_force,
+            )
+            .await?;
+            Ok(BucketOutcome::edges(desc, wrote_bloom, removed))
+        }));
     }
 
     // Edges (inverse).
-    for (edge_type, sources) in inv_buckets {
+    for (edge_type, sources) in &inv_buckets {
         let Some(plan) = plan_fwd_edge_bucket(
-            &sources,
+            sources,
             base_bytes,
             ratio,
             &[],
-            crate::parallel_meta::needs_backfill(&base.manifest, &sources),
+            crate::parallel_meta::needs_backfill(&base.manifest, sources),
         ) else {
             continue;
         };
         note_planned_merge(&plan);
-        let (desc, wrote_bloom, removed) = compact_and_write_edges(
-            store.clone(),
-            paths,
-            schema,
-            &edge_type,
-            &plan.inputs,
-            EdgeDirection::Inverse,
-            plan.target_level,
-            plan.is_deepest,
-            &[],
-            par_backfill.contains(&edge_type),
-        )
+        let store = store.clone();
+        let par_force = par_backfill.contains(edge_type);
+        jobs.push(Box::pin(async move {
+            let (desc, wrote_bloom, removed) = compact_and_write_edges(
+                store,
+                paths,
+                schema,
+                edge_type,
+                &plan.inputs,
+                EdgeDirection::Inverse,
+                plan.target_level,
+                plan.is_deepest,
+                &[],
+                par_force,
+            )
+            .await?;
+            Ok(BucketOutcome::edges(desc, wrote_bloom, removed))
+        }));
+    }
+
+    let outcomes: Vec<BucketOutcome> = futures::stream::iter(jobs)
+        .buffered(compaction_bucket_concurrency())
+        .try_collect()
         .await?;
-        if wrote_bloom {
-            bloom_count += 1;
-        }
-        for id in removed {
-            removed_ids.push(id);
-        }
-        if let Some(d) = desc {
-            new_descs.push(d);
+    for outcome in outcomes {
+        new_descs.extend(outcome.new_descs);
+        removed_ids.extend(outcome.removed_ids);
+        bloom_count += outcome.bloom_count;
+        node_rewrites.extend(outcome.node_rewrites);
+        if let Some(states) = outcome.search_build_states {
+            search_build_states = states;
         }
     }
 
@@ -3424,6 +3601,83 @@ async fn prepare_leveled_scoped(
         replaced_search_lsm,
         text_catch_up: false,
     })
+}
+
+/// One node or edge bucket merge of a compaction prepare (3.8 W4).
+type BucketJob<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<BucketOutcome>> + Send + 'a>>;
+
+/// What one bucket merge adds to the prepared compaction.
+#[derive(Default)]
+struct BucketOutcome {
+    new_descs: Vec<SstDescriptor>,
+    removed_ids: Vec<Uuid>,
+    bloom_count: usize,
+    node_rewrites: Vec<PreparedNodeRewrite>,
+    /// Set by the authoritative Nodes merge that rebuilt stale search
+    /// indexes from its winners.
+    search_build_states: Option<Vec<crate::manifest::SearchIndexBuildState>>,
+}
+
+impl BucketOutcome {
+    fn edges(desc: Option<SstDescriptor>, wrote_bloom: bool, removed: Vec<Uuid>) -> Self {
+        Self {
+            new_descs: desc.into_iter().collect(),
+            removed_ids: removed,
+            bloom_count: usize::from(wrote_bloom),
+            ..Self::default()
+        }
+    }
+}
+
+/// Default most bucket merges one compaction prepare runs at once.
+const DEFAULT_COMPACTION_BUCKET_CONCURRENCY: usize = 4;
+
+/// `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (3.8 W4): bucket merges one prepare
+/// runs at once; default the build slots ([`crate::background::build_threads`])
+/// up to [`DEFAULT_COMPACTION_BUCKET_CONCURRENCY`]. `1` merges one bucket at a
+/// time (3.7).
+fn compaction_bucket_concurrency() -> usize {
+    std::env::var("NAMIDB_COMPACTION_BUCKET_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            crate::background::build_threads().min(DEFAULT_COMPACTION_BUCKET_CONCURRENCY)
+        })
+        .clamp(1, 64)
+}
+
+/// Default input GETs one bucket merge has in flight.
+const DEFAULT_COMPACTION_FETCH_CONCURRENCY: usize = 8;
+
+/// `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (3.8 W4): input bodies one bucket
+/// merge fetches at once (each is spooled to disk); `1` fetches them one at a
+/// time (3.7).
+fn compaction_fetch_concurrency() -> usize {
+    std::env::var("NAMIDB_COMPACTION_FETCH_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_COMPACTION_FETCH_CONCURRENCY)
+        .clamp(1, 64)
+}
+
+/// [`get_sst_body`] of every descriptor, in order, up to
+/// [`compaction_fetch_concurrency`] at once.
+async fn get_sst_bodies(
+    store: &dyn ObjectStore,
+    paths: &NamespacePaths,
+    descs: &[&SstDescriptor],
+) -> Result<Vec<Bytes>> {
+    // The GET futures are built before the stream (no closure in the
+    // future's state, which keeps it `Send` for any borrow lifetime).
+    let mut gets = Vec::with_capacity(descs.len());
+    for &desc in descs {
+        gets.push(get_sst_body(store, paths, desc));
+    }
+    futures::stream::iter(gets)
+        .buffered(compaction_fetch_concurrency())
+        .try_collect()
+        .await
 }
 
 #[derive(Debug)]
@@ -4611,10 +4865,7 @@ async fn compact_and_write_edges(
         level,
     );
     let fetching = std::time::Instant::now();
-    let mut bodies: Vec<Bytes> = Vec::with_capacity(sources.len());
-    for desc in sources {
-        bodies.push(get_sst_body(store.as_ref(), paths, desc).await?);
-    }
+    let bodies: Vec<Bytes> = get_sst_bodies(store.as_ref(), paths, sources).await?;
     timer.add(crate::op_timing::BucketStep::Get, fetching.elapsed());
     let merge_type = edge_type.to_string();
     let merge_def = edge_def.clone();
@@ -9839,7 +10090,7 @@ mod tests {
         sizes[0] = 10_000;
         let backlog = l0_backlog(&sizes).await;
         let refs: Vec<&SstDescriptor> = backlog.iter().collect();
-        let plan = plan_bucket_merge_capped(&refs, 1024, 10, 4).unwrap();
+        let plan = plan_bucket_merge_capped_with(&refs, 1024, 10, 4, false).unwrap();
         assert_eq!(plan.inputs.len(), 4);
         assert!(plan.inputs.iter().all(|d| d.size_bytes == 100));
         assert_eq!(plan.target_level, 0);
@@ -9852,6 +10103,77 @@ mod tests {
         let plan = plan_bucket_merge_capped(&refs, 1024, 10, 4).unwrap();
         assert_eq!(plan.inputs.len(), 10);
         assert_eq!(plan.target_level, 1);
+    }
+
+    /// 3.8 W4 (ingest-stall fix 6): once L0 holds an earlier tiered output,
+    /// the oldest run goes down into the levels instead of another tier.
+    #[tokio::test]
+    async fn capped_plan_drains_the_oldest_run_once_l0_holds_a_tiered_output() {
+        let mut sizes = vec![100u64; 10];
+        sizes[0] = 10_000;
+        let backlog = l0_backlog(&sizes).await;
+        let refs: Vec<&SstDescriptor> = backlog.iter().collect();
+        let plan = plan_bucket_merge_capped_with(&refs, 1024, 10, 4, true).unwrap();
+        let lsns: Vec<u64> = plan.inputs.iter().map(|d| d.min_lsn).collect();
+        assert_eq!(
+            lsns,
+            vec![1, 11, 21, 31],
+            "the oldest run, consecutive in LSN order"
+        );
+        assert!(plan.target_level >= 1, "the drain lands in the levels");
+        assert!(!plan.covers_all_l0, "newer L0s stay: not the whole corpus");
+        // No levels yet: L1 is the deepest, so the drain may GC tombstones
+        // (every L0 left behind is newer than all of its inputs).
+        assert!(plan.is_deepest);
+
+        // With levels present, the drain cascades like a leveled merge.
+        let mut with_l1 = l0_backlog(&sizes).await;
+        let mut l1 = with_l1[1].clone();
+        l1.id = Uuid::now_v7();
+        l1.level = SstLevel(1);
+        l1.min_lsn = 0;
+        l1.max_lsn = 0;
+        l1.size_bytes = 50;
+        with_l1.push(l1.clone());
+        let refs: Vec<&SstDescriptor> = with_l1.iter().collect();
+        let plan = plan_bucket_merge_capped_with(&refs, 1 << 30, 10, 4, true).unwrap();
+        assert_eq!(plan.inputs.len(), 5);
+        assert!(plan.inputs.iter().any(|d| d.id == l1.id));
+        assert_eq!(plan.target_level, 1);
+
+        // A tiered output further up L0 drains the oldest run too (it goes
+        // down once the oldest runs before it have).
+        let mut middle = vec![100u64; 10];
+        middle[6] = 10_000;
+        let mid = l0_backlog(&middle).await;
+        let refs: Vec<&SstDescriptor> = mid.iter().collect();
+        let plan = plan_bucket_merge_capped_with(&refs, 1024, 10, 4, true).unwrap();
+        let lsns: Vec<u64> = plan.inputs.iter().map(|d| d.min_lsn).collect();
+        assert_eq!(lsns, vec![1, 11, 21, 31]);
+        assert!(plan.target_level >= 1);
+
+        // So does one told by its LSN span (a run of small, footer-heavy
+        // files merges into about the bytes of one).
+        let mut long = l0_backlog(&[100; 10]).await;
+        long[9].max_lsn = 500;
+        let refs: Vec<&SstDescriptor> = long.iter().collect();
+        let plan = plan_bucket_merge_capped_with(&refs, 1024, 10, 4, true).unwrap();
+        assert!(plan.target_level >= 1);
+        assert_eq!(plan.inputs.len(), 4);
+
+        // Without a tiered output in L0 the tiered step stays.
+        let even = l0_backlog(&[100; 10]).await;
+        let refs: Vec<&SstDescriptor> = even.iter().collect();
+        let plan = plan_bucket_merge_capped_with(&refs, 1024, 10, 4, true).unwrap();
+        assert_eq!(plan.target_level, 0);
+
+        // Overlapping LSN ranges rule the drain out as they rule a tier out.
+        let mut overlapping = l0_backlog(&sizes).await;
+        overlapping[3].max_lsn = overlapping[5].min_lsn;
+        let refs: Vec<&SstDescriptor> = overlapping.iter().collect();
+        let plan = plan_bucket_merge_capped_with(&refs, 1024, 10, 4, true).unwrap();
+        assert_eq!(plan.inputs.len(), 10);
+        assert!(plan.covers_all_l0);
     }
 
     #[test]
